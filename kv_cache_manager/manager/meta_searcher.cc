@@ -565,8 +565,8 @@ SelectV6DByIncrementalCoverage(const std::vector<bool> &base_hits,
 
 CacheLocationMap FilterValidLocations(const CacheLocationMap &location_map,
                                       const CheckLocDataExistFunc &check_loc_data_exist,
-                                      const MetaSearcher::MissingStorageLocations *missing_storage_locations,
-                                      std::vector<std::string> &out_prune_loc_ids) {
+                                      std::vector<std::string> &out_prune_loc_ids,
+                                      const MetaSearcher::MissingStorageLocations *missing_storage_locations = nullptr) {
     out_prune_loc_ids.clear();
     CacheLocationMap valid;
     for (const auto &[id, loc] : location_map) {
@@ -666,19 +666,18 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
                              const MediumViewSet &medium_set,
                              bool visit_spec_names,
                              Visitor &&visitor) {
-    for (const auto &loc : locations) {
-        if (!loc || !IsEventReportStorageType(loc->type()) || loc->status() != CLS_SERVING ||
-            loc->location_specs().empty()) {
+    for (const CacheLocationReadView loc : locations) {
+        if (!loc || !IsEventReportStorageType(loc.type()) || loc.status() != CLS_SERVING || loc.SpecCount() == 0) {
             continue;
         }
 
         const bool check_event_report = callbacks && callbacks->check_event_report_location;
         MetaSearcher::HostCacheLocationInfo location_info;
         if (check_event_report) {
-            if (!callbacks->check_event_report_location(*loc, location_info)) {
+            if (!callbacks->check_event_report_location(loc, location_info)) {
                 continue;
             }
-        } else if (check_location && !check_location(*loc)) {
+        } else if (check_location && !check_location(loc.OriginalLocation())) {
             continue;
         }
 
@@ -686,9 +685,9 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
         if (!has_reporter_identity) {
             std::string_view storage_type;
             has_reporter_identity = SnapshotUriUtils::ParseEventReportLocationIdView(
-                loc->id(), storage_type, location_info.reporter_medium, location_info.reporter_host);
+                loc.id(), storage_type, location_info.reporter_medium, location_info.reporter_host);
         }
-        const bool is_vineyard = loc->type() == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+        const bool is_vineyard = loc.type() == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
         if (has_reporter_identity) {
             if (!IsReporterMediumMatched(location_info.reporter_medium, medium_set) ||
                 location_info.reporter_host.empty()) {
@@ -700,10 +699,7 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
             const auto visit_logical_hosts = [&](std::string_view spec_name) {
                 if (location_info.logical_hosts && !location_info.logical_hosts->empty()) {
                     for (const auto &logical_host : *location_info.logical_hosts) {
-                        visitor(std::string_view(logical_host),
-                                spec_name,
-                                is_vineyard,
-                                location_info.reporter_host);
+                        visitor(std::string_view(logical_host), spec_name, is_vineyard, location_info.reporter_host);
                     }
                     return;
                 }
@@ -714,31 +710,31 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
                     visit_logical_hosts(std::string_view{});
                     continue;
                 }
-                for (const auto &spec : loc->location_specs()) {
-                    if (StandardUri(spec.uri()).Valid()) {
+                for (size_t i = 0; i < loc.SpecCount(); ++i) {
+                    if (StandardUri(loc.SpecUri(i)).Valid()) {
                         visit_logical_hosts(std::string_view{});
                         break;
                     }
                 }
                 continue;
             }
-            for (const auto &spec : loc->location_specs()) {
-                if (!specs_already_validated && !StandardUri(spec.uri()).Valid()) {
+            for (size_t i = 0; i < loc.SpecCount(); ++i) {
+                if (!specs_already_validated && !StandardUri(loc.SpecUri(i)).Valid()) {
                     continue;
                 }
-                visit_logical_hosts(std::string_view(spec.name()));
+                visit_logical_hosts(std::string_view(loc.SpecName(i)));
             }
             continue;
         }
 
-        for (const auto &spec : loc->location_specs()) {
-            const StandardUri uri(spec.uri());
+        for (size_t i = 0; i < loc.SpecCount(); ++i) {
+            const StandardUri uri(loc.SpecUri(i));
             if (!uri.Valid() || !IsMediumMatched(uri, medium_set)) {
                 continue;
             }
             const std::string host = uri.GetHostPort();
             if (!host.empty()) {
-                visitor(std::string_view(host), std::string_view(spec.name()), false, std::string_view(host));
+                visitor(std::string_view(host), std::string_view(loc.SpecName(i)), false, std::string_view(host));
             }
         }
     }
@@ -1185,7 +1181,11 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     LocationsPerKey locations;
-    auto result = meta_indexer->GetLocationValues(request_context, keys, locations);
+    const bool read_views =
+        callbacks && callbacks->check_event_report_location && !meta_indexer->SupportsWriteSession();
+    CompactLocationsPerKey compact(read_views);
+    const MetaIndexer::Result result = read_views ? meta_indexer->GetLocationValues(request_context, keys, compact)
+                                                  : meta_indexer->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     LogErrorCodes("PrefixMatchByHostWithRemote", result.error_codes, keys);
     size_t key_count = 0;
@@ -1205,13 +1205,23 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostProjection);
     const bool projected = meta_indexer->ParallelForQuery(key_count, [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
-            BuildHostSpecNamesForOneKey(locations[i],
-                                        check_location,
-                                        callbacks,
-                                        mediums,
-                                        projection[i].hosts,
-                                        projection[i].peers,
-                                        enable_p2p ? &projection[i].local_peers : nullptr);
+            if (read_views) {
+                BuildHostSpecNamesForOneKey(compact.ReadViews(i),
+                                            check_location,
+                                            callbacks,
+                                            mediums,
+                                            projection[i].hosts,
+                                            projection[i].peers,
+                                            enable_p2p ? &projection[i].local_peers : nullptr);
+            } else {
+                BuildHostSpecNamesForOneKey(locations[i],
+                                            check_location,
+                                            callbacks,
+                                            mediums,
+                                            projection[i].hosts,
+                                            projection[i].peers,
+                                            enable_p2p ? &projection[i].local_peers : nullptr);
+            }
         }
     });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherHostProjection);
@@ -1243,7 +1253,8 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     const auto list_candidate_hosts =
         callbacks && callbacks->list_candidate_hosts ? &callbacks->list_candidate_hosts : nullptr;
     const bool needs_tair_candidates = use_tair && list_candidate_hosts && matches.size() < top_k_host_count;
-    const bool use_base_specs = use_tair && (!selected.empty() || needs_tair_candidates);
+    // Simple records only contain EventReport locations, so they have no Tair base specs.
+    const bool use_base_specs = use_tair && !read_views && (!selected.empty() || needs_tair_candidates);
     const auto base_specs =
         use_base_specs
             ? BuildBaseSpecs(locations, key_count, check_location, callbacks, full_groups, state_groups, policy)
@@ -1333,7 +1344,7 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
             std::size_t first_local_index = 0;
             if (begin == 0) {
                 BuildHostsForOneKey(
-                    locations[0], check_loc_data_exist, callbacks, medium_set, candidate_hosts);
+                    locations.ReadViews(0), check_loc_data_exist, callbacks, medium_set, candidate_hosts);
                 if (candidate_hosts.empty()) {
                     return size_t{0};
                 }
@@ -1363,7 +1374,7 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
                 }
 
                 std::fill(presence_words.begin(), presence_words.end(), 0);
-                BuildCandidatePresenceForOneKey(locations[local_index],
+                BuildCandidatePresenceForOneKey(locations.ReadViews(local_index),
                                                 check_loc_data_exist,
                                                 callbacks,
                                                 medium_set,
@@ -1396,7 +1407,8 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
             }
             return every_host_stopped ? last_required_key : keys.size();
         };
-    const auto result = meta_indexer->VisitLocationValuesForPrefix(request_context, keys, visitor);
+    const MetaIndexer::PrefixLocationResult result = meta_indexer->VisitLocationValuesForPrefix(
+        request_context, keys, visitor, callbacks && callbacks->check_event_report_location);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, meta_searcher, host_projection_time_us, projection_wall_timer.elapsed_us());
@@ -1500,7 +1512,7 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                              std::size_t begin, const CompactLocationsPerKey &locations, std::size_t valid_count) {
         auto projection_scope = projection_wall_timer.Measure();
         if (begin == 0) {
-            BuildHostsForOneKey(locations[0], check_loc_data_exist, callbacks, medium_set, candidate_hosts);
+            BuildHostsForOneKey(locations.ReadViews(0), check_loc_data_exist, callbacks, medium_set, candidate_hosts);
             if (candidate_hosts.empty()) {
                 return size_t{0};
             }
@@ -1537,7 +1549,7 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
             std::fill(seen_words.begin(), seen_words.end(), 0);
             std::fill(host_present.begin(), host_present.end(), 0);
             VisitHostSpecsForOneKey(
-                locations[local_index],
+                locations.ReadViews(local_index),
                 check_loc_data_exist,
                 callbacks,
                 medium_set,
@@ -1601,7 +1613,8 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
         }
         return every_host_stopped ? last_required_key : keys.size();
     };
-    const auto result = meta_indexer->VisitLocationValuesForPrefix(request_context, keys, visitor);
+    const MetaIndexer::PrefixLocationResult result = meta_indexer->VisitLocationValuesForPrefix(
+        request_context, keys, visitor, callbacks && callbacks->check_event_report_location);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, meta_searcher, host_projection_time_us, projection_wall_timer.elapsed_us());
@@ -1953,8 +1966,8 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackend(
         std::vector<std::string> prune_loc_ids;
         valid_maps[i] = FilterValidLocations(location_maps[i],
                                              check_loc_data_exist_func_,
-                                             find_missing_storage_locations ? &missing_storage_locations : nullptr,
-                                             prune_loc_ids);
+                                             prune_loc_ids,
+                                             find_missing_storage_locations ? &missing_storage_locations : nullptr);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(query_keys[i]);
             prune_loc_ids_vec.emplace_back(std::move(prune_loc_ids));
@@ -2614,6 +2627,23 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsFlat(RequestContext *request_co
                                          std::move(acquire_write_lease));
 }
 
+std::vector<std::vector<int32_t>> MetaSearcher::GetWriteBatches(const KeyVector &keys) const {
+    return meta_indexer_->GetWriteBatches(keys);
+}
+
+ErrorCode MetaSearcher::ValidateReplaceLocationSpecsTask(const ReplaceLocationSpecsTask &task,
+                                                         std::uint64_t &out_total_size) {
+    out_total_size = 0;
+    if (task.ResolvedLocationId().empty() || task.SpecCount() == 0) {
+        return EC_BADARGS;
+    }
+    if (task.prevalidated_total_size.has_value()) {
+        out_total_size = task.prevalidated_total_size->value();
+        return EC_OK;
+    }
+    return ValidateConsistentSnapshotVersion(task.specs, &out_total_size);
+}
+
 ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_context,
                                                       const KeyVector &keys,
                                                       LocationSpecsTaskView<ReplaceLocationSpecsTask> tasks,
@@ -2662,15 +2692,10 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
             const auto &task = tasks.At(key_index, task_index);
             const auto &location_id = task.ResolvedLocationId();
             std::uint64_t incoming_size = 0;
-            if (location_id.empty() || task.SpecCount() == 0 ||
-                (tasks.Size(key_index) > 1 && !seen_location_ids.insert(location_id).second) ||
-                (!task.prevalidated_total_size.has_value() &&
-                 ValidateConsistentSnapshotVersion(task.specs, &incoming_size) != EC_OK)) {
+            if ((tasks.Size(key_index) > 1 && !seen_location_ids.insert(location_id).second) ||
+                ValidateReplaceLocationSpecsTask(task, incoming_size) != EC_OK) {
                 std::fill(out_per_key_ec.begin(), out_per_key_ec.end(), EC_BADARGS);
                 return EC_BADARGS;
-            }
-            if (task.prevalidated_total_size.has_value()) {
-                incoming_size = task.prevalidated_total_size->value();
             }
             location_ids.push_back(location_id);
             usage_changes[usage_offsets[key_index] + task_index].new_size = incoming_size;
@@ -2768,8 +2793,8 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result =
-        meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, std::move(modifier));
+    MetaIndexer::LocationResult result =
+        meta_indexer_->ReadModifyWriteTargetLocations(request_context, keys, location_ids_per_key, modifier);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
 
     bool malformed_result = result.per_location_error_codes.size() != keys.size();
@@ -2807,7 +2832,7 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
         out_per_key_ec[key_index] = key_ec;
     }
     if (result.ec != ErrorCode::EC_OK) {
-        KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteLocation failed, ec: %d", result.ec);
+        KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteTargetLocations failed, ec: %d", result.ec);
     }
     return malformed_result ? ErrorCode::EC_MISMATCH : result.ec;
 }
@@ -3413,7 +3438,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result = meta_indexer_->ReadModifyWriteLocation(request_context, flat_keys, flat_location_ids, modifier);
+    auto result =
+        meta_indexer_->ReadModifyWriteLocation(request_context, flat_keys, flat_location_ids, modifier, true, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
 
     // ReadModifyWriteLocation 返回 flat 维度结果，这里映射回原始 key/task 维度。
@@ -3529,7 +3555,8 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result = meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier);
+    auto result =
+        meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier, true, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_batch_results = std::move(result.per_location_error_codes);
 
@@ -3706,7 +3733,8 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result = meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier);
+    auto result =
+        meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier, true, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_batch_results = std::move(result.per_location_error_codes);
 
@@ -3840,7 +3868,7 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                       ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(
                             request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count)
                       : meta_indexer_->ReadModifyWriteLocation(
-                            request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count);
+                            request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_per_location_ec = std::move(result.per_location_error_codes);
 
