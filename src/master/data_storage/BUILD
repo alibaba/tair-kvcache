@@ -85,6 +85,7 @@ cc_library(
         "data_storage_uri.h",
         "kv_meta_uri.h",
         "storage_config.h",
+        "tair_reclaim_free.h",
     ],
     deps = [
         "//src/master/common",
