@@ -10,7 +10,7 @@ class RequestContext;
 // time. Request and response payloads are neither read nor materialized here.
 class AccessLogWriter {
 public:
-    static std::string Build(const RequestContext &request_context);
+    static std::string Build(const RequestContext &request_context, bool include_payload);
 };
 
 } // namespace kv_cache_manager

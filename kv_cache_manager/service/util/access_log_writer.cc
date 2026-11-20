@@ -16,9 +16,26 @@ void WriteString(JsonWriter &writer, const std::string &value) {
     writer.String(value.data(), static_cast<rapidjson::SizeType>(value.size()));
 }
 
+void WriteTrustedObject(JsonWriter &writer, const kv_cache_manager::RequestContext::JsonFragment &fragment) {
+    if (!fragment.valid || fragment.json.empty()) {
+        writer.StartObject();
+        writer.EndObject();
+        return;
+    }
+
+    // RawValue deliberately skips validation. All production fragments come
+    // from ProtoMessageJsonUtil or RapidJSON summary writers, and the valid bit
+    // is set only after those producers complete successfully.
+    writer.RawValue(
+        fragment.json.data(), static_cast<rapidjson::SizeType>(fragment.json.size()), rapidjson::kObjectType);
+}
+
 } // namespace
 
-std::string AccessLogWriter::Build(const RequestContext &request_context) {
+std::string AccessLogWriter::Build(const RequestContext &request_context, bool include_payload) {
+    // Include response serialization in the logged cost when writing the payload.
+    const RequestContext::JsonFragment *response_json =
+        include_payload ? &request_context.response_debug_json() : nullptr;
     const int64_t cost_us = TimestampUtil::GetCurrentTimeUs() - request_context.request_begin_time_us();
 
     rapidjson::StringBuffer buffer;
@@ -39,6 +56,13 @@ std::string AccessLogWriter::Build(const RequestContext &request_context) {
     writer.Int(request_context.status_code());
     writer.Key("request_cost_time_us");
     writer.Int64(cost_us);
+
+    if (response_json) {
+        writer.Key("request");
+        WriteTrustedObject(writer, request_context.request_debug_json());
+        writer.Key("response");
+        WriteTrustedObject(writer, *response_json);
+    }
 
     writer.EndObject();
     return std::string(buffer.GetString(), buffer.GetSize());
