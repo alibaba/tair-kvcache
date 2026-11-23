@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/manager/delete_limits.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -22,6 +23,7 @@ public:
     ServerConfig(int rpc_port, int http_port) : default_service_ports_(rpc_port, http_port) {}
     bool Parse(const std::string &config_file, const EnvironMap &environ);
     bool Check();
+    DeleteLimits GetDeleteLimits() const;
     void AddWorkerSetting(const std::string &key) { worker_settings_.emplace(key, ""); }
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
 
@@ -210,6 +212,9 @@ private:
 
 private:
     using SettingFunction = std::function<bool(const std::string &, ServerConfig *config)>;
+    static SettingFunction DeleteLimitSetting(const char *name, bool require_positive = false);
+    std::unordered_map<std::string, uint64_t> delete_limit_overrides_;
+    bool explicit_group_delete_limit_{false};
     static std::unordered_map<std::string, SettingFunction> kSettingsMap;
 };
 

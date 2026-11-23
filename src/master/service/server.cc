@@ -128,7 +128,8 @@ bool Server::Init(const ServerConfig &config) {
                               config_.GetMetaQueryChunkSize(),
                               cache_gc_config,
                               group_lru_config,
-                              write_location_manager_config)) {
+                              write_location_manager_config,
+                              config_.GetDeleteLimits())) {
         KVCM_LOG_ERROR("cache manager init failed");
         return false;
     }
