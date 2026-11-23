@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/master/manager/delete_limits.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -21,6 +22,7 @@ public:
     bool Check();
     const std::string &WorkerType() const { return worker_type_; }
     const std::string &ProxyDiscoveryUri() const { return proxy_discovery_uri_; }
+    DeleteLimits GetDeleteLimits() const;
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
@@ -195,6 +197,9 @@ private:
 
 private:
     using SettingFunction = std::function<bool(const std::string &, ServerConfig *config)>;
+    static SettingFunction DeleteLimitSetting(const char *name, bool require_positive = false);
+    std::unordered_map<std::string, uint64_t> delete_limit_overrides_;
+    bool explicit_group_delete_limit_{false};
     static std::unordered_map<std::string, SettingFunction> kSettingsMap;
 };
 
