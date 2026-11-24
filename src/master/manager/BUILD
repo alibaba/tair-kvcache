@@ -151,6 +151,7 @@ cc_library(
     deps = [
         "//src/master/meta:meta_indexer",
         "//src/master/common",
+        "//src/master/common:service_discovery_url",
         "//src/master/config",
         "//src/master/data_storage",
         "//src/master/manager:meta_searcher",
