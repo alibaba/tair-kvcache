@@ -20,7 +20,7 @@
 #include "src/master/data_storage/kv_meta_uri.h"
 #include "src/master/manager/free_busy.h"
 #include "src/master/manager/meta_searcher.h"
-#include "src/master/manager/tair_reclaim_delete.h"
+#include "src/master/manager/pace_reclaim_delete.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
@@ -307,7 +307,7 @@ void SchedulePlanExecutor::WorkerRoutine() {
 
 PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDelRequest &task,
                                                           const std::shared_ptr<MetaIndexer> &indexer,
-                                                          ReclaimFreeLocations *tair_locations) {
+                                                          ReclaimFreeLocations *pace_locations) {
     if (task.cancel_before_physical && task.cancel_before_physical->load(std::memory_order_acquire)) {
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "KVMeta delete cancelled after leader change");
     }
@@ -377,8 +377,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     continue;
                 }
             }
-            if (tair_locations && !task.metadata_only && IsTairMempoolStorageType(iter->second->type())) {
-                tair_locations->emplace_back(block_key, iter->second);
+            if (pace_locations && !task.metadata_only && IsTairMempoolStorageType(iter->second->type())) {
+                pace_locations->emplace_back(block_key, iter->second);
                 continue; // This storage batch owns its physical Free and CAD.
             }
             if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
@@ -1046,7 +1046,7 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                 if (actual_task.free_busy) {
                     ReclaimFreeLocations locations;
                     auto result = DoLocationDelTask(actual_task, indexer, &locations);
-                    RunTairReclaimDelete(
+                    RunPaceReclaimDelete(
                         *this,
                         data_storage_manager_,
                         meta_manager_,
