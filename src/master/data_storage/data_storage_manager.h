@@ -13,7 +13,6 @@
 
 #include "src/master/common/request_context.h"
 #include "src/master/data_storage/data_storage_backend.h"
-#include "src/master/data_storage/tair_reclaim_free.h"
 
 namespace kv_cache_manager {
 
@@ -32,6 +31,14 @@ public:
     std::vector<std::string> GetAllStorageNames() const;
     std::vector<std::shared_ptr<DataStorageBackend>> GetAvailableStorages();
     std::shared_ptr<DataStorageBackend> GetDataStorageBackend(const std::string &name);
+    // Runs synchronously under the registry read lock, passing null if the name is absent.
+    // The operation must not reenter this manager.
+    template <typename Operation>
+    auto WithRegisteredBackend(const std::string &name, Operation &&operation) const {
+        std::shared_lock<std::shared_mutex> lock(rw_lock_);
+        const auto it = storage_map_.find(name);
+        return operation(it == storage_map_.end() ? nullptr : it->second);
+    }
     std::vector<StorageConfig> ListStorageConfig();
     std::map<std::string, StorageCapacitySnapshot> GetCapacitySnapshots(const std::set<std::string> &names) const;
 
@@ -62,12 +69,6 @@ public:
                                              const std::vector<DataStorageCreateRequest> &requests,
                                              std::function<void()> cb);
 
-    TairReclaimFreeResult DeleteTairForReclaim(const std::string &trace_id,
-                                               const std::string &unique_name,
-                                               const std::vector<uint64_t> &gas,
-                                               std::weak_ptr<DataStorageBackend> &original,
-                                               bool retry,
-                                               const std::function<bool()> &can_send);
     std::vector<ErrorCode> Delete(RequestContext *request_context,
                                   const std::string &unique_name,
                                   const std::vector<DataStorageUri> &storage_uris,
