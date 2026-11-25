@@ -44,6 +44,12 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(256, config.GetCacheGcScanBatchSize());
         ASSERT_EQ(86400000, config.GetCacheGcOrphanWritingGracePeriodMs());
         ASSERT_EQ(32, config.GetCacheGcMaxInflightDeleteRequests());
+        const DeleteLimits defaults;
+        EXPECT_EQ(config.GetCacheGcMaxInflightDeleteRequests(),
+                  defaults.sources[static_cast<size_t>(DeleteSource::GC)].requests);
+        EXPECT_EQ(config.GetCacheReclaimerPendingLocationLimitPerGroupType(),
+                  defaults.reclaimer_per_group_type.locations);
+        EXPECT_EQ(config.GetCacheReclaimerPendingBytesLimitPerGroupType(), defaults.reclaimer_per_group_type.bytes);
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupEnabled());
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupDuringRecoverEnabled());
         ASSERT_EQ(256, config.GetCacheGcEventReportActionBatchSize());
