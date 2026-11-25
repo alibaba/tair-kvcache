@@ -10,6 +10,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/data_storage",
+        "//src/master/data_storage:common_define",
     ],
 )
 

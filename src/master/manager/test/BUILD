@@ -71,6 +71,7 @@ cc_test(
     linkstatic = True,
     deps = [
         "//src/master/common:unittest",
+        "//src/master/data_storage",
         "//src/master/manager:schedule_plan_executor",
         "@cpp_stub",
     ],
