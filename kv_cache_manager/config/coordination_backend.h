@@ -125,6 +125,9 @@ public:
      */
     virtual ErrorCode SetValue(const std::string &key, const std::string &value) = 0;
 
+    // Atomically create a key. Existing keys retain their value and return EC_EXIST.
+    virtual ErrorCode CreateValue(const std::string &key, const std::string &value) = 0;
+
     /**
      * @brief Get the value associated with a key
      *

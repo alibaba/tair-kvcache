@@ -48,6 +48,14 @@ TEST_P(CoordinationBackendTest, TestInit) {
     EXPECT_EQ(EC_OK, ec);
 }
 
+TEST_P(CoordinationBackendTest, CreateValueDoesNotReplaceExistingKey) {
+    ASSERT_EQ(EC_OK, backend_->CreateValue("partition-count", "2"));
+    ASSERT_EQ(EC_EXIST, backend_->CreateValue("partition-count", "3"));
+    std::string registered;
+    ASSERT_EQ(EC_OK, backend_->GetValue("partition-count", registered));
+    EXPECT_EQ("2", registered);
+}
+
 // 测试TryLock基本功能
 TEST_P(CoordinationBackendTest, TestTryLockBasic) {
 

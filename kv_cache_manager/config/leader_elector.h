@@ -38,6 +38,7 @@ public:
     LeaderElector &operator=(const LeaderElector &) = delete;
 
     bool Start();
+    bool Start(const std::string &assigned_lock_key);
     void Stop();
 
     // 角色状态查询

@@ -169,6 +169,17 @@ cc_library(
     deps = [":proxy_control_service_cc_impl"],
 )
 
+generate_grpc_proto(
+    name = "proxy_control_service_py",
+    create_grpc_proto = ":create_grpc_proto",
+    proto = "proxy_control_service.proto",
+)
+
+py_library(
+    name = "proxy_control_service_py_proto",
+    srcs = [":proxy_control_service_py"],
+)
+
 tf_proto_library_cc(
     name = "optimizer_service",
     srcs = [

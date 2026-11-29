@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -63,27 +64,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->worker_type_ = value;
          return value == "kvcm" || value == "proxy";
      }},
-    {"kvcm.proxy.cluster", [](const std::string &value, ServerConfig *config) {
-         config->proxy_cluster_ = value;
-         return true;
-     }},
-    {"kvcm.proxy.partition_count", [](const std::string &value, ServerConfig *config) {
-         return ParseUint32Setting(value, config->partition_count_) && config->partition_count_ > 0;
-     }},
-    {"kvcm.proxy.route_version", [](const std::string &value, ServerConfig *config) {
-         return ParseUint32Setting(value, config->proxy_route_version_) && config->proxy_route_version_ > 0;
-     }},
-    {"kvcm.proxy.control_address", [](const std::string &value, ServerConfig *config) {
-         config->proxy_control_address_ = value;
-         return true;
-     }},
     {"kvcm.proxy.discovery_uri", [](const std::string &value, ServerConfig *config) {
          config->proxy_discovery_uri_ = value;
-         return true;
-     }},
-    {"kvcm.partition.target_file", [](const std::string &value, ServerConfig *config) {
-         config->partition_target_file_ = value;
-         return true;
+         return !value.empty();
      }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
@@ -400,11 +383,6 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->event_publishers_configs_ = value;
          return true;
      }},
-    {"kvcm.service.advertised_host",
-     [](const std::string &value, ServerConfig *config) {
-         config->advertised_host_ = value;
-         return true;
-     }},
     {"kvcm.service.custom_info",
      [](const std::string &value, ServerConfig *config) {
          config->custom_info_ = value;
@@ -493,11 +471,7 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 
 void ServerConfig::UpdateDefaultConfig() {
     worker_type_ = "kvcm";
-    proxy_cluster_.clear();
-    proxy_route_version_ = 0;
-    proxy_control_address_.clear();
     proxy_discovery_uri_.clear();
-    partition_target_file_.clear();
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;
@@ -633,15 +607,16 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
     // 替换为 `_` 后查（如 kvcm_registry_storage_uri），兼容 bash 等不支持
     // 变量名包含 `.` 的场景。
     for (const auto &[key, _] : kSettingsMap) {
-        std::string value = EnvUtil::GetEnv(key, "");
-        if (value.empty()) {
+        const bool keep_empty = key == "kvcm.proxy.discovery_uri";
+        const char *value = std::getenv(key.c_str());
+        if (!value || (!*value && !keep_empty)) {
             std::string underscore_key = key;
             std::replace(underscore_key.begin(), underscore_key.end(), '.', '_');
             if (underscore_key != key) {
-                value = EnvUtil::GetEnv(underscore_key, "");
+                value = std::getenv(underscore_key.c_str());
             }
         }
-        if (!value.empty()) {
+        if (value && (*value || keep_empty)) {
             environ[key] = value;
         }
     }

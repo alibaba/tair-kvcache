@@ -104,8 +104,7 @@ bool CoordinationFileBackend::IsLockExpired(const std::string &lock_content, int
     return now >= expire_time;
 }
 
-std::string CoordinationFileBackend::SerializeLockContent(const std::string &lock_value,
-                                                             int64_t expire_time_ms) const {
+std::string CoordinationFileBackend::SerializeLockContent(const std::string &lock_value, int64_t expire_time_ms) const {
     rapidjson::StringBuffer sb;
     rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
 
@@ -120,8 +119,8 @@ std::string CoordinationFileBackend::SerializeLockContent(const std::string &loc
 }
 
 bool CoordinationFileBackend::ParseLockContent(const std::string &lock_content,
-                                                  std::string &out_lock_value,
-                                                  int64_t &out_expire_time_ms) const {
+                                               std::string &out_lock_value,
+                                               int64_t &out_expire_time_ms) const {
     rapidjson::Document doc;
     if (doc.Parse(lock_content.c_str()).HasParseError()) {
         KVCM_LOG_ERROR("failed to parse lock content as JSON: %s", lock_content.c_str());
@@ -152,8 +151,7 @@ bool CoordinationFileBackend::ParseLockContent(const std::string &lock_content,
     return true;
 }
 
-ErrorCode
-CoordinationFileBackend::TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) {
+ErrorCode CoordinationFileBackend::TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) {
     if (lock_key.empty() || lock_value.empty() || ttl_ms <= 0) {
         KVCM_LOG_ERROR("Invalid arguments for TryLock: key=%s, ttl_ms=%ld", lock_key.c_str(), ttl_ms);
         return EC_BADARGS;
@@ -284,8 +282,8 @@ ErrorCode CoordinationFileBackend::Unlock(const std::string &lock_key, const std
 }
 
 ErrorCode CoordinationFileBackend::GetLockHolder(const std::string &lock_key,
-                                                    std::string &out_current_value,
-                                                    int64_t &out_expire_time_ms) {
+                                                 std::string &out_current_value,
+                                                 int64_t &out_expire_time_ms) {
     std::string lock_file_path = GetLockFilePath(lock_key);
 
     FileLockGuard guard(lock_file_path, false);
@@ -327,7 +325,8 @@ std::string CoordinationFileBackend::GetKVFilePath(const std::string &key) const
     return lock_dir_path_ + "/" + SanitizeKey(key) + ".kv";
 }
 
-ErrorCode CoordinationFileBackend::WriteFileAtomic(const std::string &file_path, const std::string &content) {
+ErrorCode
+CoordinationFileBackend::WriteFileAtomic(const std::string &file_path, const std::string &content, bool exclusive) {
     std::string tmp_path = file_path + ".tmp.XXXXXX";
     int fd = mkstemp(&tmp_path[0]);
     if (fd < 0) {
@@ -345,6 +344,13 @@ ErrorCode CoordinationFileBackend::WriteFileAtomic(const std::string &file_path,
 
     close(fd);
 
+    if (exclusive) {
+        // Publish a fully written file without replacing a concurrent winner.
+        const int result = link(tmp_path.c_str(), file_path.c_str());
+        const int error = errno;
+        unlink(tmp_path.c_str());
+        return result == 0 ? EC_OK : (error == EEXIST ? EC_EXIST : EC_IO_ERROR);
+    }
     if (std::rename(tmp_path.c_str(), file_path.c_str()) != 0) {
         KVCM_LOG_ERROR("rename failed from %s to %s: %s", tmp_path.c_str(), file_path.c_str(), strerror(errno));
         unlink(tmp_path.c_str());
@@ -352,6 +358,10 @@ ErrorCode CoordinationFileBackend::WriteFileAtomic(const std::string &file_path,
     }
 
     return EC_OK;
+}
+
+ErrorCode CoordinationFileBackend::CreateValue(const std::string &key, const std::string &value) {
+    return key.empty() ? EC_BADARGS : WriteFileAtomic(GetKVFilePath(key), value, true);
 }
 
 ErrorCode CoordinationFileBackend::SetValue(const std::string &key, const std::string &value) {

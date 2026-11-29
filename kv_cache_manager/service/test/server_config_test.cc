@@ -682,6 +682,12 @@ TEST_F(ServerConfigTest, TestUnderscoreEnvFallback) {
     }
 }
 
+TEST_F(ServerConfigTest, ExplicitlyEmptyProxyDiscoveryUriIsInvalid) {
+    ScopedEnv empty("kvcm_proxy_discovery_uri", "");
+    ServerConfig config;
+    EXPECT_FALSE(config.Parse("", {}));
+}
+
 TEST_F(ServerConfigTest, RedisHealthProbeSwitch) {
     ServerConfig config;
     EXPECT_TRUE(config.redis_health_probe_enabled());

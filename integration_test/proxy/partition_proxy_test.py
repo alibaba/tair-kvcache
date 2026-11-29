@@ -1,7 +1,9 @@
-"""Exercise two proxy processes and two isolated KVCM partitions over loopback."""
+"""Exercise control, forwarding, snapshots and failover with two proxies and two replicated columns."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -14,12 +16,16 @@ from kv_cache_manager.protocol.protobuf import meta_service_pb2 as meta
 from kv_cache_manager.protocol.protobuf import meta_service_pb2_grpc as rpc
 
 
-def http(port, method, data):
+from kv_cache_manager.protocol.protobuf import proxy_control_service_pb2 as control
+from kv_cache_manager.protocol.protobuf import proxy_control_service_pb2_grpc as control_rpc
+
+
+def http(port, method, data, expected_status=200):
     connection = HTTPConnection("127.0.0.1", port, timeout=3)
     try:
         connection.request("POST", "/api/" + method, json.dumps(data), {"Content-Type": "application/json"})
         response = connection.getresponse()
-        assert response.status == 200, (method, response.status)
+        assert response.status == expected_status, (method, response.status, response.read())
         return json.loads(response.read())
     finally:
         connection.close()
@@ -39,7 +45,7 @@ def eventually(check, processes):
         except (OSError, HTTPException):
             pass
         time.sleep(0.1)
-    raise AssertionError("processes did not reach expected routing state")
+    raise AssertionError(f"timed out waiting for check at line {check.__code__.co_firstlineno}")
 
 
 def start(binary, directory, options, stack):
@@ -103,28 +109,53 @@ def check_event_routing(proxies, backends, register):
     assert code(reply) == "OK" and {row["host_ip_port"] for row in reply["hosts"]} == seen, reply
 
 
+def start_coordination(root, port, stack):
+    redis_binary = os.getenv("KVCM_PROXY_TEST_REDIS_SERVER")
+    if not redis_binary:
+        return f"file://{root}/coordination?cluster_name=test"
+    data = root / "redis"
+    data.mkdir()
+    logfile = stack.enter_context((data / "redis.log").open("w"))
+    server = subprocess.Popen([redis_binary, "--bind", "127.0.0.1", "--port", str(port),
+                               "--dir", str(data), "--save", "", "--appendonly", "no"],
+                              stdout=logfile, stderr=subprocess.STDOUT)
+    def stop_redis():
+        if server.poll() is None:
+            server.terminate()
+        server.wait(timeout=10)
+    stack.callback(stop_redis)
+    cli = str(Path(redis_binary).with_name("redis-cli"))
+    def db_is_empty():
+        result = subprocess.run([cli, "-p", str(port), "-n", "9", "DBSIZE"],
+                                capture_output=True, text=True)
+        if result.returncode:
+            return False
+        assert result.stdout.strip() == "0", "test Redis DB 9 is not empty"
+        return True
+    eventually(db_is_empty, [server])
+    print("Private Redis DB 9 verified empty", flush=True)
+    return f"redis://127.0.0.1:{port}?db=9&cluster_name=test"
+
+
 def run(binary, root, stack):
     with contextlib.ExitStack() as reservations:
         ports = []
-        for _ in range(18):
+        for _ in range(21):
             sock = reservations.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
+            sock.bind(("0.0.0.0", 0))
             ports.append(sock.getsockname()[1])
-    proxies = [ports[:3], ports[3:6]]
-    backends = [ports[6:10], ports[10:14]]
-    common = {"kvcm.service.advertised_host": "127.0.0.1", "kvcm.service.io_thread_num": 1,
-              "kvcm.proxy.cluster": "test", "kvcm.proxy.route_version": 7, "kvcm.proxy.partition_count": 2,
-              "kvcm.service.worker_thread_num": 2, "kvcm.metrics.reporter_type": "logging"}
-    processes = []
-    for i, (rpc_port, http_port, control_port) in enumerate(proxies):
-        options = dict(common, **{"kvcm.service.worker_type": "proxy", "kvcm.service.rpc_port": rpc_port,
-                                  "kvcm.service.http_port": http_port,
-                                  "kvcm.proxy.control_address": f"127.0.0.1:{control_port}"})
-        processes.append(start(binary, root / f"proxy-{i}", options, stack))
-    discovery = "static://" + ",".join(f"127.0.0.1:{ports[2]}" for ports in proxies)
+    proxies = [ports[:2], ports[2:4]]
+    backends = [ports[4:8], ports[8:12]]
+    standbys = [ports[12:16], ports[16:20]]
+    uri = start_coordination(root, ports[20], stack)
+    common = {"kvcm.service.io_thread_num": 1, "kvcm.service.worker_thread_num": 2,
+              "kvcm.metrics.reporter_type": "logging"}
+    proxy_configs = [dict(common, **{"kvcm.service.worker_type": "proxy",
+                                     "kvcm.service.rpc_port": rpc_port, "kvcm.service.http_port": http_port})
+                     for rpc_port, http_port in proxies]
+    discovery = "static://" + ",".join(f"127.0.0.1:{p[0]}" for p in proxies)
+    manager_configs = []
     for i, (rpc_port, http_port, admin_rpc, admin_http) in enumerate(backends):
-        target = root / f"target-{i}.json"
-        target.write_text(json.dumps({"partition": i}))
         storage_root = root / f"storage-{i}"
         storage_root.mkdir()
         startup = root / f"startup-{i}.json"
@@ -138,15 +169,65 @@ def run(binary, root, stack):
                                                       "delay_before_delete_ms": 1000}, "cache_prefer_strategy": 2,
                     "meta_indexer_config": {"max_key_count": 1000, "mutex_shard_num": 16, "batch_key_size": 16,
                         "meta_storage_backend_config": {"storage_type": "local", "storage_uri": ""}}}}}))
-        options = dict(common, **{"kvcm.registry_storage.uri": f"local://{root}/registry-{i}.json",
-                                  "kvcm.coordination.uri": f"file://{root}/coordination",
-                                  "kvcm.startup_config": startup, "kvcm.partition.target_file": target,
+        registry_uri = (f"redis://127.0.0.1:{ports[20]}?db=9&cluster_name=registry-{i}"
+                        if uri.startswith("redis://") else f"local://{root}/registry-{i}.json")
+        options = dict(common, **{"kvcm.registry_storage.uri": registry_uri,
+                                  "kvcm.coordination.uri": uri,
+                                  "kvcm.startup_config": startup,
                                   "kvcm.proxy.discovery_uri": discovery, "kvcm.service.rpc_port": rpc_port,
                                   "kvcm.service.http_port": http_port, "kvcm.service.admin_rpc_port": admin_rpc,
                                   "kvcm.service.admin_http_port": admin_http})
-        processes.append(start(binary, root / f"manager-{i}", options, stack))
-        if i == 1:
-            standby_config = dict(options)
+        manager_configs.append(options)
+    for i, standby_ports in enumerate(standbys):
+        options = dict(manager_configs[i])
+        for setting, port in zip(("rpc_port", "http_port", "admin_rpc_port", "admin_http_port"), standby_ports):
+            options["kvcm.service." + setting] = port
+        manager_configs.append(options)
+    # A missing discovery URI preserves normal election. An explicitly invalid one fails startup.
+    ordinary = dict(manager_configs[0])
+    ordinary.pop("kvcm.proxy.discovery_uri")
+    ordinary["kvcm.coordination.uri"] = f"file://{root}/ordinary-lock"
+    ordinary["kvcm.registry_storage.uri"] = f"local://{root}/ordinary-registry.json"
+    unpartitioned = start(binary, root / "ordinary", ordinary, stack)
+    eventually(lambda: http(backends[0][3], "checkHealth", {}).get("is_leader"), [unpartitioned])
+    unpartitioned.terminate()
+    assert unpartitioned.wait(timeout=45) == 0
+    for i, invalid in enumerate(("", "static://missing-port")):
+        directory = root / f"invalid-uri-{i}"
+        directory.mkdir()
+        bad_options = dict(manager_configs[0], **{"kvcm.proxy.discovery_uri": invalid})
+        args = [binary]
+        for k, v in bad_options.items():
+            args.extend(["-e", f"{k}={v}"])
+        failed = subprocess.run(args, cwd=directory, capture_output=True, timeout=10)
+        assert failed.returncode != 0, (invalid, failed.stdout)
+    masters = [start(binary, root / f"manager-{i}", options, stack) for i, options in enumerate(manager_configs[:2])]
+    master_ports = backends + standbys
+    def assign(i, count=2, status=200):
+        return http(master_ports[i][3], "setPartitionTarget", {"part_id": i % 2, "part_count": count}, status)
+    for master in backends:
+        eventually(lambda: code(http(master[3], "checkHealth", {})) == "OK", masters)
+        assert not http(master[3], "checkHealth", {}).get("is_leader")
+    for invalid in ({}, {"part_id": 0}, {"part_id": -1, "part_count": 2}, {"part_id": 2, "part_count": 2},
+                    {"part_id": 0, "part_count": 0}, {"part_id": 0.5, "part_count": 2},
+                    {"part_id": "0", "part_count": 2}, {"part_id": 0, "part_count": 2, "extra": 1}):
+        http(backends[0][3], "setPartitionTarget", invalid, 400)
+    # Elect both leaders while both proxies are offline. Replayed assignments are idempotent.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(assign, [0, 1, 0, 1, 0, 1]))
+    for master in backends:
+        eventually(lambda: http(master[3], "checkHealth", {}).get("is_leader"), masters)
+    http(backends[0][3], "setPartitionTarget", {"part_id": 1, "part_count": 2}, 409)
+    if uri.startswith("redis://"):
+        cli = str(Path(os.environ["KVCM_PROXY_TEST_REDIS_SERVER"]).with_name("redis-cli"))
+        def redis(*command):
+            return subprocess.check_output([cli, "-p", str(ports[20]), "-n", "9", "--raw", *command], text=True).strip()
+        key = "kvcm_test_kv:_TAIR_KVCM_PARTITION_COUNT/test"
+        assert redis("GET", key) == "2" and redis("TTL", key) == "-1"
+        for i in range(2):
+            assert redis("EXISTS", f"kvcm_test_lock:_TAIR_KVCM_LEADER_KEY/test/{i}") == "1"
+
+    processes = [start(binary, root / f"proxy-{i}", options, stack) for i, options in enumerate(proxy_configs)] + masters
 
     register = {"trace_id": "register", "instance_id": "alpha", "instance_group": "group", "block_size": 16,
                 "model_deployment": {"model_name": "test", "dtype": "FP16", "tp_size": 1, "dp_size": 1, "pp_size": 1},
@@ -164,6 +245,22 @@ def run(binary, root, stack):
     assert code(http(proxies[0][1], "registerInstance", conflict)) == "DUPLICATE_ENTITY"
     assert code(http(proxies[1][1], "getInstanceInfo", {"instance_id": "conflicting"})) == "OK"
     check_event_routing(proxies, backends, register)
+    # Local registries load their file at process startup. Redis-backed replicas read shared state on promotion.
+    for i in (2, 3):
+        master = start(binary, root / f"manager-{i}", manager_configs[i], stack)
+        masters.append(master)
+        processes.append(master)
+        eventually(lambda: code(http(master_ports[i][3], "checkHealth", {})) == "OK", processes)
+    assign(2, 3, 409)
+    assign(2, 1, 409)
+    assign(2)
+    assign(3)
+    for i, master in enumerate(standbys):
+        eventually(lambda: http(master[1], "getClusterInfo", {}).get("leader_endpoint", {}).get("meta_rpc_port")
+                   == backends[i][0], processes)
+    if uri.startswith("redis://"):
+        assert code(http(proxies[0][1], "registerInstance", dict(register, instance_id="after-standby"))) == "OK"
+
     sessions = {}
     for i in range(32):
         session = f"session-{i}"
@@ -184,11 +281,41 @@ def run(binary, root, stack):
         meta.GetInstanceInfoRequest(instance_id="alpha", trace_id="cross-proxy"), timeout=5, metadata=(("kvcm-route-version", "6"), ("kvcm-partition", "0")))
     assert stale.header.status.code == meta.SERVICE_NOT_READY and stale.header.request_id.startswith("cross-proxy_"), stale
     eventually(lambda: code(http(proxies[1][1], "getCacheLocationLen", dict(lookup, session_id=sessions[0]))) == "OK", processes)
-    for rpc_port, http_port, _ in proxies:
+    for rpc_port, http_port in proxies:
         reply = http(http_port, "getClusterInfo", {"trace_id": "discovery"})
         assert reply["header"]["request_id"].startswith("discovery_"), reply
         info = reply["leader_endpoint"]
         assert info["meta_http_port"] == http_port and info["meta_rpc_port"] == rpc_port, info
+        advertised = stack.enter_context(grpc.insecure_channel(f"{info['host']}:{rpc_port}"))
+        discovered = rpc.MetaServiceStub(advertised).GetClusterInfo(meta.GetClusterInfoRequest(), timeout=5)
+        assert discovered.header.status.code == meta.OK, discovered
+    assert not {"cluster", "version"}.intersection(control.ReplicaReport.DESCRIPTOR.fields_by_name)
+    def snapshots(i):
+        return sorted((root / f"proxy-{i}" / "logs" / f"proxy-routes-{proxies[i][0]}").glob("*.json"))
+    def latest(i):
+        files = snapshots(i)
+        return json.loads(files[-1].read_text()) if files else {}
+    def all_replicas(i):
+        return sum(len(p["replicas"]) for p in latest(i).get("partitions", [])) == 4
+    for i in range(2):
+        eventually(lambda: all_replicas(i), processes)
+    previous = [snapshots(i) for i in range(2)]
+    time.sleep(3)
+    assert previous == [snapshots(i) for i in range(2)], "renewals generated duplicate snapshots"
+    for i, (port, _) in enumerate(proxies):
+        channel = stack.enter_context(grpc.insecure_channel(f"127.0.0.1:{port}"))
+        control_rpc.ProxyControlServiceStub(channel).ReportReplica(control.ReplicaReport(
+            target=control.PartitionTarget(partition=0), process_id="bad-standby", sequence=1,
+            grpc_endpoint="127.0.0.1:1", partition_count=3), timeout=5)
+        assert code(http(proxies[i][1], "registerInstance", register)) == "SERVICE_NOT_READY"
+        assert code(http(proxies[i][1], "getCacheLocationLen", dict(lookup, session_id=sessions[0]))) == "SERVICE_NOT_READY"
+        eventually(lambda: latest(i).get("count_conflict"), processes)
+        assert latest(i)["partition_count"] == 2
+        assert any(r["process_id"] == "bad-standby" and r["partition_count"] == 3
+                   for p in latest(i)["partitions"] for r in p["replicas"])
+    for i in range(2):
+        eventually(lambda: code(http(proxies[i][1], "registerInstance", register)) == "OK", processes)
+    print("2 proxies and 4 masters: assignment, shared RPC, snapshots, conflicting standby and lease recovery passed", flush=True)
     started = http(proxies[0][1], "startWriteCache", dict(key, block_keys=[123], write_timeout_seconds=30))
     assert code(started) == "OK" and started["write_session_id"] and started["locations"], started
     processes[0].terminate()
@@ -201,6 +328,8 @@ def run(binary, root, stack):
     matched = http(proxies[1][1], "getCacheLocationLen", dict(key, query_type="QT_PREFIX_MATCH", block_keys=[123]))
     assert code(matched) == "OK" and int(matched["cache_location_len"]) == 1, matched
     # Partition failure cannot redirect to an unrelated healthy KVCM.
+    masters[2].terminate()
+    assert masters[2].wait(timeout=45) == 0
     processes[2].terminate()
     assert processes[2].wait(timeout=45) == 0
     eventually(lambda: code(http(proxies[1][1], "getInstanceInfo", key)) == "SERVICE_NOT_READY",
@@ -208,17 +337,36 @@ def run(binary, root, stack):
     assert code(http(proxies[1][1], "registerInstance", register)) == "SERVICE_NOT_READY"
     assert code(http(proxies[1][1], "getCacheLocationLen", dict(lookup, session_id=sessions[1]))) == "OK"
 
-    # A second replica gets the same target, registry and coordination namespace.
-    # Wait until it observes the original leader before triggering the election.
-    for setting, port in zip(("rpc_port", "http_port", "admin_rpc_port", "admin_http_port"), ports[14:]):
-        standby_config["kvcm.service." + setting] = port
-    standby = start(binary, root / "standby", standby_config, stack)
-    lookup = dict(lookup, session_id=sessions[1])
-    eventually(lambda: http(ports[15], "getClusterInfo", {"instance_id": "alpha"}).get("leader_endpoint", {}).get("meta_rpc_port")
-               == backends[1][0], [processes[1], processes[3], standby])
+    missing = {"first": 0, "last": 0, "state": "no_leader"}
+    eventually(lambda: missing in latest(1).get("unreported_ranges", []), [processes[1], masters[1], masters[3]])
+    original = next(p["leader"] for p in latest(1)["partitions"] if p["part_id"] == 1)
     processes[3].terminate()
     assert processes[3].wait(timeout=45) == 0
-    eventually(lambda: code(http(proxies[1][1], "getCacheLocationLen", lookup)) == "OK", [processes[1], standby])
+    eventually(lambda: code(http(proxies[1][1], "getCacheLocationLen", dict(lookup, session_id=sessions[1]))) == "OK",
+               [processes[1], masters[3]])
+    def new_leader():
+        return any(p["part_id"] == 1 and p["state"] == "ready" and p["leader"].endswith(f":{standbys[1][0]}")
+                   for p in latest(1).get("partitions", []))
+    eventually(new_leader, [processes[1], masters[3]])
+    if uri.startswith("redis://"):
+        assert code(http(proxies[1][1], "getCacheLocationLen",
+                         dict(lookup, instance_id="after-standby", session_id=sessions[1]))) == "OK"
+    assert any(original == p["leader"] for f in snapshots(1) for p in json.loads(f.read_text())["partitions"])
+    print("Missing column, cross-proxy write completion and same-column failover passed", flush=True)
+    for process in (processes[1], masters[3]):
+        process.terminate()
+        assert process.wait(timeout=45) == 0
+    # The stored count survives a complete restart of all active workers.
+    proxy = start(binary, root / "proxy-restart", proxy_configs[0], stack)
+    master = start(binary, root / "master-restart", manager_configs[0], stack)
+    eventually(lambda: code(http(backends[0][3], "checkHealth", {})) == "OK", [master, proxy])
+    assign(0, 3, 409)
+    assign(0, 1, 409)
+    assign(0)
+    eventually(lambda: code(http(proxies[0][1], "getCacheLocationLen", dict(lookup, session_id=sessions[0]))) == "OK",
+               [master, proxy])
+    assert code(http(proxies[0][1], "registerInstance", register)) == "SERVICE_NOT_READY"
+    print("Full worker restart retained the registered count", flush=True)
 
 
 if __name__ == "__main__":

@@ -161,8 +161,8 @@ ErrorCode CoordinationMemoryBackend::Unlock(const std::string &lock_key, const s
 }
 
 ErrorCode CoordinationMemoryBackend::GetLockHolder(const std::string &lock_key,
-                                                      std::string &out_current_value,
-                                                      int64_t &out_expire_time_ms) {
+                                                   std::string &out_current_value,
+                                                   int64_t &out_expire_time_ms) {
     if (!initialized_) {
         KVCM_LOG_ERROR("Memory lock backend not initialized");
         return EC_ERROR;
@@ -198,6 +198,14 @@ ErrorCode CoordinationMemoryBackend::GetLockHolder(const std::string &lock_key,
     out_current_value = it->second.value;
     out_expire_time_ms = it->second.GetExpireTimeMs();
     return EC_OK;
+}
+
+ErrorCode CoordinationMemoryBackend::CreateValue(const std::string &key, const std::string &value) {
+    if (!initialized_ || key.empty()) {
+        return EC_BADARGS;
+    }
+    std::lock_guard lock(mutex_);
+    return kv_store_.emplace(key, value).second ? EC_OK : EC_EXIST;
 }
 
 ErrorCode CoordinationMemoryBackend::SetValue(const std::string &key, const std::string &value) {

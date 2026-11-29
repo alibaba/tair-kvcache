@@ -15,14 +15,14 @@ message ReplicaReport {
     uint64 sequence = 3;
     string grpc_endpoint = 4;
     bool serving_leader = 5;
-    string cluster = 6;
-    uint32 version = 7;
+    reserved 6, 7;
+    reserved "cluster", "version";
     uint32 partition_count = 8;
 }
 
 message ReportAck {}
 
-// Bind on the internal registration listener. This service is independent of
+// Shares the proxy RPC listener with MetaService and is independent of
 // the public MetaService and of its legacy leader-discovery contract.
 service ProxyControlService {
     rpc ReportReplica(ReplicaReport) returns (ReportAck);

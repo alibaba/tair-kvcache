@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/loop_thread.h"
@@ -24,8 +27,7 @@ constexpr auto kReplicaLease = std::chrono::seconds(10);
 
 class ProxyControl final : public proto::proxy::ProxyControlService::Service {
 public:
-    ProxyControl(RoutingTable &routes, std::string cluster, uint64_t version, uint32_t columns)
-        : routes_(routes), cluster_(std::move(cluster)), version_(version), columns_(columns) {}
+    explicit ProxyControl(RoutingTable &routes) : routes_(routes) {}
 
     grpc::Status ReportReplica(grpc::ServerContext *context,
                                const proto::proxy::ReplicaReport *report,
@@ -34,32 +36,79 @@ public:
         if (context->IsCancelled() || context->deadline() <= std::chrono::system_clock::now()) {
             return {grpc::StatusCode::DEADLINE_EXCEEDED, "registration expired"};
         }
-        if (report->cluster() != cluster_ || report->version() != version_ || report->partition_count() != columns_) {
-            return {grpc::StatusCode::FAILED_PRECONDITION, "unexpected cluster or active route version"};
-        }
         if (report->process_id().empty() || report->grpc_endpoint().empty() || !report->sequence() ||
-            target.role_case() != proto::proxy::PartitionTarget::kPartition || target.partition() >= columns_) {
+            target.role_case() != proto::proxy::PartitionTarget::kPartition ||
+            target.partition() >= report->partition_count()) {
             return {grpc::StatusCode::INVALID_ARGUMENT, "invalid replica registration"};
         }
         const auto now = RoutingTable::Clock::now();
         routes_.Expire(now, kReplicaLease);
         if (!routes_.Report({target.partition(),
                              report->process_id(),
-                             report->version(),
+                             report->partition_count(),
                              report->sequence(),
                              report->grpc_endpoint(),
                              report->serving_leader()},
                             now)) {
             return {grpc::StatusCode::FAILED_PRECONDITION, "obsolete replica report"};
         }
+        if (routes_.HasCountConflict(now, kReplicaLease)) {
+            KVCM_INTERVAL_LOG_WARN(10, "conflicting partition counts reported to proxy");
+        }
         return grpc::Status::OK;
     }
 
 private:
     RoutingTable &routes_;
-    const std::string cluster_;
-    const uint64_t version_;
-    const uint32_t columns_;
+};
+
+// Runs only on the snapshot thread. Filenames sort by sampling time.
+class SnapshotRecorder {
+public:
+    SnapshotRecorder(RoutingTable &routes, int port)
+        : routes_(routes), directory_(std::filesystem::path("logs") / ("proxy-routes-" + std::to_string(port))) {}
+
+    void Sample() {
+        namespace fs = std::filesystem;
+        const auto snapshot = routes_.Snapshot(RoutingTable::Clock::now(), kReplicaLease);
+        if (snapshot == previous_) {
+            return;
+        }
+        const auto staging = directory_ / ".snapshot.tmp";
+        try {
+            fs::create_directories(directory_);
+            const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+            const auto name = std::to_string(micros) + "-" + std::to_string(getpid());
+            std::ofstream file(staging);
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            file << snapshot << '\n';
+            file.close();
+            fs::rename(staging, directory_ / (name + ".json"));
+            previous_ = snapshot;
+            std::vector<fs::path> files;
+            for (const auto &entry : fs::directory_iterator(directory_)) {
+                if (entry.path().extension() == ".json") {
+                    files.push_back(entry.path());
+                }
+            }
+            std::sort(files.begin(), files.end());
+            constexpr size_t retention = 5;
+            for (size_t i = retention; i < files.size(); ++i) {
+                fs::remove(files[i - retention]);
+            }
+        } catch (const std::exception &error) {
+            std::error_code ignored;
+            fs::remove(staging, ignored);
+            KVCM_LOG_WARN("cannot record proxy route snapshot: %s", error.what());
+        }
+    }
+
+private:
+    RoutingTable &routes_;
+    std::filesystem::path directory_;
+    std::string previous_;
 };
 } // namespace
 
@@ -75,7 +124,7 @@ struct ProxyWorker::Runtime {
     std::unique_ptr<MetaServiceHttp> http_meta;
     std::shared_ptr<LoopThread> body_budget_sampler;
     std::unique_ptr<grpc::Server> public_server;
-    std::unique_ptr<grpc::Server> control_server;
+    std::shared_ptr<LoopThread> snapshot_thread;
     bool http_started = false;
 };
 
@@ -85,15 +134,10 @@ ProxyWorker::~ProxyWorker() = default;
 bool ProxyWorker::Init(const ServerConfig &config) {
     auto &r = *runtime_;
     r.config = config;
-    if (!r.config.Check() || config.ProxyCluster().empty() || !config.ProxyRouteVersion() ||
-        config.ProxyControlAddress().empty() || config.GetServiceRpcPort() <= 0 || config.GetServiceRpcPort() > 65535 ||
+    if (!r.config.Check() || config.GetServiceRpcPort() <= 0 || config.GetServiceRpcPort() > 65535 ||
         config.GetServiceHttpPort() <= 0 || config.GetServiceHttpPort() > 65535 ||
         config.GetServiceRpcPort() == config.GetServiceHttpPort()) {
-        KVCM_LOG_ERROR("proxy requires cluster, route_version, control_address and distinct public RPC/HTTP ports");
-        return false;
-    }
-    if (!r.routes.Configure(config.ProxyRouteVersion(), config.PartitionCount())) {
-        KVCM_LOG_ERROR("proxy requires a positive partition_count");
+        KVCM_LOG_ERROR("proxy requires distinct public RPC/HTTP ports");
         return false;
     }
     proto::meta::MetaNodeEndpoint self;
@@ -104,14 +148,13 @@ bool ProxyWorker::Init(const ServerConfig &config) {
     if (!r.reporter) {
         return false;
     }
-    self.set_host(config.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config.GetAdvertisedHost());
+    self.set_host(NetUtil::GetLocalIp());
     self.set_meta_rpc_port(config.GetServiceRpcPort());
     self.set_meta_http_port(config.GetServiceHttpPort());
     self.set_node_id(self.host() + ":" + std::to_string(self.meta_rpc_port()));
     r.forwarder =
         std::make_shared<MetaForwarder>(r.routes, self, kReplicaLease, config.GetServiceWorkerQueueCapacity());
-    r.control = std::make_unique<ProxyControl>(
-        r.routes, config.ProxyCluster(), config.ProxyRouteVersion(), config.PartitionCount());
+    r.control = std::make_unique<ProxyControl>(r.routes);
     r.grpc_meta = std::make_unique<MetaServiceGRpc>(r.metrics, nullptr, nullptr, r.executor);
     r.grpc_meta->SetForwarder(r.forwarder);
     const auto configured_budget = config.GetHttpReportEventBodyBudgetBytes();
@@ -136,14 +179,6 @@ bool ProxyWorker::Start() {
                           r.config.GetServiceWorkerQueueCapacity())) {
         return false;
     }
-    grpc::ServerBuilder control;
-    control.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
-    control.AddListeningPort(r.config.ProxyControlAddress(), grpc::InsecureServerCredentials());
-    control.RegisterService(r.control.get());
-    r.control_server = control.BuildAndStart();
-    if (!r.control_server) {
-        return false;
-    }
     grpc::ServerBuilder builder;
     builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     ConfigureGrpcServer(builder,
@@ -154,6 +189,7 @@ bool ProxyWorker::Start() {
                         r.reporter);
     builder.AddListeningPort("0.0.0.0:" + std::to_string(r.config.GetServiceRpcPort()),
                              grpc::InsecureServerCredentials());
+    builder.RegisterService(r.control.get());
     builder.RegisterService(r.grpc_meta.get());
     if (!r.grpc_meta->PrepareCompletionQueue(builder, r.config.GetServiceGrpcCqThreadNum())) {
         return false;
@@ -165,7 +201,12 @@ bool ProxyWorker::Start() {
     r.grpc_meta->StartAccepting();
     const auto threads = r.config.GetServiceIoThreadNum();
     r.http_started = r.http_meta->StartListening(r.config.GetServiceHttpPort(), threads > 0 ? threads : 1);
-    return r.http_started;
+    if (!r.http_started) {
+        return false;
+    }
+    auto recorder = std::make_shared<SnapshotRecorder>(r.routes, r.config.GetServiceRpcPort());
+    r.snapshot_thread = LoopThread::CreateLoopThread([recorder] { recorder->Sample(); }, 2000000, "proxy-snapshot");
+    return r.snapshot_thread != nullptr;
 }
 
 void ProxyWorker::Stop() {
@@ -173,8 +214,8 @@ void ProxyWorker::Stop() {
     if (r.body_budget_sampler) {
         r.body_budget_sampler->Stop();
     }
-    if (r.control_server) {
-        r.control_server->Shutdown();
+    if (r.snapshot_thread) {
+        r.snapshot_thread->Stop();
     }
     r.grpc_meta->StopAccepting();
     r.executor->CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDiscardPending);

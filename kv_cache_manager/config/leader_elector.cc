@@ -28,6 +28,11 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
 
 LeaderElector::~LeaderElector() { Stop(); }
 
+bool LeaderElector::Start(const std::string &assigned_lock_key) {
+    lock_key_ = assigned_lock_key;
+    return Start();
+}
+
 bool LeaderElector::Start() {
     KVCM_LOG_INFO("start LeaderElector lock_key=[%s], lease_ms=[%ld], loop_interval_ms=[%ld]",
                   lock_key_.c_str(),
@@ -405,9 +410,7 @@ void LeaderElector::InvokeHandler(const HandlerFuncType &handler) {
         }
     } catch (const std::exception &e) {
         KVCM_LOG_ERROR("exception during state transition: %s", e.what());
-    } catch (...) {
-        KVCM_LOG_ERROR("unknown exception during state transition");
-    }
+    } catch (...) { KVCM_LOG_ERROR("unknown exception during state transition"); }
 }
 
 // ==================== 租约状态更新 ====================

@@ -27,6 +27,28 @@ TEST_F(CoordinationDirectoryTest, ConcurrentFirstStart) {
     }
 }
 
+TEST_F(CoordinationDirectoryTest, ConcurrentRegistrationDoesNotOverwriteWinner) {
+    const auto uri = "file://" + GetPrivateTestRuntimeDataPath() + "fixed-count";
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    const auto register_count = [&](const std::string &count) {
+        auto backend = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
+        ready.wait();
+        return backend ? backend->CreateValue("count", count) : EC_ERROR;
+    };
+    auto two = std::async(std::launch::async, register_count, "2");
+    auto three = std::async(std::launch::async, register_count, "3");
+    start.set_value();
+    const auto result = two.get();
+    ASSERT_TRUE(result == EC_EXIST || result == EC_OK);
+    EXPECT_EQ(result == EC_OK ? EC_EXIST : EC_OK, three.get());
+    auto reopened = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
+    ASSERT_NE(nullptr, reopened);
+    std::string value;
+    ASSERT_EQ(EC_OK, reopened->GetValue("count", value));
+    EXPECT_EQ(result == EC_OK ? "2" : "3", value);
+}
+
 CoordinationBackendTestConfig file_backend_config{
     .get_test_uri =
         [](CoordinationBackendTest *test_base) {
@@ -47,8 +69,6 @@ CoordinationBackendTestConfig file_backend_config{
             std::filesystem::remove_all(test_dir, ec);
         }};
 
-INSTANTIATE_TEST_SUITE_P(CoordinationBackendFileTest,
-                         CoordinationBackendTest,
-                         testing::Values(file_backend_config));
+INSTANTIATE_TEST_SUITE_P(CoordinationBackendFileTest, CoordinationBackendTest, testing::Values(file_backend_config));
 
 } // namespace kv_cache_manager

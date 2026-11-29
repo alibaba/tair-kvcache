@@ -8,6 +8,7 @@ py_test(
     tags = ["no-remote-exec"],
     deps = [
         "//kv_cache_manager/protocol/protobuf:meta_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:proxy_control_service_py_proto",
         "@pip_cpu//grpcio",
         "@pip_cpu//protobuf",
     ],

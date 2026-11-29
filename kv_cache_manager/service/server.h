@@ -3,9 +3,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 
+#include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/service/server_config.h"
 #include "kv_cache_manager/service/service_request_executor.h"
@@ -61,6 +63,7 @@ private:
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
+    ErrorCode SetPartitionTarget(uint32_t partition, uint32_t count);
 
     void OnBecomeLeader();
     void OnNoLongerLeader();
@@ -96,6 +99,9 @@ private:
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<PartitionReporter> partition_reporter_;
+    std::mutex partition_mutex_;
+    std::string partition_cluster_;
+    std::string report_endpoint_;
 
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<MetricsLifecycle> metrics_lifecycle_;

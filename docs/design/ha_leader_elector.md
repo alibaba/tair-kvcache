@@ -142,7 +142,7 @@ Server 启动时通过 `CreateLeaderElector()` 完成 HA 初始化：
 Server::Init()
   └─ CreateLeaderElector()
        ├─ 1. 解析 coordination_uri
-       ├─ 2. 确定 host（advertised_host > NetUtil::GetLocalIp()）
+       ├─ 2. 确定 host（NetUtil::GetLocalIp()）
        ├─ 3. 确定 node_id（配置指定 > 自动生成）
        ├─ 4. 创建 CoordinationBackend 并 Init
        ├─ 5. 创建 LeaderElector
@@ -289,7 +289,6 @@ message NodeEndpoint {
 | `kvcm.leader_elector.node_id` | 自动生成 | 节点标识。不指定则自动生成（格式：`{host}:{admin_http_port}_{随机串}`）。 |
 | `kvcm.leader_elector.lease_ms` | 10000 | 租约时间（毫秒）。 |
 | `kvcm.leader_elector.loop_interval_ms` | 100 | 选主循环间隔。建议 < lease_ms / 10。 |
-| `kvcm.service.advertised_host` | 空（自动检测） | 对外广告的主机地址。为空时使用 NetUtil::GetLocalIp()。 |
 
 ### 6.2 部署模式配置建议
 
@@ -315,7 +314,6 @@ kvcm.leader_elector.loop_interval_ms=100
 kvcm.coordination.uri=redis://your_auth_token@redis-host:6379/?db=2&timeout_ms=5000&retry_count=3&cluster_name=kvcm_app_0
 kvcm.leader_elector.lease_ms=10000
 kvcm.leader_elector.loop_interval_ms=100
-kvcm.service.advertised_host=10.0.0.1
 ```
 
 Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cluster_name>_kv:`。

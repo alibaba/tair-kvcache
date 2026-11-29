@@ -20,12 +20,7 @@ public:
     bool Parse(const std::string &config_file, const EnvironMap &environ);
     bool Check();
     const std::string &WorkerType() const { return worker_type_; }
-    const std::string &ProxyCluster() const { return proxy_cluster_; }
-    uint32_t PartitionCount() const { return partition_count_; }
-    uint32_t ProxyRouteVersion() const { return proxy_route_version_; }
-    const std::string &ProxyControlAddress() const { return proxy_control_address_; }
     const std::string &ProxyDiscoveryUri() const { return proxy_discovery_uri_; }
-    const std::string &PartitionTargetFile() const { return partition_target_file_; }
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
@@ -98,7 +93,6 @@ public:
     bool enable_prometheus() const { return enable_prometheus_; }
     const std::string &prometheus_prefix() const { return prometheus_prefix_; }
     const std::string &event_publishers_configs() { return event_publishers_configs_; }
-    const std::string &GetAdvertisedHost() const { return advertised_host_; }
     const std::string &GetCustomInfo() const { return custom_info_; }
     const std::string &GetRevisitIntervalBuckets() const { return revisit_interval_buckets_; }
 
@@ -121,12 +115,7 @@ private:
 private:
     std::string registry_storage_uri_;
     std::string worker_type_ = "kvcm";
-    std::string proxy_cluster_;
-    uint32_t partition_count_ = 0;
-    uint32_t proxy_route_version_ = 0;
-    std::string proxy_control_address_;
     std::string proxy_discovery_uri_;
-    std::string partition_target_file_;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
     int64_t leader_elector_lease_ms_ = 0;
@@ -186,7 +175,6 @@ private:
     bool enable_prometheus_ = true;
     std::string prometheus_prefix_ = "kvcm";
     std::string event_publishers_configs_;
-    std::string advertised_host_;
     std::string custom_info_;
     std::string revisit_interval_buckets_;
 

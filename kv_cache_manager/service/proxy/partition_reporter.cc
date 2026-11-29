@@ -2,10 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
-#include <fstream>
-#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
-#include <iterator>
 #include <unordered_map>
 
 #include "kv_cache_manager/common/logger.h"
@@ -15,49 +12,35 @@
 
 namespace kv_cache_manager {
 bool PartitionReporter::Accepts(const RouteKey &route) const {
+    const auto count = columns();
+    if (!count) {
+        return false;
+    }
     if (route.placement == Placement::RoleZero) {
-        return target_.partition() == 0;
+        return partition_ == 0;
     }
     if (route.placement != Placement::Hash) {
         return true;
     }
-    auto bucket = HashBucketPolicy().GetBucket(route.key, columns_);
-    return bucket && (*bucket == target_.partition() || (route.global_event && target_.partition() == 0));
+    auto bucket = HashBucketPolicy().GetBucket(route.key, count);
+    return bucket && (*bucket == partition_ || (route.global_event && partition_ == 0));
 }
 
-bool PartitionReporter::Init(const std::string &target_file,
-                             const std::string &discovery_uri,
-                             std::string cluster,
-                             uint32_t version,
-                             uint32_t columns) {
-    cluster_ = std::move(cluster);
-    version_ = version;
-    columns_ = columns;
-    std::ifstream stream(target_file);
-    if (!stream) {
-        KVCM_LOG_ERROR("cannot open partition target %s", target_file.c_str());
-        return false;
-    }
-    const std::string json{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-    auto status = google::protobuf::util::JsonStringToMessage(json, &target_);
-    if (!status.ok() || cluster_.empty() || !version_ ||
-        target_.role_case() != proto::proxy::PartitionTarget::kPartition || target_.partition() >= columns_) {
-        KVCM_LOG_ERROR("invalid partition target %s", target_file.c_str());
-        return false;
-    }
+bool PartitionReporter::Init(const std::string &discovery_uri) {
     discovery_ = ServiceDiscoveryFactory::CreateServiceDiscovery(discovery_uri);
     return discovery_ != nullptr;
 }
 
-void PartitionReporter::Start(std::string endpoint, std::function<bool()> serving) {
-    thread_ = std::thread([this, endpoint = std::move(endpoint), serving = std::move(serving)] {
+void PartitionReporter::Start(uint32_t partition,
+                              uint32_t columns,
+                              std::string endpoint,
+                              std::function<bool()> serving) {
+    thread_ = std::thread([this, partition, columns, endpoint = std::move(endpoint), serving = std::move(serving)] {
         using Stub = proto::proxy::ProxyControlService::Stub;
         std::unordered_map<std::string, std::shared_ptr<Stub>> stubs;
         proto::proxy::ReplicaReport report;
-        *report.mutable_target() = target_;
-        report.set_cluster(cluster_);
-        report.set_version(version_);
-        report.set_partition_count(columns_);
+        report.mutable_target()->set_partition(partition);
+        report.set_partition_count(columns);
         report.set_process_id(StringUtil::GenerateRandomString(32));
         report.set_grpc_endpoint(endpoint);
         for (;;) {
@@ -108,6 +91,8 @@ void PartitionReporter::Start(std::string endpoint, std::function<bool()> servin
             }
         }
     });
+    partition_ = partition;
+    columns_.store(columns, std::memory_order_release);
 }
 
 void PartitionReporter::Stop() {

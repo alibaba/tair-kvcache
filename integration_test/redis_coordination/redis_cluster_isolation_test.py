@@ -103,7 +103,6 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
                     "kvcm.leader_elector.node_id": f"{cluster}_node_{node_idx}",
                     "kvcm.leader_elector.lease_ms": 5000,
                     "kvcm.leader_elector.loop_interval_ms": 100,
-                    "kvcm.service.advertised_host": "127.0.0.1",
                     "kvcm.service.custom_info": f"{cluster}-worker-{node_idx}",
                     "kvcm.startup_config": self._shell_arg(self._startup_configs[cluster]),
                 })

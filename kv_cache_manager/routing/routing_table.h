@@ -15,6 +15,7 @@ namespace kv_cache_manager {
 
 using BucketId = uint32_t;
 using PartitionId = uint32_t;
+inline constexpr uint64_t kRouteProtocolVersion = 1;
 
 // A placement key contains only request data that selects a destination.
 enum class Placement {
@@ -47,7 +48,7 @@ public:
 struct ReplicaReport {
     PartitionId partition = 0;
     std::string process_id; // unique for the lifetime of a running replica
-    uint64_t version = 0;
+    uint32_t partition_count = 0;
     uint64_t sequence = 0;
     std::string endpoint;
     bool serving_leader = false;
@@ -64,9 +65,10 @@ public:
     using Clock = std::chrono::steady_clock;
     explicit RoutingTable(std::shared_ptr<const BucketPolicy> policy);
 
-    bool Configure(uint64_t version, uint32_t columns);
     bool Report(ReplicaReport report, Clock::time_point now);
     std::vector<Route> Resolve(const RouteKey &key, Clock::time_point now, Clock::duration lease) const;
+    bool HasCountConflict(Clock::time_point now, Clock::duration lease) const;
+    std::string Snapshot(Clock::time_point now, Clock::duration lease) const;
     void Expire(Clock::time_point now, Clock::duration lease);
 
 private:
@@ -77,7 +79,8 @@ private:
     };
     std::shared_ptr<const BucketPolicy> policy_;
     mutable std::shared_mutex mutex_;
-    uint64_t version_ = 0;
+    // Latest receipt among reports that disagree with the pinned count.
+    std::optional<Clock::time_point> last_conflicting_report_;
     uint32_t columns_ = 0;
     std::unordered_map<PartitionId, std::unordered_map<std::string, Entry>> replicas_;
 };

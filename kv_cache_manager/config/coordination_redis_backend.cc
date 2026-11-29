@@ -134,8 +134,11 @@ ErrorCode CoordinationRedisBackend::Init(const StandardUri &standard_uri) noexce
 
     KVCM_LOG_INFO("Redis coordination backend initialized, cluster_name[%s], lock_prefix[%s], kv_prefix[%s], "
                   "client pool min[%d], max[%d]",
-                  cluster_name.c_str(), lock_key_prefix_.c_str(), kv_key_prefix_.c_str(),
-                  client_min_pool_size, client_max_pool_size);
+                  cluster_name.c_str(),
+                  lock_key_prefix_.c_str(),
+                  kv_key_prefix_.c_str(),
+                  client_min_pool_size,
+                  client_max_pool_size);
     return EC_OK;
 }
 
@@ -364,6 +367,25 @@ ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,
 }
 
 std::string CoordinationRedisBackend::GetRedisKVKey(const std::string &key) const { return kv_key_prefix_ + key; }
+
+ErrorCode CoordinationRedisBackend::CreateValue(const std::string &key, const std::string &value) {
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    std::string created;
+    auto ec = handle->Eval("return redis.call('SETNX', KEYS[1], ARGV[1])", {GetRedisKVKey(key)}, {value}, created);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    if (created == "0") {
+        return EC_EXIST;
+    }
+    return created == "1" ? EC_OK : EC_ERROR;
+}
 
 ErrorCode CoordinationRedisBackend::SetValue(const std::string &key, const std::string &value) {
     if (!initialized_.load(std::memory_order_acquire)) {

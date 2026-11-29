@@ -17,62 +17,53 @@ Bucket 的输入只有业务路由键。默认策略按 `Hash64(key, seed=0) % p
 | 独立 PACE allocate | `RouteKey::PaceAllocate()` 从有唯一就绪 Leader 的列中随机选一列。供独立 allocate 入口使用；普通 KVCache 写入仍按 session 选列 |
 | 其他元数据操作 | GetInstanceInfo 去 role 0，实例级 TrimCache 广播，GetClusterInfo 由 Proxy 返回自身公共地址 |
 
-广播先检查公共配置中的全部列。某列缺少唯一就绪 Leader 时返回 SERVICE_NOT_READY。子请求发出后若部分失败，调用方收到失败，已成功创建的实例会保留；可对相同配置重试。各列返回的存储配置按 `global_unique_name` 合并，同名配置或组的 `extra_info` 冲突会报错。
+广播先检查固定列数范围内的全部列。某列缺少唯一就绪 Leader 时返回 SERVICE_NOT_READY。子请求发出后若部分失败，调用方收到失败，已成功创建的实例会保留；可对相同配置重试。各列返回的存储配置按 `global_unique_name` 合并，同名配置或组的 `extra_info` 冲突会报错。
 
 ## 管控如何指定列号
 
-每个 KVCM 的角色目标只有一个字段，例如 `{"partition": 1}`。同一列的所有 Replica 收到相同目标。集群名、版本和总列数是 Proxy 与 KVCM 一致使用的公共部署配置。管控无需计算或下发 bucket owner 表。
+配置了 `kvcm.proxy.discovery_uri` 的 Master 启动后等待分配。管控向每台 Master 的 Admin HTTP 端口发送 `POST /api/setPartitionTarget`，例如 `{"part_id":1,"part_count":2}`。同一配置可重试，不同配置返回 HTTP 409。未配置发现 URI 的 Master 仍直接选主。
 
-| 信息 | 来源 | 使用方 |
-| --- | --- | --- |
-| 当前列号 | 每个 KVCM 的角色目标 | KVCM 校验列号、隔离选主键、向所有 Proxy 上报 |
-| cluster、route_version、partition_count | 公共部署配置 | Proxy 预先知道完整列集合；集群、版本或列数不一致的上报被拒绝 |
-| Replica 的地址、就绪状态、心跳序号 | 各 KVCM 主动上报 | Proxy 为每列挑选唯一有效 Leader。每轮结束后等待 2 秒，注册 RPC 截止时间 1 秒，租约 10 秒 |
-| 业务键的归属 | Proxy 和后端执行同一哈希规则 | 后端校验转发的版本、目标列与业务键。调整列数会改变映射，需要数据交接、写会话排空并切换版本 |
+- 首次分配在共享协调存储原子登记列数。已有集群升级前，须核实原列数，用该值初始化协调记录 `_TAIR_KVCM_PARTITION_COUNT/<cluster_name>`。使用 Redis 时，物理键为 `kvcm_<cluster_name>_kv:_TAIR_KVCM_PARTITION_COUNT/<cluster_name>`，值为十进制列数，无过期时间。
+- Master 从协调 URI 读取 `cluster_name`，按 `_TAIR_KVCM_LEADER_KEY/<cluster_name>/<part_id>` 选主。Proxy 离线时仍可完成选主，Master 在恢复完成后上报 Leader 就绪。
+- 每个主备副本向所有 Proxy 上报列号、总列数、进程标识、地址和就绪状态。上报周期约 2 秒，RPC 截止时间 1 秒，租约 10 秒。Proxy 固定已采用的列数；租约内任一副本上报不同列数时，哈希和广播返回 `SERVICE_NOT_READY`。
+- 后端继续校验转发请求携带的路由协议版本、目标列和业务键。协议版本由代码提供。
+
+**已有分区集群升级。** 先登记原列数，再把副本发现地址指向新 Proxy 的 RPC 端口。新 Master 省略了旧 Proxy 校验的两个字段，切换 Master 前需将流量移到已收到各列上报的新 Proxy。混用新 Proxy 和旧 Master 还要求旧 Master 配置的转发协议版本等于新代码的 `kRouteProtocolVersion`（当前为 1）；其他版本需协调切换。
 
 ## 配置与部署
-
-公共配置示例，两个 Worker 均需配置。
-
-```ini
-kvcm.proxy.cluster=example
-kvcm.proxy.route_version=2
-kvcm.proxy.partition_count=2
-```
 
 Proxy 进程：
 
 ```ini
 kvcm.service.worker_type=proxy
-kvcm.service.advertised_host=127.0.0.1
 kvcm.service.rpc_port=9100
 kvcm.service.http_port=9101
-kvcm.proxy.control_address=127.0.0.1:9102
 ```
 
 KVCM 进程：
 
 ```ini
 kvcm.service.worker_type=kvcm
-kvcm.service.advertised_host=127.0.0.1
 kvcm.service.rpc_port=9200
 kvcm.service.http_port=9201
 kvcm.service.admin_rpc_port=9202
 kvcm.service.admin_http_port=9203
-kvcm.partition.target_file=/path/to/partition-1.json
-kvcm.proxy.discovery_uri=static://127.0.0.1:9102
+kvcm.coordination.uri=file:///shared/kvcm-coordination?cluster_name=example
+kvcm.proxy.discovery_uri=static://127.0.0.1:9100
 ```
 
-以上地址用于单机联调。部署侧发布 Proxy 的公共端点，KVCM 通过受信任网络发现所有 Proxy 的内部注册端点。每列的 Registry、索引、GC 与配额需要按部署隔离，同一列的 Replica 则需共享协调后端及可恢复的元数据。
+以上地址用于单机联调。Proxy 在同一个 RPC 端口接收客户端请求和副本上报。两个 Worker 均自动选取本机 IP。每列的 Registry、索引、GC 与配额需要按部署隔离，同一列的 Replica 则需共享协调后端及可恢复的元数据。
+
+每台 Proxy 每 2 秒采样本机路由表，将首次采样及后续变化写到 `logs/proxy-routes-<rpc_port>/`，保留最近 5 份 JSON。文件包含当时有效的副本、就绪 Leader、列数冲突以及没有副本上报的列号范围。租约续期本身不会生成文件。
 
 ## 代码入口
 
 | 模块 | 职责 |
 | --- | --- |
-| `service/worker.h`、`service/proxy_worker.cc` | 装配两种 Worker，建立公共协议入口与内部注册监听 |
+| `service/worker.h`、`service/proxy_worker.cc` | 装配两种 Worker，注册客户端服务和副本上报服务 |
 | `service/proxy/meta_route.h`、`meta_route.cc` | 从具体请求提取操作与业务键，HTTP 与 gRPC 共用 |
-| `routing/routing_table.h` | 解析哈希、全列广播、role 0 或随机单选；从版本与租约快照取得目标 |
+| `routing/routing_table.h` | 解析哈希、全列广播、role 0 或随机单选；按固定列数和有效租约取得目标 |
 | `service/proxy/meta_forwarder.cc` | 异步转发、等待广播子请求、聚合响应，处理 role 0 与属列之间的生命周期操作 |
-| `service/proxy/partition_reporter.cc` | 读取列号、上报就绪状态并校验请求归属 |
+| `service/proxy/partition_reporter.cc` | 使用管控分配的列号、上报就绪状态并校验请求归属 |
 
 切换 Proxy 后，Client 用相同的业务键和写会话 ID 可以继续向原 Leader 提交。KVCM 进程失效后，未提交的写会话可能丢失；Proxy 不自动重放结果未知的写入。
