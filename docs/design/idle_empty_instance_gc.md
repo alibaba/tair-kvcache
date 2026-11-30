@@ -8,7 +8,16 @@ Instance Group 可以设置静默超时。只有 **同一个 `instance_id` 在�
 
 ## 1. 空闲时的实例流量
 
-RTP-LLM 的 KVCM publisher 在没有推理请求时仍可发送 `EVENT_HEARTBEAT`。客户端初次发现 Leader 或刷新地址时也可以发送带实例 ID 的 `GetClusterInfo`。这些请求只刷新所携带 ID 的活跃时间。一个部署注册多个 ID 时，各 ID 独立计时。空 ID 的 `GetClusterInfo` 只查询集群信息。 [ReportEvent 实现](../../kv_cache_manager/manager/cache_manager.cc) · [Leader 发现](ha_leader_elector.md)
+以下是各推理引擎接入 KVCM 后的行为。表中的空闲指实例已注册、没有推理请求，且已有的缓存读写已排空。KVCM 按实际收到的 Meta 请求刷新对应 `instance_id` 的活跃时间。一个部署注册多个 ID 时，各 ID 独立计时。
+
+| KVCM 接入方式 | 注册时机 | 空闲时的请求 |
+| --- | --- | --- |
+| RTP-LLM publisher | 直连接入时，先用带实例 ID 的 `GetClusterInfo` 发现 Leader，再注册实例和节点。 | publisher 就绪后默认每秒通过 `ReportEvent` 发送带实例 ID 的 `EVENT_HEARTBEAT`。重新发现 Leader 时还会发送 `GetClusterInfo`。 [ReportEvent 实现](../../kv_cache_manager/manager/cache_manager.cc) |
+| vLLM `TairKvCacheConnector` | scheduler 和 worker 初始化时注册。 | 查询和写会话由推理或保存任务触发。默认没有周期心跳或 Leader 探测。 [vLLM connector](../../kv_cache_manager/py_connector/vllm/v1_connector.py) |
+| SGLang `HiCacheKVCM` | 第一次存储操作时注册。 | 预取和写回线程按队列处理任务。默认没有周期心跳或 Leader 探测。 [SGLang connector](../../kv_cache_manager/py_connector/sglang/connector.py) |
+| TensorRT-LLM KVCM 示例 | worker 注册 KV cache buffer 时注册实例。 | 复用同一个 Python client，默认没有周期心跳或 Leader 探测。 [TensorRT-LLM connector](../../kv_cache_manager/py_connector/trtllm/connector.py) |
+
+**Python connector 的 Leader 探测。** `auto_discover_leader` 默认关闭。显式开启后，共享 client 初始化时发一次 HTTP `GetClusterInfo`，之后按 `discovery_refresh_interval_seconds` 周期发送，默认间隔 30 秒。请求带配置中的 `instance_id`，KVCM 收到后为已注册的对应 ID 续期。单独配置服务地址发现时，传输失败触发地址刷新。gRPC 传输保活只作用于连接，空 ID 的 `GetClusterInfo` 只查询集群信息。 [Python Manager client](../../kv_cache_manager/py_connector/common/manager_client.py) · [gRPC client](../../kv_cache_manager/client/src/internal/stub/grpc_stub.cc) · [Leader 发现](ha_leader_elector.md)
 
 ## 2. 组配置与静默窗口
 
@@ -78,7 +87,7 @@ flowchart LR
 
 ## 5. 实现范围与锁粒度
 
-- **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。HTTP 和 gRPC 在既有请求入口挂接实例状态，沿用现有执行器。单进程的请求入口保留运行时实例引用，以覆盖策略启用前就已入队的请求。已观测的实例才更新活跃时间。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。
+- **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。HTTP 和 gRPC 在既有请求入口挂接实例状态，沿用现有执行器。单进程的请求入口保留运行时实例引用，以覆盖策略启用前就已入队的请求。已观测的实例才更新活跃时间。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../kv_cache_manager/manager/cache_manager_idle_reclaim.cc)
 - **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。写会话、迁移和 EventReport 优先用现有状态或引用确认在途，自动候选遇忙跳过。
 - **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。分页扫描、`SyncAll`、退役和重试在这些锁之外执行。注册表的删除标记和收尾复用已有 Registry 写锁及其 I/O 超时。 [手工删除](../../kv_cache_manager/manager/cache_manager.cc) · [注册表写入](../../kv_cache_manager/config/registry_manager.cc) · [现有生命周期锁](../../kv_cache_manager/metrics/metrics_lifecycle.h)
 
@@ -94,5 +103,12 @@ flowchart LR
 | 竞争与锁粒度 | 在排队、探测结束和提交前分别注入注册、写入或 `ReportEvent`，验证访问先获得准入时保留，提交先获得准入时旧代际无法再写入。阻塞 A 的扫描、写屏障及引用排空，同时执行 B 的读写，检查 B 能继续完成请求。 |
 | 重启与重试 | 注入删除标记结果不明、元数据退役失败和注册表收尾失败。验证进程内重试及重启接续，存活实例重新计时，同 ID 在收尾后可以注册。 |
 | RTP-LLM 灰度 | 用实际镜像按 ID 检查 `ReportEvent`、`GetClusterInfo` 和注册访问，覆盖纯远端缓存和 HBM 与远端缓存同时启用。要保留的在线 ID 在零推理跨过一个超时窗口后仍能续期。停进程并确认 key 清零后，等待自动回收并验证同 ID 重注册。 |
+| Python connector 灰度 | 对比默认配置和启用 Leader 探测时的空闲流量。有周期实例请求的 ID 跨过一个超时窗口仍可续期。默认配置下的空实例可以静默到期。回收后检查下一笔缓存请求和推理的表现。 |
 
-单测可复用 `CacheManagerTest` 中的 owner drain、Redis 残留和收尾失败用例。灰度在本 PR 支持的单进程部署进行，先核对实际访问和候选，再为验证过的组配置非零超时。如果同一组有应保留的在线 ID 缺少续期源，组继续使用 `0`，直到这些实例有可观测的保活。 [CacheManager 测试](../../kv_cache_manager/manager/test/cache_manager_test.cc) · [访问日志配置](../configuration.md)
+单测可复用 `CacheManagerTest` 中的 owner drain、Redis 残留和收尾失败用例。 [CacheManager 测试](../../kv_cache_manager/manager/test/cache_manager_test.cc)
+
+### 6.1 灰度注意事项
+
+**在线的空实例也可能回收。** 组启用回收后，vLLM、SGLang 等进程即使仍在运行，若对应 ID 在完整窗口内没有实例请求，且零 key、无在途操作，仍可按同一规则回收。对需要在空闲时保留注册的部署，按 ID 核对实际收到的请求间隔，设置超时时给请求耗时和短时失败留出余量。 [访问日志配置](../configuration.md)
+
+**回收后恢复流量。** 缓存请求可能返回 `INSTANCE_NOT_EXIST`。此时 `GetClusterInfo` 仍可返回集群信息，恢复注册需要再次调用 `RegisterInstance`。现有 vLLM 默认异步查缓存遇到该状态会重查，可能持续推迟推理调度。SGLang 会把存储操作降级为 miss 或失败。为允许回收在线空实例的部署启用策略前，验证实际 connector 的恢复行为。 [vLLM 异步查询](../../kv_cache_manager/py_connector/vllm/location_query_manager.py) · [SGLang connector](../../kv_cache_manager/py_connector/sglang/connector.py)
