@@ -62,6 +62,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(2, config.GetServiceIoThreadNum());
         ASSERT_EQ(16, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(134217728u, config.GetServiceGrpcMemoryQuotaBytes());
+        ASSERT_EQ("127.0.0.9", config.GetAdvertisedHost());
         ASSERT_TRUE(config.IsEnableDebugService());
     }
     // from environ
@@ -103,6 +104,30 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_TRUE(config.IsEnableDebugService());
         ASSERT_EQ(3, config.GetLogLevel());
     }
+}
+
+TEST_F(ServerConfigTest, AdvertisedHostPreservesConfigurationAndEnvironmentOverrides) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
+
+    const auto config_file = GetPrivateTestDataPath() + "server_config_simple.conf";
+    ASSERT_TRUE(config.Parse(config_file, {{"kvcm.service.advertised_host", "127.0.0.2"}}));
+    EXPECT_EQ("127.0.0.2", config.GetAdvertisedHost());
+
+    {
+        ScopedEnv env("kvcm_service_advertised_host", "127.0.0.3");
+        ASSERT_TRUE(config.Parse(config_file, {}));
+        EXPECT_EQ("127.0.0.3", config.GetAdvertisedHost());
+        ScopedEnv dotted_env("kvcm.service.advertised_host", "127.0.0.4");
+        ASSERT_TRUE(config.Parse(config_file, {}));
+        EXPECT_EQ("127.0.0.4", config.GetAdvertisedHost());
+    }
+
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
+    ASSERT_TRUE(config.Parse(config_file, {{"kvcm.service.advertised_host", ""}}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
 }
 
 TEST_F(ServerConfigTest, AccessLogPayloadModeDefaultsToMetadata) {

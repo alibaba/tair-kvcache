@@ -93,6 +93,7 @@ public:
     bool enable_prometheus() const { return enable_prometheus_; }
     const std::string &prometheus_prefix() const { return prometheus_prefix_; }
     const std::string &event_publishers_configs() { return event_publishers_configs_; }
+    const std::string &GetAdvertisedHost() const { return advertised_host_; }
     const std::string &GetCustomInfo() const { return custom_info_; }
     const std::string &GetRevisitIntervalBuckets() const { return revisit_interval_buckets_; }
 
@@ -175,6 +176,7 @@ private:
     bool enable_prometheus_ = true;
     std::string prometheus_prefix_ = "kvcm";
     std::string event_publishers_configs_;
+    std::string advertised_host_;
     std::string custom_info_;
     std::string revisit_interval_buckets_;
 

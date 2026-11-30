@@ -353,6 +353,8 @@ def run(binary, fault_binary, root, stack):
     proxy_configs = [dict(common, **{"kvcm.service.worker_type": "proxy",
                                      "kvcm.service.rpc_port": rpc_port, "kvcm.service.http_port": http_port})
                      for rpc_port, http_port in proxies]
+    # Exercise explicit advertisement and automatic address detection together.
+    proxy_configs[0]["kvcm.service.advertised_host"] = "127.0.0.1"
     discovery = "static://" + ",".join(f"127.0.0.1:{p[0]}" for p in proxies)
     manager_configs = []
     for i, (rpc_port, http_port, admin_rpc, admin_http) in enumerate(backends):
@@ -377,6 +379,8 @@ def run(binary, fault_binary, root, stack):
                                   "kvcm.proxy.discovery_uri": discovery, "kvcm.service.rpc_port": rpc_port,
                                   "kvcm.service.http_port": http_port, "kvcm.service.admin_rpc_port": admin_rpc,
                                   "kvcm.service.admin_http_port": admin_http})
+        if i == 0:
+            options["kvcm.service.advertised_host"] = "127.0.0.1"
         manager_configs.append(options)
     for i, standby_ports in enumerate(standbys):
         options = dict(manager_configs[i])
@@ -390,6 +394,7 @@ def run(binary, fault_binary, root, stack):
     ordinary["kvcm.registry_storage.uri"] = f"local://{root}/ordinary-registry.json"
     unpartitioned = start(binary, root / "ordinary", ordinary, stack)
     eventually(lambda: http(backends[0][3], "checkHealth", {}).get("is_leader"), [unpartitioned])
+    assert http(backends[0][1], "getClusterInfo", {})["leader_endpoint"]["host"] == "127.0.0.1"
     unpartitioned.terminate()
     assert unpartitioned.wait(timeout=45) == 0
     for i, invalid in enumerate(("", "static://missing-port")):
@@ -458,6 +463,8 @@ def run(binary, fault_binary, root, stack):
     for i, master in enumerate(standbys):
         eventually(lambda: http(master[1], "getClusterInfo", {}).get("leader_endpoint", {}).get("meta_rpc_port")
                    == backends[i][0], processes)
+    for ports in (backends[0], standbys[0]):
+        assert http(ports[1], "getClusterInfo", {})["leader_endpoint"]["host"] == "127.0.0.1"
     if uri.startswith("redis://"):
         assert code(http(proxies[0][1], "registerInstance", dict(register, instance_id="after-standby"))) == "OK"
 
@@ -481,14 +488,16 @@ def run(binary, fault_binary, root, stack):
         meta.GetInstanceInfoRequest(instance_id="alpha", trace_id="cross-proxy"), timeout=5, metadata=(("kvcm-route-version", "6"), ("kvcm-partition", "0")))
     assert stale.header.status.code == meta.SERVICE_NOT_READY and stale.header.request_id.startswith("cross-proxy_"), stale
     eventually(lambda: code(http(proxies[1][1], "getCacheLocationLen", dict(lookup, session_id=sessions[0]))) == "OK", processes)
-    for rpc_port, http_port in proxies:
+    for i, (rpc_port, http_port) in enumerate(proxies):
         reply = http(http_port, "getClusterInfo", {"trace_id": "discovery"})
         assert reply["header"]["request_id"].startswith("discovery_"), reply
         info = reply["leader_endpoint"]
         assert info["meta_http_port"] == http_port and info["meta_rpc_port"] == rpc_port, info
+        assert info["host"] and (i != 0 or info["host"] == "127.0.0.1"), info
         advertised = stack.enter_context(grpc.insecure_channel(f"{info['host']}:{rpc_port}"))
         discovered = rpc.MetaServiceStub(advertised).GetClusterInfo(meta.GetClusterInfoRequest(), timeout=5)
         assert discovered.header.status.code == meta.OK, discovered
+        assert discovered.leader_endpoint.host == info["host"], discovered
     assert not {"cluster", "version"}.intersection(control.ReplicaReport.DESCRIPTOR.fields_by_name)
     def snapshots(i):
         return sorted((root / f"proxy-{i}" / "logs" / f"proxy-routes-{proxies[i][0]}").glob("*.json"))
@@ -499,6 +508,9 @@ def run(binary, fault_binary, root, stack):
         return sum(len(p["replicas"]) for p in latest(i).get("partitions", [])) == 4
     for i in range(2):
         eventually(lambda: all_replicas(i), processes)
+        endpoints = {r["endpoint"] for p in latest(i)["partitions"] for r in p["replicas"]}
+        assert {f"127.0.0.1:{master_ports[j][0]}" for j in (0, 2)} <= endpoints, endpoints
+    print("Advertised host honored by ordinary KVCM, partition replicas and Proxy HTTP/gRPC discovery", flush=True)
     previous = [snapshots(i) for i in range(2)]
     time.sleep(3)
     assert previous == [snapshots(i) for i in range(2)], "renewals generated duplicate snapshots"

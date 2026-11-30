@@ -383,6 +383,11 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->event_publishers_configs_ = value;
          return true;
      }},
+    {"kvcm.service.advertised_host",
+     [](const std::string &value, ServerConfig *config) {
+         config->advertised_host_ = value;
+         return true;
+     }},
     {"kvcm.service.custom_info",
      [](const std::string &value, ServerConfig *config) {
          config->custom_info_ = value;
@@ -472,6 +477,7 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 void ServerConfig::UpdateDefaultConfig() {
     worker_type_ = "kvcm";
     proxy_discovery_uri_.clear();
+    advertised_host_.clear();
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;

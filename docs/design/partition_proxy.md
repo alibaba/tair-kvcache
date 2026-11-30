@@ -58,7 +58,11 @@ kvcm.coordination.uri=file:///shared/kvcm-coordination?cluster_name=example
 kvcm.proxy.discovery_uri=static://127.0.0.1:9100
 ```
 
-以上地址用于单机联调。Proxy 在同一个 RPC 端口接收客户端请求和副本上报。两个 Worker 均自动选取本机 IP。每列的 Registry、索引、GC 与配额需要按部署隔离，同一列的 Replica 则需共享协调后端及可恢复的元数据。
+以上地址用于单机联调。Proxy 在同一个 RPC 端口接收客户端请求和副本上报。两个 Worker 均支持 `kvcm.service.advertised_host`：非空时使用指定的对外地址，未配置或为空时自动选取本机 IP。该配置用于 KVCM 的节点发现、向 Proxy 上报的 RPC 地址，以及 Proxy 的 `GetClusterInfo` 返回地址；不改变监听地址和端口。多网卡或 NAT 部署应配置调用方可达的地址。
+
+云上通过负载均衡向客户端暴露服务时，客户端访问的地址可能与服务进程探测到的本机 IP 不同。对外提供服务的普通 KVCM 或 Proxy 应将 `kvcm.service.advertised_host` 配置为客户端访问的负载均衡地址，避免发现接口返回客户端不可达的本机 IP。分区 KVCM 会使用该配置向 Proxy 上报转发地址，因此其地址需要能定向访问对应副本。
+
+每列的 Registry、索引、GC 与配额需要按部署隔离，同一列的 Replica 则需共享协调后端及可恢复的元数据。
 
 每台 Proxy 每 2 秒采样本机路由表，将首次采样及后续变化写到 `logs/proxy-routes-<rpc_port>/`，保留最近 5 份 JSON。文件包含当时有效的副本、就绪 Leader、列数冲突以及没有副本上报的列号范围。租约续期本身不会生成文件。
 

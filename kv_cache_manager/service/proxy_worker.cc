@@ -149,7 +149,7 @@ bool ProxyWorker::Init(const ServerConfig &config) {
     if (!r.reporter) {
         return false;
     }
-    self.set_host(NetUtil::GetLocalIp());
+    self.set_host(config.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config.GetAdvertisedHost());
     self.set_meta_rpc_port(config.GetServiceRpcPort());
     self.set_meta_http_port(config.GetServiceHttpPort());
     self.set_node_id(self.host() + ":" + std::to_string(self.meta_rpc_port()));

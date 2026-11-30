@@ -589,7 +589,7 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
 bool Server::CreateLeaderElector() {
     auto coordination_uri = config_.GetCoordinationUri();
     std::string node_id = config_.GetLeaderElectorNodeId();
-    const auto host = NetUtil::GetLocalIp();
+    const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
