@@ -250,7 +250,9 @@ QueryExecutor 和指标等 Manager 配置在生产启动阶段完成；IndexerMa
 Searcher 构造异常后，下一次尝试可复用同一 Registry 注册对象、配置和有效直方图边界下已初始化的 Indexer，补建 Searcher。
 Registry 增量恢复保留已加载的 active/pending 对象身份，Cleanup 后重载或删除再注册仍会生成新身份。
 两个 Manager 的 Cleanup 在上层排空后调用；IndexerManager 另有内部生命周期栅栏。Indexer Init 完成后即可服务，Redis 全量回填仍异步执行。
-删除 Instance 时，Registry 先持久化删除意图并使该 ID 对普通请求不可见；CacheManager 排空 Searcher 持有者，沿原有 TrimCache/Executor 链路删除缓存数据。全量 Trim 后排空 Indexer 持有者并复扫残留，必要时继续 Trim；确认无残留后同步异步写入、删除独立的持久化 metadata 记录（计数、用量），随后释放后端资源并清除删除意图。失败时保留删除意图供重试，同 ID 注册被拒绝；主备切换或重启后的 Recover 只恢复删除中状态并打印告警，不执行 Trim，需后续重试 RemoveInstance 才能完成清理。
+手工删除 Instance 时，Registry 先持久化删除意图并使该 ID 对普通请求不可见。CacheManager 排空 Searcher 持有者，沿 TrimCache/Executor 链路删除缓存数据。全量 Trim 后排空 Indexer 持有者并复扫残留，必要时继续 Trim。确认无残留后同步异步写入、删除独立的持久化 metadata 记录（计数、用量），随后释放后端资源并清除删除意图。失败时保留删除意图供重试，同 ID 注册被拒绝。主备切换或重启后的 Recover 恢复手工删除中状态，清理由后续 `RemoveInstance` 接续。
+
+单 KVCM 进程使用内存协调且组启用静默空实例回收时，CacheManager 的后台任务检查实例活跃时间和完整 key 空间，确认零 key 后提交自动删除。重启恢复时由该任务接续自动删除意图。 [静默空实例回收设计](idle_empty_instance_gc.md)
 配置 `meta_storage_backend_config.memory_primary=true` 时仅支持 `cached + local + async_redis`：
 Recover 保持原有 Redis-first 条件双写和队列反压，Redis 写未接受时不更新 local；全量回填完成并进入 Running 后，
 普通写才切换为 local-first，Redis 通过 `WriteRoute::secondary` 条件写做有界非等待备份，满队列丢弃新备份。

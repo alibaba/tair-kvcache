@@ -122,6 +122,8 @@ curl -g -vvv -X POST http://localhost:6492/api/listStorage \
 
 ## Create Instance Group
 
+`instance_group.empty_instance_idle_timeout_seconds` is a non-negative `int64` in seconds. Omission or `"0"` disables idle empty instance reclaim on create. An update that omits the field keeps the current value. An update that sends `"0"` disables reclaim. [Deployment and Redis requirements](../design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)
+
 `reclaim_strategy.instance_reclaim_budget_policy` 可选 `GROUP_LRU`（默认，跨 Instance 按访问时间逐出）、`USAGE_PROPORTIONAL`（用量比例预算加跨轮轮转）和 `FIXED_PER_INSTANCE`（旧固定预算）。已有显式配置不会被新默认值覆盖。Group LRU 仅支持 `POLICY_LRU` 或 `POLICY_UNSPECIFIED`；升级、旧客户端零值和回滚约束见[配置指南](../configuration.md)。以下示例显式选择容量比例模式。
 
 ```bash
@@ -135,6 +137,7 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
         "storage_candidates": ["test_file_storage"],
         "global_quota_group_name": "default_quota",
         "max_instance_count": 100,
+        "empty_instance_idle_timeout_seconds": "0",
         "quota": {
             "capacity": 107374182400,
             "quota_config": [

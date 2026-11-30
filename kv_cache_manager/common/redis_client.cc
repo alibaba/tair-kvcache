@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 
 #include "kv_cache_manager/common/env_util.h"
@@ -80,9 +81,12 @@ private:
 
 #define KVCM_REDIS_LOG(level, format, ...)                                                                             \
     do {                                                                                                               \
-        if (!suppress_scan_logs_) {                                                                                     \
-            KVCM_LOG_##level(                                                                                          \
-                "redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__);  \
+        if (!suppress_scan_logs_) {                                                                                    \
+            KVCM_LOG_##level("redis client addr[%s:%ld] user[%s] " format,                                             \
+                             host_.c_str(),                                                                            \
+                             port_,                                                                                    \
+                             user_info_.c_str(),                                                                       \
+                             ##__VA_ARGS__);                                                                           \
         }                                                                                                              \
     } while (0)
 #define KVCM_REDIS_LOG_INFO(...) KVCM_REDIS_LOG(INFO, __VA_ARGS__)
@@ -1097,43 +1101,69 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                             const int64_t limit,
                             std::string &out_next_cursor,
                             std::vector<std::string> &out_keys,
-                            int64_t command_timeout_ms) {
+                            int64_t idle_reclaim_timeout_ms) {
     // The idle scanner reports bounded SCAN failures with the instance ID.
     struct RestoreLogFlag {
         bool &flag;
         bool previous;
         ~RestoreLogFlag() { flag = previous; }
     } restore_log_flag{suppress_scan_logs_, suppress_scan_logs_};
-    suppress_scan_logs_ = command_timeout_ms > 0;
+    suppress_scan_logs_ = idle_reclaim_timeout_ms > 0;
 
     out_next_cursor.clear();
     out_keys.clear();
 
-    std::string pattern = matching_prefix + "*";
-    CmdArgs scan_cmd{"SCAN", cursor, "MATCH", pattern, "COUNT", std::to_string(limit)};
+    std::string_view redis_cursor = cursor;
+    std::string_view expected_run_id;
+    if (idle_reclaim_timeout_ms > 0 && cursor != "0") {
+        const auto separator = redis_cursor.find(':');
+        if (separator == std::string_view::npos || separator == 0 || separator + 1 == redis_cursor.size()) {
+            return EC_BADARGS;
+        }
+        expected_run_id = redis_cursor.substr(0, separator);
+        redis_cursor.remove_prefix(separator + 1);
+    }
+    CmdArgs scan_cmd{"SCAN", std::string(redis_cursor), "MATCH", matching_prefix + "*", "COUNT", std::to_string(limit)};
     std::vector<ReplyUPtr> scan_replies;
-    if (command_timeout_ms > 0) {
+    std::string_view run_id;
+    if (idle_reclaim_timeout_ms > 0) {
         timeval timeout{};
-        timeout.tv_sec = command_timeout_ms / 1000;
-        timeout.tv_usec = (command_timeout_ms % 1000) * 1000;
+        timeout.tv_sec = idle_reclaim_timeout_ms / 1000;
+        timeout.tv_usec = (idle_reclaim_timeout_ms % 1000) * 1000;
         if ((!IsContextOk() && !Connect()) || redisSetTimeout(context_, timeout) != REDIS_OK) {
             Disconnect();
             return EC_IO_ERROR;
         }
-        scan_replies = TryExecPipeline({scan_cmd});
+        // Identify the server that supplied this page on the same connection.
+        scan_replies = TryExecPipeline({{"INFO", "server"}, scan_cmd});
         // Discard a failed connection so a late reply cannot reach the next borrower.
         if (scan_replies.empty() || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
             Disconnect();
         }
+        if (scan_replies.size() != 2 || scan_replies.front()->type != REDIS_REPLY_STRING) {
+            return EC_IO_ERROR;
+        }
+        const auto &reply = scan_replies.front();
+        const std::string_view info(reply->str, reply->len);
+        constexpr std::string_view run_id_field = "\nrun_id:";
+        const auto field_start = info.find(run_id_field);
+        if (field_start == std::string_view::npos) {
+            return EC_IO_ERROR;
+        }
+        run_id = info.substr(field_start + run_id_field.size());
+        run_id = run_id.substr(0, run_id.find_first_of("\r\n"));
+        if (run_id.empty() || (!expected_run_id.empty() && run_id != expected_run_id)) {
+            return EC_MISMATCH;
+        }
     } else {
         scan_replies = CommandPipeline({scan_cmd});
-    }
-    if (/*scan_cmds.size()*/ 1 != scan_replies.size()) {
-        KVCM_REDIS_LOG_ERROR("redis scan fail, pipeline [1] != scan_replies.size[%lu]", scan_replies.size());
-        return EC_ERROR;
+        if (scan_replies.size() != 1) {
+            KVCM_REDIS_LOG_ERROR("redis scan fail, pipeline [1] != scan_replies.size[%lu]", scan_replies.size());
+            return EC_ERROR;
+        }
     }
 
-    const ReplyUPtr &scan_reply = scan_replies[0];
+    const ReplyUPtr &scan_reply = scan_replies.back();
     if (!IsReplyOk(scan_reply.get()) || !CheckReplyArray(scan_reply.get())) {
         KVCM_REDIS_LOG_ERROR("redis scan fail");
         return EC_ERROR;
@@ -1165,6 +1195,9 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
             return EC_ERROR;
         }
         out_keys.emplace_back(std::move(key));
+    }
+    if (!run_id.empty() && !out_next_cursor.empty() && out_next_cursor != "0") {
+        out_next_cursor.insert(0, std::string(run_id) + ':');
     }
     return EC_OK;
 }

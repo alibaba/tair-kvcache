@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,10 +75,14 @@ std::shared_ptr<void> CacheManager::TrackIdleInstanceRequest(const std::string &
     if (!activity->observing.load()) {
         return activity;
     }
-    std::lock_guard lock(activity->mutex);
+    std::unique_lock lock(activity->mutex);
     if (closing) {
         *closing = activity->closing;
         if (*closing) {
+            lock.unlock();
+            if (record_activity) {
+                RecordIdleReclaimResult(metrics_registry_.get(), "closing_rejected");
+            }
             return {};
         }
     }
@@ -89,9 +94,14 @@ std::shared_ptr<void> CacheManager::TrackIdleInstanceRequest(const std::string &
 }
 
 void CacheManager::StartIdleInstanceReclaim() {
-    if (idle_reclaim_supported_) {
+    if (!idle_reclaim_supported_ || idle_reclaim_worker_) {
+        return;
+    }
+    try {
         idle_reclaim_worker_ =
             LoopThread::CreateLoopThread([this] { RunIdleInstanceReclaim(); }, 1000000, "IdleInstanceGC", true);
+    } catch (const std::exception &e) {
+        KVCM_LOG_WARN("failed to start idle instance reclaim worker: %s", e.what());
     }
 }
 
@@ -308,18 +318,6 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
             }
         }
     } gate;
-    if (probe.group) {
-        if (!idle_activities_.Get(id, gate.activity) || gate.activity->instance != probe.instance) {
-            return;
-        }
-        std::lock_guard lock(gate.activity->mutex);
-        if (gate.activity->closing || gate.activity.use_count() != 2 ||
-            gate.activity->revision != probe.activity_revision) {
-            return;
-        }
-        gate.activity->closing = true;
-        gate.reopen = true;
-    }
 
     const auto end_drain = [&id](MigrationManager *manager) { manager->EndDrainingInstance(id); };
     std::unique_ptr<MigrationManager, decltype(end_drain)> drain(migration_manager_.get(), end_drain);
@@ -333,8 +331,9 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
     std::shared_ptr<MetaSearcher> searcher;
     std::shared_ptr<MetaIndexer> indexer;
     const auto restore = [&](bool active) {
-        if (indexer) {
-            meta_indexer_manager_->RestoreMetaIndexer(id, indexer);
+        if (indexer && !meta_indexer_manager_->RestoreMetaIndexer(id, indexer)) {
+            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                 "idle instance reclaim could not restore indexer, instance[%s]", id.c_str());
         }
         if (searcher && active) {
             meta_searcher_manager_->RestoreMetaSearcher(id, searcher);
@@ -343,7 +342,22 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         }
     };
     {
-        std::unique_lock lock(metrics_lifecycle_->mut_);
+        std::unique_lock lock(metrics_lifecycle_->mut_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return;
+        }
+        if (probe.group) {
+            if (!idle_activities_.Get(id, gate.activity) || gate.activity->instance != probe.instance) {
+                return;
+            }
+            std::lock_guard activity_lock(gate.activity->mutex);
+            if (gate.activity->closing || gate.activity.use_count() != 2 ||
+                gate.activity->revision != probe.activity_revision) {
+                return;
+            }
+            gate.activity->closing = true;
+            gate.reopen = true;
+        }
         searcher = meta_searcher_manager_->ExtractMetaSearcher(id);
         indexer = meta_indexer_manager_->ExtractMetaIndexer(id);
         const bool matches = indexer && indexer == expected_indexer;
@@ -364,6 +378,8 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
     if (ec != EC_OK) {
         if (pending) {
             RecordIdleReclaimResult(metrics_registry_.get(), "mark_failed");
+            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                 "idle instance reclaim failed, instance[%s] stage[mark] ec[%d]", id.c_str(), ec);
         }
         std::unique_lock lock(metrics_lifecycle_->mut_);
         restore(!pending);
@@ -372,11 +388,11 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
     searcher.reset();
     const auto retire_ec = indexer->Retire();
     if (retire_ec != EC_OK) {
-        meta_indexer_manager_->RestoreMetaIndexer(id, indexer);
+        const bool restored = meta_indexer_manager_->RestoreMetaIndexer(id, indexer);
         RecordIdleReclaimResult(metrics_registry_.get(), "retire_failed");
         KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
-                             "idle instance reclaim failed, instance[%s] stage[retire] ec[%d]",
-                             id.c_str(), retire_ec);
+                             "idle instance reclaim failed, instance[%s] stage[retire] ec[%d] indexer_restored[%d]",
+                             id.c_str(), retire_ec, restored);
         return;
     }
     indexer.reset();

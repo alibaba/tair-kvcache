@@ -547,7 +547,8 @@ std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::ListIdleRecl
     return candidates;
 }
 
-ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id) {
+ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance_id,
+                                                     const std::string &idle_removal_id) {
     auto pending = removing_instance_infos_.find(instance_id);
     if (pending == removing_instance_infos_.end()) {
         const auto active = instance_infos_.find(instance_id);

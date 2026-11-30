@@ -8,9 +8,11 @@
 #include <future>
 #include <mutex>
 #include <poll.h>
+#include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/redis_client.h"
@@ -71,7 +73,8 @@ struct HandshakeGate {
 // Minimal PING endpoint; replies can be disabled to test handshake timeouts.
 class PingServer {
 public:
-    explicit PingServer(bool reply) : reply_(reply) {}
+    explicit PingServer(bool reply, std::string extra_replies = {})
+        : reply_(reply), extra_replies_(std::move(extra_replies)) {}
 
     bool Start() {
         listener_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -135,8 +138,8 @@ private:
         if (!stop_.load()) {
             char buffer[256];
             if (recv(client, buffer, sizeof(buffer), MSG_DONTWAIT) > 0 && reply_) {
-                const char reply[] = "+PONG\r\n";
-                [[maybe_unused]] const auto sent = send(client, reply, sizeof(reply) - 1, MSG_NOSIGNAL);
+                const std::string reply = "+PONG\r\n" + extra_replies_;
+                [[maybe_unused]] const auto sent = send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
             }
             std::unique_lock<std::mutex> lock(mutex_);
             changed_.wait(lock, [&] { return stop_.load(); });
@@ -147,6 +150,7 @@ private:
     int listener_ = -1;
     int port_ = 0;
     bool reply_;
+    std::string extra_replies_;
     std::atomic<bool> stop_{false};
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -270,7 +274,7 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     auto scan = std::async(std::launch::async, [&] {
         std::string cursor;
         std::vector<std::string> keys;
-        return client.Scan("instance:", "0", 256, cursor, keys, /*command_timeout_ms=*/40);
+        return client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/40);
     });
     const auto status = scan.wait_for(std::chrono::seconds(1));
     server.reset(); // Release the waiter if a regression leaves the command blocked.
@@ -278,6 +282,38 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     EXPECT_NE(EC_OK, scan.get());
     EXPECT_EQ(nullptr, client.context_);
     EXPECT_FALSE(client.suppress_scan_logs_);
+}
+
+TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScanRejectsCursorFromDifferentServer) {
+    const auto reply = [](const std::string &run_id, const std::string &cursor) {
+        const std::string info = "# Server\r\nrun_id:" + run_id + "\r\n";
+        return "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n*2\r\n$" +
+               std::to_string(cursor.size()) + "\r\n" + cursor + "\r\n*0\r\n";
+    };
+    const auto terminal_page = reply("second", "0");
+    PingServer before(true, reply("first", "42") + reply("first", "84"));
+    PingServer after(true, terminal_page + terminal_page);
+    ASSERT_TRUE(before.Start());
+    ASSERT_TRUE(after.Start());
+    RedisClient first(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(before.Port())));
+    RedisClient second(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(after.Port())));
+    ASSERT_TRUE(first.Open());
+    ASSERT_TRUE(second.Open());
+
+    std::string cursor;
+    std::vector<std::string> keys;
+    ASSERT_EQ(EC_OK, first.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+    EXPECT_EQ("first:42", cursor);
+    EXPECT_TRUE(keys.empty());
+
+    std::string next_cursor;
+    ASSERT_EQ(EC_OK, first.Scan("instance:", cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+    EXPECT_EQ("first:84", next_cursor);
+    cursor = std::move(next_cursor);
+    EXPECT_EQ(EC_MISMATCH, second.Scan("instance:", cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+    EXPECT_TRUE(next_cursor.empty());
+    EXPECT_EQ(EC_OK, second.Scan("instance:", "0", 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+    EXPECT_EQ("0", next_cursor);
 }
 
 } // namespace

@@ -89,7 +89,9 @@ def create_instance_group(args) -> InstanceGroup:
                                    version=1,
                                    extra_info=args.extra_info,
                                    event_report_storage_candidates=args.event_report_storage_candidates,
-                                   revisit_interval_buckets=args.revisit_interval_buckets)
+                                   revisit_interval_buckets=args.revisit_interval_buckets,
+                                   empty_instance_idle_timeout_seconds=getattr(
+                                       args, "empty_instance_idle_timeout_seconds", None))
     return instance_group
 
 

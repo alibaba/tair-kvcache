@@ -4806,7 +4806,8 @@ private:
                                           event_backend_ = event_backend_,
                                           cleanup_state,
                                           cleanup_epoch,
-                                          idle_visit = manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
+                                          idle_visit =
+                                              manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
                         static_cast<void>(idle_visit);
                         std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
                         if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
@@ -5441,10 +5442,14 @@ ErrorCode CacheManager::DoRecoverOnce() {
     }
 
     for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
+        const char *next_action = idle_reclaim_supported_ && !pending->idle_removal_id().empty()
+                                      ? "idle instance reclaim will retry cleanup"
+                                      : "RemoveInstance must be retried to complete cleanup";
         KVCM_LOG_WARN("CacheManager recover deferred instance removal, instance_id[%s], instance_group[%s]; "
-                      "RemoveInstance must be retried to complete cleanup",
+                      "%s",
                       pending->instance_id().c_str(),
-                      pending->instance_group_name().c_str());
+                      pending->instance_group_name().c_str(),
+                      next_action);
     }
 
     // CacheManager recover is only complete when RegistryManager recover is also complete

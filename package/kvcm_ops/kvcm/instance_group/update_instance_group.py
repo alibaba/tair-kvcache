@@ -29,6 +29,8 @@ def main():
         current._user_data = args.user_data
     if hasattr(args, "max_instance_count"):
         current._max_instance_count = args.max_instance_count
+    if hasattr(args, "empty_instance_idle_timeout_seconds"):
+        current._empty_instance_idle_timeout_seconds = args.empty_instance_idle_timeout_seconds
     if hasattr(args, "quota_capacity"):
         current._instance_group_quota._capacity = args.quota_capacity
     if hasattr(args, "quota_configs"):

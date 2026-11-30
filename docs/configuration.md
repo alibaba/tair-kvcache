@@ -347,6 +347,8 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 ## CacheManager Initial Config
 
+`instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。缺省和 `0` 关闭静默空实例回收。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。 [启用条件与判空规则](design/idle_empty_instance_gc.md)
+
 ```TEXT
 {
     "storage_config": {
@@ -359,6 +361,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
     },
     "instance_group": {
         "name": "default", # instance group的名字，需要全局唯一
+        "empty_instance_idle_timeout_seconds": 0,
         "storage_candidates": [ # storage backend列表，用于指定写入cache数据的候选storage，即写入目标只会从这个列表指定的backend中选择
             "nfs_01"
         ],

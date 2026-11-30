@@ -1047,6 +1047,19 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
 
     request.reset();
     EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("idle_instance_reclaim.result_count"));
+    {
+        std::shared_lock lock(cache_manager_->metrics_lifecycle_->mut_);
+        auto scan = std::async(std::launch::async, [&] { cache_manager_->RunIdleInstanceReclaim(); });
+        const auto status = scan.wait_for(std::chrono::seconds(2));
+        bool rejected = false;
+        auto visit = cache_manager_->TrackIdleInstanceRequest(id, &rejected, /*record_activity=*/false);
+        lock.unlock();
+        scan.get();
+        EXPECT_EQ(std::future_status::ready, status);
+        EXPECT_FALSE(rejected);
+        EXPECT_NE(nullptr, visit);
+        ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    }
     cache_manager_->RunIdleInstanceReclaim();
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
