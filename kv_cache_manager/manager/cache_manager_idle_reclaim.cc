@@ -127,6 +127,9 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
             return std::nullopt;
         }
         const auto idle_seconds = std::chrono::duration_cast<std::chrono::seconds>(now - activity->last_access);
+        // The table and this check account for two references. Admitted requests retain
+        // the activity until completion or discard. Keep it out of candidates and probes
+        // so their lifetime does not delay removal.
         if (activity->closing || activity.use_count() != 2 ||
             idle_seconds.count() < group->empty_instance_idle_timeout_seconds()) {
             return std::nullopt;
@@ -144,6 +147,9 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
         if (!removal_guard.acquired() || registry_manager_->GetRemovingInstanceInfo(id) != instance) {
             return std::nullopt;
         }
+        // The pending entry fences same-ID registration and the guard excludes same-ID
+        // metric cleanup. MetricsRegistry protects concurrent access while the indexer
+        // opens its storage backend outside the metrics lifecycle lock.
         const auto config = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
         if (config && config->cache_config()) {
             const auto ec = meta_indexer_manager_->CreateMetaIndexer(

@@ -77,6 +77,8 @@ flowchart LR
 3. **提交条件删除。** 在按实例的短临界区内尝试关闭准入，复核在途计数、静默窗口、运行时代际和探测期间的变更序号。遇到仍在途的请求、写会话或后台任务就跳过本轮。关闭由实例状态表示，释放内存锁后再检查当前 Leader 门禁并执行 Registry 提交。访问先获得准入时刷新窗口，删除先关闭准入时阻止该代际继续写入。确认提交条件失败时恢复准入。
 4. **持久化并收尾。** 在 Registry 已有临界区内检查实例仍是同一条注册记录且组版本匹配，提交 `kDeleting` 并记录自动回收原因和删除 ID。复用该状态阻止同 ID 并发注册，再复用已有的 searcher/indexer detach、owner drain、元数据 `Retire`、注册表 `CompleteRemoveInstance` 和 metrics 清理。自动回收只退役确认空的实例元数据与运行时对象，物理缓存由现有缓存回收路径处理。 [现有实例删除](../../kv_cache_manager/manager/cache_manager.cc) · [删除标记和终态](../../kv_cache_manager/config/registry_manager.cc) · [写会话](../../kv_cache_manager/manager/write_location_manager.h)
 
+从置为 `closing` 到 Registry 提交期间，需要实例准入的 Meta 请求可能收到 `INSTANCE_NOT_EXIST`，包括最终放弃删除的情况。这个窗口包含等待 Registry 锁和持久化写入的时间。若本次提交未进入 `pending`，退出时会恢复准入。 [请求准入](../../kv_cache_manager/service/grpc_service/meta_service_grpc.cc) · [回收提交](../../kv_cache_manager/manager/cache_manager_idle_reclaim.cc)
+
 扫描沿用现有 Leader 生命周期。停止或失锁时先关闭自动删除准入，再等扫描和已接纳的任务退出，最后清理实例对象。 [现有失锁门禁](ha_leader_elector.md#323-失锁与业务门禁) · [元数据退役](../../kv_cache_manager/meta/meta_indexer.cc)
 
 ### 4.3 失败恢复与同 ID 重注册
