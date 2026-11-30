@@ -50,6 +50,9 @@ private:
     // 生成Redis KV键名
     std::string GetRedisKVKey(const std::string &key) const;
 
+    // The epoch counter must share the existing lock's Redis Cluster slot.
+    std::string GetRedisEpochKey(const std::string &key) const;
+
     RedisClientHandle AcquireClient();
     std::string GetCachedScriptSha1(const std::string &cached_sha1) const;
     void UpdateCachedScriptSha1(std::string &cached_sha1, const std::string &new_sha1);
