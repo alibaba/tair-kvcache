@@ -42,14 +42,18 @@ if [[ "${{BASH_SOURCE[0]}}" == "$0" ]]; then main "$@"; fi
         shutil.copyfile(source / "start_server_spectrum.sh", self.bin / "start_server_spectrum.sh")
         (self.bin / "start_server_spectrum.sh").chmod(0o755)
         self.executable("python-test", f'''#!{sys.executable}
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ["LAUNCHER_TEST_ROOT"])
 if "bootstrap" in sys.argv:
     (root / "bootstrap.json").write_text(json.dumps(sys.argv[1:]))
+    (root / "bootstrap.pid").write_text(str(os.getpid()))
+    if os.environ.get("LAUNCHER_BOOTSTRAP_WAIT") == "1":
+        while True: time.sleep(1)
+    sys.exit(int(os.environ.get("LAUNCHER_BOOTSTRAP_EXIT_CODE", "0")))
 else:
     (root / "python-check").write_text("called")
 ''')
-        self.executable("curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LAUNCHER_TEST_ROOT/curl-calls\"\nprintf 200\n")
+        self.executable("curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LAUNCHER_TEST_ROOT/curl-calls\"\nprintf 200\nexit \"${LAUNCHER_HEALTH_EXIT_CODE:-0}\"\n")
         self.executable("kv_cache_manager_bin", f'''#!{sys.executable}
 import getopt, json, os, pathlib, signal, sys, time
 root = pathlib.Path(os.environ["LAUNCHER_TEST_ROOT"])
@@ -229,6 +233,44 @@ while True: time.sleep(1)
         os.kill(kvcm["pid"], signal.SIGKILL)
         self.assertNotEqual(0, self.process.wait(timeout=8))
         self.assertFalse(self.alive(proxy["pid"]))
+
+    def test_proxy_exit_during_follower_bootstrap_stops_kvcm(self):
+        self.launch(KVCM_ENABLE_PROXY="1", LAUNCHER_BOOTSTRAP_EXIT_CODE="2")
+        kvcm, proxy = self.child("kvcm"), self.child("proxy")
+        self.wait_bootstrap()
+        os.kill(proxy["pid"], signal.SIGTERM)
+        self.assertNotEqual(0, self.process.wait(timeout=8))
+        self.assertFalse(self.alive(kvcm["pid"]))
+        self.assertFalse(self.alive(proxy["pid"]))
+
+    def test_proxy_exit_while_waiting_for_admin_health_stops_kvcm(self):
+        self.launch(KVCM_ENABLE_PROXY="1", LAUNCHER_HEALTH_EXIT_CODE="1")
+        kvcm, proxy = self.child("kvcm"), self.child("proxy")
+        self.eventually((self.root / "curl-calls").exists)
+        self.assertFalse((self.root / "bootstrap.json").exists())
+        os.kill(proxy["pid"], signal.SIGTERM)
+        self.assertNotEqual(0, self.process.wait(timeout=8))
+        self.assertFalse(self.alive(kvcm["pid"]))
+
+    def test_proxy_exit_during_running_bootstrap_reaps_all_children(self):
+        self.launch(KVCM_ENABLE_PROXY="1", LAUNCHER_BOOTSTRAP_WAIT="1")
+        kvcm, proxy = self.child("kvcm"), self.child("proxy")
+        self.eventually((self.root / "bootstrap.pid").exists)
+        bootstrap_pid = int((self.root / "bootstrap.pid").read_text())
+        os.kill(proxy["pid"], signal.SIGTERM)
+        self.assertNotEqual(0, self.process.wait(timeout=8))
+        self.assertFalse(self.alive(kvcm["pid"]))
+        self.assertFalse(self.alive(bootstrap_pid))
+
+    def test_normal_stop_during_running_bootstrap_reaps_all_children(self):
+        self.launch(KVCM_ENABLE_PROXY="1", LAUNCHER_BOOTSTRAP_WAIT="1")
+        kvcm, proxy = self.child("kvcm"), self.child("proxy")
+        self.eventually((self.root / "bootstrap.pid").exists)
+        bootstrap_pid = int((self.root / "bootstrap.pid").read_text())
+        self.process.terminate()
+        self.assertEqual(0, self.process.wait(timeout=8))
+        for pid in (kvcm["pid"], proxy["pid"], bootstrap_pid):
+            self.assertFalse(self.alive(pid))
 
     def test_normal_stop_reaps_both_services(self):
         self.launch(KVCM_ENABLE_PROXY="1")

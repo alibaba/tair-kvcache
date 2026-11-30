@@ -281,8 +281,14 @@ function wait_for_server() {
     wait_for_pid "$server_pid"
 }
 
+function services_are_running() {
+    [ "$shutdown_requested" -eq 0 ] &&
+        kill -0 "$server_pid" 2>/dev/null &&
+        { [ -z "$proxy_pid" ] || kill -0 "$proxy_pid" 2>/dev/null; }
+}
+
 function wait_for_admin_health() {
-    while kill -0 "$server_pid" 2>/dev/null; do
+    while services_are_running; do
         if command -v curl >/dev/null 2>&1; then
             if curl -fsS --max-time 2 "$ADMIN_URL/api/healthy" >/dev/null 2>&1; then
                 return 0
@@ -298,7 +304,7 @@ function wait_for_admin_health() {
 function wait_for_bootstrap_retry() {
     local elapsed=0
     while [ "$elapsed" -lt "$BOOTSTRAP_RETRY_INTERVAL_SECONDS" ]; do
-        if ! kill -0 "$server_pid" 2>/dev/null; then
+        if ! services_are_running; then
             return 1
         fi
         sleep 1
@@ -311,6 +317,12 @@ function run_bootstrap_command() {
     local bootstrap_status=0
     "$PYTHON_BIN" -m kvcm_ops bootstrap --host "$ADMIN_URL" &
     bootstrap_pid=$!
+    while services_are_running && kill -0 "$bootstrap_pid" 2>/dev/null; do
+        sleep 1
+    done
+    if ! services_are_running; then
+        forward_bootstrap_signal "${shutdown_signal:-TERM}"
+    fi
     wait_for_pid "$bootstrap_pid" || bootstrap_status=$?
     bootstrap_pid=""
     return "$bootstrap_status"
@@ -322,7 +334,7 @@ function run_bootstrap_monitor() {
     fi
 
     local retry_count=0
-    while kill -0 "$server_pid" 2>/dev/null; do
+    while services_are_running; do
         local bootstrap_status=0
         run_bootstrap_command || bootstrap_status=$?
         if [ "$shutdown_requested" -eq 1 ]; then
@@ -418,8 +430,8 @@ function launch_proxy() {
 }
 
 function wait_for_services() {
-    # Bootstrap retains its existing synchronous flow. Supervise both services
-    # once that flow returns; do not add a background bootstrap monitor.
+    # Bootstrap supervises both services during its synchronous flow. Continue
+    # the same supervision after bootstrap has completed.
     while kill -0 "$server_pid" 2>/dev/null && kill -0 "$proxy_pid" 2>/dev/null; do
         [ "$shutdown_requested" -eq 0 ] || break
         sleep 1
