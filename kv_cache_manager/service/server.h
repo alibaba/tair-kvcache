@@ -65,7 +65,7 @@ private:
     bool CreateLeaderElector();
     ErrorCode SetPartitionTarget(uint32_t partition, uint32_t count);
 
-    void OnBecomeLeader();
+    bool OnBecomeLeader();
     void OnNoLongerLeader();
 
 private:

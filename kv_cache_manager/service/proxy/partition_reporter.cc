@@ -27,27 +27,34 @@ bool PartitionReporter::Accepts(const RouteKey &route) const {
 }
 
 bool PartitionReporter::Init(const std::string &discovery_uri) {
+    process_id_ = StringUtil::GenerateRandomString(32);
     discovery_ = ServiceDiscoveryFactory::CreateServiceDiscovery(discovery_uri);
     return discovery_ != nullptr;
 }
 
-void PartitionReporter::Start(uint32_t partition,
-                              uint32_t columns,
-                              std::string endpoint,
-                              std::function<bool()> serving) {
-    thread_ = std::thread([this, partition, columns, endpoint = std::move(endpoint), serving = std::move(serving)] {
+void PartitionReporter::Start(uint32_t partition, uint32_t columns, std::string endpoint) {
+    partition_ = partition;
+    columns_.store(columns, std::memory_order_release);
+    thread_ = std::thread([this, partition, columns, endpoint = std::move(endpoint)] {
         using Stub = proto::proxy::ProxyControlService::Stub;
         std::unordered_map<std::string, std::shared_ptr<Stub>> stubs;
         proto::proxy::ReplicaReport report;
         report.mutable_target()->set_partition(partition);
         report.set_partition_count(columns);
-        report.set_process_id(StringUtil::GenerateRandomString(32));
+        report.set_process_id(process_id_);
         report.set_grpc_endpoint(endpoint);
         for (;;) {
+            bool final;
+            {
+                std::lock_guard lock(mutex_);
+                report.set_leader_epoch(epoch_);
+                report.set_serving_leader(ready_);
+                dirty_ = false;
+                final = stopping_;
+            }
             std::vector<ServiceEndpoint> proxies;
             if (discovery_->GetAllEndpoints(proxies)) {
                 report.set_sequence(report.sequence() + 1);
-                report.set_serving_leader(serving());
                 // Parallel calls share one deadline. A slow proxy cannot delay registration on its peers.
                 grpc::CompletionQueue queue;
                 struct Call {
@@ -86,19 +93,27 @@ void PartitionReporter::Start(uint32_t partition,
                 }
             }
             std::unique_lock lock(mutex_);
-            if (wake_.wait_for(lock, std::chrono::seconds(2), [this] { return stopping_; })) {
+            if (final)
                 return;
-            }
+            wake_.wait_for(lock, std::chrono::seconds(2), [this] { return dirty_ || stopping_; });
         }
     });
-    partition_ = partition;
-    columns_.store(columns, std::memory_order_release);
+}
+
+void PartitionReporter::Publish(uint64_t epoch, bool ready) {
+    std::lock_guard lock(mutex_);
+    epoch_ = epoch;
+    ready_ = ready;
+    dirty_ = true;
+    wake_.notify_one();
 }
 
 void PartitionReporter::Stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        epoch_ = 0;
+        ready_ = false;
     }
     wake_.notify_all();
     if (thread_.joinable()) {

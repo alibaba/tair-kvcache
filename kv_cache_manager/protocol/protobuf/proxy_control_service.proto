@@ -18,6 +18,7 @@ message ReplicaReport {
     reserved 6, 7;
     reserved "cluster", "version";
     uint32 partition_count = 8;
+    uint64 leader_epoch = 9; // zero for a replica that does not hold a lease
 }
 
 message ReportAck {}

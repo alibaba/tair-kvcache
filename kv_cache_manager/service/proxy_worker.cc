@@ -48,7 +48,8 @@ public:
                              report->partition_count(),
                              report->sequence(),
                              report->grpc_endpoint(),
-                             report->serving_leader()},
+                             report->serving_leader(),
+                             report->leader_epoch()},
                             now)) {
             return {grpc::StatusCode::FAILED_PRECONDITION, "obsolete replica report"};
         }

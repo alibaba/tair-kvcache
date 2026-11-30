@@ -122,6 +122,38 @@ CoordinationMemoryBackend::RenewLock(const std::string &lock_key, const std::str
     return EC_OK;
 }
 
+ErrorCode CoordinationMemoryBackend::UpdateEpochLease(
+    const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+    if (!initialized_ || key.empty() || owner.empty() || (action != LeaseAction::Release && ttl_ms <= 0))
+        return EC_BADARGS;
+    std::lock_guard lock(mutex_);
+    CleanupExpiredLocks();
+    auto it = locks_.find(key);
+    auto &current = epochs_[key];
+    if (it == locks_.end()) {
+        if (action != LeaseAction::Acquire)
+            return EC_NOENT;
+        if (current == UINT64_MAX)
+            return EC_ERROR;
+        ++current;
+    } else {
+        if (it->second.value != owner)
+            return action == LeaseAction::Acquire ? EC_EXIST : EC_MISMATCH;
+        if (!current || (action != LeaseAction::Acquire && current != epoch))
+            return EC_MISMATCH;
+        if (action == LeaseAction::Acquire) {
+            epoch = current;
+            return EC_OK;
+        }
+    }
+    if (action == LeaseAction::Release)
+        locks_.erase(key);
+    else
+        locks_[key] = {owner, Now() + std::chrono::milliseconds(ttl_ms)};
+    epoch = current;
+    return EC_OK;
+}
+
 ErrorCode CoordinationMemoryBackend::Unlock(const std::string &lock_key, const std::string &lock_value) {
     if (!initialized_) {
         KVCM_LOG_ERROR("Memory lock backend not initialized");

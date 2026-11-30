@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
 import json
 import os
+import re
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -48,7 +50,7 @@ def eventually(check, processes):
     raise AssertionError(f"timed out waiting for check at line {check.__code__.co_firstlineno}")
 
 
-def start(binary, directory, options, stack):
+def start(binary, directory, options, stack, *, allow_kill=False):
     directory.mkdir()
     logfile = stack.enter_context((directory / "output").open("w"))
     args = [binary]
@@ -65,7 +67,7 @@ def start(binary, directory, options, stack):
                 process.kill()
                 process.wait()
                 raise
-        if process.returncode != 0:
+        if process.returncode != 0 and not (allow_kill and process.returncode == -signal.SIGKILL):
             service_log = directory / "logs/kv_cache_manager.log"
             if service_log.exists():
                 print(directory.name, service_log.read_text(errors="replace")[-3000:], file=sys.stderr)
@@ -137,7 +139,205 @@ def start_coordination(root, port, stack):
     return f"redis://127.0.0.1:{port}?db=9&cluster_name=test"
 
 
-def run(binary, root, stack):
+def check_epoch_failover(binary, fault_binary, root, stack, configs, proxy_configs, master_ports, proxies,
+                         sessions, lookup):
+    query = dict(lookup, session_id=sessions[0])
+    timeline = {}
+
+    def spawn_master(index, directory, executable=binary):
+        opts = dict(configs[index], **{"kvcm.leader_elector.node_id": f"node-{index}",
+                                       "kvcm.leader_elector.lease_ms": 3000,
+                                       "kvcm.leader_elector.loop_interval_ms": 100})
+        proc = start(executable, directory, opts, stack, allow_kill=True)
+        eventually(lambda: code(http(master_ports[index][3], "checkHealth", {})) == "OK", [proc])
+        return proc
+
+    def assign(index):
+        http(master_ports[index][3], "setPartitionTarget", {"part_id": index % 2, "part_count": 2})
+
+    def event(directory, kind):
+        log = directory / "logs/kv_cache_manager.log"
+        if not log.exists():
+            return None
+        matches = re.findall(r"partition lease " + kind + r" epoch=(\d+) at_us=(\d+)", log.read_text(errors="replace"))
+        return tuple(map(int, matches[-1])) if matches else None
+
+    def wait_routes():
+        def first_ok(port):
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if code(http(port, "getCacheLocationLen", query)) == "OK":
+                    return time.time_ns() // 1000
+                time.sleep(0.01)
+            raise AssertionError(f"no successful request via {port}")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(first_ok, (p[1] for p in proxies)))
+
+    def history(name, lost, directory, old_epoch, served):
+        acquired = event(directory, "acquired")
+        ready = event(directory, "ready")
+        assert acquired and ready and old_epoch < acquired[0] == ready[0], (acquired, ready)
+        assert lost <= acquired[1] <= ready[1] <= min(served)
+        timeline[name] = dict(old_epoch=old_epoch, new_epoch=ready[0], old_invalid_us=lost,
+                              acquired_us=acquired[1], ready_us=ready[1], first_success_us=served)
+        print(name, json.dumps(timeline[name]), flush=True)
+        return ready[0]
+
+    def part(directory, port):
+        files = sorted((directory / "logs" / f"proxy-routes-{port}").glob("*.json"))
+        if files:
+            return next((p for p in json.loads(files[-1].read_text())["partitions"] if p["part_id"] == 0), {})
+        return {}
+
+    def report(port, replica, epoch, sequence, ready):
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            control_rpc.ProxyControlServiceStub(channel).ReportReplica(control.ReplicaReport(
+                target=control.PartitionTarget(partition=0), process_id=replica["process_id"],
+                sequence=sequence, grpc_endpoint=replica["endpoint"], partition_count=2,
+                leader_epoch=epoch, serving_leader=ready), timeout=3)
+
+    def stop(proc):
+        proc.terminate()
+        assert proc.wait(timeout=45) == 0
+
+    def require_status(port, status):
+        response = http(port, "getCacheLocationLen", query)
+        assert code(response) == status, response
+
+    dirs = [root / f"epoch-proxy-{i}" for i in range(2)]
+    workers = [start(binary, dirs[i], cfg, stack) for i, cfg in enumerate(proxy_configs)]
+    master_dirs = [root / f"epoch-master-{i}" for i in range(4)]
+    masters = [spawn_master(i, directory, fault_binary if i == 2 else binary)
+               for i, directory in enumerate(master_dirs)]
+    for i in (0, 1):
+        assign(i)
+        eventually(lambda: event(master_dirs[i], "ready"), masters)
+    hold = master_dirs[2] / "hold-promotion"
+    hold.touch()
+    for i in (2, 3):
+        assign(i)
+    wait_routes()
+    eventually(lambda: part(dirs[0], proxies[0][0]).get("state") == "ready", workers)
+    initial = part(dirs[0], proxies[0][0])
+    old = next(r for r in initial["replicas"] if r["serving_leader"])
+    old_epoch = old["leader_epoch"]
+    # The OS kills A without a final report. B holds the next lease but its GC startup is paused.
+    masters[0].kill()
+    assert masters[0].wait(timeout=5) == -signal.SIGKILL
+    kill_us = time.time_ns() // 1000
+    eventually(lambda: event(master_dirs[2], "acquired"), masters[1:])
+    b_epoch = event(master_dirs[2], "acquired")[0]
+    assert b_epoch > old_epoch
+    for i in range(2):
+        eventually(lambda: part(dirs[i], proxies[i][0]).get("leader_epoch") == b_epoch, workers)
+        require_status(proxies[i][1], "SERVICE_NOT_READY")
+    # Refresh A's delayed claim on P0 before B is ready and on P1 afterwards.
+    report(proxies[0][0], old, old_epoch, 10000, True)
+    injected = time.monotonic()
+    hold.unlink()
+    served = wait_routes()
+    eventually(lambda: event(master_dirs[2], "ready"), masters[1:])
+    acquired, ready = event(master_dirs[2], "acquired"), event(master_dirs[2], "ready")
+    assert kill_us <= acquired[1] <= ready[1] <= min(served)
+    assert time.monotonic() - injected < 10
+    timeline["crash"] = dict(old_epoch=old_epoch, new_epoch=b_epoch, old_invalid_us=kill_us,
+                             acquired_us=acquired[1], ready_us=ready[1], first_success_us=served)
+    print("crash", json.dumps(timeline["crash"]), flush=True)
+    report(proxies[1][0], old, old_epoch, 10000, True)
+    for _, port in proxies:
+        require_status(port, "OK")
+
+    # Restart A on its original address; gracefully stop B and fail back to A.
+    new_a = root / "restarted-a"
+    masters[0] = spawn_master(0, new_a)
+    assign(0)
+    stop(masters[2])
+    served = wait_routes()
+    eventually(lambda: event(new_a, "ready"), [masters[0]])
+    a_epoch = history("graceful", event(master_dirs[2], "revoked")[1], new_a, b_epoch, served)
+
+    # B's next process fails its critical promotion step and stays alive.
+    bad_dir = root / "failed-b"
+    masters[2] = spawn_master(2, bad_dir, fault_binary)
+    (bad_dir / "fail-promotion").touch()
+    (bad_dir / "hold-promotion").touch()
+    assign(2)
+    stop(masters[0])
+    eventually(lambda: event(bad_dir, "acquired"), [masters[2]])
+    healthy_dir = root / "healthy-a"
+    masters[0] = spawn_master(0, healthy_dir)
+    assign(0)
+    (bad_dir / "hold-promotion").unlink()
+    served = wait_routes()
+    eventually(lambda: event(bad_dir, "revoked"), [masters[2]])
+    failed = event(bad_dir, "revoked")
+    assert failed[0] > a_epoch and not event(bad_dir, "ready")
+    eventually(lambda: event(healthy_dir, "ready"), masters)
+    current = history("failed_promotion", failed[1], healthy_dir, failed[0], served)
+    assert code(http(master_ports[2][3], "checkHealth", {})) == "OK"
+    with grpc.insecure_channel(f"127.0.0.1:{master_ports[2][0]}") as channel:
+        refused = rpc.MetaServiceStub(channel).GetInstanceInfo(meta.GetInstanceInfoRequest(instance_id="alpha"),
+            metadata=(("kvcm-route-version", "1"), ("kvcm-partition", "0"), ("kvcm-leader-epoch", str(failed[0]))),
+            timeout=3)
+        assert refused.header.status.code == meta.SERVICE_NOT_READY, refused
+    assert event(bad_dir, "acquired")[0] == failed[0]
+
+    # Cold Proxies receive controlled reports at fresh discovery addresses. The restarted A
+    # now listens at the same endpoint but fences any request carrying an older generation.
+    eventually(lambda: part(dirs[0], proxies[0][0]).get("leader_epoch") == current, workers)
+    live = next(r for r in part(dirs[0], proxies[0][0])["replicas"] if r["leader_epoch"] == current)
+    assert live["endpoint"] == old["endpoint"] and live["process_id"] != old["process_id"]
+    for proc in workers:
+        stop(proc)
+    with contextlib.ExitStack() as reservations:
+        cold_ports = []
+        for _ in range(4):
+            sock = reservations.enter_context(socket.socket())
+            sock.bind(("127.0.0.1", 0))
+            cold_ports.append(sock.getsockname()[1])
+    for i in range(2):
+        port, web = cold_ports[2*i:2*i+2]
+        directory = root / f"cold-proxy-{i}"
+        opts = dict(proxy_configs[i], **{"kvcm.service.rpc_port": port, "kvcm.service.http_port": web})
+        proc = start(binary, directory, opts, stack)
+        eventually(lambda: http(web, "getClusterInfo", {}), [proc])
+        if i == 0:
+            report(port, old, old_epoch, 20000, True)
+            eventually(lambda: part(directory, port).get("state") == "ready", [proc])
+            require_status(web, "SERVICE_NOT_READY")
+        report(port, live, current, 10, True)
+        report(port, old, old_epoch, 20001, True)
+        try:
+            report(port, live, current, 9, False)
+        except grpc.RpcError as error:
+            assert error.code() == grpc.StatusCode.FAILED_PRECONDITION, error
+        else:
+            raise AssertionError("Proxy accepted an obsolete sequence")
+        require_status(web, "OK")
+        if i == 0:
+            report(port, dict(live, process_id="other-holder"), current, 1, False)
+            require_status(web, "SERVICE_NOT_READY")
+            eventually(lambda: part(directory, port).get("state") == "conflicting_leaders", [proc])
+            assert "two holders for epoch" in (directory / "logs/kv_cache_manager.log").read_text()
+        else:
+            # Keep the older claim live while only the current holder's report expires.
+            time.sleep(6)
+            report(port, old, old_epoch, 20002, True)
+            eventually(lambda: code(http(web, "getCacheLocationLen", query)) == "SERVICE_NOT_READY", [proc])
+            eventually(lambda: part(directory, port).get("state") == "no_leader", [proc])
+            state = part(directory, port)
+            assert state["leader_epoch"] == current and old["process_id"] in [r["process_id"] for r in state["replicas"]]
+    outputs = os.getenv("TEST_UNDECLARED_OUTPUTS_DIR")
+    if outputs:
+        output = Path(outputs)
+        (output / "epoch-timeline.json").write_text(json.dumps(timeline, indent=2))
+        for directory in [*dirs, root / "cold-proxy-0", root / "cold-proxy-1"]:
+            for snapshot in directory.glob("logs/proxy-routes-*/*.json"):
+                (output / f"{directory.name}-{snapshot.name}").write_bytes(snapshot.read_bytes())
+    print("Passed delayed reports, recovery gate, failed promotion, cold proxy fencing and expiration", flush=True)
+
+
+def run(binary, fault_binary, root, stack):
     with contextlib.ExitStack() as reservations:
         ports = []
         for _ in range(21):
@@ -368,12 +568,18 @@ def run(binary, root, stack):
     assert code(http(proxies[0][1], "registerInstance", register)) == "SERVICE_NOT_READY"
     print("Full worker restart retained the registered count", flush=True)
 
+    for process in (proxy, master):
+        process.terminate()
+        assert process.wait(timeout=45) == 0
+    check_epoch_failover(binary, fault_binary, root, stack, manager_configs, proxy_configs, master_ports,
+                         proxies, sessions, lookup)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
         try:
-            run(str(Path(sys.argv[1]).resolve()), root, stack)
+            run(str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).resolve()), root, stack)
         except BaseException:
             for logfile in root.glob("*/output"):
                 print(logfile.parent.name, logfile.read_text(errors="replace")[-1500:], file=sys.stderr)

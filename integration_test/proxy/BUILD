@@ -1,10 +1,19 @@
 package(default_visibility = ["//integration_test:__subpackages__"])
 
+# The injected fault runs inside an actual Master, before its business gate opens.
+cc_binary(
+    name = "promotion_fault_master",
+    testonly = True,
+    srcs = ["promotion_fault_master.cc"],
+    linkopts = ["-Wl,--wrap=_ZN16kv_cache_manager12CacheManager26StartCacheGarbageCollectorEv"],
+    deps = ["//kv_cache_manager/service"],
+)
+
 py_test(
     name = "partition_proxy_test",
     srcs = ["partition_proxy_test.py"],
-    args = ["$(location //kv_cache_manager:kv_cache_manager_bin)"],
-    data = ["//kv_cache_manager:kv_cache_manager_bin"],
+    args = ["$(location //kv_cache_manager:kv_cache_manager_bin)", "$(location :promotion_fault_master)"],
+    data = ["//kv_cache_manager:kv_cache_manager_bin", ":promotion_fault_master"],
     tags = ["no-remote-exec"],
     deps = [
         "//kv_cache_manager/protocol/protobuf:meta_service_py_proto",

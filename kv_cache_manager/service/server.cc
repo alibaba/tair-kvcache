@@ -10,6 +10,7 @@
 #include "kv_cache_manager/common/loop_thread.h"
 #include "kv_cache_manager/common/net_util.h"
 #include "kv_cache_manager/common/standard_uri.h"
+#include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/config/coordination_backend.h"
 #include "kv_cache_manager/config/coordination_backend_factory.h"
 #include "kv_cache_manager/config/leader_elector.h"
@@ -161,12 +162,12 @@ bool Server::Init(const ServerConfig &config) {
     return true;
 }
 
-void Server::OnBecomeLeader() {
+bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
     ErrorCode ec = registry_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
-        return;
+        return false;
     }
 
     if (!is_startup_loaded_) {
@@ -181,12 +182,12 @@ void Server::OnBecomeLeader() {
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager recover failed");
-        return;
+        return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache garbage collector start failed, ec[%d]", static_cast<int>(ec));
-        return;
+        return false;
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
@@ -199,9 +200,11 @@ void Server::OnBecomeLeader() {
             }
         })) {
         KVCM_LOG_INFO("recover end");
+        return true;
     } else {
         KVCM_LOG_INFO("recover finished after leadership was revoked, cleanup required");
     }
+    return false;
 }
 
 void Server::OnNoLongerLeader() {
@@ -323,14 +326,16 @@ bool Server::StartRpcServer() {
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
     if (partition_reporter_) {
         meta_service_->SetRouteGuard(
-            [reporter = partition_reporter_](const grpc::ServerContext &context, const RouteKey &route) {
+            [this, reporter = partition_reporter_](const grpc::ServerContext &context, const RouteKey &route) {
                 const auto &metadata = context.client_metadata();
                 auto matches = [&](const char *name, uint64_t value) {
                     const auto it = metadata.find(name);
                     return it != metadata.end() &&
                            std::string_view(it->second.data(), it->second.size()) == std::to_string(value);
                 };
-                return reporter->Accepts(route) && matches("kvcm-route-version", kRouteProtocolVersion) &&
+                const auto epoch = leader_elector_->ReadyEpoch();
+                return epoch && matches("kvcm-leader-epoch", epoch) && reporter->Accepts(route) &&
+                       matches("kvcm-route-version", kRouteProtocolVersion) &&
                        matches("kvcm-partition", reporter->partition());
             });
     }
@@ -597,14 +602,20 @@ bool Server::CreateLeaderElector() {
 
     if (partition_reporter_) {
         report_endpoint_ = host + ":" + std::to_string(config_.GetServiceRpcPort());
-        node_id = partition_cluster_ + "/" + node_id + "/" + report_endpoint_;
+        node_id = partition_cluster_ + "/" + node_id + "/" + report_endpoint_ + "/" + partition_reporter_->process_id();
     }
     leader_elector_ = std::make_shared<LeaderElector>(coordination_backend_,
                                                       kLeaderLockKey,
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
-    leader_elector_->SetBecomeLeaderHandler([this]() { OnBecomeLeader(); });
+    if (partition_reporter_) {
+        leader_elector_->ConfigurePartitionElection(
+            [this] { return OnBecomeLeader(); },
+            [reporter = partition_reporter_](uint64_t epoch, bool ready) { reporter->Publish(epoch, ready); });
+    } else {
+        leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
+    }
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
@@ -668,9 +679,7 @@ ErrorCode Server::SetPartitionTarget(uint32_t partition, uint32_t count) {
     }
     try {
         if (leader_elector_->Start(kLeaderLockKey + "/" + partition_cluster_ + "/" + std::to_string(partition))) {
-            partition_reporter_->Start(partition, count, report_endpoint_, [this] {
-                return leader_elector_->IsLeader() && meta_impl_->AcceptingLeaderRequests();
-            });
+            partition_reporter_->Start(partition, count, report_endpoint_);
             return EC_OK;
         }
     } catch (const std::system_error &error) { KVCM_LOG_ERROR("could not start partition worker: %s", error.what()); }
@@ -814,6 +823,9 @@ void Server::Stop() {
     }
     if (partition_reporter_) {
         std::lock_guard lock(partition_mutex_);
+        // Serialize with the assignment handler before stopping the election.
+        if (leader_elector_)
+            leader_elector_->Stop();
         partition_reporter_->Stop();
     }
     KVCM_LOG_INFO("server stopping...");
@@ -826,7 +838,7 @@ void Server::Stop() {
     // Revoke Leader readiness before closing the business queue. During the
     // potentially slow cleanup, requests must still reach the original
     // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
-    if (leader_elector_) {
+    if (leader_elector_ && !partition_reporter_) {
         leader_elector_->Stop();
     }
     if (request_executor_) {

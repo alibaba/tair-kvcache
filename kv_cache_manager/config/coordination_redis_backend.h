@@ -26,6 +26,8 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
+    ErrorCode UpdateEpochLease(
+        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
@@ -140,6 +142,7 @@ private:
 
     // Lua脚本的SHA1缓存
     mutable std::mutex script_sha_mutex_;
+    std::string epoch_lease_sha1_;
     std::string try_lock_sha1_;
     std::string renew_lock_sha1_;
     std::string unlock_sha1_;

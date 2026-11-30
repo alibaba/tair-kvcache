@@ -139,6 +139,7 @@ void MetaForwarder::SendOne(
     auto call = std::make_unique<Call<Response>>(*this, std::move(done));
     call->context.set_deadline(deadline);
     call->context.AddMetadata("kvcm-route-version", std::to_string(route.version));
+    call->context.AddMetadata("kvcm-leader-epoch", std::to_string(route.leader_epoch));
     call->context.AddMetadata("kvcm-partition", std::to_string(route.partition));
     std::unique_lock lock(mutex_);
     if (closed_ || inflight_.size() >= max_inflight_) {

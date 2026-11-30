@@ -1,5 +1,6 @@
 #include "kv_cache_manager/config/coordination_redis_backend.h"
 
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -307,6 +308,62 @@ ErrorCode CoordinationRedisBackend::Unlock(const std::string &lock_key, const st
         KVCM_LOG_ERROR("Unexpected result from Unlock Lua script: %s", result.c_str());
         return EC_ERROR;
     }
+}
+
+ErrorCode CoordinationRedisBackend::UpdateEpochLease(
+    const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+    if (key.empty() || owner.empty() || (action != LeaseAction::Release && ttl_ms <= 0)) {
+        return EC_BADARGS;
+    }
+    // Keep the lock value readable by existing discovery. Its epoch key has no TTL.
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:epoch_lease
+        local holder = redis.call('GET', KEYS[1])
+        local epoch = redis.call('GET', KEYS[2])
+        if ARGV[1] == 'acquire' then
+            if holder then
+                if holder ~= ARGV[2] then return 'busy' end
+                if not epoch then return 'stale' end
+                return epoch
+            else
+                redis.call('INCR', KEYS[2])
+                epoch = redis.call('GET', KEYS[2])
+            end
+            redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+            return epoch
+        end
+        if not holder then return 'absent' end
+        if holder ~= ARGV[2] or epoch ~= ARGV[4] then return 'stale' end
+        if ARGV[1] == 'renew' then redis.call('PEXPIRE', KEYS[1], ARGV[3])
+        else redis.call('DEL', KEYS[1]) end
+        return epoch
+    )";
+    auto handle = AcquireClient();
+    if (!handle)
+        return EC_TIMEOUT;
+    const char *op = action == LeaseAction::Acquire ? "acquire" : action == LeaseAction::Renew ? "renew" : "release";
+    auto sha = GetCachedScriptSha1(epoch_lease_sha1_);
+    std::string result;
+    auto ec = handle->ExecuteScriptWithFallback(script,
+                                                {GetRedisLockKey(key), GetRedisKVKey(key + ".epoch")},
+                                                {op, owner, std::to_string(ttl_ms), std::to_string(epoch)},
+                                                sha,
+                                                result);
+    if (ec != EC_OK)
+        return ec;
+    UpdateCachedScriptSha1(epoch_lease_sha1_, sha);
+    if (result == "busy")
+        return EC_EXIST;
+    if (result == "absent")
+        return EC_NOENT;
+    if (result == "stale")
+        return EC_MISMATCH;
+    uint64_t value = 0;
+    auto parsed = std::from_chars(result.data(), result.data() + result.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != result.data() + result.size() || !value)
+        return EC_ERROR;
+    epoch = value;
+    return EC_OK;
 }
 
 ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,

@@ -52,12 +52,14 @@ struct ReplicaReport {
     uint64_t sequence = 0;
     std::string endpoint;
     bool serving_leader = false;
+    uint64_t leader_epoch = 0;
 };
 
 struct Route {
     uint64_t version;
     PartitionId partition;
     std::string endpoint;
+    uint64_t leader_epoch = 0;
 };
 
 class RoutingTable {
@@ -77,6 +79,13 @@ private:
         ReplicaReport report;
         Clock::time_point received;
     };
+    struct Term {
+        uint64_t epoch = 0;
+        std::string owner;
+        uint64_t sequence = 0;
+        bool conflict = false;
+    };
+    std::unordered_map<PartitionId, Term> terms_;
     std::shared_ptr<const BucketPolicy> policy_;
     mutable std::shared_mutex mutex_;
     // Latest receipt among reports that disagree with the pinned count.

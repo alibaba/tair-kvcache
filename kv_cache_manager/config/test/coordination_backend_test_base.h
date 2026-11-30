@@ -40,6 +40,30 @@ protected:
     std::unique_ptr<CoordinationBackend> backend_;
 };
 
+TEST_P(CoordinationBackendTest, EpochLeaseSurvivesRetriesReleaseAndExpiry) {
+    using Action = CoordinationBackend::LeaseAction;
+    auto update = [&](Action op, const char *owner, uint64_t &epoch, int64_t ttl = 5000) {
+        return backend_->UpdateEpochLease("epoch-test", owner, op, ttl, epoch);
+    };
+    uint64_t first = 0, retry = 0, second = 0, third = 0;
+    ASSERT_EQ(EC_OK, update(Action::Acquire, "A", first));
+    ASSERT_GT(first, 0u);
+    ASSERT_EQ(EC_OK, update(Action::Acquire, "A", retry)); // successful acquire, reply lost
+    ASSERT_EQ(first, retry);
+    ASSERT_EQ(EC_EXIST, update(Action::Acquire, "B", second));
+    ASSERT_EQ(EC_OK, update(Action::Renew, "A", first));
+    ASSERT_EQ(EC_OK, update(Action::Release, "A", first));
+    ASSERT_EQ(EC_OK, update(Action::Acquire, "A", second, 70));
+    ASSERT_GT(second, first);
+    ASSERT_EQ(EC_MISMATCH, update(Action::Renew, "A", first));
+    ASSERT_EQ(EC_MISMATCH, update(Action::Release, "A", first));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_EQ(EC_OK, update(Action::Acquire, "B", third));
+    ASSERT_GT(third, second);
+    ASSERT_EQ(EC_MISMATCH, update(Action::Release, "A", second));
+    ASSERT_EQ(EC_OK, update(Action::Release, "B", third));
+}
+
 // 测试初始化
 TEST_P(CoordinationBackendTest, TestInit) {
     // 测试重复初始化（应该也成功）
