@@ -78,13 +78,16 @@ private:
 
 } // namespace
 
-#define KVCM_REDIS_LOG_INFO(format, ...)                                                                               \
-    KVCM_LOG_INFO("redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
-#define KVCM_REDIS_LOG_WARN(format, ...)                                                                               \
-    KVCM_LOG_WARN("redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
-#define KVCM_REDIS_LOG_ERROR(format, ...)                                                                              \
-    KVCM_LOG_ERROR(                                                                                                    \
-        "redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
+#define KVCM_REDIS_LOG(level, format, ...)                                                                             \
+    do {                                                                                                               \
+        if (!suppress_scan_logs_) {                                                                                     \
+            KVCM_LOG_##level(                                                                                          \
+                "redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__);  \
+        }                                                                                                              \
+    } while (0)
+#define KVCM_REDIS_LOG_INFO(...) KVCM_REDIS_LOG(INFO, __VA_ARGS__)
+#define KVCM_REDIS_LOG_WARN(...) KVCM_REDIS_LOG(WARN, __VA_ARGS__)
+#define KVCM_REDIS_LOG_ERROR(...) KVCM_REDIS_LOG(ERROR, __VA_ARGS__)
 
 RedisClient::RedisClient(const StandardUri &storage_uri, ConnectionType connection_type)
     : connection_type_(connection_type)
@@ -1095,6 +1098,14 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                             std::string &out_next_cursor,
                             std::vector<std::string> &out_keys,
                             int64_t command_timeout_ms) {
+    // The idle scanner reports bounded SCAN failures with the instance ID.
+    struct RestoreLogFlag {
+        bool &flag;
+        bool previous;
+        ~RestoreLogFlag() { flag = previous; }
+    } restore_log_flag{suppress_scan_logs_, suppress_scan_logs_};
+    suppress_scan_logs_ = command_timeout_ms > 0;
+
     out_next_cursor.clear();
     out_keys.clear();
 

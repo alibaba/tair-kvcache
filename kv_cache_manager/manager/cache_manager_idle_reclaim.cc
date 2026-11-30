@@ -22,8 +22,23 @@
 #include "kv_cache_manager/meta/meta_indexer.h"
 #include "kv_cache_manager/meta/meta_indexer_manager.h"
 #include "kv_cache_manager/metrics/metrics_lifecycle.h"
+#include "kv_cache_manager/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
+
+namespace {
+constexpr int kIdleReclaimLogPeriodSeconds = 10;
+
+void RecordIdleReclaimResult(MetricsRegistry *registry, const char *result) noexcept {
+    try {
+        if (registry) {
+            ++registry->GetCounter("idle_instance_reclaim.result_count", {{"result", result}});
+        }
+    } catch (...) {
+        KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds, "failed to record idle instance reclaim result");
+    }
+}
+} // namespace
 
 void CacheManager::RememberIdleInstance(const InstanceInfoConstPtr &instance) {
     if (!idle_reclaim_supported_ || !instance) {
@@ -131,8 +146,11 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
         }
         const auto config = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
         if (config && config->cache_config()) {
-            meta_indexer_manager_->CreateMetaIndexer(
+            const auto ec = meta_indexer_manager_->CreateMetaIndexer(
                 id, config->cache_config()->meta_indexer_config(), config->revisit_interval_buckets(), instance);
+            if (ec != EC_OK && ec != EC_EXIST) {
+                RecordIdleReclaimResult(metrics_registry_.get(), "open_indexer_failed");
+            }
         }
         return std::nullopt;
     }
@@ -162,6 +180,10 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
     if (probe.metadata_revision == 0) {
         probe.metadata_revision = indexer->BeginIdleReclaimProbe();
         if (!indexer->SyncAll()) {
+            RecordIdleReclaimResult(metrics_registry_.get(), "sync_failed");
+            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                 "idle instance reclaim failed, instance[%s] stage[sync] ec[%d]",
+                                 id.c_str(), EC_ERROR);
             return false;
         }
     }
@@ -174,10 +196,19 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
         bool has_keys = false;
         std::string next_cursor;
         const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
-        if (ec != EC_OK || has_keys || next_cursor.empty()) {
+        if (ec != EC_OK || (!has_keys && next_cursor.empty())) {
+            RecordIdleReclaimResult(metrics_registry_.get(), "scan_failed");
+            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                 "idle instance reclaim failed, instance[%s] stage[scan] ec[%d]",
+                                 id.c_str(), ec == EC_OK ? EC_ERROR : ec);
+            return false;
+        }
+        if (has_keys) {
+            RecordIdleReclaimResult(metrics_registry_.get(), probe.group ? "not_empty" : "pending_has_keys");
             if (!probe.group) {
-                KVCM_INTERVAL_LOG_WARN(10, "idle instance removal pending, cannot prove empty, instance[%s] ec[%d]",
-                                       id.c_str(), ec);
+                KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                     "idle instance removal pending with remaining keys, instance[%s] stage[scan]",
+                                     id.c_str());
             }
             return false;
         }
@@ -237,12 +268,19 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         // registry entry. The registry I/O needs no metrics lifecycle lock.
         std::shared_ptr<IdleInstanceActivity> closing_activity;
         idle_activities_.Get(id, closing_activity);
-        if (registry_manager_->CompleteRemoveInstance(id) == EC_OK) {
-            if (closing_activity) {
-                idle_activities_.Erase(id);
-            }
-            KVCM_LOG_INFO("removed idle empty instance[%s]", id.c_str());
+        const auto ec = registry_manager_->CompleteRemoveInstance(id);
+        if (ec != EC_OK) {
+            RecordIdleReclaimResult(metrics_registry_.get(), "complete_failed");
+            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                                 "idle instance reclaim failed, instance[%s] stage[complete] ec[%d]",
+                                 id.c_str(), ec);
+            return;
         }
+        if (closing_activity) {
+            idle_activities_.Erase(id);
+        }
+        RecordIdleReclaimResult(metrics_registry_.get(), "removed");
+        KVCM_LOG_INFO("removed idle empty instance[%s]", id.c_str());
     };
     if (!probe.group) {
         if (registry_manager_->GetRemovingInstanceInfo(id) != probe.instance) {
@@ -318,14 +356,21 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
     const bool pending = ec == EC_OK || registry_manager_->GetRemovingInstanceInfo(id);
     gate.reopen = probe.group && !pending;
     if (ec != EC_OK) {
+        if (pending) {
+            RecordIdleReclaimResult(metrics_registry_.get(), "mark_failed");
+        }
         std::unique_lock lock(metrics_lifecycle_->mut_);
         restore(!pending);
         return;
     }
     searcher.reset();
-    if (indexer->Retire() != EC_OK) {
+    const auto retire_ec = indexer->Retire();
+    if (retire_ec != EC_OK) {
         meta_indexer_manager_->RestoreMetaIndexer(id, indexer);
-        KVCM_LOG_WARN("idle instance retirement failed, instance[%s]", id.c_str());
+        RecordIdleReclaimResult(metrics_registry_.get(), "retire_failed");
+        KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
+                             "idle instance reclaim failed, instance[%s] stage[retire] ec[%d]",
+                             id.c_str(), retire_ec);
         return;
     }
     indexer.reset();

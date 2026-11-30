@@ -1046,10 +1046,12 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
     EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
 
     request.reset();
+    EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("idle_instance_reclaim.result_count"));
     cache_manager_->RunIdleInstanceReclaim();
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    EXPECT_EQ(1U, metrics_registry_->GetCounter("idle_instance_reclaim.result_count", {{"result", "removed"}}).Get());
 
     EXPECT_EQ(EC_OK, cache_manager_->RegisterInstance(request_context_.get(),
                                                      instance->instance_group_name(),

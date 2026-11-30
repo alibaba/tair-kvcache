@@ -277,6 +277,7 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     EXPECT_EQ(std::future_status::ready, status);
     EXPECT_NE(EC_OK, scan.get());
     EXPECT_EQ(nullptr, client.context_);
+    EXPECT_FALSE(client.suppress_scan_logs_);
 }
 
 } // namespace

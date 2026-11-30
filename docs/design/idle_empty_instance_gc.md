@@ -94,7 +94,9 @@ flowchart LR
 
 ## 6. 可观测性与验收
 
-现有访问日志可用于核对保活来源。自动回收日志记录成功释放的实例，以及已进入删除阶段但判空或退役失败的实例。
+现有访问日志可用于核对保活来源，按实例 ID 筛选时需要记录相应请求载荷。每次回收完成记录一条带实例 ID 的 INFO。回收器的失败 WARN 带实例 ID、阶段和错误码，同一日志点按 10 秒限频。静默判空的 Redis SCAN 由回收器统一记录失败。有 key 的正常实例以指标计数，已进入删除阶段的实例发现残留 key 时额外记录限频 WARN。
+
+`idle_instance_reclaim.result_count` 通过 Prometheus 和 KMonitor 上报，`result` 是固定标签。结果包括 `removed`、`not_empty`、`pending_has_keys`，以及 `open_indexer_failed`、`sync_failed`、`scan_failed`、`mark_failed`、`retire_failed`、`complete_failed`。每次重试独立计数。实例 ID 由日志提供。
 
 | 场景 | 验收条件 |
 | --- | --- |
