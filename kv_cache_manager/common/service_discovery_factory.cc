@@ -1,9 +1,11 @@
 #include "kv_cache_manager/common/service_discovery_factory.h"
 
+#include <charconv>
+
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/service_discovery_url.h"
-#include "stub_source/kv_cache_manager/common/spectrum_service_discovery.h"
 #include "kv_cache_manager/common/static_service_discovery.h"
+#include "stub_source/kv_cache_manager/common/spectrum_service_discovery.h"
 #include "stub_source/kv_cache_manager/common/vipserver_service_discovery.h"
 
 namespace kv_cache_manager {
@@ -20,6 +22,16 @@ std::unique_ptr<ServiceDiscovery> CreateVipserver(const ServiceDiscoveryUrl &url
         return nullptr;
     }
     auto discovery = std::make_unique<VIPServerServiceDiscovery>();
+    if (const auto it = url_info.params.find("port"); it != url_info.params.end()) {
+        int port = 0;
+        const auto &value = it->second;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), port);
+        if (error != std::errc{} || end != value.data() + value.size() || port < 1 || port > 65535) {
+            KVCM_LOG_WARN("invalid vipserver port parameter");
+            return nullptr;
+        }
+        discovery->SetCustomPort(port);
+    }
     if (const int timeout_sec = url_info.GetIntParam("timeout", 0); timeout_sec > 0) {
         discovery->SetQueryTimeoutMs(timeout_sec * 1000);
     }

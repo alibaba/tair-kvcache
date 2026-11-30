@@ -1,6 +1,7 @@
 #include "kv_cache_manager/service/proxy_worker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,26 @@
 namespace kv_cache_manager {
 namespace {
 constexpr auto kReplicaLease = std::chrono::seconds(10);
+
+class ProxyMetaServiceHttp final : public MetaServiceHttp {
+public:
+    using MetaServiceHttp::MetaServiceHttp;
+
+    void RegisterHealthHandler(const std::atomic<bool> &healthy) {
+        RegisterGetHandler("/api/healthy",
+                           [state = &healthy](coro_http::coro_http_request &, coro_http::coro_http_response &response)
+                               -> async_simple::coro::Lazy<void> {
+                               response.add_header("Content-Type", "application/json");
+                               if (state->load()) {
+                                   response.set_status_and_content(coro_http::status_type::ok, R"({"status":"OK"})");
+                               } else {
+                                   response.set_status_and_content(coro_http::status_type::service_unavailable,
+                                                                   R"({"status":"NOT_READY"})");
+                               }
+                               co_return;
+                           });
+    }
+};
 
 class ProxyControl final : public proto::proxy::ProxyControlService::Service {
 public:
@@ -122,7 +143,8 @@ struct ProxyWorker::Runtime {
     std::shared_ptr<MetaForwarder> forwarder;
     std::unique_ptr<ProxyControl> control;
     std::unique_ptr<MetaServiceGRpc> grpc_meta;
-    std::unique_ptr<MetaServiceHttp> http_meta;
+    std::atomic<bool> healthy{false};
+    std::unique_ptr<ProxyMetaServiceHttp> http_meta;
     std::shared_ptr<LoopThread> body_budget_sampler;
     std::unique_ptr<grpc::Server> public_server;
     std::shared_ptr<LoopThread> snapshot_thread;
@@ -168,9 +190,10 @@ bool ProxyWorker::Init(const ServerConfig &config) {
         }
     }
     r.http_meta =
-        std::make_unique<MetaServiceHttp>(r.metrics, nullptr, nullptr, r.executor, nullptr, body_budget, nullptr);
+        std::make_unique<ProxyMetaServiceHttp>(r.metrics, nullptr, nullptr, r.executor, nullptr, body_budget, nullptr);
     r.http_meta->SetForwarder(r.forwarder);
     r.http_meta->RegisterHandler();
+    r.http_meta->RegisterHealthHandler(r.healthy);
     return true;
 }
 
@@ -207,11 +230,13 @@ bool ProxyWorker::Start() {
     }
     auto recorder = std::make_shared<SnapshotRecorder>(r.routes, r.config.GetServiceRpcPort());
     r.snapshot_thread = LoopThread::CreateLoopThread([recorder] { recorder->Sample(); }, 2000000, "proxy-snapshot");
+    r.healthy.store(r.snapshot_thread != nullptr);
     return r.snapshot_thread != nullptr;
 }
 
 void ProxyWorker::Stop() {
     auto &r = *runtime_;
+    r.healthy.store(false);
     if (r.body_budget_sampler) {
         r.body_budget_sampler->Stop();
     }

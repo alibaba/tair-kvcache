@@ -163,11 +163,13 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.service.rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_rpc_port_ = std::stoi(value);
+         config->service_rpc_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.http_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_http_port_ = std::stoi(value);
+         config->service_http_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.admin_rpc_port",
@@ -476,6 +478,8 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 
 void ServerConfig::UpdateDefaultConfig() {
     worker_type_ = "kvcm";
+    service_rpc_port_configured_ = false;
+    service_http_port_configured_ = false;
     proxy_discovery_uri_.clear();
     advertised_host_.clear();
     service_grpc_max_threads_ = 0;

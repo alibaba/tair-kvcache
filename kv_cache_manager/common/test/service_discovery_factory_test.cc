@@ -44,3 +44,10 @@ TEST_F(ServiceDiscoveryFactoryTest, TestSpectrumEmptyVsidReturnsNullptr) {
 TEST_F(ServiceDiscoveryFactoryTest, TestVipserverEmptyDomainReturnsNullptr) {
     EXPECT_EQ(ServiceDiscoveryFactory::CreateServiceDiscovery("vipserver://"), nullptr);
 }
+
+TEST_F(ServiceDiscoveryFactoryTest, TestVipserverRejectsInvalidPortBeforeSdkInitialization) {
+    for (const auto *port : {"", "0", "-1", "65536", "abc", "7381extra", "999999999999999999999"}) {
+        EXPECT_EQ(ServiceDiscoveryFactory::CreateServiceDiscovery(std::string("vipserver://test.domain?port=") + port),
+                  nullptr);
+    }
+}
