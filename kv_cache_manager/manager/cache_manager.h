@@ -316,6 +316,22 @@ public:
     void SetRevisitHistogramConfig(const std::vector<double> &boundaries);
 
 private:
+    class InstanceRemovalGuard {
+    public:
+        InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id);
+        ~InstanceRemovalGuard();
+
+        bool acquired() const { return acquired_; }
+
+        InstanceRemovalGuard(const InstanceRemovalGuard &) = delete;
+        InstanceRemovalGuard &operator=(const InstanceRemovalGuard &) = delete;
+
+    private:
+        MetricsLifecycle &lifecycle_;
+        std::string instance_id_;
+        bool acquired_ = false;
+    };
+
     struct IdleInstanceActivity {
         std::mutex mutex;
         InstanceInfoConstPtr instance;

@@ -11,6 +11,7 @@ cc_library(
     name = "cache_manager",
     srcs = [
         "cache_manager.cc",
+        "cache_manager_idle_reclaim.cc",
     ],
     hdrs = [
         "cache_manager.h",
