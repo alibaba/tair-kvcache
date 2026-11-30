@@ -153,12 +153,8 @@ bool ProxyWorker::Init(const ServerConfig &config) {
     self.set_meta_rpc_port(config.GetServiceRpcPort());
     self.set_meta_http_port(config.GetServiceHttpPort());
     self.set_node_id(self.host() + ":" + std::to_string(self.meta_rpc_port()));
-    r.forwarder = std::make_shared<MetaForwarder>(r.routes,
-                                                  self,
-                                                  kReplicaLease,
-                                                  config.GetServiceWorkerQueueCapacity(),
-                                                  config.ProxyDownstreamChannelCount(),
-                                                  config.ProxyDownstreamCqThreadNum());
+    r.forwarder =
+        std::make_shared<MetaForwarder>(r.routes, self, kReplicaLease, config.GetServiceWorkerQueueCapacity());
     r.control = std::make_unique<ProxyControl>(r.routes);
     r.grpc_meta = std::make_unique<MetaServiceGRpc>(r.metrics, nullptr, nullptr, r.executor);
     r.grpc_meta->SetForwarder(r.forwarder);

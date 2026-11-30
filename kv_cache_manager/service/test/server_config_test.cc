@@ -268,34 +268,6 @@ TEST_F(ServerConfigTest, HttpReportEventBodyBudgetValidation) {
     EXPECT_EQ(268435456u, config.GetHttpReportEventBodyBudgetBytes());
 }
 
-TEST_F(ServerConfigTest, ProxyDownstreamConcurrencyConfig) {
-    ServerConfig config;
-    ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(1u, config.ProxyDownstreamChannelCount());
-    EXPECT_EQ(1u, config.ProxyDownstreamCqThreadNum());
-    ASSERT_TRUE(
-        config.Parse("", {{"kvcm.proxy.downstream_channel_count", "4"}, {"kvcm.proxy.downstream_cq_thread_num", "2"}}));
-    EXPECT_EQ(4u, config.ProxyDownstreamChannelCount());
-    EXPECT_EQ(2u, config.ProxyDownstreamCqThreadNum());
-    EXPECT_EQ(2u, config.GetServiceGrpcCqThreadNum());
-    for (const auto *key : {"kvcm.proxy.downstream_channel_count", "kvcm.proxy.downstream_cq_thread_num"}) {
-        SCOPED_TRACE(key);
-        ASSERT_TRUE(config.Parse("", {{key, "64"}}));
-        for (const auto *value : {"", "0", "-1", "+1", "65", "1x", "4294967296"}) {
-            SCOPED_TRACE(value);
-            EXPECT_FALSE(config.Parse("", {{key, value}}));
-        }
-    }
-    ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(1u, config.ProxyDownstreamChannelCount());
-    EXPECT_EQ(1u, config.ProxyDownstreamCqThreadNum());
-    ScopedEnv channels("kvcm_proxy_downstream_channel_count", "3");
-    ScopedEnv pollers("kvcm_proxy_downstream_cq_thread_num", "4");
-    ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(3u, config.ProxyDownstreamChannelCount());
-    EXPECT_EQ(4u, config.ProxyDownstreamCqThreadNum());
-}
-
 TEST_F(ServerConfigTest, GrpcCompletionQueueThreads) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));

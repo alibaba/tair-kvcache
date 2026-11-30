@@ -68,16 +68,6 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->proxy_discovery_uri_ = value;
          return !value.empty();
      }},
-    {"kvcm.proxy.downstream_channel_count", [](const std::string &value, ServerConfig *config) {
-         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
-                ParseUint32Setting(value, config->proxy_downstream_channel_count_) &&
-                config->proxy_downstream_channel_count_ >= 1 && config->proxy_downstream_channel_count_ <= 64;
-     }},
-    {"kvcm.proxy.downstream_cq_thread_num", [](const std::string &value, ServerConfig *config) {
-         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
-                ParseUint32Setting(value, config->proxy_downstream_cq_thread_num_) &&
-                config->proxy_downstream_cq_thread_num_ >= 1 && config->proxy_downstream_cq_thread_num_ <= 64;
-     }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
          config->registry_storage_uri_ = value;
@@ -487,8 +477,6 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 void ServerConfig::UpdateDefaultConfig() {
     worker_type_ = "kvcm";
     proxy_discovery_uri_.clear();
-    proxy_downstream_channel_count_ = 1;
-    proxy_downstream_cq_thread_num_ = 1;
     advertised_host_.clear();
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;

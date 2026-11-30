@@ -3,10 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <grpcpp/grpcpp.h>
-#include <stdexcept>
-#ifdef __linux__
-#include <pthread.h>
-#endif
 
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/service/proxy/broadcast_result.h"
@@ -22,46 +18,19 @@ proto::meta::Status *InitProxyStatus(const std::string &trace_id, proto::meta::C
 MetaForwarder::MetaForwarder(RoutingTable &routes,
                              proto::meta::MetaNodeEndpoint self,
                              std::chrono::milliseconds lease,
-                             size_t max_inflight,
-                             size_t channel_count,
-                             size_t poller_count)
-    : routes_(routes)
-    , self_(std::move(self))
-    , lease_(lease)
-    , max_inflight_(max_inflight)
-    , channel_count_(channel_count) {
-    if (!channel_count || !poller_count) {
-        throw std::invalid_argument("proxy downstream channel and poller counts must be positive");
-    }
-    pollers_.reserve(poller_count);
-    try {
-        for (size_t i = 0; i < poller_count; ++i) {
-            pollers_.emplace_back([this] {
-#ifdef __linux__
-                pthread_setname_np(pthread_self(), "kvcm_proxy_cq");
-#endif
-                void *tag;
-                bool ok;
-                while (queue_.Next(&tag, &ok)) {
-                    std::unique_ptr<Completion> completion(static_cast<Completion *>(tag));
-                    completion->Finish(ok);
-                }
-            });
+                             size_t max_inflight)
+    : routes_(routes), self_(std::move(self)), lease_(lease), max_inflight_(max_inflight), poller_([this] {
+        void *tag;
+        bool ok;
+        while (queue_.Next(&tag, &ok)) {
+            std::unique_ptr<Completion> completion(static_cast<Completion *>(tag));
+            completion->Finish(ok);
         }
-    } catch (...) {
-        queue_.Shutdown();
-        for (auto &poller : pollers_) {
-            poller.join();
-        }
-        throw;
-    }
-}
+    }) {}
 
 MetaForwarder::~MetaForwarder() {
     queue_.Shutdown();
-    for (auto &poller : pollers_) {
-        poller.join();
-    }
+    poller_.join();
 }
 
 void MetaForwarder::Close() {
@@ -186,23 +155,11 @@ void MetaForwarder::SendOne(
         // default 4 MiB receive limit even when the request itself is small.
         grpc::ChannelArguments args;
         args.SetMaxReceiveMessageSize(-1);
-        // gRPC otherwise shares subchannels for identical endpoints/arguments,
-        // which would collapse this pool back onto one HTTP/2 connection.
-        if (channel_count_ > 1) {
-            args.SetInt("grpc.use_local_subchannel_pool", 1);
-        }
-        Peer replacement;
-        replacement.endpoint = route.endpoint;
-        replacement.stubs.reserve(channel_count_);
-        for (size_t i = 0; i < channel_count_; ++i) {
-            replacement.stubs.push_back(proto::meta::MetaService::NewStub(
-                grpc::CreateCustomChannel(route.endpoint, grpc::InsecureChannelCredentials(), args)));
-        }
-        // Publish the complete pool. Admitted calls retain their old stubs
-        // across endpoint changes, and Close still cancels every admitted call.
-        peer = std::move(replacement);
+        peer.stub = proto::meta::MetaService::NewStub(
+            grpc::CreateCustomChannel(route.endpoint, grpc::InsecureChannelCredentials(), args));
+        peer.endpoint = route.endpoint;
     }
-    call->stub = peer.stubs[peer.next_channel++ % peer.stubs.size()];
+    call->stub = peer.stub;
     // Reserve capacity and make the context visible to Close before starting
     // the RPC. TryCancel also applies when gRPC has not created the call yet.
     inflight_.insert(&call->context);

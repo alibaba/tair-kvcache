@@ -7,7 +7,6 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 #include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
 #include "kv_cache_manager/routing/routing_table.h"
@@ -25,9 +24,7 @@ public:
     MetaForwarder(RoutingTable &routes,
                   proto::meta::MetaNodeEndpoint self,
                   std::chrono::milliseconds lease,
-                  size_t max_inflight,
-                  size_t channel_count = 1,
-                  size_t poller_count = 1);
+                  size_t max_inflight);
     ~MetaForwarder();
     void Close();
     MetaForwarder(const MetaForwarder &) = delete;
@@ -104,17 +101,15 @@ private:
     const proto::meta::MetaNodeEndpoint self_;
     const std::chrono::milliseconds lease_;
     const size_t max_inflight_;
-    const size_t channel_count_;
     std::mutex mutex_;
     struct Peer {
         std::string endpoint;
-        std::vector<std::shared_ptr<proto::meta::MetaService::Stub>> stubs;
-        size_t next_channel = 0;
+        std::shared_ptr<proto::meta::MetaService::Stub> stub;
     };
     std::unordered_map<PartitionId, Peer> peers_;
     bool closed_ = false;
     std::unordered_set<grpc::ClientContext *> inflight_;
     grpc::CompletionQueue queue_;
-    std::vector<std::thread> pollers_;
+    std::thread poller_;
 };
 } // namespace kv_cache_manager
