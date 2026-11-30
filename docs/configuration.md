@@ -59,8 +59,8 @@ Proxy `GET /api/healthy` 只表示自身 HTTP/gRPC 已启动且未停止，不�
 KVCM 原健康接口及日志目录保持不变。
 
 KVCM 向 Proxy 上报继续使用 `kvcm_proxy_discovery_uri`，例如
-`vipserver://domain?port=7381`。VipServer 的 `port` 是可选参数（1–65535），
-同时覆盖单端点和全部端点查询的端口及 `host`；省略时沿用注册端口。
+`vipserver://domain`。VipServer 直接使用发现结果中的注册端口；
+同容器部署时，将对应发现域的注册端口设置为 Proxy RPC 端口（默认 7381）。
 
 ### 通用服务配置
 

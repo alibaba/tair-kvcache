@@ -24,7 +24,6 @@ public:
 
     // 占位 setter：开源构建保持 ABI 与 internal 一致。
     void SetQueryTimeoutMs(int /*timeout_ms*/) {}
-    void SetCustomPort(int /*port*/) {}
 };
 
 } // namespace kv_cache_manager
