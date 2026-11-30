@@ -231,6 +231,7 @@ struct KmonitorMetricsReporter::Context {
     DECLARE_METRICS(cache_gc, event_report_probe_count);
     DECLARE_METRICS(cache_gc, event_report_probe_unknown_count);
     DECLARE_METRICS(cache_gc, event_report_delete_location_count);
+    DECLARE_METRICS(idle_instance_reclaim, result_count);
 
     // cache manager
     DECLARE_METRICS(cache_manager, write_location_expire_size);
@@ -575,6 +576,7 @@ bool KmonitorMetricsReporter::InitMetrics() {
     REGISTER_GAUGE_METRIC(cache_gc, event_report_probe_count);
     REGISTER_GAUGE_METRIC(cache_gc, event_report_probe_unknown_count);
     REGISTER_GAUGE_METRIC(cache_gc, event_report_delete_location_count);
+    REGISTER_GAUGE_METRIC(idle_instance_reclaim, result_count);
 
     // cache manager
     REGISTER_GAUGE_METRIC(cache_manager, write_location_expire_size);
@@ -1213,6 +1215,8 @@ void KmonitorMetricsReporter::ReportInterval() {
                                "cache_gc.event_report_probe_unknown_count");
         report_registry_metric(ctx_->cache_gc_event_report_delete_location_count_metrics.get(),
                                "cache_gc.event_report_delete_location_count");
+        report_registry_metric(ctx_->idle_instance_reclaim_result_count_metrics.get(),
+                               "idle_instance_reclaim.result_count");
     } while (false);
 
     do {

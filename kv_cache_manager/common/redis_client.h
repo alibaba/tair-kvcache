@@ -52,11 +52,13 @@ public:
     std::vector<ErrorCode> GetFieldNamesWithPrefix(const std::vector<std::string> &keys,
                                                    const std::string &field_prefix,
                                                    std::vector<std::vector<std::string>> &out_field_names_vec);
+    // Idle reclaim uses a bounded scan with cursors tied to the Redis server process.
     ErrorCode Scan(const std::string &matching_prefix,
                    const std::string &cursor,
                    const int64_t limit,
                    std::string &out_next_cursor,
-                   std::vector<std::string> &out_keys);
+                   std::vector<std::string> &out_keys,
+                   int64_t idle_reclaim_timeout_ms = 0);
     ErrorCode Rand(const std::string &matching_prefix, const int64_t count, std::vector<std::string> &out_keys);
 
     using ReplyUPtr = std::unique_ptr<redisReply, void (*)(void *)>;
@@ -116,5 +118,6 @@ private:
     int64_t timeout_ms_ = 2000;
     int64_t retry_count_ = 2;
     int64_t randomkey_batch_num_ = 20;
+    bool suppress_scan_logs_ = false;
 };
 } // namespace kv_cache_manager

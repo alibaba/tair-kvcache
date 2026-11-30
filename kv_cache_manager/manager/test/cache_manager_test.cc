@@ -1014,6 +1014,140 @@ TEST_F(CacheManagerTest, TestInitRejectsInvalidMigrationWorkerBudget) {
     }
 }
 
+TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistrationAfterCompletion) {
+    const std::string id = "test_instance";
+    auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    ASSERT_NE(nullptr, instance);
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+
+    const auto group = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
+    ASSERT_NE(nullptr, group);
+    auto enabled = *group;
+    enabled.set_version(group->version() + 1);
+    enabled.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), enabled, group->version()));
+    cache_manager_->RunIdleInstanceReclaim();
+
+    bool closing = false;
+    auto request = cache_manager_->TrackIdleInstanceRequest(id, &closing);
+    ASSERT_NE(nullptr, request);
+    ASSERT_FALSE(closing);
+    {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        std::lock_guard lock(activity->mutex);
+        activity->last_access -= std::chrono::seconds(2);
+    }
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+
+    request.reset();
+    EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("idle_instance_reclaim.result_count"));
+    {
+        std::shared_lock lock(cache_manager_->metrics_lifecycle_->mut_);
+        auto scan = std::async(std::launch::async, [&] { cache_manager_->RunIdleInstanceReclaim(); });
+        const auto status = scan.wait_for(std::chrono::seconds(2));
+        bool rejected = false;
+        auto visit = cache_manager_->TrackIdleInstanceRequest(id, &rejected, /*record_activity=*/false);
+        lock.unlock();
+        scan.get();
+        EXPECT_EQ(std::future_status::ready, status);
+        EXPECT_FALSE(rejected);
+        EXPECT_NE(nullptr, visit);
+        ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    }
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    EXPECT_EQ(1U, metrics_registry_->GetCounter("idle_instance_reclaim.result_count", {{"result", "removed"}}).Get());
+
+    EXPECT_EQ(EC_OK, cache_manager_->RegisterInstance(request_context_.get(),
+                                                     instance->instance_group_name(),
+                                                     id,
+                                                     instance->block_size(),
+                                                     instance->location_spec_infos(),
+                                                     instance->model_deployment(),
+                                                     instance->location_spec_groups(),
+                                                     CacheManager::QueryType::QT_UNSPECIFIED,
+                                                     std::nullopt)
+                         .first);
+    cache_manager_->RunIdleInstanceReclaim();
+    const auto registered_again = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    EXPECT_NE(nullptr, registered_again);
+    EXPECT_NE(instance, registered_again);
+}
+
+TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite) {
+    class PagedProbeBackend : public MetaLocalBackend {
+    public:
+        size_t pages_read = 0;
+
+        ErrorCode ProbeIdleReclaimKeys(RequestContext *,
+                                       const std::string &,
+                                       std::string &next_cursor,
+                                       bool &has_keys) noexcept override {
+            // Later SCAN pages may all be empty after a write behind the cursor.
+            next_cursor = std::to_string(++pages_read);
+            has_keys = false;
+            return EC_OK;
+        }
+    };
+
+    const std::string id = "test_instance";
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    ASSERT_NE(nullptr, instance);
+    const auto group = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
+    ASSERT_NE(nullptr, group);
+    auto enabled = *group;
+    enabled.set_version(group->version() + 1);
+    enabled.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), enabled, group->version()));
+
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->RunIdleInstanceReclaim(); // Start the observation window.
+    {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        std::lock_guard lock(activity->mutex);
+        activity->last_access -= std::chrono::seconds(2);
+    }
+
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    auto backend = std::make_unique<PagedProbeBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(id, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto *backend_ptr = backend.get();
+    ASSERT_EQ(EC_OK, indexer->backend_manager_->persistent_backend_->Close());
+    indexer->backend_manager_->persistent_backend_ = std::move(backend);
+
+    cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_TRUE(cache_manager_->idle_probe_);
+    ASSERT_NE(SCAN_BASE_CURSOR, cache_manager_->idle_probe_->cursor);
+    const size_t pages_read = backend_ptr->pages_read;
+
+    // Write through the indexer without renewing the instance's activity.
+    CacheLocationMapVector locations(1);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer->Put(request_context_.get(), {123}, locations, properties).ec);
+    indexer.reset();
+
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_FALSE(cache_manager_->idle_probe_);
+    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    const auto retained = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, retained);
+    EXPECT_EQ(1U, retained->GetKeyCount());
+    EXPECT_EQ(pages_read, backend_ptr->pages_read);
+}
+
 TEST_F(CacheManagerTest, TestRegisterInstance) {
     // register same instance in each round
     {
