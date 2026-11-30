@@ -88,7 +88,6 @@ cc_library(
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:concurrent_hash_map",
         "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:scoped_io_deadline",
         "//kv_cache_manager/data_storage",
         "//kv_cache_manager/protocol/protobuf:service_cc_proto",
     ],

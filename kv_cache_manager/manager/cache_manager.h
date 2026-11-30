@@ -37,7 +37,6 @@ class LoopThread;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
-class MetaStorageBackend;
 class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
@@ -350,18 +349,17 @@ private:
         uint64_t activity_revision = 0;
         uint64_t metadata_revision = 0;
         std::string cursor = "0";
-        std::shared_ptr<MetaStorageBackend> recovery_backend = nullptr;
     };
 
     void RememberIdleInstance(const InstanceInfoConstPtr &instance);
-    std::optional<IdleInstanceProbe> StartIdleInstanceProbe(const InstanceInfoConstPtr &instance,
-                                                          const std::shared_ptr<const InstanceGroup> &group,
-                                                          bool retired);
+    std::optional<IdleInstanceProbe> StartIdleInstanceProbe(RequestContext *request_context,
+                                                          const InstanceInfoConstPtr &instance,
+                                                          const std::shared_ptr<const InstanceGroup> &group);
     bool AdvanceIdleInstanceProbe(RequestContext *request_context);
     void RunIdleInstanceReclaim();
-    void CommitIdleInstanceRemoval(const IdleInstanceProbe &probe,
+    void CommitIdleInstanceRemoval(RequestContext *request_context,
+                                   const IdleInstanceProbe &probe,
                                    std::shared_ptr<MetaIndexer> expected_indexer);
-    void CompleteIdleInstanceRemoval(const std::string &id, const std::string &removal_id);
     bool idle_reclaim_supported_ = false;
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;

@@ -33,8 +33,6 @@ cc_library(
         "//kv_cache_manager/common:bounded_parallel",
         "//kv_cache_manager/common:concurrent_hash_map",
         "//kv_cache_manager/common:loop_thread",
-        "//kv_cache_manager/common:scoped_io_deadline",
-        "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/config",
         "//kv_cache_manager/data_storage",
         "//kv_cache_manager/event:event_publisher",

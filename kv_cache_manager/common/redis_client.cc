@@ -8,16 +8,11 @@
 
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/scoped_io_deadline.h"
 #include "unistd.h"
 
 namespace kv_cache_manager {
 
 namespace {
-
-timeval MillisecondsToTimeval(int64_t timeout_ms) {
-    return {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-}
 
 // Keep coordination handshakes independent of metadata recovery.
 class RedisConnectLimiter {
@@ -179,11 +174,7 @@ bool RedisClient::GetReplyStrOrNil(const redisReply *reply, std::string &out_str
 }
 
 bool RedisClient::Connect() {
-    const auto timeout_ms = ScopedIoDeadline::LimitMillis(timeout_ms_);
-    if (timeout_ms <= 0) {
-        return false;
-    }
-    RedisConnectLimiter::Permit permit(RedisConnectLimiter::Instance(connection_type_), timeout_ms);
+    RedisConnectLimiter::Permit permit(RedisConnectLimiter::Instance(connection_type_), timeout_ms_);
     if (!permit) {
         KVCM_REDIS_LOG_WARN("timed out waiting for Redis connection concurrency permit");
         return false;
@@ -194,21 +185,16 @@ bool RedisClient::Connect() {
 bool RedisClient::DoConnect() {
     Disconnect();
 
-    const auto timeout_ms = ScopedIoDeadline::LimitMillis(timeout_ms_);
-    if (timeout_ms <= 0) {
-        return false;
-    }
-    context_ = redisConnectWithTimeout(host_.c_str(), port_, MillisecondsToTimeval(timeout_ms));
+    struct timeval timeout;
+    timeout.tv_sec = timeout_ms_ / 1000;
+    timeout.tv_usec = (timeout_ms_ % 1000) * 1000;
+    context_ = redisConnectWithTimeout(host_.c_str(), port_, timeout);
     if (!IsContextOk()) {
         KVCM_REDIS_LOG_WARN("fail to connect to redis");
         return false;
     }
     // Apply the connection timeout to PING/AUTH/SELECT I/O as well.
-    const auto set_handshake_timeout = [this] {
-        const auto remaining = ScopedIoDeadline::LimitMillis(timeout_ms_);
-        return remaining > 0 && redisSetTimeout(context_, MillisecondsToTimeval(remaining)) == REDIS_OK;
-    };
-    if (!set_handshake_timeout()) {
+    if (redisSetTimeout(context_, timeout) != REDIS_OK) {
         KVCM_REDIS_LOG_WARN("fail to set redis I/O timeout");
         return false;
     }
@@ -225,16 +211,10 @@ bool RedisClient::DoConnect() {
         std::string error_str(ping_reply_1->str);
         static const std::string auth_str = "NOAUTH";
         if (error_str.size() >= auth_str.size() && error_str.compare(0, auth_str.size(), auth_str.c_str()) == 0) {
-            if (ScopedIoDeadline::Active() && !set_handshake_timeout()) {
-                return false;
-            }
             // do auth
             ReplyUPtr auth_reply((redisReply *)redisCommand(context_, "AUTH %s", user_info_.c_str()), freeReplyObject);
             if (!IsReplyOk(auth_reply.get())) {
                 KVCM_REDIS_LOG_WARN("auth fail");
-                return false;
-            }
-            if (ScopedIoDeadline::Active() && !set_handshake_timeout()) {
                 return false;
             }
             ReplyUPtr ping_reply_2((redisReply *)redisCommand(context_, "PING"), freeReplyObject);
@@ -250,9 +230,6 @@ bool RedisClient::DoConnect() {
     }
 
     if (db_ > 0) {
-        if (ScopedIoDeadline::Active() && !set_handshake_timeout()) {
-            return false;
-        }
         ReplyUPtr select_reply((redisReply *)redisCommand(context_, "SELECT %ld", db_), freeReplyObject);
         if (!IsReplyOk(select_reply.get())) {
             KVCM_REDIS_LOG_WARN("fail to select redis db[%ld]", db_);
@@ -334,9 +311,6 @@ ErrorCode RedisClient::CommandPipeline(const std::vector<CmdArgs> &cmds, std::ve
     if (cmds.empty()) {
         return EC_BADARGS;
     }
-    if (ScopedIoDeadline::Active()) {
-        return CommandPipelineWithDeadline(cmds, out_replies);
-    }
     for (int32_t count = 0; count < retry_count_; ++count) {
         if (!IsContextOk() && !Reconnect()) {
             KVCM_REDIS_LOG_ERROR("fail to reconnect before pipeline, try count[%d]", count);
@@ -357,31 +331,6 @@ ErrorCode RedisClient::CommandPipeline(const std::vector<CmdArgs> &cmds, std::ve
 
     KVCM_REDIS_LOG_ERROR("pipeline all fail, try count[%ld]", retry_count_);
     return EC_IO_ERROR;
-}
-
-ErrorCode RedisClient::CommandPipelineWithDeadline(const std::vector<CmdArgs> &cmds,
-                                                    std::vector<ReplyUPtr> &out_replies) {
-    if (ScopedIoDeadline::Expired()) {
-        return EC_TIMEOUT;
-    }
-    if (!IsContextOk() && !Reconnect()) {
-        Disconnect();
-        return EC_IO_ERROR;
-    }
-    const auto remaining = ScopedIoDeadline::LimitMillis(timeout_ms_);
-    if (remaining <= 0) {
-        return EC_TIMEOUT;
-    }
-    if (redisSetTimeout(context_, MillisecondsToTimeval(remaining)) != REDIS_OK) {
-        Disconnect();
-        return EC_IO_ERROR;
-    }
-    out_replies = TryExecPipeline(cmds);
-    // The registry and metadata pools also serve callers with the usual timeout policy.
-    if (out_replies.size() != cmds.size() || !IsContextOk() || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
-        Disconnect();
-    }
-    return out_replies.size() == cmds.size() ? EC_OK : EC_IO_ERROR;
 }
 
 std::vector<ErrorCode> RedisClient::BatchWrite(const std::vector<CmdArgs> &cmds, bool &out_all_ok) {
@@ -1144,13 +1093,30 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                             const std::string &cursor,
                             const int64_t limit,
                             std::string &out_next_cursor,
-                            std::vector<std::string> &out_keys) {
+                            std::vector<std::string> &out_keys,
+                            int64_t command_timeout_ms) {
     out_next_cursor.clear();
     out_keys.clear();
 
     std::string pattern = matching_prefix + "*";
     CmdArgs scan_cmd{"SCAN", cursor, "MATCH", pattern, "COUNT", std::to_string(limit)};
-    std::vector<ReplyUPtr> scan_replies = CommandPipeline({scan_cmd});
+    std::vector<ReplyUPtr> scan_replies;
+    if (command_timeout_ms > 0) {
+        timeval timeout{};
+        timeout.tv_sec = command_timeout_ms / 1000;
+        timeout.tv_usec = (command_timeout_ms % 1000) * 1000;
+        if ((!IsContextOk() && !Connect()) || redisSetTimeout(context_, timeout) != REDIS_OK) {
+            Disconnect();
+            return EC_IO_ERROR;
+        }
+        scan_replies = TryExecPipeline({scan_cmd});
+        // Discard a failed connection so a late reply cannot reach the next borrower.
+        if (scan_replies.empty() || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
+            Disconnect();
+        }
+    } else {
+        scan_replies = CommandPipeline({scan_cmd});
+    }
     if (/*scan_cmds.size()*/ 1 != scan_replies.size()) {
         KVCM_REDIS_LOG_ERROR("redis scan fail, pipeline [1] != scan_replies.size[%lu]", scan_replies.size());
         return EC_ERROR;

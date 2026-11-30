@@ -56,7 +56,8 @@ public:
                    const std::string &cursor,
                    const int64_t limit,
                    std::string &out_next_cursor,
-                   std::vector<std::string> &out_keys);
+                   std::vector<std::string> &out_keys,
+                   int64_t command_timeout_ms = 0);
     ErrorCode Rand(const std::string &matching_prefix, const int64_t count, std::vector<std::string> &out_keys);
 
     using ReplyUPtr = std::unique_ptr<redisReply, void (*)(void *)>;
@@ -107,8 +108,6 @@ protected:
     virtual std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds);
 
 private:
-    ErrorCode CommandPipelineWithDeadline(const std::vector<CmdArgs> &cmds, std::vector<ReplyUPtr> &out_replies);
-
     ConnectionType connection_type_;
     redisContext *context_ = nullptr;
     std::string user_info_;

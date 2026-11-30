@@ -280,7 +280,6 @@ cc_library(
     deps = [
         ":common",
         ":env_util",
-        ":scoped_io_deadline",
         ":standard_uri",
         "@hiredis",
     ],
@@ -318,12 +317,6 @@ cc_library(
     hdrs = [
         "client_pool.h",
     ],
-    deps = [":scoped_io_deadline"],
-)
-
-cc_library(
-    name = "scoped_io_deadline",
-    hdrs = ["scoped_io_deadline.h"],
 )
 
 cc_library(

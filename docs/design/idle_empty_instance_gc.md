@@ -44,7 +44,7 @@ Redis HA 由后续 PR 处理。Follower 能接纳带实例 ID 的 `GetClusterInf
 
 ## 4. 判空与删除提交
 
-Leader 在恢复后启动低频实例扫描，按启用组枚举候选。`DoRecover()` 可能把部分恢复交给后台重试，新的候选须同时具备完整注册信息和已就绪的 indexer。以实例为单位推进各阶段，每轮最多扫描八页，未完成的探测保留游标供后续推进。达到静默超时即有资格进入扫描，实际回收还受扫描预算和后端可用性影响。普通 key/Location GC 开关由原路径管理，实例回收由组策略控制。 [恢复与实例管理](../../kv_cache_manager/manager/cache_manager.cc) · [普通 GC 启动](../../kv_cache_manager/manager/cache_garbage_collector.cc)
+Leader 在恢复后启动低频实例扫描，按启用组枚举候选。`DoRecover()` 可能把部分恢复交给后台重试，候选须同时具备完整注册信息和已就绪的 indexer。以实例为单位推进各阶段，按轮限制并发、Redis 页数和 I/O，未完成的探测保留游标供后续推进。达到静默超时即有资格进入扫描，实际回收还受扫描预算和后端可用性影响。普通 key/Location GC 开关由原路径管理，实例回收由组策略控制。 [恢复与实例管理](../../kv_cache_manager/manager/cache_manager.cc) · [普通 GC 启动](../../kv_cache_manager/manager/cache_garbage_collector.cc)
 
 ### 4.1 判空范围
 
@@ -89,8 +89,8 @@ flowchart LR
 
 - **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。HTTP 和 gRPC 在既有请求入口挂接实例状态，沿用现有执行器。单进程的请求入口保留运行时实例引用，以覆盖策略启用前就已入队的请求。已观测的实例才更新活跃时间。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../kv_cache_manager/manager/cache_manager_idle_reclaim.cc)
 - **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。写会话、迁移和 EventReport 优先用现有状态或引用确认在途，自动候选遇忙跳过。
-- **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。自动回收尝试获取 Registry 和 metrics 生命周期锁，遇忙跳过。分页扫描、`SyncAll` 和退役在这些锁之外执行。 [手工删除](../../kv_cache_manager/manager/cache_manager.cc) · [注册表写入](../../kv_cache_manager/config/registry_manager.cc)
-- **停止与 I/O 预算。** 回收线程每轮给 Redis 建连、命令、连接池等待和异步写屏障共用 2 秒预算，命令在本轮内发出一次。降级或关闭时停止开始新阶段，等待当前受预算约束的操作返回。尚未提交的探测丢弃，已经进入删除阶段的实例保留标记供接续。重启后缺少 indexer 时，使用同步元数据后端复核待删除实例的持久 key。该预算用于回收线程的 Redis 等待，同步 DNS 和本地文件系统调用仍由系统处理。 [回收线程](../../kv_cache_manager/manager/cache_manager_idle_reclaim.cc) · [Redis 命令](../../kv_cache_manager/common/redis_client.cc)
+- **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。分页扫描、`SyncAll`、退役和重试在这些锁之外执行。注册表的删除标记和收尾复用已有 Registry 写锁。 [手工删除](../../kv_cache_manager/manager/cache_manager.cc) · [注册表写入](../../kv_cache_manager/config/registry_manager.cc) · [现有生命周期锁](../../kv_cache_manager/metrics/metrics_lifecycle.h)
+- **Redis 判空超时。** 静默回收的每条 Redis `SCAN` 使用 2 秒 socket 读写超时。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../kv_cache_manager/common/redis_client.cc)
 
 ## 6. 可观测性与验收
 

@@ -433,7 +433,8 @@ ErrorCode MetaRedisBackend::ProbeIdleReclaimKeys(RequestContext * /*request_cont
         return EC_TIMEOUT;
     }
     std::vector<std::string> keys;
-    const auto ec = handle->Scan(EscapeRedisScanPrefix(cache_key_prefix_), cursor, 256, next_cursor, keys);
+    const auto ec =
+        handle->Scan(EscapeRedisScanPrefix(cache_key_prefix_), cursor, 256, next_cursor, keys, /*command_timeout_ms=*/2000);
     has_keys = !keys.empty();
     return ec;
 }

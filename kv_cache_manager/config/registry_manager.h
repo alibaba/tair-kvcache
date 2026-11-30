@@ -7,7 +7,6 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -85,16 +84,10 @@ public:
     ErrorCode BeginRemoveInstance(RequestContext *request_context, const std::string &instance_id);
     ErrorCode BeginIdleInstanceRemoval(const std::shared_ptr<const InstanceInfo> &expected_instance,
                                        const std::shared_ptr<const InstanceGroup> &expected_group,
-                                       const std::string &removal_id,
-                                       bool &pending);
-    struct IdleReclaimCandidate {
-        std::shared_ptr<const InstanceInfo> instance;
-        std::shared_ptr<const InstanceGroup> group;
-        bool retired = false;
-    };
-    std::vector<IdleReclaimCandidate> TryListIdleReclaimCandidates() const;
-    bool TryMatchIdleInstanceRemoval(const std::string &instance_id, std::string_view removal_id) const;
-    ErrorCode CompleteRemoveInstance(const std::string &instance_id, std::string_view idle_removal_id = {});
+                                       const std::string &removal_id);
+    using IdleReclaimCandidate = std::pair<std::shared_ptr<const InstanceInfo>, std::shared_ptr<const InstanceGroup>>;
+    std::vector<IdleReclaimCandidate> ListIdleReclaimCandidates() const;
+    ErrorCode CompleteRemoveInstance(const std::string &instance_id);
     bool IsInstanceRemovalRetired(const std::string &instance_id) const;
     std::shared_ptr<const InstanceInfo> GetRemovingInstanceInfo(const std::string &instance_id) const;
     std::vector<std::shared_ptr<const InstanceInfo>> ListRemovingInstanceInfos() const;
