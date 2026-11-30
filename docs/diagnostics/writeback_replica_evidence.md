@@ -21,8 +21,8 @@
 - `existence_checked`、`existence_passed`（未执行为 null）；
 - `check_kind`：V6D 是 `node_and_snapshot_visibility`，不是远程对象 GET；其他存储走现有存在性回调，其空 URI/后端缺失的原有放行分支也不等于数据验证；
 - `counted`、`count_after` 与未计入的 `reason`；
-- `source_client_ip`、`reporter_host`、`source_identity_basis=transport_client_ip`；
-- `is_evicting_source`：仅对 `v6d-evict-batch-` 开头的请求，按 EventReport 登记地址与本次客户端 IP 比对。在 V6D 与引擎同推理容器且直连 KVCM 的场景中用于识别本次淘汰源；不具备来源身份的请求为 null。经 NAT/代理时不得将其作为显式来源声明。
+- `source_client_ip`、`reporter_host`、`source_identity_basis=transport_client_ip_and_v6d_mem_medium`；
+- `is_evicting_source`：仅对 `v6d-evict-batch-` 开头的请求，按 EventReport L2 的 mem 位置登记地址与本次客户端 IP 比对。在 V6D 与引擎同推理容器且直连 KVCM 的场景中用于识别本次淘汰源；不具备来源身份的请求为 null。经 NAT/代理时不得将其作为显式来源声明。
 
 `WritebackReplicaOutcome` 记录同一 request/key 的位置总数、阈值及最终 skip（包含 tiered target 的覆写结果）。按 sequence 回放 `counted=true` 的条目，才是本次实际计入的副本，不能从返回位置或日志先后猜测。Outcome 的 candidates 应与收到的候选行数一致，否则该样本不完整。
 

@@ -2274,7 +2274,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                     text("block_key", std::to_string(keys[i]));
                     text("spec_group", i < location_spec_group_names.size() ? location_spec_group_names[i] : "");
                     text("source_client_ip", request_context->client_ip());
-                    text("source_identity_basis", "transport_client_ip");
+                    text("source_identity_basis", "transport_client_ip_and_v6d_mem_medium");
                     text("location_id", entry.first);
                     text("reason", decision.reason);
                     writer.Key("sequence");
@@ -2298,7 +2298,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                     // this object. Other callers have no explicit source identity.
                     const bool eviction = trace_id.find("v6d-evict-batch-") == 0;
                     writer.Key("is_evicting_source");
-                    std::string host;
+                    std::string host, medium;
                     bool source_known = false;
                     if (loc && IsEventReportStorageType(loc->type()) && !request_context->client_ip().empty()) {
                         std::string_view storage_type, medium_view, host_view;
@@ -2306,15 +2306,20 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                             loc->id(), storage_type, medium_view, host_view);
                         if (source_known) {
                             host.assign(host_view.data(), host_view.size());
+                            medium.assign(medium_view.data(), medium_view.size());
                         }
                     }
                     if (source_known && eviction) {
                         const auto &ip = request_context->client_ip();
-                        writer.Bool(host == ip || host.find(ip + ":") == 0 || host.find("[" + ip + "]:") == 0);
+                        const bool same_host =
+                            host == ip || host.find(ip + ":") == 0 || host.find("[" + ip + "]:") == 0;
+                        writer.Bool(loc->type() == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 &&
+                                    medium == "mem" && same_host);
                     } else {
                         writer.Null();
                     }
                     text("reporter_host", host);
+                    text("reporter_medium", medium);
                     writer.Key("location");
                     if (loc) {
                         writer.StartObject();
