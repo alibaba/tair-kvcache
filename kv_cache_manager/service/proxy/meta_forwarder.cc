@@ -151,8 +151,12 @@ void MetaForwarder::SendOne(
     }
     auto &peer = peers_[route.partition];
     if (peer.endpoint != route.endpoint) {
-        peer.stub =
-            proto::meta::MetaService::NewStub(grpc::CreateChannel(route.endpoint, grpc::InsecureChannelCredentials()));
+        // Match the regular Meta client: a batch of locations can exceed gRPC's
+        // default 4 MiB receive limit even when the request itself is small.
+        grpc::ChannelArguments args;
+        args.SetMaxReceiveMessageSize(-1);
+        peer.stub = proto::meta::MetaService::NewStub(
+            grpc::CreateCustomChannel(route.endpoint, grpc::InsecureChannelCredentials(), args));
         peer.endpoint = route.endpoint;
     }
     call->stub = peer.stub;
