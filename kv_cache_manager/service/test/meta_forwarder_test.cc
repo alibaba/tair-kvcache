@@ -2,6 +2,9 @@
 #include <future>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/support/client_interceptor.h>
+#include <mutex>
+#include <set>
+#include <stdexcept>
 
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/service/proxy/meta_forwarder.h"
@@ -53,21 +56,36 @@ struct Query {
 
 class Backend final : public proto::meta::MetaService::Service {
 public:
+    explicit Backend(int64_t length = 1) : length_(length) {}
     Gate hold;
-    grpc::Status GetCacheLocationLen(grpc::ServerContext *,
+    std::mutex mutex;
+    std::set<std::string> peers;
+    std::set<std::string> epochs;
+    grpc::Status GetCacheLocationLen(grpc::ServerContext *context,
                                      const proto::meta::GetCacheLocationLenRequest *request,
                                      proto::meta::GetCacheLocationLenResponse *response) override {
+        {
+            std::lock_guard lock(mutex);
+            peers.insert(context->peer());
+            const auto epoch = context->client_metadata().find("kvcm-leader-epoch");
+            if (epoch != context->client_metadata().end()) {
+                epochs.emplace(epoch->second.data(), epoch->second.size());
+            }
+        }
         if (request->session_id() == "hold") {
             hold.Pause();
         }
         response->mutable_header()->mutable_status()->set_code(proto::meta::OK);
-        response->set_cache_location_len(1);
+        response->set_cache_location_len(length_);
         return grpc::Status::OK;
     }
+
+private:
+    const int64_t length_;
 };
 } // namespace
 
-class MetaForwarderTest : public TESTBASE {
+class MetaForwarderTest : public TESTBASE, public ::testing::WithParamInterface<std::pair<size_t, size_t>> {
 protected:
     void SetUp() override {
         grpc::ServerBuilder builder;
@@ -86,7 +104,9 @@ protected:
         factories.push_back(std::make_unique<PauseStart>(gate, index));
         auto channel = grpc::experimental::CreateCustomChannelWithInterceptors(
             endpoint_, grpc::InsecureChannelCredentials(), {}, std::move(factories));
-        forwarder.peers_[0] = {endpoint_, proto::meta::MetaService::NewStub(channel)};
+        std::shared_ptr<proto::meta::MetaService::Stub> stub = proto::meta::MetaService::NewStub(channel);
+        forwarder.peers_[0] = {endpoint_,
+                               std::vector<std::shared_ptr<proto::meta::MetaService::Stub>>(GetParam().first, stub)};
     }
     size_t Inflight(MetaForwarder &forwarder) {
         std::lock_guard lock(forwarder.mutex_);
@@ -99,8 +119,8 @@ protected:
     std::string endpoint_;
 };
 
-TEST_F(MetaForwarderTest, CloseCancelsAnAdmittedCallBeforeAsyncStartReturns) {
-    MetaForwarder forwarder(routes_, {}, 60s, 2);
+TEST_P(MetaForwarderTest, CloseCancelsAnAdmittedCallBeforeAsyncStartReturns) {
+    MetaForwarder forwarder(routes_, {}, 60s, 2, GetParam().first, GetParam().second);
     Gate gate;
     PauseCall(forwarder, gate);
     Query first;
@@ -122,8 +142,8 @@ TEST_F(MetaForwarderTest, CloseCancelsAnAdmittedCallBeforeAsyncStartReturns) {
     EXPECT_EQ(proto::meta::SERVICE_NOT_READY, rejected.response.header().status().code());
 }
 
-TEST_F(MetaForwarderTest, StartingCallReservesCapacityWithoutBlockingOtherSenders) {
-    MetaForwarder forwarder(routes_, {}, 60s, 1);
+TEST_P(MetaForwarderTest, StartingCallReservesCapacityWithoutBlockingOtherSenders) {
+    MetaForwarder forwarder(routes_, {}, 60s, 1, GetParam().first, GetParam().second);
     Gate gate;
     PauseCall(forwarder, gate);
     Query first;
@@ -148,8 +168,8 @@ TEST_F(MetaForwarderTest, StartingCallReservesCapacityWithoutBlockingOtherSender
     EXPECT_EQ(1, next.response.cache_location_len());
 }
 
-TEST_F(MetaForwarderTest, CompletionCanRunWhileAnotherCallStarts) {
-    MetaForwarder forwarder(routes_, {}, 60s, 2);
+TEST_P(MetaForwarderTest, CompletionCanRunWhileAnotherCallStarts) {
+    MetaForwarder forwarder(routes_, {}, 60s, 2, GetParam().first, GetParam().second);
     Gate gate;
     PauseCall(forwarder, gate, 1);
     Query first("hold");
@@ -170,4 +190,66 @@ TEST_F(MetaForwarderTest, CompletionCanRunWhileAnotherCallStarts) {
     EXPECT_EQ(0u, Inflight(forwarder));
 }
 
+TEST_P(MetaForwarderTest, ConcurrentRepliesUseDistinctConnectionsAndKeepRoutingMetadata) {
+    MetaForwarder forwarder(routes_, {}, 60s, 32, GetParam().first, GetParam().second);
+    std::vector<std::unique_ptr<Query>> queries;
+    for (size_t i = 0; i < 16; ++i) {
+        queries.push_back(std::make_unique<Query>("query-" + std::to_string(i)));
+        queries.back()->Send(forwarder);
+    }
+    for (auto &query : queries) {
+        EXPECT_TRUE(query->result.get().ok());
+        EXPECT_EQ(proto::meta::OK, query->response.header().status().code());
+        EXPECT_EQ(1, query->response.cache_location_len());
+    }
+    std::lock_guard lock(backend_.mutex);
+    EXPECT_EQ(GetParam().first, backend_.peers.size());
+    EXPECT_EQ(std::set<std::string>({"1"}), backend_.epochs);
+}
+
+TEST_P(MetaForwarderTest, EndpointChangeReplacesPoolWithoutDroppingAdmittedCalls) {
+    Backend replacement(2);
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&replacement);
+    auto server = builder.BuildAndStart();
+    ASSERT_TRUE(server);
+    MetaForwarder forwarder(routes_, {}, 60s, 32, GetParam().first, GetParam().second);
+    Query held("hold");
+    held.Send(forwarder);
+    const auto entered = backend_.hold.entered_future.wait_for(2s);
+    const bool updated =
+        routes_.Report({0, "backend", 1, 2, "127.0.0.1:" + std::to_string(port), true, 2}, RoutingTable::Clock::now());
+    std::vector<std::unique_ptr<Query>> queries;
+    for (size_t i = 0; i < 16; ++i) {
+        queries.push_back(std::make_unique<Query>("replacement-" + std::to_string(i)));
+        queries.back()->Send(forwarder);
+    }
+    for (auto &query : queries) {
+        EXPECT_TRUE(query->result.get().ok());
+        EXPECT_EQ(2, query->response.cache_location_len());
+    }
+    backend_.hold.release.set_value();
+    EXPECT_EQ(std::future_status::ready, entered);
+    EXPECT_TRUE(updated);
+    EXPECT_TRUE(held.result.get().ok());
+    EXPECT_EQ(1, held.response.cache_location_len());
+    {
+        std::lock_guard lock(replacement.mutex);
+        EXPECT_EQ(GetParam().first, replacement.peers.size());
+        EXPECT_EQ(std::set<std::string>({"2"}), replacement.epochs);
+    }
+    server->Shutdown();
+}
+
+TEST_P(MetaForwarderTest, RejectsEmptyDownstreamPools) {
+    EXPECT_THROW(MetaForwarder(routes_, {}, 60s, 32, 0, 1), std::invalid_argument);
+    EXPECT_THROW(MetaForwarder(routes_, {}, 60s, 32, 1, 0), std::invalid_argument);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DownstreamPools,
+    MetaForwarderTest,
+    ::testing::Values(std::make_pair(1u, 1u), std::make_pair(4u, 1u), std::make_pair(1u, 4u), std::make_pair(4u, 4u)));
 } // namespace kv_cache_manager

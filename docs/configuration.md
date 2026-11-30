@@ -119,6 +119,18 @@ kvcm.service.http_report_event_body_budget_bytes=0
 # 环境变量形式：kvcm_service_grpc_cq_thread_num。
 kvcm.service.grpc_cq_thread_num=2
 
+# Proxy 每个下游分区的 gRPC 连接数；范围 1–64，默认 1，修改后需要重启。
+# 请求轮流使用独立连接；在途请求总上限仍由 worker_queue_capacity 控制，不随连接数放大。
+# 环境变量形式：kvcm_proxy_downstream_channel_count。
+kvcm.proxy.downstream_channel_count=1
+
+# Proxy 下游响应完成线程数；范围 1–64，默认 1，所有线程共享一个下游 CQ。
+# 与处理入站请求的 service.grpc_cq_thread_num 独立，修改后需要重启。
+# 大响应可能受解析/回包处理限制，可结合连接数测试 4/4；这会增加线程及每分区连接数，
+# 不保证小请求吞吐同比提升，应按 CPU 配额和实际请求大小压测选择。
+# 环境变量形式：kvcm_proxy_downstream_cq_thread_num。
+kvcm.proxy.downstream_cq_thread_num=1
+
 # Meta HTTP/gRPC 共享业务池。Admin、健康检查、Debug、Optimizer 保留原执行路径。
 # 正数为显式 worker 数。0 优先沿用正数 grpc_max_threads，否则使用 max(2, hardware_concurrency())。
 # 在 CPU 配额低于宿主机核数的容器上，建议显式设置 worker 数。

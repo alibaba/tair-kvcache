@@ -21,6 +21,8 @@ public:
     bool Check();
     const std::string &WorkerType() const { return worker_type_; }
     const std::string &ProxyDiscoveryUri() const { return proxy_discovery_uri_; }
+    uint32_t ProxyDownstreamChannelCount() const { return proxy_downstream_channel_count_; }
+    uint32_t ProxyDownstreamCqThreadNum() const { return proxy_downstream_cq_thread_num_; }
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
@@ -117,6 +119,8 @@ private:
     std::string registry_storage_uri_;
     std::string worker_type_ = "kvcm";
     std::string proxy_discovery_uri_;
+    uint32_t proxy_downstream_channel_count_ = 1;
+    uint32_t proxy_downstream_cq_thread_num_ = 1;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
     int64_t leader_elector_lease_ms_ = 0;
