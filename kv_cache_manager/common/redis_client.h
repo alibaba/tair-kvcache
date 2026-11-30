@@ -107,6 +107,8 @@ protected:
     virtual std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds);
 
 private:
+    ErrorCode CommandPipelineWithDeadline(const std::vector<CmdArgs> &cmds, std::vector<ReplyUPtr> &out_replies);
+
     ConnectionType connection_type_;
     redisContext *context_ = nullptr;
     std::string user_info_;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <poll.h>
 #include <sys/socket.h>
@@ -13,6 +14,7 @@
 
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/redis_client.h"
+#include "kv_cache_manager/common/scoped_io_deadline.h"
 #include "kv_cache_manager/common/unittest.h"
 
 namespace kv_cache_manager {
@@ -258,6 +260,25 @@ TEST_F(RedisConnectionConcurrencyTest, RealHandshakeRestoresSteadyStateSocketTim
     ASSERT_EQ(0, getsockopt(client.context_->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &size));
     EXPECT_EQ(0, timeout.tv_sec);
     EXPECT_EQ(0, timeout.tv_usec);
+}
+
+TEST_F(RedisConnectionConcurrencyTest, ScopedDeadlineBoundsScanWhenRedisStopsReplying) {
+    auto server = std::make_unique<PingServer>(true);
+    ASSERT_TRUE(server->Start());
+    RedisClient client(
+        StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server->Port()) + "/?retry_count=1"));
+    ASSERT_TRUE(client.Open());
+    const std::atomic<bool> running{true};
+    auto scan = std::async(std::launch::async, [&] {
+        const ScopedIoDeadline deadline(std::chrono::milliseconds(40), running);
+        std::string cursor;
+        std::vector<std::string> keys;
+        return client.Scan("instance:", "0", 256, cursor, keys);
+    });
+    const auto status = scan.wait_for(std::chrono::seconds(2));
+    server.reset(); // Unblock the scan even if the deadline regresses.
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_NE(EC_OK, scan.get());
 }
 
 } // namespace

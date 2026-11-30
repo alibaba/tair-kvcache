@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "kv_cache_manager/common/logger.h"
+#include "kv_cache_manager/common/scoped_io_deadline.h"
 
 namespace kv_cache_manager {
 
@@ -25,7 +26,7 @@ public:
     class PoolState {
     public:
         std::shared_ptr<ClientType> AcquireClient(int64_t lock_timeout_ms) {
-            std::chrono::milliseconds timeout(lock_timeout_ms);
+            std::chrono::milliseconds timeout(ScopedIoDeadline::LimitMillis(lock_timeout_ms));
             {
                 std::unique_lock lock(mtx_);
                 if (!cv_.wait_for(lock, timeout, [this] { return !client_pool_.empty(); })) {
@@ -120,7 +121,7 @@ public:
 
     bool Initialize() override { return this->InitializePoolStateWithSize(pool_size_); }
     typename Base::ClientHandle AcquireClient(int64_t timeout_ms = 1000) override {
-        if (!this->pool_state_) {
+        if (!this->pool_state_ || ScopedIoDeadline::Expired()) {
             return typename Base::ClientHandle(nullptr, nullptr);
         }
         auto client = this->pool_state_->AcquireClient(timeout_ms);
@@ -141,16 +142,23 @@ public:
 
     bool Initialize() override { return this->InitializePoolStateWithSize(min_pool_size_); }
     typename Base::ClientHandle AcquireClient(int64_t timeout_ms = 1000) override {
-        if (!this->pool_state_) {
+        if (!this->pool_state_ || ScopedIoDeadline::Expired()) {
             return typename Base::ClientHandle(nullptr, nullptr);
         }
         std::shared_ptr<ClientType> client;
         if (this->pool_state_->FreeClientSize() > 0 || this->pool_state_->AllClientSize() >= max_pool_size_) {
             client = this->pool_state_->AcquireClient(timeout_ms);
         }
-        if (client == nullptr) {
+        if (client == nullptr && !ScopedIoDeadline::Expired()) {
             if (static_cast<int32_t>(this->pool_state_->AllClientSize()) < max_pool_size_) {
-                std::unique_lock lock(acq_mux_);
+                std::unique_lock lock(acq_mux_, std::defer_lock);
+                if (ScopedIoDeadline::Active()) {
+                    if (!lock.try_lock()) {
+                        return typename Base::ClientHandle(nullptr, nullptr);
+                    }
+                } else {
+                    lock.lock();
+                }
                 // double check
                 if (static_cast<int32_t>(this->pool_state_->AllClientSize()) < max_pool_size_) {
                     auto temp_client = this->cb_();

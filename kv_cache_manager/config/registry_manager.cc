@@ -6,6 +6,7 @@
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
+#include "kv_cache_manager/common/scoped_io_deadline.h"
 #include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/config/account.h"
@@ -518,22 +519,54 @@ ErrorCode RegistryManager::BeginRemoveInstance(RequestContext * /*request_contex
 
 ErrorCode RegistryManager::BeginIdleInstanceRemoval(const std::shared_ptr<const InstanceInfo> &expected_instance,
                                                     const std::shared_ptr<const InstanceGroup> &expected_group,
-                                                    const std::string &removal_id) {
-    std::unique_lock lock(mutex_);
+                                                    const std::string &removal_id,
+                                                    bool &pending) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || ScopedIoDeadline::Expired()) {
+        return EC_TIMEOUT;
+    }
     const auto &id = expected_instance->instance_id();
+    if (!expected_instance->idle_removal_id().empty()) {
+        const auto it = removing_instance_infos_.find(id);
+        if (it == removing_instance_infos_.end() || it->second.info != expected_instance ||
+            it->second.info->idle_removal_id() != removal_id) {
+            return EC_MISMATCH;
+        }
+        if (expected_group) {
+            const auto group = instance_group_configs_.find(expected_instance->instance_group_name());
+            if (group == instance_group_configs_.end() || group->second != expected_group) {
+                return EC_MISMATCH;
+            }
+        }
+        pending = true;
+        return BeginRemoveInstanceUnsafe(id, removal_id);
+    }
     const auto instance = instance_infos_.find(id);
     const auto group = instance_group_configs_.find(expected_instance->instance_group_name());
     if (instance == instance_infos_.end() || instance->second != expected_instance ||
-        group == instance_group_configs_.end() || group->second != expected_group ||
+        !expected_group || group == instance_group_configs_.end() || group->second != expected_group ||
         expected_group->empty_instance_idle_timeout_seconds() <= 0) {
         return EC_MISMATCH;
     }
+    // A reply can be lost after Redis persists the marker. Keep the gate
+    // closed once BeginRemoveInstanceUnsafe may have moved the entry.
+    pending = true;
     return BeginRemoveInstanceUnsafe(id, removal_id);
 }
 
-std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::ListIdleReclaimCandidates() const {
-    std::shared_lock lock(mutex_);
+std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::TryListIdleReclaimCandidates() const {
+    std::shared_lock lock(mutex_, std::try_to_lock);
     std::vector<IdleReclaimCandidate> candidates;
+    if (!lock.owns_lock()) {
+        return candidates;
+    }
+    for (const auto &[id, pending] : removing_instance_infos_) {
+        if (!pending.info->idle_removal_id().empty()) {
+            const auto group = instance_group_configs_.find(pending.info->instance_group_name());
+            candidates.push_back(
+                {pending.info, group == instance_group_configs_.end() ? nullptr : group->second, pending.retired});
+        }
+    }
     const auto enabled = [](const auto &entry) { return entry.second->empty_instance_idle_timeout_seconds() > 0; };
     if (std::none_of(instance_group_configs_.begin(), instance_group_configs_.end(), enabled)) {
         return candidates;
@@ -541,10 +574,19 @@ std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::ListIdleRecl
     for (const auto &[id, instance] : instance_infos_) {
         const auto group = instance_group_configs_.find(instance->instance_group_name());
         if (group != instance_group_configs_.end() && enabled(*group)) {
-            candidates.emplace_back(instance, group->second);
+            candidates.push_back({instance, group->second});
         }
     }
     return candidates;
+}
+
+bool RegistryManager::TryMatchIdleInstanceRemoval(const std::string &instance_id, std::string_view removal_id) const {
+    std::shared_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;
+    }
+    const auto pending = removing_instance_infos_.find(instance_id);
+    return pending != removing_instance_infos_.end() && pending->second.info->idle_removal_id() == removal_id;
 }
 
 ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id) {
@@ -567,11 +609,19 @@ ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance
     return UpsertRegistryField(instance_id, instance_id, pending->second.info.get());
 }
 
-ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id) {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id, std::string_view idle_removal_id) {
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (idle_removal_id.empty()) {
+        lock.lock();
+    } else if (!lock.try_lock() || ScopedIoDeadline::Expired()) {
+        return EC_TIMEOUT;
+    }
     const auto pending = removing_instance_infos_.find(instance_id);
     if (pending == removing_instance_infos_.end()) {
         return EC_NOENT;
+    }
+    if (!idle_removal_id.empty() && pending->second.info->idle_removal_id() != idle_removal_id) {
+        return EC_MISMATCH;
     }
     pending->second.retired = true;
     // Keep a small terminal marker until both registry records are gone.
@@ -579,9 +629,15 @@ ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id
     if (ec != EC_OK) {
         return ec;
     }
+    if (!idle_removal_id.empty() && ScopedIoDeadline::Expired()) {
+        return EC_TIMEOUT;
+    }
     ec = DeleteRegistryField(instance_id, instance_id);
     if (ec != EC_OK) {
         return ec;
+    }
+    if (!idle_removal_id.empty() && ScopedIoDeadline::Expired()) {
+        return EC_TIMEOUT;
     }
     ec = DeleteRegistryField(kRegistryInstanceKey, instance_id);
     if (ec != EC_OK) {

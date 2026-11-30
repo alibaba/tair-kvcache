@@ -13,6 +13,7 @@
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
+#include "kv_cache_manager/common/scoped_io_deadline.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
@@ -947,7 +948,7 @@ bool MetaAsyncRedisBackend::SyncAll() noexcept {
 }
 
 bool MetaAsyncRedisBackend::SyncQueues(const std::vector<int> &queue_indices) noexcept {
-    if (!is_running_.load(std::memory_order_acquire)) {
+    if (!is_running_.load(std::memory_order_acquire) || ScopedIoDeadline::Expired()) {
         return false;
     }
 
@@ -960,7 +961,7 @@ bool MetaAsyncRedisBackend::SyncQueues(const std::vector<int> &queue_indices) no
         queues_[qi]->PushBarrier(std::move(item));
     }
 
-    return barrier_ctx->Wait(std::chrono::milliseconds{sync_timeout_ms_});
+    return barrier_ctx->Wait(std::chrono::milliseconds{ScopedIoDeadline::LimitMillis(sync_timeout_ms_)});
 }
 
 // ==================== Metrics ====================

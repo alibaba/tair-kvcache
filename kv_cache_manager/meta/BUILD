@@ -272,6 +272,7 @@ cc_library(
         "//kv_cache_manager/common:client_pool",
         "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:redis_client",
+        "//kv_cache_manager/common:scoped_io_deadline",
         "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/common:string_util",
         "//kv_cache_manager/config",

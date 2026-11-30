@@ -12,6 +12,8 @@
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/loop_thread.h"
 #include "kv_cache_manager/common/request_context.h"
+#include "kv_cache_manager/common/scoped_io_deadline.h"
+#include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/config/instance_group.h"
 #include "kv_cache_manager/config/instance_info.h"
@@ -21,9 +23,44 @@
 #include "kv_cache_manager/meta/common.h"
 #include "kv_cache_manager/meta/meta_indexer.h"
 #include "kv_cache_manager/meta/meta_indexer_manager.h"
+#include "kv_cache_manager/meta/meta_storage_backend.h"
+#include "kv_cache_manager/meta/meta_storage_backend_factory.h"
 #include "kv_cache_manager/metrics/metrics_lifecycle.h"
 
 namespace kv_cache_manager {
+
+namespace {
+constexpr std::chrono::milliseconds kIdleReclaimIoBudget{500};
+
+std::shared_ptr<MetaStorageBackend> OpenIdleRecoveryBackend(const std::string &id, const InstanceGroup &group) {
+    const auto &cache = group.cache_config();
+    const auto indexer = cache ? cache->meta_indexer_config() : nullptr;
+    const auto storage = indexer ? indexer->GetMetaStorageBackendConfig() : nullptr;
+    if (!storage) {
+        return {};
+    }
+    auto type = storage->GetStorageType();
+    if (type == META_CACHED_BACKEND_TYPE_STR) {
+        type = StandardUri::FromUri(storage->GetStorageUri()).GetParam("persistent_type");
+        if (type.empty()) {
+            type = META_REDIS_BACKEND_TYPE_STR;
+        }
+    }
+    // A recovered tombstone has no hot metadata or queued writes. Both Redis
+    // backends use the same key space, so a synchronous backend can check it
+    // without starting cache backfill or asynchronous writers.
+    if (type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
+        type = META_REDIS_BACKEND_TYPE_STR;
+    }
+    auto config = std::make_shared<MetaStorageBackendConfig>(type);
+    config->SetStorageUri(storage->GetStorageUri());
+    auto backend = MetaStorageBackendFactory::CreateAndInitStorageBackend(id, config);
+    if (!backend || backend->Open() != EC_OK) {
+        return {};
+    }
+    return backend;
+}
+} // namespace
 
 void CacheManager::RememberIdleInstance(const InstanceInfoConstPtr &instance) {
     if (!idle_reclaim_supported_ || !instance) {
@@ -92,12 +129,20 @@ void CacheManager::JoinIdleInstanceReclaim() {
 }
 
 std::optional<CacheManager::IdleInstanceProbe>
-CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
-                                     const InstanceInfoConstPtr &instance,
-                                     const std::shared_ptr<const InstanceGroup> &group) {
+CacheManager::StartIdleInstanceProbe(const InstanceInfoConstPtr &instance,
+                                     const std::shared_ptr<const InstanceGroup> &group,
+                                     bool retired) {
     const auto &id = instance->instance_id();
+    const bool pending = !instance->idle_removal_id().empty();
+    if (retired) {
+        InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);
+        if (removal_guard.acquired()) {
+            CompleteIdleInstanceRemoval(id, instance->idle_removal_id());
+        }
+        return std::nullopt;
+    }
     uint64_t activity_revision = 0;
-    if (group) {
+    if (!pending) {
         std::shared_ptr<IdleInstanceActivity> activity;
         if (!idle_activities_.Get(id, activity) || activity->instance != instance) {
             // A recovered instance becomes eligible when its searcher is registered.
@@ -117,39 +162,33 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
             return std::nullopt;
         }
         activity_revision = activity->revision;
-    } else if (registry_manager_->IsInstanceRemovalRetired(id)) {
-        CommitIdleInstanceRemoval(request_context, IdleInstanceProbe{instance, {}, {}}, {});
-        return std::nullopt;
     }
 
     auto indexer = meta_indexer_manager_->GetMetaIndexer(id);
-    if (!indexer && !group) {
-        // A persisted auto-removal may be recovered before an indexer was opened.
-        InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);
-        if (!removal_guard.acquired() || registry_manager_->GetRemovingInstanceInfo(id) != instance) {
-            return std::nullopt;
-        }
-        const auto config = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
-        if (config && config->cache_config()) {
-            meta_indexer_manager_->CreateMetaIndexer(
-                id, config->cache_config()->meta_indexer_config(), config->revisit_interval_buckets(), instance);
+    if (!indexer && pending && group && !ScopedIoDeadline::Expired()) {
+        auto backend = OpenIdleRecoveryBackend(id, *group);
+        if (backend) {
+            IdleInstanceProbe probe{instance, group, {}};
+            probe.recovery_backend = std::move(backend);
+            return probe;
         }
         return std::nullopt;
     }
     if (!indexer || indexer->IsRecovering()) {
         return std::nullopt;
     }
-    return IdleInstanceProbe{instance, group, indexer, activity_revision};
+    return IdleInstanceProbe{instance, pending ? nullptr : group, indexer, activity_revision};
 }
 
 bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
     auto &probe = *idle_probe_;
     const auto &id = probe.instance->instance_id();
+    const bool pending = !probe.instance->idle_removal_id().empty();
     auto indexer = probe.indexer.lock();
-    if (!indexer || indexer->IsRecovering()) {
+    if (ScopedIoDeadline::Expired() || (!probe.recovery_backend && (!indexer || indexer->IsRecovering()))) {
         return false;
     }
-    if (probe.group) {
+    if (!pending) {
         std::shared_ptr<IdleInstanceActivity> activity;
         if (!idle_activities_.Get(id, activity) || activity->instance != probe.instance) {
             return false;
@@ -159,7 +198,7 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             return false;
         }
     }
-    if (probe.metadata_revision == 0) {
+    if (indexer && probe.metadata_revision == 0) {
         probe.metadata_revision = indexer->BeginIdleReclaimProbe();
         if (!indexer->SyncAll()) {
             return false;
@@ -167,22 +206,24 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
     }
 
     constexpr int kPagesPerTick = 8;
-    for (int i = 0; i < kPagesPerTick && idle_reclaim_running_.load(); ++i) {
-        if (indexer->IdleReclaimRevision() != probe.metadata_revision) {
+    for (int i = 0; i < kPagesPerTick && !ScopedIoDeadline::Expired(); ++i) {
+        if (indexer && indexer->IdleReclaimRevision() != probe.metadata_revision) {
             return false;
         }
         bool has_keys = false;
         std::string next_cursor;
-        const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
+        const auto ec = probe.recovery_backend
+                            ? probe.recovery_backend->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys)
+                            : indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
         if (ec != EC_OK || has_keys || next_cursor.empty()) {
-            if (!probe.group) {
+            if (pending) {
                 KVCM_INTERVAL_LOG_WARN(10, "idle instance removal pending, cannot prove empty, instance[%s] ec[%d]",
                                        id.c_str(), ec);
             }
             return false;
         }
         if (next_cursor == SCAN_BASE_CURSOR) {
-            CommitIdleInstanceRemoval(request_context, probe, std::move(indexer));
+            CommitIdleInstanceRemoval(probe, std::move(indexer));
             return false;
         }
         probe.cursor = std::move(next_cursor);
@@ -194,27 +235,23 @@ void CacheManager::RunIdleInstanceReclaim() {
     if (!idle_reclaim_running_.load() || !registry_manager_->IsRecoverComplete()) {
         return;
     }
+    const ScopedIoDeadline deadline(kIdleReclaimIoBudget, idle_reclaim_running_);
     RequestContext request_context("idle_instance_gc");
     if (!idle_probe_) {
-        auto candidates = registry_manager_->ListIdleReclaimCandidates();
-        for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
-            if (!pending->idle_removal_id().empty()) {
-                candidates.emplace_back(pending, nullptr);
-            }
-        }
-        const auto id = [](const auto &candidate) -> const std::string & { return candidate.first->instance_id(); };
+        auto candidates = registry_manager_->TryListIdleReclaimCandidates();
+        const auto id = [](const auto &candidate) -> const std::string & { return candidate.instance->instance_id(); };
         std::sort(candidates.begin(), candidates.end(),
                   [&](const auto &lhs, const auto &rhs) { return id(lhs) < id(rhs); });
         auto after = std::upper_bound(candidates.begin(), candidates.end(), idle_scan_after_,
                                       [&](const auto &key, const auto &candidate) { return key < id(candidate); });
         std::rotate(candidates.begin(), after, candidates.end());
-        for (const auto &[instance, group] : candidates) {
-            if (!idle_reclaim_running_.load()) {
+        for (const auto &[instance, group, retired] : candidates) {
+            if (ScopedIoDeadline::Expired()) {
                 return;
             }
             idle_scan_after_ = instance->instance_id();
-            idle_probe_ = StartIdleInstanceProbe(&request_context, instance, group);
-            if (idle_probe_ || !group) {
+            idle_probe_ = StartIdleInstanceProbe(instance, group, retired);
+            if (idle_probe_ || !instance->idle_removal_id().empty()) {
                 break;
             }
         }
@@ -224,34 +261,26 @@ void CacheManager::RunIdleInstanceReclaim() {
     }
 }
 
-void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
-                                             const IdleInstanceProbe &probe,
+void CacheManager::CommitIdleInstanceRemoval(const IdleInstanceProbe &probe,
                                              std::shared_ptr<MetaIndexer> expected_indexer) {
     const auto &id = probe.instance->instance_id();
     InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);
-    if (!removal_guard.acquired() || !idle_reclaim_running_.load()) {
+    if (!removal_guard.acquired() || ScopedIoDeadline::Expired()) {
         return;
     }
-    const auto complete = [&] {
-        // Registration stays fenced by the closed activity or the pending
-        // registry entry. The registry I/O needs no metrics lifecycle lock.
-        std::shared_ptr<IdleInstanceActivity> closing_activity;
-        idle_activities_.Get(id, closing_activity);
-        if (registry_manager_->CompleteRemoveInstance(id) == EC_OK) {
-            if (closing_activity) {
-                idle_activities_.Erase(id);
-            }
-            KVCM_LOG_INFO("removed idle empty instance[%s]", id.c_str());
+    bool pending = !probe.instance->idle_removal_id().empty();
+    const auto removal_id = pending ? probe.instance->idle_removal_id() : StringUtil::GenerateRandomString(24);
+    if (pending && !registry_manager_->TryMatchIdleInstanceRemoval(id, removal_id)) {
+        return;
+    }
+    if (probe.recovery_backend) {
+        // A manual retry may have opened an indexer while we were scanning.
+        if (!meta_indexer_manager_->GetMetaIndexer(id) &&
+            registry_manager_->BeginIdleInstanceRemoval(probe.instance, probe.group, removal_id, pending) == EC_OK &&
+            !ScopedIoDeadline::Expired() && probe.recovery_backend->DeleteMetaData() == EC_OK) {
+            CompleteIdleInstanceRemoval(id, removal_id);
         }
-    };
-    if (!probe.group) {
-        if (registry_manager_->GetRemovingInstanceInfo(id) != probe.instance) {
-            return;
-        }
-        if (registry_manager_->IsInstanceRemovalRetired(id)) {
-            complete();
-            return;
-        }
+        return;
     }
 
     struct ReopenOnExit {
@@ -264,7 +293,7 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
             }
         }
     } gate;
-    if (probe.group) {
+    if (!pending) {
         if (!idle_activities_.Get(id, gate.activity) || gate.activity->instance != probe.instance) {
             return;
         }
@@ -299,26 +328,26 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         }
     };
     {
-        std::unique_lock lock(metrics_lifecycle_->mut_);
+        std::unique_lock lock(metrics_lifecycle_->mut_, std::try_to_lock);
+        if (!lock.owns_lock() || ScopedIoDeadline::Expired()) {
+            return;
+        }
         searcher = meta_searcher_manager_->ExtractMetaSearcher(id);
         indexer = meta_indexer_manager_->ExtractMetaIndexer(id);
         const bool matches = indexer && indexer == expected_indexer;
         expected_indexer.reset();
         // The detached searcher holds the only other legitimate indexer reference.
         if (!matches || (searcher && searcher.use_count() != 1) || indexer.use_count() != (searcher ? 2 : 1) ||
-            indexer->IdleReclaimRevision() != probe.metadata_revision || !idle_reclaim_running_.load()) {
-            restore(static_cast<bool>(probe.group));
+            indexer->IdleReclaimRevision() != probe.metadata_revision) {
+            restore(!pending);
             return;
         }
     }
 
-    const auto ec = probe.group ? registry_manager_->BeginIdleInstanceRemoval(
-                                     probe.instance, probe.group, StringUtil::GenerateRandomString(24))
-                                : registry_manager_->BeginRemoveInstance(request_context, id);
-    const bool pending = ec == EC_OK || registry_manager_->GetRemovingInstanceInfo(id);
-    gate.reopen = probe.group && !pending;
-    if (ec != EC_OK) {
-        std::unique_lock lock(metrics_lifecycle_->mut_);
+    const auto ec = registry_manager_->BeginIdleInstanceRemoval(probe.instance, probe.group, removal_id, pending);
+    gate.reopen = gate.reopen && !pending;
+    if (ec != EC_OK || ScopedIoDeadline::Expired()) {
+        // The activity gate or pending registry entry still fences this ID.
         restore(!pending);
         return;
     }
@@ -329,11 +358,30 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         return;
     }
     indexer.reset();
+    CompleteIdleInstanceRemoval(id, removal_id);
+}
+
+void CacheManager::CompleteIdleInstanceRemoval(const std::string &id, const std::string &removal_id) {
+    if (ScopedIoDeadline::Expired() || !registry_manager_->TryMatchIdleInstanceRemoval(id, removal_id)) {
+        return;
+    }
     {
-        std::unique_lock lock(metrics_lifecycle_->mut_);
+        std::unique_lock lock(metrics_lifecycle_->mut_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return;
+        }
         InvalidateInstanceMetrics(id);
     }
-    complete();
+    // Keep registration fenced by the activity gate or registry entry while
+    // completing the registry tail outside the metrics lifecycle lock.
+    std::shared_ptr<IdleInstanceActivity> closing_activity;
+    idle_activities_.Get(id, closing_activity);
+    if (registry_manager_->CompleteRemoveInstance(id, removal_id) == EC_OK) {
+        if (closing_activity) {
+            idle_activities_.Erase(id);
+        }
+        KVCM_LOG_INFO("removed idle empty instance[%s]", id.c_str());
+    }
 }
 
 } // namespace kv_cache_manager
