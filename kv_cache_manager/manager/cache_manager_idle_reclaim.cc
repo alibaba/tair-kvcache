@@ -30,7 +30,7 @@
 namespace kv_cache_manager {
 
 namespace {
-constexpr std::chrono::milliseconds kIdleReclaimIoBudget{500};
+constexpr std::chrono::seconds kIdleReclaimIoBudget{2};
 
 std::shared_ptr<MetaStorageBackend> OpenIdleRecoveryBackend(const std::string &id, const InstanceGroup &group) {
     const auto &cache = group.cache_config();
