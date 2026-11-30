@@ -160,8 +160,17 @@ void MetaForwarder::SendOne(
         peer.endpoint = route.endpoint;
     }
     call->stub = peer.stub;
-    call->reader = start(*call->stub, &call->context, request, &queue_);
+    // Reserve capacity and make the context visible to Close before starting
+    // the RPC. TryCancel also applies when gRPC has not created the call yet.
     inflight_.insert(&call->context);
+    lock.unlock();
+    try {
+        call->reader = start(*call->stub, &call->context, request, &queue_);
+    } catch (...) {
+        std::lock_guard cleanup(mutex_);
+        inflight_.erase(&call->context);
+        throw;
+    }
     auto *tag = call.release();
     tag->reader->Finish(&response, &tag->status, static_cast<Completion *>(tag));
 }
