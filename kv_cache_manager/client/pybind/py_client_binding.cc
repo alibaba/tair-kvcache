@@ -2,6 +2,8 @@
 #include <pybind11/native_enum.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <chrono>
+#include <stdexcept>
 
 #include "kv_cache_manager/client/include/transfer_client.h"
 
@@ -147,7 +149,8 @@ PYBIND11_MODULE(kvcm_py_client, module) {
     py::class_<kvcm::TransferTraceInfo, py::smart_holder>(module, "TransferTraceInfo")
         .def(py::init<>())
         .def_readwrite("need_print", &kvcm::TransferTraceInfo::need_print)
-        .def_readwrite("block_ids", &kvcm::TransferTraceInfo::block_ids);
+        .def_readwrite("block_ids", &kvcm::TransferTraceInfo::block_ids)
+        .def_readwrite("read_execution_id", &kvcm::TransferTraceInfo::read_execution_id);
 
     // 由于pybind11会自动处理std::vector和std::map到Python list/dict的转换，
     // 我们不需要显式绑定这些标准容器类型，直接使用Python的list和dict即可
@@ -190,6 +193,24 @@ PYBIND11_MODULE(kvcm_py_client, module) {
              py::arg("block_buffers"),
              py::arg("trace_info") = nullptr,
              py::call_guard<py::gil_scoped_release>())
+        .def("QueryReadBufferSafety",
+             &kvcm::TransferClient::QueryReadBufferSafety,
+             py::arg("read_execution_id"), py::arg("deadline_ms"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("QueryReadBufferSafetyWithTimeout",
+             [](kvcm::TransferClient &client, const std::string &id, int64_t timeout_ms) {
+                 if (timeout_ms <= 0 || timeout_ms > 60000) {
+                     throw std::invalid_argument("timeout_ms must be between 1 and 60000");
+                 }
+                 const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch()).count();
+                 return client.QueryReadBufferSafety(id, now + timeout_ms);
+             },
+             py::arg("read_execution_id"), py::arg("timeout_ms") = 1000,
+             py::call_guard<py::gil_scoped_release>())
+        .def("DiscardReadRecovery",
+             &kvcm::TransferClient::DiscardReadRecovery,
+             py::arg("read_execution_id"), py::call_guard<py::gil_scoped_release>())
         .def("SaveKvCaches",
              &kvcm::TransferClient::SaveKvCaches,
              py::arg("uri_str_vec"),

@@ -508,6 +508,10 @@ TEST_F(SdkWrapperMultiStorageTest, TestGroupBySdk) {
 
 // 可控 fake SDK：记录 Get/Put 调用，可注入延迟；Init 观测 wrapper 注入的静态预算。
 struct FakeSdkControl {
+    bool provide_read_query{false};
+    std::atomic<bool> read_safe{false};
+    std::atomic<int> query_count{0};
+    std::shared_ptr<std::atomic<int>> read_barrier;
     std::atomic<int> get_call_count{0};
     std::atomic<int> put_call_count{0};
     std::atomic<int> get_delay_ms{0}; // Get 内的睡眠时长（模拟慢 I/O）
@@ -565,6 +569,26 @@ public:
         return Put(uris, buffers, std::move(actual_uris));
     }
 
+    ClientErrorCode GetWithReadSafety(const std::vector<DataStorageUri> &uris,
+                                      const BlockBuffers &buffers,
+                                      int64_t deadline_ms,
+                                      ReadSafetyQuery &query) override {
+        if (ctrl_->provide_read_query) {
+            query = [ctrl = ctrl_](int64_t deadline) {
+                ctrl->query_count.fetch_add(1);
+                return deadline > SteadyClockMs() && ctrl->read_safe.load();
+            };
+        }
+        if (ctrl_->read_barrier) {
+            ctrl_->read_barrier->fetch_add(1);
+            const auto until = SteadyClockMs() + 1000;
+            while (ctrl_->read_barrier->load() < 2 && SteadyClockMs() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return GetWithDeadline(uris, buffers, deadline_ms);
+    }
+
 protected:
     ClientErrorCode Alloc(const std::vector<DataStorageUri> &, std::vector<DataStorageUri> &) override { return ER_OK; }
 
@@ -602,6 +626,51 @@ std::unique_ptr<FakeSdkFactory> InitWrapperWithFake(SdkWrapper &wrapper,
     wrapper.sdk_factory_ = factory.get();
     ec = wrapper.Init(client_config, init_params);
     return factory;
+}
+
+TEST_F(SdkWrapperTest, LateReadProofRequiresEveryGroupAndIsConsumedOnce) {
+    auto first = std::make_shared<FakeSdkControl>();
+    auto second = std::make_shared<FakeSdkControl>();
+    first->read_barrier = second->read_barrier = std::make_shared<std::atomic<int>>(0);
+    first->provide_read_query = second->provide_read_query = true;
+    first->get_result = second->get_result = ER_SDK_TIMEOUT;
+    first->read_safe = true;
+    SdkWrapper wrapper;
+    ClientErrorCode ec = ER_OK;
+    auto factory = InitWrapperWithFake(wrapper, first, client_config_, init_params_, ec);
+    ASSERT_EQ(ER_OK, ec);
+    wrapper.sdk_map_.emplace("nfs_peer", std::make_shared<FakeSdk>(second));
+    const std::vector<DataStorageUri> uris{
+        DataStorageUri("file://nfs_test/nfs/0/0/1?blkid=0&size=1024"),
+        DataStorageUri("file://nfs_peer/nfs/0/0/2?blkid=1&size=1024")};
+    ASSERT_EQ(ER_SDK_TIMEOUT, wrapper.Get(uris, {BlockBuffer(), BlockBuffer()}, 0, "read-id"));
+    ASSERT_EQ(2, first->read_barrier->load());
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety("read-id", SteadyClockMs() + 1000));
+    second->read_safe = true;
+    EXPECT_TRUE(wrapper.QueryReadBufferSafety("read-id", SteadyClockMs() + 1000));
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety("read-id", SteadyClockMs() + 1000));
+    EXPECT_EQ(1, first->query_count.load());
+    EXPECT_EQ(2, second->query_count.load());
+}
+
+TEST_F(SdkWrapperTest, DuplicateAndDiscardedReadIdsCannotProveSafety) {
+    auto ctrl = std::make_shared<FakeSdkControl>();
+    ctrl->provide_read_query = true;
+    ctrl->get_result = ER_SDK_TIMEOUT;
+    ctrl->read_safe = true;
+    SdkWrapper wrapper;
+    ClientErrorCode ec = ER_OK;
+    auto factory = InitWrapperWithFake(wrapper, ctrl, client_config_, init_params_, ec);
+    ASSERT_EQ(ER_OK, ec);
+    const std::vector<DataStorageUri> uris{
+        DataStorageUri("file://nfs_test/nfs/0/0/1?blkid=0&size=1024")};
+    ASSERT_EQ(ER_SDK_TIMEOUT, wrapper.Get(uris, {BlockBuffer()}, 0, "duplicate"));
+    ASSERT_EQ(ER_SDK_TIMEOUT, wrapper.Get(uris, {BlockBuffer()}, 0, "duplicate"));
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety("duplicate", SteadyClockMs() + 1000));
+    ASSERT_EQ(ER_SDK_TIMEOUT, wrapper.Get(uris, {BlockBuffer()}, 0, "discarded"));
+    wrapper.DiscardReadRecovery("discarded");
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety("discarded", SteadyClockMs() + 1000));
+    EXPECT_EQ(0, ctrl->query_count.load());
 }
 
 // 覆盖 timeout_config 的 ClientConfig（其余字段与 fixture 一致）。
