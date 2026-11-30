@@ -82,7 +82,8 @@ TEST_F(FilterWriteCachePredicateTest, ZeroWeightDoesNotCount) {
     DynamicWeightSLPoliy policy(w);
 
     auto m = MakeMap({
-        {CLS_SERVING, D_EVENT_REPORT, "er_a"}, {CLS_SERVING, D_NFS, "nfs_01"}, // weight=0, ignored
+        {CLS_SERVING, D_EVENT_REPORT, "er_a"},
+        {CLS_SERVING, D_NFS, "nfs_01"}, // weight=0, ignored
     });
     std::vector<std::string> prune;
     EXPECT_FALSE(policy.ExistsForWriteWithMinCount(m, /*min*/ 2, {}, nullptr, prune));
@@ -92,7 +93,8 @@ TEST_F(FilterWriteCachePredicateTest, ZeroWeightDoesNotCount) {
 TEST_F(FilterWriteCachePredicateTest, NotFoundLocationsAreExcluded) {
     StaticWeightSLPolicy policy;
     auto m = MakeMap({
-        {CLS_SERVING, D_EVENT_REPORT, "er_a"}, {CLS_NOT_FOUND, D_EVENT_REPORT, "er_b"}, // not counted
+        {CLS_SERVING, D_EVENT_REPORT, "er_a"},
+        {CLS_NOT_FOUND, D_EVENT_REPORT, "er_b"}, // not counted
     });
     std::vector<std::string> prune;
     EXPECT_FALSE(policy.ExistsForWriteWithMinCount(m, /*min*/ 2, {}, nullptr, prune));
@@ -145,4 +147,83 @@ TEST_F(FilterWriteCachePredicateTest, WritingPlaceholderBypassesStaleCheck) {
     auto stale_check = [](const CacheLocation &) -> bool { return false; };
     std::vector<std::string> unused_prune;
     EXPECT_TRUE(policy.ExistsForWriteWithMinCount(m, /*min*/ 1, {}, stale_check, unused_prune));
+}
+
+// Diagnostics must observe the same checks and count decisions as the predicate,
+// including stale V6D metadata and states that do not run an existence check.
+TEST_F(FilterWriteCachePredicateTest, ObserverPreservesPredicateChecksAndPruning) {
+    StaticWeightSLPolicy policy;
+    auto m = MakeMap({{CLS_SERVING, D_EVENT_REPORT, "stale_v6d"},
+                      {CLS_SERVING, D_NFS, "stale_pace"},
+                      {CLS_WRITING, D_EVENT_REPORT, "writing_v6d"},
+                      {CLS_DELETING, D_EVENT_REPORT, "deleting_v6d"},
+                      {CLS_NOT_FOUND, D_EVENT_REPORT, "missing"}});
+    std::vector<std::string> expected_prune, actual_prune;
+    int checks_without_observer = 0, checks_with_observer = 0;
+    const bool expected = policy.ExistsForWriteWithMinCount(
+        m,
+        2,
+        {},
+        [&](const CacheLocation &) {
+            ++checks_without_observer;
+            return false;
+        },
+        expected_prune);
+    std::map<std::string, ReplicaCountDecision> decisions;
+    const bool actual = policy.ExistsForWriteWithMinCount(
+        m,
+        2,
+        {},
+        [&](const CacheLocation &) {
+            ++checks_with_observer;
+            return false;
+        },
+        actual_prune,
+        [&](CacheLocationMap::const_reference loc, const ReplicaCountDecision &decision) {
+            decisions.emplace(loc.first, decision);
+        });
+    EXPECT_EQ(expected, actual);
+    EXPECT_TRUE(actual);
+    EXPECT_EQ(expected_prune, actual_prune);
+    EXPECT_EQ(checks_without_observer, checks_with_observer);
+    EXPECT_EQ(2, checks_with_observer);
+    EXPECT_EQ(m.size(), decisions.size());
+    int counted = 0, failed_checks = 0, unchecked_counted = 0;
+    for (const auto &[id, d] : decisions) {
+        counted += d.counted;
+        failed_checks += d.existence_checked && !d.existence_passed;
+        unchecked_counted += d.counted && !d.existence_checked;
+    }
+    EXPECT_EQ(2, counted);
+    EXPECT_EQ(2, failed_checks);
+    EXPECT_EQ(2, unchecked_counted);
+}
+
+TEST_F(FilterWriteCachePredicateTest, ObserverIdentifiesExactCountedEntriesInIterationOrder) {
+    StaticWeightSLPolicy policy;
+    auto m = MakeMap(
+        {{CLS_SERVING, D_EVENT_REPORT, "a"}, {CLS_SERVING, D_EVENT_REPORT, "b"}, {CLS_SERVING, D_EVENT_REPORT, "c"}});
+    std::vector<std::string> prune, visited, counted;
+    int checks = 0;
+    EXPECT_TRUE(policy.ExistsForWriteWithMinCount(
+        m,
+        2,
+        {},
+        [&](const CacheLocation &) {
+            ++checks;
+            return true;
+        },
+        prune,
+        [&](CacheLocationMap::const_reference loc, const ReplicaCountDecision &d) {
+            visited.push_back(loc.first);
+            EXPECT_TRUE(d.existence_checked);
+            EXPECT_TRUE(d.existence_passed);
+            if (d.counted)
+                counted.push_back(loc.first);
+        }));
+    EXPECT_EQ(3, checks); // Existing code checks SERVING entries even after reaching the threshold.
+    ASSERT_EQ(3, visited.size());
+    ASSERT_EQ(2, counted.size());
+    EXPECT_EQ(visited[0], counted[0]);
+    EXPECT_EQ(visited[1], counted[1]);
 }

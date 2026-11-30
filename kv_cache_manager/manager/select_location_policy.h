@@ -37,6 +37,16 @@ public:
     virtual ~SelectLocationPolicy() = default;
 };
 
+// Observes the existing predicate; it must not run additional storage checks.
+struct ReplicaCountDecision {
+    const char *reason = "not_evaluated";
+    bool existence_checked = false;
+    bool existence_passed = false;
+    bool counted = false;
+    int32_t count_after = 0;
+};
+using ReplicaCountObserver = std::function<void(CacheLocationMap::const_reference, const ReplicaCountDecision &)>;
+
 class WeightSLPolicy : public SelectLocationPolicy {
 public:
     CacheLocationConstPtr SelectForMatch(CacheLocationMap &location_map,
@@ -53,7 +63,8 @@ public:
                                     int32_t min_count,
                                     const std::vector<std::string> &requested_spec_names,
                                     CheckLocDataExistFunc check_loc_data_exist,
-                                    std::vector<std::string> &out_prune_loc_ids) const;
+                                    std::vector<std::string> &out_prune_loc_ids,
+                                    const ReplicaCountObserver &observer = {}) const;
 
 protected:
     virtual uint32_t GetWeight(CacheLocationMap::const_reference kv) const = 0;

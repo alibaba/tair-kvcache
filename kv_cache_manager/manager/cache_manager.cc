@@ -56,6 +56,33 @@
 #include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
 
 namespace kv_cache_manager {
+namespace {
+// Opt-in per instance, with optional comma-separated signed block keys. Sampling
+// is bounded per process, including keys that ultimately do not skip a write.
+bool TraceWritebackReplicaCount(const std::string &instance_id, int64_t key) {
+    static const auto target = EnvUtil::GetEnv("KVCM_WRITEBACK_DIAGNOSTIC_INSTANCE", std::string{});
+    if (target.empty() || target != instance_id) {
+        return false;
+    }
+    static const auto keys = EnvUtil::GetEnv("KVCM_WRITEBACK_DIAGNOSTIC_KEYS", std::string{});
+    if (!keys.empty() && ("," + keys + ",").find("," + std::to_string(key) + ",") == std::string::npos) {
+        return false;
+    }
+    static const auto limit =
+        std::clamp(EnvUtil::GetEnv<int32_t>("KVCM_WRITEBACK_DIAGNOSTIC_KEYS_PER_SECOND", 1), 1, 10);
+    static std::mutex mutex;
+    static int64_t last_second = -1;
+    static int32_t emitted = 0;
+    const auto now =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (now != last_second) {
+        last_second = now;
+        emitted = 0;
+    }
+    return emitted++ < limit;
+}
+} // namespace
 
 #define PREFIX_LOG(LEVEL, format, args...)                                                                             \
     do {                                                                                                               \
@@ -1147,8 +1174,7 @@ ErrorCode CacheManager::ReportOptimizerEvent(RequestContext *request_context,
     return EC_OK;
 }
 
-void CacheManager::FillEmptyLocationSpecs(const InstanceInfoConstPtr &instance_info,
-                                          CacheLocationVector &locations) {
+void CacheManager::FillEmptyLocationSpecs(const InstanceInfoConstPtr &instance_info, CacheLocationVector &locations) {
     const auto &spec_infos = instance_info->location_spec_infos();
     for (auto &location : locations) {
         if (!location || location->spec_size() == 0) {
@@ -2213,6 +2239,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     const bool tiered_migration_enabled = IsTieredMigrationEnabled(request_context, registry_manager_, instance_info);
     const std::vector<std::string> all_spec_names = BuildAllLocationSpecNames(instance_info);
 
+    std::unordered_map<size_t, std::vector<std::string>> replica_diagnostics;
     static const std::vector<std::string> empty_spec_names;
     auto existsForWrite =
         [&](size_t i, const CacheLocationMap &m, std::vector<std::string> &out_prune_loc_ids) -> bool {
@@ -2229,8 +2256,79 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
             }
         }
         if (weight_policy) {
+            ReplicaCountObserver observer;
+            if (TraceWritebackReplicaCount(instance_id, keys[i])) {
+                auto &records = replica_diagnostics[i];
+                observer = [&](CacheLocationMap::const_reference entry, const ReplicaCountDecision &decision) {
+                    rapidjson::StringBuffer buffer;
+                    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+                    writer.StartObject();
+                    auto text = [&](const char *name, const std::string &value) {
+                        writer.Key(name);
+                        writer.String(value.c_str(), value.size());
+                    };
+                    text("trace_id", trace_id);
+                    text("request_id", request_context->request_id());
+                    text("instance_id", instance_id);
+                    // String keys avoid loss of 64-bit precision in log consumers.
+                    text("block_key", std::to_string(keys[i]));
+                    text("spec_group", i < location_spec_group_names.size() ? location_spec_group_names[i] : "");
+                    text("source_client_ip", request_context->client_ip());
+                    text("source_identity_basis", "transport_client_ip");
+                    text("location_id", entry.first);
+                    text("reason", decision.reason);
+                    writer.Key("sequence");
+                    writer.Uint64(records.size());
+                    writer.Key("counted");
+                    writer.Bool(decision.counted);
+                    writer.Key("count_after");
+                    writer.Int(decision.count_after);
+                    writer.Key("existence_checked");
+                    writer.Bool(decision.existence_checked);
+                    writer.Key("existence_passed");
+                    if (decision.existence_checked)
+                        writer.Bool(decision.existence_passed);
+                    else
+                        writer.Null();
+                    const auto &loc = entry.second;
+                    text("check_kind",
+                         loc && IsEventReportStorageType(loc->type()) ? "node_and_snapshot_visibility"
+                                                                      : "storage_uri_existence");
+                    // Only eviction traces establish that the caller is deleting
+                    // this object. Other callers have no explicit source identity.
+                    const bool eviction = trace_id.find("v6d-evict-batch-") == 0;
+                    writer.Key("is_evicting_source");
+                    std::string host;
+                    bool source_known = false;
+                    if (loc && IsEventReportStorageType(loc->type()) && !request_context->client_ip().empty()) {
+                        std::string_view storage_type, medium_view, host_view;
+                        source_known = SnapshotUriUtils::ParseEventReportLocationIdView(
+                            loc->id(), storage_type, medium_view, host_view);
+                        if (source_known) {
+                            host.assign(host_view.data(), host_view.size());
+                        }
+                    }
+                    if (source_known && eviction) {
+                        const auto &ip = request_context->client_ip();
+                        writer.Bool(host == ip || host.find(ip + ":") == 0 || host.find("[" + ip + "]:") == 0);
+                    } else {
+                        writer.Null();
+                    }
+                    text("reporter_host", host);
+                    writer.Key("location");
+                    if (loc) {
+                        writer.StartObject();
+                        loc->ToRapidWriter(writer);
+                        writer.EndObject();
+                    } else {
+                        writer.Null();
+                    }
+                    writer.EndObject();
+                    records.emplace_back(buffer.GetString(), buffer.GetSize());
+                };
+            }
             return weight_policy->ExistsForWriteWithMinCount(
-                m, min_replica_count, *spec_names, check_loc_data_exist, out_prune_loc_ids);
+                m, min_replica_count, *spec_names, check_loc_data_exist, out_prune_loc_ids, observer);
         }
         return policy->ExistsForWrite(m, *spec_names, check_loc_data_exist, out_prune_loc_ids);
     };
@@ -2290,6 +2388,20 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                 tiered_target_to_write[i] = tiered_target_per_key[i];
             }
         }
+    }
+    for (const auto &[index, records] : replica_diagnostics) {
+        for (const auto &record : records) {
+            KVCM_LOG_INFO("WritebackReplicaCandidate %s", record.c_str());
+        }
+        KVCM_LOG_INFO("WritebackReplicaOutcome trace_id[%s] request_id[%s] instance[%s] key[%" PRId64
+                      "] min_replica[%d] candidates[%zu] final_skip[%d]",
+                      trace_id.c_str(),
+                      request_context->request_id().c_str(),
+                      instance_id.c_str(),
+                      keys[index],
+                      min_replica_count,
+                      records.size(),
+                      static_cast<int>(skip_write_flags[index]));
     }
     if (!prune_keys.empty() && submit_del_req) {
         submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);

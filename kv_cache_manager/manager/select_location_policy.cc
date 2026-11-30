@@ -116,27 +116,44 @@ bool WeightSLPolicy::ExistsForWriteWithMinCount(const CacheLocationMap &location
                                                 int32_t min_count,
                                                 const std::vector<std::string> &requested_spec_names,
                                                 CheckLocDataExistFunc check_loc_data_exist,
-                                                std::vector<std::string> &out_prune_loc_ids) const {
+                                                std::vector<std::string> &out_prune_loc_ids,
+                                                const ReplicaCountObserver &observer) const {
     out_prune_loc_ids.clear();
     int32_t count = 0;
     for (const auto &kv : location_map) {
+        ReplicaCountDecision decision;
+        auto observe = [&](const char *reason) {
+            if (observer) {
+                decision.reason = reason;
+                decision.count_after = count;
+                observer(kv, decision);
+            }
+        };
         if (!kv.second) {
+            observe("null_location");
             continue;
         }
         if (kv.second->status() == CacheLocationStatus::CLS_NOT_FOUND) {
+            observe("not_found_status");
             continue;
         }
-        if (check_loc_data_exist && kv.second->status() == CacheLocationStatus::CLS_SERVING &&
-            !check_loc_data_exist(*kv.second)) {
-            if (!IsEventReportStorageType(kv.second->type())) {
-                out_prune_loc_ids.emplace_back(kv.first);
+        if (check_loc_data_exist && kv.second->status() == CacheLocationStatus::CLS_SERVING) {
+            decision.existence_checked = true;
+            decision.existence_passed = check_loc_data_exist(*kv.second);
+            if (!decision.existence_passed) {
+                if (!IsEventReportStorageType(kv.second->type())) {
+                    out_prune_loc_ids.emplace_back(kv.first);
+                }
+                observe("existence_check_failed");
+                continue;
             }
-            continue;
         }
         if (count >= min_count) {
+            observe("threshold_already_reached");
             continue;
         }
         if (GetWeight(kv) == 0) {
+            observe("zero_weight");
             continue;
         }
         const auto &loc_specs = kv.second->location_specs();
@@ -147,7 +164,9 @@ bool WeightSLPolicy::ExistsForWriteWithMinCount(const CacheLocationMap &location
             });
         if (covers_all) {
             ++count;
+            decision.counted = true;
         }
+        observe(covers_all ? "counted" : "requested_specs_not_covered");
     }
     return count >= min_count;
 }
