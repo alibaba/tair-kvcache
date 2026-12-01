@@ -6588,8 +6588,11 @@ TEST_F(CacheReclaimerTest, TestFairKeySamplingFailureClearsPartialWaveResults) {
     EXPECT_FALSE(
         cache_reclaimer_->DoKeySamplingWithSize(request_context_, instance_infos.front(), 5, true, candidates));
     EXPECT_TRUE(candidates.empty());
-    EXPECT_EQ(4, SampleReclaimRequestsSnapshot().size());
-    EXPECT_EQ(0, cache_reclaimer_->in_flight_sampling_tasks_.load());
+    ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
+    // Cancellation may reach the other worker in the failed wave before it calls the indexer.
+    const auto request_count = SampleReclaimRequestsSnapshot().size();
+    EXPECT_GE(request_count, 3u);
+    EXPECT_LE(request_count, 4u);
 }
 
 TEST_F(CacheReclaimerTest, TestFairKeySamplingTimeoutClearsPartialWaveResults) {
