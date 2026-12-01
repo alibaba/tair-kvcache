@@ -524,7 +524,7 @@ struct ReadRecord {
 
 **运行方式**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -545,7 +545,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 
 **运行方式**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json
 ```
 
@@ -579,7 +579,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
 
 **运行方式**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -607,7 +607,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 
 **运行方式**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --eviction-policies lru random_lru leaf_aware_lru \
     --num-points 30 \
@@ -633,7 +633,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 ### 编译
 
 ```bash
-bazel build //kv_cache_manager/optimizer:optimizer_main
+bazel build //src/master/optimizer:optimizer_main
 ```
 
 ### 运行优化器
@@ -641,7 +641,7 @@ bazel build //kv_cache_manager/optimizer:optimizer_main
 **方式：直接运行二进制文件**
 
 ```bash
-bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
+bazel run //src/master/optimizer:optimizer_main -- /path/to/config.json
 ```
 
 ### 离线 LiteHit 多容量分析
@@ -651,9 +651,9 @@ bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
 trace 复用共享的 `StandardTraceLoader`：同一份标准格式 trace 既能喂给 liteHit 离线分析，也能直接给 replay 回放用。回放固定为流式（`StreamFromFile`，内存 O(1)），要求 trace 已按 `timestamp_ns` 有序。**写事件会被识别并忽略**：读请求提交时视为全部 block 已写回（写回本身就是一次 touch），因此拆分的 `write` trace 对 liteHit 无副作用——它只对 replay 路径有意义。
 
 ```bash
-bazel build //kv_cache_manager/optimizer:lite_hit_main //kv_cache_manager/optimizer:lite_hit_facts_query_main
-bazel run //kv_cache_manager/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
-bazel run //kv_cache_manager/optimizer:lite_hit_facts_query_main -- <facts_csv> <capacity_gb_list> <output_jsonl>
+bazel build //src/master/optimizer:lite_hit_main //src/master/optimizer:lite_hit_facts_query_main
+bazel run //src/master/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
+bazel run //src/master/optimizer:lite_hit_facts_query_main -- <facts_csv> <capacity_gb_list> <output_jsonl>
 ```
 
 配置 `OptimizerLiteHitConfig` 复用在线的 `OptimizerInstanceGroup` / `OptimizerInstanceInfo` 对象（full-attention 实例要求 `linear_step=0`）：

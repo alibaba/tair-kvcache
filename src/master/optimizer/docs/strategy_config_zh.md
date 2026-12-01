@@ -391,7 +391,7 @@ TTL 只在 `eviction_policy_type="ttl"` 时执行。非 TTL 策略会忽略 `def
 `multi_instance_replay` 不读取完整 optimizer config；它根据 CLI 参数为每个 pod/instance 生成单实例 config，然后并行运行 optimizer。当前 CLI 直接支持 L1/L2 两层容量；需要 L3 或更复杂 tier 拓扑时，需要使用完整 optimizer config 跑单次回放，或扩展该脚本的 config 生成逻辑。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- \
+bazel run //src/master/optimizer/analysis/script:multi_instance_replay -- \
   --trace-dir /path/to/instance_traces \
   --trace-glob "*.jsonl" \
   --output-dir /path/to/output \

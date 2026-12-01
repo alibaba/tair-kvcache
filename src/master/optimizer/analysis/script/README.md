@@ -5,7 +5,7 @@ KVCacheManager optimizer 的分析与可视化工具集。
 Bazel target 前缀：
 
 ```
-//kv_cache_manager/optimizer/analysis/script
+//src/master/optimizer/analysis/script
 ```
 
 标准 Python 入口的输出规则：凡是传入 optimizer config 的入口都只使用 config 中的 `output_result_path`；`multi_instance_replay` 不读取完整 config，必须通过 `--output-dir` 指定输出目录。
@@ -43,13 +43,13 @@ Bazel target 前缀：
 
 ```bash
 # 基本运行
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- -c config.json
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- -c config.json
 
 # 运行 + 生成命中率时序图
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- -c config.json --draw-chart
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- -c config.json --draw-chart
 
 # 运行 + 导出 lifecycle CSV（用于后续 lifecycle 分析）
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- -c config.json --export-lifecycle
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- -c config.json --export-lifecycle
 ```
 
 ### 参数
@@ -82,7 +82,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- -c confi
 按 instance trace 并行运行 optimizer，并聚合 token hit rate。每个输入 JSONL 必须是标准 optimizer schema，且一个文件只能包含一个 `instance_id`。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- \
+bazel run //src/master/optimizer/analysis/script:multi_instance_replay -- \
     --trace-dir /path/to/instance_traces \
     --trace-glob "*.jsonl" \
     --output-dir /path/to/output \
@@ -199,23 +199,23 @@ bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- 
 
 ```bash
 # 默认最多 30 个容量点，到 99% 理论命中后提前停止
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- -c config.json
+bazel run //src/master/optimizer/analysis/script:tradeoff -- -c config.json
 
 # 自定义采样点数
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- -c config.json --num-points 30
+bazel run //src/master/optimizer/analysis/script:tradeoff -- -c config.json --num-points 30
 
 # 调整最小容量点的相对阈值
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c config.json --num-points 30 --min-capacity-ratio 1e-4
 
 # 保存 CSV + 生成每个容量点的时序图
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- -c config.json --save-csv --plot-timeseries
+bazel run //src/master/optimizer/analysis/script:tradeoff -- -c config.json --save-csv --plot-timeseries
 
 # 从 <output_result_path>/csv_results 加载（跳过实验）
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- -c config.json --skip-run
+bazel run //src/master/optimizer/analysis/script:tradeoff -- -c config.json --skip-run
 
 # 自定义标题和坐标轴范围
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c config.json --plot-title "service-a Pareto" --x-min 0 --y-min 0 --y-max 100
 ```
 
@@ -225,15 +225,15 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 
 ```bash
 # 对比三种策略
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c config.json --eviction-policies lru leaf_aware_lru random_lru
 
 # 多策略 + skip-run
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c config.json --eviction-policies lru leaf_aware_lru --skip-run
 
 # 只为特定容量点生成时序图
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c config.json --eviction-policies lru leaf_aware_lru \
     --save-csv --plot-timeseries --plot-capacity 5000000 10000000
 ```
@@ -286,17 +286,17 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 
 ```bash
 # 热点路径可视化（推荐）
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c config.json --show-hot-paths --hot-nodes 20
 
 # 完整树可视化（小树适用）
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- -c config.json
+bazel run //src/master/optimizer/analysis/script:export_tree -- -c config.json
 
 # 只看统计信息
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- -c config.json --stats-only
+bazel run //src/master/optimizer/analysis/script:export_tree -- -c config.json --stats-only
 
 # 打印热点路径的 block 序列详情
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c config.json --show-hot-paths --show-blocks
 ```
 
@@ -363,15 +363,15 @@ python kv_cache_manager/optimizer/analysis/script/plot/radix_tree_plot.py \
 
 ```bash
 # 分析单个文件
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i instance_lifecycle.csv
 
 # 批量分析目录下所有 *_lifecycle.csv
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i output_dir/
 
 # 只看统计信息（不生成图表）
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i instance_lifecycle.csv --stats-only
 ```
 

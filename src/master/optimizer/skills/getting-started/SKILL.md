@@ -22,13 +22,13 @@ For full build details (Bazel cache, optional backends `--config=mooncake/vcns`)
 ```bash
 # Offline replay main + analysis script entry
 bazel build \
-    //kv_cache_manager/optimizer:optimizer_main \
-    //kv_cache_manager/optimizer/analysis/script:optimizer_run
+    //src/master/optimizer:optimizer_main \
+    //src/master/optimizer/analysis/script:optimizer_run
 
 # LiteHit multi-capacity analysis (optional, full-attention scenarios)
 bazel build \
-    //kv_cache_manager/optimizer:lite_hit_main \
-    //kv_cache_manager/optimizer:lite_hit_facts_query_main
+    //src/master/optimizer:lite_hit_main \
+    //src/master/optimizer:lite_hit_facts_query_main
 ```
 
 3. **Prepare the trace**: use the standalone Python tool to convert external logs to standard JSONL (no bazel needed):
@@ -50,7 +50,7 @@ Supported formats and fields: [../../tools/trace_converter/README.md](../../tool
 5. **Run the first replay**:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json
 ```
 

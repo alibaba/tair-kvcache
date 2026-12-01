@@ -254,27 +254,16 @@ and ignoring(state) (kvcm_role_state{state="leader"} == 1)
 
 存储卸载时同步移除带有其 unique_name 的所有指标序列，包括健康、可写和容量指标。Local 在途采样发布前校验后端身份，防止卸载后重新注册旧指标；已卸载后端的指标从本地注册表移除，不再用零值占位。follower 尚保留后端时，健康及可写指标继续反映实际状态，容量指标不输出。
 
-KMonitor 已知限制：Local 完成采样后、KMonitor 提交前发生降级、卸载或同名重建时，本轮仍可能提交旧样本（包括旧容量值）。下一轮 Local 采样刷新 collector 和容量输出控制；停止推送不撤回已经发送的数据，下游旧值何时不再影响告警取决于其过期策略和告警窗口。
-
-完整指标列表取决于当前使用的 `MetricsReporter` 类型。`kmonitor`
-类型的 reporter 会填充最完整的指标集。
+指标列表取决于启用的 reporter。
 
 上述 GetHostCacheState 分段指标是嵌套关系：`meta_indexer.get_io_time_us` 位于
 `meta_searcher.indexer_get_time_us` 内，后者与 projection/reduce 又位于
 `manager.prefix_match_time_us` 内。渐进 local 查询会流水化 backend read 与 projection，两者可能重叠，排障时
 不能把它们相加。`get_io_time_us` 是历史命名；当实例使用 `storage_type=local` 时没有 Redis 网络调用。
 
-## 与 KMonitor 指标对照
+## QPS 类指标
 
-KVCacheManager 同时通过 KMonitor 与 Prometheus `/metrics` 端点导出
-指标。两条管线写入不同的存储，因此部分 KMonitor 指标名在
-Prometheus 侧并不以**同名**输出 —— 最常见的是 `*.qps` 一族，由
-KMonitor agent 在上报时计算。Prometheus 侧请用 PromQL
-`rate(<counter>[Xm])` 等价获取。
-
-### QPS 类指标
-
-| KMonitor 指标 | Prometheus 等价 |
+| 速率 | Prometheus 等价 |
 |---|---|
 | `service.qps` | `rate(kvcm_service_query_counter[1m])` |
 | `service.error_qps` | `rate(kvcm_service_error_counter[1m])` |
@@ -284,9 +273,7 @@ KMonitor agent 在上报时计算。Prometheus 侧请用 PromQL
 | `data_storage.create_qps` | `rate(kvcm_data_storage_create_counter[1m])` |
 | `data_storage.create_keys_qps` | `rate(kvcm_data_storage_create_keys_counter[1m])` |
 
-Prometheus 侧存储的是底层 *counter*（单调递增），KMonitor 的
-`*.qps` 值由 agent 在上报时计算。两种视图反映的是同一事件流，
-查询 Prometheus 时直接用 counter + `rate` 即可。
+用 `rate` 查询底层 counter 的每秒速率。
 
 `event_report.*` 按固定标签 `instance_group`、`instance_id`、`type` 和
 `event_type` 拆分。其中 `type` 为 `event_report_l1p5` 或
@@ -320,7 +307,7 @@ Prometheus  --GET /metrics-->  AdminServiceHttp
                            text/plain 响应
 ```
 
-该端点与 `MetricsReporter` 管线正交。任何 reporter 类型（`kmonitor`、
+该端点与 `MetricsReporter` 管线正交。任何 reporter 类型（
 `local`、`logging`、`dummy`）都向同一个 `MetricsRegistry` 写入数据，
 Prometheus 端点从中读取。
 
