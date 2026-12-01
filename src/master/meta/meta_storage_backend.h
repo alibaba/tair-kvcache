@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/error_code.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 class MetaStorageBackendConfig;

@@ -16,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/common/cache/cache.h"
+#include "src/master/common/cache/cache.h"
 
 namespace kv_cache_manager {
 

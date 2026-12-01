@@ -1,7 +1,7 @@
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/base_event.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/event/log_event_publisher.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/base_event.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/event/log_event_publisher.h"
 
 namespace kv_cache_manager {
 

@@ -1,7 +1,8 @@
 workspace(name = "kv_cache_manager")
 
-# TODO for open_source
-load("//stub_source:workspace.bzl", "kv_cache_manager_workspace")
+local_repository(name = "tair_kvcache_deps", path = "open_source/deps")
+local_repository(name = "tair_kvcache_ext", path = "open_source")
+load("@tair_kvcache_ext//:workspace.bzl", "kv_cache_manager_workspace")
 
 kv_cache_manager_workspace()
 
@@ -30,7 +31,7 @@ py_repositories()
 load("//3rdparty/py:python_configure.bzl", "python_configure")
 python_configure(name = "local_config_python")
 
-load("//stub_source/deps:pip.bzl", "pip_deps")
+load("@tair_kvcache_deps//:pip.bzl", "pip_deps")
 pip_deps()
 load("@pip_cpu//:requirements.bzl", pip_cpu_install_deps = "install_deps")
 pip_cpu_install_deps()
@@ -40,8 +41,6 @@ declare_python_platform(name = "python_platform", python_version = "3")
 
 load("@rules_pkg//toolchains:rpmbuild_configure.bzl", "find_system_rpmbuild")
 find_system_rpmbuild(name="rules_pkg_rpmbuild")
-
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 load("@hedron_compile_commands//:workspace_setup.bzl", "hedron_compile_commands_setup")
 
@@ -61,3 +60,6 @@ hedron_compile_commands_setup_transitive_transitive_transitive()
 load("@rules_cuda//cuda:repositories.bzl", "register_detected_cuda_toolchains", "rules_cuda_dependencies")
 rules_cuda_dependencies()
 register_detected_cuda_toolchains()
+
+load("@tair_kvcache_ext//:runtime_deps.bzl", "runtime_dependencies")
+runtime_dependencies()

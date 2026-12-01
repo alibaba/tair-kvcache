@@ -170,3 +170,7 @@ build:client_only_header  --define CLIENT_ONLY_HEADER=true
 
 # version stamping
 build --workspace_status_command=bazel/workspace_status.sh
+
+try-import %workspace%/internal_source/.internal_bazelrc
+try-import %workspace%/internal_source/.cicd_bazelrc
+try-import %workspace%/user.bazelrc

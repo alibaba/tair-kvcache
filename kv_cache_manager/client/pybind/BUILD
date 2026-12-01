@@ -29,7 +29,7 @@ cc_test(
     srcs = ["py_host_registration_test.cc"],
     deps = [
         ":py_host_registration",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 

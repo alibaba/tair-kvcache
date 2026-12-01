@@ -7,7 +7,7 @@
 #include <iostream>
 #include <string>
 
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
 #include "service/util/fast_proto_json_codec.h"
 
 namespace kv_cache_manager {

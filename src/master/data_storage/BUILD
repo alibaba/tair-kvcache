@@ -43,16 +43,16 @@ cc_library(
     deps = [
         # 不一定用
         # "//3rdparty/3fs:hf3fs",
-        "//kv_cache_manager/common/hash",  # for xxph3
+        "//src/master/common/hash",  # for xxph3
         ":common_define",
         ":snapshot_uri_utils",
         # Internal implementations
-        "//stub_source/kv_cache_manager/data_storage:tair_mempool",
+        "@tair_kvcache_ext//src/master/data_storage:tair_mempool",
     ] + select({
         ":enable_mooncake": ["//3rdparty/mooncake:mooncake_client_c"],
         "//conditions:default": [],
     }) + select({
-        ":enable_vcns": ["//stub_source/kv_cache_manager/data_storage:vcns_hf3fs"],
+        ":enable_vcns": ["@tair_kvcache_ext//src/master/data_storage:vcns_hf3fs"],
         "//conditions:default": [],
     }),
 )
@@ -79,8 +79,8 @@ cc_library(
         "storage_config.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:service_discovery",
-        "//kv_cache_manager/common:standard_uri",
+        "//src/master/common",
+        "//src/master/common:service_discovery",
+        "//src/master/common:standard_uri",
     ],
 )

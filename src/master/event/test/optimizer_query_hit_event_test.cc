@@ -1,7 +1,7 @@
 #include <rapidjson/document.h>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/spec_events/optimizer_query_hit_event.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/spec_events/optimizer_query_hit_event.h"
 
 namespace kv_cache_manager {
 

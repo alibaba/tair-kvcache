@@ -2,14 +2,14 @@
 #include <typeinfo>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/dummy_metrics_reporter.h"
-#include "kv_cache_manager/metrics/kmonitor_metrics_reporter.h"
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
-#include "kv_cache_manager/metrics/logging_metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_reporter_factory.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/dummy_metrics_reporter.h"
+#include "src/master/metrics/metrics_extension.h"
+#include "src/master/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/logging_metrics_reporter.h"
+#include "src/master/metrics/metrics_reporter_factory.h"
 
 using namespace kv_cache_manager;
 
@@ -36,11 +36,11 @@ TEST_F(MetricsReporterFactoryTest, TestCreateDummyReporter) {
     EXPECT_NE(dummy_reporter, nullptr);
 }
 
-TEST_F(MetricsReporterFactoryTest, TestCreateKmonitorReporter) {
-    auto reporter = factory_->Create("kmonitor", "");
-    EXPECT_NE(reporter, nullptr);
-    auto kmonitor_reporter = std::dynamic_pointer_cast<KmonitorMetricsReporter>(reporter);
-    EXPECT_NE(kmonitor_reporter, nullptr);
+TEST_F(MetricsReporterFactoryTest, TestConfiguredExtension) {
+    if (*ExtensionReporterName()) {
+        EXPECT_TRUE(factory_->IsSupportedType(ExtensionReporterName()));
+        EXPECT_NE(factory_->Create(ExtensionReporterName(), ""), nullptr);
+    }
 }
 
 TEST_F(MetricsReporterFactoryTest, TestCreateLocalReporter) {
@@ -72,7 +72,11 @@ TEST_F(MetricsReporterFactoryTest, CommonTagsAreProvidedToEveryBackend) {
     auto cache_manager = std::make_shared<CacheManager>(metrics_registry, registry_manager);
     ASSERT_TRUE(factory_->Init(cache_manager, metrics_registry));
     const MetricsTags expected{{"workspace", "workspace_a"}};
-    for (const auto &type : {"", "dummy", "local", "logging", "kmonitor"}) {
+    std::vector<std::string> types{"", "dummy", "local", "logging"};
+    if (*ExtensionReporterName()) {
+        types.emplace_back(ExtensionReporterName());
+    }
+    for (const auto &type : types) {
         auto tags = expected;
         auto reporter = factory_->Create(type, "", tags);
         ASSERT_NE(nullptr, reporter) << type;

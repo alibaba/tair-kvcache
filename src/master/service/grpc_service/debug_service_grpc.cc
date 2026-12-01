@@ -1,10 +1,10 @@
-#include "kv_cache_manager/service/grpc_service/debug_service_grpc.h"
+#include "src/master/service/grpc_service/debug_service_grpc.h"
 
 #include <memory>
 #include <utility>
 
-#include "kv_cache_manager/protocol/protobuf/debug_service.grpc.pb.h"
-#include "kv_cache_manager/service/debug_service_impl.h"
+#include "src/master/protocol/protobuf/debug_service.grpc.pb.h"
+#include "src/master/service/debug_service_impl.h"
 
 namespace kv_cache_manager {
 

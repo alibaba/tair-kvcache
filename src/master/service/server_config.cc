@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/server_config.h"
+#include "src/master/service/server_config.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -9,12 +9,12 @@
 #include <stdio.h>
 #include <utility>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/manager/cache_garbage_collector.h"
-#include "kv_cache_manager/metrics/metrics_reporter_factory.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/string_util.h"
+#include "src/master/manager/cache_garbage_collector.h"
+#include "src/master/metrics/metrics_reporter_factory.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
 

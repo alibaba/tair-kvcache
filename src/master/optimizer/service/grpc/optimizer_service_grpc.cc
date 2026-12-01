@@ -1,9 +1,9 @@
-#include "kv_cache_manager/optimizer/service/grpc/optimizer_service_grpc.h"
+#include "src/master/optimizer/service/grpc/optimizer_service_grpc.h"
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_collector.h"
-#include "kv_cache_manager/optimizer/service/optimizer_service_impl.h"
-#include "kv_cache_manager/service/util/common.h"
+#include "src/master/common/request_context.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_collector.h"
+#include "src/master/optimizer/service/optimizer_service_impl.h"
+#include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
 

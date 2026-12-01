@@ -6,8 +6,8 @@ the public ``kv_cache_manager.optimizer.client`` SDK. It does not implement
 HTTP or gRPC itself.
 """
 
-from kv_cache_manager.optimizer.client import OptimizerClientConfig
-from kv_cache_manager.optimizer.client import create_optimizer_client as _create_optimizer_client
+from src.master.optimizer.client import OptimizerClientConfig
+from src.master.optimizer.client import create_optimizer_client as _create_optimizer_client
 
 from .config import BenchmarkConfig
 

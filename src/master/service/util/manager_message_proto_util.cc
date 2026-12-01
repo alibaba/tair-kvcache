@@ -3,7 +3,7 @@
 #include <limits>
 #include <type_traits>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 void ProtoConvert::StorageConfigToProto(const StorageConfig &storage_config,

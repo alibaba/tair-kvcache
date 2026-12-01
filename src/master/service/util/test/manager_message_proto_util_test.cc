@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/service/util/manager_message_proto_util.h"
 
 using namespace kv_cache_manager;
 

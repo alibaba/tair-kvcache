@@ -6,9 +6,9 @@
 #include <string>
 #include <thread>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/service/server_config.h"
-#include "kv_cache_manager/service/service_request_executor.h"
+#include "src/master/common/logger.h"
+#include "src/master/service/server_config.h"
+#include "src/master/service/service_request_executor.h"
 
 namespace grpc {
 class Server;

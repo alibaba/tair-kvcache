@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/config/trigger_strategy.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/config/trigger_strategy.h"
 
 namespace kv_cache_manager {
 

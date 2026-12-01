@@ -7,15 +7,15 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/service/admin_service_impl.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/service/admin_service_impl.h"
 #include "stub.h"
 
 using namespace kv_cache_manager;

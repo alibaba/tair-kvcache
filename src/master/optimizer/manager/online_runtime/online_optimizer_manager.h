@@ -9,12 +9,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/optimizer/config/optimizer_instance_group.h"
-#include "kv_cache_manager/optimizer/config/optimizer_instance_info.h"
-#include "kv_cache_manager/optimizer/index/online/cache_indexer.h"
-#include "kv_cache_manager/optimizer/liteHit/lite_hit.h"
-#include "kv_cache_manager/optimizer/metrics/mrc_window.h"
+#include "src/master/common/error_code.h"
+#include "src/master/optimizer/config/optimizer_instance_group.h"
+#include "src/master/optimizer/config/optimizer_instance_info.h"
+#include "src/master/optimizer/index/online/cache_indexer.h"
+#include "src/master/optimizer/liteHit/lite_hit.h"
+#include "src/master/optimizer/metrics/mrc_window.h"
 
 namespace kv_cache_manager {
 

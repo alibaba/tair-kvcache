@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/simple/simple_kv_cache_item.h"
+#include "src/master/meta/simple/simple_kv_cache_item.h"
 
 #include <algorithm>
 #include <cassert>
@@ -7,8 +7,8 @@
 #include <new>
 #include <string_view>
 
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
 
 namespace kv_cache_manager {
 namespace {

@@ -1,4 +1,4 @@
-#include "kv_cache_manager/optimizer/config/tier_config.h"
+#include "src/master/optimizer/config/tier_config.h"
 namespace kv_cache_manager {
 bool OptTierConfig::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_MACRO(rapid_value, "unique_name", unique_name_);

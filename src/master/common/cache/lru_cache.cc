@@ -7,7 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
-#include "kv_cache_manager/common/cache/lru_cache.h"
+#include "src/master/common/cache/lru_cache.h"
 
 #include <algorithm>
 #include <cassert>

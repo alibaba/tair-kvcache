@@ -4,8 +4,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/analysis/stats_tracker.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/analysis/stats_tracker.h"
+#include "src/master/optimizer/config/optimizer_config.h"
 
 namespace kv_cache_manager {
 

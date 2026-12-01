@@ -1,4 +1,4 @@
-#include "kv_cache_manager/optimizer/manager/optimizer_runner.h"
+#include "src/master/optimizer/manager/optimizer_runner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,9 +7,9 @@
 #include <utility>
 #include <variant>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
-#include "kv_cache_manager/optimizer/manager/optimizer_loader.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/manager/optimizer_loader.h"
 
 namespace kv_cache_manager {
 namespace {

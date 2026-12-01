@@ -1,10 +1,10 @@
-#include "kv_cache_manager/service/http_service/debug_service_http.h"
+#include "src/master/service/http_service/debug_service_http.h"
 
 #include <memory>
 #include <utility>
 
-#include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
-#include "kv_cache_manager/service/debug_service_impl.h"
+#include "src/master/protocol/protobuf/debug_service.pb.h"
+#include "src/master/service/debug_service_impl.h"
 
 namespace kv_cache_manager {
 

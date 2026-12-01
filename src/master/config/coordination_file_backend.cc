@@ -1,4 +1,4 @@
-#include "kv_cache_manager/config/coordination_file_backend.h"
+#include "src/master/config/coordination_file_backend.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,8 +10,8 @@
 #include <string>
 #include <unistd.h>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"

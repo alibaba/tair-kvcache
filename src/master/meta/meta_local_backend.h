@@ -12,15 +12,15 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/common/cache/advanced_cache.h"
-#include "kv_cache_manager/common/cache/cache.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_cache_base_backend.h"
-#include "kv_cache_manager/meta/utils.h"
-#include "kv_cache_manager/metrics/revisit_interval_histogram.h"
+#include "src/master/common/cache/advanced_cache.h"
+#include "src/master/common/cache/cache.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_cache_base_backend.h"
+#include "src/master/meta/utils.h"
+#include "src/master/metrics/revisit_interval_histogram.h"
 
 namespace kv_cache_manager {
 

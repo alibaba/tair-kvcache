@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "kv_cache_manager/client/include/common.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 

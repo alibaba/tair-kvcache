@@ -7,9 +7,9 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/cache/lru_cache.h"
-#include "kv_cache_manager/meta/meta_cache_base_backend.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_item.h"
+#include "src/master/common/cache/lru_cache.h"
+#include "src/master/meta/meta_cache_base_backend.h"
+#include "src/master/meta/simple/simple_kv_cache_item.h"
 
 namespace kv_cache_manager {
 

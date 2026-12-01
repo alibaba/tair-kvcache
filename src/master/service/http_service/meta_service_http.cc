@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/http_service/meta_service_http.h"
+#include "src/master/service/http_service/meta_service_http.h"
 
 #include <cassert>
 #include <charconv>
@@ -6,15 +6,15 @@
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/service/meta_service_impl.h"
-#include "kv_cache_manager/service/util/common.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
-#include "kv_cache_manager/service/util/report_event_json_parser.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/util/common.h"
+#include "src/master/service/util/report_event_body_budget.h"
+#include "src/master/service/util/report_event_json_parser.h"
 #include "rapidjson/document.h"
 
 namespace kv_cache_manager {

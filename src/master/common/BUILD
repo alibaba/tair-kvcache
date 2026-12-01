@@ -204,7 +204,7 @@ cc_library(
     deps = [
         ":string_util",
         ":tracer",
-        "//kv_cache_manager/metrics:metrics_collector",
+        "//src/master/metrics:metrics_collector",
     ],
 )
 
@@ -252,7 +252,7 @@ cc_library(
     hdrs = [
     ],
     deps = [
-        "//kv_cache_manager/common/cache",
+        "//src/master/common/cache",
     ],
 )
 
@@ -372,7 +372,7 @@ cc_library(
         ":service_discovery",
         ":service_discovery_url",
         ":static_service_discovery",
-        "//stub_source/kv_cache_manager/common:spectrum_service_discovery",
-        "//stub_source/kv_cache_manager/common:vipserver_service_discovery",
+        "@tair_kvcache_ext//src/common/service_discovery:spectrum_service_discovery",
+        "@tair_kvcache_ext//src/common/service_discovery:vipserver_service_discovery",
     ],
 )

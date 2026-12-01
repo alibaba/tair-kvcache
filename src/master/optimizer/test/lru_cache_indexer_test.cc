@@ -1,7 +1,7 @@
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/index/online/lru_cache_indexer.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/index/online/lru_cache_indexer.h"
 
 namespace kv_cache_manager {
 

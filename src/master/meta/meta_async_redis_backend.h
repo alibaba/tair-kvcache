@@ -8,11 +8,11 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/client_pool.h"
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/meta/meta_storage_backend.h"
-#include "kv_cache_manager/meta/mpsc_write_queue.h"
-#include "kv_cache_manager/meta/utils.h"
+#include "src/master/common/client_pool.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/meta/meta_storage_backend.h"
+#include "src/master/meta/mpsc_write_queue.h"
+#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 

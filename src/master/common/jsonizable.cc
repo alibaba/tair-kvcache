@@ -1,6 +1,6 @@
-#include "kv_cache_manager/common/jsonizable.h"
+#include "src/master/common/jsonizable.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

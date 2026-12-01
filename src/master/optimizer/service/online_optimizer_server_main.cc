@@ -4,8 +4,8 @@
 #include <string>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/service/online_optimizer_server.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/service/online_optimizer_server.h"
 
 namespace {
 kv_cache_manager::OnlineOptimizerServer *g_server = nullptr;

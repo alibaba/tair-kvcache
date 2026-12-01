@@ -9,19 +9,19 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_async_redis_backend.h"
-#include "kv_cache_manager/meta/meta_dummy_backend.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/meta_redis_backend.h"
-#include "kv_cache_manager/meta/meta_storage_backend_manager.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
-#include "kv_cache_manager/meta/test/meta_storage_backend_test_base.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_async_redis_backend.h"
+#include "src/master/meta/meta_dummy_backend.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_redis_backend.h"
+#include "src/master/meta/meta_storage_backend_manager.h"
+#include "src/master/meta/simple/simple_kv_cache_backend.h"
+#include "src/master/meta/test/meta_storage_backend_test_base.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

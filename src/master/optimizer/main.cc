@@ -1,9 +1,9 @@
 #include <iostream>
 #include <string>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config_loader.h"
-#include "kv_cache_manager/optimizer/manager/optimizer_manager.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/config/optimizer_config_loader.h"
+#include "src/master/optimizer/manager/optimizer_manager.h"
 
 int main(int argc, char *argv[]) {
     // 初始化KVCM日志系统

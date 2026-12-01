@@ -27,50 +27,33 @@ cc_library(
     ],
     deps = [
         ":metrics_registry",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:timestamp_util",
+        "//src/master/common:logger",
+        "//src/master/common:timestamp_util",
     ],
 )
 
-cc_library(
-    name = "kmon_param",
-    srcs = [
-        "kmon_param.cc",
-    ],
-    hdrs = [
-        "kmon_param.h",
-    ],
-    deps = [
-        "//kv_cache_manager/common:utils",
-        "//kv_cache_manager/common:logger",
-        "@havenask//aios/kmonitor:kmonitor_client_cpp",
-    ],
-)
 
 cc_library(
     name = "metrics_reporter",
     srcs = [
-        "kmonitor_metrics_reporter.cc",
         "local_metrics_reporter.cc",
         "logging_metrics_reporter.cc",
     ],
     hdrs = [
         "dummy_metrics_reporter.h",
-        "kmonitor_metrics_reporter.h",
+        "metrics_extension.h",
         "local_metrics_reporter.h",
         "logging_metrics_reporter.h",
         "metrics_reporter.h",
     ],
     deps = [
-        ":kmon_param",
         ":metrics_lifecycle",
         ":metrics_registry",
         ":metrics_collector",
         ":node_status_metrics",
-        "//kv_cache_manager/common:utils",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/manager:cache_manager",
-        "@havenask//aios/kmonitor:kmonitor_client_cpp",
+        "//src/master/common:utils",
+        "//src/master/common:logger",
+        "//src/master/manager:cache_manager",
     ],
 )
 
@@ -85,7 +68,7 @@ cc_library(
     ],
     deps = [
         ":metrics_registry",
-        "//kv_cache_manager/config:leader_elector_base",
+        "//src/master/config:leader_elector_base",
     ],
 )
 
@@ -126,7 +109,8 @@ cc_library(
     deps = [
         ":metrics_registry",
         ":metrics_reporter",
-        "//kv_cache_manager/common:logger",
+        "@tair_kvcache_ext//src/master/metrics:reporter",
+        "//src/master/common:logger",
     ],
 )
 
@@ -137,9 +121,9 @@ cc_library(
     deps = [
         ":metrics_lifecycle",
         ":metrics_registry",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/meta:meta_indexer_manager",
+        "//src/master/common:standard_uri",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer_manager",
         "@hiredis",
     ],
 )

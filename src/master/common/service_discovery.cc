@@ -1,8 +1,8 @@
-#include "kv_cache_manager/common/service_discovery.h"
+#include "src/master/common/service_discovery.h"
 
 #include <random>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

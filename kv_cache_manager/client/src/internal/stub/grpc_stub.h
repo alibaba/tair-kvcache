@@ -4,7 +4,7 @@
 #include <shared_mutex>
 
 #include "kv_cache_manager/client/src/internal/stub/stub.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 
 namespace kv_cache_manager {
 

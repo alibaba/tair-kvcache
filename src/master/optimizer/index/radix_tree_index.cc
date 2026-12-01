@@ -1,4 +1,4 @@
-#include "kv_cache_manager/optimizer/index/radix_tree_index.h"
+#include "src/master/optimizer/index/radix_tree_index.h"
 
 #include <algorithm>
 #include <iostream>
@@ -6,8 +6,8 @@
 #include <sstream>
 #include <unordered_set>
 
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/optimizer/analysis/stats_collector.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/optimizer/analysis/stats_collector.h"
 
 namespace kv_cache_manager {
 namespace {

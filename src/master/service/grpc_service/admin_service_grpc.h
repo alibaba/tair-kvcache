@@ -4,8 +4,8 @@
 #include <memory>
 
 #include "grpc++/grpc++.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
 
 namespace kv_cache_manager {
 

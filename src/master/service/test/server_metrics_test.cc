@@ -5,12 +5,12 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/metrics/metrics_reporter.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/service/server.h"
-#include "kv_cache_manager/service/service_request_executor.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/common/unittest.h"
+#include "src/master/metrics/metrics_reporter.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/service/server.h"
+#include "src/master/service/service_request_executor.h"
+#include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
 namespace {

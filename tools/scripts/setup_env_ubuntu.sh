@@ -30,7 +30,7 @@ Environment overrides:
   INSTALL_BUILDIFIER=1  Also install buildifier from GitHub releases.
   BUILDIFIER_SHA256     Expected buildifier SHA256 for custom versions.
   CURL_MAX_TIME         Max seconds per download. Default: ${CURL_MAX_TIME}
-  RUN_BUILD=1           Run bazelisk build //kv_cache_manager:main after setup.
+  RUN_BUILD=1           Run bazelisk build //src/master:main after setup.
 USAGE
 }
 
@@ -274,7 +274,7 @@ verify_build() {
     fi
 
     cd "${REPO_ROOT}"
-    bazelisk build //kv_cache_manager:main
+    bazelisk build //src/master:main
 }
 
 main() {

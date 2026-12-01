@@ -190,7 +190,7 @@ def _build_converter_registry(
     converters.update(builtin_converters)
     
     for extra_dir in extra_dirs:
-        is_auto_discovered = 'stub_source' in str(extra_dir)
+        is_auto_discovered = 'internal_source' in str(extra_dir)
         
         if not is_auto_discovered:
             print(f"🔍 Scanning directory: {extra_dir}")
@@ -224,15 +224,12 @@ def main():
     builtin_dir = SCRIPT_DIR / 'converters'
     
     auto_scan_dirs = []
-    if 'github-opensource' in str(SCRIPT_DIR):
-        parts = str(SCRIPT_DIR).split('github-opensource')
-        if len(parts) == 2:
-            base_path = parts[0] + 'github-opensource'
-            relative_path = parts[1].lstrip('/')
-            
-            stub_path = Path(base_path) / 'stub_source' / relative_path / 'converters'
-            if stub_path.exists() and stub_path.is_dir():
-                auto_scan_dirs.append(stub_path)
+    for parent in SCRIPT_DIR.parents:
+        if (parent / "WORKSPACE").is_file():
+            plugins = parent / "internal_source/src/master/optimizer/tools/trace_converter/converters"
+            if plugins.is_dir():
+                auto_scan_dirs.append(plugins)
+            break
     
     extra_dirs = [Path(d) for d in pre_args.converter_dir]
     module_specs = pre_args.converter_module

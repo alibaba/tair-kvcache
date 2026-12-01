@@ -8,7 +8,7 @@
 
 #include "kv_cache_manager/client/include/common.h"
 #include "kv_cache_manager/client/include/transfer_client.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "src/master/data_storage/data_storage_uri.h"
 
 namespace kv_cache_manager {
 class ClientConfig;

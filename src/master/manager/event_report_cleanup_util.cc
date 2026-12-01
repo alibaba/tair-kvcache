@@ -1,8 +1,8 @@
-#include "kv_cache_manager/manager/event_report_cleanup_util.h"
+#include "src/master/manager/event_report_cleanup_util.h"
 
-#include "kv_cache_manager/data_storage/event_report_backend.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/data_storage/event_report_backend.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/meta/cache_location.h"
 
 namespace kv_cache_manager {
 

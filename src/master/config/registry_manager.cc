@@ -1,23 +1,23 @@
-#include "kv_cache_manager/config/registry_manager.h"
+#include "src/master/config/registry_manager.h"
 
 #include <memory>
 #include <utility>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/config/account.h"
-#include "kv_cache_manager/config/effective_quota.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/config/registry_storage_backend_factory.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
+#include "src/master/config/account.h"
+#include "src/master/config/effective_quota.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/config/registry_storage_backend_factory.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

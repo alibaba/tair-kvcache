@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/common/unittest.h"
+#include "src/master/meta/cache_location.h"
 
 using namespace kv_cache_manager;
 

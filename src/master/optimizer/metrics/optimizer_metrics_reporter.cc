@@ -1,16 +1,16 @@
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_reporter.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_reporter.h"
 
 #include <cmath>
 #include <limits>
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/common_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
-#include "kv_cache_manager/optimizer/manager/online_runtime/online_optimizer_manager.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_kmonitor_metrics_reporter.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_collector.h"
+#include "src/master/common/common_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/manager/online_runtime/online_optimizer_manager.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_extension.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_collector.h"
 
 namespace kv_cache_manager {
 
@@ -45,10 +45,10 @@ std::string ResolveInstanceGroup(const std::shared_ptr<OnlineOptimizerManager> &
 
 OptimizerMetricsReporter::OptimizerMetricsReporter(std::shared_ptr<OnlineOptimizerManager> manager,
                                                    std::shared_ptr<MetricsRegistry> metrics_registry,
-                                                   std::shared_ptr<OptimizerKmonitorMetricsReporter> kmonitor_reporter)
+                                                   std::shared_ptr<OptimizerMetricsExtension> extension_reporter)
     : manager_(std::move(manager))
     , metrics_registry_(std::move(metrics_registry))
-    , kmonitor_reporter_(std::move(kmonitor_reporter)) {}
+    , extension_reporter_(std::move(extension_reporter)) {}
 
 OptimizerMetricsReporter::~OptimizerMetricsReporter() = default;
 
@@ -161,9 +161,9 @@ void OptimizerMetricsReporter::ReportInterval() {
             stats.count > 0 ? static_cast<double>(stats.p999_ns) / 1e9 : no_samples;
     }
 
-    if (kmonitor_reporter_) {
+    if (extension_reporter_) {
         // Both backends consume the same window; never Take() twice.
-        kmonitor_reporter_->ReportInterval(summaries, interval_metrics, mrc_metrics, reuse_metrics);
+        extension_reporter_->ReportInterval(summaries, interval_metrics, mrc_metrics, reuse_metrics);
     }
 }
 
@@ -248,8 +248,8 @@ void OptimizerMetricsReporter::ReportPerQuery(MetricsCollector *collector) {
         }
     }
 
-    if (kmonitor_reporter_) {
-        kmonitor_reporter_->ReportPerQuery(p, service_tags, query_tags);
+    if (extension_reporter_) {
+        extension_reporter_->ReportPerQuery(p, service_tags, query_tags);
     }
 }
 

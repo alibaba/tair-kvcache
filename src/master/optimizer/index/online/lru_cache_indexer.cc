@@ -1,10 +1,10 @@
-#include "kv_cache_manager/optimizer/index/online/lru_cache_indexer.h"
+#include "src/master/optimizer/index/online/lru_cache_indexer.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 
-#include "kv_cache_manager/common/cache/cache.h"
+#include "src/master/common/cache/cache.h"
 
 namespace kv_cache_manager {
 

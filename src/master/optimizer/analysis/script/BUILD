@@ -3,7 +3,7 @@ load("@rules_python//python:py_library.bzl", "py_library")
 
 package(default_visibility = ["//visibility:public"])
 
-PYBIND_DEP = "//kv_cache_manager/optimizer/pybind:kvcm_py_optimizer_lib"
+PYBIND_DEP = "//src/master/optimizer/pybind:kvcm_py_optimizer_lib"
 
 # =========================================================================
 # Library 层：imports=["."] 使 script/ 成为包根，run/ 内可直接

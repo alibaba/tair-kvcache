@@ -1,8 +1,8 @@
 #include <algorithm>
 #include <random>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_info.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
 
 namespace kv_cache_manager {
 

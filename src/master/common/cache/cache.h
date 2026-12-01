@@ -16,9 +16,9 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/cache/compression_type.h"
-#include "kv_cache_manager/common/cache/data_structure.h"
-#include "kv_cache_manager/common/error_code.h"
+#include "src/master/common/cache/compression_type.h"
+#include "src/master/common/cache/data_structure.h"
+#include "src/master/common/error_code.h"
 
 namespace kv_cache_manager {
 

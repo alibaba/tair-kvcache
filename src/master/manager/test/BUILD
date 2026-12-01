@@ -9,11 +9,11 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:cache_reclaimer",
-        "//kv_cache_manager/manager:migration_manager",
-        "//kv_cache_manager/meta:meta_local_backend",
-        "//kv_cache_manager/meta:meta_storage_backend_manager",
+        "//src/master/common:unittest",
+        "//src/master/manager:cache_reclaimer",
+        "//src/master/manager:migration_manager",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_storage_backend_manager",
         "@cpp_stub",
     ],
 )
@@ -27,9 +27,9 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:cache_garbage_collector",
-        "//kv_cache_manager/manager:migration_manager",
+        "//src/master/common:unittest",
+        "//src/master/manager:cache_garbage_collector",
+        "//src/master/manager:migration_manager",
         "@cpp_stub",
     ],
 )
@@ -39,10 +39,10 @@ cc_test(
     srcs = ["event_report_cleanup_util_test.cc"],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/manager:cache_garbage_collector",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_garbage_collector",
+        "//src/master/meta:cache_location",
     ],
 )
 
@@ -55,8 +55,8 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:data_storage_selector",
+        "//src/master/common:unittest",
+        "//src/master/manager:data_storage_selector",
         "@cpp_stub",
     ],
 )
@@ -70,8 +70,8 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:schedule_plan_executor",
+        "//src/master/common:unittest",
+        "//src/master/manager:schedule_plan_executor",
         "@cpp_stub",
     ],
 )
@@ -85,9 +85,9 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/manager:migration_manager",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
+        "//src/master/manager:migration_manager",
         "@cpp_stub",
     ],
 )
@@ -100,13 +100,13 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:instance_info",
-        "//kv_cache_manager/manager:meta_searcher",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/meta:meta_local_backend",
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
+        "//src/master/common:unittest",
+        "//src/master/config:instance_info",
+        "//src/master/manager:meta_searcher",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -116,10 +116,10 @@ cc_test(
     copts = ["-fno-access-control"],
     tags = ["manual"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/manager:meta_searcher",
-        "//kv_cache_manager/meta",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/manager:meta_searcher",
+        "//src/master/meta",
     ],
 )
 
@@ -133,8 +133,8 @@ cc_test(
     ],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:meta_searcher",
+        "//src/master/common:unittest",
+        "//src/master/manager:meta_searcher",
     ],
 )
 
@@ -150,11 +150,11 @@ cc_test(
     linkstatic = True,
     shard_count = 10,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:cache_manager",
-        "//kv_cache_manager/metrics:metrics_reporter",
-        "//kv_cache_manager/metrics:prometheus_exporter",
-        "//kv_cache_manager/service:meta_service_metrics_base",
+        "//src/master/common:unittest",
+        "//src/master/manager:cache_manager",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/service:meta_service_metrics_base",
         "@cpp_stub",
     ],
 )
@@ -171,8 +171,8 @@ cc_test(
         "testdata/test_startup_config_load.json",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:cache_manager",
+        "//src/master/common:unittest",
+        "//src/master/manager:cache_manager",
     ],
 )
 
@@ -188,11 +188,11 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:meta_searcher",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/common:unittest",
+        "//src/master/manager:meta_searcher",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
     ],
 )
 
@@ -205,8 +205,8 @@ cc_test(
     data = [],
     shard_count = 3,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:write_location_manager",
+        "//src/master/common:unittest",
+        "//src/master/manager:write_location_manager",
     ],
 )
 
@@ -218,10 +218,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage:common_define",
-        "//kv_cache_manager/manager:select_location_policy",
+        "//src/master/common:string_util",
+        "//src/master/common:unittest",
+        "//src/master/data_storage:common_define",
+        "//src/master/manager:select_location_policy",
     ],
 )
 
@@ -233,10 +233,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage:common_define",
-        "//kv_cache_manager/manager:select_location_policy",
+        "//src/master/common:string_util",
+        "//src/master/common:unittest",
+        "//src/master/data_storage:common_define",
+        "//src/master/manager:select_location_policy",
     ],
 )
 
@@ -249,8 +249,8 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:reclaimer_task_supervisor",
+        "//src/master/common:unittest",
+        "//src/master/manager:reclaimer_task_supervisor",
         "@cpp_stub",
     ],
 )
@@ -263,8 +263,8 @@ cc_test(
     copts = ["-fno-access-control"],
     tags = ["manual"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:write_location_manager",
+        "//src/master/common:unittest",
+        "//src/master/manager:write_location_manager",
     ],
 )
 
@@ -277,8 +277,8 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/manager:cache_manager_metrics_recorder",
-        "//kv_cache_manager/metrics:metrics_lifecycle",
+        "//src/master/common:unittest",
+        "//src/master/manager:cache_manager_metrics_recorder",
+        "//src/master/metrics:metrics_lifecycle",
     ],
 )

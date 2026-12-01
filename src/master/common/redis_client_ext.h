@@ -4,8 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/redis_client.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/redis_client.h"
 
 namespace kv_cache_manager {
 

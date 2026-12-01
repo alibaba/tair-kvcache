@@ -5,9 +5,9 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/meta_storage_backend_config.h"
 
 namespace kv_cache_manager {
 

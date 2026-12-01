@@ -1,10 +1,10 @@
-#include "kv_cache_manager/config/coordination_backend_factory.h"
+#include "src/master/config/coordination_backend_factory.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/coordination_file_backend.h"
-#include "kv_cache_manager/config/coordination_memory_backend.h"
-#include "kv_cache_manager/config/coordination_redis_backend.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/coordination_file_backend.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/coordination_redis_backend.h"
 
 namespace kv_cache_manager {
 static const std::string COORDINATION_REDIS_BACKEND_TYPE_STR = "redis";

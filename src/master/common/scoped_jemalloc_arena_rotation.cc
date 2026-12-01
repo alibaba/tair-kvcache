@@ -1,10 +1,10 @@
-#include "kv_cache_manager/common/scoped_jemalloc_arena_rotation.h"
+#include "src/master/common/scoped_jemalloc_arena_rotation.h"
 
 #include <cstring>
 #include <dlfcn.h>
 #include <link.h>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 namespace {

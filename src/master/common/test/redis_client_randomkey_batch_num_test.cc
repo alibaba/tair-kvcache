@@ -1,7 +1,7 @@
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/common/test/mock_redis_client.h"
-#include "kv_cache_manager/common/test/redis_test_base.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/common/test/mock_redis_client.h"
+#include "src/master/common/test/redis_test_base.h"
+#include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 

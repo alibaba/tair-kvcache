@@ -2,8 +2,8 @@
 
 #include <string>
 
-#include "kv_cache_manager/event/base_event.h"
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/event/base_event.h"
+#include "src/master/meta/cache_location.h"
 
 namespace kv_cache_manager {
 namespace optimizer_event {

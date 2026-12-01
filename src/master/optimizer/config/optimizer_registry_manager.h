@@ -6,10 +6,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/config/registry_storage_backend.h"
-#include "kv_cache_manager/optimizer/config/optimizer_instance_group.h"
-#include "kv_cache_manager/optimizer/config/optimizer_instance_info.h"
+#include "src/master/common/error_code.h"
+#include "src/master/config/registry_storage_backend.h"
+#include "src/master/optimizer/config/optimizer_instance_group.h"
+#include "src/master/optimizer/config/optimizer_instance_info.h"
 
 namespace kv_cache_manager {
 

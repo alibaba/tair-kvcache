@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/local_metrics_reporter.h"
 
 namespace kv_cache_manager {
 

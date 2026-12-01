@@ -2,12 +2,12 @@
 #include <future>
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/coordination_memory_backend.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/service/service_impl_base.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/service/service_impl_base.h"
 
 using namespace kv_cache_manager;
 

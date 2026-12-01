@@ -7,12 +7,12 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/cache/lru_cache.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/test/meta_storage_backend_test_base.h"
+#include "src/master/common/cache/lru_cache.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/test/meta_storage_backend_test_base.h"
 
 namespace kv_cache_manager {
 class MetaLocalBackendTest : public MetaStorageBackendTestBase, public TESTBASE {
@@ -1717,7 +1717,7 @@ TEST_F(MetaLocalBackendTest, TestLocalLocationStorePreservesEmptyId) {
 
 TEST_F(MetaLocalBackendTest, TestLocalLocationStoreIncrementalChargeForBulkAndEraseTransitions) {
     CacheLocationMap locations;
-    for (const std::string &id : {"first", "second", "third"}) {
+    for (const std::string id : {"first", "second", "third"}) {
         auto location = std::make_shared<CacheLocation>();
         location->set_id(id);
         locations.emplace(id, std::move(location));

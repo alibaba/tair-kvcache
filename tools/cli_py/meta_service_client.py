@@ -9,7 +9,7 @@ from typing import Any, AsyncGenerator, Optional
 import grpc
 from grpc import StatusCode
 
-from kv_cache_manager.protocol.protobuf.meta_service_pb2 import (
+from src.master.protocol.protobuf.meta_service_pb2 import (
     CommonResponse,
     RegisterInstanceRequest,
     GetInstanceInfoRequest,
@@ -19,7 +19,7 @@ from kv_cache_manager.protocol.protobuf.meta_service_pb2 import (
     FinishWriteCacheRequest,
 )
 
-from kv_cache_manager.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
+from src.master.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
 
 
 class MetaServiceClient(object):

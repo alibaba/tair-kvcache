@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <string_view>
 
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
 
 namespace kv_cache_manager {
 

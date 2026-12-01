@@ -1,14 +1,14 @@
-#include "kv_cache_manager/optimizer/manager/optimizer_loader.h"
+#include "src/master/optimizer/manager/optimizer_loader.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
-#include "kv_cache_manager/optimizer/trace_loader/standard_trace_loader.h"
-#include "kv_cache_manager/optimizer/trace_loader/trace_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/trace_loader/standard_trace_loader.h"
+#include "src/master/optimizer/trace_loader/trace_util.h"
 
 namespace kv_cache_manager {
 std::vector<std::shared_ptr<OptimizerSchemaTrace>> OptimizerLoader::LoadTrace(OptimizerConfig &config) {

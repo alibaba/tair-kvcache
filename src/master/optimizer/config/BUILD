@@ -11,9 +11,9 @@ cc_library(
         "optimizer_instance_info.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:jsonizable",
-        "//kv_cache_manager/config:instance_info",
+        "//src/master/common",
+        "//src/master/common:jsonizable",
+        "//src/master/config:instance_info",
     ],
 )
 
@@ -39,9 +39,9 @@ cc_library(
         "optimizer_config_loader.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:jsonizable",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common",
+        "//src/master/common:jsonizable",
+        "//src/master/data_storage",
     ],
 )
 
@@ -55,8 +55,8 @@ cc_library(
     ],
     deps = [
         ":online_optimizer_config",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:jsonizable",
+        "//src/master/common",
+        "//src/master/common:jsonizable",
     ],
 )
 
@@ -78,7 +78,7 @@ cc_library(
     ],
     deps = [
         ":online_optimizer_config",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/config:registry_backend",
+        "//src/master/common",
+        "//src/master/config:registry_backend",
     ],
 )

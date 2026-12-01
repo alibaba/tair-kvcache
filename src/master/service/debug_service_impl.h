@@ -2,7 +2,7 @@
 
 #include <memory>
 
-#include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
+#include "src/master/protocol/protobuf/debug_service.pb.h"
 
 namespace kv_cache_manager {
 

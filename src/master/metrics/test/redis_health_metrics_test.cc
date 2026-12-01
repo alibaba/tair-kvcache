@@ -9,16 +9,16 @@
 #include <unistd.h>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/metrics/redis_health_metrics.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/metrics/redis_health_metrics.h"
 
 using namespace kv_cache_manager;
 

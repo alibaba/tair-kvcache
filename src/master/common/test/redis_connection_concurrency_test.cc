@@ -11,9 +11,9 @@
 #include <thread>
 #include <unistd.h>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/common/unittest.h"
 
 namespace kv_cache_manager {
 namespace {

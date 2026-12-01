@@ -1,23 +1,23 @@
-#include "kv_cache_manager/optimizer/service/online_optimizer_server.h"
+#include "src/master/optimizer/service/online_optimizer_server.h"
 
 #include <chrono>
 #include <fstream>
 #include <grpcpp/grpcpp.h>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/loop_thread.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/event/log_event_publisher.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
-#include "kv_cache_manager/optimizer/manager/online_runtime/online_optimizer_manager.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_kmonitor_metrics_reporter.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_reporter.h"
-#include "kv_cache_manager/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
-#include "kv_cache_manager/optimizer/service/grpc/optimizer_service_grpc.h"
-#include "kv_cache_manager/optimizer/service/http/optimizer_service_http.h"
-#include "kv_cache_manager/optimizer/service/optimizer_service_impl.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/loop_thread.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/event/log_event_publisher.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/manager/online_runtime/online_optimizer_manager.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_extension.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_reporter.h"
+#include "src/master/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
+#include "src/master/optimizer/service/grpc/optimizer_service_grpc.h"
+#include "src/master/optimizer/service/http/optimizer_service_http.h"
+#include "src/master/optimizer/service/optimizer_service_impl.h"
 
 namespace kv_cache_manager {
 
@@ -57,15 +57,9 @@ bool OnlineOptimizerServer::Init(const std::string &config_file, const EnvironMa
     }
 
     metrics_registry_ = std::make_shared<MetricsRegistry>();
-    if (config_.metrics_reporter_type() == "kmonitor") {
-        kmonitor_metrics_reporter_ = std::make_shared<OptimizerKmonitorMetricsReporter>(config_.prometheus_prefix());
-        if (!kmonitor_metrics_reporter_->Init()) {
-            KVCM_LOG_WARN("KMonitor init failed, kmonitor metrics disabled");
-            kmonitor_metrics_reporter_.reset();
-        }
-    }
+    extension_reporter_ = CreateOptimizerExtension(config_.metrics_reporter_type(), config_.prometheus_prefix());
     metrics_reporter_ =
-        std::make_shared<OptimizerMetricsReporter>(manager_, metrics_registry_, kmonitor_metrics_reporter_);
+        std::make_shared<OptimizerMetricsReporter>(manager_, metrics_registry_, extension_reporter_);
 
     event_manager_ = std::make_shared<EventManager>();
     if (!event_manager_->Init()) {
@@ -216,7 +210,7 @@ void OnlineOptimizerServer::DoStop() {
     }
 
     // Now that all request threads have finished, safe to join background
-    // threads and shut down kmonitor without racing with request/query reporting.
+    // threads and shut down the exporter without racing with request/query reporting.
     if (recovery_thread_.joinable()) {
         recovery_thread_.join();
     }
@@ -224,9 +218,9 @@ void OnlineOptimizerServer::DoStop() {
         metrics_report_thread_->Stop();
         metrics_report_thread_.reset();
     }
-    if (kmonitor_metrics_reporter_) {
-        kmonitor_metrics_reporter_->Shutdown();
-        kmonitor_metrics_reporter_.reset();
+    if (extension_reporter_) {
+        extension_reporter_->Shutdown();
+        extension_reporter_.reset();
     }
     if (event_manager_) {
         event_manager_->Stop();

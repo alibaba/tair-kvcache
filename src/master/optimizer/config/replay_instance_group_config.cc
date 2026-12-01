@@ -1,11 +1,11 @@
-#include "kv_cache_manager/optimizer/config/replay_instance_group_config.h"
+#include "src/master/optimizer/config/replay_instance_group_config.h"
 
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

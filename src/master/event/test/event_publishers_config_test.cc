@@ -1,8 +1,8 @@
 #include <gtest/gtest.h>
 #include <string>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/event_publishers_config.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/event_publishers_config.h"
 
 using namespace ::testing;
 

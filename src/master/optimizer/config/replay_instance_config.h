@@ -1,9 +1,9 @@
 #pragma once
 #include <string>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/optimizer/config/eviction_config.h"
-#include "kv_cache_manager/optimizer/config/types.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/optimizer/config/eviction_config.h"
+#include "src/master/optimizer/config/types.h"
 namespace kv_cache_manager {
 
 class OptimizerReplayInstanceConfig : public Jsonizable {

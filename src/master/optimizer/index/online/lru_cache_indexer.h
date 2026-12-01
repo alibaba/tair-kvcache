@@ -4,8 +4,8 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/common/cache/advanced_cache.h"
-#include "kv_cache_manager/optimizer/index/online/cache_indexer.h"
+#include "src/master/common/cache/advanced_cache.h"
+#include "src/master/optimizer/index/online/cache_indexer.h"
 
 namespace kv_cache_manager {
 

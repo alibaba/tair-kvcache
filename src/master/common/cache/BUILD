@@ -15,8 +15,8 @@ cc_library(
     ],
     deps = [
         ":util",
-        "//kv_cache_manager/common/hash:hash",
-        "//kv_cache_manager/common",
+        "//src/master/common/hash:hash",
+        "//src/master/common",
     ],
 )
 

@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 
 namespace kv_cache_manager {
 

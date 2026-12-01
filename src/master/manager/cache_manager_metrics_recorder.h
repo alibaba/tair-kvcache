@@ -11,8 +11,8 @@
 #include <thread>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/config/effective_quota.h"
+#include "src/master/common/error_code.h"
+#include "src/master/config/effective_quota.h"
 
 namespace kv_cache_manager {
 

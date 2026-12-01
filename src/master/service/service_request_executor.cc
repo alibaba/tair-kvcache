@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/service_request_executor.h"
+#include "src/master/service/service_request_executor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,7 +7,7 @@
 #include <system_error>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

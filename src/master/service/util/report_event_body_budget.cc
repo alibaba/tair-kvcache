@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/service/util/report_event_body_budget.h"
 
 #include <algorithm>
 #include <fstream>
@@ -7,7 +7,7 @@
 #include <string>
 
 #include "autil/StringUtil.h"
-#include "kv_cache_manager/common/timestamp_util.h"
+#include "src/master/common/timestamp_util.h"
 
 namespace kv_cache_manager {
 namespace {

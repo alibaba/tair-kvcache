@@ -15,7 +15,7 @@ if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
 fi
 
 # Generate bundled Python gRPC stubs when the package includes proto sources.
-PROTO_DIR="${SCRIPT_DIR}/kv_cache_manager/protocol/protobuf"
+PROTO_DIR="${SCRIPT_DIR}/src/master/protocol/protobuf"
 PROTO_FILE="${PROTO_DIR}/optimizer_service.proto"
 PB2_FILE="${PROTO_DIR}/optimizer_service_pb2.py"
 PB2_GRPC_FILE="${PROTO_DIR}/optimizer_service_pb2_grpc.py"

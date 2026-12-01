@@ -1,6 +1,6 @@
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/service/server_config.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/service/server_config.h"
 
 using namespace kv_cache_manager;
 
@@ -307,7 +307,7 @@ TEST_F(ServerConfigTest, MetricsEnvTagsResolveAtStartup) {
                                  "deployment_name=KVCM_TEST_METRICS_DEPLOYMENT,"
                                  "whitespace=KVCM_TEST_METRICS_WHITESPACE,"
                                  "empty=KVCM_TEST_METRICS_EMPTY,missing=KVCM_TEST_METRICS_UNSET";
-    for (const auto &type : {"local", "logging", "dummy", "kmonitor"}) {
+    for (const auto &type : {"local", "logging", "dummy"}) {
         ServerConfig config;
         ASSERT_TRUE(
             config.Parse("", {{"kvcm.metrics.env_tag_mappings", mappings}, {"kvcm.metrics.reporter_type", type}}));

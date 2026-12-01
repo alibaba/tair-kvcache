@@ -1,5 +1,4 @@
 load("//bazel:bundle.bzl", "BundleFilesInfo", "bundle_files", "bundle_tar", "mapping_files")
-load("//bazel:defs.bzl", "if_arm")
 
 ATTR_ASPECTS = ["deps", "srcs", "libs"]
 
@@ -212,7 +211,7 @@ def _upload_tar(ctx, package_tar_file, oss_prefix, pkg_prefix, **kwargs):
     upload_result_file = ctx.actions.declare_file("upload_result.log")
     cmd_bash = """
 if [[ \"$(uname -m)\" == \"aarch64\" ]]; then
-    oss_download_prefix=$(echo {oss_prefix} | sed 's|oss://alibaba-aios-debuginfo|https://alibaba-aios-debuginfo.oss-cn-hangzhou.aliyuncs.com|')
+    oss_download_prefix={oss_prefix}
     upload_filename=\"{pkg_prefix}_`date '+%Y%m%d%H%M%S'`_`md5sum {package_tar_path}|cut -d ' ' -f 1`.tar.gz\"
     ossutil cp {package_tar_path} {oss_prefix}/$upload_filename
     echo $oss_download_prefix/$upload_filename > {upload_result_path}
@@ -317,6 +316,8 @@ def _handle_debug_bundle_impl(ctx):
     final_deps = []
     path_prefix = ""
     if mode == "upload":
+        if not ctx.attr.oss_prefix:
+            fail("Upload mode requires an explicit oss_prefix")
         upload_result_file = _upload_tar(
             ctx = ctx,
             package_tar_file = debug_tar_file,
@@ -376,7 +377,7 @@ _handle_debug_bundle = rule(
             mandatory = True,
         ),
         "oss_prefix": attr.string(
-            default = "oss://alibaba-aios-debuginfo/aios_dev/default",
+            default = "",
         ),
         "pkg_prefix": attr.string(
             default = "debug_info",
@@ -407,7 +408,7 @@ def fuse_debug_bundle_files(
         deps,
         compress = True,
         keep_symbols = [],
-        oss_prefix = if_arm("oss://alibaba-aios-debuginfo/aios_dev/default", "oss://alibaba-aios-debuginfo/aios_dev/default"),
+        oss_prefix = "",
         pkg_prefix = "debug_info",
         **kwargs):
     native.config_setting(

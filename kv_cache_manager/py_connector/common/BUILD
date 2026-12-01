@@ -6,9 +6,10 @@ version_info_py(name = "gen_version_info")
 
 py_library(
     name = "common",
+    imports = ["../../.."],
     srcs = glob(["*.py"]) + [":gen_version_info"],
     deps = [
-        "//stub_source/kv_cache_manager/py_connector/common:common",
+        "@tair_kvcache_ext//tair_kvcache_plugins:common",
     ],
 )
 
@@ -17,6 +18,7 @@ py_library(
 # modules add torch/attrs/zmq dependencies that the HTTP client does not need.
 py_library(
     name = "manager_client",
+    imports = ["../../.."],
     srcs = [
         ":gen_version_info",
         "logger.py",
@@ -26,7 +28,7 @@ py_library(
         "static_service_discovery.py",
     ],
     deps = [
-        "//stub_source/kv_cache_manager/py_connector/common:common",
+        "@tair_kvcache_ext//tair_kvcache_plugins:common",
         "@pip_cpu//requests",
     ],
 )

@@ -12,11 +12,11 @@ cc_library(
         "log_event_publisher.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:string_util",
+        "//src/master/common:logger",
+        "//src/master/common:string_util",
         ":base_event",
         ":event_publishers_config",
-        "//kv_cache_manager/event/spec_events",
+        "//src/master/event/spec_events",
     ],
 )
 
@@ -27,7 +27,7 @@ cc_library(
         "base_event.h",
     ],
     deps = [
-        "//kv_cache_manager/common:jsonizable",
+        "//src/master/common:jsonizable",
     ],
 )
 
@@ -40,7 +40,7 @@ cc_library(
         "event_publishers_config.h",
     ],
     deps = [
-        "//kv_cache_manager/common:jsonizable",
+        "//src/master/common:jsonizable",
     ],
 )
 
@@ -56,9 +56,9 @@ cc_library(
         ":base_event",
         ":event_publisher",
         ":event_publishers_config",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/event/optimizer_stream:event_sink",
-        "//kv_cache_manager/event/spec_events",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common:logger",
+        "//src/master/event/optimizer_stream:event_sink",
+        "//src/master/event/spec_events",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )

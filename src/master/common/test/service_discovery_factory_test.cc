@@ -1,10 +1,10 @@
 #include <gtest/gtest.h>
 #include <memory>
 
-#include "kv_cache_manager/common/service_discovery.h"
-#include "kv_cache_manager/common/service_discovery_factory.h"
-#include "kv_cache_manager/common/static_service_discovery.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/service_discovery.h"
+#include "src/master/common/service_discovery_factory.h"
+#include "src/master/common/static_service_discovery.h"
+#include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 

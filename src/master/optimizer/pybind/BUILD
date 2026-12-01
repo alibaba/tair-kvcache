@@ -10,10 +10,10 @@ pybind_extension(
     name = "kvcm_py_optimizer",
     srcs = ["py_optimizer_binding.cc"],
     deps = [
-        "//kv_cache_manager/optimizer/manager",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/common:logger",
+        "//src/master/optimizer/manager",
+        "//src/master/optimizer/config",
+        "//src/master/meta:cache_location",
+        "//src/master/common:logger",
     ],
     visibility = ["//visibility:public"],
 )
@@ -21,7 +21,7 @@ pybind_extension(
 py_library(
     name = "kvcm_py_optimizer_lib",
     data = [
-        "//kv_cache_manager/optimizer/pybind:kvcm_py_optimizer.so",
+        "//src/master/optimizer/pybind:kvcm_py_optimizer.so",
     ],
     imports = ["."],
     visibility = ["//visibility:public"],

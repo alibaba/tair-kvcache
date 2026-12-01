@@ -6,8 +6,8 @@
 #include <string>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/cache/advanced_cache.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/cache/advanced_cache.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

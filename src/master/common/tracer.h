@@ -5,8 +5,8 @@
 #include <string_view>
 #include <vector>
 
-#include "jsonizable.h"
-#include "timestamp_util.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/timestamp_util.h"
 
 namespace kv_cache_manager {
 

@@ -12,8 +12,8 @@
 
 #include "google/protobuf/arena.h"
 #include "google/protobuf/message.h"
-#include "kv_cache_manager/service/service_request_executor.h"
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
+#include "src/master/service/service_request_executor.h"
+#include "src/master/service/util/proto_message_json_util.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
 namespace kv_cache_manager {

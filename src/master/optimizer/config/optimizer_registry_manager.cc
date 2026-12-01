@@ -1,8 +1,8 @@
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/registry_storage_backend.h"
-#include "kv_cache_manager/config/registry_storage_backend_factory.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/registry_storage_backend.h"
+#include "src/master/config/registry_storage_backend_factory.h"
 
 namespace kv_cache_manager {
 

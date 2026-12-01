@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/util/report_event_json_parser.h"
+#include "src/master/service/util/report_event_json_parser.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <immintrin.h>
 #endif
 
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
+#include "src/master/service/util/proto_message_json_util.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"

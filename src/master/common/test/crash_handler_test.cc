@@ -14,9 +14,9 @@
 #include <unistd.h>
 #include <vector>
 
-#include "kv_cache_manager/common/build_version.h"
-#include "kv_cache_manager/common/crash_handler.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/build_version.h"
+#include "src/master/common/crash_handler.h"
+#include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 

@@ -13,7 +13,7 @@ filegroup(
 bundle_unpack(
     name = "kv_cache_manager_install",
     srcs = [
-        "//kv_cache_manager:kv_cache_manager_package",
+        "//src/master:kv_cache_manager_package",
     ],
     prefix = "install_root",
 )

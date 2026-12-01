@@ -10,7 +10,7 @@ cc_binary(
         "main.cpp",
     ],
     deps = [
-        "//kv_cache_manager/service",
+        "//src/master/service",
     ],
 )
 
@@ -20,7 +20,7 @@ cc_binary(
         "main.cpp",
     ],
     deps = [
-        "//kv_cache_manager/service",
+        "//src/master/service",
     ],
 )
 
@@ -49,6 +49,7 @@ refresh_compile_commands(
     # exclude_headers = "external",
     # exclude_external_sources = True,
     targets = {
+        "//src/master/...": "",
         "//kv_cache_manager/...": "",
         "//integration_test/client_test/...": "",
     },

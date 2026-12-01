@@ -1,4 +1,4 @@
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 #include <algorithm>
 #include <iostream>
@@ -7,7 +7,7 @@
 #include "alog/Appender.h"
 #include "alog/Configurator.h"
 #include "alog/Logger.h"
-#include "kv_cache_manager/common/env_util.h"
+#include "src/master/common/env_util.h"
 
 namespace kv_cache_manager {
 

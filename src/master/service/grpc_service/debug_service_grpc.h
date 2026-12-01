@@ -4,7 +4,7 @@
 #include <memory>
 
 #include "grpc++/grpc++.h"
-#include "kv_cache_manager/protocol/protobuf/debug_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/debug_service.grpc.pb.h"
 
 namespace kv_cache_manager {
 

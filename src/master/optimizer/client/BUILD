@@ -16,7 +16,7 @@ py_library(
         "http_client.py",
     ],
     deps = [
-        "//kv_cache_manager/protocol/protobuf:optimizer_service_py_proto",
+        "//src/master/protocol/protobuf:optimizer_service_py_proto",
         "@pip_cpu//grpcio",
         "@pip_cpu//protobuf",
         "@pip_cpu//requests",

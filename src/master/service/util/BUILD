@@ -18,7 +18,7 @@ cc_library(
     include_prefix = "service/util",
     deps = [
         ":grpc_wrapper",
-        "//kv_cache_manager/common",
+        "//src/master/common",
         "@rapidjson",
     ],
 )
@@ -28,7 +28,7 @@ cc_library(
     srcs = ["report_event_body_budget.cc"],
     hdrs = ["report_event_body_budget.h"],
     deps = [
-        "//kv_cache_manager/common:timestamp_util",
+        "//src/master/common:timestamp_util",
         "@havenask//aios/autil:string_helper",
     ],
 )
@@ -39,7 +39,7 @@ cc_library(
     hdrs = ["report_event_json_parser.h"],
     deps = [
         ":proto_message_json_util",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/protocol/protobuf:service_cc_proto",
         "@rapidjson",
     ],
 )
@@ -50,12 +50,12 @@ cc_library(
     hdrs = ["manager_message_proto_util.h"],
     deps = [
         ":grpc_wrapper",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/manager:cache_location_view",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_location_view",
+        "//src/master/meta:cache_location",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
@@ -64,8 +64,8 @@ cc_library(
     srcs = ["access_log_writer.cc"],
     hdrs = ["access_log_writer.h"],
     deps = [
-        "//kv_cache_manager/common:request_context",
-        "//kv_cache_manager/common:timestamp_util",
+        "//src/master/common:request_context",
+        "//src/master/common:timestamp_util",
         "@rapidjson",
     ],
 )
@@ -76,8 +76,8 @@ cc_library(
     hdrs = ["service_call_guard.h"],
     deps = [
         ":access_log_writer",
-        "//kv_cache_manager/manager:cache_manager",
-        "//kv_cache_manager/metrics:metrics_reporter",
+        "//src/master/manager:cache_manager",
+        "//src/master/metrics:metrics_reporter",
     ],
 )
 
@@ -86,8 +86,8 @@ cc_library(
     srcs = ["optimizer_event_proto_util.cc"],
     hdrs = ["optimizer_event_proto_util.h"],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
@@ -96,7 +96,7 @@ cc_library(
     srcs = ["common.cc"],
     hdrs = ["common.h"],
     deps = [
-        "//kv_cache_manager/metrics:metrics_collector",
+        "//src/master/metrics:metrics_collector",
     ],
 )
 
@@ -109,7 +109,7 @@ cc_library(
         "fault_injector.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
+        "//src/master/common:logger",
     ],
 )
 

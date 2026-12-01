@@ -1,4 +1,4 @@
-#include "kv_cache_manager/event/event_publishers_config.h"
+#include "src/master/event/event_publishers_config.h"
 
 namespace kv_cache_manager {
 

@@ -7,8 +7,8 @@ cc_binary(
     srcs = ["proto_message_json_benchmark.cc"],
     tags = ["manual"],
     deps = [
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
-        "//kv_cache_manager/service/util:proto_message_json_util",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:proto_message_json_util",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -18,8 +18,8 @@ cc_test(
     srcs = ["report_event_body_budget_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/service/util:report_event_body_budget",
+        "//src/master/common:unittest",
+        "//src/master/service/util:report_event_body_budget",
     ],
 )
 
@@ -27,9 +27,9 @@ cc_test(
     name = "AccessLogWriterTest",
     srcs = ["access_log_writer_test.cc"],
     deps = [
-        "//kv_cache_manager/common:request_context",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/service/util:access_log_writer",
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/service/util:access_log_writer",
         "@rapidjson",
     ],
 )
@@ -41,8 +41,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/service/util:manager_message_proto_util",
+        "//src/master/common:unittest",
+        "//src/master/service/util:manager_message_proto_util",
     ],
 )
 
@@ -54,11 +54,11 @@ cc_test(
     copts = ["-fno-access-control"],
     deps = [
         ":service_util_test_cc_proto",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
-        "//kv_cache_manager/service/util:manager_message_proto_util",
-        "//kv_cache_manager/service/util:proto_message_json_util",
-        "//kv_cache_manager/service/util:report_event_json_parser",
+        "//src/master/common:unittest",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:proto_message_json_util",
+        "//src/master/service/util:report_event_json_parser",
         "@com_google_protobuf//:protobuf",
     ],
 )
@@ -67,9 +67,9 @@ cc_test(
     name = "FastProtoJsonCodecConformanceTest",
     srcs = ["fast_proto_json_codec_conformance_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
-        "//kv_cache_manager/service/util:proto_message_json_util",
+        "//src/master/common:unittest",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:proto_message_json_util",
         "@com_google_protobuf//:protobuf",
         "@rapidjson",
     ],

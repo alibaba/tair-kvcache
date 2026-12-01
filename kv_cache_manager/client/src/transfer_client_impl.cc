@@ -5,12 +5,12 @@
 #include <algorithm>
 #include <limits>
 #include "kv_cache_manager/client/src/internal/sdk/sdk_buffer_check_util.h"
-#include "kv_cache_manager/common/env_util.h"
+#include "src/master/common/env_util.h"
 #endif
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 #define DEFER(...) __VA_ARGS__
 #define CHECK_SDK_BASE(return_value)                                                                                   \

@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer.h"
 
 #include <algorithm>
 #include <charconv>
@@ -17,22 +17,22 @@
 #include <variant>
 #include <vector>
 
-#include "kv_cache_manager/common/common.h"
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
-#include "kv_cache_manager/meta/utils.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/common.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/simple/simple_kv_cache_backend.h"
+#include "src/master/meta/utils.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 #define PREFIX_INDEXER_LOG(LEVEL, format, args...)                                                                     \

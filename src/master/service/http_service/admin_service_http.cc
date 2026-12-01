@@ -1,18 +1,18 @@
-#include "kv_cache_manager/service/http_service/admin_service_http.h"
+#include "src/master/service/http_service/admin_service_http.h"
 
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.pb.h"
-#include "kv_cache_manager/service/admin_service_impl.h"
-#include "kv_cache_manager/service/util/common.h"
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/protocol/protobuf/admin_service.pb.h"
+#include "src/master/service/admin_service_impl.h"
+#include "src/master/service/util/common.h"
+#include "src/master/service/util/proto_message_json_util.h"
 
 namespace kv_cache_manager {
 

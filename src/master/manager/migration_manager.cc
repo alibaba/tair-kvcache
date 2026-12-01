@@ -1,4 +1,4 @@
-#include "kv_cache_manager/manager/migration_manager.h"
+#include "src/master/manager/migration_manager.h"
 
 #include <algorithm>
 #include <charconv>
@@ -10,24 +10,24 @@
 #include <unordered_set>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/cache_config.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/event/spec_events/migration_event.h"
-#include "kv_cache_manager/manager/data_storage_selector.h"
-#include "kv_cache_manager/manager/meta_searcher.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/cache_config.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/data_storage_uri.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/event/spec_events/migration_event.h"
+#include "src/master/manager/data_storage_selector.h"
+#include "src/master/manager/meta_searcher.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
 
 namespace kv_cache_manager {
 
@@ -36,7 +36,7 @@ static_assert(MigrationConfig::kMinCopyHttpTimeoutWindowsPerDeadline ==
               "async Copy HTTP timeout ratio defaults must remain aligned");
 
 namespace {
-constexpr auto kMonitorIdleSleep = std::chrono::milliseconds(50);
+constexpr auto kIdlePollInterval = std::chrono::milliseconds(50);
 constexpr auto kFutureWaitTime = std::chrono::microseconds(200);
 
 struct AddLocationRollbackItem {
@@ -1705,7 +1705,7 @@ void MigrationManager::MonitorLoop() {
         {
             std::unique_lock<std::mutex> lock(pending_mutex_);
             if (pending_copies_.empty()) {
-                pending_cv_.wait_for(lock, kMonitorIdleSleep, [this]() {
+                pending_cv_.wait_for(lock, kIdlePollInterval, [this]() {
                     return !running_.load(std::memory_order_relaxed) || !pending_copies_.empty();
                 });
             }

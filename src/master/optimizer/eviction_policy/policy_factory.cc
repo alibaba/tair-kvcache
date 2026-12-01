@@ -1,8 +1,8 @@
-#include "kv_cache_manager/optimizer/eviction_policy/policy_factory.h"
+#include "src/master/optimizer/eviction_policy/policy_factory.h"
 
 #include <variant>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 std::shared_ptr<EvictionPolicy> EvictionPolicyFactory::CreatePolicy(EvictionPolicyType type,

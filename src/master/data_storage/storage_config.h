@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/common/service_discovery.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/service_discovery.h"
 
 namespace kv_cache_manager {
 

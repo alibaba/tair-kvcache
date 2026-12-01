@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/server.h"
+#include "src/master/service/server.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -6,41 +6,41 @@
 #include <grpcpp/grpcpp.h>
 #include <system_error>
 
-#include "kv_cache_manager/common/build_version.h"
-#include "kv_cache_manager/common/loop_thread.h"
-#include "kv_cache_manager/common/net_util.h"
-#include "kv_cache_manager/config/coordination_backend.h"
-#include "kv_cache_manager/config/coordination_backend_factory.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/config/node_endpoint_info.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/event/event_publishers_config.h"
-#include "kv_cache_manager/event/log_event_publisher.h"
-#include "kv_cache_manager/event/optimizer_event_publisher.h"
-#include "kv_cache_manager/event/optimizer_stream/subscription_event_sink.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/manager/startup_config_loader.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_reporter_factory.h"
-#include "kv_cache_manager/metrics/node_status_metrics.h"
-#include "kv_cache_manager/metrics/redis_health_metrics.h"
-#include "kv_cache_manager/service/admin_service_impl.h"
-#include "kv_cache_manager/service/command_line.h"
-#include "kv_cache_manager/service/debug_service_impl.h"
-#include "kv_cache_manager/service/grpc_service/admin_service_grpc.h"
-#include "kv_cache_manager/service/grpc_service/debug_service_grpc.h"
-#include "kv_cache_manager/service/grpc_service/grpc_server_options.h"
-#include "kv_cache_manager/service/grpc_service/meta_service_grpc.h"
-#include "kv_cache_manager/service/grpc_service/optimizer_event_service_grpc.h"
-#include "kv_cache_manager/service/http_service/admin_service_http.h"
-#include "kv_cache_manager/service/http_service/debug_service_http.h"
-#include "kv_cache_manager/service/http_service/meta_service_http.h"
-#include "kv_cache_manager/service/meta_service_impl.h"
-#include "kv_cache_manager/service/service_request_executor.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/common/build_version.h"
+#include "src/master/common/loop_thread.h"
+#include "src/master/common/net_util.h"
+#include "src/master/config/coordination_backend.h"
+#include "src/master/config/coordination_backend_factory.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/event/event_publishers_config.h"
+#include "src/master/event/log_event_publisher.h"
+#include "src/master/event/optimizer_event_publisher.h"
+#include "src/master/event/optimizer_stream/subscription_event_sink.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/manager/startup_config_loader.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_reporter.h"
+#include "src/master/metrics/metrics_reporter_factory.h"
+#include "src/master/metrics/node_status_metrics.h"
+#include "src/master/metrics/redis_health_metrics.h"
+#include "src/master/service/admin_service_impl.h"
+#include "src/master/service/command_line.h"
+#include "src/master/service/debug_service_impl.h"
+#include "src/master/service/grpc_service/admin_service_grpc.h"
+#include "src/master/service/grpc_service/debug_service_grpc.h"
+#include "src/master/service/grpc_service/grpc_server_options.h"
+#include "src/master/service/grpc_service/meta_service_grpc.h"
+#include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
+#include "src/master/service/http_service/admin_service_http.h"
+#include "src/master/service/http_service/debug_service_http.h"
+#include "src/master/service/http_service/meta_service_http.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/service_request_executor.h"
+#include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
 
@@ -237,10 +237,10 @@ bool Server::Start() {
     KVCM_LOG_INFO("HTTP ReportEvent body budget mode=%s, initial_bytes=%zu",
                   configured_body_budget == 0 ? "auto" : "fixed",
                   report_event_body_budget_->Limit());
-    const bool report_kmonitor_qps = config_.metrics_reporter_type() == "kmonitor";
-    if (configured_body_budget == 0 || report_kmonitor_qps) {
+    const bool report_extension_qps = MetricsReporterFactory::IsExtensionType(config_.metrics_reporter_type());
+    if (configured_body_budget == 0 || report_extension_qps) {
         report_event_body_budget_thread_ = LoopThread::CreateLoopThread(
-            [budget = report_event_body_budget_, reporter = report_kmonitor_qps ? metrics_reporter_ : nullptr]() {
+            [budget = report_event_body_budget_, reporter = report_extension_qps ? metrics_reporter_ : nullptr]() {
                 budget->Refresh();
                 // A zero update keeps the QPS series visible while there are no rejections.
                 if (reporter) {

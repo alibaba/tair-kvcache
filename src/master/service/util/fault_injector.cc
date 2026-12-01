@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/util/fault_injector.h"
+#include "src/master/service/util/fault_injector.h"
 
 namespace kv_cache_manager {
 std::string ToString(const FaultTriggerStrategy &type) {

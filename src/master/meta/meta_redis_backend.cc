@@ -1,13 +1,13 @@
-#include "kv_cache_manager/meta/meta_redis_backend.h"
+#include "src/master/meta/meta_redis_backend.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/utils.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/utils.h"
+#include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
 

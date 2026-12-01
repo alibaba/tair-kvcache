@@ -8,7 +8,7 @@
 该目标带 `manual` / `jemalloc` 标签，**不会随默认 `bazel test //...` 或现有 CI 自动执行**；显式运行：
 
 ```bash
-bazel test //kv_cache_manager/meta/test:recovery_memory_test \
+bazel test //src/master/kv_cache_manager/meta/test:recovery_memory_test \
   --test_env=JEMALLOC_LIBRARY=/absolute/path/to/libjemalloc.so.2 \
   --nocache_test_results --test_output=all
 ```

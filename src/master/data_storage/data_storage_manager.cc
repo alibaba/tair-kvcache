@@ -4,20 +4,20 @@
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/data_storage/dummy_backend.h"
-#include "kv_cache_manager/data_storage/event_report_backend.h"
-#include "kv_cache_manager/data_storage/hf3fs_backend.h"
+#include "src/master/common/logger.h"
+#include "src/master/data_storage/dummy_backend.h"
+#include "src/master/data_storage/event_report_backend.h"
+#include "src/master/data_storage/hf3fs_backend.h"
 #ifdef ENABLE_MOONCAKE
-#include "kv_cache_manager/data_storage/mooncake_backend.h"
+#include "src/master/data_storage/mooncake_backend.h"
 #endif
-#include "kv_cache_manager/data_storage/nfs_backend.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "stub_source/kv_cache_manager/data_storage/tair_mempool_backend.h"
+#include "src/master/data_storage/nfs_backend.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/data_storage/tair_mempool_backend.h"
 #ifdef ENABLE_VCNS
-#include "stub_source/kv_cache_manager/data_storage/vcns_hf3fs_backend.h"
+#include "src/master/data_storage/vcns_hf3fs_backend.h"
 #endif
 
 namespace kv_cache_manager {

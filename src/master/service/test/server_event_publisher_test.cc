@@ -2,13 +2,13 @@
 #include <gtest/gtest.h>
 #include <memory>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/event/log_event_publisher.h"
-#include "kv_cache_manager/event/optimizer_event_publisher.h"
-#include "kv_cache_manager/event/optimizer_stream/subscription_event_sink.h"
-#include "kv_cache_manager/service/grpc_service/optimizer_event_service_grpc.h"
-#include "kv_cache_manager/service/server.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/event/log_event_publisher.h"
+#include "src/master/event/optimizer_event_publisher.h"
+#include "src/master/event/optimizer_stream/subscription_event_sink.h"
+#include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
+#include "src/master/service/server.h"
 
 using namespace ::testing;
 

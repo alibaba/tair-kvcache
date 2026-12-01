@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
+#include "src/master/meta/simple/simple_kv_cache_backend.h"
 
 #include <algorithm>
 #include <cassert>
@@ -8,9 +8,9 @@
 #include <limits>
 #include <utility>
 
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
 
 namespace kv_cache_manager {
 namespace {

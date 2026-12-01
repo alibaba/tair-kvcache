@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/config/optimizer_config.h"
 namespace kv_cache_manager {
 class OptimizerConfigLoader {
 public:

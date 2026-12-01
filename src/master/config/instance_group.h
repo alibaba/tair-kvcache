@@ -3,9 +3,9 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/config/cache_config.h"
-#include "kv_cache_manager/config/instance_group_quota.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/config/cache_config.h"
+#include "src/master/config/instance_group_quota.h"
 
 namespace kv_cache_manager {
 

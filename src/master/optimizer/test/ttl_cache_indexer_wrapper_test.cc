@@ -1,8 +1,8 @@
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/index/online/cache_indexer_factory.h"
-#include "kv_cache_manager/optimizer/index/online/ttl_cache_indexer_wrapper.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/index/online/cache_indexer_factory.h"
+#include "src/master/optimizer/index/online/ttl_cache_indexer_wrapper.h"
 
 namespace kv_cache_manager {
 

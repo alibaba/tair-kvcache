@@ -7,12 +7,12 @@
 #include <mutex>
 #include <string>
 
-#include "kv_cache_manager/common/redis_client_ext.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/coordination_redis_backend.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/config/node_endpoint_info.h"
+#include "src/master/common/redis_client_ext.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/coordination_redis_backend.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
 
 namespace kv_cache_manager {
 namespace {

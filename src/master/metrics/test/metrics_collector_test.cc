@@ -4,9 +4,9 @@
 #include <unistd.h>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_registry.h"
 
 using namespace kv_cache_manager;
 
@@ -42,7 +42,7 @@ TEST_F(MetricsCollectorTest, EventReportMetricsTest) {
 }
 
 TEST_F(MetricsCollectorTest, EventReportLifetimeRequiresDeleteEventAndInstanceTags) {
-    for (const MetricsTags tags :
+    for (const MetricsTags &tags :
          {MetricsTags{{"event_type", "block_delete"}},
           MetricsTags{{"instance_group", "group_a"}, {"instance_id", "instance_a"}, {"event_type", "block_add"}}}) {
         EventReportMetricsCollector collector(metrics_registry_, tags);

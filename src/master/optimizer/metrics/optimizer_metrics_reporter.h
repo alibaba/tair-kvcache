@@ -4,20 +4,20 @@
 #include <mutex>
 #include <string>
 
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 
 class MetricsCollector;
 class OnlineOptimizerManager;
-class OptimizerKmonitorMetricsReporter;
+class OptimizerMetricsExtension;
 struct InstanceSummary;
 
 class OptimizerMetricsReporter {
 public:
     OptimizerMetricsReporter(std::shared_ptr<OnlineOptimizerManager> manager,
                              std::shared_ptr<MetricsRegistry> metrics_registry,
-                             std::shared_ptr<OptimizerKmonitorMetricsReporter> kmonitor_reporter = nullptr);
+                             std::shared_ptr<OptimizerMetricsExtension> extension_reporter = nullptr);
     ~OptimizerMetricsReporter();
 
     OptimizerMetricsReporter(const OptimizerMetricsReporter &) = delete;
@@ -33,7 +33,7 @@ private:
 
     std::shared_ptr<OnlineOptimizerManager> manager_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
-    std::shared_ptr<OptimizerKmonitorMetricsReporter> kmonitor_reporter_;
+    std::shared_ptr<OptimizerMetricsExtension> extension_reporter_;
 };
 
 } // namespace kv_cache_manager

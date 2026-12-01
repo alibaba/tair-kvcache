@@ -1,14 +1,14 @@
-#include "kv_cache_manager/service/grpc_service/admin_service_grpc.h"
+#include "src/master/service/grpc_service/admin_service_grpc.h"
 
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.grpc.pb.h"
-#include "kv_cache_manager/service/admin_service_impl.h"
-#include "kv_cache_manager/service/util/common.h"
+#include "src/master/common/request_context.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/service/admin_service_impl.h"
+#include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
 

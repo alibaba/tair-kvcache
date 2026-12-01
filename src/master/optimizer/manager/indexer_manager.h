@@ -5,12 +5,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/config/eviction_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_group_config.h"
-#include "kv_cache_manager/optimizer/config/tier_config.h"
-#include "kv_cache_manager/optimizer/index/radix_tree_index.h"
-#include "kv_cache_manager/optimizer/manager/eviction_manager.h"
+#include "src/master/optimizer/config/eviction_config.h"
+#include "src/master/optimizer/config/replay_instance_config.h"
+#include "src/master/optimizer/config/replay_instance_group_config.h"
+#include "src/master/optimizer/config/tier_config.h"
+#include "src/master/optimizer/index/radix_tree_index.h"
+#include "src/master/optimizer/manager/eviction_manager.h"
 namespace kv_cache_manager {
 class OptIndexerManager {
 public:

@@ -1,8 +1,8 @@
-#include "kv_cache_manager/event/event_manager.h"
+#include "src/master/event/event_manager.h"
 
 #include <sstream>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 namespace kv_cache_manager {
 EventManager::EventManager() = default;
 EventManager::~EventManager() { Stop(); }

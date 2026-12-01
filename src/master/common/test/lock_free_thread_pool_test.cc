@@ -5,8 +5,8 @@
 #include <memory>
 #include <stdexcept>
 
-#include "kv_cache_manager/common/lock_free_thread_pool.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/lock_free_thread_pool.h"
+#include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 using namespace std::chrono_literals;

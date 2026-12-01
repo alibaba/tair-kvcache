@@ -1,4 +1,4 @@
-#include "kv_cache_manager/optimizer/manager/online_runtime/online_optimizer_manager.h"
+#include "src/master/optimizer/manager/online_runtime/online_optimizer_manager.h"
 
 #include <algorithm>
 #include <climits>
@@ -6,12 +6,12 @@
 #include <limits>
 #include <stdexcept>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
-#include "kv_cache_manager/optimizer/index/online/cache_indexer_factory.h"
-#include "kv_cache_manager/optimizer/liteHit/hit_curve.h"
-#include "kv_cache_manager/optimizer/liteHit/request_preprocess.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/index/online/cache_indexer_factory.h"
+#include "src/master/optimizer/liteHit/hit_curve.h"
+#include "src/master/optimizer/liteHit/request_preprocess.h"
 
 namespace kv_cache_manager {
 

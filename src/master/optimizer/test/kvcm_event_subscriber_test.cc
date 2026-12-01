@@ -11,17 +11,17 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/static_service_discovery.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
-#include "kv_cache_manager/optimizer/manager/online_runtime/online_optimizer_manager.h"
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_reporter.h"
-#include "kv_cache_manager/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
-#include "kv_cache_manager/optimizer/service/online_optimizer_server_config.h"
-#include "kv_cache_manager/optimizer/service/optimizer_service_impl.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.grpc.pb.h"
+#include "src/master/common/static_service_discovery.h"
+#include "src/master/common/unittest.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/manager/online_runtime/online_optimizer_manager.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_reporter.h"
+#include "src/master/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
+#include "src/master/optimizer/service/online_optimizer_server_config.h"
+#include "src/master/optimizer/service/optimizer_service_impl.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/optimizer_service.grpc.pb.h"
 
 namespace kv_cache_manager {
 

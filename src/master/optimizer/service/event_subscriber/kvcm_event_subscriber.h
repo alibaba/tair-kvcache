@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "kv_cache_manager/optimizer/service/online_optimizer_server_config.h"
+#include "src/master/optimizer/service/online_optimizer_server_config.h"
 
 namespace grpc {
 class ClientContext;

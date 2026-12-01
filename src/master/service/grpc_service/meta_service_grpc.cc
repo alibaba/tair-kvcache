@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/grpc_service/meta_service_grpc.h"
+#include "src/master/service/grpc_service/meta_service_grpc.h"
 
 #include <atomic>
 #include <cassert>
@@ -16,14 +16,14 @@
 #include <pthread.h>
 #endif
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
-#include "kv_cache_manager/service/meta_service_impl.h"
-#include "kv_cache_manager/service/service_request_executor.h"
-#include "kv_cache_manager/service/util/common.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/service_request_executor.h"
+#include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
 

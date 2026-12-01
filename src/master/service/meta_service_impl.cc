@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/meta_service_impl.h"
+#include "src/master/service/meta_service_impl.h"
 
 #include <algorithm>
 #include <memory>
@@ -8,20 +8,20 @@
 #include <vector>
 
 #include "google/protobuf/message.h"
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/config/node_endpoint_info.h"
-#include "kv_cache_manager/manager/cache_location_view.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/manager/write_location_manager.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/service/util/fault_injector.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
-#include "kv_cache_manager/service/util/service_call_guard.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
+#include "src/master/manager/cache_location_view.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/manager/write_location_manager.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/service/util/fault_injector.h"
+#include "src/master/service/util/manager_message_proto_util.h"
+#include "src/master/service/util/proto_message_json_util.h"
+#include "src/master/service/util/service_call_guard.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 

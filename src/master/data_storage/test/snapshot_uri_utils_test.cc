@@ -4,7 +4,7 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
 
 namespace kv_cache_manager {
 

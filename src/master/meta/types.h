@@ -8,8 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/common/error_code.h"
+#include "src/master/meta/cache_location.h"
 
 namespace kv_cache_manager {
 

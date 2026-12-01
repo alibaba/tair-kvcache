@@ -2,7 +2,7 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/meta/cache_location.h"
 
 namespace kv_cache_manager {
 class MetaStorageBackendConfig;

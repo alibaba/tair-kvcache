@@ -1,11 +1,11 @@
 #include <thread>
 
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/common/test/redis_test_environment.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_redis_backend.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/common/test/redis_test_environment.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_redis_backend.h"
 
 namespace kv_cache_manager {
 class MetaRedisBackendRealServiceTest : public TESTBASE {

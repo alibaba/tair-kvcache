@@ -1,4 +1,4 @@
-#include "kv_cache_manager/manager/meta_searcher.h"
+#include "src/master/manager/meta_searcher.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,15 +14,15 @@
 #include <unordered_set>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
 

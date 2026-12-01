@@ -3,14 +3,14 @@
 #include <string>
 #include <thread>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/service/meta_service_metrics_base.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/service/meta_service_metrics_base.h"
 
 using namespace kv_cache_manager;
 

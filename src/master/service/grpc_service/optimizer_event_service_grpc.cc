@@ -1,19 +1,19 @@
-#include "kv_cache_manager/service/grpc_service/optimizer_event_service_grpc.h"
+#include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
 
 #include <chrono>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/event/optimizer_stream/subscription_event_sink.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/service/util/optimizer_event_proto_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/event/optimizer_stream/subscription_event_sink.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/service/util/optimizer_event_proto_util.h"
 
 namespace kv_cache_manager {
 

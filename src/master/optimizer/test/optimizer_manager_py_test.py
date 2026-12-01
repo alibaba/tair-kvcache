@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import copy
 import json
-from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+from src.master.optimizer.pybind import kvcm_py_optimizer
 # instance id与 配置文件 optimizer_startup_config_load.json 中一致
 class OptimizerManagerPyTest(unittest.TestCase):
     def setUp(self):
@@ -22,7 +22,7 @@ class OptimizerManagerPyTest(unittest.TestCase):
         if test_srcdir:
             config_file = os.path.join(
                 test_srcdir, 
-                "kv_cache_manager/kv_cache_manager/optimizer/test/testdata/optimizer_startup_config_load.json"
+                "kv_cache_manager/src/master/optimizer/test/testdata/optimizer_startup_config_load.json"
             )
 
         self.config_file = config_file

@@ -1,6 +1,6 @@
-#include "kv_cache_manager/manager/cache_location_view.h"
+#include "src/master/manager/cache_location_view.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

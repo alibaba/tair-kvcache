@@ -19,8 +19,8 @@ cc_library(
         "ttl.h",
     ],
     deps = [
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/common:logger",
+        "//src/master/meta:cache_location",
+        "//src/master/optimizer/config",
+        "//src/master/common:logger",
     ],
 )

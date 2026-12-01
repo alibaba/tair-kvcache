@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/event/event_publishers_config.h"
-#include "kv_cache_manager/event/optimizer_stream/event_sink.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/event/event_publishers_config.h"
+#include "src/master/event/optimizer_stream/event_sink.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 
 namespace kv_cache_manager {
 

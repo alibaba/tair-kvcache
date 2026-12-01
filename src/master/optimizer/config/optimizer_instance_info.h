@@ -4,8 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/config/instance_info.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/config/instance_info.h"
 
 namespace kv_cache_manager {
 

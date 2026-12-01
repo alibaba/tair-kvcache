@@ -7,11 +7,11 @@ cc_test(
     data = [],
     tags = ["manual"],
     target_compatible_with = select({
-        "//kv_cache_manager/data_storage:enable_mooncake": [],
+        "//src/master/data_storage:enable_mooncake": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )

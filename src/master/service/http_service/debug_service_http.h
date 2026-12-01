@@ -2,8 +2,8 @@
 
 #include <memory>
 
-#include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
-#include "kv_cache_manager/service/http_service/coro_http_service.h"
+#include "src/master/protocol/protobuf/debug_service.pb.h"
+#include "src/master/service/http_service/coro_http_service.h"
 
 namespace kv_cache_manager {
 

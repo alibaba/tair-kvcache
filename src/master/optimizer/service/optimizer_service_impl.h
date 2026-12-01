@@ -6,8 +6,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/common/error_code.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 
 namespace kv_cache_manager {
 

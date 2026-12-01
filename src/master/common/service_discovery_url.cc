@@ -1,9 +1,9 @@
-#include "kv_cache_manager/common/service_discovery_url.h"
+#include "src/master/common/service_discovery_url.h"
 
 #include <cstdlib>
 #include <sstream>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

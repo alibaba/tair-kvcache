@@ -4,9 +4,9 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/redis_client_ext.h"
-#include "kv_cache_manager/common/test/redis_test_base.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/redis_client_ext.h"
+#include "src/master/common/test/redis_test_base.h"
+#include "src/master/common/unittest.h"
 
 namespace kv_cache_manager {
 namespace {

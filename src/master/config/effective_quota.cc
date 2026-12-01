@@ -1,10 +1,10 @@
-#include "kv_cache_manager/config/effective_quota.h"
+#include "src/master/config/effective_quota.h"
 
 #include <algorithm>
 #include <limits>
 #include <set>
 
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/data_storage_manager.h"
 
 namespace kv_cache_manager {
 namespace {

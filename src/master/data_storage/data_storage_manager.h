@@ -10,8 +10,8 @@
 #include <vector>
 #include <cstdint>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/data_storage/data_storage_backend.h"
+#include "src/master/common/request_context.h"
+#include "src/master/data_storage/data_storage_backend.h"
 
 namespace kv_cache_manager {
 

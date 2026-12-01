@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/liteHit/hit_curve.h"
+#include "src/master/optimizer/liteHit/hit_curve.h"
 
 namespace kv_cache_manager {
 

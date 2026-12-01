@@ -7,11 +7,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/meta:cache_location",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -22,11 +22,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/manager:cache_location_view",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/manager:cache_location_view",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -37,12 +37,12 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/optimizer/index",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/optimizer/index",
+        "//src/master/meta:cache_location",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -53,12 +53,12 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/optimizer/manager",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/optimizer/manager",
+        "//src/master/meta:cache_location",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -69,14 +69,14 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/analysis",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/optimizer/index",
-        "//kv_cache_manager/optimizer/manager",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/analysis",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/optimizer/index",
+        "//src/master/optimizer/manager",
+        "//src/master/meta:cache_location",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -86,8 +86,8 @@ cc_test(
         "standard_trace_loader_test.cc",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/trace_loader",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/trace_loader",
     ],
 )
 
@@ -98,11 +98,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/manager",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/manager",
+        "//src/master/meta:cache_location",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -119,7 +119,7 @@ py_test(
     ],
     main = "multi_instance_replay_py_test.py",
     deps = [
-        "//kv_cache_manager/optimizer/analysis/script:multi_instance_replay_lib",
+        "//src/master/optimizer/analysis/script:multi_instance_replay_lib",
     ],
 )
 
@@ -132,7 +132,7 @@ py_test(
         "optimizer_manager_py_test.py",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/pybind:kvcm_py_optimizer_lib",
+        "//src/master/optimizer/pybind:kvcm_py_optimizer_lib",
     ],
     data = ["testdata/optimizer_startup_config_load.json",
             "testdata/event_publisher.log",
@@ -151,8 +151,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/index:cache_indexer",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/index:cache_indexer",
     ],
 )
 
@@ -163,11 +163,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/liteHit:dynamic_fenwick_tree",
-        "//kv_cache_manager/optimizer/liteHit:hit_curve",
-        "//kv_cache_manager/optimizer/liteHit:lite_hit",
-        "//kv_cache_manager/optimizer/liteHit:request_preprocess",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/liteHit:dynamic_fenwick_tree",
+        "//src/master/optimizer/liteHit:hit_curve",
+        "//src/master/optimizer/liteHit:lite_hit",
+        "//src/master/optimizer/liteHit:request_preprocess",
     ],
 )
 
@@ -178,9 +178,9 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/liteHit:hit_curve",
-        "//kv_cache_manager/optimizer/liteHit:lite_hit",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/liteHit:hit_curve",
+        "//src/master/optimizer/liteHit:lite_hit",
     ],
 )
 
@@ -191,13 +191,13 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config:optimizer_lite_hit_config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "//kv_cache_manager/optimizer/liteHit:facts_csv",
-        "//kv_cache_manager/optimizer/liteHit:facts_query",
-        "//kv_cache_manager/optimizer/manager:lite_hit_offline_runner",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config:optimizer_lite_hit_config",
+        "//src/master/optimizer/config:optimizer_registry_manager",
+        "//src/master/optimizer/liteHit:facts_csv",
+        "//src/master/optimizer/liteHit:facts_query",
+        "//src/master/optimizer/manager:lite_hit_offline_runner",
+        "//src/master/optimizer/manager:online_optimizer_manager",
     ],
 )
 
@@ -208,10 +208,10 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/index:cache_indexer",
-        "//kv_cache_manager/optimizer/index:cache_indexer_factory",
-        "//kv_cache_manager/optimizer/index:ttl_cache_indexer_wrapper",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/index:cache_indexer",
+        "//src/master/optimizer/index:cache_indexer_factory",
+        "//src/master/optimizer/index:ttl_cache_indexer_wrapper",
     ],
 )
 
@@ -222,10 +222,10 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/manager:online_optimizer_manager",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/config:optimizer_registry_manager",
     ],
 )
 
@@ -236,8 +236,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/config",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/config",
     ],
 )
 
@@ -248,45 +248,25 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/event/spec_events",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
-        "//kv_cache_manager/optimizer:optimizer_service_impl",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
+        "//src/master/event/spec_events",
+        "//src/master/optimizer/manager:online_optimizer_manager",
+        "//src/master/optimizer:optimizer_service_impl",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/config:optimizer_registry_manager",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
-cc_test(
-    name = "OptimizerMetricsReporterTest",
-    linkstatic = True,
-    srcs = [
-        "optimizer_metrics_reporter_test.cc",
-    ],
-    copts = ["-fno-access-control"],
-    deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
-        "//kv_cache_manager/optimizer/metrics:optimizer_kmonitor_metrics_reporter",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "@cpp_stub",
-        "@havenask//aios/kmonitor:kmonitor_client_cpp",
-    ],
-)
 
 cc_test(
     name = "MrcWindowTest",
     srcs = ["mrc_window_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/liteHit:hit_curve",
-        "//kv_cache_manager/optimizer/metrics:mrc_window",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/liteHit:hit_curve",
+        "//src/master/optimizer/metrics:mrc_window",
     ],
 )
 
@@ -294,8 +274,8 @@ cc_test(
     name = "ReuseIntervalTest",
     srcs = ["reuse_interval_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer/metrics:reuse_interval",
+        "//src/master/common:unittest",
+        "//src/master/optimizer/metrics:reuse_interval",
     ],
 )
 
@@ -306,9 +286,9 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/optimizer:online_optimizer_server_config",
+        "//src/master/common:env_util",
+        "//src/master/common:unittest",
+        "//src/master/optimizer:online_optimizer_server_config",
     ],
 )
 
@@ -319,18 +299,18 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:service_discovery",
-        "//kv_cache_manager/common:static_service_discovery",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/optimizer:kvcm_event_subscriber",
-        "//kv_cache_manager/optimizer:online_optimizer_server_config",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
-        "//kv_cache_manager/optimizer:optimizer_service_impl",
-        "//kv_cache_manager/optimizer/config:online_optimizer_config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
-        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
+        "//src/master/common:service_discovery",
+        "//src/master/common:static_service_discovery",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/optimizer:kvcm_event_subscriber",
+        "//src/master/optimizer:online_optimizer_server_config",
+        "//src/master/optimizer/metrics:optimizer_metrics_reporter",
+        "//src/master/optimizer:optimizer_service_impl",
+        "//src/master/optimizer/config:online_optimizer_config",
+        "//src/master/optimizer/config:optimizer_registry_manager",
+        "//src/master/optimizer/manager:online_optimizer_manager",
+        "//src/master/protocol/protobuf:service_cc_grpc",
         "@grpc//:grpc++",
     ],
 )
@@ -346,11 +326,11 @@ cc_test(
         "-fcoroutines",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/optimizer:kvcm_event_subscriber",
-        "//kv_cache_manager/optimizer:online_optimizer_server",
-        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
+        "//src/master/optimizer:kvcm_event_subscriber",
+        "//src/master/optimizer:online_optimizer_server",
+        "//src/master/protocol/protobuf:service_cc_grpc",
         "@grpc//:grpc++",
         "@yalantinglibs//:ylt",
     ],

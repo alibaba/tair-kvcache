@@ -16,7 +16,7 @@ cc_library(
         "cache_manager.h",
     ],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
+        "//src/master/meta:meta_indexer",
         ":cache_garbage_collector",
         ":cache_location_view",
         ":cache_manager_metrics_recorder",
@@ -28,14 +28,14 @@ cc_library(
         ":reclaimer_task_supervisor",
         ":startup_config_loader",
         ":write_location_manager",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:bounded_parallel",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/metrics:metrics_collector",
-        "//kv_cache_manager/metrics:metrics_lifecycle",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common",
+        "//src/master/common:bounded_parallel",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/event:event_publisher",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:metrics_lifecycle",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -50,19 +50,19 @@ cc_library(
         "event_report_cleanup_util.h",
     ],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
+        "//src/master/meta:meta_indexer",
         ":meta_searcher",
         ":migration_manager",
         ":schedule_plan_executor",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:loop_thread",
-        "//kv_cache_manager/common:timestamp_util",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/meta:types",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common",
+        "//src/master/common:loop_thread",
+        "//src/master/common:timestamp_util",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:types",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -75,8 +75,8 @@ cc_library(
         "cache_location_view.h",
     ],
     deps = [
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/meta:types",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:types",
     ],
 )
 
@@ -101,15 +101,15 @@ cc_library(
     ],
     hdrs = ["cache_reclaimer.h"],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/manager:meta_searcher",
-        "//kv_cache_manager/manager:migration_manager",
-        "//kv_cache_manager/manager:schedule_plan_executor",
-        "//kv_cache_manager/manager:write_location_manager",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/meta:meta_indexer",
+        "//src/master/config",
+        "//src/master/event:event_publisher",
+        "//src/master/manager:meta_searcher",
+        "//src/master/manager:migration_manager",
+        "//src/master/manager:schedule_plan_executor",
+        "//src/master/manager:write_location_manager",
+        "//src/master/meta",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -118,10 +118,10 @@ cc_library(
     srcs = ["data_storage_selector.cc"],
     hdrs = ["data_storage_selector.h"],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/meta:meta_indexer_manager",
+        "//src/master/meta:meta_indexer",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/meta:meta_indexer_manager",
     ],
 )
 
@@ -136,11 +136,11 @@ cc_library(
         "meta_searcher_manager.h",
     ],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
+        "//src/master/meta:meta_indexer",
         ":select_location_policy",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/common",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
     ],
 )
 
@@ -149,13 +149,13 @@ cc_library(
     srcs = ["schedule_plan_executor.cc"],
     hdrs = ["schedule_plan_executor.h"],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/manager:meta_searcher",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/meta:meta_indexer",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:meta_searcher",
+        "//src/master/meta",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -164,18 +164,18 @@ cc_library(
     srcs = ["migration_manager.cc"],
     hdrs = ["migration_manager.h"],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
+        "//src/master/meta:meta_indexer",
         ":data_storage_selector",
         ":meta_searcher",
         ":schedule_plan_executor",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/event/spec_events",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/event:event_publisher",
+        "//src/master/event/spec_events",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -194,8 +194,8 @@ cc_library(
     srcs = ["startup_config_loader.cc"],
     hdrs = ["startup_config_loader.h"],
     deps = [
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/data_storage",
+        "//src/master/config",
+        "//src/master/data_storage",
     ],
 )
 
@@ -204,7 +204,7 @@ cc_library(
     srcs = ["select_location_policy.cc"],
     hdrs = ["select_location_policy.h"],
     deps = [
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/meta:cache_location",
     ],
 )
 
@@ -213,10 +213,10 @@ cc_library(
     srcs = ["cache_manager_metrics_recorder.cc"],
     hdrs = ["cache_manager_metrics_recorder.h"],
     deps = [
-        "//kv_cache_manager/meta:meta_indexer",
+        "//src/master/meta:meta_indexer",
         ":write_location_manager",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/meta:meta_indexer_manager",
-        "//kv_cache_manager/metrics:metrics_lifecycle",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/metrics:metrics_lifecycle",
     ],
 )

@@ -1,7 +1,7 @@
-#include "kv_cache_manager/config/instance_group.h"
+#include "src/master/config/instance_group.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/string_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/string_util.h"
 
 namespace kv_cache_manager {
 

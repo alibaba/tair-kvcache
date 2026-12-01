@@ -4,10 +4,10 @@
 #include <memory>
 #include <string_view>
 
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/service/http_service/coro_http_service.h"
-#include "kv_cache_manager/service/meta_service_metrics_base.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/service/http_service/coro_http_service.h"
+#include "src/master/service/meta_service_metrics_base.h"
 
 namespace kv_cache_manager {
 

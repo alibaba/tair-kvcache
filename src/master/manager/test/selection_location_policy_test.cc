@@ -1,7 +1,7 @@
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/manager/select_location_policy.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/manager/select_location_policy.h"
 
 using namespace kv_cache_manager;
 

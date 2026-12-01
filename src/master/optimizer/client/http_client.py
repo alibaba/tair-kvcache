@@ -16,7 +16,7 @@ from google.protobuf.json_format import MessageToDict, ParseDict
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from kv_cache_manager.protocol.protobuf import optimizer_service_pb2 as pb2
+from src.master.protocol.protobuf import optimizer_service_pb2 as pb2
 
 from .base import (
     OptimizerClientBase,

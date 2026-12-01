@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/standard_uri.h"
+#include "src/master/common/standard_uri.h"
 
 namespace kv_cache_manager {
 
