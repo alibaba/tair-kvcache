@@ -6,7 +6,7 @@ py_library(
         "meta_interface_cases.py",
     ],
     data = [
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     imports = ["../testlib"],
     deps = [
@@ -38,7 +38,7 @@ py_test(
     deps = [
         ":meta_interface_cases",
         "//integration_test/testlib:test_base",
-        "//kv_cache_manager/protocol/protobuf:meta_service_py_proto",
+        "//src/master/protocol/protobuf:meta_service_py_proto",
         "@pip_cpu//grpcio",
         "@pip_cpu//protobuf",
     ],

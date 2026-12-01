@@ -1,8 +1,8 @@
 #pragma once
 
-#include "kv_cache_manager/common/concurrent_hash_map.h"
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/config/registry_storage_backend.h"
+#include "src/master/common/concurrent_hash_map.h"
+#include "src/master/common/error_code.h"
+#include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
 

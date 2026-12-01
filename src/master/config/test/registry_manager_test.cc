@@ -1,10 +1,10 @@
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/effective_quota.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/data_storage/dummy_backend.h"
-#include "kv_cache_manager/data_storage/nfs_backend.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/effective_quota.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/common/request_context.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/dummy_backend.h"
+#include "src/master/data_storage/nfs_backend.h"
 
 using namespace kv_cache_manager;
 

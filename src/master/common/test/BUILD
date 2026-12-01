@@ -4,8 +4,8 @@ cc_test(
     name = "bounded_parallel_test",
     srcs = ["bounded_parallel_test.cc"],
     deps = [
-        "//kv_cache_manager/common:bounded_parallel",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:bounded_parallel",
+        "//src/master/common:unittest",
         "@cpp_stub",
     ],
 )
@@ -15,9 +15,9 @@ cc_test(
     srcs = ["redis_connection_concurrency_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:env_util",
+        "//src/master/common:redis_client",
+        "//src/master/common:unittest",
         "@havenask//aios/autil:thread",
     ],
 )
@@ -26,7 +26,7 @@ cc_test(
     name = "scoped_jemalloc_arena_rotation_test",
     srcs = ["scoped_jemalloc_arena_rotation_test.cc"],
     deps = [
-        "//kv_cache_manager/common:scoped_jemalloc_arena_rotation",
+        "//src/master/common:scoped_jemalloc_arena_rotation",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -36,7 +36,7 @@ cc_test(
     srcs = ["scoped_jemalloc_arena_rotation_static_provider_test.cc"],
     linkopts = ["-rdynamic"],
     deps = [
-        "//kv_cache_manager/common:scoped_jemalloc_arena_rotation",
+        "//src/master/common:scoped_jemalloc_arena_rotation",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -49,8 +49,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:env_util",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -62,8 +62,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:logger",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -78,8 +78,8 @@ cc_test(
         "-rdynamic",
     ],
     deps = [
-        "//kv_cache_manager/common:crash_handler",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:crash_handler",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -91,8 +91,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:jsonizable",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:jsonizable",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -104,8 +104,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:lru_cache",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:lru_cache",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -117,8 +117,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:request_context",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -130,8 +130,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:loop_thread",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:loop_thread",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -143,8 +143,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -158,9 +158,9 @@ cc_library(
         "redis_test_base.h",
     ],
     copts = ["-fno-access-control"],
-    visibility = ["//kv_cache_manager/meta/test:__pkg__"],
+    visibility = ["//src/master/meta/test:__pkg__"],
     deps = [
-        "//kv_cache_manager/common:redis_client",
+        "//src/master/common:redis_client",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -170,9 +170,9 @@ cc_library(
     testonly = True,
     hdrs = ["redis_test_environment.h"],
     visibility = [
-        "//kv_cache_manager/config/test:__pkg__",
-        "//kv_cache_manager/manager/test:__pkg__",
-        "//kv_cache_manager/meta/test:__pkg__",
+        "//src/master/config/test:__pkg__",
+        "//src/master/manager/test:__pkg__",
+        "//src/master/meta/test:__pkg__",
     ],
 )
 
@@ -185,7 +185,7 @@ cc_test(
     data = [],
     deps = [
         ":redis_client_testlib",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -196,8 +196,8 @@ cc_test(
     ],
     deps = [
         ":redis_client_testlib",
-        "//kv_cache_manager/common:redis_client_ext",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:redis_client_ext",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -210,8 +210,8 @@ cc_test(
     data = [],
     deps = [
         ":redis_client_testlib",
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:redis_client",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -228,8 +228,8 @@ cc_test(
     ],
     deps = [
         ":redis_test_environment",
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:redis_client",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -240,8 +240,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:client_pool",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:client_pool",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -252,11 +252,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:service_discovery",
-        "//kv_cache_manager/common:service_discovery_factory",
-        "//kv_cache_manager/common:static_service_discovery",
-        "//kv_cache_manager/common:unittest",
-        "//stub_source/kv_cache_manager/common:spectrum_service_discovery",
+        "//src/master/common:service_discovery",
+        "//src/master/common:service_discovery_factory",
+        "//src/master/common:static_service_discovery",
+        "//src/master/common:unittest",
+        "@tair_kvcache_ext//src/common/service_discovery:spectrum_service_discovery",
     ],
 )
 
@@ -267,8 +267,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:service_discovery",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:service_discovery",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -279,8 +279,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:string_util",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -288,7 +288,7 @@ cc_test(
     name = "LockFreeThreadPoolTest",
     srcs = ["lock_free_thread_pool_test.cc"],
     deps = [
-        "//kv_cache_manager/common:lock_free_thread_pool",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:lock_free_thread_pool",
+        "//src/master/common:unittest",
     ],
 )

@@ -5,10 +5,10 @@
 #include <string>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/coordination_backend.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/coordination_backend.h"
 
 namespace kv_cache_manager {
 

@@ -1,11 +1,11 @@
-#include "kv_cache_manager/optimizer/manager/eviction_manager.h"
+#include "src/master/optimizer/manager/eviction_manager.h"
 
 #include <algorithm>
 #include <unordered_set>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/eviction_policy/policy_factory.h"
-#include "kv_cache_manager/optimizer/index/radix_tree_index.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/eviction_policy/policy_factory.h"
+#include "src/master/optimizer/index/radix_tree_index.h"
 namespace kv_cache_manager {
 namespace {
 bool IsCascadingEdge(const std::vector<TierFlowStrategy> &tier_flow_strategies, size_t edge_idx) {

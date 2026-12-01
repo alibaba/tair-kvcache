@@ -16,7 +16,7 @@ py_package(
     name = "kv_cache_manager_manager_client_pkg",
     packages = [
         "kv_cache_manager",
-        "stub_source",
+        "tair_kvcache_plugins",
     ],
     deps = [
         ":kv_cache_manager_manager_client",

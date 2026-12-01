@@ -1,8 +1,8 @@
 #include <cmath>
 #include <limits>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/effective_quota.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/effective_quota.h"
 
 namespace kv_cache_manager {
 namespace {

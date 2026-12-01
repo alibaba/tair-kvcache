@@ -3,14 +3,14 @@ import unittest
 import grpc
 
 from integration_test.testlib.test_base import TestBase
-from kv_cache_manager.protocol.protobuf.debug_service_pb2 import GetCacheMetaDetailRequest
-from kv_cache_manager.protocol.protobuf.debug_service_pb2_grpc import DebugServiceStub
-from kv_cache_manager.protocol.protobuf.meta_service_pb2 import (
+from src.master.protocol.protobuf.debug_service_pb2 import GetCacheMetaDetailRequest
+from src.master.protocol.protobuf.debug_service_pb2_grpc import DebugServiceStub
+from src.master.protocol.protobuf.meta_service_pb2 import (
     LocationSpecInfo,
     ModelDeployment,
     RegisterInstanceRequest,
 )
-from kv_cache_manager.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
+from src.master.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
 
 
 class DebugServiceGrpcTest(TestBase, unittest.TestCase):

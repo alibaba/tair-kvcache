@@ -5,13 +5,13 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/config/optimizer_lite_hit_config.h"
-#include "kv_cache_manager/optimizer/config/optimizer_registry_manager.h"
-#include "kv_cache_manager/optimizer/liteHit/facts_csv.h"
-#include "kv_cache_manager/optimizer/liteHit/facts_query.h"
-#include "kv_cache_manager/optimizer/manager/lite_hit_offline_runner.h"
-#include "kv_cache_manager/optimizer/manager/online_runtime/online_optimizer_manager.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/config/optimizer_lite_hit_config.h"
+#include "src/master/optimizer/config/optimizer_registry_manager.h"
+#include "src/master/optimizer/liteHit/facts_csv.h"
+#include "src/master/optimizer/liteHit/facts_query.h"
+#include "src/master/optimizer/manager/lite_hit_offline_runner.h"
+#include "src/master/optimizer/manager/online_runtime/online_optimizer_manager.h"
 
 namespace kv_cache_manager {
 

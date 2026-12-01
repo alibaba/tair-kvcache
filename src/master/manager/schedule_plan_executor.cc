@@ -1,4 +1,4 @@
-#include "kv_cache_manager/manager/schedule_plan_executor.h"
+#include "src/master/manager/schedule_plan_executor.h"
 
 #include <algorithm>
 #include <cassert>
@@ -10,16 +10,16 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
-#include "kv_cache_manager/manager/meta_searcher.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/string_util.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/data_storage_uri.h"
+#include "src/master/manager/meta_searcher.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

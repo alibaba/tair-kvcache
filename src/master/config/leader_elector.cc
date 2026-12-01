@@ -1,13 +1,13 @@
-#include "kv_cache_manager/config/leader_elector.h"
+#include "src/master/config/leader_elector.h"
 
 #include <algorithm>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/loop_thread.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/coordination_backend.h"
-#include "kv_cache_manager/config/node_endpoint_info.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/loop_thread.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/coordination_backend.h"
+#include "src/master/config/node_endpoint_info.h"
 
 namespace kv_cache_manager {
 

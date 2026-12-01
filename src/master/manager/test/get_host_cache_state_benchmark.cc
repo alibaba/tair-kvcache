@@ -9,14 +9,14 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/manager/meta_searcher.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/query_executor.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/manager/meta_searcher.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/query_executor.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -27,7 +27,7 @@ class GetHostCacheStateBenchmark : public TESTBASE {};
 // deliberately excludes HTTP JSON parsing so a regression can be attributed
 // to local metadata lookup/projection rather than request encoding. Run with:
 //
-// bazelisk test -c opt //kv_cache_manager/manager/test:GetHostCacheStateBenchmark
+// bazelisk test -c opt //src/master/manager/test:GetHostCacheStateBenchmark
 //   --test_output=streamed --test_arg=--gtest_also_run_disabled_tests
 TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) {
     constexpr size_t kMaxKeyCount = 1'000'000;

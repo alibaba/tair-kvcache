@@ -1,4 +1,4 @@
-#include "kv_cache_manager/event/log_event_publisher.h"
+#include "src/master/event/log_event_publisher.h"
 
 #include <chrono>
 #include <filesystem>
@@ -6,8 +6,8 @@
 #include <iostream>
 #include <sstream>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
 namespace kv_cache_manager {
 
 LogEventPublisher::LogEventPublisher() : LogEventPublisher(LogEventPublisherConfig{}) {}

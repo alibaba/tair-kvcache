@@ -13,9 +13,9 @@
 #include <typeinfo>
 #include <unistd.h>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/timestamp_util.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/timestamp_util.h"
 
 using namespace ::testing;
 

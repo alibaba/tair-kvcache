@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/scoped_jemalloc_arena_rotation.h"
+#include "src/master/common/scoped_jemalloc_arena_rotation.h"
 
 namespace kv_cache_manager {
 namespace {

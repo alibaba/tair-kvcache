@@ -2,9 +2,9 @@
 #include <gtest/gtest.h>
 #include <memory>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/hf3fs_backend.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/hf3fs_backend.h"
+#include "src/master/metrics/metrics_registry.h"
 
 using namespace kv_cache_manager;
 

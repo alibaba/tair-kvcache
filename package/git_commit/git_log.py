@@ -1,4 +1,4 @@
-"""Generate history for the stamped workspace and stub_source revisions."""
+"""Generate history for the stamped workspace and internal_source revisions."""
 
 import argparse
 from pathlib import Path
@@ -36,17 +36,17 @@ def generate(workspace, status):
     revision = status.get("STABLE_GIT_COMMIT_FULL", "unknown")
     branch = status.get("STABLE_GIT_BRANCH", "unknown")
     output = "=== workspace (branch: {}) ===\n\n".format(branch) + history(workspace, revision)
-    stub = workspace / "stub_source"
+    stub = workspace / "internal_source"
     stub_revision = status.get("STABLE_STUB_GIT_COMMIT_FULL", "unknown")
     if stub_revision == "unknown":
-        print("WARNING: stub_source revision unavailable.", file=sys.stderr)
+        print("WARNING: internal_source revision unavailable.", file=sys.stderr)
         return output
     # Worktrees may share a repository but build different revisions.
     same_repository = repository_id(workspace) == repository_id(stub)
     if same_repository and revision == stub_revision:
         return output
     stub_branch = status.get("STABLE_STUB_GIT_BRANCH", "unknown")
-    return output + "\n=== stub_source (branch: {}) ===\n\n".format(stub_branch) + history(stub, stub_revision)
+    return output + "\n=== internal_source (branch: {}) ===\n\n".format(stub_branch) + history(stub, stub_revision)
 
 
 def main():

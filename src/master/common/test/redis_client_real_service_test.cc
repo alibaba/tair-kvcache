@@ -1,6 +1,6 @@
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/common/test/redis_test_environment.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/common/test/redis_test_environment.h"
+#include "src/master/common/unittest.h"
 
 namespace kv_cache_manager {
 

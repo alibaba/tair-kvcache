@@ -1,11 +1,11 @@
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/test/redis_test_environment.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_redis_backend.h"
-#include "kv_cache_manager/meta/meta_storage_backend.h"
-#include "kv_cache_manager/meta/test/meta_indexer_test_base.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/test/redis_test_environment.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_redis_backend.h"
+#include "src/master/meta/meta_storage_backend.h"
+#include "src/master/meta/test/meta_indexer_test_base.h"
 
 namespace kv_cache_manager {
 

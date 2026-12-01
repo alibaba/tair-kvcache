@@ -6,9 +6,9 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/data_storage/common_define.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/data_storage/common_define.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

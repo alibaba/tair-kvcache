@@ -5,8 +5,8 @@ cc_test(
     srcs = ["effective_quota_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -18,8 +18,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -31,8 +31,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -44,8 +44,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -61,9 +61,9 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -75,8 +75,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -88,8 +88,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
+        "//src/master/common:unittest",
+        "//src/master/config",
     ],
 )
 
@@ -101,11 +101,11 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
-        "//kv_cache_manager/service/util:manager_message_proto_util",
-        "//kv_cache_manager/service/util:proto_message_json_util",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:proto_message_json_util",
     ],
 )
 
@@ -117,8 +117,8 @@ cc_library(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/config:coordination_backend",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/config:coordination_backend",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -135,11 +135,11 @@ cc_test(
     ],
     deps = [
         ":coordination_backend_test_base",
-        "//kv_cache_manager/common:redis_client_ext",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
+        "//src/master/common:redis_client_ext",
+        "//src/master/common:standard_uri",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
     ],
 )
 
@@ -151,9 +151,9 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
     ],
 )
 
@@ -165,10 +165,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:redis_client_ext",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
+        "//src/master/common:redis_client_ext",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
     ],
 )
 
@@ -181,8 +181,8 @@ cc_test(
     data = [],
     deps = [
         ":coordination_backend_test_base",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
     ],
 )
 
@@ -195,8 +195,8 @@ cc_test(
     data = [],
     deps = [
         ":coordination_backend_test_base",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
     ],
 )
 
@@ -208,9 +208,9 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
-        "//kv_cache_manager/config:leader_elector_base",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
     ],
 )
 
@@ -219,8 +219,8 @@ cc_test(
     srcs = ["leader_elector_reconcile_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
-        "//kv_cache_manager/config:leader_elector_base",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
     ],
 )

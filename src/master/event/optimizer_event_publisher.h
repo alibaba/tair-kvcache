@@ -6,9 +6,9 @@
 #include <string>
 #include <thread>
 
-#include "kv_cache_manager/event/event_publisher.h"
-#include "kv_cache_manager/event/event_publishers_config.h"
-#include "kv_cache_manager/event/optimizer_stream/event_sink.h"
+#include "src/master/event/event_publisher.h"
+#include "src/master/event/event_publishers_config.h"
+#include "src/master/event/optimizer_stream/event_sink.h"
 
 namespace kv_cache_manager {
 

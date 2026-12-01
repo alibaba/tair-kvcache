@@ -9,12 +9,12 @@ cc_library(
         "vcns_hf3fs_backend.h",
     ],
     target_compatible_with = select({
-        "//kv_cache_manager/data_storage:enable_vcns": [],
+        "@//src/master/data_storage:enable_vcns": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/data_storage:common_define",
+        "@//src/master/common",
+        "@//src/master/data_storage:common_define",
     ],
 )
 
@@ -27,7 +27,7 @@ cc_library(
         "tair_mempool_backend.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/data_storage:common_define",
+        "@//src/master/common",
+        "@//src/master/data_storage:common_define",
     ],
 )

@@ -3,7 +3,7 @@
 #include <grpcpp/grpcpp.h>
 #include <memory>
 
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/optimizer_service.grpc.pb.h"
 
 namespace kv_cache_manager {
 

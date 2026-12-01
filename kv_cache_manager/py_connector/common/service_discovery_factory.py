@@ -103,12 +103,15 @@ def create_service_discovery(url: str) -> Optional[ServiceDiscovery]:
             return None
 
     if scheme == _SCHEME_SPECTRUM:
-        # Spectrum 是内部实现，从 stub_source 导入（指向 internal_source）
+        # Spectrum 是内部实现，由构建时选定的插件提供
         # 如果导入失败，说明是开源环境，不支持 Spectrum
         try:
-            from stub_source.kv_cache_manager.py_connector.common.spectrum_service_discovery import (
-                SpectrumServiceDiscovery,
-            )
+            try:
+                from tair_kvcache_plugins.spectrum_service_discovery import SpectrumServiceDiscovery
+            except ModuleNotFoundError as exc:
+                if exc.name != "tair_kvcache_plugins":
+                    raise
+                from internal_source.tair_kvcache_plugins.spectrum_service_discovery import SpectrumServiceDiscovery
         except ImportError:
             logger.error(
                 f"SpectrumServiceDiscovery not available (requires internal build), url={url!r}"

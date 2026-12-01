@@ -4,8 +4,8 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/metrics/reuse_interval.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/metrics/reuse_interval.h"
 
 namespace kv_cache_manager {
 

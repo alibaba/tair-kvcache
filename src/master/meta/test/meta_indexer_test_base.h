@@ -2,10 +2,10 @@
 
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/request_context.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

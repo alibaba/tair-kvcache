@@ -5,11 +5,11 @@
 #include <mutex>
 #include <string>
 
-#include "kv_cache_manager/common/client_pool.h"
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/redis_client_ext.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/coordination_backend.h"
+#include "src/master/common/client_pool.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/redis_client_ext.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/coordination_backend.h"
 
 namespace kv_cache_manager {
 

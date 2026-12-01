@@ -8,27 +8,12 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_collector",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
-cc_test(
-    name = "KmonitorMetricsReporterTest",
-    srcs = [
-        "kmonitor_metrics_reporter_test.cc",
-    ],
-    copts = ["-fno-access-control"],
-    data = [],
-    linkstatic = True,
-    deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_reporter",
-        "@cpp_stub",
-        "@havenask//aios/kmonitor:kmonitor_client_cpp",
-    ],
-)
 
 cc_test(
     name = "MetricsReporterFactoryTest",
@@ -38,12 +23,12 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/manager:cache_manager",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:metrics_reporter",
-        "//kv_cache_manager/metrics:metrics_reporter_factory",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/manager:cache_manager",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/metrics:metrics_reporter_factory",
     ],
 )
 
@@ -56,10 +41,10 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_reporter",
-        "//kv_cache_manager/metrics:prometheus_exporter",
-        "//kv_cache_manager/service/util:service_call_guard",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/service/util:service_call_guard",
         "@cpp_stub",
     ],
 )
@@ -74,11 +59,11 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:leader_elector_base",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:node_status_metrics",
-        "//kv_cache_manager/metrics:prometheus_exporter",
+        "//src/master/common:unittest",
+        "//src/master/config:leader_elector_base",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:node_status_metrics",
+        "//src/master/metrics:prometheus_exporter",
     ],
 )
 
@@ -91,24 +76,12 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_reporter",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_reporter",
         "@cpp_stub",
     ],
 )
 
-cc_test(
-    name = "KmonParamTest",
-    srcs = [
-        "kmon_param_test.cc",
-    ],
-    copts = ["-fno-access-control"],
-    data = [],
-    deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:kmon_param",
-    ],
-)
 
 cc_test(
     name = "DummyMetricsReporterTest",
@@ -118,8 +91,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_reporter",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_reporter",
     ],
 )
 
@@ -131,10 +104,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_collector",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:prometheus_exporter",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:prometheus_exporter",
     ],
 )
 
@@ -147,8 +120,8 @@ cc_test(
         "-fno-access-control",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -161,9 +134,9 @@ cc_test(
         "-fno-access-control",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:revisit_interval_histogram",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:revisit_interval_histogram",
     ],
 )
 
@@ -172,14 +145,14 @@ cc_test(
     copts = ["-fno-access-control"],
     srcs = ["redis_health_metrics_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/meta:meta_indexer_manager",
-        "//kv_cache_manager/metrics:metrics_lifecycle",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:prometheus_exporter",
-        "//kv_cache_manager/metrics:redis_health_metrics",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/metrics:metrics_lifecycle",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/metrics:redis_health_metrics",
         "@hiredis",
     ],
 )

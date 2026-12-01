@@ -3,8 +3,8 @@
 #include <limits>
 #include <stdexcept>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/meta/cache_location.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/meta/cache_location.h"
 
 namespace kv_cache_manager {
 inline bool ParseOptimizerInt64(const rapidjson::Value &value, int64_t &parsed_value) {

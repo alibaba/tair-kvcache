@@ -5,12 +5,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/config/eviction_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_group_config.h"
-#include "kv_cache_manager/optimizer/config/tier_config.h"
-#include "kv_cache_manager/optimizer/config/types.h"
-#include "kv_cache_manager/optimizer/eviction_policy/base.h"
+#include "src/master/optimizer/config/eviction_config.h"
+#include "src/master/optimizer/config/replay_instance_config.h"
+#include "src/master/optimizer/config/replay_instance_group_config.h"
+#include "src/master/optimizer/config/tier_config.h"
+#include "src/master/optimizer/config/types.h"
+#include "src/master/optimizer/eviction_policy/base.h"
 namespace kv_cache_manager {
 
 struct TieredPolicyGroup {

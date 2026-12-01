@@ -12,8 +12,8 @@
 #include <string>
 #include <string_view>
 
-#include "kv_cache_manager/common/cache/auto_vector.h"
-#include "kv_cache_manager/common/cache/sharded_cache.h"
+#include "src/master/common/cache/auto_vector.h"
+#include "src/master/common/cache/sharded_cache.h"
 
 namespace kv_cache_manager {
 namespace lru_cache {

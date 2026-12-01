@@ -2,9 +2,9 @@
 #include <string>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/simple/simple_kv_cache_backend.h"
 
 namespace kv_cache_manager {
 

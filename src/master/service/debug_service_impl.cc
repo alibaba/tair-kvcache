@@ -1,14 +1,14 @@
-#include "kv_cache_manager/service/debug_service_impl.h"
+#include "src/master/service/debug_service_impl.h"
 
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
-#include "kv_cache_manager/service/util/fault_injector.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/request_context.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/protocol/protobuf/debug_service.pb.h"
+#include "src/master/service/util/fault_injector.h"
+#include "src/master/service/util/manager_message_proto_util.h"
 
 // 这里的字段检测不包含任何基本数据类型，例如int32、int64、bool等
 #define CHECK_REQUIRED_FIELDS_VALIDATION_AND_RETURN(api_name, manager_req, single_field)                               \

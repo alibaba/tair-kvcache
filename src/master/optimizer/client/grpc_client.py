@@ -14,8 +14,8 @@ from urllib.parse import urlparse
 import grpc
 from google.protobuf.json_format import MessageToDict, ParseDict
 
-from kv_cache_manager.protocol.protobuf import optimizer_service_pb2 as pb2
-from kv_cache_manager.protocol.protobuf.optimizer_service_pb2_grpc import OptimizerServiceStub
+from src.master.protocol.protobuf import optimizer_service_pb2 as pb2
+from src.master.protocol.protobuf.optimizer_service_pb2_grpc import OptimizerServiceStub
 
 from .base import (
     OptimizerClientBase,

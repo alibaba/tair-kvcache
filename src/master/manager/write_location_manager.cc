@@ -1,7 +1,7 @@
-#include "kv_cache_manager/manager/write_location_manager.h"
+#include "src/master/manager/write_location_manager.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/timestamp_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/timestamp_util.h"
 namespace kv_cache_manager {
 
 namespace {

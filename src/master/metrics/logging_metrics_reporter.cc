@@ -1,8 +1,8 @@
-#include "kv_cache_manager/metrics/logging_metrics_reporter.h"
+#include "src/master/metrics/logging_metrics_reporter.h"
 
 #include <sstream>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

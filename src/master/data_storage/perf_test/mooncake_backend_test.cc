@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/mooncake_backend.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/mooncake_backend.h"
 
 using namespace kv_cache_manager;
 

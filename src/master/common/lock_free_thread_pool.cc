@@ -1,6 +1,6 @@
-#include "kv_cache_manager/common/lock_free_thread_pool.h"
+#include "src/master/common/lock_free_thread_pool.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

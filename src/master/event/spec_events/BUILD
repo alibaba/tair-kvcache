@@ -10,7 +10,7 @@ cc_library(
         "optimizer_query_hit_event.h",
     ],
     deps = [
-        "//kv_cache_manager/event:base_event",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/event:base_event",
+        "//src/master/meta:cache_location",
     ],
 )

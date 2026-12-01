@@ -1,9 +1,9 @@
-#include "kv_cache_manager/config/registry_storage_backend_factory.h"
+#include "src/master/config/registry_storage_backend_factory.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/registry_local_backend.h"
-#include "kv_cache_manager/config/registry_redis_backend.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/registry_local_backend.h"
+#include "src/master/config/registry_redis_backend.h"
 
 namespace kv_cache_manager {
 static const std::string REGISTRY_REDIS_BACKEND_TYPE_STR = "redis";

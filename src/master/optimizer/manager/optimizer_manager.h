@@ -2,18 +2,18 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/analysis/stats_collector.h"
-#include "kv_cache_manager/optimizer/analysis/tracker/hit_rate_tracker.h"
-#include "kv_cache_manager/optimizer/analysis/tracker/template_prefix_tracker.h"
-#include "kv_cache_manager/optimizer/config/insight_simulator_types.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config_loader.h"
-#include "kv_cache_manager/optimizer/eviction_policy/base.h"
-#include "kv_cache_manager/optimizer/index/radix_tree_index.h"
-#include "kv_cache_manager/optimizer/manager/eviction_manager.h"
-#include "kv_cache_manager/optimizer/manager/indexer_manager.h"
-#include "kv_cache_manager/optimizer/manager/optimizer_runner.h"
-#include "kv_cache_manager/optimizer/trace_loader/optimizer_schema_trace.h"
+#include "src/master/optimizer/analysis/stats_collector.h"
+#include "src/master/optimizer/analysis/tracker/hit_rate_tracker.h"
+#include "src/master/optimizer/analysis/tracker/template_prefix_tracker.h"
+#include "src/master/optimizer/config/insight_simulator_types.h"
+#include "src/master/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/config/optimizer_config_loader.h"
+#include "src/master/optimizer/eviction_policy/base.h"
+#include "src/master/optimizer/index/radix_tree_index.h"
+#include "src/master/optimizer/manager/eviction_manager.h"
+#include "src/master/optimizer/manager/indexer_manager.h"
+#include "src/master/optimizer/manager/optimizer_runner.h"
+#include "src/master/optimizer/trace_loader/optimizer_schema_trace.h"
 
 namespace kv_cache_manager {
 

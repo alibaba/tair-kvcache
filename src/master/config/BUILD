@@ -11,8 +11,8 @@ cc_library(
     ],
     deps = [
         ":coordination_backend",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:loop_thread",
+        "//src/master/common",
+        "//src/master/common:loop_thread",
     ],
 )
 
@@ -27,7 +27,7 @@ cc_library(
         "model_deployment.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
+        "//src/master/common",
     ],
 )
 
@@ -45,9 +45,9 @@ cc_library(
         "registry_storage_backend_factory.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:concurrent_hash_map",
-        "//kv_cache_manager/common:redis_client",
+        "//src/master/common",
+        "//src/master/common:concurrent_hash_map",
+        "//src/master/common:redis_client",
     ],
 )
 
@@ -85,11 +85,11 @@ cc_library(
     deps = [
         ":instance_info",
         ":registry_backend",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:concurrent_hash_map",
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/data_storage",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common",
+        "//src/master/common:concurrent_hash_map",
+        "//src/master/common:redis_client",
+        "//src/master/data_storage",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
@@ -109,9 +109,9 @@ cc_library(
         "coordination_redis_backend.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:client_pool",
-        "//kv_cache_manager/common:redis_client_ext",
-        "//kv_cache_manager/common:standard_uri",
+        "//src/master/common",
+        "//src/master/common:client_pool",
+        "//src/master/common:redis_client_ext",
+        "//src/master/common:standard_uri",
     ],
 )

@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/command_line.h"
+#include "src/master/service/command_line.h"
 
 #include <atomic>
 #include <chrono>
@@ -8,10 +8,10 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#include "kv_cache_manager/common/build_version.h"
-#include "kv_cache_manager/common/crash_handler.h"
-#include "kv_cache_manager/service/server.h"
-#include "kv_cache_manager/service/server_config.h"
+#include "src/master/common/build_version.h"
+#include "src/master/common/crash_handler.h"
+#include "src/master/service/server.h"
+#include "src/master/service/server_config.h"
 namespace kv_cache_manager {
 
 // A termination signal may arrive on a business worker or a network thread.

@@ -1,4 +1,4 @@
-#include "kv_cache_manager/optimizer/manager/optimizer_manager.h"
+#include "src/master/optimizer/manager/optimizer_manager.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,12 +7,12 @@
 #include <iostream>
 #include <stdexcept>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/optimizer/analysis/tracker/block_lifecycle_tracker.h"
-#include "kv_cache_manager/optimizer/config/tier_config.h"
-#include "kv_cache_manager/optimizer/eviction_policy/policy_factory.h"
-#include "kv_cache_manager/optimizer/trace_loader/trace_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/optimizer/analysis/tracker/block_lifecycle_tracker.h"
+#include "src/master/optimizer/config/tier_config.h"
+#include "src/master/optimizer/eviction_policy/policy_factory.h"
+#include "src/master/optimizer/trace_loader/trace_util.h"
 namespace kv_cache_manager {
 namespace {
 int64_t RequirePositiveInputLen(const char *api_name, int64_t input_len) {

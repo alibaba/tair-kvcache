@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
+#include "src/master/common/error_code.h"
+#include "src/master/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 

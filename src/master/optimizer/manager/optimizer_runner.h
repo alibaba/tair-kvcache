@@ -6,11 +6,11 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/analysis/stats_collector.h"
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
-#include "kv_cache_manager/optimizer/manager/eviction_manager.h"
-#include "kv_cache_manager/optimizer/manager/indexer_manager.h"
-#include "kv_cache_manager/optimizer/trace_loader/optimizer_schema_trace.h"
+#include "src/master/optimizer/analysis/stats_collector.h"
+#include "src/master/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/manager/eviction_manager.h"
+#include "src/master/optimizer/manager/indexer_manager.h"
+#include "src/master/optimizer/trace_loader/optimizer_schema_trace.h"
 
 namespace kv_cache_manager {
 class OptimizerRunner {

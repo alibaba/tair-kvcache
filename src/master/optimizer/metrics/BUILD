@@ -5,7 +5,7 @@ cc_library(
     srcs = ["mrc_window.cc"],
     hdrs = ["mrc_window.h"],
     deps = [
-        "//kv_cache_manager/optimizer/liteHit:hit_curve",
+        "//src/master/optimizer/liteHit:hit_curve",
     ],
 )
 
@@ -20,25 +20,16 @@ cc_library(
     srcs = ["optimizer_metrics_collector.cc"],
     hdrs = ["optimizer_metrics_collector.h"],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
 cc_library(
-    name = "optimizer_kmonitor_metrics_reporter",
-    srcs = ["optimizer_kmonitor_metrics_reporter.cc"],
-    hdrs = ["optimizer_kmonitor_metrics_reporter.h"],
-    deps = [
-        ":optimizer_metrics_collector",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/metrics:kmon_param",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
-        "@havenask//aios/kmonitor:kmonitor_client_cpp",
-    ],
+    name = "extension_api",
+    hdrs = ["optimizer_metrics_extension.h"],
+    deps = ["//src/master/metrics:metrics_registry"],
 )
 
 cc_library(
@@ -47,10 +38,11 @@ cc_library(
     hdrs = ["optimizer_metrics_reporter.h"],
     deps = [
         ":optimizer_metrics_collector",
-        ":optimizer_kmonitor_metrics_reporter",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
+        ":extension_api",
+        "//src/master/common",
+        "//src/master/common:common_util",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/optimizer/config:optimizer_registry_manager",
+        "//src/master/optimizer/manager:online_optimizer_manager",
     ],
 )

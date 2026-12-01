@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

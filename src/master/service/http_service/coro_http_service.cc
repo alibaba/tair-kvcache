@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/http_service/coro_http_service.h"
+#include "src/master/service/http_service/coro_http_service.h"
 
 #include <chrono>
 #include <memory>
@@ -7,8 +7,8 @@
 
 #include "async_simple/Promise.h"
 #include "async_simple/coro/FutureAwaiter.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
 namespace kv_cache_manager {

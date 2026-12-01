@@ -91,8 +91,8 @@ py_binary(
     data = [],
     visibility = ["//visibility:public"],
     deps = [
-        "//kv_cache_manager:grpcio-tools",
-        "//kv_cache_manager:setuptools",
+        "//src/master:grpcio-tools",
+        "//src/master:setuptools",
     ],
 )
 

@@ -6,7 +6,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "kv_cache_manager/manager/meta_searcher.h"
+#include "src/master/manager/meta_searcher.h"
 
 namespace kv_cache_manager {
 class RegistryManager;

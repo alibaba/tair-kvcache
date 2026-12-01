@@ -101,16 +101,16 @@ def _find_binary():
     candidates = [
         os.path.join(os.environ.get('TEST_SRCDIR', ''),
                      os.environ.get('TEST_WORKSPACE', ''),
-                     'kv_cache_manager/optimizer/online_optimizer_server_main'),
+                     'src/master/optimizer/online_optimizer_server_main'),
         # Runfiles path
-        'kv_cache_manager/optimizer/online_optimizer_server_main',
+        'src/master/optimizer/online_optimizer_server_main',
     ]
 
     # Also check relative to this test file for local dev
     test_dir = os.path.dirname(os.path.abspath(__file__))
     workspace_root = os.path.abspath(os.path.join(test_dir, '../../'))
     candidates.append(os.path.join(
-        workspace_root, 'bazel-bin/kv_cache_manager/optimizer/online_optimizer_server_main'))
+        workspace_root, 'bazel-bin/src/master/optimizer/online_optimizer_server_main'))
 
     for path in candidates:
         if os.path.isfile(path) and os.access(path, os.X_OK):
@@ -121,7 +121,7 @@ def _find_binary():
     if runfiles_dir:
         workspace = os.environ.get('TEST_WORKSPACE', '')
         path = os.path.join(runfiles_dir, workspace,
-                            'kv_cache_manager/optimizer/online_optimizer_server_main')
+                            'src/master/optimizer/online_optimizer_server_main')
         if os.path.isfile(path):
             return path
 

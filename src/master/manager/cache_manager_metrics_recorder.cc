@@ -1,17 +1,17 @@
-#include "kv_cache_manager/manager/cache_manager_metrics_recorder.h"
+#include "src/master/manager/cache_manager_metrics_recorder.h"
 
 #include <climits>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/write_location_manager.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/write_location_manager.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
 
 namespace kv_cache_manager {
 

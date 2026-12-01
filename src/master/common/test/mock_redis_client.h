@@ -2,7 +2,7 @@
 
 #include <gmock/gmock.h>
 
-#include "kv_cache_manager/common/redis_client.h"
+#include "src/master/common/redis_client.h"
 
 namespace kv_cache_manager {
 class MockRedisClient : public RedisClient {

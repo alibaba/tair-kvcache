@@ -1,8 +1,8 @@
 #include <limits>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/cache_config.h"
-#include "kv_cache_manager/config/migration_strategy.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/cache_config.h"
+#include "src/master/config/migration_strategy.h"
 
 using namespace kv_cache_manager;
 

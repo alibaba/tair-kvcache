@@ -3,8 +3,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/config/quota_config.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/config/quota_config.h"
 
 namespace kv_cache_manager {
 

@@ -341,7 +341,7 @@ def _run_instance_worker(task: dict) -> dict:
     start = time.time()
     try:
         _configure_bazel_run_output()
-        from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+        from src.master.optimizer.pybind import kvcm_py_optimizer
 
         kvcm_py_optimizer.LoggerBroker.InitLogger("", False)
         kvcm_py_optimizer.LoggerBroker.SetLogLevel(int(task["log_level"]))

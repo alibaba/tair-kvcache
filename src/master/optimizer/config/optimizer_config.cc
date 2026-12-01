@@ -1,6 +1,6 @@
-#include "kv_cache_manager/optimizer/config/optimizer_config.h"
+#include "src/master/optimizer/config/optimizer_config.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 bool OptTraceReplayConfig::FromRapidValue(const rapidjson::Value &rapid_value) {

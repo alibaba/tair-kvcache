@@ -4,8 +4,8 @@
 #include <string>
 #include <variant>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/optimizer/config/types.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/optimizer/config/types.h"
 namespace kv_cache_manager {
 struct LruParams : public Jsonizable {
     double sample_rate = 0.0;

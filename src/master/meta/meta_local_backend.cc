@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/meta_local_backend.h"
+#include "src/master/meta/meta_local_backend.h"
 
 #include <algorithm>
 #include <climits>
@@ -8,11 +8,11 @@
 #include <unordered_set>
 #include <utility>
 
-#include "kv_cache_manager/common/cache/lru_cache.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
+#include "src/master/common/cache/lru_cache.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 

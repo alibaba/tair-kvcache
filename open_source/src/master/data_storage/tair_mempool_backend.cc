@@ -1,10 +1,10 @@
-#include "stub_source/kv_cache_manager/data_storage/tair_mempool_backend.h"
+#include "src/master/data_storage/tair_mempool_backend.h"
 
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 namespace kv_cache_manager {
 
 TairMempoolDataStorageItem TairMempoolDataStorageItem::FromUri(const DataStorageUri &storage_uri) {

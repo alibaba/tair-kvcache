@@ -14,9 +14,9 @@
 #include <mutex>
 #include <string>
 
-#include "kv_cache_manager/common/cache/advanced_cache.h"
-#include "kv_cache_manager/common/cache/port_posix.h"
-#include "kv_cache_manager/common/hash/hash.h"
+#include "src/master/common/cache/advanced_cache.h"
+#include "src/master/common/cache/port_posix.h"
+#include "src/master/common/hash/hash.h"
 
 namespace kv_cache_manager {
 

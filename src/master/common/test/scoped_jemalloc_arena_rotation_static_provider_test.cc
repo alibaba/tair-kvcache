@@ -3,7 +3,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/common/scoped_jemalloc_arena_rotation.h"
+#include "src/master/common/scoped_jemalloc_arena_rotation.h"
 
 #if defined(ADDRESS_SANITIZER)
 TEST(ArenaRotationStaticProviderTest, KeepsMallocDefinedByExecutable) {

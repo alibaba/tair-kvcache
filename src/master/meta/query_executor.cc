@@ -1,11 +1,11 @@
-#include "kv_cache_manager/meta/query_executor.h"
+#include "src/master/meta/query_executor.h"
 
 #include <algorithm>
 #include <atomic>
 #include <exception>
 #include <memory>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

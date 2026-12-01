@@ -2,9 +2,9 @@
 #include <optional>
 #include <string>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/service/util/access_log_writer.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/service/util/access_log_writer.h"
 #include "rapidjson/document.h"
 
 namespace kv_cache_manager {

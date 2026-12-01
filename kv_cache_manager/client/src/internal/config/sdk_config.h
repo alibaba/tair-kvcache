@@ -3,8 +3,8 @@
 #include <unordered_map>
 
 #include "common.h"
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 class SdkTimeoutConfig : public Jsonizable {

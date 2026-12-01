@@ -13,8 +13,8 @@ cc_library(
         "template_prefix_tracker.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/optimizer/analysis",
-        "//kv_cache_manager/optimizer/config",
+        "//src/master/common:logger",
+        "//src/master/optimizer/analysis",
+        "//src/master/optimizer/config",
     ],
 )

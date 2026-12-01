@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "kv_cache_manager/manager/cache_location_view.h"
+#include "src/master/manager/cache_location_view.h"
 
 namespace kv_cache_manager {
 

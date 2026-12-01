@@ -1,8 +1,8 @@
-#include "kv_cache_manager/config/registry_redis_backend.h"
+#include "src/master/config/registry_redis_backend.h"
 
 #include <cassert>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

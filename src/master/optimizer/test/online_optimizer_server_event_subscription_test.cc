@@ -9,12 +9,12 @@
 #include <thread>
 #include <unistd.h>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/event_manager.h"
-#include "kv_cache_manager/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
-#include "kv_cache_manager/optimizer/service/online_optimizer_server.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.grpc.pb.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/event_manager.h"
+#include "src/master/optimizer/service/event_subscriber/kvcm_event_subscriber.h"
+#include "src/master/optimizer/service/online_optimizer_server.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/optimizer_service.grpc.pb.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 namespace kv_cache_manager {

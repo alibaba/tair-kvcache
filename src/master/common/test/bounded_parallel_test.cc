@@ -11,8 +11,8 @@
 #include <stdexcept>
 #include <thread>
 
-#include "kv_cache_manager/common/bounded_parallel.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/bounded_parallel.h"
+#include "src/master/common/unittest.h"
 #include "stub.h"
 
 namespace kv_cache_manager {

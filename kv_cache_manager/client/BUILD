@@ -70,8 +70,8 @@ cc_library(
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/sdk",
         "//kv_cache_manager/client/src/internal/stub:grpc_stub",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:string_util",
+        "//src/master/common:env_util",
+        "//src/master/common:string_util",
     ],
     alwayslink = True,
 )

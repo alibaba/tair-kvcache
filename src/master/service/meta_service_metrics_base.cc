@@ -1,14 +1,14 @@
-#include "kv_cache_manager/service/meta_service_metrics_base.h"
+#include "src/master/service/meta_service_metrics_base.h"
 
 #include <array>
 #include <cstdint>
 #include <utility>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/service/util/common.h"
+#include "src/master/common/request_context.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/service/util/common.h"
 
 #ifndef KVCM_DEFINE_METRICS_COLLECTOR_MAP_METHOD_
 #define KVCM_DEFINE_METRICS_COLLECTOR_MAP_METHOD_(name)                                                                \

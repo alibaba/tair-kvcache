@@ -3,9 +3,9 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/event/optimizer_stream/subscription_event_sink.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/common/unittest.h"
+#include "src/master/event/optimizer_stream/subscription_event_sink.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 
 using namespace ::testing;
 

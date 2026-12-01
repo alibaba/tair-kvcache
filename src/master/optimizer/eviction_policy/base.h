@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/config/types.h"
+#include "src/master/optimizer/config/types.h"
 namespace kv_cache_manager {
 
 class EvictionPolicy {

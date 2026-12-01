@@ -1,11 +1,11 @@
-#include "kv_cache_manager/common/redis_client_ext.h"
+#include "src/master/common/redis_client_ext.h"
 
 #include <hiredis.h>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

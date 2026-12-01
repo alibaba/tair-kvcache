@@ -1,13 +1,13 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/metrics/logging_metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/metrics/logging_metrics_reporter.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
 
 using namespace kv_cache_manager;

@@ -2,10 +2,10 @@
 
 #include <gtest/gtest.h>
 
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_cache_base_backend.h"
-#include "kv_cache_manager/meta/meta_storage_backend.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_cache_base_backend.h"
+#include "src/master/meta/meta_storage_backend.h"
 
 namespace kv_cache_manager {
 // Inspect the shared typed sampler in tests that only assert key selection.

@@ -1,10 +1,10 @@
-#include "kv_cache_manager/optimizer/analysis/tracker/hit_rate_tracker.h"
+#include "src/master/optimizer/analysis/tracker/hit_rate_tracker.h"
 
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 namespace {

@@ -3,9 +3,9 @@
 #include <set>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/revisit_interval_histogram.h"
+#include "src/master/common/unittest.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/revisit_interval_histogram.h"
 
 using namespace kv_cache_manager;
 

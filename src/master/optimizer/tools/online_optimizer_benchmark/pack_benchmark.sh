@@ -6,7 +6,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+PROJECT_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 TRACE_DATA_DIR="${1:-}"
 
@@ -15,8 +15,8 @@ BIN_DIR="${PACK_DIR}/bin"
 
 rm -rf "${PACK_DIR}"
 mkdir -p "${BIN_DIR}/benchmark"
-mkdir -p "${BIN_DIR}/kv_cache_manager/optimizer/client"
-mkdir -p "${BIN_DIR}/kv_cache_manager/protocol/protobuf"
+mkdir -p "${BIN_DIR}/src/master/optimizer/client"
+mkdir -p "${BIN_DIR}/src/master/protocol/protobuf"
 
 # Copy benchmark Python sources
 cp "${SCRIPT_DIR}/__init__.py" "${BIN_DIR}/benchmark/"
@@ -26,15 +26,16 @@ cp -r "${SCRIPT_DIR}/runners" "${BIN_DIR}/benchmark/"
 cp -r "${SCRIPT_DIR}/workload" "${BIN_DIR}/benchmark/"
 
 # Copy Online Optimizer Python client SDK (gRPC + HTTP) and proto definition.
-cp "${PROJECT_ROOT}/kv_cache_manager/__init__.py" "${BIN_DIR}/kv_cache_manager/"
-cp "${PROJECT_ROOT}/kv_cache_manager/optimizer/__init__.py" "${BIN_DIR}/kv_cache_manager/optimizer/"
-cp "${PROJECT_ROOT}/kv_cache_manager/optimizer/client/__init__.py" "${BIN_DIR}/kv_cache_manager/optimizer/client/"
-cp "${PROJECT_ROOT}/kv_cache_manager/optimizer/client/base.py" "${BIN_DIR}/kv_cache_manager/optimizer/client/"
-cp "${PROJECT_ROOT}/kv_cache_manager/optimizer/client/grpc_client.py" "${BIN_DIR}/kv_cache_manager/optimizer/client/"
-cp "${PROJECT_ROOT}/kv_cache_manager/optimizer/client/http_client.py" "${BIN_DIR}/kv_cache_manager/optimizer/client/"
-cp "${PROJECT_ROOT}/kv_cache_manager/protocol/__init__.py" "${BIN_DIR}/kv_cache_manager/protocol/"
-cp "${PROJECT_ROOT}/kv_cache_manager/protocol/protobuf/__init__.py" "${BIN_DIR}/kv_cache_manager/protocol/protobuf/"
-cp "${PROJECT_ROOT}/kv_cache_manager/protocol/protobuf/optimizer_service.proto" "${BIN_DIR}/kv_cache_manager/protocol/protobuf/"
+cp "${PROJECT_ROOT}/src/__init__.py" "${BIN_DIR}/src/"
+cp "${PROJECT_ROOT}/src/master/__init__.py" "${BIN_DIR}/src/master/"
+cp "${PROJECT_ROOT}/src/master/optimizer/__init__.py" "${BIN_DIR}/src/master/optimizer/"
+cp "${PROJECT_ROOT}/src/master/optimizer/client/__init__.py" "${BIN_DIR}/src/master/optimizer/client/"
+cp "${PROJECT_ROOT}/src/master/optimizer/client/base.py" "${BIN_DIR}/src/master/optimizer/client/"
+cp "${PROJECT_ROOT}/src/master/optimizer/client/grpc_client.py" "${BIN_DIR}/src/master/optimizer/client/"
+cp "${PROJECT_ROOT}/src/master/optimizer/client/http_client.py" "${BIN_DIR}/src/master/optimizer/client/"
+cp "${PROJECT_ROOT}/src/master/protocol/__init__.py" "${BIN_DIR}/src/master/protocol/"
+cp "${PROJECT_ROOT}/src/master/protocol/protobuf/__init__.py" "${BIN_DIR}/src/master/protocol/protobuf/"
+cp "${PROJECT_ROOT}/src/master/protocol/protobuf/optimizer_service.proto" "${BIN_DIR}/src/master/protocol/protobuf/"
 
 # Copy start script
 cp "${SCRIPT_DIR}/start_benchmark.sh" "${BIN_DIR}/start_benchmark.sh"

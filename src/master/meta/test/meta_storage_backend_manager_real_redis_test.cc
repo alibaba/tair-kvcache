@@ -5,17 +5,17 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/test/redis_test_environment.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_storage_backend_manager.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/test/redis_test_environment.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_storage_backend_manager.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

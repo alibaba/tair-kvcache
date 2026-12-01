@@ -15,7 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+from src.master.optimizer.pybind import kvcm_py_optimizer
 
 from utils.optimizer_runner import init_kvcm_logger
 from plot.radix_tree_plot import RadixTreeVisualizer

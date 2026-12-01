@@ -3,8 +3,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/liteHit/facts_query.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/liteHit/facts_query.h"
 
 // Post-hoc capacity query over a LiteHit facts CSV.
 //

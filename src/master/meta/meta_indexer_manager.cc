@@ -1,15 +1,15 @@
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_indexer_manager.h"
 
 #include <algorithm>
 #include <exception>
 #include <mutex>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/query_executor.h"
-#include "kv_cache_manager/metrics/revisit_interval_histogram.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/query_executor.h"
+#include "src/master/metrics/revisit_interval_histogram.h"
 
 namespace kv_cache_manager {
 

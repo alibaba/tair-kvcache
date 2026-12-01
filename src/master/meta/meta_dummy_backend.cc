@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/meta_dummy_backend.h"
+#include "src/master/meta/meta_dummy_backend.h"
 
 #include <cinttypes>
 #include <cstddef>
@@ -12,13 +12,13 @@
 #include <system_error>
 #include <vector>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
 
 namespace kv_cache_manager {
 

@@ -1,9 +1,9 @@
 #include <gtest/gtest.h>
 #include <memory>
 
-#include "kv_cache_manager/common/redis_client_ext.h"
-#include "kv_cache_manager/common/test/redis_test_environment.h"
-#include "kv_cache_manager/config/test/coordination_backend_test_base.h"
+#include "src/master/common/redis_client_ext.h"
+#include "src/master/common/test/redis_test_environment.h"
+#include "src/master/config/test/coordination_backend_test_base.h"
 
 namespace kv_cache_manager {
 

@@ -1,10 +1,10 @@
-#include "kv_cache_manager/optimizer/metrics/mrc_window.h"
+#include "src/master/optimizer/metrics/mrc_window.h"
 
 #include <array>
 #include <iterator>
 #include <limits>
 
-#include "kv_cache_manager/optimizer/liteHit/hit_curve.h"
+#include "src/master/optimizer/liteHit/hit_curve.h"
 
 namespace kv_cache_manager {
 

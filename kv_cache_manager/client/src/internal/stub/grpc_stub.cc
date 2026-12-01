@@ -9,9 +9,9 @@
 #include <utility>
 
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/service/util/manager_message_proto_util.h"
 
 #define CAT(a, b) CAT_IMPL(a, b)
 #define CAT_IMPL(a, b) a##b

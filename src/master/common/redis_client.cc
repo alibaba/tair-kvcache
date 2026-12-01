@@ -1,4 +1,4 @@
-#include "kv_cache_manager/common/redis_client.h"
+#include "src/master/common/redis_client.h"
 
 #include <cassert>
 #include <chrono>
@@ -6,8 +6,8 @@
 #include <mutex>
 #include <unordered_set>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/logger.h"
 #include "unistd.h"
 
 namespace kv_cache_manager {

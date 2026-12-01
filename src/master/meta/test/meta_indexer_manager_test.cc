@@ -6,16 +6,16 @@
 #include <mutex>
 #include <thread>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/meta_storage_backend.h"
-#include "kv_cache_manager/meta/query_executor.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_storage_backend.h"
+#include "src/master/meta/query_executor.h"
+#include "src/master/metrics/metrics_registry.h"
 namespace kv_cache_manager {
 
 namespace {

@@ -8,8 +8,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -21,8 +21,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -34,8 +34,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -47,8 +47,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -60,8 +60,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -73,8 +73,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -84,7 +84,7 @@ cc_test(
         "snapshot_uri_utils_test.cc",
     ],
     deps = [
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
+        "//src/master/data_storage:snapshot_uri_utils",
         "@com_google_googletest//:gtest_main",
     ],
 )

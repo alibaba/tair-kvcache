@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 
-#include "kv_cache_manager/config/test/coordination_backend_test_base.h"
+#include "src/master/config/test/coordination_backend_test_base.h"
 
 namespace kv_cache_manager {
 

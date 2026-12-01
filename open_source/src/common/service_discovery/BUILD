@@ -9,8 +9,8 @@ cc_library(
         "vipserver_service_discovery.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:service_discovery",
+        "@//src/master/common:logger",
+        "@//src/master/common:service_discovery",
     ],
 )
 
@@ -23,7 +23,7 @@ cc_library(
         "spectrum_service_discovery.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:service_discovery",
+        "@//src/master/common:logger",
+        "@//src/master/common:service_discovery",
     ],
 )

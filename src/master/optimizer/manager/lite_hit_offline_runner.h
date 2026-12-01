@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kv_cache_manager/optimizer/config/optimizer_lite_hit_config.h"
+#include "src/master/optimizer/config/optimizer_lite_hit_config.h"
 
 namespace kv_cache_manager {
 

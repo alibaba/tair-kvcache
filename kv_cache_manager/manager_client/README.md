@@ -18,7 +18,7 @@ Python 3.9 or newer is required.
 From the repository root:
 
 ```bash
-bazelisk build //kv_cache_manager/manager_client:kv_cache_manager_manager_client_wheel.dist
+bazelisk build //src/master/kv_cache_manager/manager_client:kv_cache_manager_manager_client_wheel.dist
 ```
 
 ## Usage

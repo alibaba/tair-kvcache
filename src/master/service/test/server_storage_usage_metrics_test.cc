@@ -6,14 +6,14 @@
 #include <string>
 #include <thread>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_reporter.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/service/server.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_reporter.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/service/server.h"
 
 using namespace kv_cache_manager;
 

@@ -1,10 +1,10 @@
-#include "kv_cache_manager/metrics/node_status_metrics.h"
+#include "src/master/metrics/node_status_metrics.h"
 
 #include <array>
 #include <utility>
 
-#include "kv_cache_manager/config/leader_elector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

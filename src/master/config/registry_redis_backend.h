@@ -3,8 +3,8 @@
 #include <mutex>
 #include <string>
 
-#include "kv_cache_manager/common/redis_client.h"
-#include "kv_cache_manager/config/registry_storage_backend.h"
+#include "src/master/common/redis_client.h"
+#include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
 

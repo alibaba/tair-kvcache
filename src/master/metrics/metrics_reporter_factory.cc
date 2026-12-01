@@ -1,14 +1,14 @@
-#include "kv_cache_manager/metrics/metrics_reporter_factory.h"
+#include "src/master/metrics/metrics_reporter_factory.h"
 
 #include <memory>
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/dummy_metrics_reporter.h"
-#include "kv_cache_manager/metrics/kmonitor_metrics_reporter.h"
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
-#include "kv_cache_manager/metrics/logging_metrics_reporter.h"
+#include "src/master/common/logger.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/dummy_metrics_reporter.h"
+#include "src/master/metrics/metrics_extension.h"
+#include "src/master/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/logging_metrics_reporter.h"
 
 namespace kv_cache_manager {
 
@@ -18,7 +18,7 @@ enum class MetricsReporterType {
     kDummy,
     kLocal,
     kLogging,
-    kKmonitor,
+    kExtension,
     kUnsupported,
 };
 
@@ -32,8 +32,8 @@ MetricsReporterType ParseMetricsReporterType(const std::string &type) {
     if (type == "dummy") {
         return MetricsReporterType::kDummy;
     }
-    if (type == "kmonitor") {
-        return MetricsReporterType::kKmonitor;
+    if (type == ExtensionReporterName()) {
+        return MetricsReporterType::kExtension;
     }
     return MetricsReporterType::kUnsupported;
 }
@@ -44,7 +44,15 @@ bool MetricsReporterFactory::IsSupportedType(const std::string &type) {
     return ParseMetricsReporterType(type) != MetricsReporterType::kUnsupported;
 }
 
-const char *MetricsReporterFactory::SupportedTypes() { return "dummy, local, logging, kmonitor"; }
+const char *MetricsReporterFactory::SupportedTypes() {
+    static const std::string types = std::string("dummy, local, logging") +
+        (*ExtensionReporterName() ? std::string(", ") + ExtensionReporterName() : "");
+    return types.c_str();
+}
+
+bool MetricsReporterFactory::IsExtensionType(const std::string &type) {
+    return !type.empty() && type == ExtensionReporterName();
+}
 
 bool MetricsReporterFactory::Init(std::shared_ptr<CacheManager> cache_manager,
                                   std::shared_ptr<MetricsRegistry> metrics_registry) {
@@ -63,8 +71,8 @@ std::shared_ptr<MetricsReporter> MetricsReporterFactory::Create(const std::strin
     }
 
     KVCM_LOG_INFO("creating metrics reporter with type: %s", type.empty() ? "local (default)" : type.c_str());
-    if (reporter_type == MetricsReporterType::kKmonitor) {
-        auto reporter = std::make_shared<KmonitorMetricsReporter>();
+    if (reporter_type == MetricsReporterType::kExtension) {
+        auto reporter = CreateExtensionReporter();
         reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
         return reporter;
     } else if (reporter_type == MetricsReporterType::kLocal) {

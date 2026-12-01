@@ -4,8 +4,8 @@ cc_test(
     name = "SimpleKVCacheChargeTest",
     srcs = ["simple_kv_cache_charge_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
+        "//src/master/common:unittest",
+        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -16,9 +16,9 @@ cc_binary(
     copts = ["-fno-access-control"],
     linkopts = ["-rdynamic"],
     deps = [
-        "//kv_cache_manager/meta:meta_local_backend",
-        "//kv_cache_manager/meta:meta_storage_backend_manager",
-        "//kv_cache_manager/meta:utils",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+        "//src/master/meta:utils",
     ],
 )
 
@@ -37,8 +37,8 @@ cc_test(
     name = "query_executor_test",
     srcs = ["query_executor_test.cc"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:query_executor",
+        "//src/master/common:unittest",
+        "//src/master/meta:query_executor",
     ],
 )
 
@@ -52,7 +52,7 @@ cc_library(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/meta",
+        "//src/master/meta",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -66,9 +66,9 @@ cc_test(
     data = [],
     deps = [
         ":meta_indexer_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/metrics:metrics_collector",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common:unittest",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -79,8 +79,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/common:unittest",
+        "//src/master/meta:cache_location",
     ],
 )
 
@@ -92,9 +92,9 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta",
-        "//kv_cache_manager/metrics:metrics_registry",
+        "//src/master/common:unittest",
+        "//src/master/meta",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 
@@ -108,10 +108,10 @@ cc_library(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/meta:common",
-        "//kv_cache_manager/meta:meta_cache_base_backend",
-        "//kv_cache_manager/meta:meta_redis_backend",
-        "//kv_cache_manager/meta:meta_storage_backend",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_cache_base_backend",
+        "//src/master/meta:meta_redis_backend",
+        "//src/master/meta:meta_storage_backend",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -125,8 +125,8 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:meta_dummy_backend",
+        "//src/master/common:unittest",
+        "//src/master/meta:meta_dummy_backend",
     ],
 )
 
@@ -139,8 +139,8 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:meta_local_backend",
+        "//src/master/common:unittest",
+        "//src/master/meta:meta_local_backend",
     ],
 )
 
@@ -153,9 +153,9 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_client_testlib",
-        "//kv_cache_manager/meta:meta_redis_backend",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_client_testlib",
+        "//src/master/meta:meta_redis_backend",
     ],
 )
 
@@ -171,9 +171,9 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/meta:meta_redis_backend",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/meta:meta_redis_backend",
     ],
 )
 
@@ -190,8 +190,8 @@ cc_test(
     ],
     deps = [
         ":meta_indexer_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_test_environment",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_test_environment",
     ],
 )
 
@@ -203,17 +203,17 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
+        "//src/master/meta/simple:simple_kv_cache_backend",
         ":meta_storage_backend_testlib",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/meta:common",
-        "//kv_cache_manager/meta:meta_dummy_backend",
-        "//kv_cache_manager/meta:meta_local_backend",
-        "//kv_cache_manager/meta:meta_redis_backend",
-        "//kv_cache_manager/meta:meta_storage_backend",
-        "//kv_cache_manager/meta:meta_storage_backend_manager",
-        "//kv_cache_manager/meta:types",
+        "//src/master/common:unittest",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_dummy_backend",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_redis_backend",
+        "//src/master/meta:meta_storage_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+        "//src/master/meta:types",
     ],
 )
 
@@ -225,8 +225,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta:mpsc_write_queue",
+        "//src/master/common:unittest",
+        "//src/master/meta:mpsc_write_queue",
     ],
 )
 
@@ -239,11 +239,11 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_client_testlib",
-        "//kv_cache_manager/meta:meta_async_redis_backend",
-        "//kv_cache_manager/meta:utils",
+        "//src/master/common:env_util",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_client_testlib",
+        "//src/master/meta:meta_async_redis_backend",
+        "//src/master/meta:utils",
         "@cpp_stub",
     ],
 )
@@ -257,12 +257,12 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/meta:meta_async_redis_backend",
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/meta:meta_redis_backend",
+        "//src/master/common:redis_client",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/meta:meta_async_redis_backend",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_redis_backend",
     ],
 )
 
@@ -278,13 +278,13 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/common/test:redis_test_environment",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/meta:common",
-        "//kv_cache_manager/meta:meta_indexer",
-        "//kv_cache_manager/meta:meta_storage_backend",
-        "//kv_cache_manager/meta:meta_storage_backend_manager",
-        "//kv_cache_manager/meta:types",
+        "//src/master/common:unittest",
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_storage_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+        "//src/master/meta:types",
     ],
 )

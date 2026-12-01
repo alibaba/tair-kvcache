@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/service_discovery.h"
+#include "src/master/common/service_discovery.h"
 
 namespace kv_cache_manager {
 

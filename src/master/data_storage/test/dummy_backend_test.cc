@@ -5,9 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/dummy_backend.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/dummy_backend.h"
+#include "src/master/metrics/metrics_registry.h"
 
 using namespace kv_cache_manager;
 

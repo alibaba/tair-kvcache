@@ -9,11 +9,11 @@ cc_library(
         "radix_tree_index.h",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/eviction_policy",
-        "//kv_cache_manager/meta:cache_location",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/trace_loader",
-        "//kv_cache_manager/optimizer/analysis",
+        "//src/master/optimizer/eviction_policy",
+        "//src/master/meta:cache_location",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/trace_loader",
+        "//src/master/optimizer/analysis",
     ],
 )
 
@@ -27,8 +27,8 @@ cc_library(
         "online/lru_cache_indexer.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common/cache",
+        "//src/master/common:logger",
+        "//src/master/common/cache",
     ],
 )
 
@@ -42,7 +42,7 @@ cc_library(
     ],
     deps = [
         ":cache_indexer",
-        "//kv_cache_manager/common:timestamp_util",
+        "//src/master/common:timestamp_util",
     ],
 )
 
@@ -57,7 +57,7 @@ cc_library(
     deps = [
         ":cache_indexer",
         ":ttl_cache_indexer_wrapper",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:logger",
+        "//src/master/common:env_util",
+        "//src/master/common:logger",
     ],
 )

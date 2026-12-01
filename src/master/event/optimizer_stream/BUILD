@@ -17,8 +17,8 @@ cc_library(
     ],
     deps = [
         ":event_sink",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/event:event_publishers_config",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common:logger",
+        "//src/master/event:event_publishers_config",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )

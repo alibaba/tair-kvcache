@@ -16,12 +16,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/data_storage/data_storage_backend.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
-#include "kv_cache_manager/data_storage/event_report_backend.h"
-#include "kv_cache_manager/manager/meta_searcher.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/error_code.h"
+#include "src/master/data_storage/data_storage_backend.h"
+#include "src/master/data_storage/data_storage_uri.h"
+#include "src/master/data_storage/event_report_backend.h"
+#include "src/master/manager/meta_searcher.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

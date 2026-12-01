@@ -12,7 +12,7 @@ cc_library(
         "trace_util.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/meta:cache_location",
+        "//src/master/common",
+        "//src/master/meta:cache_location",
     ],
 )

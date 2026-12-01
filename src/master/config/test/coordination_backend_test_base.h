@@ -8,10 +8,10 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/coordination_backend.h"
-#include "kv_cache_manager/config/coordination_backend_factory.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/coordination_backend.h"
+#include "src/master/config/coordination_backend_factory.h"
 
 namespace kv_cache_manager {
 class CoordinationBackendTest;

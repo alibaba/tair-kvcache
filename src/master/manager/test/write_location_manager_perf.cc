@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <thread>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/manager/write_location_manager.h"
+#include "src/master/common/unittest.h"
+#include "src/master/manager/write_location_manager.h"
 
 namespace kv_cache_manager {
 

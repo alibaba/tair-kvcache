@@ -3,8 +3,8 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/trace_loader/standard_trace_loader.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/trace_loader/standard_trace_loader.h"
 
 using namespace kv_cache_manager;
 

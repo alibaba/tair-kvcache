@@ -1,12 +1,12 @@
-#include "kv_cache_manager/meta/meta_storage_backend_factory.h"
+#include "src/master/meta/meta_storage_backend_factory.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/meta_async_redis_backend.h"
-#include "kv_cache_manager/meta/meta_dummy_backend.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/meta_redis_backend.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_async_redis_backend.h"
+#include "src/master/meta/meta_dummy_backend.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_redis_backend.h"
 
 namespace kv_cache_manager {
 

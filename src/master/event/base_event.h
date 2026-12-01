@@ -6,8 +6,8 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/common/string_util.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/common/string_util.h"
 
 namespace kv_cache_manager {
 class BaseEvent : public Jsonizable {

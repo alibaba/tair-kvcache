@@ -9,12 +9,12 @@
 #include <string>
 #include <string_view>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.pb.h"
-#include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
-#include "kv_cache_manager/protocol/protobuf/kv_meta_service.pb.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/common/unittest.h"
+#include "src/master/protocol/protobuf/admin_service.pb.h"
+#include "src/master/protocol/protobuf/debug_service.pb.h"
+#include "src/master/protocol/protobuf/kv_meta_service.pb.h"
+#include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 #include "service/util/fast_proto_json_codec.h"
 
 namespace kv_cache_manager {

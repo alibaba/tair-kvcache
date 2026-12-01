@@ -1,6 +1,6 @@
-#include "stub_source/kv_cache_manager/client/src/internal/sdk/tair_mempool_sdk.h"
+#include "src/client/internal_sdk/src/internal/sdk/tair_mempool_sdk.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 namespace kv_cache_manager {
 TairMempoolRemoteItem TairMempoolRemoteItem::FromUri(const DataStorageUri &storage_uri) {
     TairMempoolRemoteItem item;

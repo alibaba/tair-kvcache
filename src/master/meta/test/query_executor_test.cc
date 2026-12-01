@@ -8,8 +8,8 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/meta/query_executor.h"
+#include "src/master/common/unittest.h"
+#include "src/master/meta/query_executor.h"
 
 namespace kv_cache_manager {
 namespace {

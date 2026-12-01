@@ -1,15 +1,15 @@
-#include "kv_cache_manager/metrics/redis_health_metrics.h"
+#include "src/master/metrics/redis_health_metrics.h"
 
 #include <hiredis.h>
 #include <shared_mutex>
 #include <utility>
 
-#include "kv_cache_manager/common/standard_uri.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

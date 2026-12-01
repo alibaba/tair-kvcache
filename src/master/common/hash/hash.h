@@ -22,7 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "kv_cache_manager/common/hash/xxph3.h"
+#include "src/master/common/hash/xxph3.h"
 
 namespace kv_cache_manager {
 

@@ -2,9 +2,9 @@
 
 #include <set>
 
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/metrics_reporter.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_reporter.h"
 
 namespace kv_cache_manager {
 
@@ -27,7 +27,7 @@ protected:
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 
-    // Reused by KMonitor so both outputs share one capacity eligibility sample per interval,
+    // Reused by extension reporters so both outputs share one capacity eligibility sample per interval,
     // including when demotion has already removed the storage manager.
     bool report_storage_usage_ = true;
 

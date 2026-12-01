@@ -3,9 +3,9 @@
 #include <sstream>
 #include <string>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/optimizer/config/optimizer_lite_hit_config.h"
-#include "kv_cache_manager/optimizer/manager/lite_hit_offline_runner.h"
+#include "src/master/common/logger.h"
+#include "src/master/optimizer/config/optimizer_lite_hit_config.h"
+#include "src/master/optimizer/manager/lite_hit_offline_runner.h"
 
 int main(int argc, char *argv[]) {
     kv_cache_manager::LoggerBroker::InitLogger("", false);

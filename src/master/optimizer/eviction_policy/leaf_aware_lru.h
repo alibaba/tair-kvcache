@@ -2,10 +2,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "kv_cache_manager/optimizer/config/eviction_config.h"
-#include "kv_cache_manager/optimizer/config/types.h"
-#include "kv_cache_manager/optimizer/eviction_policy/base.h"
-#include "kv_cache_manager/optimizer/eviction_policy/common_structure.h"
+#include "src/master/optimizer/config/eviction_config.h"
+#include "src/master/optimizer/config/types.h"
+#include "src/master/optimizer/eviction_policy/base.h"
+#include "src/master/optimizer/eviction_policy/common_structure.h"
 namespace kv_cache_manager {
 
 class LeafAwareLruEvictionPolicy : public EvictionPolicy {

@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

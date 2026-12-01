@@ -1,9 +1,9 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/config/types.h"
-#include "kv_cache_manager/optimizer/eviction_policy/ttl.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/config/types.h"
+#include "src/master/optimizer/eviction_policy/ttl.h"
 
 using namespace kv_cache_manager;
 

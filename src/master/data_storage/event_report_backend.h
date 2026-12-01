@@ -13,10 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/data_storage/data_storage_backend.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/data_storage/data_storage_backend.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

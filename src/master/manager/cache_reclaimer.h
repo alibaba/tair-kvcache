@@ -20,11 +20,11 @@
 #include <tuple>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/manager/schedule_plan_executor.h"
-#include "kv_cache_manager/meta/types.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/error_code.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/manager/schedule_plan_executor.h"
+#include "src/master/meta/types.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

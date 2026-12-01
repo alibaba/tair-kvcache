@@ -1,11 +1,11 @@
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/cache_config.h"
-#include "kv_cache_manager/config/cache_reclaim_strategy.h"
-#include "kv_cache_manager/config/instance_group.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.pb.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/cache_config.h"
+#include "src/master/config/cache_reclaim_strategy.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/protocol/protobuf/admin_service.pb.h"
+#include "src/master/service/util/manager_message_proto_util.h"
+#include "src/master/service/util/proto_message_json_util.h"
 
 namespace kv_cache_manager {
 

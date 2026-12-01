@@ -5,10 +5,10 @@ cc_library(
     srcs = ["simple_kv_cache_item.cc"],
     hdrs = ["simple_kv_cache_item.h"],
     deps = [
-        "//kv_cache_manager/common:lru_cache",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
-        "//kv_cache_manager/meta:types",
+        "//src/master/common:lru_cache",
+        "//src/master/common:standard_uri",
+        "//src/master/data_storage:snapshot_uri_utils",
+        "//src/master/meta:types",
     ],
 )
 
@@ -18,10 +18,10 @@ cc_library(
     hdrs = ["simple_kv_cache_backend.h"],
     deps = [
         ":simple_kv_cache_item",
-        "//kv_cache_manager/common:lru_cache",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/meta:common",
-        "//kv_cache_manager/meta:meta_cache_base_backend",
+        "//src/master/common:lru_cache",
+        "//src/master/common:standard_uri",
+        "//src/master/config",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_cache_base_backend",
     ],
 )

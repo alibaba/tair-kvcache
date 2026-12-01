@@ -1,15 +1,15 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/config/eviction_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_config.h"
-#include "kv_cache_manager/optimizer/config/replay_instance_group_config.h"
-#include "kv_cache_manager/optimizer/config/tier_config.h"
-#include "kv_cache_manager/optimizer/config/types.h"
-#include "kv_cache_manager/optimizer/eviction_policy/lru.h"
-#include "kv_cache_manager/optimizer/eviction_policy/ttl.h"
-#include "kv_cache_manager/optimizer/manager/eviction_manager.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/config/eviction_config.h"
+#include "src/master/optimizer/config/replay_instance_config.h"
+#include "src/master/optimizer/config/replay_instance_group_config.h"
+#include "src/master/optimizer/config/tier_config.h"
+#include "src/master/optimizer/config/types.h"
+#include "src/master/optimizer/eviction_policy/lru.h"
+#include "src/master/optimizer/eviction_policy/ttl.h"
+#include "src/master/optimizer/manager/eviction_manager.h"
 
 using namespace kv_cache_manager;
 

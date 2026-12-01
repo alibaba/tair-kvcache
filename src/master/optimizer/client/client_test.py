@@ -1,7 +1,7 @@
 import unittest
 
-from kv_cache_manager.optimizer.client.base import OptimizerClientBase
-from kv_cache_manager.protocol.protobuf import optimizer_service_pb2 as pb
+from src.master.optimizer.client.base import OptimizerClientBase
+from src.master.protocol.protobuf import optimizer_service_pb2 as pb
 
 
 class OptimizerClientTest(unittest.TestCase):

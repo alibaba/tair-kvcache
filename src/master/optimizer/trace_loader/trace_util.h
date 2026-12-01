@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/trace_loader/optimizer_schema_trace.h"
+#include "src/master/optimizer/trace_loader/optimizer_schema_trace.h"
 
 namespace kv_cache_manager {
 class TraceTimeSorter {

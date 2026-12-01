@@ -11,10 +11,10 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/meta_storage_backend_manager.h"
-#include "kv_cache_manager/meta/utils.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_storage_backend_manager.h"
+#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 namespace {

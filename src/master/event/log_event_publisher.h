@@ -7,8 +7,8 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/event/event_publisher.h"
-#include "kv_cache_manager/event/event_publishers_config.h"
+#include "src/master/event/event_publisher.h"
+#include "src/master/event/event_publishers_config.h"
 
 namespace kv_cache_manager {
 class BaseEvent;

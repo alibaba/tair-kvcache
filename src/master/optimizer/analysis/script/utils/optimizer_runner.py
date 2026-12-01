@@ -19,7 +19,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
-from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+from src.master.optimizer.pybind import kvcm_py_optimizer
 
 from .csv_loader import collect_instance_csvs, parse_instance_metrics
 

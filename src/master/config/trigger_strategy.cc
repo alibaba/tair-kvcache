@@ -1,4 +1,4 @@
-#include "kv_cache_manager/config/trigger_strategy.h"
+#include "src/master/config/trigger_strategy.h"
 
 namespace kv_cache_manager {
 

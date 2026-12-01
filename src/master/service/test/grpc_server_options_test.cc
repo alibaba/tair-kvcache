@@ -12,15 +12,15 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/prometheus_exporter.h"
-#include "kv_cache_manager/protocol/protobuf/admin_service.grpc.pb.h"
-#include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
-#include "kv_cache_manager/service/grpc_service/grpc_server_options.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/prometheus_exporter.h"
+#include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/service/grpc_service/grpc_server_options.h"
 
 namespace kv_cache_manager {
 namespace {

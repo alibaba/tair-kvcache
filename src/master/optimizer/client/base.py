@@ -22,7 +22,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from kv_cache_manager.protocol.protobuf import optimizer_service_pb2 as pb2
+from src.master.protocol.protobuf import optimizer_service_pb2 as pb2
 
 
 @dataclass

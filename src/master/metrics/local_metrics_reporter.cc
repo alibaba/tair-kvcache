@@ -1,4 +1,4 @@
-#include "kv_cache_manager/metrics/local_metrics_reporter.h"
+#include "src/master/metrics/local_metrics_reporter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -6,18 +6,18 @@
 #include <shared_mutex>
 #include <utility>
 
-#include "kv_cache_manager/common/common_util.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/manager/cache_manager_metrics_recorder.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_lifecycle.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/metrics/node_status_metrics.h"
+#include "src/master/common/common_util.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/storage_config.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/manager/cache_manager_metrics_recorder.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_lifecycle.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/metrics/node_status_metrics.h"
 
 namespace kv_cache_manager {
 

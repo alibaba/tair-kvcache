@@ -1,9 +1,9 @@
-#include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
+#include "src/master/manager/reclaimer_task_supervisor.h"
 
 #include <assert.h>
 #include <chrono>
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

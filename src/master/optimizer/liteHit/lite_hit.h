@@ -6,9 +6,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/liteHit/dynamic_fenwick_tree.h"
-#include "kv_cache_manager/optimizer/liteHit/hit_curve.h"
-#include "kv_cache_manager/optimizer/metrics/reuse_interval.h"
+#include "src/master/optimizer/liteHit/dynamic_fenwick_tree.h"
+#include "src/master/optimizer/liteHit/hit_curve.h"
+#include "src/master/optimizer/metrics/reuse_interval.h"
 
 namespace kv_cache_manager {
 

@@ -2,8 +2,8 @@
 #include <memory>
 #include <thread>
 
-#include "kv_cache_manager/common/client_pool.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/client_pool.h"
+#include "src/master/common/unittest.h"
 
 namespace kv_cache_manager {
 

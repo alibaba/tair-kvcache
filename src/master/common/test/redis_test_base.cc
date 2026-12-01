@@ -1,4 +1,4 @@
-#include "kv_cache_manager/common/test/redis_test_base.h"
+#include "src/master/common/test/redis_test_base.h"
 
 #include <cstring>
 

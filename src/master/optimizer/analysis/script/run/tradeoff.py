@@ -27,7 +27,7 @@ import os
 import sys
 from collections import defaultdict
 
-from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+from src.master.optimizer.pybind import kvcm_py_optimizer
 
 from utils.optimizer_runner import (
     init_kvcm_logger,

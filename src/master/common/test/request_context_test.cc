@@ -4,8 +4,8 @@
 #include <gtest/gtest.h>
 #include <thread>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
 
 namespace kv_cache_manager {
 

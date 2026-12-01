@@ -1,7 +1,7 @@
 #include <thread>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/service/command_line.h"
+#include "src/master/common/unittest.h"
+#include "src/master/service/command_line.h"
 
 using namespace kv_cache_manager;
 

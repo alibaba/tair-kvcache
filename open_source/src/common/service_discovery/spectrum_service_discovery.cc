@@ -1,6 +1,6 @@
-#include "stub_source/kv_cache_manager/common/spectrum_service_discovery.h"
+#include "src/common/service_discovery/spectrum_service_discovery.h"
 
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

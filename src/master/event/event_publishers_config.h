@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-#include "kv_cache_manager/common/jsonizable.h"
+#include "src/master/common/jsonizable.h"
 
 namespace kv_cache_manager {
 

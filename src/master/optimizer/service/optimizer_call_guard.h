@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
 

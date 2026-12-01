@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-#include "kv_cache_manager/optimizer/analysis/stats_record.h"
+#include "src/master/optimizer/analysis/stats_record.h"
 
 namespace kv_cache_manager {
 

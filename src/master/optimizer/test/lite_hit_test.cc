@@ -7,10 +7,10 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/optimizer/liteHit/hit_curve.h"
-#include "kv_cache_manager/optimizer/liteHit/lite_hit.h"
-#include "kv_cache_manager/optimizer/liteHit/request_preprocess.h"
+#include "src/master/common/unittest.h"
+#include "src/master/optimizer/liteHit/hit_curve.h"
+#include "src/master/optimizer/liteHit/lite_hit.h"
+#include "src/master/optimizer/liteHit/request_preprocess.h"
 
 namespace kv_cache_manager {
 namespace {

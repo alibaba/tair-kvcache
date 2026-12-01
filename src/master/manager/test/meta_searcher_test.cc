@@ -17,17 +17,17 @@
 #include <tuple>
 #include <type_traits>
 
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/timestamp_util.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
-#include "kv_cache_manager/manager/meta_searcher.h"
-#include "kv_cache_manager/meta/meta_indexer.h"
-#include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
-#include "kv_cache_manager/meta/utils.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/timestamp_util.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/manager/meta_searcher.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/simple/simple_kv_cache_backend.h"
+#include "src/master/meta/utils.h"
 
 using namespace kv_cache_manager;
 

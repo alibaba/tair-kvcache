@@ -4,12 +4,12 @@
 #include <mutex>
 #include <utility>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/data_storage_manager.h"
-#include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
-#include "kv_cache_manager/manager/schedule_plan_executor.h"
-#include "kv_cache_manager/meta/meta_indexer_manager.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/manager/reclaimer_task_supervisor.h"
+#include "src/master/manager/schedule_plan_executor.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
 
 using namespace kv_cache_manager;

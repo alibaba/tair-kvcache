@@ -1,10 +1,10 @@
-#include "kv_cache_manager/common/service_discovery_factory.h"
+#include "src/master/common/service_discovery_factory.h"
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/service_discovery_url.h"
-#include "stub_source/kv_cache_manager/common/spectrum_service_discovery.h"
-#include "kv_cache_manager/common/static_service_discovery.h"
-#include "stub_source/kv_cache_manager/common/vipserver_service_discovery.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/service_discovery_url.h"
+#include "src/common/service_discovery/spectrum_service_discovery.h"
+#include "src/master/common/static_service_discovery.h"
+#include "src/common/service_discovery/vipserver_service_discovery.h"
 
 namespace kv_cache_manager {
 

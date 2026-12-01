@@ -1,6 +1,6 @@
-#include "kv_cache_manager/optimizer/metrics/optimizer_metrics_collector.h"
+#include "src/master/optimizer/metrics/optimizer_metrics_collector.h"
 
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

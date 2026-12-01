@@ -6,11 +6,11 @@ cc_binary(
         "main.cc",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/manager",
-        "//kv_cache_manager/optimizer/index",
-        "//kv_cache_manager/optimizer/config",
-        "//kv_cache_manager/optimizer/analysis",
-        "//kv_cache_manager/common:logger"
+        "//src/master/optimizer/manager",
+        "//src/master/optimizer/index",
+        "//src/master/optimizer/config",
+        "//src/master/optimizer/analysis",
+        "//src/master/common:logger"
     ],
 )
 
@@ -20,9 +20,9 @@ cc_binary(
         "lite_hit_main.cc",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/manager:lite_hit_offline_runner",
-        "//kv_cache_manager/optimizer/config:optimizer_lite_hit_config",
-        "//kv_cache_manager/common:logger",
+        "//src/master/optimizer/manager:lite_hit_offline_runner",
+        "//src/master/optimizer/config:optimizer_lite_hit_config",
+        "//src/master/common:logger",
     ],
 )
 
@@ -32,8 +32,8 @@ cc_binary(
         "lite_hit_facts_query_main.cc",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/liteHit:facts_query",
-        "//kv_cache_manager/common:logger",
+        "//src/master/optimizer/liteHit:facts_query",
+        "//src/master/common:logger",
     ],
 )
 
@@ -57,9 +57,9 @@ cc_library(
         "service/optimizer_call_guard.h",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
-        "//kv_cache_manager/common",
+        "//src/master/optimizer/metrics:optimizer_metrics_collector",
+        "//src/master/optimizer/metrics:optimizer_metrics_reporter",
+        "//src/master/common",
         "@rapidjson",
     ],
 )
@@ -73,17 +73,17 @@ cc_library(
         "service/optimizer_service_impl.h",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
+        "//src/master/optimizer/manager:online_optimizer_manager",
         ":optimizer_call_guard",
         ":online_optimizer_server_config",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/event/spec_events",
-        "//kv_cache_manager/optimizer/config:online_optimizer_config",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/optimizer/metrics:optimizer_metrics_collector",
+        "//src/master/optimizer/metrics:optimizer_metrics_reporter",
+        "//src/master/common",
+        "//src/master/event:event_publisher",
+        "//src/master/event/spec_events",
+        "//src/master/optimizer/config:online_optimizer_config",
+        "//src/master/optimizer/config:optimizer_registry_manager",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
@@ -96,12 +96,12 @@ cc_library(
         "service/grpc/optimizer_service_grpc.h",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
+        "//src/master/optimizer/metrics:optimizer_metrics_collector",
         ":optimizer_service_impl",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
-        "//kv_cache_manager/service/util:common",
+        "//src/master/common",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/protocol/protobuf:service_cc_grpc",
+        "//src/master/service/util:common",
         "@grpc//:grpc++",
     ],
 )
@@ -119,13 +119,13 @@ cc_library(
         "-fcoroutines",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
+        "//src/master/optimizer/metrics:optimizer_metrics_collector",
         ":optimizer_service_impl",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/metrics:prometheus_exporter",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
-        "//kv_cache_manager/service/http_service",
+        "//src/master/common",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/http_service",
     ],
 )
 
@@ -138,9 +138,9 @@ cc_library(
         "service/online_optimizer_server_config.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:string_util",
+        "//src/master/common",
+        "//src/master/common:env_util",
+        "//src/master/common:string_util",
     ],
 )
 
@@ -155,15 +155,15 @@ cc_library(
     deps = [
         ":online_optimizer_server_config",
         ":optimizer_call_guard",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_collector",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
+        "//src/master/optimizer/metrics:optimizer_metrics_collector",
+        "//src/master/optimizer/metrics:optimizer_metrics_reporter",
         ":optimizer_service_impl",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:service_discovery",
-        "//kv_cache_manager/common:service_discovery_factory",
-        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
-        "//kv_cache_manager/service/util:common",
+        "//src/master/common",
+        "//src/master/common:logger",
+        "//src/master/common:service_discovery",
+        "//src/master/common:service_discovery_factory",
+        "//src/master/protocol/protobuf:service_cc_grpc",
+        "//src/master/service/util:common",
         "@grpc//:grpc++",
     ],
 )
@@ -181,19 +181,19 @@ cc_library(
         "-fcoroutines",
     ],
     deps = [
-        "//kv_cache_manager/optimizer/manager:online_optimizer_manager",
+        "//src/master/optimizer/manager:online_optimizer_manager",
         ":kvcm_event_subscriber",
         ":online_optimizer_server_config",
-        "//kv_cache_manager/optimizer/metrics:optimizer_kmonitor_metrics_reporter",
-        "//kv_cache_manager/optimizer/metrics:optimizer_metrics_reporter",
+        "@tair_kvcache_ext//src/master/metrics:optimizer",
+        "//src/master/optimizer/metrics:optimizer_metrics_reporter",
         ":optimizer_service_grpc",
         ":optimizer_service_http",
         ":optimizer_service_impl",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:loop_thread",
-        "//kv_cache_manager/event:event_publisher",
-        "//kv_cache_manager/metrics:metrics_registry",
-        "//kv_cache_manager/optimizer/config:optimizer_registry_manager",
+        "//src/master/common",
+        "//src/master/common:loop_thread",
+        "//src/master/event:event_publisher",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/optimizer/config:optimizer_registry_manager",
         "@grpc//:grpc++",
     ],
 )
@@ -205,6 +205,6 @@ cc_binary(
     ],
     deps = [
         ":online_optimizer_server",
-        "//kv_cache_manager/common",
+        "//src/master/common",
     ],
 )

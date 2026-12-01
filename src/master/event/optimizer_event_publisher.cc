@@ -1,11 +1,11 @@
-#include "kv_cache_manager/event/optimizer_event_publisher.h"
+#include "src/master/event/optimizer_event_publisher.h"
 
 #include <utility>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/event/base_event.h"
-#include "kv_cache_manager/event/spec_events/optimizer_event.h"
-#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
+#include "src/master/common/logger.h"
+#include "src/master/event/base_event.h"
+#include "src/master/event/spec_events/optimizer_event.h"
+#include "src/master/protocol/protobuf/optimizer_service.pb.h"
 
 namespace kv_cache_manager {
 

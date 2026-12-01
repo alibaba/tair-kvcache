@@ -8,8 +8,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
     ],
 )
 
@@ -21,8 +21,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
     ],
 )
 
@@ -34,8 +34,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
     ],
 )
 
@@ -47,8 +47,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publisher",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publisher",
     ],
 )
 
@@ -60,8 +60,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event/spec_events:spec_events",
+        "//src/master/common:unittest",
+        "//src/master/event/spec_events:spec_events",
     ],
 )
 
@@ -72,8 +72,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event/spec_events:spec_events",
+        "//src/master/common:unittest",
+        "//src/master/event/spec_events:spec_events",
     ],
 )
 
@@ -85,8 +85,8 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publishers_config",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publishers_config",
     ],
 )
 
@@ -98,10 +98,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publishers_config",
-        "//kv_cache_manager/event/optimizer_stream:subscription_event_sink",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publishers_config",
+        "//src/master/event/optimizer_stream:subscription_event_sink",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )
 
@@ -113,10 +113,10 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/event:event_publishers_config",
-        "//kv_cache_manager/event:optimizer_event_publisher",
-        "//kv_cache_manager/event/spec_events",
-        "//kv_cache_manager/protocol/protobuf:service_cc_proto",
+        "//src/master/common:unittest",
+        "//src/master/event:event_publishers_config",
+        "//src/master/event:optimizer_event_publisher",
+        "//src/master/event/spec_events",
+        "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )

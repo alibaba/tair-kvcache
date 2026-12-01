@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "kv_cache_manager/optimizer/index/online/cache_indexer.h"
+#include "src/master/optimizer/index/online/cache_indexer.h"
 
 namespace kv_cache_manager {
 

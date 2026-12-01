@@ -9,12 +9,12 @@ from typing import Any, AsyncGenerator, Optional
 import grpc
 from grpc import StatusCode
 
-from kv_cache_manager.protocol.protobuf.debug_service_pb2 import (
+from src.master.protocol.protobuf.debug_service_pb2 import (
     PingRequest,
     PingResponse,
 )
 
-from kv_cache_manager.protocol.protobuf.debug_service_pb2_grpc import DebugServiceStub
+from src.master.protocol.protobuf.debug_service_pb2_grpc import DebugServiceStub
 
 
 class KvCacheManagerRpcClient(object):

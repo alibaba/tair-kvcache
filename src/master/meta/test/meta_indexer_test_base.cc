@@ -1,4 +1,4 @@
-#include "kv_cache_manager/meta/test/meta_indexer_test_base.h"
+#include "src/master/meta/test/meta_indexer_test_base.h"
 
 #include <algorithm>
 #include <numeric>
@@ -6,9 +6,9 @@
 #include <thread>
 #include <unordered_set>
 
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

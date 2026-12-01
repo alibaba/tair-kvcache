@@ -12,7 +12,7 @@ cc_library(
     srcs = ["query_executor.cc"],
     hdrs = ["query_executor.h"],
     deps = [
-        "//kv_cache_manager/common:logger",
+        "//src/master/common:logger",
     ],
 )
 
@@ -26,9 +26,9 @@ cc_library(
     ],
     deps = [
         ":meta_indexer",
-        "//kv_cache_manager/config",
+        "//src/master/config",
         ":query_executor",
-        "//kv_cache_manager/metrics:revisit_interval_histogram",
+        "//src/master/metrics:revisit_interval_histogram",
     ],
 )
 
@@ -41,9 +41,9 @@ cc_library(
         "storage_usage_data.h",
     ],
     deps = [
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common",
+        "//src/master/common:string_util",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -59,9 +59,9 @@ cc_library(
         "meta_storage_backend_factory.h",
     ],
     deps = [
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
+        "//src/master/common:standard_uri",
+        "//src/master/data_storage:snapshot_uri_utils",
+        "//src/master/meta/simple:simple_kv_cache_backend",
         ":cache_location",
         ":common",
         ":meta_storage_backend_manager",
@@ -69,10 +69,10 @@ cc_library(
         ":storage_usage_data",
         ":types",
         ":utils",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:utils",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/metrics:revisit_interval_histogram",
+        "//src/master/common",
+        "//src/master/common:utils",
+        "//src/master/config",
+        "//src/master/metrics:revisit_interval_histogram",
     ],
 )
 
@@ -95,14 +95,14 @@ cc_library(
         ":meta_redis_backend",
         ":meta_storage_backend",
         ":types",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:scoped_jemalloc_arena_rotation",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:timestamp_util",
-        "//kv_cache_manager/config",
-        "//kv_cache_manager/metrics:metrics_collector",
-        "//kv_cache_manager/metrics:revisit_interval_histogram",
+        "//src/master/common",
+        "//src/master/common:env_util",
+        "//src/master/common:scoped_jemalloc_arena_rotation",
+        "//src/master/common:standard_uri",
+        "//src/master/common:timestamp_util",
+        "//src/master/config",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:revisit_interval_histogram",
     ],
 )
 
@@ -113,7 +113,7 @@ cc_library(
     ],
     deps = [
         ":cache_location",
-        "//kv_cache_manager/common",
+        "//src/master/common",
     ],
 )
 
@@ -129,9 +129,9 @@ cc_library(
         ":cache_location",
         ":common",
         ":types",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common/hash",
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
+        "//src/master/common",
+        "//src/master/common/hash",
+        "//src/master/data_storage:snapshot_uri_utils",
     ],
 )
 
@@ -145,9 +145,9 @@ cc_library(
     ],
     deps = [
         ":common",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/data_storage:common_define",
+        "//src/master/common",
+        "//src/master/common:string_util",
+        "//src/master/data_storage:common_define",
     ],
 )
 
@@ -171,8 +171,8 @@ cc_library(
     ],
     deps = [
         ":types",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/config",
+        "//src/master/common",
+        "//src/master/config",
     ],
 )
 
@@ -187,9 +187,9 @@ cc_library(
     deps = [
         ":common",
         ":meta_storage_backend",
-        "//kv_cache_manager/common:concurrent_hash_map",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:string_util",
+        "//src/master/common:concurrent_hash_map",
+        "//src/master/common:standard_uri",
+        "//src/master/common:string_util",
     ],
 )
 
@@ -217,10 +217,10 @@ cc_library(
         ":common",
         ":meta_cache_base_backend",
         ":utils",
-        "//kv_cache_manager/common:lru_cache",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/metrics:revisit_interval_histogram",
+        "//src/master/common:lru_cache",
+        "//src/master/common:standard_uri",
+        "//src/master/common:string_util",
+        "//src/master/metrics:revisit_interval_histogram",
     ],
 )
 
@@ -236,8 +236,8 @@ cc_library(
         ":common",
         ":meta_storage_backend",
         ":utils",
-        "//kv_cache_manager/common:client_pool",
-        "//kv_cache_manager/common:redis_client",
+        "//src/master/common:client_pool",
+        "//src/master/common:redis_client",
     ],
 )
 
@@ -267,14 +267,14 @@ cc_library(
         ":meta_storage_backend",
         ":mpsc_write_queue",
         ":utils",
-        "//kv_cache_manager/common",
-        "//kv_cache_manager/common:bounded_parallel",
-        "//kv_cache_manager/common:client_pool",
-        "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:redis_client",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:string_util",
-        "//kv_cache_manager/config",
+        "//src/master/common",
+        "//src/master/common:bounded_parallel",
+        "//src/master/common:client_pool",
+        "//src/master/common:env_util",
+        "//src/master/common:redis_client",
+        "//src/master/common:standard_uri",
+        "//src/master/common:string_util",
+        "//src/master/config",
         "@havenask//aios/autil:thread",
     ],
 )

@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 
@@ -14,6 +14,7 @@ class MetricsReporter;
 class MetricsReporterFactory {
 public:
     // Empty type is valid and resolves to the default local reporter.
+    static bool IsExtensionType(const std::string &type);
     static bool IsSupportedType(const std::string &type);
     static const char *SupportedTypes();
 

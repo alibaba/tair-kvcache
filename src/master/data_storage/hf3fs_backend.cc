@@ -1,4 +1,4 @@
-#include "kv_cache_manager/data_storage/hf3fs_backend.h"
+#include "src/master/data_storage/hf3fs_backend.h"
 
 #include <fcntl.h>
 #include <fstream>
@@ -8,10 +8,10 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/hash/hash.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/string_util.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "src/master/common/hash/hash.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/string_util.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 

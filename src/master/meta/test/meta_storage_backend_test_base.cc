@@ -1,7 +1,7 @@
-#include "kv_cache_manager/meta/test/meta_storage_backend_test_base.h"
+#include "src/master/meta/test/meta_storage_backend_test_base.h"
 
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/common.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/common.h"
 
 namespace kv_cache_manager {
 

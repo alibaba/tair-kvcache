@@ -1,4 +1,4 @@
-#include "kv_cache_manager/service/grpc_service/grpc_server_options.h"
+#include "src/master/service/grpc_service/grpc_server_options.h"
 
 #include <algorithm>
 #include <array>
@@ -15,9 +15,9 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
-#include "kv_cache_manager/metrics/metrics_reporter.h"
+#include "src/master/common/logger.h"
+#include "src/master/metrics/metrics_collector.h"
+#include "src/master/metrics/metrics_reporter.h"
 
 namespace kv_cache_manager {
 namespace {

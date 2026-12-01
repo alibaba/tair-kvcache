@@ -7,8 +7,8 @@
 #include <string>
 #include <utility>
 
-#include "kv_cache_manager/common/tracer.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "src/master/common/tracer.h"
+#include "src/master/metrics/metrics_collector.h"
 
 #define SPAN_TRACER(request_context_pointer)                                                                           \
     std::unique_ptr<SpanTracer> span_tracer;                                                                           \

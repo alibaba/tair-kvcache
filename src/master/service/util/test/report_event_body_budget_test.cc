@@ -11,8 +11,8 @@
 #include <thread>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/common/unittest.h"
+#include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
 namespace {

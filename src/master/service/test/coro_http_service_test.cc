@@ -6,16 +6,16 @@
 #include <utility>
 #include <vector>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/config/registry_manager.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/metrics_registry.h"
-#include "kv_cache_manager/service/http_service/coro_http_service.h"
-#include "kv_cache_manager/service/http_service/meta_service_http.h"
-#include "kv_cache_manager/service/meta_service_impl.h"
-#include "kv_cache_manager/service/service_request_executor.h"
-#include "kv_cache_manager/service/util/proto_message_json_util.h"
-#include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/service/http_service/coro_http_service.h"
+#include "src/master/service/http_service/meta_service_http.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/service_request_executor.h"
+#include "src/master/service/util/proto_message_json_util.h"
+#include "src/master/service/util/report_event_body_budget.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 namespace kv_cache_manager {

@@ -8,12 +8,12 @@
 #include <string_view>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
-#include "kv_cache_manager/manager/select_location_policy.h"
-#include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/types.h"
+#include "src/master/common/error_code.h"
+#include "src/master/common/request_context.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
+#include "src/master/manager/select_location_policy.h"
+#include "src/master/meta/cache_location.h"
+#include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
 

@@ -1,9 +1,9 @@
 #include <memory>
 
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/manager/cache_manager.h"
-#include "kv_cache_manager/metrics/dummy_metrics_reporter.h"
-#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "src/master/common/unittest.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/metrics/dummy_metrics_reporter.h"
+#include "src/master/metrics/metrics_collector.h"
 
 using namespace kv_cache_manager;
 
