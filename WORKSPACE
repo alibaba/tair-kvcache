@@ -1,7 +1,24 @@
 workspace(name = "kv_cache_manager")
 
-local_repository(name = "tair_kvcache_deps", path = "open_source/deps")
-local_repository(name = "tair_kvcache_ext", path = "open_source")
+load("//bazel:overlay_repo.bzl", "overlay_local_repository")
+
+overlay_local_repository(
+    name = "tair_kvcache_deps",
+    default_subdir = "open_source/deps",
+    subdir = "deps",
+)
+
+overlay_local_repository(
+    name = "tair_kvcache_ext",
+    default_subdir = "open_source",
+    exclude = [
+        ".git",
+        ".local",
+        "archive",
+        "dist",
+        "github-opensource",
+    ],
+)
 load("@tair_kvcache_ext//:workspace.bzl", "kv_cache_manager_workspace")
 
 kv_cache_manager_workspace()

@@ -32,6 +32,7 @@ py_package(
 
 py_wheel(
     name = "kvcm_vllm_connector_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",

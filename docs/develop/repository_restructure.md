@@ -36,8 +36,8 @@
 
 | Bazel 仓库名 | 默认指向路径 | 具体职责 | 为什么单独拆分 / 何时覆写 |
 | --- | --- | --- | --- |
-| `@tair_kvcache_deps` | `open_source/deps/` | **第三方依赖清单与下载源**：集中管理 `http.bzl`、`git.bzl`、`pip.bzl`、`requirements_*.txt` 及依赖构建规则 | 仅涉及第三方包镜像与版本锁定；如果下游/离线环境只需替换下载镜像，只需通过 `--override_repository=tair_kvcache_deps=...` 覆写此仓库，无需改动任何业务代码 |
-| `@tair_kvcache_ext` | `open_source/` | **可插拔源码扩展与运行期装配**：包含 `workspace.bzl`、`runtime_deps.bzl`，以及开源主线预留扩展点的默认桩实现（位于 `open_source/src/`，涵盖存储后端、服务发现、监控扩展与客户端 SDK 接口） | 涉及编译期注入的业务扩展实现；下游需要接入自定义存储后端、服务发现或监控实现时，通过 `.bazelrc` 的 `try-import` 与 `--override_repository=tair_kvcache_ext=...` 无侵入替换，不修改仓库内受控文件 |
+| `@tair_kvcache_deps` | `open_source/deps/` | **第三方依赖清单与下载源**：集中管理 `http.bzl`、`git.bzl`、`pip.bzl`、`requirements_*.txt` 及依赖构建规则 | 仅涉及第三方包镜像与版本锁定；如果下游/离线环境只需替换下载镜像，可通过 `--override_repository=tair_kvcache_deps=...` 或父仓 `.internal_bazelrc` 设置 `TAIR_KVCACHE_OVERLAY_ROOT` 覆写，无需在开源仓内建立软链 |
+| `@tair_kvcache_ext` | `open_source/` | **可插拔源码扩展与运行期装配**：包含 `workspace.bzl`、`runtime_deps.bzl`，以及开源主线预留扩展点的默认桩实现（位于 `open_source/src/`，涵盖存储后端、服务发现、监控扩展与客户端 SDK 接口） | 涉及编译期注入的业务扩展实现；下游作为父仓引入本仓时，`.bazelrc` 自动 `try-import %workspace%/../.internal_bazelrc` 并通过 `TAIR_KVCACHE_OVERLAY_ROOT`（或 `--override_repository=tair_kvcache_ext=...`）无侵入替换，不修改仓库内受控文件 |
 
 - **监控与扩展解耦**：开源仓库保留通用监控抽象、Prometheus exporter 及标准扩展注册接口，移除与特定专有监控后端的强耦合。
 - **独立纯开源配置**：默认直接以仓库内的 `.bazelversion`、`.bazeliskrc` 和公开下载源开箱编译，无需任何外部环境变量或覆写配置。
