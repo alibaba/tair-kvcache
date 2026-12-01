@@ -180,17 +180,19 @@ def _register_converter_from_file(file_path: str) -> Dict[str, Type[BaseConverte
 def _build_converter_registry(
     builtin_dir: Path,
     extra_dirs: List[Path],
-    module_specs: List[str]
+    module_specs: List[str],
+    auto_scan_dirs: List[Path] = (),
 ) -> Dict[str, Type[BaseConverter]]:
     """构建完整的converter注册表"""
     converters = {}
+    auto_scan_set = set(auto_scan_dirs)
     
     print("🔍 Scanning converters...")
     builtin_converters = _discover_converters_in_dir(builtin_dir)
     converters.update(builtin_converters)
     
     for extra_dir in extra_dirs:
-        is_auto_discovered = 'internal_source' in str(extra_dir)
+        is_auto_discovered = extra_dir in auto_scan_set
         
         if not is_auto_discovered:
             print(f"🔍 Scanning directory: {extra_dir}")
@@ -226,15 +228,15 @@ def main():
     auto_scan_dirs = []
     for parent in SCRIPT_DIR.parents:
         if (parent / "WORKSPACE").is_file():
-            plugins = parent / "internal_source/src/master/optimizer/tools/trace_converter/converters"
-            if plugins.is_dir():
+            plugins = parent.parent / "src/master/optimizer/tools/trace_converter/converters"
+            if plugins.is_dir() and plugins.resolve() != builtin_dir.resolve():
                 auto_scan_dirs.append(plugins)
             break
     
     extra_dirs = [Path(d) for d in pre_args.converter_dir]
     module_specs = pre_args.converter_module
     
-    CONVERTERS = _build_converter_registry(builtin_dir, auto_scan_dirs + extra_dirs, module_specs)
+    CONVERTERS = _build_converter_registry(builtin_dir, auto_scan_dirs + extra_dirs, module_specs, auto_scan_dirs=auto_scan_dirs)
     
     if not CONVERTERS:
         print("❌ Error: No converters found. Please check your converter directories.", file=sys.stderr)

@@ -103,6 +103,16 @@ class GitLogTest(unittest.TestCase):
                 stub_history = output.split("=== internal_source (branch: detached HEAD) ===", 1)[1].strip()
                 self.assertEqual(stub_history, self.git(worktree, "log", "-10", earlier))
 
+    def test_parent_overlay_without_symlink(self):
+        self.stub.unlink()
+        (self.parent / ".internal_bazelrc").write_text("common --repo_env=TAIR_KVCACHE_OVERLAY_ROOT=..\n")
+        status = self.status()
+        expected = self.git(self.parent, "rev-parse", "HEAD")
+        self.assertEqual(status["STABLE_STUB_GIT_COMMIT_FULL"], expected)
+        output = git_log.generate(self.workspace, status)
+        self.assertIn("=== internal_source (branch:", output)
+        self.assertIn("commit " + expected, output)
+
     def test_missing_stub_does_not_fall_back_to_workspace(self):
         self.stub.unlink()
         status = self.status()

@@ -106,12 +106,7 @@ def create_service_discovery(url: str) -> Optional[ServiceDiscovery]:
         # Spectrum 是内部实现，由构建时选定的插件提供
         # 如果导入失败，说明是开源环境，不支持 Spectrum
         try:
-            try:
-                from tair_kvcache_plugins.spectrum_service_discovery import SpectrumServiceDiscovery
-            except ModuleNotFoundError as exc:
-                if exc.name != "tair_kvcache_plugins":
-                    raise
-                from internal_source.tair_kvcache_plugins.spectrum_service_discovery import SpectrumServiceDiscovery
+            from tair_kvcache_plugins.spectrum_service_discovery import SpectrumServiceDiscovery
         except ImportError:
             logger.error(
                 f"SpectrumServiceDiscovery not available (requires internal build), url={url!r}"

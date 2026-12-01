@@ -37,6 +37,8 @@ def generate(workspace, status):
     branch = status.get("STABLE_GIT_BRANCH", "unknown")
     output = "=== workspace (branch: {}) ===\n\n".format(branch) + history(workspace, revision)
     stub = workspace / "internal_source"
+    if not stub.exists() and (workspace.parent / ".internal_bazelrc").is_file():
+        stub = workspace.parent
     stub_revision = status.get("STABLE_STUB_GIT_COMMIT_FULL", "unknown")
     if stub_revision == "unknown":
         print("WARNING: internal_source revision unavailable.", file=sys.stderr)

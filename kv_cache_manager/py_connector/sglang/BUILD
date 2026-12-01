@@ -28,6 +28,7 @@ py_package(
 
 py_wheel(
     name = "kvcm_sglang_connector_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",

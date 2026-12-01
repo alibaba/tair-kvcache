@@ -52,6 +52,7 @@ py_package(
 
 py_wheel(
     name = "kvcm_py_client_lib_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",
