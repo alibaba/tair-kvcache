@@ -1,10 +1,10 @@
 package(default_visibility = ["//visibility:private"])
 
-cc_test(
+cc_binary(
     name = "coordination_redis_epoch_cluster_test",
+    testonly = True,
     srcs = ["coordination_redis_epoch_cluster_test.cc"],
     copts = ["-fno-access-control"],
-    tags = ["manual", "redis"],
     visibility = ["//integration_test/redis_coordination:__pkg__"],
     deps = [
         "//kv_cache_manager/common:redis_client_ext",
