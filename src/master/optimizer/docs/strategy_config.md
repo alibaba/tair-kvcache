@@ -391,7 +391,7 @@ The complete script parameters are subject to [analysis/script/README.md](../ana
 `multi_instance_replay` does not read the full optimizer config; it generates a single-instance config for each pod/instance based on CLI parameters, then runs the optimizer in parallel. The current CLI directly supports two tiers of capacity, L1/L2; when L3 or more complex tier topologies are needed, you need to use a full optimizer config to run a single replay, or extend the config generation logic of this script.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- \
+bazel run //src/master/optimizer/analysis/script:multi_instance_replay -- \
   --trace-dir /path/to/instance_traces \
   --trace-glob "*.jsonl" \
   --output-dir /path/to/output \

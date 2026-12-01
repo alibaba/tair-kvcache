@@ -39,11 +39,11 @@ Hard constraint: `len(keys) <= input_len // block_size`. For trace conversion an
 
 ```bash
 # Step 1: replay to produce facts (config has no capacity)
-bazel run //kv_cache_manager/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
+bazel run //src/master/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
 # -> <output_result_path>/litehit_facts.csv (atomic publish, fail-fast all-or-nothing)
 
 # Step 2: project arbitrary capacities after the fact, repeatable (arg order: facts_csv output_log capacity_gb...)
-bazel run //kv_cache_manager/optimizer:lite_hit_facts_query_main -- \
+bazel run //src/master/optimizer:lite_hit_facts_query_main -- \
   /path/to/litehit_facts.csv /path/to/result.jsonl 10 50 100 -1
 ```
 
@@ -52,7 +52,7 @@ Multi block-size sweep: configure N instances with different `block_size` plus `
 ## Online Service
 
 ```bash
-bazel run //kv_cache_manager/optimizer:online_optimizer_server_main -- /path/to/server_config.json
+bazel run //src/master/optimizer:online_optimizer_server_main -- /path/to/server_config.json
 ```
 
 On the engine side, use `client/` (Python gRPC/HTTP SDK): create group (capacity slots, `enable_prefix_hash`) → register instances → per-request TraceQuery → `ListInstances` for the cumulative hit rate.

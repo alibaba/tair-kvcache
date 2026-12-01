@@ -114,7 +114,7 @@ KVCM 默认在启动时注册 optimizer 订阅服务；设置 `optimizer.enable=
 
 在线 full-attention 实例还会输出 `mrc` gauge（Prometheus 名称默认为 `kvcm_optimizer_mrc`，标签为 `instance_group`、`instance_id`、`ttl` 和 `target_hit_rate_percent`，单位 byte）。`target_hit_rate_percent` 是相对于本上报窗口理论最大可命中量的比例，不是绝对请求命中率：目标命中量等于窗口理论无限容量最大可命中 block 数乘以该比例，`mrc` 则表示保留这些目标命中所需的最小 LRU 容量。当前固定输出 60%、80%、90%、95%、99%、99.5% 六个相对目标。例如理论最大命中率为 68.6% 时，95% 相对目标对应约 65.17% 的绝对命中率，而不是 95%。每次上报会原子取走并清空仅供 MRC 使用的 hit curve，不影响查询数、命中率等累计指标。该值直接聚合 LiteHit 产生的容量无关 hit curve，不依赖预先配置的离散容量点；周期内尚无理论可命中 block 时值为 0。
 
-在线 LiteHit full-attention 实例统计 block reuse interval（同一 block 两次有效访问之间的 producer 时间差）。每个监控上报周期输出 `trace_query_reuse_interval_{min,max,avg,p95,p99,p995,p999}_seconds`，单位为秒，标签为 `instance_group`、`instance_id`、`ttl`。每次上报后清空本周期样本，但保留各 block 的上次访问时间；均值按本周期所有 block 复用样本加权，不是请求均值的平均。空周期的 Prometheus 时间值为 NaN，KMonitor 不发送该周期的时间值；真实的零间隔仍正常输出 0。只在内部保留本周期样本数以计算平均值，不维护或上报累计 reuse count。统计容量无关，包含前缀 miss 后仍存活的 block；单请求内重复 key 最多计一次，首次访问及 TTL 已过期 block 不产生样本。时间戳未设置时使用 Optimizer 本机到达时间。P95/P99/P99.5/P99.9 采用 nearest-rank（ceil(N×p)）口径，每份 TTL 回放使用固定 58 KiB 的内部对数直方图近似，以桶上界估计并限制不超过本周期 max；非零时间值的向上相对误差小于 1/128（约 0.78125%），零间隔精确。直方图随周期重置，不保存全部样本，不对外输出分桶占比。
+在线 LiteHit full-attention 实例统计 block reuse interval（同一 block 两次有效访问之间的 producer 时间差）。每个监控上报周期输出 `trace_query_reuse_interval_{min,max,avg,p95,p99,p995,p999}_seconds`，单位为秒，标签为 `instance_group`、`instance_id`、`ttl`。每次上报后清空本周期样本，但保留各 block 的上次访问时间；均值按本周期所有 block 复用样本加权，不是请求均值的平均。空周期的 Prometheus 时间值为 NaN；真实的零间隔仍正常输出 0。只在内部保留本周期样本数以计算平均值，不维护或上报累计 reuse count。统计容量无关，包含前缀 miss 后仍存活的 block；单请求内重复 key 最多计一次，首次访问及 TTL 已过期 block 不产生样本。时间戳未设置时使用 Optimizer 本机到达时间。P95/P99/P99.5/P99.9 采用 nearest-rank（ceil(N×p)）口径，每份 TTL 回放使用固定 58 KiB 的内部对数直方图近似，以桶上界估计并限制不超过本周期 max；非零时间值的向上相对误差小于 1/128（约 0.78125%），零间隔精确。直方图随周期重置，不保存全部样本，不对外输出分桶占比。
 
 当前仅 LiteHit full-attention 路径提供原生 reuse interval 统计；旧 linear indexer 不上报这些指标，也不再使用旧 hit-age 分桶作为兼容数据源。
 
@@ -122,7 +122,7 @@ KVCM 默认在启动时注册 optimizer 订阅服务；设置 `optimizer.enable=
 
 所有按 TTL 独立回放的指标（逐请求/周期/累计命中、MRC、reuse interval 和状态估计）均带 `ttl` tag，单位为秒；服务指标不带此 tag。大盘按不带 TTL 后缀的 `instance_id` 筛选，回放曲线按 `ttl` 分组并在图例中显示。PromQL 的聚合和向量匹配也需保留 `ttl`，避免把不同回放状态合并。升级后需同步移除大盘的 `-ttl-*s` 后缀筛选；不双写旧后缀指标，历史数据仍保留原标签。查询事件日志的 source 后缀不属于 metrics，本次保持不变。
 
-两种后端共用一次回放快照和一次窗口提取，不分别清空窗口。下表省略服务名前缀；Prometheus 会将指标名中的 `.` 转成 `_`，KMON 保留 `.`。KMON 的服务名前缀由环境变量 `kmonitorServiceName` 配置，不能直接照搬 Prometheus 前缀。
+两种后端共用一次回放快照和一次窗口提取，不分别清空窗口。下表省略服务名前缀；Prometheus 会将指标名中的 `.` 转成 `_`。
 
 | 口径 | Prometheus | KMON | 使用方式 |
 |---|---|---|---|
@@ -226,8 +226,8 @@ python trace_converter.py \
 
 ```bash
 bazel build \
-    //kv_cache_manager/optimizer:optimizer_main \
-    //kv_cache_manager/optimizer/analysis/script:optimizer_run
+    //src/master/optimizer:optimizer_main \
+    //src/master/optimizer/analysis/script:optimizer_run
 ```
 
 ### Step 3: Create a configuration file
@@ -280,7 +280,7 @@ Create a JSON configuration file. Below is a minimal usable configuration for no
 ### Step 4: Run the Optimizer
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json
 ```
 
@@ -291,7 +291,7 @@ After running, the following is generated in the directory specified by `output_
 To draw a hit-rate time-series chart, add `--draw-chart`:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -321,7 +321,7 @@ Run the optimizer to analyze the trace and draw multi-instance cache analysis ch
 **Note**: The `trace_file_path` in the configuration file must be a standard-format trace file.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -334,7 +334,7 @@ Export and visualize the prefix tree structure, counting and displaying hot node
 See `analysis/script/run/export_tree.py` for specific configuration.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json
 ```
 
@@ -349,7 +349,7 @@ The unified entry point is `tradeoff`. It first uses infinite-capacity warmup to
 > **Scope of applicability**: Tradeoff only applies to non-tiered mode. In tiered mode, the capacity scan only modifies `quota_capacity` and does not modify each tier's `storages[i].capacity`, so it cannot represent the real tiered capacity tradeoff.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -372,7 +372,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 Compare multiple eviction policies via `--eviction-policies`. Each policy warms up independently, computes its theoretical hit rate independently, and independently stops after reaching 99% of the theoretical hit rate.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --eviction-policies lru random_lru leaf_aware_lru ttl \
     --num-points 30 \
@@ -490,7 +490,7 @@ Used to answer "if capacity were infinite, how much could the current trace theo
 Run:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/global_pool_unlimited.json
 ```
 
@@ -520,7 +520,7 @@ Used to evaluate the actual token hit rate under a given capacity. Non-tiered mo
 `block_size * bytes_per_token` determines the KV capacity corresponding to one block; Pareto charts and capacity output all depend on this conversion.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/finite_pool.json \
     --draw-chart
 ```
@@ -568,7 +568,7 @@ Used to simulate online multi-tier caching. When `hierarchical_eviction_enabled=
 Run:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/tiered_hbm_dram.json \
     --draw-chart
 ```
@@ -619,7 +619,7 @@ The top-level fields of `tier_strategy` are the default edge policy; `tier_flows
 When each online pod/instance caches independently, use `multi_instance_replay`. Each JSONL file in the input directory can only contain one `instance_id`.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- \
+bazel run //src/master/optimizer/analysis/script:multi_instance_replay -- \
     --trace-dir /path/to/pod_traces \
     --trace-glob "*.jsonl" \
     --output-dir /path/to/pod_replay_output \
@@ -649,7 +649,7 @@ The current `multi_instance_replay` CLI directly supports two tiers, L1/L2. When
 Non-tiered capacity scanning uses `tradeoff`. The script first runs an infinite-capacity warmup to obtain the theoretical hit rate, then generates capacity points; it stops after reaching 99% of the theoretical hit rate.
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/global_pool_config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -661,7 +661,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 Multi-policy comparison:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/global_pool_config.json \
     --eviction-policies lru random_lru leaf_aware_lru ttl \
     --num-points 30 \
@@ -681,7 +681,7 @@ The chart marks the capacities corresponding to 95%/99% theoretical hit rate; de
 First export the lifecycle CSV during replay:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --export-lifecycle
 ```
@@ -689,14 +689,14 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 Then generate lifecycle statistics and charts:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i /path/to/output_result_path
 ```
 
 To print statistics only, without drawing charts:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i /path/to/output_result_path \
     --stats-only
 ```
@@ -706,7 +706,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
 Used to inspect hot prefixes, leaf nodes, and cached/evicted blocks:
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json \
     --show-hot-paths \
     --hot-nodes 50 \
@@ -851,7 +851,7 @@ python trace_converter.py \
 
 # Step 2: Run the Optimizer
 cd ../..
-bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
+bazel run //src/master/optimizer:optimizer_main -- /path/to/config.json
 ```
 
 ---

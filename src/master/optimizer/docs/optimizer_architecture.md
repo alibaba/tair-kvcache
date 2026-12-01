@@ -524,7 +524,7 @@ Standard analysis directly computes the overall `HitRate` from request input, an
 
 **How to run**:
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -545,7 +545,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 
 **How to run**:
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json
 ```
 
@@ -579,7 +579,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
 
 **How to run**:
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -607,7 +607,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 
 **How to run**:
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --eviction-policies lru random_lru leaf_aware_lru \
     --num-points 30 \
@@ -633,7 +633,7 @@ Chart rules: the X axis is `Capacity (GB)`, the Y axis is `HitRate (%)`; the 95%
 ### Build
 
 ```bash
-bazel build //kv_cache_manager/optimizer:optimizer_main
+bazel build //src/master/optimizer:optimizer_main
 ```
 
 ### Run the Optimizer
@@ -641,7 +641,7 @@ bazel build //kv_cache_manager/optimizer:optimizer_main
 **Method: run the binary directly**
 
 ```bash
-bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
+bazel run //src/master/optimizer:optimizer_main -- /path/to/config.json
 ```
 
 ### Offline LiteHit Multi-Capacity Analysis
@@ -651,9 +651,9 @@ A standalone entry point `lite_hit_main`, parallel to and non-interfering with t
 The trace reuses the shared `StandardTraceLoader`: the same standard-format trace can be fed to both liteHit offline analysis and directly to replay. Replay is fixed to streaming (`StreamFromFile`, memory O(1)), requiring the trace to be ordered by `timestamp_ns`. **Write events are recognized and ignored**: when a read request is submitted, all blocks are treated as written back (write-back itself is a touch), so split `write` traces have no side effect on liteHit — they are only meaningful for the replay path.
 
 ```bash
-bazel build //kv_cache_manager/optimizer:lite_hit_main //kv_cache_manager/optimizer:lite_hit_facts_query_main
-bazel run //kv_cache_manager/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
-bazel run //kv_cache_manager/optimizer:lite_hit_facts_query_main -- <facts_csv> <capacity_gb_list> <output_jsonl>
+bazel build //src/master/optimizer:lite_hit_main //src/master/optimizer:lite_hit_facts_query_main
+bazel run //src/master/optimizer:lite_hit_main -- /path/to/lite_hit_config.json
+bazel run //src/master/optimizer:lite_hit_facts_query_main -- <facts_csv> <capacity_gb_list> <output_jsonl>
 ```
 
 The config `OptimizerLiteHitConfig` reuses the online `OptimizerInstanceGroup` / `OptimizerInstanceInfo` objects (full-attention instances require `linear_step=0`):

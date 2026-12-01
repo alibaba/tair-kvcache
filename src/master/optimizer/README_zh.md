@@ -137,8 +137,8 @@ python trace_converter.py \
 
 ```bash
 bazel build \
-    //kv_cache_manager/optimizer:optimizer_main \
-    //kv_cache_manager/optimizer/analysis/script:optimizer_run
+    //src/master/optimizer:optimizer_main \
+    //src/master/optimizer/analysis/script:optimizer_run
 ```
 
 ### 步骤3: 创建配置文件
@@ -191,7 +191,7 @@ bazel build \
 ### 步骤4: 运行Optimizer
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json
 ```
 
@@ -202,7 +202,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 需要画命中率时序图时加 `--draw-chart`：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -232,7 +232,7 @@ Optimizer 模块提供多种可视化分析工具，用于分析缓存性能、�
 **注意**: 配置文件中的 `trace_file_path` 必须是标准格式trace文件。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --draw-chart
 ```
@@ -245,7 +245,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 具体配置见 `analysis/script/run/export_tree.py`。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json
 ```
 
@@ -260,7 +260,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
 > **适用范围**：Tradeoff 只适用于非分层模式。在分层模式下，容量扫描只修改 `quota_capacity`，不会修改各 tier 的 `storages[i].capacity`，因此不能代表真实分层容量权衡。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -283,7 +283,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 通过 `--eviction-policies` 对比多个驱逐策略。每个策略独立 warmup、独立计算理论命中率，并独立在达到 99% 理论命中后停止。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/config.json \
     --eviction-policies lru random_lru leaf_aware_lru ttl \
     --num-points 30 \
@@ -401,7 +401,7 @@ optimizer.ClearAllCachesAndResetStats()           # 清空所有实例并重置�
 运行：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/global_pool_unlimited.json
 ```
 
@@ -431,7 +431,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 `block_size * bytes_per_token` 决定一个 block 对应的 KV 容量；Pareto 图和容量输出都依赖这个换算。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/finite_pool.json \
     --draw-chart
 ```
@@ -479,7 +479,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 运行：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/tiered_hbm_dram.json \
     --draw-chart
 ```
@@ -530,7 +530,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 当线上每个 pod/实例独立缓存时，用 `multi_instance_replay`。输入目录下每个 JSONL 文件只能包含一个 `instance_id`。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- \
+bazel run //src/master/optimizer/analysis/script:multi_instance_replay -- \
     --trace-dir /path/to/pod_traces \
     --trace-glob "*.jsonl" \
     --output-dir /path/to/pod_replay_output \
@@ -560,7 +560,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:multi_instance_replay -- 
 非分层容量扫描使用 `tradeoff`。脚本先跑无限容量 warmup 获取理论命中率，再生成容量点；达到 99% 理论命中后停止。
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/global_pool_config.json \
     --num-points 30 \
     --min-capacity-ratio 1e-4 \
@@ -572,7 +572,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 多策略对比：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff -- \
     -c /path/to/global_pool_config.json \
     --eviction-policies lru random_lru leaf_aware_lru ttl \
     --num-points 30 \
@@ -592,7 +592,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff -- \
 先在回放时导出 lifecycle CSV：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json \
     --export-lifecycle
 ```
@@ -600,14 +600,14 @@ bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
 再生成生命周期统计和图：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i /path/to/output_result_path
 ```
 
 只打印统计、不画图：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
+bazel run //src/master/optimizer/analysis/script:analyze_lifecycle -- \
     -i /path/to/output_result_path \
     --stats-only
 ```
@@ -617,7 +617,7 @@ bazel run //kv_cache_manager/optimizer/analysis/script:analyze_lifecycle -- \
 用于看热点前缀、叶子节点和已缓存/已驱逐 block：
 
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:export_tree -- \
+bazel run //src/master/optimizer/analysis/script:export_tree -- \
     -c /path/to/config.json \
     --show-hot-paths \
     --hot-nodes 50 \
@@ -762,7 +762,7 @@ python trace_converter.py \
 
 # 步骤2: 运行Optimizer
 cd ../..
-bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
+bazel run //src/master/optimizer:optimizer_main -- /path/to/config.json
 ```
 
 ---

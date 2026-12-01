@@ -326,7 +326,7 @@ JSON格式,每行一个事件:
 ```
 
 ```bash
-bazel run //kv_cache_manager/optimizer:optimizer_main -- config.json
+bazel run //src/master/optimizer:optimizer_main -- config.json
 ```
 
 ## 多Instance支持

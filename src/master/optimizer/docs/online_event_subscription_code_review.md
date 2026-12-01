@@ -23,7 +23,7 @@
   -> LiteHit / CacheIndexer
   -> 累计查询统计和 MRC 窗口
   -> OptimizerMetricsReporter::ReportInterval
-  -> MetricsRegistry / KMonitor
+  -> MetricsRegistry
   -> Optimizer HTTP /metrics
 ```
 
@@ -152,7 +152,7 @@ OptimizerRegistryManager
 |---|---|
 | `OptimizerRegistryManager` | 保存和恢复 Optimizer Group / Instance 配置 |
 | `OnlineOptimizerManager` | 保存每个 Instance 的运行状态并执行 `TraceQuery` |
-| `OptimizerMetricsReporter` | 把 Manager 状态转换成 Prometheus / KMonitor 指标 |
+| `OptimizerMetricsReporter` | 把 Manager 状态转换成 Prometheus 指标 |
 | `OptimizerServiceImpl` | HTTP、gRPC 和 KVCM 事件共用的 TraceQuery 处理路径，以及 Optimizer API 实现 |
 | `KvcmEventSubscriber` | 发现 KVCM、同步配置并消费事件 |
 
@@ -556,7 +556,7 @@ OnlineOptimizerManager::TakeMrcMetrics
 
 OptimizerMetricsReporter::ReportInterval
   -> MetricsRegistry
-  -> KMonitor
+  -> extension
 
 PrometheusExporter::Expose
   -> HTTP GET /metrics
@@ -584,7 +584,7 @@ PrometheusExporter::Expose
 - [x] 六个 MRC 容量点在同一次持锁快照中取出。
 - [x] 保留累计 `trace_query_max_hit_rate`。
 - [x] 无事件窗口上报 0。
-- [x] Prometheus 和 KMonitor 保持相同标签和语义。
+- [x] Prometheus 保持相同标签和语义。
 
 ## 15. 步骤十三：停止和切主
 
@@ -603,7 +603,7 @@ running = false
       -> join stream worker
   -> 停止 Optimizer gRPC / HTTP
   -> join recovery 线程并停止 metrics LoopThread
-  -> Shutdown KMonitor
+  -> Shutdown extension
 ```
 
 切主顺序：
