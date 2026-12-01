@@ -495,7 +495,7 @@ class AdminServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
         self.assertIn("admin_http_port", leader_ep)
         # 单节点场景下 leader_endpoint.node_id 应和 leader_node_id 一致
         self.assertEqual(leader_ep["node_id"], resp["leader_node_id"])
-        # host 不应为空（已通过 advertised_host 或 NetUtil 填充）
+        # host 不应为空（自动选取本机 IP）
         self.assertNotEqual(leader_ep["host"], "", "leader_endpoint.host should not be empty")
         # 端口号应为正整数
         self.assertGreater(leader_ep["meta_rpc_port"], 0)
@@ -697,7 +697,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
         # 配置文件分布式锁
         kwargs[f'kvcm.distributed_lock.uri'] = self._lock_uri
         kwargs[f'kvcm.leader_elector.lease_ms'] = 2000
-        kwargs[f'kvcm.service.advertised_host'] = '127.0.0.1'
+
         # 逐个启动 worker，为每个 worker 设置不同的 custom_info
         for i in range(len(self.worker_manager.workers)):
             worker_kwargs = dict(kwargs)
@@ -707,7 +707,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
     def start_worker_by_id(self, worker_id, **kwargs):
         kwargs[f'kvcm.distributed_lock.uri'] = self._lock_uri
         kwargs[f'kvcm.leader_elector.lease_ms'] = 2000
-        kwargs[f'kvcm.service.advertised_host'] = '127.0.0.1'
+
         kwargs[f'kvcm.service.custom_info'] = f'worker-{worker_id}'
         self.assertTrue(self.worker_manager.start_worker(worker_id, **kwargs))
 
@@ -790,10 +790,10 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
             self.assertIn("self_leader_expiration_time", cluster_resp, "集群信息应该包含leader租约过期时间")
             leader_node_id = cluster_resp["leader_node_id"]
 
-            # 验证 leader_endpoint（通过 advertised_host=127.0.0.1 保证确定性）
+            # 验证 leader_endpoint
             leader_ep = cluster_resp.get("leader_endpoint", {})
             self.assertEqual(leader_ep["node_id"], leader_node_id, "leader_endpoint.node_id 应和 leader_node_id 一致")
-            self.assertEqual(leader_ep["host"], "127.0.0.1", "leader_endpoint.host 应为 advertised_host")
+            self.assertTrue(leader_ep["host"])
             leader_worker = self.worker_manager.get_worker(leader_id)
             self.assertEqual(leader_ep["meta_rpc_port"], leader_worker.env.rpc_port)
             self.assertEqual(leader_ep["meta_http_port"], leader_worker.env.http_port)
@@ -813,7 +813,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
             # follower 查询到的 leader_endpoint 也应与 leader 的一致
             follower_leader_ep = non_leader_cluster_resp.get("leader_endpoint", {})
             self.assertEqual(follower_leader_ep["node_id"], leader_node_id)
-            self.assertEqual(follower_leader_ep["host"], "127.0.0.1")
+            self.assertEqual(follower_leader_ep["host"], leader_ep["host"])
             self.assertEqual(follower_leader_ep["admin_http_port"], leader_worker.env.admin_http_port)
             self.assertEqual(follower_leader_ep.get("custom_info", ""), f"worker-{leader_id}",
                              "follower 查询到的 custom_info 也应与 leader 配置一致")

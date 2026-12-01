@@ -21,11 +21,14 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
+    ErrorCode UpdateEpochLease(
+        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
     ErrorCode
     GetLockHolder(const std::string &lock_key, std::string &out_current_value, int64_t &out_expire_time_ms) override;
+    ErrorCode CreateValue(const std::string &key, const std::string &value) override;
     ErrorCode SetValue(const std::string &key, const std::string &value) override;
     ErrorCode GetValue(const std::string &key, std::string &out_value) override;
 
@@ -186,6 +189,7 @@ private:
 
     // 读取文件内容
     ErrorCode ReadFileContent(int fd, std::string &content);
+    ErrorCode ReadFile(const std::string &path, std::string &content);
 
     // 写入文件内容
     ErrorCode WriteFileContent(int fd, const std::string &content);
@@ -194,14 +198,19 @@ private:
     bool IsLockExpired(const std::string &lock_content, int64_t &expire_time_ms);
 
     // 序列化锁内容（value:expire_time_ms格式）
-    std::string SerializeLockContent(const std::string &lock_value, int64_t expire_time_ms) const;
+    std::string SerializeLockContent(const std::string &lock_value, int64_t expire_time_ms, uint64_t epoch = 0) const;
 
     // 解析锁内容，返回是否成功解析出value和expire_time_ms
-    bool
-    ParseLockContent(const std::string &lock_content, std::string &out_lock_value, int64_t &out_expire_time_ms) const;
+    bool ParseLockContent(const std::string &lock_content,
+                          std::string &out_lock_value,
+                          int64_t &out_expire_time_ms,
+                          uint64_t *epoch = nullptr) const;
 
     // 原子写入文件（write-to-temp + rename）
-    ErrorCode WriteFileAtomic(const std::string &file_path, const std::string &content);
+    ErrorCode WriteFileAtomic(const std::string &file_path,
+                              const std::string &content,
+                              bool exclusive = false,
+                              bool durable = false);
 
     // 获取KV存储文件的完整路径
     std::string GetKVFilePath(const std::string &key) const;

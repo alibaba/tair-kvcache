@@ -62,6 +62,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(2, config.GetServiceIoThreadNum());
         ASSERT_EQ(16, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(134217728u, config.GetServiceGrpcMemoryQuotaBytes());
+        ASSERT_EQ("127.0.0.9", config.GetAdvertisedHost());
         ASSERT_TRUE(config.IsEnableDebugService());
     }
     // from environ
@@ -103,6 +104,59 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_TRUE(config.IsEnableDebugService());
         ASSERT_EQ(3, config.GetLogLevel());
     }
+}
+
+TEST_F(ServerConfigTest, ProxyPortsDefaultOnlyWhenNotConfigured) {
+    ServerConfig ordinary;
+    ASSERT_TRUE(ordinary.Parse("", {}));
+    EXPECT_EQ(0, ordinary.GetServiceRpcPort());
+    EXPECT_EQ(0, ordinary.GetServiceHttpPort());
+
+    ServerConfig proxy;
+    ASSERT_TRUE(proxy.Parse("", {{"kvcm.service.worker_type", "proxy"}}));
+    EXPECT_EQ(7381, proxy.GetServiceRpcPort());
+    EXPECT_EQ(7382, proxy.GetServiceHttpPort());
+
+    const auto config_file = GetPrivateTestDataPath() + "server_config_simple.conf";
+    ASSERT_TRUE(proxy.Parse(config_file, {{"kvcm.service.worker_type", "proxy"}}));
+    EXPECT_EQ(6381, proxy.GetServiceRpcPort());
+    EXPECT_EQ(6382, proxy.GetServiceHttpPort());
+
+    // An explicit invalid port must reach ProxyWorker validation, not become a default.
+    ASSERT_TRUE(proxy.Parse("", {{"kvcm.service.worker_type", "proxy"}, {"kvcm.service.rpc_port", "0"}}));
+    EXPECT_EQ(0, proxy.GetServiceRpcPort());
+    EXPECT_EQ(7382, proxy.GetServiceHttpPort());
+
+    ScopedEnv alias("kvcm_service_rpc_port", "8381");
+    ScopedEnv dotted("kvcm.service.rpc_port", "9381");
+    ScopedEnv http("kvcm_service_http_port", "8382");
+    ASSERT_TRUE(proxy.Parse("", {{"kvcm.service.worker_type", "proxy"}, {"kvcm.service.rpc_port", "7383"}}));
+    EXPECT_EQ(9381, proxy.GetServiceRpcPort());
+    EXPECT_EQ(8382, proxy.GetServiceHttpPort());
+}
+
+TEST_F(ServerConfigTest, AdvertisedHostPreservesConfigurationAndEnvironmentOverrides) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
+
+    const auto config_file = GetPrivateTestDataPath() + "server_config_simple.conf";
+    ASSERT_TRUE(config.Parse(config_file, {{"kvcm.service.advertised_host", "127.0.0.2"}}));
+    EXPECT_EQ("127.0.0.2", config.GetAdvertisedHost());
+
+    {
+        ScopedEnv env("kvcm_service_advertised_host", "127.0.0.3");
+        ASSERT_TRUE(config.Parse(config_file, {}));
+        EXPECT_EQ("127.0.0.3", config.GetAdvertisedHost());
+        ScopedEnv dotted_env("kvcm.service.advertised_host", "127.0.0.4");
+        ASSERT_TRUE(config.Parse(config_file, {}));
+        EXPECT_EQ("127.0.0.4", config.GetAdvertisedHost());
+    }
+
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
+    ASSERT_TRUE(config.Parse(config_file, {{"kvcm.service.advertised_host", ""}}));
+    EXPECT_TRUE(config.GetAdvertisedHost().empty());
 }
 
 TEST_F(ServerConfigTest, AccessLogPayloadModeDefaultsToMetadata) {
@@ -680,6 +734,12 @@ TEST_F(ServerConfigTest, TestUnderscoreEnvFallback) {
         ASSERT_TRUE(config.Check());
         ASSERT_EQ("redis://dotted-wins", config.GetRegistryStorageUri());
     }
+}
+
+TEST_F(ServerConfigTest, ExplicitlyEmptyProxyDiscoveryUriIsInvalid) {
+    ScopedEnv empty("kvcm_proxy_discovery_uri", "");
+    ServerConfig config;
+    EXPECT_FALSE(config.Parse("", {}));
 }
 
 TEST_F(ServerConfigTest, RedisHealthProbeSwitch) {

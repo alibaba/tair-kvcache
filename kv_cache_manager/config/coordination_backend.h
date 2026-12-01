@@ -108,6 +108,18 @@ public:
     virtual ErrorCode
     GetLockHolder(const std::string &lock_key, std::string &out_current_value, int64_t &out_expire_time_ms) = 0;
 
+    enum class LeaseAction {
+        Acquire,
+        Renew,
+        Release
+    };
+    // Partition election only. Acquire returns the durable epoch of this lease;
+    // Renew and Release require both the same process incarnation and epoch.
+    virtual ErrorCode UpdateEpochLease(
+        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+        return EC_UNIMPLEMENTED;
+    }
+
     // ---- Key-Value Storage ----
 
     /**
@@ -124,6 +136,9 @@ public:
      *         - EC_ERROR: Other errors
      */
     virtual ErrorCode SetValue(const std::string &key, const std::string &value) = 0;
+
+    // Atomically create a key. Existing keys retain their value and return EC_EXIST.
+    virtual ErrorCode CreateValue(const std::string &key, const std::string &value) = 0;
 
     /**
      * @brief Get the value associated with a key
