@@ -1,11 +1,11 @@
 #include <getopt.h>
+#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
-#include "src/master/common/unittest.h"
 #include "src/master/service/command_line.h"
 #include "src/master/service/process_extension.h"
 
@@ -117,3 +117,11 @@ TEST(ProcessExtensionTest, TerminationDuringExtensionStartDrainsServerBeforeRetu
 }
 } // namespace
 } // namespace kv_cache_manager
+
+int main(int argc, char **argv) {
+    // CommandLine owns logging in each child. The shared unittest main starts
+    // logger threads before fork, which cannot be joined by the child at exit.
+    // An explicit main also avoids selecting a dependency's test entry point.
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

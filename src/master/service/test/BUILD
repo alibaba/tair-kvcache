@@ -4,9 +4,9 @@ cc_test(
     name = "ProcessExtensionTest",
     srcs = ["process_extension_test.cc"],
     deps = [
-        "//src/master/common:unittest",
         "//src/master/service",
         "//src/master/service:process_extension",
+        "@com_google_googletest//:gtest",
     ],
 )
 
