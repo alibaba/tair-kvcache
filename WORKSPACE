@@ -1,11 +1,6 @@
 workspace(name = "kv_cache_manager")
 
-local_repository(
-    name = "tair_kvcache_deps",
-    path = "open_source/deps",
-)
-
-load("//open_source:workspace.bzl", "kv_cache_manager_workspace")
+load("//bazel:workspace.bzl", "kv_cache_manager_workspace")
 
 kv_cache_manager_workspace()
 

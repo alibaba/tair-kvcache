@@ -2,6 +2,6 @@ setuptools==60.5.0
 grpcio==1.62.0
 grpcio-tools==1.62.0
 protobuf==4.25
--r ./requirements_kvcm_ops.txt
+-r ../../package/kvcm_ops/requirements.txt
 pydantic==2.13.4
 orjson==3.12.0

@@ -41,8 +41,8 @@ Ubuntu 环境的系统依赖也同步到 [setup_env_ubuntu.sh](../../tools/scrip
 该脚本不安装 Connector 静态检查工具，可按下方通用镜像示例补充。
 Python 的 `redis` 包保留为现有维护脚本的协议客户端，可连接 Valkey 或 Redis 服务。
 
-近期新增的 msgpack-cxx、xxHash、zstd 和 Mooncake 升级由 `open_source/deps/*.bzl` 下载和构建；
-`pydantic`、`orjson`、`grpcio-tools` 及 kvcm_ops 的运行依赖由 `open_source/deps/requirements_lock_cpu.txt` 管理。
+近期新增的 msgpack-cxx、xxHash、zstd 和 Mooncake 升级由 `bazel/repositories/*.bzl` 下载和构建；
+`pydantic`、`orjson`、`grpcio-tools` 及 kvcm_ops 的运行依赖由 `bazel/python/requirements_lock_cpu.txt` 管理。
 它们继续使用 Bazel 的依赖声明。CUDA/MUSA 和推理引擎仍由对应的 Connector 开发环境提供；
 `ty check` 所需的引擎 Python 环境见 [Connector 开发说明](../../kv_cache_manager/py_connector/README.md#type-environment)。
 

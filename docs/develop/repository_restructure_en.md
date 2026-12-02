@@ -30,17 +30,36 @@ This restructure flattens the Master components directly under `src/master/` in 
 | *(none)* | `src/client/` | Reserved for the unified cache client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | Default open-source stubs aligned with the `src/` layout |
 
-### 2. Decoupled Dependency and Extension Repositories (`@tair_kvcache_deps` & `@tair_kvcache_ext`)
+### 2. Explicit Build Assembly and Dependency Entry Points
 
-This restructure introduces two standard Bazel `local_repository` entry points in `WORKSPACE` to cleanly separate **third-party dependency sources** from **pluggable code extensions**, replacing the legacy tracked-symlink switching flow:
+The public repository builds independently. An embedding workspace references one
+checkout through a local repository and assembles its complete build graph from
+its own root. Public `.bazelrc` does not import parent configuration, and source
+directories are no longer replaced through an overlay.
 
-| Bazel Repository | Default Path | Responsibility | Why Separate / When to Override |
-| --- | --- | --- | --- |
-| `@tair_kvcache_deps` | `open_source/deps/` | **Third-party dependency declarations & mirrors**: hosts `http.bzl`, `git.bzl`, `pip.bzl`, `requirements_*.txt`, and external dependency BUILD definitions | Purely controls where external packages are fetched from; downstream or air-gapped environments can redirect via `--override_repository=tair_kvcache_deps=...` or `TAIR_KVCACHE_OVERLAY_ROOT` in `../.internal_bazelrc` without creating symlinks in this tree |
-| `@tair_kvcache_ext` | `open_source/` | **Pluggable source extensions & runtime wiring**: hosts `workspace.bzl`, `runtime_deps.bzl`, and default open-source stubs under `open_source/src/` (storage backends, service discovery, monitoring hooks, and client SDK hooks) | Controls compile-time business extensions; an enclosing superproject can inject custom backends, discovery plugins, or exporters cleanly via `.bazelrc` (`try-import %workspace%/../.internal_bazelrc`) and `TAIR_KVCACHE_OVERLAY_ROOT` (or `--override_repository=tair_kvcache_ext=...`) without modifying tracked files |
+| Location | Responsibility |
+| --- | --- |
+| `WORKSPACE`, `bazel/workspace*.bzl` | Current dependency and toolchain initialization |
+| `thirdparty/<library>/` | Adapters, patches, provenance and required vendored sources; consolidated libraries use a colocated `repositories.bzl` |
+| `bazel/repositories/` | Remaining Git/HTTP declarations awaiting per-library extraction |
+| `bazel/python/` | Public Python requirements and lock file |
+| `package/kvcm_ops/requirements.txt` | Package-owned runtime requirements, independent of an embedding dependency directory |
+| `open_source/src/` | Default extension implementations in the same Bazel repository as the public sources |
 
-- **Pluggable monitoring**: open-source builds keep core metrics interfaces, Prometheus exporter, and extension hooks, removing tight coupling to proprietary monitoring backends.
-- **Self-contained open-source defaults**: `.bazelversion`, `.bazeliskrc`, and public archive URLs work out of the box with no extra setup.
+Public interfaces and build settings select storage, process lifecycle, Client
+SDK and service discovery implementations. Embedding builds bind their own
+implementations while reusing the public Master entry point and startup flow.
+They do not replace source directories or same-named stub classes.
+
+Shared WORKSPACE initialization accepts an explicit `pip_setup` function. A
+standalone build uses its public lock file; an embedding workspace can supply its
+Python resolution settings. Shared C++ dependencies need one repository identity
+and validation of all consumers against the chosen version and patches.
+
+The old `@tair_kvcache_deps` / `@tair_kvcache_ext` overlay entry points and automatic
+parent imports have been retired from the public build. Embedding configuration
+must migrate with them. Bzlmod migration is still pending; the current WORKSPACE
+entry point is not evidence of a completed MODULE migration.
 
 ### 3. CI and Documentation Alignment
 

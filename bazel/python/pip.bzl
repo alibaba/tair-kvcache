@@ -9,7 +9,7 @@ PIP_EXTRA_ARGS = [
 def pip_deps():
     pip_parse(
         name = "pip_cpu",
-        requirements_lock = "@tair_kvcache_deps//:requirements_lock_cpu.txt",
+        requirements_lock = Label("//bazel/python:requirements_lock_cpu.txt"),
         extra_pip_args = PIP_EXTRA_ARGS,
         timeout = 3600,
     )

@@ -7,7 +7,7 @@ into a component-specific tree. Downloaded archives remain in the Bazel cache.
 A dependency's repository definition records its source revision, checksum and
 ordered patch set. The gRPC, bazel-skylib and yalantinglibs definitions already
 live alongside their adapters in `repositories.bzl`; remaining definitions are
-being migrated from `open_source/deps/` and `open_source/workspace.bzl`.
+being migrated from `bazel/repositories/` and `bazel/workspace.bzl`.
 
 Use one repository identity for a shared dependency in an embedding build.
 Explicit version or patch overrides require rebuilding its public consumers as

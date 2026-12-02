@@ -30,17 +30,24 @@
 | （无） | `src/client/` | 预留给后续开源的统一缓存 Client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | 默认依赖与外部扩展桩实现同步对齐 `src/` 分层 |
 
-### 2. 构建与扩展机制解耦（`@tair_kvcache_deps` 与 `@tair_kvcache_ext`）
+### 2. 显式构建装配与依赖入口
 
-本次重构引入了两个标准 Bazel 本地外部仓库（在 `WORKSPACE` 中通过 `local_repository` 声明），分别负责**第三方依赖源**与**可插拔扩展实现**，替代旧的仓内目录软链切换机制：
+公共仓库可独立构建；下游仓库通过本地仓库映射引用这一份源码，并在自己的 Bazel 根组织整体构建。公共 `.bazelrc` 不读取父目录配置，也不再通过 overlay 替换源码目录。
 
-| Bazel 仓库名 | 默认指向路径 | 具体职责 | 为什么单独拆分 / 何时覆写 |
-| --- | --- | --- | --- |
-| `@tair_kvcache_deps` | `open_source/deps/` | **第三方依赖清单与下载源**：集中管理 `http.bzl`、`git.bzl`、`pip.bzl`、`requirements_*.txt` 及依赖构建规则 | 仅涉及第三方包镜像与版本锁定；如果下游/离线环境只需替换下载镜像，可通过 `--override_repository=tair_kvcache_deps=...` 或父仓 `.internal_bazelrc` 设置 `TAIR_KVCACHE_OVERLAY_ROOT` 覆写，无需在开源仓内建立软链 |
-| `@tair_kvcache_ext` | `open_source/` | **可插拔源码扩展与运行期装配**：包含 `workspace.bzl`、`runtime_deps.bzl`，以及开源主线预留扩展点的默认桩实现（位于 `open_source/src/`，涵盖存储后端、服务发现、监控扩展与客户端 SDK 接口） | 涉及编译期注入的业务扩展实现；下游作为父仓引入本仓时，`.bazelrc` 自动 `try-import %workspace%/../.internal_bazelrc` 并通过 `TAIR_KVCACHE_OVERLAY_ROOT`（或 `--override_repository=tair_kvcache_ext=...`）无侵入替换，不修改仓库内受控文件 |
+| 位置 | 职责 |
+| --- | --- |
+| `WORKSPACE`、`bazel/workspace*.bzl` | 当前依赖初始化与工具链入口 |
+| `thirdparty/<库>/` | 库的适配、补丁、来源及必要 vendored 源码；已归一的库使用同目录 `repositories.bzl` |
+| `bazel/repositories/` | 尚待按库拆出的 Git/HTTP 声明聚合 |
+| `bazel/python/` | 公共 Python 依赖与锁文件 |
+| `package/kvcm_ops/requirements.txt` | kvcm_ops 自身的运行依赖，打包时不读取下游依赖目录 |
+| `open_source/src/` | 公共默认扩展实现，与公共源码属于同一个 Bazel 仓库 |
 
-- **监控与扩展解耦**：开源仓库保留通用监控抽象、Prometheus exporter 及标准扩展注册接口，移除与特定专有监控后端的强耦合。
-- **独立纯开源配置**：默认直接以仓库内的 `.bazelversion`、`.bazeliskrc` 和公开下载源开箱编译，无需任何外部环境变量或覆写配置。
+存储、进程生命周期、Client SDK、服务发现等扩展由公开接口及构建设置选择实现。下游使用自己的构建配置绑定实现，复用公共 Master 的主程序和启动流程；不以同名占位类或源码目录覆盖替换实现。
+
+共享 WORKSPACE 初始化接受显式的 `pip_setup` 函数；独立构建默认使用公共锁文件，下游可以提供自己的 Python 解析设置。C++ 共用依赖仍需统一仓库身份，并验证选定版本及补丁下的所有消费者。
+
+旧 `@tair_kvcache_deps` / `@tair_kvcache_ext` 覆盖入口与父目录自动导入已退出公共构建。下游需要同步迁移配置，而非继续传入 overlay 环境变量。Bzlmod 迁移尚未完成，不能把当前 WORKSPACE 入口视作 MODULE 验收。
 
 ### 3. CI 与仓库元数据同步
 

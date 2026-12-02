@@ -1,3 +1,4 @@
+load("@kv_cache_manager//thirdparty/six:repositories.bzl", "six_repository")
 load("@kv_cache_manager//thirdparty/grpc:repositories.bzl", "grpc_repository")
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 
@@ -56,16 +57,7 @@ def git_deps():
         ],
     )
 
-    http_archive(
-        name = "six_archive",
-        build_file = clean_dep("@kv_cache_manager//thirdparty/six:six.BUILD"),
-        sha256 = "105f8d68616f8248e24bf0e9372ef04d3cc10104f1980f54d57b2ce73a5ad56a",
-        strip_prefix = "six-1.10.0",
-        urls = [
-            "http://mirror.bazel.build/pypi.python.org/packages/source/s/six/six-1.10.0.tar.gz",
-            "http://pypi.python.org/packages/source/s/six/six-1.10.0.tar.gz",
-        ],
-    )
+    six_repository()
 
     http_archive(
         name = "zlib_archive",

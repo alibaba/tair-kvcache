@@ -3,6 +3,8 @@ load("@rules_python//python:packaging.bzl", "py_wheel")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["requirements.txt"])
+
 py_test(
     name = "dynamic_quota_test",
     srcs = ["test/dynamic_quota_test.py"],
@@ -25,7 +27,7 @@ py_wheel(
     name = "kvcm_ops_wheel",
     distribution = "kvcm_ops",
     python_tag = "py3",
-    requires_file = "@tair_kvcache_deps//:requirements_kvcm_ops.txt",
+    requires_file = ":requirements.txt",
     strip_path_prefixes = ["package"],
     version = "0.1.0",
     deps = [":kvcm_ops_lib"],
@@ -37,11 +39,11 @@ py_test(
     srcs = ["test/wheel_metadata_test.py"],
     args = [
         "$(location :kvcm_ops_wheel)",
-        "$(location @tair_kvcache_deps//:requirements_kvcm_ops.txt)",
+        "$(location :requirements.txt)",
     ],
     data = [
         ":kvcm_ops_wheel",
-        "@tair_kvcache_deps//:requirements_kvcm_ops.txt",
+        ":requirements.txt",
     ],
     main = "test/wheel_metadata_test.py",
 )
