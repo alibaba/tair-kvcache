@@ -22,7 +22,7 @@ python3 -m kvcm_ops config_server server_capability --url http://127.0.0.1:9101
 ```bash
 pip install kvcm_ops-0.1.0-py3-none-any.whl
 # 或者在仓库内直接 -m
-cd KVCacheManager/github-opensource/package
+cd package
 python3 -m kvcm_ops config_server --help
 ```
 

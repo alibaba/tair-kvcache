@@ -15,7 +15,7 @@ For full build details (Bazel cache, optional backends `--config=mooncake/vcns`)
 
 ## Steps
 
-1. **Set up the environment**: confirm `bazelisk --version` works. All bazel commands must run inside the `github-opensource/` directory.
+1. **Set up the environment**: confirm `bazelisk --version` works. All bazel commands must run at the repository root.
 
 2. **Build the binaries**:
 
