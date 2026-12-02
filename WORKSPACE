@@ -5,11 +5,7 @@ local_repository(
     path = "open_source/deps",
 )
 
-local_repository(
-    name = "tair_kvcache_ext",
-    path = "open_source",
-)
-load("@tair_kvcache_ext//:workspace.bzl", "kv_cache_manager_workspace")
+load("//open_source:workspace.bzl", "kv_cache_manager_workspace")
 
 kv_cache_manager_workspace()
 
@@ -35,5 +31,3 @@ load("@hedron_compile_commands//:workspace_setup_transitive_transitive_transitiv
 
 hedron_compile_commands_setup_transitive_transitive_transitive()
 
-load("@tair_kvcache_ext//:runtime_deps.bzl", "runtime_dependencies")
-runtime_dependencies()
