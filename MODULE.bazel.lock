@@ -150,7 +150,7 @@
     },
     "//bazel:dependencies.bzl%dependencies": {
       "general": {
-        "bzlTransitiveDigest": "2uWIfXKHgyGPBTNtY4LYGeyPA8GGU/KgwI+T6+fHTOs=",
+        "bzlTransitiveDigest": "Iztg5NQ31ncbagxneIJvuuXT+ntfcQW9ifJF+T/OQQ8=",
         "usagesDigest": "0fC+WAiTrA6fdCR45TZZ4BluD+QIRB7S41EDpOquDtE=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
