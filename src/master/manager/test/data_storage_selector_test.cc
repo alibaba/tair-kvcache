@@ -30,7 +30,6 @@
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
-#include "src/master/data_storage/tair_mempool_backend.h"
 
 using namespace kv_cache_manager;
 
@@ -287,9 +286,12 @@ TEST_F(DataStorageSelectorTest, TestCopyControl) {
 }
 
 TEST_F(DataStorageSelectorTest, TestSelectTairMempoolSsdByExactType) {
-    const auto dram = std::make_shared<TairMempoolBackend>(metrics_registry_);
+    DataStorageManager manager(metrics_registry_);
+    const auto dram = manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    ASSERT_NE(nullptr, dram);
     dram->config_ = StorageConfig(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace_dram", nullptr);
-    const auto ssd = std::make_shared<TairMempoolBackend>(metrics_registry_);
+    const auto ssd = manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD);
+    ASSERT_NE(nullptr, ssd);
     ssd->config_ = StorageConfig(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD, "pace_ssd", nullptr);
     const std::vector<std::shared_ptr<DataStorageBackend>> candidates{dram, ssd};
 
