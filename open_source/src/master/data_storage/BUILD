@@ -4,14 +4,14 @@ cc_library(
     name = "backend_factory",
     srcs = ["backend_factory.cc"],
     defines = select({
-        "@//src/master/data_storage:enable_vcns": ["ENABLE_VCNS=1"],
+        "@kv_cache_manager//src/master/data_storage:enable_vcns": ["ENABLE_VCNS=1"],
         "//conditions:default": [],
     }),
     deps = [
         ":tair_mempool",
-        "@//src/master/data_storage:backend_factory_api",
+        "@kv_cache_manager//src/master/data_storage:backend_factory_api",
     ] + select({
-        "@//src/master/data_storage:enable_vcns": [":vcns_hf3fs"],
+        "@kv_cache_manager//src/master/data_storage:enable_vcns": [":vcns_hf3fs"],
         "//conditions:default": [],
     }),
 )
@@ -25,12 +25,12 @@ cc_library(
         "vcns_hf3fs_backend.h",
     ],
     target_compatible_with = select({
-        "@//src/master/data_storage:enable_vcns": [],
+        "@kv_cache_manager//src/master/data_storage:enable_vcns": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
-        "@//src/master/common",
-        "@//src/master/data_storage:common_define",
+        "@kv_cache_manager//src/master/common",
+        "@kv_cache_manager//src/master/data_storage:common_define",
     ],
 )
 
@@ -43,7 +43,7 @@ cc_library(
         "tair_mempool_backend.h",
     ],
     deps = [
-        "@//src/master/common",
-        "@//src/master/data_storage:common_define",
+        "@kv_cache_manager//src/master/common",
+        "@kv_cache_manager//src/master/data_storage:common_define",
     ],
 )

@@ -38,13 +38,8 @@ emit_git_status() {
 }
 
 emit_git_status STABLE_GIT . "${KVCM_GIT_BRANCH:-}"
-if [[ -e ./internal_source ]]; then
-    stub_directory=$(cd ./internal_source 2>/dev/null && pwd -P)
-elif [[ -f ../.internal_bazelrc ]]; then
-    stub_directory=$(cd .. 2>/dev/null && pwd -P)
-else
-    stub_directory=""
-fi
+# An embedding build may supply its checkout explicitly. Never inspect parents.
+stub_directory=${1:-}
 emit_git_status STABLE_STUB_GIT "$stub_directory" "${KVCM_STUB_GIT_BRANCH:-}"
 echo "STABLE_KVCM_VERSION 0.0.1"
 # Used by py_wheel version templates; keep stable so repeat packaging for the

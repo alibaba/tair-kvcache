@@ -50,7 +50,7 @@ flowchart TD
 
 ## 约束
 
-- `CommandLine` 在 Server 初始化前启动可选 `ProcessExtension`，在 Server 停止、等待并销毁后关闭扩展；扩展不改变分片选主与 Storage 生命周期。默认扩展为空实现，替换工厂由 `@tair_kvcache_ext` 提供，详见 [进程扩展](docs/develop/process_extensions.md)。
+- `CommandLine` 在 Server 初始化前启动可选 `ProcessExtension`，在 Server 停止、等待并销毁后关闭扩展；扩展不改变分片选主与 Storage 生命周期。默认扩展为空实现，实现由 `//src/master/service:process_extension_impl` 构建设置选择，详见 [进程扩展](docs/develop/process_extensions.md)。
 
 - **Instance 隔离**：KVCache 仅在同一个 `instance_id` 内复用，跨 Instance 不匹配。
 

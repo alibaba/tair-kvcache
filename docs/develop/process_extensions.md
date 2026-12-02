@@ -1,9 +1,15 @@
 # Process extensions
 
 The server keeps its existing `main → CommandLine::Run → Server` entry point.
-`ProcessExtension` supports optional process-scoped services through the existing
-`@tair_kvcache_ext` extension boundary. The default open-source factory returns a no-op;
+`ProcessExtension` supports optional process-scoped services through the
+`//src/master/service:process_extension_impl` label build setting. The default open-source factory returns a no-op;
 building and running the open-source server requires no other implementation.
+
+An embedding workspace selects its implementation with
+`--@kv_cache_manager//src/master/service:process_extension_impl=//path/to:implementation`.
+The implementation depends on the public `process_extension` interface target;
+the public source does not import implementation headers. Use `cquery` to inspect
+the selected target for a particular configuration.
 
 The interface is in `src/master/service/process_extension.h`. An extension
 implements `Start(context)` and `Stop() noexcept`. The context contains the

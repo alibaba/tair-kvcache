@@ -27,9 +27,9 @@ def git_deps():
             "https://github.com/bazelbuild/rules_python/archive/084b877c98b580839ceab2b071b02fc6768f3de6.tar.gz",
         ],
         patches = [
-            "@//patches/rules_python:0001-add-extra-data.patch",
-            "@//patches/rules_python:0002-remove-import-from-rules_cc.patch",
-            "@//patches/rules_python:0001-xx.patch",
+            "@kv_cache_manager//patches/rules_python:0001-add-extra-data.patch",
+            "@kv_cache_manager//patches/rules_python:0002-remove-import-from-rules_cc.patch",
+            "@kv_cache_manager//patches/rules_python:0001-xx.patch",
         ],
     )
     http_archive(
@@ -57,7 +57,7 @@ def git_deps():
 
     http_archive(
         name = "six_archive",
-        build_file = clean_dep("@//3rdparty/six:six.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/six:six.BUILD"),
         sha256 = "105f8d68616f8248e24bf0e9372ef04d3cc10104f1980f54d57b2ce73a5ad56a",
         strip_prefix = "six-1.10.0",
         urls = [
@@ -68,7 +68,7 @@ def git_deps():
 
     http_archive(
         name = "zlib_archive",
-        build_file = clean_dep("@//3rdparty/zlib:zlib.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/zlib:zlib.BUILD"),
         strip_prefix = "zlib-1.2.11",
         type = "tar.gz",
         urls = [
@@ -111,11 +111,11 @@ def git_deps():
             "https://github.com/grpc/grpc/archive/109c570727c3089fef655edcdd0dd02cc5958010.tar.gz",
         ],
         patches = [
-            "@//patches/grpc:0001-Rename-gettid-functions.patch",
-            "@//patches/grpc:0002-shutdown-server-on-first-bind-failure.patch",
-            "@//patches/grpc:0003-match-pending-calls-before-publishing-receives.patch",
-            "@//patches/grpc:0004-queue-transport-writes-before-later-arrivals.patch",
-            "@//patches/grpc:0005-refresh-clock-for-incoming-deadlines.patch",
+            "@kv_cache_manager//patches/grpc:0001-Rename-gettid-functions.patch",
+            "@kv_cache_manager//patches/grpc:0002-shutdown-server-on-first-bind-failure.patch",
+            "@kv_cache_manager//patches/grpc:0003-match-pending-calls-before-publishing-receives.patch",
+            "@kv_cache_manager//patches/grpc:0004-queue-transport-writes-before-later-arrivals.patch",
+            "@kv_cache_manager//patches/grpc:0005-refresh-clock-for-incoming-deadlines.patch",
         ],
     )
 
@@ -128,8 +128,8 @@ def git_deps():
             "https://codeload.github.com/Tencent/rapidjson/tar.gz/f54b0e47a08782a6131cc3d60f94d038fa6e0a51",
             "https://github.com/Tencent/rapidjson/archive/f54b0e47a08782a6131cc3d60f94d038fa6e0a51.tar.gz",
         ],
-        patches = ["@//3rdparty/rapidjson:0001-document_h.patch"],
-        build_file = clean_dep("@//3rdparty/rapidjson:rapidjson.BUILD"),
+        patches = ["@kv_cache_manager//3rdparty/rapidjson:0001-document_h.patch"],
+        build_file = clean_dep("@kv_cache_manager//3rdparty/rapidjson:rapidjson.BUILD"),
     )
 
     http_archive(
@@ -142,11 +142,11 @@ def git_deps():
             "https://github.com/alibaba/havenask/archive/3c973500afbd40933eb0a80cfdfb6592274377fb.tar.gz",
         ],
         patches = [
-            "@//patches/havenask:havenask.patch",
-            "@//patches/havenask:anet.patch",
-            "@//patches/havenask:0002-fix-Thread-create-exception-safety.patch",
+            "@kv_cache_manager//patches/havenask:havenask.patch",
+            "@kv_cache_manager//patches/havenask:anet.patch",
+            "@kv_cache_manager//patches/havenask:0002-fix-Thread-create-exception-safety.patch",
         ],
-        build_file = clean_dep("@//3rdparty/havenask:havenask.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/havenask:havenask.BUILD"),
     )
 
     http_archive(
@@ -159,9 +159,9 @@ def git_deps():
             "https://github.com/nacos-group/nacos-sdk-cpp/archive/2b4104d2524776dff236a228ad2abff4676fb916.tar.gz",
         ],
         patches = [
-            "@//patches/nacos_sdk_cpp:nacos-compile.patch",
+            "@kv_cache_manager//patches/nacos_sdk_cpp:nacos-compile.patch",
         ],
-        build_file = clean_dep("@//3rdparty/nacos_sdk_cpp:nacos_sdk_cpp.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/nacos_sdk_cpp:nacos_sdk_cpp.BUILD"),
     )
 
     http_archive(
@@ -173,7 +173,7 @@ def git_deps():
             "https://codeload.github.com/jbeder/yaml-cpp/tar.gz/9a3624205e8774953ef18f57067b3426c1c5ada6",
             "https://github.com/jbeder/yaml-cpp/archive/9a3624205e8774953ef18f57067b3426c1c5ada6.tar.gz",
         ],
-        build_file = clean_dep("@//3rdparty/yaml-cpp:BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/yaml-cpp:BUILD"),
     )
 
     http_archive(
@@ -185,18 +185,18 @@ def git_deps():
             "https://codeload.github.com/openanolis/Mooncake/tar.gz/211b75742b6d1fee739ad9a486f2ae9ce2695847",
             "https://github.com/openanolis/Mooncake/archive/211b75742b6d1fee739ad9a486f2ae9ce2695847.tar.gz",
         ],
-        build_file = clean_dep("@//3rdparty/mooncake:mooncake.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/mooncake:mooncake.BUILD"),
         patches = [
-            clean_dep("@//patches/mooncake:0001-fix-spinlock-gcc10-compat.patch"),
-            clean_dep("@//patches/mooncake:0002-fix-missing-gflags-include.patch"),
-            clean_dep("@//patches/mooncake:0003-fix-linux-memfd-header-compat.patch"),
+            clean_dep("@kv_cache_manager//patches/mooncake:0001-fix-spinlock-gcc10-compat.patch"),
+            clean_dep("@kv_cache_manager//patches/mooncake:0002-fix-missing-gflags-include.patch"),
+            clean_dep("@kv_cache_manager//patches/mooncake:0003-fix-linux-memfd-header-compat.patch"),
         ],
         patch_args = ["-p1"],
     )
 
     http_archive(
         name = "curl",
-        build_file = clean_dep("@//3rdparty/curl:curl.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//3rdparty/curl:curl.BUILD"),
         sha256 = "e9c37986337743f37fd14fe8737f246e97aec94b39d1b71e8a5973f72a9fc4f5",
         strip_prefix = "curl-7.60.0",
         urls = [
