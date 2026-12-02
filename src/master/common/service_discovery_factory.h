@@ -11,12 +11,9 @@ namespace kv_cache_manager {
  * 按 URL 形式的服务发现配置创建并初始化对应的 ServiceDiscovery 实例。
  *
  * 支持的 URL：
- *   - vipserver://<domain>[?timeout=<sec>]
- *       例：vipserver://pace.meta.vipserver?timeout=10
- *   - spectrum://<virtual_service_id>[?cache_time=<sec>&retry_time=<n>&timeout=<ms>]
- *       例：spectrum://v-ad2d143d?cache_time=30&retry_time=3&timeout=5000
  *   - static://<ip:port>[,<ip:port>...]
  *       例：static://11.22.33.44:8080,33.55.66.77:8080
+ *   - 扩展 scheme：由构建选中的 ServiceDiscoveryExtension 解释
  *   - 空字符串：返回 nullptr，调用方按"不使用服务发现"语义降级（走静态 domain）
  *
  * 行为：

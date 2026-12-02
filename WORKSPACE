@@ -23,6 +23,9 @@ load("@tair_kvcache_ext//:workspace.bzl", "kv_cache_manager_workspace")
 
 kv_cache_manager_workspace()
 
+load("@kv_cache_manager//bazel:workspace_bootstrap.bzl", "workspace_bootstrap")
+workspace_bootstrap()
+
 load("@kv_cache_manager//bazel:workspace_setup.bzl", "workspace_setup")
 
 workspace_setup()

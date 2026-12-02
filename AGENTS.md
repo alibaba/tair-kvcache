@@ -11,6 +11,8 @@
 服务端核心依赖链（单向下降）：`service → manager → meta → config → data_storage → common`。
 
 存储扩展通过 `data_storage:backend_factory_api` 接入：公共管理逻辑只调用工厂接口，具体后端由构建选择的 factory 创建。进程级生命周期使用 `ProcessExtension`，保持共用 Master 入口。
+Client SDK 与 Common 服务发现也通过公开的 extension factory 接口接入；公共工厂不包含宿主实现头文件，具体实现由构建设置选择。
+
 
 ```mermaid
 flowchart TD

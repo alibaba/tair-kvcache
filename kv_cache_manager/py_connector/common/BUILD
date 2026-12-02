@@ -2,6 +2,11 @@ load("//bazel:version.bzl", "version_info_py")
 
 package(default_visibility = ["//visibility:public"])
 
+label_flag(
+    name = "discovery_extension",
+    build_setting_default = "//open_source/tair_kvcache_plugins:common",
+)
+
 version_info_py(name = "gen_version_info")
 
 py_library(
@@ -9,7 +14,7 @@ py_library(
     imports = ["../../.."],
     srcs = glob(["*.py"]) + [":gen_version_info"],
     deps = [
-        "@tair_kvcache_ext//tair_kvcache_plugins:common",
+        ":discovery_extension",
     ],
 )
 
@@ -28,7 +33,7 @@ py_library(
         "static_service_discovery.py",
     ],
     deps = [
-        "@tair_kvcache_ext//tair_kvcache_plugins:common",
+        ":discovery_extension",
         "@pip_cpu//requests",
     ],
 )

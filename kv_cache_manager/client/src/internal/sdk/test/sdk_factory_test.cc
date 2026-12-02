@@ -20,3 +20,8 @@ TEST(SdkFactoryTest, TairMempoolDramAndSsdCreateSameSdkType) {
     GTEST_SKIP() << "TairMempool SDK is disabled";
 #endif
 }
+
+TEST(SdkFactoryTest, UnsupportedTypeReturnsNullptr) {
+    EXPECT_EQ(nullptr, SdkFactory::CreateSdkInstance(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN));
+    EXPECT_EQ(nullptr, SdkFactory::CreateSdkInstance(DataStorageType::COUNT));
+}

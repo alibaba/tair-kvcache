@@ -1,4 +1,4 @@
-#include "src/client/internal_sdk/src/internal/sdk/tair_mempool_sdk.h"
+#include "tair_mempool_sdk.h"
 
 #include "src/master/common/logger.h"
 namespace kv_cache_manager {

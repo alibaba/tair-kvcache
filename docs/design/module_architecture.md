@@ -34,7 +34,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
-进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展实现通过 `@tair_kvcache_ext` 工厂选择，默认实现不执行额外操作。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展实现通过 `process_extension_impl` 构建设置选择，默认实现不执行额外操作。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
@@ -123,6 +123,10 @@ service → manager → meta → config → data_storage → common
 存储扩展的源码边界由 `data_storage:backend_factory_api` 定义：公共 `DataStorageManager` 通过 `CreateStorageBackendExtension` 创建扩展后端，不包含具体扩展的头文件。构建选择一份 factory 实现；独立构建使用 `open_source/` 中的默认实现，宿主可提供自己的实现。具体后端依赖公共接口，factory 只负责创建对象，进程级服务的启动和停止继续由 `ProcessExtension` 管理。两者都复用同一个 Master 主程序。
 
 选择使用 Bazel 原生 `label_flag`：`//src/master/data_storage:backend_factory` 和 `//src/master/service:process_extension_impl` 默认指向公开实现；宿主在自己的构建配置里将其设为实现对应契约的目标。公共 BUILD 无需引用宿主仓库的名字。查看实际选择后的依赖使用带同一配置的 `bazel cquery`；普通 `query` 不解析配置选择。
+
+Client 的 `sdk_extension_api` 及 Common 的 `service_discovery_extension_api` 同样只定义工厂约定：共享代码保留初始化、URL 解析和公开实现；所选扩展负责创建其支持的实现。对应选择点是 Client 的 `sdk_extension_impl` 和 Common 的 `service_discovery_extension_impl`。SDK 未启用扩展时仍返回空实现；独立构建启用既有可选类型时保留公开占位行为。
+
+已有指标与 Python 服务发现接口通过 `reporter_extension`、`metrics_extension`、`discovery_extension` 选择实现，避免为了装配再增加一层运行期注册机制。
 
 ### 3.2 需要特别注意的反向边（近似环）
 

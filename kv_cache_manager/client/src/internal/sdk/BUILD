@@ -47,6 +47,22 @@ cc_library(
 )
 
 cc_library(
+    name = "sdk_extension_api",
+    hdrs = ["sdk_extension.h"],
+)
+
+cc_library(
+    name = "no_sdk_extension",
+    srcs = ["sdk_extension.cc"],
+    deps = [":sdk_extension_api"],
+)
+
+label_flag(
+    name = "sdk_extension_impl",
+    build_setting_default = "//open_source/src/client/internal_sdk/src/internal/sdk:sdk_extension",
+)
+
+cc_library(
     name = "sdk",
     srcs = [
         "local_file_sdk.cc",
@@ -91,6 +107,7 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
+        ":sdk_extension_api",
         "//src/master/common:lock_free_thread_pool",
         "//kv_cache_manager/client:common",
         "//kv_cache_manager/client/src/internal/config",

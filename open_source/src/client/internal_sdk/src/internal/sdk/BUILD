@@ -8,3 +8,13 @@ cc_library(
         "@kv_cache_manager//src/master/common",
     ],
 )
+
+cc_library(
+    name = "sdk_extension",
+    srcs = ["sdk_extension.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":tair_mempool_sdk",
+        "@kv_cache_manager//kv_cache_manager/client/src/internal/sdk:sdk_extension_api",
+    ],
+)
