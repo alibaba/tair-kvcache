@@ -1,1 +1,1 @@
-exports_files(["git.bzl", "http.bzl"])
+exports_files(["vendored.bzl"])

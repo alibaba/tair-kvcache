@@ -1,1 +1,1 @@
-exports_files(["repositories.bzl"])
+exports_files(["large-wheels.patch"])

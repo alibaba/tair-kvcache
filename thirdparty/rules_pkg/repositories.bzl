@@ -5,6 +5,7 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 def rules_pkg_repository(**overrides):
     attrs = dict(
         name = "rules_pkg",
+        patches = [Label("//thirdparty/rules_pkg:bzlmod-toolchain-registration.patch")],
         urls = [
             "https://github.com/bazelbuild/rules_pkg/releases/download/0.6.0/rules_pkg-0.6.0.tar.gz",
             "https://mirror.bazel.build/github.com/bazelbuild/rules_pkg/releases/download/0.6.0/rules_pkg-0.6.0.tar.gz",

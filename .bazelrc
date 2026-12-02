@@ -1,20 +1,11 @@
-build:py3 --python_path=/usr/bin/python3
-build:py3 --python_top=@kv_cache_manager//:python3 --incompatible_use_python_toolchains=false
-build:py3 --action_env PYTHON_BIN_PATH="/usr/bin/python3"
+common --enable_bzlmod
+common --noenable_workspace
 
-build:py310 --python_path=/opt/conda310/bin/python3
-build:py310 --python_top=@kv_cache_manager//:python310 --incompatible_use_python_toolchains=false # force use /opt/conda310/bin/python3
-build:py310 --action_env PYTHON_BIN_PATH="/opt/conda310/bin/python3"
-
-build:py312 --python_path=/usr/bin/python3.12
-build:py312 --python_top=@kv_cache_manager//:python312 --incompatible_use_python_toolchains=false
-build:py312 --action_env PYTHON_BIN_PATH="/usr/bin/python3.12"
-
-build:py311 --python_path=/usr/bin/python3.11
-build:py311 --python_top=@kv_cache_manager//:python311 --incompatible_use_python_toolchains=false
-build:py311 --action_env PYTHON_BIN_PATH="/usr/bin/python3.11"
-
-# default use system python3
+# CPython runtimes, C headers and pip wheels use the same declared toolchain.
+build:py3 --@rules_python//python/config_settings:python_version=3.10
+build:py310 --@rules_python//python/config_settings:python_version=3.10
+build:py311 --@rules_python//python/config_settings:python_version=3.11
+build:py312 --@rules_python//python/config_settings:python_version=3.12
 build --config=py3
 
 build:cuda --copt="-DENABLE_BF16=1"

@@ -13,10 +13,20 @@ compile_pip_requirements(
     name = "requirements_cpu",
     src = "requirements_cpu.txt",
     extra_args = PIP_EXTRA_ARGS,
-    extra_data = [
+    data = [
         ":requirements_base.txt",
         "//package/kvcm_ops:requirements.txt",
     ],
     requirements_txt = "requirements_lock_cpu.txt",
     tags = ["manual"],
+)
+
+config_setting(
+    name = "py311",
+    flag_values = {"@rules_python//python/config_settings:python_version": "3.11"},
+)
+
+config_setting(
+    name = "py312",
+    flag_values = {"@rules_python//python/config_settings:python_version": "3.12"},
 )

@@ -36,18 +36,20 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `WORKSPACE`、`bazel/workspace*.bzl` | 当前依赖初始化与工具链入口 |
+| `MODULE.bazel`、`MODULE.bazel.lock` | Bazel 7.6.1 的模块依赖、工具链与解析结果 |
 | `thirdparty/<库>/` | 库的适配、补丁、来源及必要 vendored 源码；已归一的库使用同目录 `repositories.bzl` |
-| `bazel/repositories/` | 尚待按库拆出的 Git/HTTP 声明聚合 |
+| `bazel/dependencies.bzl`、`bazel/bzlmod_toolchains.bzl` | 固定源码仓库与本机构建工具链的模块扩展 |
 | `bazel/python/` | 公共 Python 依赖与锁文件 |
 | `package/kvcm_ops/requirements.txt` | kvcm_ops 自身的运行依赖，打包时不读取下游依赖目录 |
 | `open_source/src/` | 公共默认扩展实现，与公共源码属于同一个 Bazel 仓库 |
 
 存储、进程生命周期、Client SDK、服务发现等扩展由公开接口及构建设置选择实现。下游使用自己的构建配置绑定实现，复用公共 Master 的主程序和启动流程；不以同名占位类或源码目录覆盖替换实现。
 
-共享 WORKSPACE 初始化接受显式的 `pip_setup` 函数；独立构建默认使用公共锁文件，下游可以提供自己的 Python 解析设置。C++ 共用依赖仍需统一仓库身份，并验证选定版本及补丁下的所有消费者。
+构建由 `MODULE.bazel` 统一解析，不再执行 WORKSPACE。普通模块使用 `bazel_dep`；现有 C++ 源码版本及补丁通过各库 `repositories.bzl` 固定，模块扩展统一生成仓库。下游通过 `local_path_override` 指向本地组件；需要改变公共依赖时，在下游根显式使用 `override_repo`，保证公共与下游消费者使用同一份解析结果。
 
-旧 `@tair_kvcache_deps` / `@tair_kvcache_ext` 覆盖入口与父目录自动导入已退出公共构建。下游需要同步迁移配置，而非继续传入 overlay 环境变量。Bzlmod 迁移尚未完成，不能把当前 WORKSPACE 入口视作 MODULE 验收。
+Python 解释器、头文件与 pip 依赖使用同一 CPython 工具链。`--config=py3` / `py310` 默认使用 3.10，`py311` 与 `py312` 分别使用 3.11、3.12，wheel 的 ABI 标签跟随选择。首次构建会下载相应工具链；不再在构建过程中修改系统 Python。更新依赖后提交对应根的 `MODULE.bazel.lock`。Trace converter 的附加目录通过 `--converter-dir` 或 `--converter-module` 显式传入。
+
+旧 overlay、隐式 `bind` 和父目录配置探测已退出公共构建。工具链规则迁移到可解析的模块版本；业务 C++ 依赖保持原固定来源。`rules_python` 的大 wheel 补丁继续保留，嵌入方也必须在自己的根显式应用，见 `thirdparty/rules_python/README.md`。两个独立工作区、不同架构或配置可能分别编译；整体构建中的共用仓库身份保持唯一。
 
 ### 3. CI 与仓库元数据同步
 

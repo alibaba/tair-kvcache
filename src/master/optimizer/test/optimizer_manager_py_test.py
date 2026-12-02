@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import copy
 import json
+from pathlib import Path
 from src.master.optimizer.pybind import kvcm_py_optimizer
 # instance id与 配置文件 optimizer_startup_config_load.json 中一致
 class OptimizerManagerPyTest(unittest.TestCase):
@@ -18,12 +19,7 @@ class OptimizerManagerPyTest(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp()
         print(f"Using temporary directory: {self.temp_dir}")
         # 直接初始化 OptimizerManager
-        test_srcdir = os.getenv("TEST_SRCDIR")
-        if test_srcdir:
-            config_file = os.path.join(
-                test_srcdir, 
-                "kv_cache_manager/src/master/optimizer/test/testdata/optimizer_startup_config_load.json"
-            )
+        config_file = str(Path(__file__).parent / "testdata/optimizer_startup_config_load.json")
 
         self.config_file = config_file
 

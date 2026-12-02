@@ -39,9 +39,9 @@ directories are no longer replaced through an overlay.
 
 | Location | Responsibility |
 | --- | --- |
-| `WORKSPACE`, `bazel/workspace*.bzl` | Current dependency and toolchain initialization |
+| `MODULE.bazel`, `MODULE.bazel.lock` | Bazel 7.6.1 module dependencies, toolchains and resolution |
 | `thirdparty/<library>/` | Adapters, patches, provenance and required vendored sources; consolidated libraries use a colocated `repositories.bzl` |
-| `bazel/repositories/` | Remaining Git/HTTP declarations awaiting per-library extraction |
+| `bazel/dependencies.bzl`, `bazel/bzlmod_toolchains.bzl` | Module extensions for pinned sources and local toolchains |
 | `bazel/python/` | Public Python requirements and lock file |
 | `package/kvcm_ops/requirements.txt` | Package-owned runtime requirements, independent of an embedding dependency directory |
 | `open_source/src/` | Default extension implementations in the same Bazel repository as the public sources |
@@ -51,15 +51,25 @@ SDK and service discovery implementations. Embedding builds bind their own
 implementations while reusing the public Master entry point and startup flow.
 They do not replace source directories or same-named stub classes.
 
-Shared WORKSPACE initialization accepts an explicit `pip_setup` function. A
-standalone build uses its public lock file; an embedding workspace can supply its
-Python resolution settings. Shared C++ dependencies need one repository identity
-and validation of all consumers against the chosen version and patches.
+`MODULE.bazel` owns dependency resolution; WORKSPACE evaluation is disabled.
+Standard build rules use `bazel_dep`; existing product C++ versions and patches
+remain pinned in per-library recipes. An embedding root uses
+`local_path_override` for its checkout and explicit `override_repo` bindings for
+any shared-library overrides, so both sets of consumers use the same repository.
 
-The old `@tair_kvcache_deps` / `@tair_kvcache_ext` overlay entry points and automatic
-parent imports have been retired from the public build. Embedding configuration
-must migrate with them. Bzlmod migration is still pending; the current WORKSPACE
-entry point is not evidence of a completed MODULE migration.
+Python runtimes, headers and pip packages use one selected CPython toolchain.
+`--config=py3` / `py310` selects 3.10; `py311` and `py312` select 3.11 and 3.12.
+Wheel ABI tags follow that selection. The first build downloads the selected
+runtime without modifying system Python. Commit the relevant root's
+`MODULE.bazel.lock` after dependency changes. Additional trace converters are
+supplied explicitly with `--converter-dir` or `--converter-module`.
+
+Overlay setup, implicit `bind` aliases and parent configuration discovery have
+been retired. Build-rule module versions change as part of the toolchain
+migration; product C++ source pins are preserved. The existing large-wheel patch
+remains necessary in both root modules; see `thirdparty/rules_python/README.md`.
+Independent workspaces, architectures or configurations can compile separately;
+one combined build uses one identity for each shared dependency.
 
 ### 3. CI and Documentation Alignment
 

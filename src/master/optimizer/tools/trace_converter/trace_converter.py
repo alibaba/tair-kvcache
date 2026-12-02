@@ -225,18 +225,10 @@ def main():
     
     builtin_dir = SCRIPT_DIR / 'converters'
     
-    auto_scan_dirs = []
-    for parent in SCRIPT_DIR.parents:
-        if (parent / "WORKSPACE").is_file():
-            plugins = parent.parent / "src/master/optimizer/tools/trace_converter/converters"
-            if plugins.is_dir() and plugins.resolve() != builtin_dir.resolve():
-                auto_scan_dirs.append(plugins)
-            break
-    
     extra_dirs = [Path(d) for d in pre_args.converter_dir]
     module_specs = pre_args.converter_module
     
-    CONVERTERS = _build_converter_registry(builtin_dir, auto_scan_dirs + extra_dirs, module_specs, auto_scan_dirs=auto_scan_dirs)
+    CONVERTERS = _build_converter_registry(builtin_dir, extra_dirs, module_specs)
     
     if not CONVERTERS:
         print("❌ Error: No converters found. Please check your converter directories.", file=sys.stderr)

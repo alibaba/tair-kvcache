@@ -16,7 +16,8 @@ class WheelInstallTest(unittest.TestCase):
 
         self.temp_path = Path(self.temp_dir.name)
         self.venv_path = self.temp_path / "venv"
-        venv.EnvBuilder(with_pip=True).create(self.venv_path)
+        # Keep the runtime's relative library path valid for relocatable CPython.
+        venv.EnvBuilder(with_pip=True, symlinks=True).create(self.venv_path)
         self.python = self.venv_path / "bin" / "python"
 
         self.env = os.environ.copy()

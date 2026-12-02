@@ -78,11 +78,11 @@ check_file "thirdparty/gpus/musa/BUILD.tpl"                    "MUSA BUILD templ
 check_file "thirdparty/gpus/musa/build_defs.bzl.tpl"           "MUSA build_defs template"
 check_file "thirdparty/gpus/musa/musa_config.h.tpl"            "MUSA config header template"
 
-# Verify WORKSPACE has musa_configure
-if grep -q 'musa_configure' WORKSPACE; then
-    pass "WORKSPACE contains musa_configure"
+# Verify the module toolchain extension configures MUSA
+if grep -q 'musa_configure' bazel/bzlmod_toolchains.bzl; then
+    pass "Module toolchains contain musa_configure"
 else
-    fail "WORKSPACE missing musa_configure"
+    fail "Module toolchains missing musa_configure"
 fi
 
 # Verify SDK BUILD has using_musa config_setting

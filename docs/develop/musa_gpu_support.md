@@ -34,7 +34,7 @@ The changes span three layers:
 ```
 ┌─────────────────────────────────────────────────────┐
 │                   Build System                      │
-│  .bazelrc  ·  WORKSPACE  ·  thirdparty/gpus/musa*/     │
+│  .bazelrc  ·  bazel/bzlmod_toolchains.bzl  ·  thirdparty/gpus/musa*/     │
 │  sdk/BUILD (using_musa config_setting)              │
 ├─────────────────────────────────────────────────────┤
 │              C++ Runtime Abstraction                │
@@ -58,7 +58,7 @@ The changes span three layers:
 | File | Change |
 |---|---|
 | `.bazelrc` | Add `build:musa` config block (`-DUSING_MUSA=1`, `using_musa=true`, MUSA toolkit env vars) and `build:client_with_musa` |
-| `WORKSPACE` | Load and call `musa_configure(name = "local_config_musa")` |
+| `bazel/bzlmod_toolchains.bzl` | Load and call `musa_configure(name = "local_config_musa")` |
 | `thirdparty/gpus/musa_configure.bzl` + `thirdparty/gpus/musa/` (new) | Repository rule to detect MUSA toolkit, generate `@local_config_musa//:musa` cc_library with headers and `libmusart.so` |
 | `sdk/BUILD` | Add `using_musa` config_setting, MUSA conditional deps in `sdk` library, `sdk_buffer_check_util_musa` cc_library target |
 
@@ -108,7 +108,7 @@ to work with either backend through a single type alias. CUDA builds resolve
 | File | Action | Description |
 |---|---|---|
 | `.bazelrc` | Modify | Add `build:musa`, `build:client_with_musa` |
-| `WORKSPACE` | Modify | Add `musa_configure` call |
+| `bazel/bzlmod_toolchains.bzl` | Modify | Add `musa_configure` call |
 | `thirdparty/gpus/musa_configure.bzl` | **New** | MUSA toolchain auto-detection repository rule |
 | `thirdparty/gpus/musa/` | **New dir** | MUSA BUILD templates + config header |
 | `sdk/BUILD` | Modify | Add `using_musa` config, MUSA library target |

@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-BAZEL_VERSION="${BAZEL_VERSION:-6.4.0}"
+BAZEL_VERSION="${BAZEL_VERSION:-7.6.1}"
 BAZEL_BASE_URL="${BAZEL_BASE_URL:-https://mirrors.huaweicloud.com/bazel}"
 BAZEL_SHA256="${BAZEL_SHA256:-}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-/usr/local/bin}"
@@ -162,11 +162,11 @@ bazel_arch() {
 default_bazel_sha256() {
     local arch="$1"
     case "${BAZEL_VERSION}:${arch}" in
-        6.4.0:x86_64)
-            echo "79e4f370efa6e31717b486af5d9efd95864d0ef13da138582224ac9b2a1bad86"
+        7.6.1:x86_64)
+            echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025"
             ;;
-        6.4.0:arm64)
-            echo "1df1147765ad4aa23d7f12045b8e8d21b47db40525de69c877ac49234bf2d22d"
+        7.6.1:arm64)
+            echo "2d86d36db0c9af15747ff02a80e6db11a45d68f868ea8f62f489505c474f0099"
             ;;
         *)
             return 1

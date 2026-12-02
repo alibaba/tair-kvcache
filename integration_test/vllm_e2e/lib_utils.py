@@ -105,12 +105,12 @@ def find_repo_root() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     # integration_test/vllm_e2e/e2e_lib.py -> repo root is two levels up.
     candidate = os.path.abspath(os.path.join(here, "..", ".."))
-    if os.path.exists(os.path.join(candidate, "WORKSPACE")):
+    if os.path.exists(os.path.join(candidate, "MODULE.bazel")):
         return candidate
     runfiles = _runfiles_root()
     if runfiles:
         cand = os.path.join(runfiles, "kv_cache_manager")
-        if os.path.exists(os.path.join(cand, "WORKSPACE")):
+        if os.path.exists(os.path.join(cand, "MODULE.bazel")):
             return cand
     return candidate
 
