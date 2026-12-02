@@ -5162,22 +5162,29 @@ TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolDoesNotAdvanceSamplingQueue)
 TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingTimeoutYieldsNextRound) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto normal_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"a", "b"};
     rotation.prioritize_location_waiter = true;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(200);
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
 
     // The protected waiter cannot complete this round. It must not retain
     // priority forever while B repeatedly completes sampling without a read.
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    release_sampling.set_value();
     ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
     EXPECT_TRUE(group_lru_location_reads.empty());
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_TRUE(rotation.prioritize_location_waiter);
 
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(0);
+    group_lru_test_backends.at("a").sampling_hook = {};
+    // Only the first round exercises a deadline. Give the successful round its
+    // normal budget so worker scheduling delays do not turn it into a timeout.
+    cache_reclaimer_->future_timeout_ms_ = normal_timeout_ms;
     group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
