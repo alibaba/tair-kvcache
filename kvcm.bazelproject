@@ -3,7 +3,7 @@ directories:
   # By default, we've added your entire workspace ('.')
   .
   -open_source/
-  -3rdparty/easy/
+  -thirdparty/easy/
 
 # Automatically includes all relevant targets under the 'directories' above
 derive_targets_from_directories: true

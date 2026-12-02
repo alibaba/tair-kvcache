@@ -2,7 +2,7 @@ package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
 
-load("@kv_cache_manager//3rdparty/boost:boost.bzl", "boost_library", "boost_headers")
+load("@kv_cache_manager//thirdparty/boost:boost.bzl", "boost_library", "boost_headers")
 
 cc_library(
     name = "headers-base",

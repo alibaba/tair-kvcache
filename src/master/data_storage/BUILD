@@ -47,14 +47,14 @@ cc_library(
     }),
     deps = [
         # 不一定用
-        # "//3rdparty/3fs:hf3fs",
+        # "//thirdparty/3fs:hf3fs",
         "//src/master/common/hash",  # for xxph3
         ":common_define",
         ":snapshot_uri_utils",
         ":backend_factory_api",
         ":backend_factory",
     ] + select({
-        ":enable_mooncake": ["//3rdparty/mooncake:mooncake_client_c"],
+        ":enable_mooncake": ["//thirdparty/mooncake:mooncake_client_c"],
         "//conditions:default": [],
     }),
 )

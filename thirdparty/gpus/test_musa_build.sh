@@ -3,7 +3,7 @@
 # test_musa_build.sh — Verify MUSA build configuration and compilation.
 #
 # Usage:
-#   ./3rdparty/gpus/test_musa_build.sh [--run-tests]
+#   ./thirdparty/gpus/test_musa_build.sh [--run-tests]
 #
 # This script verifies:
 #   1. MUSA Bazel config exists and is parseable
@@ -73,10 +73,10 @@ check_file() {
     fi
 }
 
-check_file "3rdparty/gpus/musa_configure.bzl"                 "musa_configure.bzl"
-check_file "3rdparty/gpus/musa/BUILD.tpl"                    "MUSA BUILD template"
-check_file "3rdparty/gpus/musa/build_defs.bzl.tpl"           "MUSA build_defs template"
-check_file "3rdparty/gpus/musa/musa_config.h.tpl"            "MUSA config header template"
+check_file "thirdparty/gpus/musa_configure.bzl"                 "musa_configure.bzl"
+check_file "thirdparty/gpus/musa/BUILD.tpl"                    "MUSA BUILD template"
+check_file "thirdparty/gpus/musa/build_defs.bzl.tpl"           "MUSA build_defs template"
+check_file "thirdparty/gpus/musa/musa_config.h.tpl"            "MUSA config header template"
 
 # Verify WORKSPACE has musa_configure
 if grep -q 'musa_configure' WORKSPACE; then

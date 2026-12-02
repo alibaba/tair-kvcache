@@ -48,7 +48,7 @@ def http_deps():
     http_archive(
         name = "msgpack_cxx",
         urls = ["https://github.com/msgpack/msgpack-c/releases/download/cpp-3.3.0/msgpack-3.3.0.tar.gz"],
-        build_file = clean_dep("@kv_cache_manager//3rdparty/msgpack:msgpack.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/msgpack:msgpack.BUILD"),
         strip_prefix = "msgpack-3.3.0",
         sha256 = "6e114d12a5ddb8cb11f669f83f32246e484a8addd0ce93f274996f1941c1f07b",
     )
@@ -57,7 +57,7 @@ def http_deps():
     http_archive(
         name = "xxhash",
         urls = ["https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz"],
-        build_file = clean_dep("@kv_cache_manager//3rdparty/xxhash:xxhash.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/xxhash:xxhash.BUILD"),
         strip_prefix = "xxHash-0.8.2",
         sha256 = "baee0c6afd4f03165de7a4e67988d16f0f2b257b51d0e3cb91909302a26a79c4",
     )
@@ -67,7 +67,7 @@ def http_deps():
     http_archive(
         name = "zstd_lib",
         urls = ["https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5.tar.gz"],
-        build_file = clean_dep("@kv_cache_manager//3rdparty/zstd:zstd.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/zstd:zstd.BUILD"),
         strip_prefix = "zstd-1.5.5",
         sha256 = "9c4396cc829cfae319a6e2615202e82aad41372073482fce286fac78646d3ee4",
     )
@@ -78,9 +78,9 @@ def http_deps():
             "https://downloads.sourceforge.net/project/boost/boost/1.70.0/boost_1_70_0.tar.gz",
             "https://archives.boost.io/release/1.70.0/source/boost_1_70_0.tar.gz",
         ],
-        build_file = clean_dep("@kv_cache_manager//3rdparty/boost:boost.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/boost:boost.BUILD"),
         # https://github.com/boostorg/hana/issues/446
-        patches = ["@kv_cache_manager//patches/boost:boost.patch"],
+        patches = ["@kv_cache_manager//thirdparty/boost/patches:boost.patch"],
         strip_prefix = "boost_1_70_0",
         sha256 = "882b48708d211a5f48e60b0124cf5863c1534cd544ecd0664bb534a4b5d506e9",
     )
@@ -95,10 +95,10 @@ def http_deps():
 
     tf_http_archive(
         name = "jsoncpp_git",
-        build_file = clean_dep("@kv_cache_manager//3rdparty/jsoncpp:jsoncpp.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/jsoncpp:jsoncpp.BUILD"),
         sha256 = "c49deac9e0933bcb7044f08516861a2d560988540b23de2ac1ad443b219afdb6",
         strip_prefix = "jsoncpp-1.8.4",
-        system_build_file = clean_dep("@kv_cache_manager//3rdparty/jsoncpp:jsoncpp-systemlib.BUILD"),
+        system_build_file = clean_dep("@kv_cache_manager//thirdparty/jsoncpp:jsoncpp-systemlib.BUILD"),
         urls = [
             "http://github.com/open-source-parsers/jsoncpp/archive/1.8.4.tar.gz",
             "http://mirror.bazel.build/github.com/open-source-parsers/jsoncpp/archive/1.8.4.tar.gz",
@@ -118,7 +118,7 @@ def http_deps():
     # curl
     http_archive(
         name = "curl",
-        build_file = clean_dep("@kv_cache_manager//3rdparty/curl:curl.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/curl:curl.BUILD"),
         sha256 = "e9c37986337743f37fd14fe8737f246e97aec94b39d1b71e8a5973f72a9fc4f5",
         strip_prefix = "curl-7.60.0",
         urls = [
@@ -169,7 +169,7 @@ def http_deps():
     http_archive(
         name = "pybind11_bazel",
         sha256 = "9c7ffea05a5f2bd9211fdf7c5c685617fa93a801ebd814aed5a32617b7193ed6",
-        patches = ["@kv_cache_manager//patches/pybind11_bazel:0001-replace-current_py_cc_headers.patch"],
+        patches = ["@kv_cache_manager//thirdparty/pybind11_bazel/patches:0001-replace-current_py_cc_headers.patch"],
         strip_prefix = "pybind11_bazel-3.0.0",
         urls = ["https://github.com/pybind/pybind11_bazel/archive/v3.0.0.zip"],
     )

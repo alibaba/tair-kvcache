@@ -35,7 +35,7 @@ def _musa_autoconf_impl(repository_ctx):
 
     repository_ctx.template(
         "BUILD",
-        Label("//3rdparty/gpus/musa:BUILD.tpl"),
+        Label("//thirdparty/gpus/musa:BUILD.tpl"),
         {
             "%{musa_toolkit_path}": musa_toolkit_path,
         },
@@ -43,13 +43,13 @@ def _musa_autoconf_impl(repository_ctx):
 
     repository_ctx.template(
         "build_defs.bzl",
-        Label("//3rdparty/gpus/musa:build_defs.bzl.tpl"),
+        Label("//thirdparty/gpus/musa:build_defs.bzl.tpl"),
         {},
     )
 
     repository_ctx.template(
         "musa/musa_config.h",
-        Label("//3rdparty/gpus/musa:musa_config.h.tpl"),
+        Label("//thirdparty/gpus/musa:musa_config.h.tpl"),
         {
             "%{musa_toolkit_path}": musa_toolkit_path,
         },

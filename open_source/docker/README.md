@@ -32,7 +32,7 @@ docker build -f Dockerfile.dev -t kv_cache_manager_dev:latest .
 | Valkey 服务端/命令行客户端 | `valkey` | 为 `8483a0516`（2026-07-11）引入的 Redis 协议集成测试提供独立服务。`integration_test/testlib/redis_server.py` 优先查找 `valkey-server`，兼容已有 `REDIS_SERVER_BIN` 覆盖及 `redis-server` 回退。镜像只安装程序，不自动启动服务。 |
 | core dump 调试工具 | `gdb`、`file` | `f2cea041b`（2026-03-10）引入 CI core dump 分析，原先在出现 core 后临时安装。 |
 | HTTP / JSON 命令行工具 | `curl`、`jq` | `5246532b3`（2026-07-08）引入的 `tools/scripts/get_host_cache_state_stress.sh` 直接调用。 |
-| Python 构建工具 | `packaging==25.0` | 显式预装 `3rdparty/py/python_configure.bzl` 已有的构建期安装依赖，与 Ubuntu setup 脚本保持一致。 |
+| Python 构建工具 | `packaging==25.0` | 显式预装 `thirdparty/py/python_configure.bzl` 已有的构建期安装依赖，与 Ubuntu setup 脚本保持一致。 |
 | Connector 静态检查 | `ruff`、`ty`、`pre-commit`（Python 包） | `f1ec6ccea`（2026-09-14）引入；与已有 `autopep8` 一并预装，Git hook 仍由开发者自行启用。 |
 | Python 维护脚本依赖 | `requests`、`redis`（Python 包） | `7146e3658`（2026-03-19）的 stale cache 清理脚本及后续 ReportEvent 压测脚本使用。 |
 

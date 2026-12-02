@@ -3,7 +3,7 @@
 # test_cuda_regression.sh — Verify that MUSA changes do not break existing CUDA builds/tests.
 #
 # Usage:
-#   ./3rdparty/gpus/test_cuda_regression.sh [--skip-gpu-tests]
+#   ./thirdparty/gpus/test_cuda_regression.sh [--skip-gpu-tests]
 #
 # This script performs three levels of verification:
 #   1. Non-GPU compilation: build client without any GPU config (GpuStream_t = void* path)

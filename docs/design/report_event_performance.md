@@ -1064,7 +1064,7 @@ system-wide futex trace 在 792 个成功的 10k 请求窗口内，按当前 ser
 - `bazelisk test --config=release --test_output=errors --nocache_test_results //src/master/kv_cache_manager/...` 分析 351 个
   target，发现 107 个 test；106 个通过，唯一未执行的 `SdkBufferCheckUtilTest` 由 BUILD 在无 CUDA/MUSA 平台
   显式标记 incompatible；
-- 仓库根 `//...` 会在 analysis 阶段因可选 `//3rdparty/tair_mempool` 引用未声明的 `@tair_mempool` 失败，
+- 仓库根 `//...` 会在 analysis 阶段因可选 `//thirdparty/tair_mempool` 引用未声明的 `@tair_mempool` 失败，
   尚未进入任何 test。这是当前 checkout 的可选外部依赖配置限制，不能误报为本轮测试失败或“全仓通过”；
 - 后续修改 fast parser 必须保留 generic fallback、非 ASCII 严格校验和 bounded `string_view`；修改 RMW scratch
   必须保证 reserve/clear 在 metadata lock 外、handle 不跨 backend 调用逃逸，并保留 exact-type/capacity/key-count

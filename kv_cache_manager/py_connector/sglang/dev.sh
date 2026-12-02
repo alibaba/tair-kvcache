@@ -20,7 +20,7 @@ sudo docker run -d -it \
 
 apt install libaio-dev
 pip install kvcm_py_client-0.0.1-cp312-cp312-manylinux_2_35_x86_64.whl
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs/
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_Sthirdparty_S3fs_Chf3fs___Uthirdparty_S3fs/
 python3 kv_cache_manager/client/test/transfer_client_py_test.py
 
 ##############################
@@ -34,18 +34,18 @@ python3 kv_cache_manager/client/test/transfer_client_py_test.py
 ##############################
 
 # KV-only integration test (in sglang container)
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs/
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_Sthirdparty_S3fs_Chf3fs___Uthirdparty_S3fs/
 python3 kv_cache_manager/py_connector/sglang/test.py
 
 # Hybrid (KV + Mamba) integration test (in sglang container)
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs/
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_Sthirdparty_S3fs_Chf3fs___Uthirdparty_S3fs/
 python3 kv_cache_manager/py_connector/sglang/test_linear.py
 
 ##############################
 # End-to-end SGLang serving test
 ##############################
 export CUDA_HOME=/etc/alternatives/cuda
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib/python3.12/dist-packages/_solib_k8/_U_S_Sthirdparty_S3fs_Chf3fs___Uthirdparty_S3fs
 export INSTANCE_ID=$(date +%s)
 
 # Start KVCM (in kvcm container or same container if binary accessible)

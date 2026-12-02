@@ -1,6 +1,6 @@
 #pragma once
 
-#include "3rdparty/mooncake/client_c.h"
+#include "thirdparty/mooncake/client_c.h"
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "sdk_interface.h"

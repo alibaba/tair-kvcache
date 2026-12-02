@@ -39,14 +39,14 @@ def kv_cache_manager_workspace():
         ],
         strip_prefix = "hiredis-1.3.0",
         sha256 = "25cee4500f359cf5cad3b51ed62059aadfc0939b05150c1f19c7e2829123631c",
-        build_file = clean_dep("@kv_cache_manager//3rdparty/hiredis:hiredis.BUILD"),
+        build_file = clean_dep("@kv_cache_manager//thirdparty/hiredis:hiredis.BUILD"),
     )
 
     http_archive(
         # Hedron's Compile Commands Extractor for Bazel
         name = "hedron_compile_commands",
         patches = [
-            "@kv_cache_manager//3rdparty/hedron_compile_commands:support_cppm_file.patch",
+            "@kv_cache_manager//thirdparty/hedron_compile_commands:support_cppm_file.patch",
         ],
         sha256 = "658122cfb1f25be76ea212b00f5eb047d8e2adc8bcf923b918461f2b1e37cdf2",
         strip_prefix = "bazel-compile-commands-extractor-4f28899228fb3ad0126897876f147ca15026151e",
@@ -57,12 +57,12 @@ def kv_cache_manager_workspace():
 
     native.local_repository(
         name = "httplib",
-        path = "3rdparty/httplib",
+        path = "thirdparty/httplib",
     )
 
     native.local_repository(
         name = "cpp_stub",
-        path = "3rdparty/cpp_stub",
+        path = "thirdparty/cpp_stub",
     )
 
     load_deps()

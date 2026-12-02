@@ -37,7 +37,7 @@ load(
     "setup_vc_env_vars",
 )
 load(
-    "//3rdparty/cuda_config:common.bzl",
+    "//thirdparty/cuda_config:common.bzl",
     "config_repo_label",
     "err_out",
     "execute",
@@ -709,14 +709,14 @@ def _tpl(repository_ctx, tpl, substitutions = {}, out = None):
         out = tpl.replace(":", "/")
     repository_ctx.template(
         out,
-        Label("//3rdparty/cuda_config/%s.tpl" % tpl),
+        Label("//thirdparty/cuda_config/%s.tpl" % tpl),
         substitutions,
     )
 
 def _file(repository_ctx, label):
     repository_ctx.template(
         label.replace(":", "/"),
-        Label("//3rdparty/cuda_config/%s.tpl" % label),
+        Label("//thirdparty/cuda_config/%s.tpl" % label),
         {},
     )
 
@@ -920,7 +920,7 @@ def _compute_cuda_extra_copts(repository_ctx, compute_capabilities):
     return str(copts)
 
 def _tpl_path(repository_ctx, filename):
-    return repository_ctx.path(Label("//3rdparty/cuda_config/%s.tpl" % filename))
+    return repository_ctx.path(Label("//thirdparty/cuda_config/%s.tpl" % filename))
 
 def _basename(repository_ctx, path_str):
     """Returns the basename of a path of type string.
@@ -955,7 +955,7 @@ def _create_local_cuda_repository(repository_ctx):
         "cuda:cuda_config.py",
     ]}
     tpl_paths["cuda:BUILD"] = _tpl_path(repository_ctx, "cuda:BUILD.windows" if is_windows(repository_ctx) else "cuda:BUILD")
-    find_cuda_config_script = repository_ctx.path(Label("//3rdparty/cuda_config:find_cuda_config.py"))
+    find_cuda_config_script = repository_ctx.path(Label("//thirdparty/cuda_config:find_cuda_config.py"))
 
     cuda_config = _get_cuda_config(repository_ctx, find_cuda_config_script)
 
@@ -1066,7 +1066,7 @@ def _create_local_cuda_repository(repository_ctx):
 #        ],
 #    ))
 
-    check_cuda_libs_script = repository_ctx.path(Label("//3rdparty/cuda_config:check_cuda_libs.py"))
+    check_cuda_libs_script = repository_ctx.path(Label("//thirdparty/cuda_config:check_cuda_libs.py"))
     cuda_libs = _find_libs(repository_ctx, check_cuda_libs_script, cuda_config)
     cuda_lib_srcs = []
     cuda_lib_outs = []
@@ -1080,7 +1080,7 @@ def _create_local_cuda_repository(repository_ctx):
         outs = cuda_lib_outs,
     ))
 
-    # copy files mentioned in 3rdparty/nccl/build_defs.bzl.tpl
+    # copy files mentioned in thirdparty/nccl/build_defs.bzl.tpl
     file_ext = ".exe" if is_windows(repository_ctx) else ""
     copy_rules.append(make_copy_files_rule(
         repository_ctx,
@@ -1422,7 +1422,7 @@ remote_cuda_configure = repository_rule(
     attrs = {
         "environ": attr.string_dict(),
         "_find_cuda_config": attr.label(
-        default = Label("//3rdparty/cuda_config:find_cuda_config.py")),
+        default = Label("//thirdparty/cuda_config:find_cuda_config.py")),
     },
 )
 
@@ -1431,7 +1431,7 @@ cuda_configure = repository_rule(
     environ = _ENVIRONS + [_TF_CUDA_CONFIG_REPO],
     attrs = {
         "_find_cuda_config": attr.label(
-            default = Label("//3rdparty/cuda_config:find_cuda_config.py"),
+            default = Label("//thirdparty/cuda_config:find_cuda_config.py"),
         ),
     }
 )

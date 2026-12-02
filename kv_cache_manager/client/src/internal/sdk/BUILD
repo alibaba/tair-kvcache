@@ -127,12 +127,12 @@ cc_library(
         "//conditions:default": [],
     }) + select({
         ":enable_mooncake": [
-            "//3rdparty/mooncake:mooncake_client_c",
+            "//thirdparty/mooncake:mooncake_client_c",
         ],
         "//conditions:default": [],
     }) + select({
         ":enable_hf3fs": [
-            "//3rdparty/3fs:hf3fs",
+            "//thirdparty/3fs:hf3fs",
         ],
         "//conditions:default": [],
     }) + select({

@@ -34,7 +34,7 @@ The changes span three layers:
 ```
 ┌─────────────────────────────────────────────────────┐
 │                   Build System                      │
-│  .bazelrc  ·  WORKSPACE  ·  3rdparty/gpus/musa*/     │
+│  .bazelrc  ·  WORKSPACE  ·  thirdparty/gpus/musa*/     │
 │  sdk/BUILD (using_musa config_setting)              │
 ├─────────────────────────────────────────────────────┤
 │              C++ Runtime Abstraction                │
@@ -59,7 +59,7 @@ The changes span three layers:
 |---|---|
 | `.bazelrc` | Add `build:musa` config block (`-DUSING_MUSA=1`, `using_musa=true`, MUSA toolkit env vars) and `build:client_with_musa` |
 | `WORKSPACE` | Load and call `musa_configure(name = "local_config_musa")` |
-| `3rdparty/gpus/musa_configure.bzl` + `3rdparty/gpus/musa/` (new) | Repository rule to detect MUSA toolkit, generate `@local_config_musa//:musa` cc_library with headers and `libmusart.so` |
+| `thirdparty/gpus/musa_configure.bzl` + `thirdparty/gpus/musa/` (new) | Repository rule to detect MUSA toolkit, generate `@local_config_musa//:musa` cc_library with headers and `libmusart.so` |
 | `sdk/BUILD` | Add `using_musa` config_setting, MUSA conditional deps in `sdk` library, `sdk_buffer_check_util_musa` cc_library target |
 
 ### 5.2 C++ Runtime Layer
@@ -109,8 +109,8 @@ to work with either backend through a single type alias. CUDA builds resolve
 |---|---|---|
 | `.bazelrc` | Modify | Add `build:musa`, `build:client_with_musa` |
 | `WORKSPACE` | Modify | Add `musa_configure` call |
-| `3rdparty/gpus/musa_configure.bzl` | **New** | MUSA toolchain auto-detection repository rule |
-| `3rdparty/gpus/musa/` | **New dir** | MUSA BUILD templates + config header |
+| `thirdparty/gpus/musa_configure.bzl` | **New** | MUSA toolchain auto-detection repository rule |
+| `thirdparty/gpus/musa/` | **New dir** | MUSA BUILD templates + config header |
 | `sdk/BUILD` | Modify | Add `using_musa` config, MUSA library target |
 | `sdk/musa_util.h` | **New** | MUSA error-checking macros |
 | `sdk/hf3fs_musa_util.h` | **New** | `Hf3fsMusaUtil` class |
@@ -151,7 +151,7 @@ Run the existing test suite with `--config=cuda12` to verify zero regression:
 bazel test //kv_cache_manager/client/src/internal/sdk/test/... --config=cuda12
 ```
 
-The included `3rdparty/gpus/test_cuda_regression.sh` automates this check and also
+The included `thirdparty/gpus/test_cuda_regression.sh` automates this check and also
 verifies that C++ compilation succeeds in non-GPU mode (the `GpuStream_t = void*`
 fallback path).
 
@@ -166,7 +166,7 @@ bazel test //kv_cache_manager/client/src/internal/sdk/test/... --config=musa
 ### 8.3 Python Layer Validation (No GPU Required)
 
 ```bash
-python 3rdparty/gpus/test_musa_python_compat.py
+python thirdparty/gpus/test_musa_python_compat.py
 ```
 
 This script validates:
@@ -200,7 +200,7 @@ This PR is split into multiple commits for reviewer convenience:
 
 ## 11. License and Distribution Notes
 
-- `3rdparty/gpus/musa/BUILD.tpl` uses `licenses(["restricted"])` to mark
+- `thirdparty/gpus/musa/BUILD.tpl` uses `licenses(["restricted"])` to mark
   third-party runtime constraints.
 - MUSA runtime libraries are linked from local toolkit installation via
   `musa_configure`; this repository does not vendor or re-distribute proprietary

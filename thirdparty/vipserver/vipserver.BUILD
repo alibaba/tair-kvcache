@@ -24,7 +24,7 @@ cc_library(
         "@boost//:property_tree",
         "@curl",
         "@jsoncpp_git//:jsoncpp",
-        "@kv_cache_manager//3rdparty/easy",
+        "@kv_cache_manager//thirdparty/easy",
     ] + select({
         "client_only_header": [
             "@havenask//aios/alog:kvcm_client_patch_alog_header",

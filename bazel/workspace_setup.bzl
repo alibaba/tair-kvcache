@@ -4,9 +4,9 @@ Call after declaring the pinned repositories. Dependency definitions belong to
 the host workspace; this stage initializes their toolchains and generated repos.
 """
 
-load("//3rdparty/cuda_config:cuda_configure.bzl", "cuda_configure")
-load("//3rdparty/gpus:musa_configure.bzl", "musa_configure")
-load("//3rdparty/py:python_configure.bzl", "declare_python_abi", "declare_python_platform", "python_configure")
+load("//thirdparty/cuda_config:cuda_configure.bzl", "cuda_configure")
+load("//thirdparty/gpus:musa_configure.bzl", "musa_configure")
+load("//thirdparty/py:python_configure.bzl", "declare_python_abi", "declare_python_platform", "python_configure")
 load("@tair_kvcache_deps//:pip.bzl", "pip_deps")
 load("@rules_pkg//toolchains:rpmbuild_configure.bzl", "find_system_rpmbuild")
 load("@hedron_compile_commands//:workspace_setup.bzl", "hedron_compile_commands_setup")

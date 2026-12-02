@@ -17,7 +17,7 @@ def _tpl(repository_ctx, tpl, substitutions={}, out=None):
     out = tpl
   repository_ctx.template(
       out,
-      Label("//3rdparty/py:%s.tpl" % tpl),
+      Label("//thirdparty/py:%s.tpl" % tpl),
       substitutions)
 
 

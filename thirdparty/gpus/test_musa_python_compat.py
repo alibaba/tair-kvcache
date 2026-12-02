@@ -9,7 +9,7 @@ It verifies:
   3. The float8 dtype mapping handles missing tl.float8e4nv gracefully
 
 Usage:
-    python 3rdparty/gpus/test_musa_python_compat.py
+    python thirdparty/gpus/test_musa_python_compat.py
 """
 
 import sys

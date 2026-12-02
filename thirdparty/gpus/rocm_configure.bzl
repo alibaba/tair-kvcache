@@ -539,14 +539,14 @@ def _tpl(repository_ctx, tpl, substitutions = {}, out = None):
         out = tpl.replace(":", "/")
     repository_ctx.template(
         out,
-        Label("//3rdparty/gpus/%s.tpl" % tpl),
+        Label("//thirdparty/gpus/%s.tpl" % tpl),
         substitutions,
     )
 
 def _file(repository_ctx, label):
     repository_ctx.template(
         label.replace(":", "/"),
-        Label("//3rdparty/gpus/%s.tpl" % label),
+        Label("//thirdparty/gpus/%s.tpl" % label),
         {},
     )
 
