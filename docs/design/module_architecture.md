@@ -122,6 +122,8 @@ service → manager → meta → config → data_storage → common
 
 ### 3.2 需要特别注意的反向边（近似环）
 
+存储扩展的源码边界由 `data_storage:backend_factory_api` 定义：公共 `DataStorageManager` 通过 `CreateStorageBackendExtension` 创建扩展后端，不包含具体扩展的头文件。构建选择一份 factory 实现；独立构建使用 `open_source/` 中的默认实现，宿主可提供自己的实现。具体后端依赖公共接口，factory 只负责创建对象，进程级服务的启动和停止继续由 `ProcessExtension` 管理。两者都复用同一个 Master 主程序。
+
 修改这两处时要特别小心，它们是有意为之的“向上依赖”，通过拆分细粒度 Bazel target 才避免了真正的循环依赖：
 
 1. **`common:request_context` → `metrics:metrics_collector`**：`RequestContext` 会直接采集指标，因此 common 反向依赖 metrics 的采集器 target。

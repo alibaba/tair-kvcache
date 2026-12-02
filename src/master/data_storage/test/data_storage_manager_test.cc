@@ -334,6 +334,12 @@ TEST_F(DataStorageManagerTest, TestAsyncCopyUnknownCannotBePublishedAsSuccess) {
     EXPECT_FALSE(result.AllSucceeded());
 }
 
+TEST_F(DataStorageManagerTest, TestUnsupportedBackendIsRejected) {
+    DataStorageManager manager(metrics_registry_);
+    EXPECT_EQ(nullptr, manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN));
+    EXPECT_EQ(nullptr, manager.CreateStorageBackend(DataStorageType::COUNT));
+}
+
 TEST_F(DataStorageManagerTest, TestOptionalBackendsFollowBuildConfig) {
     DataStorageManager data_storage_manager(metrics_registry_);
 

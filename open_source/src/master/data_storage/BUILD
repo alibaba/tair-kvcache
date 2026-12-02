@@ -1,6 +1,22 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "backend_factory",
+    srcs = ["backend_factory.cc"],
+    defines = select({
+        "@//src/master/data_storage:enable_vcns": ["ENABLE_VCNS=1"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":tair_mempool",
+        "@//src/master/data_storage:backend_factory_api",
+    ] + select({
+        "@//src/master/data_storage:enable_vcns": [":vcns_hf3fs"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
     name = "vcns_hf3fs",
     srcs = [
         "vcns_hf3fs_backend.cc",
