@@ -1,3 +1,4 @@
+load("@kv_cache_manager//thirdparty/grpc:repositories.bzl", "grpc_repository")
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 
 # Sanitize a dependency so that it works correctly from code that includes
@@ -101,23 +102,7 @@ def git_deps():
         path = "3rdparty/protobuf",
     )
 
-    http_archive(
-        name = "grpc",
-        sha256 = "ddd5c9c42bc609108c2e9494e9cfa34ea42d0efd0eb4b183db8a4124dabdc1c2",
-        strip_prefix = "grpc-109c570727c3089fef655edcdd0dd02cc5958010",
-        type = "tar.gz",
-        urls = [
-            "https://codeload.github.com/grpc/grpc/tar.gz/109c570727c3089fef655edcdd0dd02cc5958010",
-            "https://github.com/grpc/grpc/archive/109c570727c3089fef655edcdd0dd02cc5958010.tar.gz",
-        ],
-        patches = [
-            "@kv_cache_manager//patches/grpc:0001-Rename-gettid-functions.patch",
-            "@kv_cache_manager//patches/grpc:0002-shutdown-server-on-first-bind-failure.patch",
-            "@kv_cache_manager//patches/grpc:0003-match-pending-calls-before-publishing-receives.patch",
-            "@kv_cache_manager//patches/grpc:0004-queue-transport-writes-before-later-arrivals.patch",
-            "@kv_cache_manager//patches/grpc:0005-refresh-clock-for-incoming-deadlines.patch",
-        ],
-    )
+    grpc_repository()
 
     http_archive(
         name = "rapidjson",
