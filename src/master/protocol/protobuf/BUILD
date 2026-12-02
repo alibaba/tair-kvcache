@@ -96,6 +96,16 @@ py_binary(
     ],
 )
 
+py_test(
+    name = "GenerateGrpcProtoTest",
+    srcs = ["create_grpc_proto.py", "generate_grpc_proto_test.py"],
+    main = "generate_grpc_proto_test.py",
+    deps = [
+        "//src/master:grpcio-tools",
+        "//src/master:setuptools",
+    ],
+)
+
 generate_grpc_proto(
     name = "meta_service_py",
     create_grpc_proto = ":create_grpc_proto",

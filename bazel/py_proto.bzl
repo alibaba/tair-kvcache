@@ -6,20 +6,19 @@ def _generate_grpc_proto_impl(ctx):
     pb2_file = ctx.actions.declare_file(proto_file.basename.replace(".proto", "_pb2.py"))
     pb2_grpc_file = ctx.actions.declare_file(proto_file.basename.replace(".proto", "_pb2_grpc.py"))
 
-    # output dir
+    # Use paths relative to the owning repository in generated Python imports.
+    # Canonical external repository names are not Python package names.
+    proto_root = ctx.label.workspace_root or "."
     output_dir = ctx.bin_dir.path
-
-    print("create_grpc_proto path: {}".format(ctx.executable.create_grpc_proto.path))
-    print("pb2_file path: {}".format(pb2_file))
-    print("pb2_grpc_file path: {}".format(pb2_grpc_file))
-    print("output_dir: {}".format(output_dir))
+    if ctx.label.workspace_root:
+        output_dir += "/" + ctx.label.workspace_root
 
     # use create_grpc_proto generate proto py files
     ctx.actions.run(
         outputs = [pb2_file, pb2_grpc_file],
         inputs = [proto_file],
         executable = ctx.executable.create_grpc_proto,
-        arguments = [proto_file.path, output_dir],
+        arguments = [proto_file.path, output_dir, proto_root],
         tools = [ctx.executable.create_grpc_proto]
     )
 
