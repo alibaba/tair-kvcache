@@ -5,13 +5,15 @@ Application code depends on their Bazel targets; it does not copy these sources
 into a component-specific tree. Downloaded archives remain in the Bazel cache.
 
 A dependency's repository definition records its source revision, checksum and
-ordered patch set. The gRPC, bazel-skylib and yalantinglibs definitions already
-live alongside their adapters in `repositories.bzl`; remaining definitions are
-being migrated from `bazel/repositories/` and `bazel/workspace.bzl`.
+ordered patch set. Archive and Git snapshot definitions live alongside their adapters in
+`repositories.bzl`. `bazel/repositories/` retains only initialization order and
+legacy WORKSPACE bindings; local vendored repository mappings remain in the
+workspace setup until the module migration.
 
 Use one repository identity for a shared dependency in an embedding build.
-Explicit version or patch overrides require rebuilding its public consumers as
-well. Separate standalone builds and distinct build configurations may compile
+The recipe functions accept explicit keyword overrides for embedding mirrors
+and adapters. Keep the default source hash when only changing a mirror URL.
+Version or patch overrides require rebuilding public consumers as well. Separate standalone builds and distinct build configurations may compile
 separate artifacts.
 
 The vendored protobuf source and its license are preserved during this directory
