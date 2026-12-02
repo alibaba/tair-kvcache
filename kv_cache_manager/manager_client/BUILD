@@ -17,6 +17,7 @@ py_package(
     packages = [
         "kv_cache_manager",
         "tair_kvcache_plugins",
+        "open_source.tair_kvcache_plugins",
     ],
     deps = [
         ":kv_cache_manager_manager_client",
@@ -24,6 +25,7 @@ py_package(
 )
 
 py_wheel(
+    strip_path_prefixes = ["open_source"],
     name = "kv_cache_manager_manager_client_wheel",
     abi = "none",
     classifiers = [
