@@ -136,10 +136,8 @@ cc_library(
         ],
         "//conditions:default": [],
     }) + select({
-        ":enable_tair_mempool": [
-            "@tair_kvcache_ext//src/client/internal_sdk/src/internal/sdk:tair_mempool_sdk",
-        ],
-        "//conditions:default": [],
+        ":enable_tair_mempool": [":sdk_extension_impl"],
+        "//conditions:default": [":no_sdk_extension"],
     }),
 )
 

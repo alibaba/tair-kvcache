@@ -1,9 +1,25 @@
 load("@hedron_compile_commands//:refresh_compile_commands.bzl", "refresh_compile_commands")
 load("//bazel:arch_select.bzl", "requirement")
 load("//bazel:bundle.bzl", "bundle_files")
-load("@tair_kvcache_ext//bazel:server_build.bzl", "SERVER_LINK_FEATURES", "SERVER_LINKOPTS")
 
 package(default_visibility = ["//visibility:public"])
+
+# Hosts linking a private static TLS implementation can hide its symbols from
+# dynamically loaded clients without replacing either server binary target.
+config_setting(
+    name = "hide_tls_symbols",
+    values = {"define": "server_hide_tls_symbols=true"},
+)
+
+SERVER_LINK_FEATURES = select({
+    ":hide_tls_symbols": ["-supports_start_end_lib"],
+    "//conditions:default": [],
+})
+SERVER_LINKOPTS = select({
+    ":hide_tls_symbols": ["-Wl,--exclude-libs,libssl.a:libcrypto.a:libssl.pic.a:libcrypto.pic.a"],
+    "//conditions:default": [],
+})
+
 
 cc_binary(
     name = "main",

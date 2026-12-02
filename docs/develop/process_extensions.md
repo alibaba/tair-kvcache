@@ -39,8 +39,9 @@ termination request received during extension startup is retained until Server
 startup completes. This does not cancel an extension blocked inside `Start`;
 implementations should bound their own initialization operations.
 
-The `@tair_kvcache_ext//bazel:server_build.bzl` file supplies optional final server
-linker features/options. Both lists are empty for the open-source build.
+On ELF platforms, a host linking private static TLS archives can select
+`--define=server_hide_tls_symbols=true` to keep their symbols local to the server.
+The default standalone build does not add these linker options.
 It does not replace the main function or the existing server product targets.
 
 Regression targets: `ProcessExtensionTest`, `CommandLineTest`,

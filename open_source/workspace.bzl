@@ -1,3 +1,4 @@
+load("@kv_cache_manager//thirdparty/bazel_skylib:repositories.bzl", "bazel_skylib_repository")
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 load("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository", "new_git_repository")
 load("@tair_kvcache_deps//:http.bzl", "http_deps")
@@ -11,17 +12,7 @@ def load_deps():
     git_deps()
 
 def kv_cache_manager_workspace():
-    ## skylib
-    skylib_version = "1.0.3"
-    http_archive(
-        name = "bazel_skylib",
-        sha256 = "1c531376ac7e5a180e0237938a2536de0c54d93f5c278634818e0efc952dd56c",
-        type = "tar.gz",
-        urls = [
-            "https://mirror.bazel.build/github.com/bazelbuild/bazel-skylib/releases/download/{}/bazel-skylib-{}.tar.gz".format(skylib_version, skylib_version),
-            "https://github.com/bazelbuild/bazel-skylib/releases/download/{}/bazel-skylib-{}.tar.gz".format(skylib_version, skylib_version)
-        ],
-    )
+    bazel_skylib_repository()
 
     http_archive(
         name = "rules_proto",
