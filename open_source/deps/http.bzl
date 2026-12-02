@@ -1,3 +1,4 @@
+load("@kv_cache_manager//thirdparty/yalantinglibs:repositories.bzl", "yalantinglibs_repository")
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 load("@kv_cache_manager//bazel:tf_http_archive.bzl", "tf_http_archive")
 
@@ -112,13 +113,7 @@ def http_deps():
         sha256 = "00e4a87e87b7e7612f519a41e491f16623b12423620006f59f5688bfd8d13b08",
     )
 
-    # yalantinglibs
-    http_archive(
-        name = "yalantinglibs",
-        urls = ["https://github.com/alibaba/yalantinglibs/archive/refs/tags/0.5.5.tar.gz"],
-        strip_prefix = "yalantinglibs-0.5.5",
-        sha256 = "7962579c1414d1ade4fd22316476723d54112c919514bf1e6015a1870e5e68f7",
-    )
+    yalantinglibs_repository()
 
     # curl
     http_archive(
