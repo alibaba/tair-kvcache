@@ -1,6 +1,16 @@
 package(default_visibility = ["//visibility:private"])
 
 cc_test(
+    name = "ProcessExtensionTest",
+    srcs = ["process_extension_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/service",
+        "//src/master/service:process_extension",
+    ],
+)
+
+cc_test(
     name = "ServerRedisHealthMetricsTest",
     srcs = ["server_redis_health_metrics_test.cc"],
     copts = ["-fno-access-control"],
@@ -185,6 +195,8 @@ cc_test(
     data = [],
     deps = [
         "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:leader_elector_base",
         "//src/master/event:event_publisher",
         "//src/master/event:optimizer_event_publisher",
         "//src/master/event/optimizer_stream:subscription_event_sink",
