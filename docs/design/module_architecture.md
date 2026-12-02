@@ -34,6 +34,8 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展实现通过 `@tair_kvcache_ext` 工厂选择，默认实现不执行额外操作。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
 ### 服务端核心（自上而下的调用链）
@@ -135,6 +137,8 @@ service → manager → meta → config → data_storage → common
 ```mermaid
 flowchart TD
     main["main.cpp（入口）"]
+    main --> command["CommandLine（进程生命周期）"]
+    command --> process_extension["ProcessExtension（可选进程扩展）"]
 
     subgraph access["接入层"]
         service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]
