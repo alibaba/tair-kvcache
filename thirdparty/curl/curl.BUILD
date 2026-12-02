@@ -5,6 +5,13 @@ licenses(["notice"])  # MIT/X derivative license
 
 exports_files(["COPYING"])
 
+# Keep curl's internal include directory out of its public compilation context.
+cc_library(
+    name = "internal_headers",
+    hdrs = glob(["lib/**/*.h"]),
+    includes = ["lib"],
+)
+
 CURL_WIN_COPTS = [
     "/DBUILDING_LIBCURL",
     "/DHAVE_CONFIG_H",
@@ -260,8 +267,8 @@ cc_library(
             "-DCURL_MAX_WRITE_SIZE=65536",
     ],
     defines = ["CURL_STATICLIB"],
-    # Bazel resolves these relative to the actual repository identity.
-    includes = ["include", "lib"],
+    includes = ["include"],
+    implementation_deps = [":internal_headers"],
     linkopts = [
         "-lrt",
     ],
@@ -371,7 +378,7 @@ cc_binary(
             "-DCURL_DISABLE_LIBCURL_OPTION",
             "-Wno-string-plus-int",
     ],
-    deps = [":curl"],
+    deps = [":curl", ":internal_headers"],
 )
 
 genrule(
