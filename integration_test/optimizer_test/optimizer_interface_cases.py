@@ -16,6 +16,8 @@ import subprocess
 import time
 import unittest
 
+from python.runfiles import runfiles
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -97,33 +99,19 @@ def _find_free_ports(n=2):
 
 def _find_binary():
     """Find the optimizer server binary."""
-    # Check common Bazel output paths
-    candidates = [
-        os.path.join(os.environ.get('TEST_SRCDIR', ''),
-                     os.environ.get('TEST_WORKSPACE', ''),
-                     'src/master/optimizer/online_optimizer_server_main'),
-        # Runfiles path
-        'src/master/optimizer/online_optimizer_server_main',
-    ]
+    repository_path = 'src/master/optimizer/online_optimizer_server_main'
+    resolver = runfiles.Create()
+    if resolver:
+        path = resolver.Rlocation('kv_cache_manager/' + repository_path)
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
 
-    # Also check relative to this test file for local dev
+    # Keep direct local execution convenient outside Bazel's test environment.
     test_dir = os.path.dirname(os.path.abspath(__file__))
     workspace_root = os.path.abspath(os.path.join(test_dir, '../../'))
-    candidates.append(os.path.join(
-        workspace_root, 'bazel-bin/src/master/optimizer/online_optimizer_server_main'))
-
-    for path in candidates:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-
-    # Try to find via runfiles
-    runfiles_dir = os.environ.get('RUNFILES_DIR', '')
-    if runfiles_dir:
-        workspace = os.environ.get('TEST_WORKSPACE', '')
-        path = os.path.join(runfiles_dir, workspace,
-                            'src/master/optimizer/online_optimizer_server_main')
-        if os.path.isfile(path):
-            return path
+    path = os.path.join(workspace_root, 'bazel-bin', repository_path)
+    if os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
 
     return None
 

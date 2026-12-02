@@ -25,7 +25,7 @@ py_library(
     data = [
         "//src/master/optimizer:online_optimizer_server_main",
     ],
-    deps = [],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_test(
