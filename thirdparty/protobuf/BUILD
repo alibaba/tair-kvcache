@@ -248,8 +248,6 @@ RELATIVE_WELL_KNOWN_PROTOS = [proto[1][0] for proto in WELL_KNOWN_PROTO_MAP.item
 
 WELL_KNOWN_PROTOS = ["src/" + s for s in RELATIVE_WELL_KNOWN_PROTOS]
 
-exports_files(WELL_KNOWN_PROTOS)
-
 filegroup(
     name = "well_known_protos",
     srcs = WELL_KNOWN_PROTOS,
