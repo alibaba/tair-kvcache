@@ -18,5 +18,6 @@ def grpc_repository():
             Label("//thirdparty/grpc:0003-match-pending-calls-before-publishing-receives.patch"),
             Label("//thirdparty/grpc:0004-queue-transport-writes-before-later-arrivals.patch"),
             Label("//thirdparty/grpc:0005-refresh-clock-for-incoming-deadlines.patch"),
+            Label("//thirdparty/grpc:0006-explicit-dependency-labels.patch"),
         ],
     )

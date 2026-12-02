@@ -269,7 +269,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "@zlib_archive//:zlib",
-        "//external:libssl",
+        "@boringssl//:ssl",
     ],
 )
 
