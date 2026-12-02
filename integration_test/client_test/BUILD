@@ -11,6 +11,7 @@ cc_library(
         "service_process_controller.h",
     ],
     deps = [
+        "@bazel_tools//tools/cpp/runfiles",
         "//src/master/common:logger",
         "//src/master/common:unittest",
         "//kv_cache_manager/client",
@@ -45,4 +46,11 @@ cc_test(
     deps = [
         ":client_test_lib",
     ],
+)
+
+cc_test(
+    name = "service_process_controller_test",
+    srcs = ["service_process_controller_test.cc", "service_process_controller.h"],
+    copts = ["-fno-access-control"],
+    deps = ["@com_google_googletest//:gtest_main"],
 )

@@ -9,6 +9,7 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/unittest.h"
 #include "service_process_controller.h"
+#include "tools/cpp/runfiles/runfiles.h"
 
 using namespace ::testing;
 using namespace kv_cache_manager;
@@ -19,12 +20,20 @@ using ClientPtr = std::shared_ptr<T>;
 class CLIENTTESTBASE : public TESTBASE {
 public:
     static void SetUpTestSuite() {
-        workspace_path_ = std::getenv("TEST_SRCDIR");
-        workspace_path_ /= std::getenv("TEST_WORKSPACE");
-        controller_.StartServiceInSubProcess(workspace_path_);
+        std::string error;
+        std::unique_ptr<bazel::tools::cpp::runfiles::Runfiles> runfiles(
+            bazel::tools::cpp::runfiles::Runfiles::CreateForTest(&error));
+        ASSERT_NE(runfiles, nullptr) << error;
+        const auto logger = runfiles->Rlocation(
+            "kv_cache_manager/integration_test/client_test/client_test_service_logger.conf");
+        const auto binary = runfiles->Rlocation(
+            "kv_cache_manager/integration_test/install_root/usr/local/bin/kv_cache_manager_bin");
+        ASSERT_FALSE(logger.empty());
+        ASSERT_FALSE(binary.empty());
+        ASSERT_TRUE(controller_.StartServiceInSubProcess(binary, logger));
     }
 
-    static void TearDownTestSuite() { controller_.StopService(); }
+    static void TearDownTestSuite() { EXPECT_TRUE(controller_.StopService()); }
     std::string GetCurrentTestName() const {
         const ::testing::TestInfo *const test_info = ::testing::UnitTest::GetInstance()->current_test_info();
         return std::string(test_info->test_case_name()) + "_" + test_info->name();
@@ -311,6 +320,5 @@ protected:
     }
 
     static ServiceProcessController controller_;
-    static std::filesystem::path workspace_path_;
     kv_cache_manager::InitParams init_params_ = {RoleType::HYBRID, nullptr, "tp0"};
 };

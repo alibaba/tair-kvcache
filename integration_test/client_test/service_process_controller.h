@@ -1,77 +1,107 @@
 #pragma once
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <iostream>
 #include <netinet/in.h>
 #include <optional>
 #include <signal.h>
-#include <sstream>
+#include <spawn.h>
 #include <stdio.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
+
+extern char **environ;
 
 class ServiceProcessController {
     using PortsArray = std::array<int, 4>;
 
 public:
-    bool StartServiceInSubProcess(const std::filesystem::path &workspace_path) {
-        if (!GenFreePorts()) {
+    bool StartServiceInSubProcess(const std::filesystem::path &binary, const std::filesystem::path &logger) {
+        if (service_pid_ > 0 || !GenFreePorts()) {
             return false;
         }
-        auto logger_conf_path = workspace_path / "integration_test/client_test/client_test_service_logger.conf";
-        install_root_ = workspace_path / "integration_test/install_root";
-        local_path_ = install_root_ / "usr/local";
-        bin_path_ = local_path_ / "bin";
-        fprintf(stdout,
-                "install root [%s]\nlocal path [%s]\nbin path [%s]\n",
-                install_root_.c_str(),
-                local_path_.c_str(),
-                bin_path_.c_str());
-        std::stringstream ss;
-        ss << "LD_LIBRARY_PATH=" << local_path_ << "/lib64:" << local_path_ << "/lib:$LD_LIBRARY_PATH"
-           << " PATH=" << bin_path_ << ":$PATH"
-           << " kv_cache_manager_bin"
-           << " --log_config_file " << logger_conf_path << " --env kvcm.service.rpc_port=" << rpc_port()
-           << " --env kvcm.service.http_port=" << http_port()
-           << " --env kvcm.service.admin_rpc_port=" << admin_rpc_port()
-           << " --env kvcm.service.admin_http_port=" << admin_http_port()
-           << " --env kvcm.service.enable_debug_service=true"
-           << " -d";
-        auto cmd = ss.str();
-        fprintf(stdout, "start service cmd [%s]\n", cmd.c_str());
-        fflush(stderr);
-        fflush(stdout);
-        int return_code = std::system(cmd.c_str());
-        if (return_code < 0) {
-            fprintf(stderr, "start service failed code [%d]\n", return_code);
+        const auto local_path = binary.parent_path().parent_path();
+        std::vector<std::string> arguments = {
+            binary.string(), "--log_config_file", logger.string(),
+            "--env", "kvcm.service.rpc_port=" + std::to_string(rpc_port()),
+            "--env", "kvcm.service.http_port=" + std::to_string(http_port()),
+            "--env", "kvcm.service.admin_rpc_port=" + std::to_string(admin_rpc_port()),
+            "--env", "kvcm.service.admin_http_port=" + std::to_string(admin_http_port()),
+            "--env", "kvcm.service.enable_debug_service=true",
+        };
+        std::vector<std::string> environment;
+        for (char **entry = environ; *entry != nullptr; ++entry) {
+            if (std::strncmp(*entry, "LD_LIBRARY_PATH=", 16) != 0) {
+                environment.emplace_back(*entry);
+            }
+        }
+        const char *previous = std::getenv("LD_LIBRARY_PATH");
+        environment.push_back("LD_LIBRARY_PATH=" + (local_path / "lib64").string() + ":" +
+                              (local_path / "lib").string() + ":" + (previous ? previous : ""));
+        std::vector<char *> argv;
+        for (auto &argument : arguments) {
+            argv.push_back(argument.data());
+        }
+        argv.push_back(nullptr);
+        std::vector<char *> envp;
+        for (auto &entry : environment) {
+            envp.push_back(entry.data());
+        }
+        envp.push_back(nullptr);
+        pid_t child = -1;
+        const int error = posix_spawn(&child, binary.c_str(), nullptr, nullptr, argv.data(), envp.data());
+        if (error != 0) {
+            fprintf(stderr, "start service failed: %s\n", std::strerror(error));
             return false;
         }
+        service_pid_ = child;
         std::this_thread::sleep_for(std::chrono::seconds(2));
-        auto service_pid_option = GetServiceProcessPid(service_ports_);
-        if (!service_pid_option.has_value() || !service_pid_option.value().second) {
+        int status = 0;
+        const auto result = WaitChild(&status, WNOHANG);
+        if (result != 0) {
+            fprintf(stderr, "service exited during startup: waitpid=%d status=%d\n", int(result), status);
+            service_pid_ = -1;
             return false;
         }
-        service_pid_ = service_pid_option.value().first;
         return true;
     }
 
-    void StopService() {
-        fprintf(stdout, "stop service\n");
-        fflush(stdout);
-        kill(service_pid_, SIGTERM);
-        while (true) {
-            auto result = GetServiceProcessPid(service_ports_);
-            if (result.has_value() && !result.value().second) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    bool StopService() {
+        // Only signal an unreaped child that this controller actually spawned.
+        // In particular, kill(-1, SIGTERM) would broadcast to unrelated processes.
+        if (service_pid_ <= 0) {
+            return true;
         }
+        int status = 0;
+        auto result = WaitChild(&status, WNOHANG);
+        if (result != 0) {
+            service_pid_ = -1;
+            return result > 0;
+        }
+        if (kill(service_pid_, SIGTERM) != 0 && errno != ESRCH) {
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            result = WaitChild(&status, WNOHANG);
+            if (result != 0) {
+                service_pid_ = -1;
+                return result > 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        kill(service_pid_, SIGKILL);
+        WaitChild(&status, 0);
+        service_pid_ = -1;
+        return false;
     }
 
     inline int rpc_port() const { return service_ports_[0]; }
@@ -80,45 +110,12 @@ public:
     inline int admin_http_port() const { return service_ports_[3]; }
 
 private:
-    std::optional<std::string> ExecuteCommandGetOutput(const std::string &cmd) {
-        fprintf(stdout, "execute cmd [%s]\n", cmd.c_str());
-        auto defer = [](FILE *fp) { pclose(fp); };
-        std::unique_ptr<FILE, decltype(defer)> fp(popen(cmd.c_str(), "r"), defer);
-        if (fp == nullptr) {
-            fprintf(stderr, "execute cmd [%s] failed\n", cmd.c_str());
-            return std::nullopt;
-        }
-        std::array<char, 128> buffer;
-        std::stringstream ss;
-        while (fgets(buffer.data(), buffer.size(), fp.get()) != nullptr) {
-            ss << buffer.data();
-        }
-        std::string cmd_result = ss.str();
-        fprintf(stdout, "execute cmd result [%s]\n", cmd_result.c_str());
-        return cmd_result;
-    }
-
-    std::optional<std::pair<pid_t, bool>> GetServiceProcessPid(const PortsArray &ports) {
-        std::stringstream ss;
-        ss << "pgrep -f '[k]v_cache_manager_bin";
-        for (int port : ports) {
-            ss << ".*" << port;
-        }
-        ss << "'";
-        std::string cmd = ss.str();
-        auto result = ExecuteCommandGetOutput(cmd);
-        if (!result.has_value()) {
-            return std::nullopt;
-        }
-        std::string result_str = result.value();
-        if (result_str.empty()) {
-            fprintf(stdout, "not find service\n");
-            return std::pair<pid_t, bool>{-1, false};
-        }
-        std::stringstream result_ss(result_str);
-        int pid = -1;
-        result_ss >> pid;
-        return std::pair<pid_t, bool>{pid, true};
+    pid_t WaitChild(int *status, int options) {
+        pid_t result;
+        do {
+            result = waitpid(service_pid_, status, options);
+        } while (result == -1 && errno == EINTR);
+        return result;
     }
 
     bool GenFreePorts() {
@@ -165,8 +162,5 @@ private:
     }
 
     pid_t service_pid_ = -1;
-    PortsArray service_ports_;
-    std::filesystem::path install_root_;
-    std::filesystem::path local_path_;
-    std::filesystem::path bin_path_;
+    PortsArray service_ports_{};
 };
