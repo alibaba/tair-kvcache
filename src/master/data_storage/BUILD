@@ -10,6 +10,11 @@ config_setting(
     define_values = {"ENABLE_VCNS": "true"},
 )
 
+label_flag(
+    name = "backend_factory",
+    build_setting_default = "//open_source/src/master/data_storage:backend_factory",
+)
+
 cc_library(
     name = "data_storage",
     srcs = [
@@ -47,7 +52,7 @@ cc_library(
         ":common_define",
         ":snapshot_uri_utils",
         ":backend_factory_api",
-        "@tair_kvcache_ext//src/master/data_storage:backend_factory",
+        ":backend_factory",
     ] + select({
         ":enable_mooncake": ["//3rdparty/mooncake:mooncake_client_c"],
         "//conditions:default": [],

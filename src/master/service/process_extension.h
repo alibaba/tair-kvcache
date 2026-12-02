@@ -24,7 +24,7 @@ public:
     virtual void Stop() noexcept = 0;
 };
 
-// Selected by the existing extension repository boundary. The open-source
+// Selected by the process_extension_impl build setting. The open-source
 // implementation is a no-op and has no deployment-specific dependencies.
 std::unique_ptr<ProcessExtension> CreateProcessExtension();
 

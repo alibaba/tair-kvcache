@@ -120,9 +120,11 @@ service → manager → meta → config → data_storage → common
 - `metrics`、`event` 是通用支撑模块，被 `manager` 与 `service` 复用。
 - `service` 在启动时实例化 `CacheManager`（注入 `MetricsRegistry` + `RegistryManager`），并通过 `config` 的 `LeaderElector` 串行门控 recover/cleanup；选主层判定失锁时通过快速回调关闭 service 请求入口，恢复成功路径在同一轮有效租约下开放入口。
 
-### 3.2 需要特别注意的反向边（近似环）
-
 存储扩展的源码边界由 `data_storage:backend_factory_api` 定义：公共 `DataStorageManager` 通过 `CreateStorageBackendExtension` 创建扩展后端，不包含具体扩展的头文件。构建选择一份 factory 实现；独立构建使用 `open_source/` 中的默认实现，宿主可提供自己的实现。具体后端依赖公共接口，factory 只负责创建对象，进程级服务的启动和停止继续由 `ProcessExtension` 管理。两者都复用同一个 Master 主程序。
+
+选择使用 Bazel 原生 `label_flag`：`//src/master/data_storage:backend_factory` 和 `//src/master/service:process_extension_impl` 默认指向公开实现；宿主在自己的构建配置里将其设为实现对应契约的目标。公共 BUILD 无需引用宿主仓库的名字。查看实际选择后的依赖使用带同一配置的 `bazel cquery`；普通 `query` 不解析配置选择。
+
+### 3.2 需要特别注意的反向边（近似环）
 
 修改这两处时要特别小心，它们是有意为之的“向上依赖”，通过拆分细粒度 Bazel target 才避免了真正的循环依赖：
 

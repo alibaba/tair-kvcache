@@ -2,9 +2,9 @@
 
 #include <utility>
 
-#include "src/master/data_storage/tair_mempool_backend.h"
+#include "tair_mempool_backend.h"
 #ifdef ENABLE_VCNS
-#include "src/master/data_storage/vcns_hf3fs_backend.h"
+#include "vcns_hf3fs_backend.h"
 #endif
 
 namespace kv_cache_manager {
