@@ -33,6 +33,8 @@ public:
         EventReportClientTag client_tag;
     };
     struct ClientReportContext {
+        static constexpr const char *kSupersededClientId = "superseded_client_id";
+
         EventReportClientTag tag;
         uint64_t generation = 0;
         bool replaced_identity = false;
@@ -182,6 +184,10 @@ public:
     ErrorCode AcquireLifecycleCleanupLease(const ReporterSnapshotKey &reporter_key,
                                            uint64_t expected_generation,
                                            LifecycleMutationLease &out_lease) const;
+    ErrorCode AcquireClientCleanupLease(const ReporterSnapshotKey &reporter_key,
+                                        uint64_t expected_generation,
+                                        const EventReportClientTag &expected_client_tag,
+                                        LifecycleMutationLease &out_lease) const;
     // Atomically fences a stale-snapshot cleanup against both reporter
     // lifecycle changes and the start of a later snapshot attempt. The lease
     // must be retained through the metadata compare-and-delete.
@@ -284,10 +290,13 @@ private:
         EventReportClientTag client_tag;
         std::vector<EventReportClientTag> retired_client_tags;
     };
-    enum class ClientEvent { kRegister, kReport, kHostDown };
-    static ErrorCode CheckClientReportLocked(const LifecycleFence *fence,
-                                              ClientEvent event,
-                                              ClientReportContext *client);
+    enum class ClientEvent {
+        kRegister,
+        kReport,
+        kHostDown
+    };
+    static ErrorCode
+    CheckClientReportLocked(const LifecycleFence *fence, ClientEvent event, ClientReportContext *client);
     std::shared_ptr<LifecycleFence> GetOrCreateLifecycleFence(const ReporterSnapshotKey &reporter_key);
     std::shared_ptr<LifecycleFence> FindLifecycleFence(const ReporterSnapshotKey &reporter_key) const;
     std::vector<std::shared_ptr<LifecycleFence>> GetLifecycleFences() const;

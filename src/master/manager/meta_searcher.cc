@@ -271,8 +271,9 @@ bool LocationMatchesClientTag(const CacheLocation &location, const EventReportCl
         return true;
     }
     std::string scratch;
+    const bool uri_structure_prevalidated = location.HasValidatedLocationSpecs();
     for (size_t i = 0; i < location.SpecCount(); ++i) {
-        if (!SnapshotUriUtils::HasClientTag(location.SpecUriView(i, scratch), *tag)) {
+        if (!SnapshotUriUtils::HasClientTag(location.SpecUriView(i, scratch), *tag, uri_structure_prevalidated)) {
             return false;
         }
     }
@@ -3955,7 +3956,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         std::uint64_t deleted_specs_size = 0;
         for (size_t i = 0; i < count; ++i) {
             if (delete_spec_names.count(locs[0]->SpecName(i)) == 0 ||
-                (task.client_tag && !SnapshotUriUtils::HasClientTag(locs[0]->SpecUriView(i, uri_scratch), *task.client_tag))) {
+                (task.client_tag &&
+                 !SnapshotUriUtils::HasClientTag(locs[0]->SpecUriView(i, uri_scratch), *task.client_tag))) {
                 kept_specs.push_back(locs[0]->CopyLocationSpec(i));
             } else {
                 std::uint64_t size = 0;
