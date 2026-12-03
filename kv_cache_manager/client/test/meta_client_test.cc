@@ -98,7 +98,8 @@ public:
                  const TokenIdsVector &tokens,
                  const BlockMask &block_mask,
                  int32_t sw_size,
-                 const std::vector<std::string> &location_spec_names),
+                 const std::vector<std::string> &location_spec_names,
+                 std::vector<std::string> *cache_key_metas),
                 (override));
 
     MOCK_METHOD((std::pair<ClientErrorCode, int64_t>),
@@ -119,7 +120,8 @@ public:
                  const TokenIdsVector &tokens,
                  const std::vector<std::string> &location_spec_group_names,
                  int64_t write_timeout_seconds,
-                 int32_t min_replica_count),
+                 int32_t min_replica_count,
+                 const std::vector<std::string> &cache_key_metas),
                 (override));
 
     MOCK_METHOD(ClientErrorCode,
@@ -143,7 +145,8 @@ public:
     MOCK_METHOD((std::pair<ClientErrorCode, BackendLocations>),
                 GetCacheLocationsByBackend,
                 (const std::string&, const std::string&, const KeyVector&, const TokenIdsVector&,
-                 const BlockMask&, const std::vector<std::string>&, StorageType, BackendSelectStrategy),
+                 const BlockMask&, const std::vector<std::string>&, StorageType, BackendSelectStrategy,
+                 std::vector<std::vector<std::string>> *),
                 (override));
     MOCK_METHOD((std::pair<ClientErrorCode, HostCacheState>),
                 GetHostCacheState,

@@ -291,6 +291,98 @@ const ClientConfig *MetaClientImpl::GetClientConfig() const {
 
 const ClientConfig *MetaClientImpl::GetClientConfigUnsafe() const { return client_config_.get(); }
 
+// Keep the public MetaClient vtable and the stride of existing location vectors stable.
+ClientErrorCode MetaClientImpl::GetMetadataStub(MetaClient &client, Stub *&stub, std::string &instance_id) {
+    auto *impl = dynamic_cast<MetaClientImpl *>(&client);
+    if (impl == nullptr) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
+    instance_id = impl->GetInstanceId();
+    stub = impl->stub_.get();
+    return !instance_id.empty() && stub ? ER_OK : ER_INVALID_STUB;
+}
+
+std::pair<ClientErrorCode, WriteLocation>
+MetaClient::StartWriteWithMeta(const std::string &trace_id,
+                               const std::vector<int64_t> &keys,
+                               const std::vector<int64_t> &tokens,
+                               const std::vector<std::string> &location_spec_group_names,
+                               int64_t write_timeout_seconds,
+                               int32_t min_replica_count,
+                               const std::vector<std::string> &cache_key_metas) {
+    if (!keys.empty() && !cache_key_metas.empty() && keys.size() != cache_key_metas.size()) {
+        return {ER_INVALID_PARAMS, {}};
+    }
+    Stub *stub = nullptr;
+    std::string instance_id;
+    auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
+    if (ec == ER_SERVICE_UNSUPPORTED) {
+        return StartWrite(trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds, min_replica_count);
+    }
+    if (ec != ER_OK) {
+        return {ec, {}};
+    }
+    return stub->StartWriteCache(trace_id, instance_id, keys, tokens, location_spec_group_names,
+                                 write_timeout_seconds, min_replica_count, cache_key_metas);
+}
+
+std::pair<ClientErrorCode, Locations>
+MetaClient::MatchLocationWithMeta(const std::string &trace_id,
+                                  QueryType query_type,
+                                  const std::vector<int64_t> &keys,
+                                  const std::vector<int64_t> &tokens,
+                                  const BlockMask &block_mask,
+                                  int32_t sw_size,
+                                  const std::vector<std::string> &location_spec_names,
+                                  std::vector<std::string> &cache_key_metas) {
+    cache_key_metas.clear();
+    Stub *stub = nullptr;
+    std::string instance_id;
+    auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
+    if (ec == ER_SERVICE_UNSUPPORTED) {
+        auto result = MatchLocation(trace_id, query_type, keys, tokens, block_mask, sw_size, location_spec_names);
+        if (result.first == ER_OK) {
+            cache_key_metas.resize(result.second.size());
+        }
+        return result;
+    }
+    if (ec != ER_OK) {
+        return {ec, {}};
+    }
+    return stub->GetCacheLocation(trace_id, instance_id, query_type, keys, tokens, block_mask, sw_size,
+                                  location_spec_names, &cache_key_metas);
+}
+
+std::pair<ClientErrorCode, BackendLocations>
+MetaClient::GetCacheLocationsByBackendWithMeta(const std::string &trace_id,
+                                               const std::vector<int64_t> &keys,
+                                               const std::vector<int64_t> &tokens,
+                                               const BlockMask &block_mask,
+                                               const std::vector<std::string> &location_spec_names,
+                                               StorageType backend_type,
+                                               BackendSelectStrategy strategy,
+                                               std::vector<std::vector<std::string>> &cache_key_metas) {
+    cache_key_metas.clear();
+    Stub *stub = nullptr;
+    std::string instance_id;
+    auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
+    if (ec == ER_SERVICE_UNSUPPORTED) {
+        auto result = GetCacheLocationsByBackend(trace_id, keys, tokens, block_mask, location_spec_names,
+                                                 backend_type, strategy);
+        if (result.first == ER_OK) {
+            for (const auto &replicas : result.second) {
+                cache_key_metas.emplace_back(replicas.size());
+            }
+        }
+        return result;
+    }
+    if (ec != ER_OK) {
+        return {ec, {}};
+    }
+    return stub->GetCacheLocationsByBackend(trace_id, instance_id, keys, tokens, block_mask, location_spec_names,
+                                           backend_type, strategy, &cache_key_metas);
+}
+
 std::unique_ptr<MetaClient> MetaClient::Create(const std::string &client_config, const InitParams &init_params) {
     LoggerBroker::InitLoggerForClientOnce();
     auto client = std::make_unique<MetaClientImpl>();

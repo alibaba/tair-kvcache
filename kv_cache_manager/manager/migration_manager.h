@@ -72,6 +72,7 @@ public:
         // 可留空，由 PrepareCopyTask 兼容性地重读 meta。
         std::vector<LocationSpec> src_specs;
         int64_t src_create_time = 0;
+        std::string src_cache_key_meta;
     };
 
     // Copy 提交的 group 级硬上限。BatchSubmit 在短准入锁 + task_mutex_ 内统计 active 并 reserve，

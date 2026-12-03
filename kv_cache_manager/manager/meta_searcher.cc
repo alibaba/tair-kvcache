@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -286,10 +287,61 @@ void MergeLocationSpecsByName(std::vector<LocationSpec> &merged_specs,
     });
 }
 
+template <typename IncludesSpec>
+CacheLocationConstPtr MergeSelectedLocationSpecs(const CacheLocationMap &candidates,
+                                                 const CacheLocation &winner,
+                                                 SelectLocationPolicy *policy,
+                                                 IncludesSpec includes_spec) {
+    // Collect all specs from every valid location that belongs to the same
+    // storage backend as the winner, dedup by spec name.
+    std::optional<std::string_view> contributor_meta;
+    std::map<std::string, LocationSpec> merged_specs;
+    for (const auto &[id, loc_ptr] : candidates) {
+        if (!loc_ptr || !policy->IsSameDataStorage(*loc_ptr, winner)) {
+            continue;
+        }
+        for (const auto &spec : loc_ptr->location_specs()) {
+            const bool contributed = merged_specs.try_emplace(spec.name(), spec).second;
+            if (contributed && includes_spec(spec.name())) {
+                const auto meta = loc_ptr->cache_key_meta();
+                if (!contributor_meta) {
+                    contributor_meta = meta;
+                } else if (*contributor_meta != meta) {
+                    // Different producers supplied different returned specs for this block.
+                    contributor_meta = std::string_view("");
+                }
+            }
+        }
+    }
+
+    if (merged_specs.empty()) {
+        return nullptr;
+    }
+
+    // NOTE: this is an aggregated view merging
+    // specs from multiple locations, not a real stored entity. Downstream
+    // CacheLocationView / proto serialization never accesses id either.
+    std::string representative_id = winner.id() + "_merged";
+    auto result = std::make_shared<CacheLocation>();
+    result->set_id(std::move(representative_id));
+    result->set_status(CacheLocationStatus::CLS_SERVING);
+    result->set_type(winner.type());
+    result->set_cache_key_meta(contributor_meta.value_or(""));
+    std::vector<LocationSpec> specs;
+    specs.reserve(merged_specs.size());
+    for (auto &[name, spec] : merged_specs) {
+        specs.push_back(std::move(spec));
+    }
+    result->set_spec_size(specs.size());
+    result->set_location_specs(std::move(specs));
+    return result;
+}
+
 CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
                                              CacheLocationMap &location_map,
                                              CheckLocDataExistFunc check_loc_data_exist,
-                                             std::vector<std::string> &out_prune_loc_ids) {
+                                             std::vector<std::string> &out_prune_loc_ids,
+                                             const std::vector<std::string> &requested_specs) {
     // Filter valid locations into a shared map.
     CacheLocationMap valid_map;
     for (auto &[id, loc_ptr] : location_map) {
@@ -319,38 +371,11 @@ CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
         return std::make_shared<CacheLocation>();
     }
 
-    // Collect all specs from every valid location that belongs to the same
-    // storage backend as the winner, dedup by spec name.
-    std::map<std::string, LocationSpec> merged_specs;
-    for (const auto &[id, loc_ptr] : valid_map) {
-        if (!loc_ptr || !policy->IsSameDataStorage(*loc_ptr, *winner)) {
-            continue;
-        }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            merged_specs.try_emplace(spec.name(), spec);
-        }
-    }
-
-    if (merged_specs.empty()) {
-        return std::make_shared<CacheLocation>();
-    }
-
-    // NOTE: this is an aggregated view merging
-    // specs from multiple locations, not a real stored entity. Downstream
-    // CacheLocationView / proto serialization never accesses id either.
-    std::string representative_id = winner->id() + "_merged";
-    auto result = std::make_shared<CacheLocation>();
-    result->set_id(std::move(representative_id));
-    result->set_status(CacheLocationStatus::CLS_SERVING);
-    result->set_type(winner->type());
-    std::vector<LocationSpec> specs;
-    specs.reserve(merged_specs.size());
-    for (auto &[name, spec] : merged_specs) {
-        specs.push_back(std::move(spec));
-    }
-    result->set_spec_size(specs.size());
-    result->set_location_specs(std::move(specs));
-    return result;
+    auto merged = MergeSelectedLocationSpecs(valid_map, *winner, policy, [&](const std::string &name) {
+        return requested_specs.empty() ||
+               std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
+    });
+    return merged ? merged : std::make_shared<CacheLocation>();
 }
 
 const LocationSpec *FindRequestedSpec(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -388,32 +413,9 @@ CacheLocationConstPtr SelectBackendLocation(const CacheLocationMap &vmap,
         return nullptr;
     }
 
-    // Merge specs from same data storage (same logic as SelectAndMergeForMatch)
-    std::map<std::string, LocationSpec> merged_specs;
-    for (const auto &[id, loc] : filtered) {
-        if (!policy->IsSameDataStorage(*loc, *winner)) {
-            continue;
-        }
-        for (const auto &spec : loc->location_specs()) {
-            merged_specs.try_emplace(spec.name(), spec);
-        }
-    }
-    if (merged_specs.empty()) {
-        return nullptr;
-    }
-
-    auto merged = std::make_shared<CacheLocation>();
-    merged->set_id(winner->id() + "_merged");
-    merged->set_status(CacheLocationStatus::CLS_SERVING);
-    merged->set_type(winner->type());
-    std::vector<LocationSpec> specs;
-    specs.reserve(merged_specs.size());
-    for (auto &[name, spec] : merged_specs) {
-        specs.push_back(std::move(spec));
-    }
-    merged->set_spec_size(specs.size());
-    merged->set_location_specs(std::move(specs));
-    return merged;
+    return MergeSelectedLocationSpecs(filtered, *winner, policy, [&](const std::string &name) {
+        return requested_spec_name.empty() || requested_spec_name == name;
+    });
 }
 
 std::string ExtractPeerAddrFromLocation(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -1697,7 +1699,8 @@ std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<Erro
 ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
                                                     const KeyVector &keys,
                                                     CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy) const {
+                                                    SelectLocationPolicy *policy,
+                                                    const std::vector<std::string> &requested_specs) const {
     out_locations.clear();
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -1722,7 +1725,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
         }
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr merged =
-            SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids);
+            SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids, requested_specs);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -1763,7 +1766,8 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const BlockMask &input_mask,
                                     CacheLocationVector &out_locations,
-                                    SelectLocationPolicy *policy) const {
+                                    SelectLocationPolicy *policy,
+                                    const std::vector<std::string> &requested_specs) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     KeyVector query_keys;
@@ -1779,7 +1783,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
-    ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy);
+    ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy, requested_specs);
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
     }
@@ -1789,7 +1793,8 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
 ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
                                              const KeyVector &keys,
                                              CacheLocationVector &out_locations,
-                                             SelectLocationPolicy *policy) const {
+                                             SelectLocationPolicy *policy,
+                                             const std::vector<std::string> &requested_specs) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
@@ -1818,7 +1823,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         }
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr merged =
-            SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids);
+            SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids, requested_specs);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -2016,7 +2021,8 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                                     const KeyVector &keys,
                                                     int32_t sw_size,
                                                     CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy) const {
+                                                    SelectLocationPolicy *policy,
+                                                    const std::vector<std::string> &requested_specs) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     assert(keys.size() >= sw_size);
@@ -2060,7 +2066,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
             }
             std::vector<std::string> prune_loc_ids;
             CacheLocationConstPtr merged =
-                SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids);
+                SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids, requested_specs);
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[base + offset]);
                 prune_loc_ids_vec.emplace_back(prune_loc_ids);

@@ -44,7 +44,8 @@ public:
                      const TokenIdsVector &tokens,
                      const BlockMask &block_mask,
                      int32_t sw_size,
-                     const std::vector<std::string> &location_spec_names) override;
+                     const std::vector<std::string> &location_spec_names,
+                     std::vector<std::string> *cache_key_metas = nullptr) override;
 
     std::pair<ClientErrorCode, int64_t> GetCacheLocationLen(const std::string &trace_id,
                                                             const std::string &instance_id,
@@ -59,7 +60,8 @@ public:
                                                               const TokenIdsVector &tokens,
                                                               const std::vector<std::string> &location_spec_group_names,
                                                               int64_t write_timeout_seconds,
-                                                              int32_t min_replica_count = 0) override;
+                                                              int32_t min_replica_count = 0,
+                                                              const std::vector<std::string> &cache_key_metas = {}) override;
 
     ClientErrorCode FinishWriteCache(const std::string &trace_id,
                                      const std::string &instance_id,
@@ -83,7 +85,8 @@ public:
                                const BlockMask &block_mask,
                                const std::vector<std::string> &location_spec_names,
                                StorageType backend_type,
-                               BackendSelectStrategy strategy) override;
+                               BackendSelectStrategy strategy,
+                               std::vector<std::vector<std::string>> *cache_key_metas = nullptr) override;
 
     std::pair<ClientErrorCode, HostCacheState>
     GetHostCacheState(const std::string &trace_id,

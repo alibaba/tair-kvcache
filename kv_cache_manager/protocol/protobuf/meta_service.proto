@@ -181,6 +181,7 @@ message CacheLocation {
     StorageType type = 1;
     int32 spec_size = 2;
     repeated LocationSpec location_specs = 3;
+    bytes cache_key_meta = 4; // Opaque writer metadata for this replica; empty means unknown.
 }
 
 message LocationSpecInfo {
@@ -432,6 +433,9 @@ message StartWriteCacheRequest {
     int32 write_timeout_seconds = 6; // seconds, 要在指定timeout内调用FinishWriteCacheRequest，否则服务端会将本次 Request 相关的 Meta 全释放掉
     // 看情况添加一个已匹配block数量，提升metaservice性能，针对流式存储场景
     int32 min_replica_count = 7; // 可用副本数 >= min_replica_count 才跳过写入，0 或未设置视为 1
+    // Optional, one value per input block (including skipped writes), at most 256 bytes each.
+    // Metadata is returned on the selected location and does not participate in key matching.
+    repeated bytes cache_key_metas = 8;
 }
 
 message StartWriteCacheResponse {

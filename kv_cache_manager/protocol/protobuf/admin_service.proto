@@ -429,6 +429,7 @@ message CacheLocation {
     StorageType type = 1;
     int32 spec_size = 2;
     repeated LocationSpec location_specs = 3;
+    bytes cache_key_meta = 4; // Opaque writer metadata for this replica.
 }
 
 message LocationSpecInfo {
