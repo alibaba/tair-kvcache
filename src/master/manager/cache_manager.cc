@@ -443,7 +443,9 @@ public:
         }
     }
 
-    ErrorCode Acquire(const LeaseInfo *&out_lease, bool &out_created_generation) {
+    ErrorCode Acquire(const LeaseInfo *&out_lease,
+                      bool &out_created_generation,
+                      EventReportBackend::ClientReportContext *client) {
         out_lease = nullptr;
         if (snapshot_wait_failure_) {
             out_created_generation = false;
@@ -456,8 +458,8 @@ public:
         }
         LeaseInfo lease;
         const ErrorCode ec = backend_->BeginDeltaMutation(
-            reporter_key_, lease.snapshot_version, &lease.lifecycle_generation, &out_created_generation);
-        if (ec != EC_OK) {
+            reporter_key_, lease.snapshot_version, &lease.lifecycle_generation, &out_created_generation, client);
+        if (ec != EC_OK || (client && client->skip_reason)) {
             out_created_generation = false;
             if (ec == EC_SNAPSHOT_IN_PROGRESS) {
                 snapshot_wait_failure_ = ec;
@@ -3690,33 +3692,39 @@ struct ValidatedEventLocationSpec {
     std::string versioned_uri;
     bool is_canonical_uri = false;
 
-    bool AddPrevalidatedSnapshotVersion(const std::string &version) {
+    bool AddPrevalidatedSnapshotVersion(const std::string &version, const EventReportClientTag &tag) {
         if (is_canonical_uri) {
             return SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(
-                raw_uri, canonical_uri, version, versioned_uri);
+                raw_uri, canonical_uri, version, versioned_uri, tag);
         }
         if (!parsed_uri) {
             return false;
+        }
+        if (!tag.empty()) {
+            parsed_uri->SetParam(SnapshotUriUtils::kClientTagParam, std::string(tag.View()));
         }
         versioned_uri = parsed_uri->ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, version);
         return !versioned_uri.empty();
     }
 };
 
-bool ValidateEventLocationSpec(const proto::meta::LocationSpec &spec, ValidatedEventLocationSpec &out) {
+bool ValidateEventLocationSpec(const proto::meta::LocationSpec &spec,
+                               ValidatedEventLocationSpec &out,
+                               bool tagged) {
     out = {};
     if (spec.name().empty()) {
         return false;
     }
     out.raw_uri = spec.uri();
     out.checksum = spec.checksum();
-    if (SnapshotUriUtils::ParseCanonicalUriForSnapshotAppend(out.raw_uri, out.canonical_uri)) {
+    if (SnapshotUriUtils::ParseCanonicalUriForSnapshotAppend(out.raw_uri, out.canonical_uri, tagged)) {
         out.is_canonical_uri = true;
         out.size = out.canonical_uri.size;
         return true;
     }
     out.parsed_uri = std::make_unique<DataStorageUri>(spec.uri());
-    if (!out.parsed_uri->Valid() || SnapshotUriUtils::HasEventReportInternalUriMetadata(*out.parsed_uri)) {
+    if (!out.parsed_uri->Valid() || SnapshotUriUtils::HasEventReportInternalUriMetadata(*out.parsed_uri) ||
+        (tagged && SnapshotUriUtils::CountUriParam(spec.uri(), SnapshotUriUtils::kClientTagParam) != 0)) {
         return false;
     }
     out.parsed_uri->GetParamAs<std::uint64_t>("size", out.size);
@@ -3750,17 +3758,22 @@ private:
 
 bool IsEventReportLocationReadable(const CacheLocation &location,
                                    bool strict_query_visibility,
-                                   const std::string &committed_version) {
+                                   const std::string &committed_version,
+                                   const EventReportClientTag &active_client_tag = {}) {
     if (location.SpecCount() == 0) {
         return false;
     }
     bool contains_readable_version = !strict_query_visibility;
     std::string scratch;
     const bool uri_structure_prevalidated = location.HasValidatedLocationSpecs();
+    const std::string_view active_tag = active_client_tag.View();
     for (size_t i = 0; i < location.SpecCount(); ++i) {
         const std::string_view uri = location.SpecUriView(i, scratch);
         std::string_view snapshot_version;
-        if (!SnapshotUriUtils::InspectSnapshotUriForVisibility(uri, snapshot_version, uri_structure_prevalidated)) {
+        std::string_view client_tag;
+        if (!SnapshotUriUtils::InspectSnapshotUriForVisibility(
+                uri, snapshot_version, uri_structure_prevalidated,
+                active_tag.empty() ? nullptr : &client_tag) || client_tag != active_tag) {
             return false;
         }
         if (!snapshot_version.empty() && strict_query_visibility &&
@@ -3782,6 +3795,15 @@ ErrorCode CacheManager::ValidateReportEventRequest(const std::string &trace_id,
                                                    const proto::meta::ReportEventRequest &request,
                                                    proto::meta::Status &response_status,
                                                    DataStorageType &requested_type) {
+    EventReportClientTag client_tag;
+    return ValidateReportEventRequest(trace_id, request, response_status, requested_type, client_tag);
+}
+
+ErrorCode CacheManager::ValidateReportEventRequest(const std::string &trace_id,
+                                                   const proto::meta::ReportEventRequest &request,
+                                                   proto::meta::Status &response_status,
+                                                   DataStorageType &requested_type,
+                                                   EventReportClientTag &client_tag) {
     const std::string &instance_id = request.instance_id();
     const std::string &host_ip_port = request.host_ip_port();
     ReporterIdentityView reporter_identity;
@@ -3850,6 +3872,13 @@ ErrorCode CacheManager::ValidateReportEventRequest(const std::string &trace_id,
         return EC_BADARGS;
     }
 
+    if (!request.client_id().empty() &&
+        (requested_type != DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 ||
+         !SnapshotUriUtils::EncodeClientId(request.client_id(), client_tag))) {
+        response_status.set_code(proto::meta::INVALID_ARGUMENT);
+        response_status.set_message("client_id must be a lowercase UUID v4 on an L2 ReportEvent");
+        return EC_BADARGS;
+    }
     return EC_OK;
 }
 
@@ -3861,7 +3890,8 @@ public:
                          const proto::meta::ReportEventRequest &request,
                          proto::meta::ReportEventResponse &response,
                          proto::meta::Status &response_status,
-                         DataStorageType requested_type)
+                         DataStorageType requested_type,
+                         const EventReportClientTag &client_tag)
         : manager_(manager)
         , request_context_(request_context)
         , request_(request)
@@ -3872,7 +3902,8 @@ public:
         , response_status_(response_status)
         , events_size_(request.events_size())
         , event_count_(static_cast<size_t>(events_size_))
-        , requested_type_(requested_type) {}
+        , requested_type_(requested_type)
+        , report_client_{client_tag} {}
 
     ErrorCode Run() {
         const ErrorCode prepare_ec = PrepareContext();
@@ -4097,9 +4128,39 @@ private:
     }
 
     void RefreshSnapshotResponse(bool force_snapshot_required) {
-        const std::string committed = event_backend_->GetSnapshotVersion(reporter_key_);
+        bool client_matches = true;
+        const auto *client = GetClientContext();
+        const std::string committed = event_backend_->GetSnapshotVersion(
+            reporter_key_, client ? &client->tag : nullptr, &client_matches);
+        if (!client_matches) {
+            response_.clear_committed_snapshot_version();
+            response_.clear_snapshot_required();
+            response_.clear_retry_after_ms();
+            return;
+        }
         response_.set_committed_snapshot_version(committed);
         response_.set_snapshot_required(committed.empty() || force_snapshot_required);
+    }
+
+    EventReportBackend::ClientReportContext *GetClientContext() {
+        return requested_type_ == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 ? &report_client_ : nullptr;
+    }
+
+    bool ReportNotAdmitted(int index, ErrorCode ec) {
+        if (ec != EC_OK) {
+            per_item_ec_[index] = ec;
+            return true;
+        }
+        if (!report_client_.skip_reason) {
+            return false;
+        }
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "ReportEvent skipped event [%d] for instance [%s] host [%s], reason [%s]",
+                               static_cast<int>(request_.events(index).event_type()),
+                               instance_id_.c_str(),
+                               host_ip_port_.c_str(),
+                               report_client_.skip_reason);
+        return true;
     }
 
     // Keep the last medium's stable map entry to avoid repeated hash probes.
@@ -4206,8 +4267,9 @@ private:
         if (medium_state.registration_ensured) {
             return EC_OK;
         }
-        const ErrorCode ec = event_backend_->EnsureNodeRegistered(instance_id_, host_ip_port_, {medium});
-        if (ec == EC_OK) {
+        const ErrorCode ec =
+            event_backend_->EnsureNodeRegistered(instance_id_, host_ip_port_, {medium}, GetClientContext());
+        if (ec == EC_OK && !report_client_.skip_reason) {
             node_registration_ensured_ = true;
             medium_state.registration_ensured = true;
         }
@@ -4225,8 +4287,9 @@ private:
         if (node_registration_ensured_ && missing_mediums.empty()) {
             return EC_OK;
         }
-        const ErrorCode ec = event_backend_->EnsureNodeRegistered(instance_id_, host_ip_port_, missing_mediums);
-        if (ec == EC_OK) {
+        const ErrorCode ec =
+            event_backend_->EnsureNodeRegistered(instance_id_, host_ip_port_, missing_mediums, GetClientContext());
+        if (ec == EC_OK && !report_client_.skip_reason) {
             node_registration_ensured_ = true;
             for (const std::string &medium : missing_mediums) {
                 GetMediumState(medium).registration_ensured = true;
@@ -4377,6 +4440,7 @@ private:
         task.borrowed_interned_location_id = &state.location_id;
         task.location_id_retained = state.location_id_retained;
         task.prevalidated_total_size = MetaSearcher::PrevalidatedTotalSize(block.total_size);
+        task.client_tag = report_client_.tag.empty() ? nullptr : &report_client_.tag;
         task.specs.reserve(block.source->specs_size());
         for (int spec_index = 0; spec_index < block.source->specs_size(); ++spec_index) {
             const proto::meta::LocationSpec &source = block.source->specs(spec_index);
@@ -4384,11 +4448,14 @@ private:
             std::string versioned_uri;
             if (info.insertion_offset != kLegacySnapshotUri) {
                 if (!SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(
-                        source.uri(), info, request_snapshot_version_, versioned_uri)) {
+                        source.uri(), info, request_snapshot_version_, versioned_uri, report_client_.tag)) {
                     return false;
                 }
             } else {
-                const DataStorageUri uri(source.uri());
+                DataStorageUri uri(source.uri());
+                if (!report_client_.tag.empty()) {
+                    uri.SetParam(SnapshotUriUtils::kClientTagParam, std::string(report_client_.tag.View()));
+                }
                 versioned_uri =
                     uri.ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, request_snapshot_version_);
                 if (versioned_uri.empty()) {
@@ -4406,6 +4473,64 @@ private:
         return true;
     }
 
+    void SubmitLegacyClientCleanup(const EventReportBackend::ClientReportContext &client) {
+        if (event_report_gc_cleanup_ || !client.replaced_identity || client.tag.empty() ||
+            !manager_.schedule_plan_executor_) {
+            return;
+        }
+        const auto state = manager_.event_cleanup_callback_state_;
+        uint64_t epoch;
+        {
+            std::shared_lock<std::shared_mutex> lock(state->mutex);
+            if (!state->accepting) {
+                return;
+            }
+            epoch = state->epoch;
+        }
+        auto cleanup = [manager = &manager_, backend = event_backend_, key = reporter_key_, type = requested_type_,
+                        generation = client.generation, tag = client.tag, state, epoch] {
+            std::shared_lock<std::shared_mutex> callback_lease(state->mutex);
+            if (!state->accepting || state->epoch != epoch) {
+                return;
+            }
+            auto should_abort = [&] {
+                return !IsCurrentEventReportBackend(manager->registry_manager_, key.instance_id, type, backend) ||
+                       !backend->IsNodeRegistered(key.instance_id, key.host_ip_port) ||
+                       backend->GetNodeGeneration(key.instance_id, key.host_ip_port) != generation;
+            };
+            if (should_abort()) {
+                return;
+            }
+            auto searcher = manager->meta_searcher_manager_->GetMetaSearcher(key.instance_id);
+            if (!searcher) {
+                return;
+            }
+            auto should_delete = [&](int64_t, const std::string &location_id, const CacheLocation &location) {
+                std::string_view medium;
+                std::string_view host;
+                std::string scratch;
+                return backend->ParseLocationIdView(location_id, medium, host) && host == key.host_ip_port &&
+                       SnapshotUriUtils::IsOldClientLocation(
+                           location.SpecCount(), tag, [&](size_t i) { return location.SpecUriView(i, scratch); });
+            };
+            auto acquire_lease = [&] {
+                EventReportBackend::LifecycleMutationLease lease;
+                const ErrorCode ec = backend->AcquireLifecycleMutationLease(key, generation, lease);
+                return std::make_pair(ec, std::static_pointer_cast<void>(std::move(lease)));
+            };
+            RequestContext context("reclaim_client_id_" + key.host_ip_port);
+            const ErrorCode ec =
+                searcher->CleanupLocationsByPredicate(&context, type, 1000, should_delete, should_abort, acquire_lease);
+            if (ec != EC_OK) {
+                KVCM_LOG_WARN("ReportEvent legacy client_id cleanup failed for host [%s], ec [%d]",
+                              key.host_ip_port.c_str(), ec);
+            }
+        };
+        if (!manager_.schedule_plan_executor_->SubmitTask(std::move(cleanup))) {
+            KVCM_LOG_WARN("ReportEvent failed to submit legacy client_id cleanup for host [%s]", host_ip_port_.c_str());
+        }
+    }
+
     void HandleNodeRegister(int i) {
         const proto::meta::EventItem &item = request_.events(i);
 
@@ -4418,15 +4543,20 @@ private:
             return;
         }
         if (!registration_applied_) {
-            register_ec_ = event_backend_->RegisterNode(instance_id_, host_ip_port_, register_mediums_);
+            auto *client = GetClientContext();
+            register_ec_ = event_backend_->RegisterNode(instance_id_, host_ip_port_, register_mediums_, client);
             registration_applied_ = true;
-            if (register_ec_ == EC_OK) {
+            if (!ReportNotAdmitted(i, register_ec_)) {
                 node_registration_ensured_ = true;
                 for (const std::string &medium : register_mediums_) {
                     GetMediumState(medium).registration_ensured = true;
                 }
-                mutation_lifecycle_generation_ = event_backend_->GetNodeGeneration(instance_id_, host_ip_port_);
+                mutation_lifecycle_generation_ = client ? client->generation
+                                                        : event_backend_->GetNodeGeneration(instance_id_, host_ip_port_);
                 delta_mutations_->AdoptLifecycleGeneration(mutation_lifecycle_generation_);
+                if (client) {
+                    SubmitLegacyClientCleanup(*client);
+                }
             }
         }
         per_item_ec_[i] = register_ec_;
@@ -4438,6 +4568,9 @@ private:
 
         if (!item.has_heartbeat()) {
             per_item_ec_[i] = EC_BADARGS;
+            return;
+        }
+        if (ReportNotAdmitted(i, event_backend_->CheckClientReport(reporter_key_, GetClientContext()))) {
             return;
         }
         has_heartbeat_ = true;
@@ -4472,7 +4605,7 @@ private:
         std::uint64_t event_total_size = 0;
         for (const proto::meta::LocationSpec &spec : params.specs()) {
             ValidatedEventLocationSpec validated_spec;
-            if (!ValidateEventLocationSpec(spec, validated_spec) ||
+            if (!ValidateEventLocationSpec(spec, validated_spec, !report_client_.tag.empty()) ||
                 validated_spec.size > std::numeric_limits<std::uint64_t>::max() - event_total_size ||
                 !ResolveEventSpecNameId(spec.name(), validated_spec.name_id) ||
                 (params.specs_size() > 1 && !seen_spec_ids.insert(validated_spec.name_id).second)) {
@@ -4493,16 +4626,14 @@ private:
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
         const ErrorCode ensure_node_ec = EnsureNodeMedium(params.medium(), medium_state);
-        if (ensure_node_ec != EC_OK) {
-            per_item_ec_[i] = ensure_node_ec;
+        if (ReportNotAdmitted(i, ensure_node_ec)) {
             return;
         }
 
         const DeltaMutationGuard::LeaseInfo *lease = nullptr;
         bool created_generation = false;
-        const ErrorCode fence_ec = delta_mutations_->Acquire(lease, created_generation);
-        if (fence_ec != EC_OK) {
-            per_item_ec_[i] = fence_ec;
+        const ErrorCode fence_ec = delta_mutations_->Acquire(lease, created_generation, GetClientContext());
+        if (ReportNotAdmitted(i, fence_ec)) {
             return;
         }
         mutation_lifecycle_generation_ = lease->lifecycle_generation;
@@ -4517,7 +4648,7 @@ private:
             delta_snapshot_version_validated_ = true;
         }
         for (size_t spec_index = 0; spec_index < specs.Size(); ++spec_index) {
-            if (!specs.At(spec_index).AddPrevalidatedSnapshotVersion(lease->snapshot_version)) {
+            if (!specs.At(spec_index).AddPrevalidatedSnapshotVersion(lease->snapshot_version, report_client_.tag)) {
                 per_item_ec_[i] = EC_BADARGS;
                 break;
             }
@@ -4572,16 +4703,14 @@ private:
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
         const ErrorCode ensure_node_ec = EnsureNodeMedium(params.medium(), medium_state);
-        if (ensure_node_ec != EC_OK) {
-            per_item_ec_[i] = ensure_node_ec;
+        if (ReportNotAdmitted(i, ensure_node_ec)) {
             return;
         }
 
         const DeltaMutationGuard::LeaseInfo *lease = nullptr;
         bool created_generation = false;
-        const ErrorCode fence_ec = delta_mutations_->Acquire(lease, created_generation);
-        if (fence_ec != EC_OK) {
-            per_item_ec_[i] = fence_ec;
+        const ErrorCode fence_ec = delta_mutations_->Acquire(lease, created_generation, GetClientContext());
+        if (ReportNotAdmitted(i, fence_ec)) {
             return;
         }
         mutation_lifecycle_generation_ = lease->lifecycle_generation;
@@ -4630,7 +4759,7 @@ private:
             }
             for (const proto::meta::LocationSpec &spec : block.specs()) {
                 ValidatedEventLocationSpec validated_spec;
-                if (!ValidateEventLocationSpec(spec, validated_spec) ||
+                if (!ValidateEventLocationSpec(spec, validated_spec, !report_client_.tag.empty()) ||
                     validated_spec.size > std::numeric_limits<std::uint64_t>::max() - snapshot_total_size ||
                     !ResolveEventSpecNameId(spec.name(), validated_spec.name_id) ||
                     (block.specs_size() > 1 && !seen_spec_ids.insert(validated_spec.name_id).second)) {
@@ -4696,8 +4825,7 @@ private:
             }
         }
         const ErrorCode ensure_node_ec = EnsureNodeMediums(snapshot_mediums);
-        if (ensure_node_ec != EC_OK) {
-            per_item_ec_[i] = ensure_node_ec;
+        if (ReportNotAdmitted(i, ensure_node_ec)) {
             return;
         }
 
@@ -4715,9 +4843,8 @@ private:
 
         uint64_t retry_after_ms = 0;
         const ErrorCode begin_ec = event_backend_->BeginSnapshot(
-            reporter_key_, request_snapshot_version_, retry_after_ms, &mutation_lifecycle_generation_);
-        if (begin_ec != EC_OK) {
-            per_item_ec_[i] = begin_ec;
+            reporter_key_, request_snapshot_version_, retry_after_ms, &mutation_lifecycle_generation_, GetClientContext());
+        if (ReportNotAdmitted(i, begin_ec)) {
             if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
                 response_.set_retry_after_ms(retry_after_ms);
             }
@@ -4738,6 +4865,7 @@ private:
 
     void PrepareEvents() {
         for (int i = 0; i < events_size_; ++i) {
+            report_client_.skip_reason = nullptr;
             const proto::meta::EventItem &item = request_.events(i);
             switch (item.event_type()) {
             case proto::meta::EVENT_NODE_REGISTER:
@@ -4815,11 +4943,13 @@ private:
                 };
                 add_task.borrowed_interned_location_id = location.location_id;
                 add_task.location_id_retained = location.location_id_retained;
+                add_task.client_tag = report_client_.tag.empty() ? nullptr : &report_client_.tag;
                 std::uint64_t add_task_total_size = 0;
                 bool add_task_size_overflow = false;
                 MetaSearcher::DeleteLocationSpecsTask delete_task{{}, {}};
                 delete_task.borrowed_interned_location_id = location.location_id;
                 delete_task.location_id_retained = location.location_id_retained;
+                delete_task.client_tag = add_task.client_tag;
                 for (size_t mutation_index = location.first_spec; mutation_index != kInvalidDeltaIndex;
                      mutation_index = delta_spec_mutations_[mutation_index].next) {
                     DeltaSpecMutation &mutation = delta_spec_mutations_[mutation_index];
@@ -4979,15 +5109,17 @@ private:
 
     void ApplyHeartbeat() {
         if (has_heartbeat_) {
-            const ErrorCode ec = event_backend_->OnHeartbeat(instance_id_, host_ip_port_, heartbeat_status_);
-            if (ec != EC_OK) {
+            auto *client = GetClientContext();
+            const ErrorCode ec = event_backend_->OnHeartbeat(instance_id_, host_ip_port_, heartbeat_status_, client);
+            if (ec != EC_OK || report_client_.skip_reason) {
                 for (const int event_index : valid_heartbeat_indices_) {
-                    per_item_ec_[event_index] = ec;
+                    ReportNotAdmitted(event_index, ec);
                 }
             } else {
                 // Heartbeat recovery fences old cleanup. This request's admitted
                 // mutations and lease drain must adopt the recovered lifecycle.
-                mutation_lifecycle_generation_ = event_backend_->GetNodeGeneration(instance_id_, host_ip_port_);
+                mutation_lifecycle_generation_ = client ? client->generation
+                                                        : event_backend_->GetNodeGeneration(instance_id_, host_ip_port_);
                 delta_mutations_->AdoptLifecycleGeneration(mutation_lifecycle_generation_);
             }
         }
@@ -5262,8 +5394,12 @@ private:
         CacheManager *const manager = &manager_;
         if (has_host_down_) {
             uint64_t gen_at_trigger = 0;
-            const ErrorCode host_down_ec =
-                event_backend_->UnregisterNodeForHostDown(instance_id_, host_ip_port_, gen_at_trigger);
+            const ErrorCode host_down_ec = event_backend_->UnregisterNodeForHostDown(
+                instance_id_, host_ip_port_, gen_at_trigger, GetClientContext());
+            if (report_client_.skip_reason) {
+                ReportNotAdmitted(0, host_down_ec);
+                return;
+            }
             if (host_down_ec != EC_OK) {
                 per_item_ec_[0] = host_down_ec;
             }
@@ -5454,6 +5590,7 @@ private:
     const size_t event_count_;
 
     DataStorageType requested_type_ = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+    EventReportBackend::ClientReportContext report_client_;
     std::shared_ptr<DataStorageBackend> event_backend_holder_;
     std::shared_ptr<EventReportBackend> event_backend_;
     ReporterSnapshotKey reporter_key_;
@@ -5514,12 +5651,13 @@ ErrorCode CacheManager::ReportEvent(RequestContext *request_context,
     SPAN_TRACER(request_context);
     proto::meta::Status &status = *response->mutable_header()->mutable_status();
     DataStorageType storage_type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+    EventReportClientTag client_tag;
     const ErrorCode validation_ec =
-        ValidateReportEventRequest(request_context->trace_id(), *request, status, storage_type);
+        ValidateReportEventRequest(request_context->trace_id(), *request, status, storage_type, client_tag);
     if (validation_ec != EC_OK || request->events_size() == 0) {
         return validation_ec;
     }
-    ReportEventProcessor processor(*this, *request_context, *request, *response, status, storage_type);
+    ReportEventProcessor processor(*this, *request_context, *request, *response, status, storage_type, client_tag);
     return processor.Run();
 }
 
@@ -5690,7 +5828,7 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
 ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
-    const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
+    const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id, /*check_client_id=*/true);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     auto meta_searcher = meta_searcher_manager_->TryCreateMetaSearcher(
         request_context, instance_id, check_loc_data_exist, submit_del_req);
@@ -6221,8 +6359,9 @@ bool CheckOrdinaryStorageLocationExist(DataStorageManager &storage_manager, cons
 }
 } // namespace
 
-CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &instance_id) const {
-    return [this, instance_id](const CacheLocation &loc) -> bool {
+CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &instance_id,
+                                                           bool check_client_id) const {
+    return [this, instance_id, check_client_id](const CacheLocation &loc) -> bool {
         if (!registry_manager_ || !registry_manager_->data_storage_manager()) {
             return true;
         }
@@ -6240,11 +6379,13 @@ CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &
             }
             bool strict_query_visibility = false;
             std::string committed_version;
+            EventReportClientTag active_tag;
             if (!event_backend->GetQueryVisibilityState(
-                    {instance_id, reporter_host}, strict_query_visibility, committed_version)) {
+                    {instance_id, reporter_host}, strict_query_visibility, committed_version,
+                    check_client_id ? &active_tag : nullptr)) {
                 return false;
             }
-            return IsEventReportLocationReadable(loc, strict_query_visibility, committed_version);
+            return IsEventReportLocationReadable(loc, strict_query_visibility, committed_version, active_tag);
         }
 
         return CheckOrdinaryStorageLocationExist(*registry_manager_->data_storage_manager(), loc);
@@ -6425,7 +6566,10 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
         if (reporter_it == snapshot.reporters.end() || reporter_it->reporter != reporter_host) {
             return false;
         }
-        if (!IsEventReportLocationReadable(location, reporter_it->state.strict, reporter_it->state.committed_version)) {
+        if (!IsEventReportLocationReadable(location,
+                                           reporter_it->state.strict,
+                                           reporter_it->state.committed_version,
+                                           reporter_it->state.client_tag)) {
             return false;
         }
         out_info.has_reporter_identity = true;

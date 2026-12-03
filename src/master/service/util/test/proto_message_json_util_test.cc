@@ -734,6 +734,7 @@ TEST_F(ProtoMessageJsonUtilTest, TestReportEventFastJsonParserMatchesGenericPars
         "trace_id":"trace-fast",
         "instanceId":"instance-fast",
         "host_ip_port":"10.0.0.8:8080",
+        "clientId":"00000000-0000-4000-8000-000000000001",
         "events":[
             {"eventType":"EVENT_NODE_REGISTER","nodeRegister":{"mediums":["mem","disk"],"ignored":1}},
             {"event_type":"EVENT_BLOCK_ADD","block_add":{"blockKey":"-1","uri":"legacy://uri","medium":"mem","specs":[{"name":"tp0","uri":"event_report://host/mem","checksum":"0"},{"name":"tp1","uri":"event_report://host/mem?part=1","checksum":"crc64:0000deadbeef"}]}},
@@ -752,6 +753,7 @@ TEST_F(ProtoMessageJsonUtilTest, TestReportEventFastJsonParserMatchesGenericPars
     proto::meta::ReportEventRequest fast;
     fast.set_trace_id("must-be-cleared");
     ASSERT_TRUE(ReportEventJsonParser::TryFromJson(json, &fast));
+    EXPECT_EQ("00000000-0000-4000-8000-000000000001", fast.client_id());
     EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(generic, fast));
 
     const std::string prefix = "ignored-prefix";

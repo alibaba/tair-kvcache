@@ -179,6 +179,7 @@ HTTP 接口为 `POST /api/reportEvent`，gRPC 方法为 `ReportEvent`。
 | `instance_id` | 必填，必须已经通过 `RegisterInstance` 创建 |
 | `host_ip_port` | 必填，必须稳定且与查询侧识别的 worker 地址一致；不能包含 location id 分隔符 `#` |
 | `storage_type` | 非空请求必填，只支持 `ST_EVENT_REPORT_L1P5`、`ST_EVENT_REPORT_L2` |
+| `client_id` | 可选。L2 Reporter 每次启动生成一个小写 UUID v4，本进程的所有上报沿用同一个值。HTTP 也接受 `clientId` |
 | `events` | 有序事件列表；空列表是 no-op success |
 | `trace_id` | 建议每次请求唯一，便于排查 |
 
@@ -186,6 +187,11 @@ HTTP 接口为 `POST /api/reportEvent`，gRPC 方法为 `ReportEvent`。
 即使 `node_register`、`heartbeat`、`host_down` 的消息内容为空，对应字段本身也必须出现。
 event type 与 payload 缺失或错配时，该 item 返回 `INVALID_ARGUMENT`，不会把错误 payload
 当成目标事件执行。
+
+非空 `client_id` 的格式错误，或用于 L1.5 的非空事件请求时，返回 `INVALID_ARGUMENT`。省略字段等同空字符串。
+同一 Reporter 成功注册新 ID 后，查询只返回属于当前 ID 的位置。已被取代的 ID 发来的合法事件返回 `OK` 并跳过，也跳过快照状态的返回。
+已建立身份的 Reporter 收到此前未识别的非空 ID 时，通过有效 REGISTER 接管。该 ID 的其他上报返回 `NODE_NOT_REGISTERED`，其中 `HOST_DOWN` 返回 `OK` 并跳过。
+无 ID 模式沿用原有规则。带 ID 模式收到空 ID 的普通上报时，返回 `OK` 并跳过。旧版 v6d 回滚时，先停止新版，再用有效的空 ID REGISTER 切回无 ID 模式。发布顺序与恢复边界见 [client_id 设计](../design/report_event_client_id.md)。
 
 InstanceGroup 必须把对应 EventReport storage 配置在
 `event_report_storage_candidates` 中，否则返回 `INSTANCE_NOT_EXIST`。

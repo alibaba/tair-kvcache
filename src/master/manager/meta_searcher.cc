@@ -266,6 +266,19 @@ ErrorCode ValidateConsistentSnapshotVersion(const MetaSearcher::MergeLocationSpe
         task.SpecCount(), [&task](size_t index) -> const LocationSpec & { return task.SpecAt(index); }, out_total_size);
 }
 
+bool LocationMatchesClientTag(const CacheLocation &location, const EventReportClientTag *tag) {
+    if (!tag) {
+        return true;
+    }
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        if (!SnapshotUriUtils::HasClientTag(location.SpecUriView(i, scratch), *tag)) {
+            return false;
+        }
+    }
+    return location.SpecCount() != 0;
+}
+
 void MergeLocationSpecsByName(std::vector<LocationSpec> &merged_specs,
                               const MetaSearcher::MergeLocationSpecsTask &task) {
     // Snapshot generations are reconciliation/cleanup tags, not a visibility
@@ -3313,8 +3326,9 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
             new_location->set_status(task.status);
             new_location->set_spec_size(new_location->SpecCount());
             // A snapshot refreshes the same reporter-owned location, not its lifetime.
-            new_location->set_create_time(IsEventReportStorageType(task.type) && usage.has_old ? previous->create_time()
-                                                                                               : batch_create_time);
+            const bool keep_create_time = IsEventReportStorageType(task.type) && usage.has_old &&
+                                          LocationMatchesClientTag(*previous, task.client_tag);
+            new_location->set_create_time(keep_create_time ? previous->create_time() : batch_create_time);
             new_location->set_validated_total_size(usage.new_size);
             locations[location_index] = std::move(new_location);
             updated = true;
@@ -3524,10 +3538,23 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
         const std::uint64_t incoming_size = usage.new_size;
         std::shared_ptr<CacheLocation> new_location;
         bool final_specs_validated = true;
+        bool replace_old_client = false;
         if (get_ec == EC_OK) {
             if (!existing_location || existing_location->type() != task.type) {
                 return existing_location ? ErrorCode::EC_BADARGS : ErrorCode::EC_MISMATCH;
             }
+            if (task.client_tag) {
+                const CacheLocation &previous = *existing_location;
+                replace_old_client = !LocationMatchesClientTag(previous, task.client_tag);
+                if (replace_old_client) {
+                    usage.has_old = true;
+                    if (!previous.GetValidatedTotalSize(usage.old_size)) {
+                        usage.old_size = GetLocationSpecsSize(previous);
+                    }
+                }
+            }
+        }
+        if (get_ec == EC_OK && !replace_old_client) {
             std::uint64_t replaced_old_size = 0;
             bool has_legacy_duplicate_names = false;
             const size_t old_count = existing_location->SpecCount();
@@ -3630,7 +3657,7 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
         new_location->set_type(task.type);
         new_location->set_status(task.status);
         // Repeated ADDs and spec updates keep the first observation time.
-        new_location->set_create_time(IsEventReportStorageType(task.type) && usage.has_old
+        new_location->set_create_time(IsEventReportStorageType(task.type) && usage.has_old && !replace_old_client
                                           ? existing_location->create_time()
                                           : batch_create_time);
         new_location->set_spec_size(new_location->SpecCount());
@@ -3927,7 +3954,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         std::string uri_scratch;
         std::uint64_t deleted_specs_size = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (delete_spec_names.count(locs[0]->SpecName(i)) == 0) {
+            if (delete_spec_names.count(locs[0]->SpecName(i)) == 0 ||
+                (task.client_tag && !SnapshotUriUtils::HasClientTag(locs[0]->SpecUriView(i, uri_scratch), *task.client_tag))) {
                 kept_specs.push_back(locs[0]->CopyLocationSpec(i));
             } else {
                 std::uint64_t size = 0;

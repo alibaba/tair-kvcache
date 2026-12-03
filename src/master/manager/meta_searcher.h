@@ -259,6 +259,7 @@ public:
         bool location_id_retained = false;
         // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
         const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] size_t SpecCount() const noexcept { return specs.size(); }
         [[nodiscard]] const LocationSpec &SpecAt(size_t index) const noexcept { return specs[index]; }
@@ -324,6 +325,7 @@ public:
         bool location_id_retained = false;
         // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
         const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -396,6 +398,7 @@ public:
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
         bool location_id_retained = false;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
