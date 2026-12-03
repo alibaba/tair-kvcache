@@ -539,7 +539,8 @@ TEST_F(GrpcStubTest, TestGetCacheLocationPrefixMatch) {
     std::string write_session_id;
     Locations target_locations;
     {
-        auto [success, write_location] = stub_->StartWriteCache("trace2", "instance1", {1, 2, 3, 4}, {}, {}, 1000000);
+        auto [success, write_location] = stub_->StartWriteCache(
+            "trace2", "instance1", {1, 2, 3, 4}, {}, {}, 1000000, 0, {"prefill", "decode", "", ""});
         ASSERT_EQ(ER_OK, success);
         write_session_id = write_location.write_session_id;
         target_locations = write_location.locations;
@@ -556,9 +557,11 @@ TEST_F(GrpcStubTest, TestGetCacheLocationPrefixMatch) {
         target_locations.resize(target_locations.size() - 2); // Only the successful blocks
     }
     {
+        std::vector<std::string> metas;
         auto [success, locations] = stub_->GetCacheLocation(
-            "trace5", "instance1", QueryType::QT_PREFIX_MATCH, {1, 2, 3, 4}, {}, static_cast<size_t>(0), 0, {});
+            "trace5", "instance1", QueryType::QT_PREFIX_MATCH, {1, 2, 3, 4}, {}, static_cast<size_t>(0), 0, {}, &metas);
         ASSERT_EQ(ER_OK, success);
+        EXPECT_EQ((std::vector<std::string>{"prefill", "decode"}), metas);
         ExpectLocationsEq(target_locations, locations);
         ASSERT_FALSE(HasFailure());
     }
@@ -1006,11 +1009,21 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
             response->add_key_locations();
             response->add_key_locations();
             auto *location = response->add_key_locations()->add_locations();
+            location->set_cache_key_meta(std::string("d\0", 2));
             location->set_type(proto::meta::ST_NFS);
             location->set_spec_size(1);
             auto *spec = location->add_location_specs();
             spec->set_name("tp0");
             spec->set_uri("file://nfs/third?offset=0&size=64");
+            return grpc::Status::OK;
+        }
+        grpc::Status GetCacheLocation(grpc::ServerContext *, const proto::meta::GetCacheLocationRequest *,
+                                      proto::meta::GetCacheLocationResponse *response) override {
+            response->mutable_header()->mutable_status()->set_code(proto::meta::OK);
+            response->add_locations();
+            auto *hit = response->add_locations();
+            hit->set_cache_key_meta("prefill");
+            hit->add_location_specs()->set_uri("file://nfs/block");
             return grpc::Status::OK;
         }
         grpc::Status GetHostCacheState(grpc::ServerContext *, const proto::meta::GetHostCacheStateRequest *request,
@@ -1074,11 +1087,25 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
                                                                       {static_cast<StorageType>(263), 1}}) {
         EXPECT_EQ(ER_INVALID_PARAMS, stub.StartWriteCache("invalid", "instance", keys, {}, {}, 600, 0, invalid).first);
     }
+    EXPECT_EQ(service.write.cache_key_metas_size(), 0);
+    const std::vector<std::string> metas{"prefill", "", std::string("d\0", 2)};
+    EXPECT_EQ(ER_INVALID_PARAMS, stub.StartWriteCache("bad", "instance", keys, {}, {}, 600, 0, std::nullopt, {"d"}).first);
+    EXPECT_EQ(ER_OK, stub.StartWriteCache("write", "instance", keys, {}, {}, 600, 3, std::nullopt, metas).first);
+    EXPECT_EQ(metas, std::vector<std::string>(service.write.cache_key_metas().begin(),
+                                              service.write.cache_key_metas().end()));
+    std::vector<std::string> match_metas{"stale"};
+    const auto [match_ec, match] = stub.GetCacheLocation(
+        "match", "instance", QueryType::QT_BATCH_GET, {1, 2}, {}, BlockMaskOffset{0}, 0, {}, &match_metas);
+    ASSERT_EQ(ER_OK, match_ec);
+    ASSERT_EQ(2u, match.size());
+    EXPECT_EQ((std::vector<std::string>{"", "prefill"}), match_metas);
+    std::vector<std::vector<std::string>> backend_metas{{"stale"}};
     const auto [location_ec, locations] = stub.GetCacheLocationsByBackend(
         "backend", "instance", keys, {}, BlockMaskOffset{1}, {},
-        StorageType::ST_NFS, BackendSelectStrategy::LSS_WEIGHTED_RANDOM);
+        StorageType::ST_NFS, BackendSelectStrategy::LSS_WEIGHTED_RANDOM, &backend_metas);
     ASSERT_EQ(ER_OK, location_ec);
     ASSERT_EQ(3u, locations.size());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{}, {}, {std::string("d\0", 2)}}), backend_metas);
     EXPECT_TRUE(locations[0].empty());
     EXPECT_TRUE(locations[1].empty());
     ASSERT_EQ(1u, locations[2].size());

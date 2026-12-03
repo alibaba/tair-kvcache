@@ -98,7 +98,8 @@ public:
                  const TokenIdsVector &tokens,
                  const BlockMask &block_mask,
                  int32_t sw_size,
-                 const std::vector<std::string> &location_spec_names),
+                 const std::vector<std::string> &location_spec_names,
+                 std::vector<std::string> *cache_key_metas),
                 (override));
 
     MOCK_METHOD((std::pair<ClientErrorCode, int64_t>),
@@ -120,7 +121,8 @@ public:
                  const std::vector<std::string> &location_spec_group_names,
                  int64_t write_timeout_seconds,
                  int32_t min_replica_count,
-                 std::optional<StorageReplicaRequirement> storage_replica_requirement),
+                 std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                 const std::vector<std::string> &cache_key_metas),
                 (override));
 
     MOCK_METHOD(ClientErrorCode,
@@ -144,7 +146,8 @@ public:
     MOCK_METHOD((std::pair<ClientErrorCode, BackendLocations>),
                 GetCacheLocationsByBackend,
                 (const std::string&, const std::string&, const KeyVector&, const TokenIdsVector&,
-                 const BlockMask&, const std::vector<std::string>&, StorageType, BackendSelectStrategy),
+                 const BlockMask&, const std::vector<std::string>&, StorageType, BackendSelectStrategy,
+                 std::vector<std::vector<std::string>> *),
                 (override));
     MOCK_METHOD((std::pair<ClientErrorCode, HostCacheState>),
                 GetHostCacheState,
@@ -201,7 +204,7 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                 ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
                                     return requirement && requirement->storage_type == StorageType::ST_TAIRMEMPOOL &&
                                            requirement->min_location_count == 2;
-                                })))
+                                }), ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(
         ER_OK,
@@ -222,7 +225,7 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                            requirement->excluded_storage_types ==
                                                std::vector<StorageType>{StorageType::ST_EVENT_REPORT_L1P5,
                                                                         StorageType::ST_EVENT_REPORT_L2};
-                                })))
+                                }), ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK,
               client

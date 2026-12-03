@@ -69,6 +69,8 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
+可选的 `cache_key_metas` 数组按输入 block 顺序携带引擎自定义字节，每项最多 256 字节。在 HTTP JSON 中按 Base64 编码。省略数组或单项为空表示来源未知。已有副本跳过写入时保留其原值。成功写入后，`GetCacheLocation` 和 `GetCacheLocationsByBackend` 通过所选 location 的 `cache_key_meta` 返回对应值。同一 block 由多个不同来源的 spec 拼出时，无法确定唯一来源，返回空值。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
   -H "Content-Type: application/json" \

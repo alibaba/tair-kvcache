@@ -97,11 +97,13 @@ public:
                           const KeyVector &keys,
                           const BlockMask &input_mask,
                           CacheLocationVector &out_locations,
-                          SelectLocationPolicy *policy) const;
+                          SelectLocationPolicy *policy,
+                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
-                                   SelectLocationPolicy *policy) const;
+                                   SelectLocationPolicy *policy,
+                                   const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode
     BatchGetBestLocationByBackend(RequestContext *request_context,
                                   const KeyVector &keys,
@@ -115,7 +117,8 @@ public:
                                           const KeyVector &keys,
                                           int32_t sw_size,
                                           CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -476,7 +479,8 @@ private:
     ErrorCode PrefixMatchBestLocationImpl(RequestContext *request_context,
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs = {}) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
