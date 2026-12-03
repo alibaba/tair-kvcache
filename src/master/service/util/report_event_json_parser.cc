@@ -565,6 +565,7 @@ bool ParseRequest(const JsonValue &root, proto::meta::ReportEventRequest *out) {
     bool seen_host_ip_port = false;
     bool seen_events = false;
     bool seen_storage_type = false;
+    bool seen_client_id = false;
     for (const auto &member : root.GetObject()) {
         if (NameIs(member.name, "trace_id", "traceId")) {
             if (seen_trace_id ||
@@ -602,6 +603,12 @@ bool ParseRequest(const JsonValue &root, proto::meta::ReportEventRequest *out) {
             }
             out->set_storage_type(storage_type);
             seen_storage_type = true;
+        } else if (NameIs(member.name, "client_id", "clientId")) {
+            if (seen_client_id ||
+                !SetString(member.value, [out](const char *data, size_t size) { out->set_client_id(data, size); })) {
+                return false;
+            }
+            seen_client_id = true;
         }
     }
     return true;

@@ -4473,6 +4473,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_ShortBackendResultFailsClo
 }
 
 TEST(ReportEventContractTest, SnapshotAndResponseFieldNumbersMatchContract) {
+    EXPECT_EQ(6, proto::meta::ReportEventRequest::descriptor()->FindFieldByName("client_id")->number());
     EXPECT_EQ(2, proto::meta::BlockSnapshotItem::descriptor()->FindFieldByName("medium")->number());
     EXPECT_EQ(3, proto::meta::BlockSnapshotItem::descriptor()->FindFieldByName("specs")->number());
     EXPECT_EQ(1, proto::meta::BlockSnapshotEventParams::descriptor()->FindFieldByName("medium")->number());
@@ -4482,6 +4483,128 @@ TEST(ReportEventContractTest, SnapshotAndResponseFieldNumbersMatchContract) {
     EXPECT_EQ(4, proto::meta::ReportEventResponse::descriptor()->FindFieldByName("retry_after_ms")->number());
     EXPECT_EQ(5, proto::meta::ReportEventResponse::descriptor()->FindFieldByName("snapshot_required")->number());
     EXPECT_EQ(6, proto::meta::ReportEventResponse::descriptor()->FindFieldByName("extra_info")->number());
+}
+
+TEST_F(CacheManagerTest, TestReportEventClientIdTakeoverIsolatesReadsAndDropsOldWrites) {
+    const std::string host = "192.168.10.83:8080";
+    const int64_t key = 94'491;
+    const std::string old_id = "00000000-0000-4000-8000-000000000001";
+    const std::string new_id = "00000000-0000-4000-8000-000000000002";
+    auto backend = InstallEventReportBackend();
+    ASSERT_NE(nullptr, backend);
+    // Keep the old index available to check query isolation and replacement.
+    auto saved_executor = std::move(cache_manager_->schedule_plan_executor_);
+
+    auto old_add = MakeAddRequest(host, key, "old");
+    old_add.set_client_id(old_id);
+    auto *old_block = old_add.mutable_events(0)->mutable_block_add();
+    old_block->mutable_specs(0)->set_checksum("old-checksum");
+    auto *other_spec = old_block->add_specs();
+    other_spec->set_name("tp1");
+    other_spec->set_uri("event_report://" + host + "/mem?source=old_sibling");
+    ASSERT_EQ(EC_OK, CallReportEvent(old_add, "old_add").first);
+    ASSERT_EQ(2u, QueryEventReportUris({key}).size());
+    auto historical = MakeAddRequest(host, key + 1, "old_only");
+    historical.set_client_id(old_id);
+    ASSERT_EQ(EC_OK, CallReportEvent(historical, "old_only_add").first);
+
+    backend->SetNodeUnavailable("test_instance", host);
+    const uint64_t old_generation = backend->GetNodeGeneration("test_instance", host);
+    auto heartbeat = old_add;
+    heartbeat.set_client_id(new_id);
+    heartbeat.clear_events();
+    auto *event = heartbeat.add_events();
+    event->set_event_type(proto::meta::EVENT_HEARTBEAT);
+    event->mutable_heartbeat();
+    const auto [heartbeat_ec, heartbeat_response] = CallReportEvent(heartbeat, "new_heartbeat_before_register");
+    EXPECT_EQ(EC_PARTIAL_OK, heartbeat_ec);
+    EXPECT_EQ(proto::meta::NODE_NOT_REGISTERED, heartbeat_response.header().status().code());
+    EXPECT_FALSE(backend->IsNodeAvailable("test_instance", host));
+    EXPECT_EQ(old_generation, backend->GetNodeGeneration("test_instance", host));
+
+    auto registration = heartbeat;
+    registration.clear_events();
+    event = registration.add_events();
+    event->set_event_type(proto::meta::EVENT_NODE_REGISTER);
+    event->mutable_node_register()->add_mediums("mem");
+    ASSERT_EQ(EC_OK, CallReportEvent(registration, "new_register").first);
+    EXPECT_TRUE(backend->IsNodeAvailable("test_instance", host));
+    EXPECT_EQ(2u, QueryRawEventReportUris(key).size());
+    EXPECT_TRUE(QueryEventReportUris({key}).empty());
+
+    const std::vector<BackendSelector> selectors{
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_V6D_PREFIX}};
+    const auto [locations_ec, locations] = cache_manager_->GetCacheLocationsByBackend(
+        request_context_.get(), "test_instance", CacheManager::QueryType::QT_BATCH_GET, {key}, {}, {}, 0, {}, selectors);
+    ASSERT_EQ(EC_OK, locations_ec);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_TRUE(locations[0].cache_locations_view().empty());
+    const auto [host_ec, hosts] = cache_manager_->GetHostCacheState(
+        request_context_.get(), "test_instance", CacheManager::QueryType::QT_PREFIX_MATCH, {key});
+    EXPECT_EQ(EC_OK, host_ec);
+    EXPECT_TRUE(hosts.empty());
+
+    auto replacement = MakeAddRequest(host, key, "new");
+    replacement.set_client_id(new_id);
+    ASSERT_EQ(EC_OK, CallReportEvent(replacement, "replace_old_specs").first);
+    auto old_registration = registration;
+    old_registration.set_client_id(old_id);
+    const auto [old_reg_ec, old_reg_response] = CallReportEvent(old_registration, "late_old_register");
+    EXPECT_EQ(EC_OK, old_reg_ec);
+    EXPECT_TRUE(old_reg_response.committed_snapshot_version().empty());
+    auto old_down = old_registration;
+    old_down.clear_events();
+    event = old_down.add_events();
+    event->set_event_type(proto::meta::EVENT_HOST_DOWN);
+    event->mutable_host_down();
+    EXPECT_EQ(EC_OK, CallReportEvent(old_down, "late_old_host_down").first);
+    EXPECT_EQ(EC_OK, CallReportEvent(old_add, "late_old_add").first);
+    EXPECT_TRUE(backend->IsNodeAvailable("test_instance", host));
+    const auto uris = QueryEventReportUris({key});
+    ASSERT_EQ(1u, uris.size());
+    EXPECT_EQ("source=new", uris[0].substr(uris[0].find("source=")));
+    EXPECT_EQ("AAAAAAAAQACAAAAAAAAAAg", DataStorageUri(uris[0]).GetParam("c"));
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    std::vector<CacheLocationMap> raw;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), {key}, {}, raw));
+    ASSERT_EQ(1u, raw.size());
+    ASSERT_EQ(1u, raw[0].size());
+    EXPECT_FALSE(raw[0].begin()->second->location_specs().front().has_checksum());
+
+    ASSERT_EQ(EC_OK, backend->Close());
+    backend = InstallEventReportBackend();
+    ASSERT_NE(nullptr, backend);
+    EXPECT_TRUE(QueryEventReportUris({key}).empty());
+    ASSERT_EQ(EC_OK, CallReportEvent(heartbeat, "restore_identity_after_restart").first);
+    EXPECT_EQ(1u, QueryEventReportUris({key}).size());
+    EXPECT_EQ(1u, QueryRawEventReportUris(key + 1).size());
+    EXPECT_TRUE(QueryEventReportUris({key + 1}).empty());
+
+    registration.clear_client_id();
+    EXPECT_EQ(EC_OK, CallReportEvent(registration, "rollback_register").first);
+    auto rollback_add = MakeAddRequest(host, key + 2, "old_version_after_rollback");
+    EXPECT_EQ(EC_OK, CallReportEvent(rollback_add, "rollback_add").first);
+    EXPECT_EQ(1u, QueryEventReportUris({key + 2}).size());
+    cache_manager_->schedule_plan_executor_ = std::move(saved_executor);
+}
+
+TEST_F(CacheManagerTest, TestReportEventRejectsInvalidClientIdAndCallerTagBeforeAdmission) {
+    const std::string host = "192.168.10.84:8080";
+    auto backend = InstallEventReportBackend();
+    ASSERT_NE(nullptr, backend);
+    auto request = MakeAddRequest(host, 94'495, "tag_validation");
+    request.set_client_id("00000000-0000-4000-8000-00000000000A");
+    const auto [invalid_ec, invalid_response] = CallReportEvent(request, "invalid_id");
+    EXPECT_EQ(EC_BADARGS, invalid_ec);
+    EXPECT_EQ(proto::meta::INVALID_ARGUMENT, invalid_response.header().status().code());
+    EXPECT_FALSE(backend->IsNodeRegistered("test_instance", host));
+
+    request.set_client_id("00000000-0000-4000-8000-000000000001");
+    request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_uri("vineyard://" + host + "/mem?c=forged");
+    const auto [tag_ec, tag_response] = CallReportEvent(request, "caller_tag");
+    EXPECT_EQ(EC_PARTIAL_OK, tag_ec);
+    EXPECT_EQ(proto::meta::INVALID_ARGUMENT, tag_response.header().status().code());
+    EXPECT_FALSE(backend->IsNodeRegistered("test_instance", host));
 }
 
 TEST_F(CacheManagerTest, TestLegacyEventCleanupCallbackIsSafeAfterCacheManagerDestruction) {

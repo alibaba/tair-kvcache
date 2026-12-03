@@ -199,6 +199,7 @@ public:
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
         std::optional<PrevalidatedTotalSize> prevalidated_total_size;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] size_t SpecCount() const noexcept { return specs.size(); }
         [[nodiscard]] const LocationSpec &SpecAt(size_t index) const noexcept { return specs[index]; }
@@ -261,6 +262,7 @@ public:
         // value inline so a 20K-block request does not allocate 20K one-item
         // vectors; generic/multi-spec callers continue using specs unchanged.
         std::optional<LocationSpec> inline_spec;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -332,6 +334,7 @@ public:
         std::vector<std::string> spec_names;
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
+        const EventReportClientTag *client_tag = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();

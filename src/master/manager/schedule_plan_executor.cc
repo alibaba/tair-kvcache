@@ -53,6 +53,8 @@ const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupR
     switch (reason) {
     case EventReportBackend::MaintenanceCleanupReason::kStaleSnapshot:
         return "stale_snapshot";
+    case EventReportBackend::MaintenanceCleanupReason::kStaleClientId:
+        return "stale_client_id";
     case EventReportBackend::MaintenanceCleanupReason::kDownHost:
         return "down_host";
     case EventReportBackend::MaintenanceCleanupReason::kRecoveryAbsentHost:

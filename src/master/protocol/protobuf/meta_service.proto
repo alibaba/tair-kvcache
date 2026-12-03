@@ -144,6 +144,7 @@ message ReportEventRequest {
     string host_ip_port = 3;
     repeated EventItem events = 4;
     StorageType storage_type = 5; // required: declares the reporter's storage/event_report
+    string client_id = 6; // optional L2 reporter process UUID v4; empty uses the legacy mode
 }
 
 message ReportEventResponse {
