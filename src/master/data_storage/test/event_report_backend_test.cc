@@ -2426,9 +2426,23 @@ TEST_F(EventReportBackendTest, MaintenanceClientIdentityWorksInSoftModeAndFences
     ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000001", old_client.tag));
     ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000002", current_client.tag));
     ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &old_client));
+    backend.SetSnapshotMinIntervalMsForTest(0);
+    std::string old_committed;
+    std::string old_in_flight;
+    uint64_t retry_after_ms = 0;
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, old_committed, retry_after_ms, nullptr, &old_client));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, old_committed));
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, old_in_flight, retry_after_ms, nullptr, &old_client));
+    ASSERT_EQ(2u, backend.snapshot_token_owners_.size());
+    backend.SetSnapshotMinIntervalMsForTest(60000);
+
     ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &current_client));
     EXPECT_TRUE(current_client.replaced_identity);
     EXPECT_TRUE(backend.GetSnapshotVersion(reporter).empty());
+    EXPECT_TRUE(backend.snapshot_token_owners_.empty());
+    std::string new_candidate;
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, new_candidate, retry_after_ms, nullptr, &current_client));
+    backend.AbortSnapshotVersion(reporter, new_candidate);
 
     const std::string location_id = backend.BuildLocationId("mem", reporter.host_ip_port);
     const std::string uri = "vineyard://physical-cache:9600/mem";
@@ -2452,6 +2466,9 @@ TEST_F(EventReportBackendTest, MaintenanceClientIdentityWorksInSoftModeAndFences
     ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000003", next_client.tag));
     ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &next_client));
     EXPECT_EQ(LeaseResult::kStale, backend.AcquireMaintenanceCleanupLease(results[0].token, lease));
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"disk"}, &old_client));
+    EXPECT_STREQ("superseded_client_id", old_client.skip_reason);
+    EXPECT_EQ(next_client.generation, backend.GetNodeGeneration(reporter.instance_id, reporter.host_ip_port));
 }
 
 TEST_F(EventReportBackendTest, MaintenanceProbeUsesCurrentSnapshotAndFailsClosedForMalformedMetadata) {

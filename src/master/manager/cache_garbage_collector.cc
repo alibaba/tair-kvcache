@@ -106,7 +106,8 @@ int CandidatePriority(CandidateReason reason) {
 
 bool IsEventReportReason(CandidateReason reason) {
     return reason == CandidateReason::kEventReportStaleSnapshot || reason == CandidateReason::kEventReportDownHost ||
-           reason == CandidateReason::kEventReportRecoveryAbsentHost || reason == CandidateReason::kEventReportStaleClientId;
+           reason == CandidateReason::kEventReportRecoveryAbsentHost ||
+           reason == CandidateReason::kEventReportStaleClientId;
 }
 
 CandidateReason EventReportTokenReason(const EventReportBackend::MaintenanceCleanupToken &token) {

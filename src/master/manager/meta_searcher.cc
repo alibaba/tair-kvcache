@@ -261,8 +261,9 @@ bool LocationMatchesClientTag(const CacheLocationReadView &location, const Event
     if (!tag) {
         return true;
     }
+    const bool uri_structure_prevalidated = location.HasValidatedLocationSpecs();
     for (size_t i = 0; i < location.SpecCount(); ++i) {
-        if (!SnapshotUriUtils::HasClientTag(location.SpecUri(i), *tag)) {
+        if (!SnapshotUriUtils::HasClientTag(location.SpecUri(i), *tag, uri_structure_prevalidated)) {
             return false;
         }
     }

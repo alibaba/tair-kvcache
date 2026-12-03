@@ -289,7 +289,7 @@ ErrorCode EventReportBackend::CheckClientReportLocked(const LifecycleFence *fenc
     } else if (fence->client_tag != client->tag) {
         const auto &retired = fence->retired_client_tags;
         if (!client->tag.empty() && std::find(retired.begin(), retired.end(), client->tag) != retired.end()) {
-            client->skip_reason = "superseded_client_id";
+            client->skip_reason = ClientReportContext::kSupersededClientId;
         } else if (event == ClientEvent::kRegister) {
             client->replaced_identity = true;
         } else if (client->tag.empty()) {
@@ -553,8 +553,8 @@ ErrorCode EventReportBackend::UnregisterNodeForHostDown(const std::string &insta
                                                         uint64_t &out_generation,
                                                         ClientReportContext *client) {
     const ReporterSnapshotKey reporter_key{instance_id, host_ip_port};
-    const auto lifecycle_fence = client && !client->tag.empty() ? FindLifecycleFence(reporter_key)
-                                                               : GetOrCreateLifecycleFence(reporter_key);
+    const auto lifecycle_fence =
+        client && !client->tag.empty() ? FindLifecycleFence(reporter_key) : GetOrCreateLifecycleFence(reporter_key);
     if (!lifecycle_fence) {
         return CheckClientReportLocked(nullptr, ClientEvent::kHostDown, client);
     }
@@ -1407,6 +1407,25 @@ ErrorCode EventReportBackend::AcquireLifecycleCleanupLease(const ReporterSnapsho
     return EC_OK;
 }
 
+ErrorCode EventReportBackend::AcquireClientCleanupLease(const ReporterSnapshotKey &reporter_key,
+                                                        uint64_t expected_generation,
+                                                        const EventReportClientTag &expected_client_tag,
+                                                        LifecycleMutationLease &out_lease) const {
+    out_lease.reset();
+    const auto fence = FindLifecycleFence(reporter_key);
+    if (!fence || expected_client_tag.empty()) {
+        return EC_MISMATCH;
+    }
+    // Legacy cleanup acquires this lease before locking the metadata shard.
+    auto lease = std::make_shared<std::shared_lock<std::shared_mutex>>(fence->mutex);
+    if (!AcceptingReports() || !fence->registered || fence->generation != expected_generation ||
+        fence->client_tag != expected_client_tag) {
+        return EC_MISMATCH;
+    }
+    out_lease = std::move(lease);
+    return EC_OK;
+}
+
 ErrorCode EventReportBackend::AcquireSnapshotCleanupLease(const ReporterSnapshotKey &reporter_key,
                                                           uint64_t expected_generation,
                                                           const std::string &expected_snapshot_version,
@@ -1518,9 +1537,8 @@ EventReportBackend::ProbeLocationsForMaintenance(const std::vector<MaintenanceLo
             std::lock_guard<std::mutex> state_lock(lifecycle_fence.state_mutex);
             const auto &tag = lifecycle_fence.client_tag;
             if (lifecycle_fence.registered && !tag.empty() &&
-                SnapshotUriUtils::IsOldClientLocation(probe.storage_uris, tag, [](const std::string &uri) {
-                    return std::string_view(uri);
-                })) {
+                SnapshotUriUtils::IsOldClientLocation(
+                    probe.storage_uris, tag, [](const std::string &uri) { return std::string_view(uri); })) {
                 result.decision = MaintenanceCleanupDecision::kDeleteMetadata;
                 result.token.reason = MaintenanceCleanupReason::kStaleClientId;
                 result.token.reporter_key = std::move(reporter_key);

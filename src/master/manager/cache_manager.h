@@ -447,7 +447,7 @@ private:
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;
-    CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id, bool check_client_id = false) const;
+    CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id) const;
     struct HostCacheQueryCallbacks {
         MetaSearcher::CheckHostCacheLocationFunc check_location;
         MetaSearcher::ListHostCacheCandidateHostsFunc list_candidate_hosts;

@@ -56,7 +56,7 @@ v6d 启动时先完成 REGISTER，再进入正常上报。KVCM 保持 `ReportEve
 
 接管复用已有的生命周期写锁、`nodes_mutex_` 和 `state_mutex` 顺序。记录被取代的非空 ID 时，一并发布新身份并推进 `node_generation_`。在同一临界区按 REGISTER 初始化存活和 medium，释放旧的 committed 和 in-flight 快照 token，重置快照状态及 `last_commit_ms`，再唤醒等待者。新进程从 soft 模式开始。同 ID 重注册沿用原有快照处理。回落到无 ID 模式也执行身份切换。
 
-因身份冲突而整批跳过的请求沿用 OK，记录包含事件类型和跳过原因的限频日志。响应只在上报身份仍与当前身份一致时填充快照状态，避免旧请求带回新进程的 `committed_snapshot_version`。
+因身份冲突而跳过的合法事件沿用 OK。一个请求内确认 ID 已被取代后，后续事件通过各自的参数校验即可跳过，省去重复的身份检查。空 ID 仍按当时的身份判定，允许请求中的有效 REGISTER 完成回滚。每个请求最多记录一条跳过汇总日志，`manager.report_event_skipped_event_count` 按事件类型和跳过原因累计。响应只在上报身份仍与当前身份一致时填充快照状态，避免旧请求带回新进程的 `committed_snapshot_version`。
 
 例如，A 异常退出且未发 HOST_DOWN。B 用同地址发出 REGISTER，成功接管时 A 的位置即刻失效。后续处理 A 的旧 ADD、DELETE、HEARTBEAT、SNAPSHOT、HOST_DOWN 或 REGISTER 时，A 的 ID 已记录为被取代，均跳过状态修改。
 
@@ -64,7 +64,7 @@ v6d 启动时先完成 REGISTER，再进入正常上报。KVCM 保持 `ReportEve
 
 `GetCacheLocation`、`GetCacheLocationsByBackend` 和 `GetHostCacheState` 复用现有 EventReport 可见性检查。对带 ID 的 L2 Reporter，将活跃 ID 加入现有 Reporter 状态和 GetHostCacheState 的请求级视图。Reporter 可用时，在选位置、合并 spec 或聚合 peer 之前，检查原始位置的每个 spec 是否都带着当前的 `c`，再应用 [已有的快照可见性规则](report_event_snapshot_uri_version.md)。缺失、非法、重复或混合身份的标签使该位置不可用。无 ID 的 Reporter 直接走原有可见性规则。
 
-身份校验接到 MetaSearcher 的位置查询回调和 GetHostCacheState 的回调中。`GetCacheLocationLen` 通过同一个位置查询链路计数。普通写入的 `StartWriteCache` 选存储、去重和补副本判定沿用现有回调，原始元数据查询 `GetCacheMeta` 仍读取索引记录。
+身份校验接到 MetaSearcher 的位置查询回调和 GetHostCacheState 的回调中。`GetCacheLocationLen` 通过同一个位置查询链路计数。`StartWriteCache` 的去重和最小副本数判定复用查询的身份检查，只有当前 ID 的位置可以计入副本。原始元数据查询 `GetCacheMeta` 仍读取索引记录。
 
 soft 模式仅放宽同一 ID 内的快照版本匹配。B 接管以后获取 Reporter 状态的查询立即跳过 A 的位置，即使 A 的记录仍在 Redis 或内存中。已经读取 A 状态的在途查询可能仍带回旧候选，数据读取失败按 cache miss 处理。
 
@@ -90,7 +90,7 @@ soft 模式仅放宽同一 ID 内的快照版本匹配。B 接管以后获取 Re
 
 ### legacy 回收
 
-关闭统一 EventReport GC 时，只有已建立身份的 Reporter 成功切换到新的非空 ID，才为旧身份提交 legacy 扫描。复用 `CleanupLocationsByPredicate()` 遍历该 Instance，按相同的身份删除条件筛出该 Reporter 的旧位置，经生命周期代号和整值检查后走原有的普通读改写。提交和执行沿用现有尽力回收语义。
+关闭统一 EventReport GC 时，只有已建立身份的 Reporter 成功切换到新的非空 ID，才为旧身份提交 legacy 扫描。复用 `CleanupLocationsByPredicate()` 遍历该 Instance，按相同的身份删除条件筛出该 Reporter 的旧位置。在获取元数据锁之前等待生命周期共享租约，复核 Backend 可接收上报、Reporter 已注册、代号和活跃标签。整值确认后走原有的普通读改写。提交和执行沿用现有尽力回收语义。
 
 KVCM 重启或切主后，首次恢复身份本身不触发 legacy 扫描。首条上报中的事件沿用原有处理，快照提交和下线事件仍可触发各自的 legacy 清理。已经隐藏但尚未回收的旧元数据可能暂时保留。
 
@@ -124,6 +124,7 @@ KVCM 重启、Leader 切换或重建 EventReport Backend 后，通过当前 v6d 
 | 带 ID 的 v6d 停止，旧版在同地址以空 ID 注册 | 注册切回无 ID 模式，后续上报能写入索引并被查询。新版已被取代的非空 ID 的迟到事件无法修改该 Reporter |
 | KVCM 回滚旧版，v6d 继续携带 ID 上报，随后再升级 KVCM | 旧版能接收上报。再升级后混合标签位置暂时隐藏，收到 B 的重新上报后恢复可用 |
 | B 用 ADD 或 SNAPSHOT 写入旧位置 | 只保留 B 本次上报的 spec，重置 `create_time`，用量正确。B 未上报 checksum 时，同名旧 spec 的 checksum 也被清除。B 后续 ADD 可合并自己的 spec |
+| B 接管后对仍含 A 位置的 block 调用 `StartWriteCache` | 去重和最小副本数判定都跳过 A 的位置。有效副本不足时为该 block 分配写入位置 |
 | B 持续处于 soft，GC 扫到旧标签或无标签位置 | 位置结构合法且没有当前标签时可回收，包括旧标签和无标签混合的位置。包含 B 的 spec 或标签无法解析时，身份清理保留位置 |
 | GC 扫到 A，B 随后覆盖位置 | 两条清理路径都在条件校验后跳过 B。统一 GC 记录身份清理的候选及删除结果 |
 | GC 在异步 Recover 期间删整 key 或部分位置 | 旧值回填受到标记或 `PutIfAbsent` 保护，B 在线写入仍可成功 |
@@ -132,3 +133,16 @@ KVCM 重启、Leader 切换或重建 EventReport Backend 后，通过当前 v6d 
 | 带 ID 和无 ID 的同负载内存对照 | 记录每个 block 的 spec 数、基础 URI 长度和分配容量变化。复核每条 URI 的 25 字节字符增量和查询时的定长标签读取 |
 
 在现有 EventReport 协议、查询和 GC 测试中补齐上表场景，运行原有无 ID 上报和普通写入回归。Redis 集成测试复用现有 [KVCM 重启用例](../../integration_test/meta_service/test_report_event_restart.py) 与回填用例。Vineyard 跨仓测试在同地址停止 A 并拉起 B，验证实际 REGISTER、三类查询及两阶段读，并在测试环境完成端到端验证。
+
+### 同负载性能对照
+
+用同一份 Linux Release 二进制和纯 local 元数据，带 ID 和无 ID 各跑三轮独立进程。每块一个 spec，使用现有 HTTP 大批量 ADD 和 GetHostCacheState 基准。下表每格为无 ID / 带 ID，取三轮中位数，单位 ms。 [HTTP 基准](../../integration_test/meta_service/test_report_event_snapshot.py)
+
+| 每批 block 数 | ADD 新建 | ADD 更新 | GetHostCacheState 串行 p50 | GetHostCacheState 16 并发 p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.25 / 1.10 | 1.08 / 1.08 | 0.57 / 0.57 | 10.74 / 12.18 |
+| 1,000 | 4.40 / 4.39 | 4.29 / 4.46 | 0.96 / 1.08 | 14.64 / 14.98 |
+| 5,000 | 16.96 / 16.94 | 16.12 / 16.92 | 2.48 / 2.98 | 18.18 / 21.13 |
+| 20,000 | 63.26 / 64.39 | 61.49 / 64.99 | 7.61 / 9.52 | 33.94 / 32.89 |
+
+另测新增 262,144 个单 spec block，使用 33 字节且无 query 的 Vineyard URI。保存的 URI 从 46 字节增至 71 字节，`std::string` 容量与长度一致。该样本的分配器可用空间从 56 字节增至 72 字节。服务进程 RSS 增量的三轮中位数为 88.4 MiB / 101.8 MiB，包含请求处理和分配器的影响。其他 URI 长度和每块多 spec 的场景需按实际分布估算。

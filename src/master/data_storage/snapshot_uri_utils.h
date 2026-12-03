@@ -44,7 +44,7 @@ struct CanonicalSnapshotUriAppendInfo {
     size_t insertion_offset = 0;
     std::uint64_t size = 0;
     bool has_query = false;
-    size_t client_tag_offset = 0;
+    size_t client_tag_offset = std::string_view::npos;
 };
 
 // Lossless base64url representation of a reporter's UUID. An empty tag
@@ -246,10 +246,13 @@ public:
         return true;
     }
 
-    static bool HasClientTag(std::string_view uri, const EventReportClientTag &tag) noexcept {
+    static bool HasClientTag(std::string_view uri,
+                             const EventReportClientTag &tag,
+                             bool uri_structure_prevalidated = false) noexcept {
         std::string_view version;
         std::string_view client_tag;
-        return InspectSnapshotUriForVisibility(uri, version, false, &client_tag) && client_tag == tag.View();
+        return InspectSnapshotUriForVisibility(uri, version, uri_structure_prevalidated, &client_tag) &&
+               client_tag == tag.View();
     }
 
     template <typename Range, typename UriOf>
@@ -270,7 +273,7 @@ public:
     // positive canonical port, explicit `key=value` query entries, and unique
     // keys in strict lexical order. Noncanonical-but-valid input returns false
     // so callers can use the full StandardUri fallback without changing wire
-    // compatibility. The returned offset inserts s_v in sorted order.
+    // compatibility. The offsets insert s_v and, when requested, c in sorted order.
     static bool ParseCanonicalUriForSnapshotAppend(std::string_view uri,
                                                    CanonicalSnapshotUriAppendInfo &out,
                                                    bool add_client_tag = false) noexcept {
@@ -309,7 +312,7 @@ public:
         }
 
         out.insertion_offset = uri.size();
-        out.client_tag_offset = uri.size();
+        out.client_tag_offset = add_client_tag ? uri.size() : std::string_view::npos;
         if (query_start == std::string_view::npos) {
             return true;
         }
@@ -543,7 +546,8 @@ public:
     }
 
 private:
-    inline static constexpr std::string_view kBase64Url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    inline static constexpr std::string_view kBase64Url =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     static bool IsValidHexVersion(std::string_view version, size_t length) noexcept {
         if (version.size() != length) {
