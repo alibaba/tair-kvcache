@@ -527,6 +527,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
             return EC_ERROR;
         }
         request.src_specs = src_location.location_specs();
+        request.src_cache_key_meta = src_location.cache_key_meta();
         request.src_create_time = src_location.create_time();
         src_specs_ptr = &request.src_specs;
         src_create_time = request.src_create_time;
@@ -602,6 +603,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
 
     // 4. 建目标 location（BatchAddLocation 总是写 CLS_WRITING 并生成随机 location_id）。
     auto dst_location = std::make_shared<CacheLocation>();
+    dst_location->set_cache_key_meta(request.src_cache_key_meta);
     dst_location->set_type(dst_type);
     dst_location->set_spec_size(dst_specs.size());
     dst_location->set_location_specs(std::move(dst_specs));
@@ -1188,6 +1190,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             continue;
         }
         auto dst_loc = std::make_shared<CacheLocation>();
+        dst_loc->set_cache_key_meta(item.request.src_cache_key_meta);
         dst_loc->set_type(dst_type);
         dst_loc->set_spec_size(item.dst_specs.size());
         dst_loc->set_location_specs(std::move(item.dst_specs));
@@ -2901,6 +2904,7 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
             req.copy_max_inflight_bytes = params.copy_max_inflight_bytes;
             req.async_copy_options = params.async_copy_options;
             req.src_specs = admission.src_location->location_specs();
+            req.src_cache_key_meta = admission.src_location->cache_key_meta();
             req.src_create_time = admission.src_location->create_time();
             copy_block_keys.push_back(block_key);
             copy_reqs.push_back(std::move(req));

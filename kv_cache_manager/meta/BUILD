@@ -145,6 +145,7 @@ cc_library(
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:string_util",
         "//kv_cache_manager/data_storage:common_define",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 

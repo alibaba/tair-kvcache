@@ -66,6 +66,9 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 `GetCacheLocationsByBackend` 使用同名开关和相同语义。
 
 ## Start Write Cache
+
+可选的 `cache_key_metas` 数组按输入 block 顺序携带引擎自定义字节，每项最多 256 字节。在 HTTP JSON 中按 Base64 编码。省略数组或单项为空表示来源未知。已有副本跳过写入时保留其原值。成功写入后，`GetCacheLocation` 和 `GetCacheLocationsByBackend` 通过所选 location 的 `cache_key_meta` 返回对应值。同一 block 由多个不同来源的 spec 拼出时，无法确定唯一来源，返回空值。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
   -H "Content-Type: application/json" \

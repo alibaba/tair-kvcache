@@ -550,7 +550,8 @@ public:
                                                 bool write_file,
                                                 const std::string &content,
                                                 int64_t create_time = 0,
-                                                std::optional<std::string> checksum = std::nullopt) {
+                                                std::optional<std::string> checksum = std::nullopt,
+                                                std::string_view key_meta = {}) {
         auto rc = std::make_shared<RequestContext>("create_source");
         std::string key = instance_id + "/TP0/" + StringUtil::Uint64ToHex(block_key);
         auto results = data_storage_manager_->Create(rc.get(), hot_storage, {key}, content.size(), nullptr);
@@ -577,6 +578,7 @@ public:
         if (checksum.has_value()) {
             EXPECT_TRUE(loc->set_location_spec_checksum("TP0", *checksum));
         }
+        loc->set_cache_key_meta(key_meta);
         std::vector<std::string> ids;
         EXPECT_EQ(ErrorCode::EC_OK, BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids));
         EXPECT_EQ(1u, ids.size());
@@ -1704,7 +1706,9 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
 
     for (const auto &checksum : {std::string("crc64:0000deadbeef"), std::string{}}) {
         const int64_t block_key = checksum.empty() ? 102 : 101;
-        const std::string src_loc = CreateSourceLocation(block_key, "hot_01", true, "checksum-data", 0, checksum);
+        const std::string key_meta = checksum.empty() ? "" : "P";
+        const std::string src_loc = CreateSourceLocationForInstance(
+            kInstance, block_key, "hot_01", true, "checksum-data", 0, checksum, key_meta);
         const auto source = GetLocation(block_key, src_loc);
         ASSERT_NE(nullptr, source);
         ASSERT_EQ(1u, source->location_specs().size());
@@ -1735,6 +1739,7 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
         const auto serving_destination = GetLocation(block_key, dst_loc);
         ASSERT_NE(nullptr, serving_destination);
         EXPECT_EQ(CLS_SERVING, serving_destination->status());
+        EXPECT_EQ(key_meta, serving_destination->cache_key_meta());
         ASSERT_EQ(1u, serving_destination->location_specs().size());
         EXPECT_EQ(!checksum.empty(), serving_destination->location_specs()[0].has_checksum());
         EXPECT_EQ(checksum, serving_destination->location_specs()[0].checksum());
