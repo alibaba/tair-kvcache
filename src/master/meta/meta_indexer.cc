@@ -184,6 +184,9 @@ ErrorCode MetaIndexer::Retire() noexcept {
     if (ec != EC_OK) {
         return ec;
     }
+    if (!backend_manager_->SyncAll()) {
+        return EC_ERROR;
+    }
     backend_manager_.reset();
     return EC_OK;
 }

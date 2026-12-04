@@ -18,6 +18,7 @@
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_rocks_backend.h"
 
 extern char **environ;
 namespace kv_cache_manager {
@@ -196,6 +197,50 @@ TEST_F(MetaIndexerRocksRecoveryTest, ProductionFactoryRecoversHotLocationsProper
         EXPECT_EQ(1u, isolated.GetKeyCount());
     }
 }
+TEST_F(MetaIndexerRocksRecoveryTest, RetireWaitsForMetadataDeletionAndRetainsFailedBackend) {
+    const auto config = RocksConfig(root);
+    FieldMap persisted;
+    std::atomic<size_t> writes{0};
+    {
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK, indexer.Init("retire-instance", config));
+        ASSERT_TRUE(Ready(indexer));
+        indexer.PersistMetaData();
+        ASSERT_TRUE(indexer.SyncAll());
+        auto *manager = indexer.backend_manager_.get();
+        ASSERT_EQ(EC_OK, manager->GetMetaData(persisted));
+        ASSERT_FALSE(persisted.empty());
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        rocks->SetBeforeWriteHookForTesting([&] {
+            ++writes;
+            return EC_IO_ERROR;
+        });
+
+        EXPECT_EQ(EC_ERROR, indexer.Retire());
+        EXPECT_EQ(1u, writes.load());
+        EXPECT_EQ(manager, indexer.backend_manager_.get());
+        EXPECT_EQ(EC_IO_ERROR, indexer.GetHealth());
+        EXPECT_EQ(EC_ERROR, indexer.Retire());
+        EXPECT_EQ(manager, indexer.backend_manager_.get());
+    }
+    {
+        MetaIndexer recovered;
+        ASSERT_EQ(EC_OK, recovered.Init("retire-instance", config));
+        ASSERT_TRUE(Ready(recovered));
+        FieldMap actual;
+        ASSERT_EQ(EC_OK, recovered.backend_manager_->GetMetaData(actual));
+        EXPECT_EQ(persisted, actual);
+        ASSERT_EQ(EC_OK, recovered.Retire());
+        EXPECT_EQ(nullptr, recovered.backend_manager_);
+    }
+    MetaIndexer empty;
+    ASSERT_EQ(EC_OK, empty.Init("retire-instance", config));
+    ASSERT_TRUE(Ready(empty));
+    FieldMap actual;
+    EXPECT_EQ(EC_NOENT, empty.backend_manager_->GetMetaData(actual));
+}
+
 TEST_F(MetaIndexerRocksRecoveryTest, SynchronizedPrefixSurvivesSigkillWithoutRunningDestructors) {
     constexpr const char *path_variable = "KVCM_ROCKS_RECOVERY_CHILD_PATH";
     constexpr const char *fd_variable = "KVCM_ROCKS_RECOVERY_CHILD_FD";
