@@ -12635,12 +12635,16 @@ TEST_F(CacheManagerTest, TestGetHostCacheStatePrefixMatchWithMamba) {
     auto expected_reg = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     const std::string instance_id = "test_host_cache_state_mamba";
     std::vector<LocationSpecInfo> location_spec_infos = {
-        LocationSpecInfo("F0", 512),
+        LocationSpecInfo("F0", 256),
+        LocationSpecInfo("F0_N0", 512),
+        LocationSpecInfo("F0_N1", 512),
         LocationSpecInfo("L0", 512),
         LocationSpecInfo("L1", 512),
     };
     std::vector<LocationSpecGroup> location_spec_groups = {
         LocationSpecGroup("F0", {"F0"}),
+        LocationSpecGroup("F0_N0", {"F0_N0"}),
+        LocationSpecGroup("F0_N1", {"F0_N1"}),
         LocationSpecGroup("L0", {"L0"}),
         LocationSpecGroup("L1", {"L1"}),
     };
@@ -12700,7 +12704,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStatePrefixMatchWithMamba) {
     InitializeEventReporter(instance_id, host_e, proto::meta::ST_EVENT_REPORT_L1P5);
 
     report_specs(host_a, 100, {"F0", "L0", "L1"});
-    report_specs(host_a, 200, {"F0"});
+    report_specs(host_a, 200, {"F0_N0", "F0_N1"});
     report_specs(host_a, 300, {"F0"});
     report_specs(host_a, 300, {"L0", "L1"});
     report_specs(host_a, 400, {"F0", "L0"});
