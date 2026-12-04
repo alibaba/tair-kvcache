@@ -1,11 +1,12 @@
 """Pinned public dependencies shared by standalone and embedding builds."""
 
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 load("//bazel:tf_http_archive.bzl", "tf_http_archive")
 load("//bazel/repositories:vendored.bzl", "vendored_repository")
 
 def hf3fs_rpm_aarch64_repository(**overrides):
+    if native.existing_rule("hf3fs_rpm_aarch64"):
+        return
     attrs = dict(
         name = "hf3fs_rpm_aarch64",
         urls = ["https://github.com/alibaba/tair-kvcache/releases/download/__binary-dependency-0.0.2/libhf3fs_api_shared-1.2.1-1.aarch64.rpm"],
@@ -15,6 +16,8 @@ def hf3fs_rpm_aarch64_repository(**overrides):
     http_file(**attrs)
 
 def hf3fs_rpm_x86_64_repository(**overrides):
+    if native.existing_rule("hf3fs_rpm_x86_64"):
+        return
     attrs = dict(
         name = "hf3fs_rpm_x86_64",
         urls = ["https://github.com/alibaba/tair-kvcache/releases/download/__binary-dependency-0.0.2/libhf3fs_api_shared-1.2.1-1.x86_64.rpm"],
@@ -24,6 +27,8 @@ def hf3fs_rpm_x86_64_repository(**overrides):
     http_file(**attrs)
 
 def boost_repository(**overrides):
+    if native.existing_rule("boost"):
+        return
     attrs = dict(
         name = "boost",
         urls = [
@@ -40,6 +45,8 @@ def boost_repository(**overrides):
     http_archive(**attrs)
 
 def com_github_gflags_gflags_repository(**overrides):
+    if native.existing_rule("com_github_gflags_gflags"):
+        return
     attrs = dict(
         name = "com_github_gflags_gflags",
         urls = ["https://github.com/gflags/gflags/archive/refs/tags/v2.2.2.tar.gz"],
@@ -50,6 +57,8 @@ def com_github_gflags_gflags_repository(**overrides):
     http_archive(**attrs)
 
 def glog_repository(**overrides):
+    if native.existing_rule("glog"):
+        return
     attrs = dict(
         name = "glog",
         urls = ["https://github.com/google/glog/archive/refs/tags/v0.7.1.tar.gz"],
@@ -60,6 +69,8 @@ def glog_repository(**overrides):
     http_archive(**attrs)
 
 def hedron_compile_commands_repository(**overrides):
+    if native.existing_rule("hedron_compile_commands"):
+        return
     attrs = dict(
         # Hedron's Compile Commands Extractor for Bazel
         name = "hedron_compile_commands",
@@ -76,6 +87,8 @@ def hedron_compile_commands_repository(**overrides):
     http_archive(**attrs)
 
 def hiredis_repository(**overrides):
+    if native.existing_rule("hiredis"):
+        return
     attrs = dict(
         name = "hiredis",
         urls = [
@@ -89,6 +102,8 @@ def hiredis_repository(**overrides):
     http_archive(**attrs)
 
 def jsoncpp_git_repository(**overrides):
+    if native.existing_rule("jsoncpp_git"):
+        return
     attrs = dict(
         name = "jsoncpp_git",
         build_file = Label("//3rdparty/jsoncpp:jsoncpp.BUILD"),
@@ -104,6 +119,8 @@ def jsoncpp_git_repository(**overrides):
     tf_http_archive(**attrs)
 
 def numactl_libs_rpm_x86_64_repository(**overrides):
+    if native.existing_rule("numactl-libs_rpm_x86_64"):
+        return
     attrs = dict(
         name = "numactl-libs_rpm_x86_64",
         sha256 = "78c84113dcdca65722d33fd53ddf80289ca6768262e61e228ed093425164c135",
@@ -115,6 +132,8 @@ def numactl_libs_rpm_x86_64_repository(**overrides):
     http_file(**attrs)
 
 def numactl_devel_rpm_x86_64_repository(**overrides):
+    if native.existing_rule("numactl-devel_rpm_x86_64"):
+        return
     attrs = dict(
         name = "numactl-devel_rpm_x86_64",
         sha256 = "129093692024261b099092600d35b48ee10ad56dd8d940102b370a59ee80055d",
@@ -126,6 +145,8 @@ def numactl_devel_rpm_x86_64_repository(**overrides):
     http_file(**attrs)
 
 def numactl_libs_rpm_aarch64_repository(**overrides):
+    if native.existing_rule("numactl-libs_rpm_aarch64"):
+        return
     attrs = dict(
         name = "numactl-libs_rpm_aarch64",
         sha256 = "7128e98667be7c74353034a9f3e0ea2c49334a1b9633be068c227d281e9b7b35",
@@ -137,6 +158,8 @@ def numactl_libs_rpm_aarch64_repository(**overrides):
     http_file(**attrs)
 
 def numactl_devel_rpm_aarch64_repository(**overrides):
+    if native.existing_rule("numactl-devel_rpm_aarch64"):
+        return
     attrs = dict(
         name = "numactl-devel_rpm_aarch64",
         sha256 = "5cc78943b328ec96f4e334733f4e783a86b134cb954ce7ebdf129958c3e3be03",
@@ -148,6 +171,8 @@ def numactl_devel_rpm_aarch64_repository(**overrides):
     http_file(**attrs)
 
 def msgpack_cxx_repository(**overrides):
+    if native.existing_rule("msgpack_cxx"):
+        return
     attrs = dict(
         name = "msgpack_cxx",
         urls = ["https://github.com/msgpack/msgpack-c/releases/download/cpp-3.3.0/msgpack-3.3.0.tar.gz"],
@@ -159,6 +184,8 @@ def msgpack_cxx_repository(**overrides):
     http_archive(**attrs)
 
 def com_github_jupp0r_prometheus_cpp_repository(**overrides):
+    if native.existing_rule("com_github_jupp0r_prometheus_cpp"):
+        return
     attrs = dict(
         name = "com_github_jupp0r_prometheus_cpp",
         urls = ["https://codeload.github.com/jupp0r/prometheus-cpp/tar.gz/refs/tags/v1.1.0"],
@@ -170,6 +197,8 @@ def com_github_jupp0r_prometheus_cpp_repository(**overrides):
     http_archive(**attrs)
 
 def pybind11_repository(**overrides):
+    if native.existing_rule("pybind11"):
+        return
     attrs = dict(
         name = "pybind11",
         build_file = Label("@pybind11_bazel//:pybind11-BUILD.bazel"),
@@ -181,6 +210,8 @@ def pybind11_repository(**overrides):
     http_archive(**attrs)
 
 def pybind11_bazel_repository(**overrides):
+    if native.existing_rule("pybind11_bazel"):
+        return
     attrs = dict(
         name = "pybind11_bazel",
         sha256 = "9c7ffea05a5f2bd9211fdf7c5c685617fa93a801ebd814aed5a32617b7193ed6",
@@ -192,6 +223,8 @@ def pybind11_bazel_repository(**overrides):
     http_archive(**attrs)
 
 def io_bazel_rules_closure_repository(**overrides):
+    if native.existing_rule("io_bazel_rules_closure"):
+        return
     attrs = dict(
         name = "io_bazel_rules_closure",
         sha256 = "5b00383d08dd71f28503736db0500b6fb4dda47489ff5fc6bed42557c07c6ba9",
@@ -202,6 +235,8 @@ def io_bazel_rules_closure_repository(**overrides):
     http_archive(**attrs)
 
 def rules_cuda_repository(**overrides):
+    if native.existing_rule("rules_cuda"):
+        return
     attrs = dict(
         name = "rules_cuda",
         sha256 = "fe8d3d8ed52b9b433f89021b03e3c428a82e10ed90c72808cc4988d1f4b9d1b3",
@@ -212,9 +247,10 @@ def rules_cuda_repository(**overrides):
     http_archive(**attrs)
 
 def rules_pkg_repository(**overrides):
+    if native.existing_rule("rules_pkg"):
+        return
     attrs = dict(
         name = "rules_pkg",
-        patches = [Label("//3rdparty/rules_pkg:bzlmod-toolchain-registration.patch")],
         urls = [
             "https://github.com/bazelbuild/rules_pkg/releases/download/0.6.0/rules_pkg-0.6.0.tar.gz",
             "https://mirror.bazel.build/github.com/bazelbuild/rules_pkg/releases/download/0.6.0/rules_pkg-0.6.0.tar.gz",
@@ -225,6 +261,8 @@ def rules_pkg_repository(**overrides):
     http_archive(**attrs)
 
 def xxhash_repository(**overrides):
+    if native.existing_rule("xxhash"):
+        return
     attrs = dict(
         name = "xxhash",
         urls = ["https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz"],
@@ -236,6 +274,8 @@ def xxhash_repository(**overrides):
     http_archive(**attrs)
 
 def yalantinglibs_repository(patches = []):
+    if native.existing_rule("yalantinglibs"):
+        return
     http_archive(
         name = "yalantinglibs",
         urls = ["https://github.com/alibaba/yalantinglibs/archive/refs/tags/0.5.5.tar.gz"],
@@ -248,6 +288,8 @@ def yalantinglibs_repository(patches = []):
     )
 
 def zstd_lib_repository(**overrides):
+    if native.existing_rule("zstd_lib"):
+        return
     attrs = dict(
         name = "zstd_lib",
         urls = ["https://github.com/facebook/zstd/releases/download/v1.5.5/zstd-1.5.5.tar.gz"],

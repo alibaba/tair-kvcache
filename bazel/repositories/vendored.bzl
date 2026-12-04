@@ -1,4 +1,4 @@
-"""Expose pinned in-tree sources without recording machine paths in the lockfile."""
+"""Expose pinned in-tree sources relative to the declaring repository."""
 
 def _vendored_repository_impl(ctx):
     directory = ctx.path(ctx.attr.root).dirname.get_child(ctx.attr.path)

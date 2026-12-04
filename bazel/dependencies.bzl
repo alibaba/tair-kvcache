@@ -1,9 +1,8 @@
-"""One set of public repository identities for all module consumers."""
-load("//open_source/deps:http.bzl", "http_deps")
-load("//open_source/deps:git.bzl", "git_deps")
+"""Public source recipes; the root WORKSPACE owns dependency selection."""
 
-def _dependencies_impl(module_ctx):
+load("//open_source/deps:git.bzl", "git_deps")
+load("//open_source/deps:http.bzl", "http_deps")
+
+def public_dependencies():
     http_deps()
     git_deps()
-
-dependencies = module_extension(implementation = _dependencies_impl)

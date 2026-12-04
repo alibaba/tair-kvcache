@@ -1,11 +1,12 @@
 """Pinned public dependencies shared by standalone and embedding builds."""
 
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 load("//bazel:tf_http_archive.bzl", "tf_http_archive")
 load("//bazel/repositories:vendored.bzl", "vendored_repository")
 
 def com_google_absl_repository(**overrides):
+    if native.existing_rule("com_google_absl"):
+        return
     attrs = dict(
         name = "com_google_absl",
         sha256 = "62c27e7a633e965a2f40ff16b487c3b778eae440bab64cad83b34ef1cbe3aa93",
@@ -22,6 +23,8 @@ def com_google_absl_repository(**overrides):
     http_archive(**attrs)
 
 def boringssl_repository(**overrides):
+    if native.existing_rule("boringssl"):
+        return
     attrs = dict(
         name = "boringssl",
         sha256 = "1188e29000013ed6517168600fc35a010d58c5d321846d6a6dfee74e4c788b45",
@@ -37,6 +40,8 @@ def boringssl_repository(**overrides):
     http_archive(**attrs)
 
 def curl_repository(**overrides):
+    if native.existing_rule("curl"):
+        return
     attrs = dict(
         name = "curl",
         build_file = Label("//3rdparty/curl:curl.BUILD"),
@@ -52,6 +57,8 @@ def curl_repository(**overrides):
     http_archive(**attrs)
 
 def com_google_googletest_repository(**overrides):
+    if native.existing_rule("com_google_googletest"):
+        return
     attrs = dict(
         name = "com_google_googletest",
         sha256 = "7ff5db23de232a39cbb5c9f5143c355885e30ac596161a6b9fc50c4538bfbf01",
@@ -66,6 +73,8 @@ def com_google_googletest_repository(**overrides):
     http_archive(**attrs)
 
 def grpc_repository():
+    if native.existing_rule("grpc"):
+        return
     http_archive(
         name = "grpc",
         sha256 = "ddd5c9c42bc609108c2e9494e9cfa34ea42d0efd0eb4b183db8a4124dabdc1c2",
@@ -86,6 +95,8 @@ def grpc_repository():
     )
 
 def havenask_repository(**overrides):
+    if native.existing_rule("havenask"):
+        return
     attrs = dict(
         name = "havenask",
         sha256 = "e03d63fa06095b612c5ba77e6b668dba4102ee90fdc79f7b45df545e64893b8b",
@@ -106,6 +117,8 @@ def havenask_repository(**overrides):
     http_archive(**attrs)
 
 def mooncake_repository(**overrides):
+    if native.existing_rule("mooncake"):
+        return
     attrs = dict(
         name = "mooncake",
         sha256 = "eb3f3f53d873d441cbd04cebd76506b56d7526c805da25b8525ed54abc2a06ba",
@@ -127,10 +140,12 @@ def mooncake_repository(**overrides):
     http_archive(**attrs)
 
 def com_github_nanopb_nanopb_repository(**overrides):
+    if native.existing_rule("com_github_nanopb_nanopb"):
+        return
     attrs = dict(
         name = "com_github_nanopb_nanopb",
         sha256 = "8bbbb1e78d4ddb0a1919276924ab10d11b631df48b657d960e0c795a25515735",
-        build_file = Label("@grpc//third_party:nanopb.BUILD"),
+        build_file = "@grpc//third_party:nanopb.BUILD",
         strip_prefix = "nanopb-f8ac463766281625ad710900479130c7fcb4d63b",
         type = "tar.gz",
         urls = [
@@ -142,6 +157,8 @@ def com_github_nanopb_nanopb_repository(**overrides):
     http_archive(**attrs)
 
 def rapidjson_repository(**overrides):
+    if native.existing_rule("rapidjson"):
+        return
     attrs = dict(
         name = "rapidjson",
         sha256 = "4a76453d36770c9628d7d175a2e9baccbfbd2169ced44f0cb72e86c5f5f2f7cd",
@@ -158,6 +175,8 @@ def rapidjson_repository(**overrides):
     http_archive(**attrs)
 
 def six_repository():
+    if native.existing_rule("six_archive"):
+        return
     http_archive(
         name = "six_archive",
         build_file = Label("//3rdparty/six:six.BUILD"),
@@ -167,6 +186,8 @@ def six_repository():
     )
 
 def yaml_cpp_repository(**overrides):
+    if native.existing_rule("yaml-cpp"):
+        return
     attrs = dict(
         name = "yaml-cpp",
         sha256 = "e39f54bd2927692603378e373009e56b4891701cee8af7c27370c36978a43ffa",
@@ -182,6 +203,8 @@ def yaml_cpp_repository(**overrides):
     http_archive(**attrs)
 
 def zlib_archive_repository(**overrides):
+    if native.existing_rule("zlib_archive"):
+        return
     attrs = dict(
         name = "zlib_archive",
         build_file = Label("//3rdparty/zlib:zlib.BUILD"),
@@ -197,9 +220,9 @@ def zlib_archive_repository(**overrides):
     http_archive(**attrs)
 
 def vendored_dependencies():
-    vendored_repository(name = "com_google_protobuf", root = Label("//:MODULE.bazel"), path = "3rdparty/protobuf")
-    vendored_repository(name = "httplib", root = Label("//:MODULE.bazel"), path = "3rdparty/httplib")
-    vendored_repository(name = "cpp_stub", root = Label("//:MODULE.bazel"), path = "3rdparty/cpp_stub")
+    vendored_repository(name = "com_google_protobuf", root = Label("//:WORKSPACE"), path = "3rdparty/protobuf")
+    vendored_repository(name = "httplib", root = Label("//:WORKSPACE"), path = "3rdparty/httplib")
+    vendored_repository(name = "cpp_stub", root = Label("//:WORKSPACE"), path = "3rdparty/cpp_stub")
 
 def git_deps():
     com_google_absl_repository()

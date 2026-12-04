@@ -30,11 +30,9 @@ This restructure flattens the Master components directly under `src/master/` in 
 | *(none)* | `src/client/` | Reserved for the unified cache client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | Default open-source stubs aligned with the `src/` layout |
 
-### 2. Independent modules and explicit extension selection
+### 2. Independent builds and explicit extension selection
 
-`MODULE.bazel` is the independent build entry point. Public recipes remain in `open_source/deps/`, adapters and sources in `3rdparty/`,
-and existing patches in `patches/`; shared rules live under `bazel/`.
-An embedding root introduces this module and owns any dependency overrides.
+`WORKSPACE` is the independent build entry point, using Bazel 6.4.0. Public recipes remain in `open_source/deps/`, adapters and sources in `3rdparty/`, existing patches in `patches/`, and shared macros in `bazel/`. Consumers register the pinned public repository, declare dependencies and select extensions in their own WORKSPACE. The public build does not inspect consumer paths or configuration. See [Build dependencies](build_dependencies.md).
 
 The public build defines each extension interface, a default implementation and
 a configurable label flag. The embedding root selects its implementation;

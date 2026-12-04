@@ -42,7 +42,7 @@ This preserves the shared main function and avoids a dependency cycle.
 The public build never imports build files from the embedding repository. Hosts
 that link a static TLS implementation may set `--define=server_hide_tls_symbols=true`
 on Linux to hide the bundled TLS archive symbols from dynamically loaded clients.
-See [Build dependencies](build_dependencies.md) for module and factory configuration.
+See [Build dependencies](build_dependencies.md) for workspace and factory configuration.
 
 Regression targets: `ProcessExtensionTest`, `CommandLineTest`,
 `ServerConfigTest`, and `ServerEventPublisherTest` under

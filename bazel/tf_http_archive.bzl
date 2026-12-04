@@ -60,8 +60,7 @@ def _execute_and_check_ret_code(repo_ctx, cmd_and_args):
         ))
 
 def _repos_are_siblings():
-    # Bzlmod rejects labels in undeclared repositories. Probe a repository
-    # that is available in both standalone and embedding builds.
+    # Probe a repository available in both standalone and embedding builds.
     return Label("@bazel_tools//tools/cpp:toolchain_type").workspace_root.startswith("../")
 
 # Apply a patch_file to the repository root directory

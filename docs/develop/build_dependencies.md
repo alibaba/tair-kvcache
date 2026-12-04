@@ -1,8 +1,8 @@
 # Build dependencies and embedding
 
-This repository is an independent Bazel module named `kv_cache_manager`. Use the
-Bazel version in `.bazelversion`; `MODULE.bazel` declares the build rules and
-repository extensions, and `MODULE.bazel.lock` records their resolution.
+This repository builds independently with Bazel 6.4.0 and WORKSPACE. The version
+is pinned in `.bazelversion`; dependency recipes pin source versions, download
+checksums and patches. This change does not migrate the build to Bzlmod.
 
 For a standalone Linux build, run from the repository root:
 
@@ -10,27 +10,42 @@ For a standalone Linux build, run from the repository root:
 bazelisk build //src/master:main
 ```
 
-`open_source/deps/` retains the pinned repository recipes; `3rdparty/` holds
-build adaptations and vendored sources, and `patches/` retains existing patches. Shared build rules belong in
-`bazel/`. The default build uses public dependencies and public implementations;
-it does not require an embedding repository or a parent-directory configuration.
-Optional accelerator configurations still require their corresponding SDKs.
+`open_source/deps/` holds public dependency recipes, `3rdparty/` holds build
+adaptations and vendored sources, and `patches/` holds dependency patches.
+`bazel/` provides shared build macros. Optional accelerator configurations still
+require their corresponding installed SDKs.
 
-## Using the module from another repository
+## Using this repository from another workspace
 
-A consumer can pin this repository as a submodule at `core/` and register it in
-the consumer's `MODULE.bazel`:
+A consumer may pin this repository as a submodule at `core/` and register it in
+its own WORKSPACE:
 
 ```starlark
-bazel_dep(name = "kv_cache_manager", version = "0.0.0")
-local_path_override(module_name = "kv_cache_manager", path = "core")
+local_repository(name = "kv_cache_manager", path = "core")
+load("@kv_cache_manager//bazel:build_rules.bzl", "build_rules_dependencies")
+build_rules_dependencies()
+
+# Declare any consumer-specific dependency selections before public defaults.
+load("@kv_cache_manager//bazel:dependencies.bzl", "public_dependencies")
+public_dependencies()
 ```
 
-The consumer owns this override and its own dependency resolution. A module's
-root-only overrides are not inherited by consumers. If a consumer needs the
-same third-party libraries, it should use the same module extension and repository
-identities. Changes to a shared library's version or patches must be checked
-against both the standalone build and the combined build.
+The consumer also invokes the rule initialization, toolchain and pip setup
+stages shown in this repository's WORKSPACE. An external repository's WORKSPACE
+is not executed as part of the consumer's build. Python requirement selection is
+an explicit argument to `pip_deps`, owned by the root workspace.
+
+Public dependency macros preserve an existing repository of the same name.
+Register a shared dependency once, using the same repository name for every
+consumer, to select one version and patch set in the combined build. Dependency
+changes require validation in both the standalone and combined builds.
+Separate workspace builds have separate compilation graphs; sharing a download
+cache does not imply shared compiled outputs.
+
+The public workspace selects only public recipes and default implementations.
+It does not read parent directories, register consumer repositories, or load
+consumer build files. Existing Python runtime configurations (`py3`, `py310`,
+`py311`, `py312`) continue to select an installed interpreter.
 
 ## Selecting extensions
 

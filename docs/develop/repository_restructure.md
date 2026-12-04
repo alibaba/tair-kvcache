@@ -30,10 +30,9 @@
 | （无） | `src/client/` | 预留给后续开源的统一缓存 Client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | 默认依赖与外部扩展桩实现同步对齐 `src/` 分层 |
 
-### 2. 独立模块与显式扩展选择
+### 2. 独立构建与显式扩展选择
 
-`MODULE.bazel` 是独立构建入口。公共配方保留在 `open_source/deps/`，适配/源码在 `3rdparty/`，现有补丁在 `patches/`；共享规则在 `bazel/`。使用方在自己的根模块引入
-本仓，并负责整体构建中的依赖覆盖。
+`WORKSPACE` 是独立构建入口，Bazel 保持 6.4.0。公共配方保留在 `open_source/deps/`，适配/源码在 `3rdparty/`，现有补丁在 `patches/`；共享规则在 `bazel/`。使用方用自己的 WORKSPACE 注册固定的公共仓，声明依赖并选择扩展实现；公开构建不读取使用方的目录或配置。详见[构建与依赖](build_dependencies.md)。
 
 公共构建定义扩展接口、默认实现和可配置 label flag；使用方从自己的根
 构建选择实现。公共构建不加载使用方规则或父目录配置。存储、SDK、服务

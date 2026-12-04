@@ -2,7 +2,7 @@ load("//bazel:bundle.bzl", "bundle_files")
 
 label_flag(
     name = "embedding_workspace",
-    build_setting_default = "//:MODULE.bazel",
+    build_setting_default = "//:WORKSPACE",
     visibility = ["//visibility:public"],
 )
 
