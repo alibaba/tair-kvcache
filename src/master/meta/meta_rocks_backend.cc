@@ -701,6 +701,10 @@ std::vector<ErrorCode> MetaRocksBackend::Get(RequestContext *,
                 if (results[i] != EC_OK) {
                     locations[i].clear();
                     properties[i].clear();
+                    if (results[i] == EC_CORRUPTION || results[i] == EC_IO_ERROR) {
+                        std::lock_guard<std::mutex> lock(impl_->state->mutex);
+                        impl_->state->Fail(results[i]);
+                    }
                 }
             }
         }
@@ -752,6 +756,8 @@ std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocations(RequestContex
                 if (!impl_->codec.DeserializeLocation(
                         ids[i][j], field->second, &impl_->ids, &impl_->names, *location)) {
                     results[i][j] = EC_CORRUPTION;
+                    std::lock_guard<std::mutex> lock(impl_->state->mutex);
+                    impl_->state->Fail(EC_CORRUPTION);
                     continue;
                 }
                 locations[i][j] = std::move(location);

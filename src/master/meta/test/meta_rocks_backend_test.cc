@@ -272,6 +272,44 @@ TEST_F(MetaRocksBackendTest, NativeMergeCorruptionIsStickyForReadsAndScans) {
     EXPECT_TRUE(keys.empty());
     EXPECT_EQ(EC_CORRUPTION, scanning.GetHealth());
 }
+TEST_F(MetaRocksBackendTest, MalformedLocationValueAlsoFencesTheBackend) {
+    const auto config = Config(root);
+    {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", config));
+        ASSERT_EQ(EC_OK, backend.Open());
+    }
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, root + "/instance-696e7374616e6365", &raw).ok());
+    std::unique_ptr<rocksdb::DB> database(raw);
+    std::string encoded;
+    ASSERT_TRUE(rocks_meta_detail::EncodeFields({{"L#broken", "not-location-json"}}, &encoded));
+    rocksdb::WriteOptions write;
+    write.sync = true;
+    ASSERT_TRUE(database->Put(write, std::string("K\x80\0\0\0\0\0\0\1", 9), encoded).ok());
+    database.reset();
+    for (const bool targeted : {false, true}) {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", config));
+        ASSERT_EQ(EC_OK, backend.Open());
+        if (targeted) {
+            LocationsPerKey locations;
+            EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_CORRUPTION}}),
+                      backend.GetLocations(nullptr, {1}, {{"broken"}}, locations));
+            EXPECT_EQ(nullptr, locations[0][0]);
+        } else {
+            CacheLocationMapVector locations;
+            PropertyMapVector properties;
+            EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION}), backend.Get(nullptr, {1}, locations, properties));
+            EXPECT_TRUE(locations[0].empty());
+        }
+        EXPECT_EQ(EC_CORRUPTION, backend.GetHealth());
+        EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION}),
+                  backend.ForceUpsert(nullptr, {2}, {{}}, {{{"BP#value", "reject"}}}));
+    }
+}
 TEST_F(MetaRocksBackendTest, NormalAndCompactLocationFormatsRoundTripTransparently) {
     const auto name = std::make_shared<const std::string>("tp0");
     auto location = std::make_shared<CacheLocation>(
