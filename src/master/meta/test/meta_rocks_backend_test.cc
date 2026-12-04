@@ -306,6 +306,32 @@ TEST_F(MetaRocksBackendTest, NormalAndCompactLocationFormatsRoundTripTransparent
         EXPECT_EQ("keep", fields[0].at("BP#f"));
     }
 }
+TEST_F(MetaRocksBackendTest, EmptyFieldsRemainRecoverableAndTargetedReadsMatchRedis) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              backend.Put(nullptr, {1}, {{{"nil", nullptr}}}, {{{"BP#empty", ""}, {"BP#nonempty", "value"}}}));
+    PropertyMapVector properties;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT}),
+              backend.GetProperties(nullptr, {1}, {"BP#empty", "missing"}, properties));
+    EXPECT_TRUE(properties[0].empty());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_BADARGS}), backend.GetProperties(nullptr, {1}, {}, properties));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}),
+              backend.GetProperties(nullptr, {1}, {"BP#empty", "BP#nonempty"}, properties));
+    EXPECT_EQ((PropertyMap{{"BP#nonempty", "value"}}), properties[0]);
+    LocationsPerKey targeted;
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT}}),
+              backend.GetLocations(nullptr, {1}, {{"nil"}}, targeted));
+    ASSERT_TRUE(backend.SyncAll());
+    ASSERT_EQ(EC_OK, backend.Close());
+    ASSERT_EQ(EC_OK, backend.Open());
+    CacheLocationMapVector locations;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Get(nullptr, {1}, locations, properties));
+    EXPECT_EQ((PropertyMap{{"BP#empty", ""}, {"BP#nonempty", "value"}}), properties[0]);
+    ASSERT_EQ(1u, locations[0].count("nil"));
+    EXPECT_EQ("nil", locations[0].at("nil")->id());
+}
 TEST_F(MetaRocksBackendTest, LastFieldRemovalMetadataAndMaintenanceShapes) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));

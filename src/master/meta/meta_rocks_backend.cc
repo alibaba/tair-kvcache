@@ -526,11 +526,6 @@ ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
             auto &entry = job->entries[i];
             entry.key = DiskKey(keys[i]);
             if (fields) {
-                for (const auto &[name, location] : (*locations)[i]) {
-                    if (!location || name != location->id()) {
-                        return EC_BADARGS;
-                    }
-                }
                 auto encoded = impl_->codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
                 const bool valid = kind == MetaWriteKind::kPut
                                        ? rocks_meta_detail::EncodeFields(encoded, &entry.payload)
@@ -749,7 +744,7 @@ std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocations(RequestContex
                     continue;
                 }
                 const auto field = fields.find(PROPERTY_LOCATION_PREFIX + ids[i][j]);
-                if (field == fields.end()) {
+                if (field == fields.end() || field->second.empty()) {
                     results[i][j] = EC_NOENT;
                     continue;
                 }
@@ -794,6 +789,9 @@ std::vector<ErrorCode> MetaRocksBackend::GetProperties(RequestContext *,
                                                        PropertyMapVector &properties) noexcept {
     try {
         properties.assign(keys.size(), {});
+        if (names.empty()) {
+            return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+        }
         if (!SyncAll()) {
             return std::vector<ErrorCode>(keys.size(), GetHealth() == EC_OK ? EC_TIMEOUT : GetHealth());
         }
@@ -804,9 +802,13 @@ std::vector<ErrorCode> MetaRocksBackend::GetProperties(RequestContext *,
             if (results[i] == EC_OK) {
                 for (const auto &name : names) {
                     const auto field = fields.find(name);
-                    if (field != fields.end()) {
+                    if (field != fields.end() && !field->second.empty()) {
                         properties[i].insert(*field);
                     }
+                }
+                // Match Redis HMGET. Full Get still preserves empty values.
+                if (properties[i].empty()) {
+                    results[i] = EC_NOENT;
                 }
             }
         }
