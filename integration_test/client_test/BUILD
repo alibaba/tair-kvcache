@@ -46,3 +46,10 @@ cc_test(
         ":client_test_lib",
     ],
 )
+
+cc_binary(
+    name = "rocksdb_client_probe",
+    testonly = True,
+    srcs = ["rocksdb_client_probe.cc"],
+    deps = ["//kv_cache_manager/client:client"],
+)
