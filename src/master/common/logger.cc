@@ -273,7 +273,7 @@ void Logger::Log(uint32_t level, const char *file, int line, const char *func, c
     std::vsnprintf(&format_str[0], static_cast<size_t>(needed) + 1, format, args_copy);
     va_end(args_copy);
     impl_->logger_->log(level, "%s:%d %s() - %s", file, line, func, format_str.c_str());
-    if (level >= impl_->logger_->getLevel() || level <= alog::LOG_LEVEL_ERROR) {
+    if (level <= alog::LOG_LEVEL_ERROR) {
         impl_->logger_->flush();
     }
 }
