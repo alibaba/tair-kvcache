@@ -28,6 +28,15 @@ thread_local std::map<MetricsTags, double> reported_meta_cache_usage;
 thread_local std::map<MetricsTags, double> reported_key_count;
 thread_local Gauge interleaved_query_key_count;
 thread_local std::vector<double> reported_query_key_counts;
+thread_local std::map<std::string, double> reported_meta_searcher_metrics;
+
+void CaptureMetaSearcherMetrics(kmonitor::MutableMetric *metric, const kmonitor::MetricsTags *, double value) {
+    const size_t offset = metric->metric_name_.find("meta_searcher.");
+    if (offset != std::string::npos) {
+        EXPECT_EQ(kmonitor::GAUGE, metric->GetMetricType());
+        reported_meta_searcher_metrics[metric->metric_name_.substr(offset)] = value;
+    }
+}
 
 void CaptureRequestQueryKeyCounts(kmonitor::MutableMetric *metric,
                                   const kmonitor::MetricsTags * /*tags*/,
@@ -248,6 +257,21 @@ TEST_F(KmonitorMetricsReporterTest, TestReportPerQuery) {
         EXPECT_NO_FATAL_FAILURE(reporter_->ReportPerQuery(&collector));
         EXPECT_EQ(1, collector.get_service_query_counter_metrics());
         EXPECT_EQ(1, collector.get_service_error_counter_metrics());
+    }
+
+    {
+        ServiceMetricsCollector collector(metrics_registry_);
+        ASSERT_TRUE(collector.Init());
+        SET_METRICS_(&collector, meta_searcher, candidate_check_time_us, 17.);
+        SET_METRICS_(&collector, meta_searcher, select_merge_time_us, 23.);
+        reported_meta_searcher_metrics.clear();
+        Stub stub;
+        stub.set(static_cast<void (kmonitor::MutableMetric::*)(const kmonitor::MetricsTags *, double)>(
+                     &kmonitor::MutableMetric::Report),
+                 CaptureMetaSearcherMetrics);
+        reporter_->ReportPerQuery(&collector);
+        EXPECT_DOUBLE_EQ(17., reported_meta_searcher_metrics["meta_searcher.candidate_check_time_us"]);
+        EXPECT_DOUBLE_EQ(23., reported_meta_searcher_metrics["meta_searcher.select_merge_time_us"]);
     }
 
     {
