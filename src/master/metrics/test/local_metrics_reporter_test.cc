@@ -201,7 +201,7 @@ TEST_F(LocalMetricsReporterTest, TestReportPerQuery01) {
 }
 
 TEST_F(LocalMetricsReporterTest, TestReportPerQuery02) {
-    constexpr int kServiceMetricsCount = 4 + 5 + 14 + 6 + 21;
+    constexpr int kServiceMetricsCount = 4 + 5 + 14 + 10 + 19;
     EXPECT_EQ(4, metrics_registry_->GetSize());
 
     ServiceMetricsCollector collector(metrics_registry_);
