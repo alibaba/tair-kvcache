@@ -31,7 +31,7 @@ class GitLogTest(unittest.TestCase):
                         str(self.workspace / "bazel/workspace_status.sh"))
         (self.workspace / "open_source").mkdir()
         self.stub = self.workspace / "internal_source"
-        self.stub.symlink_to("open_source")
+        self.stub.symlink_to(".")
 
     def git(self, repo, *args):
         return subprocess.check_output(["git", "-C", str(repo)] + list(args),
@@ -241,6 +241,23 @@ class GitLogTest(unittest.TestCase):
         self.assertIn("Git history unavailable", output)
         self.assertIn("WARNING: Git history unavailable", warning.getvalue())
         self.assertIn("WARNING: internal_source revision unavailable", warning.getvalue())
+
+    def test_nested_source_archive_does_not_inherit_host_revision(self):
+        shutil.rmtree(str(self.workspace / ".git"))
+        self.stub.unlink()
+        self.stub.symlink_to("..")
+        status = self.status({"KVCM_GIT_BRANCH": "must-not-be-stamped"})
+        for suffix in ("COMMIT", "COMMIT_FULL", "REPO", "BRANCH"):
+            self.assertEqual(status["STABLE_GIT_" + suffix], "unknown")
+        self.assertEqual(status["STABLE_STUB_GIT_COMMIT_FULL"], self.git(self.parent, "rev-parse", "HEAD"))
+
+    def test_host_subdirectory_is_not_a_checkout(self):
+        self.stub.unlink()
+        self.stub.symlink_to("open_source")
+        status = self.status()
+        for suffix in ("COMMIT", "COMMIT_FULL", "REPO", "BRANCH"):
+            self.assertEqual(status["STABLE_STUB_GIT_" + suffix], "unknown")
+        self.assertEqual(status["STABLE_GIT_COMMIT_FULL"], self.git(self.workspace, "rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":

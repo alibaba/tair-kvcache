@@ -10,6 +10,16 @@ emit_git_status() {
     local prefix=$1
     local directory=$2
     local branch=${3:-}
+    local expected_root checkout_root
+    expected_root=$(cd "$directory" 2>/dev/null && pwd -P)
+    checkout_root=$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null)
+    if [[ -n "$checkout_root" ]]; then
+        checkout_root=$(cd "$checkout_root" 2>/dev/null && pwd -P)
+    fi
+    # git -C searches parents. An unpacked source archive is not that checkout.
+    if [[ -z "$expected_root" || "$expected_root" != "$checkout_root" ]]; then
+        directory=
+    fi
     if [[ -z "$directory" ]]; then
         echo "${prefix}_COMMIT unknown"
         echo "${prefix}_COMMIT_FULL unknown"

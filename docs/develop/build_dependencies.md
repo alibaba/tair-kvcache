@@ -37,6 +37,18 @@ stages shown in this repository's WORKSPACE. An external repository's WORKSPACE
 is not executed as part of the custom build. Python requirement selection is
 an explicit argument to `pip_deps`, owned by the root workspace.
 
+The extension project must also select its build options: Bazel does not load an
+external repository's `.bazelrc`. To use the same native DNS resolver as the
+standalone build, add this to the extension project's `.bazelrc`:
+
+```text
+build --define=grpc_no_ares=true
+```
+
+The public dependency recipes do not register c-ares. Omitting this option selects
+gRPC's c-ares resolver and requires the extension project to register a compatible
+`com_github_cares_cares` repository explicitly.
+
 Public dependency macros preserve an existing repository of the same name.
 Register a shared dependency once, using the same repository name for every
 consumer, to select one version and patch set in the combined build. Dependency
@@ -71,6 +83,7 @@ For example, an extension project with `//extensions:process_extension` uses:
 
 ```sh
 bazelisk build @kv_cache_manager//src/master:main \
+  --define=grpc_no_ares=true \
   --@kv_cache_manager//src/master/service:process_extension_impl=//extensions:process_extension
 ```
 
@@ -122,6 +135,17 @@ The gRPC dependency-label patch preserves upstream mappings such as `@upb` and
 paths, so the public WORKSPACE does not register those repositories. Enabling a
 target that uses them also requires explicit, compatible dependency recipes and
 validation of that target.
+
+Connector wheels collect HF3FS runtime libraries from their C++ target into
+`kv_cache_manager/client/pybind/hf3fs.libs` when `ENABLE_HF3FS=true`. The Python
+extension uses a relative RPATH to that directory; CUDA and NUMA libraries remain
+system dependencies. To check
+both wheel archives from the extension project, use its accelerator configuration
+with `bazelisk test @kv_cache_manager//kv_cache_manager/py_connector/test:wheel_contents_test`.
+Run the same target without the HF3FS define to check the disabled configuration.
+Python proto generation can be checked in either repository layout by building
+`@kv_cache_manager//src/master/protocol/protobuf:meta_service_py`, with and without
+`--experimental_sibling_repository_layout`.
 
 ## Source compatibility
 

@@ -1,6 +1,23 @@
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 
+py_test(
+    name = "wheel_contents_test",
+    srcs = ["wheel_contents_test.py"],
+    args = [
+        "$(location //kv_cache_manager/py_connector/vllm:kvcm_vllm_connector_wheel)",
+        "$(location //kv_cache_manager/py_connector/sglang:kvcm_sglang_connector_wheel)",
+    ] + select({
+        "//kv_cache_manager/client/src/internal/sdk:enable_hf3fs": ["--hf3fs"],
+        "//conditions:default": [],
+    }),
+    data = [
+        "//kv_cache_manager/py_connector/sglang:kvcm_sglang_connector_wheel",
+        "//kv_cache_manager/py_connector/vllm:kvcm_vllm_connector_wheel",
+    ],
+    tags = ["manual"],
+)
+
 # Stubs that make v1_connector importable without vLLM / CUDA / the compiled
 # kvcm_py_client. Tests import this module before anything under vllm/.
 py_library(
