@@ -114,7 +114,7 @@ struct MetaRocksBackend::Impl {
     struct State {
         mutable std::mutex mutex;
         std::condition_variable changed;
-        std::unique_ptr<rocksdb::DB> database;
+        std::shared_ptr<rocksdb::DB> database;
         std::deque<std::shared_ptr<Job>> queue;
         std::thread writer;
         uint64_t accepted = 0, durable = 0, queued_bytes = 0;
@@ -217,6 +217,9 @@ struct MetaRocksBackend::Impl {
         Reservation(std::shared_ptr<State> state, std::shared_ptr<Job> job)
             : state_(std::move(state)), job_(std::move(job)) {}
         ~Reservation() override {
+            if (state_->pid != getpid()) {
+                return;
+            }
             std::lock_guard<std::mutex> lock(state_->mutex);
             if (!job_->published) {
                 job_->cancelled = true;
@@ -225,6 +228,10 @@ struct MetaRocksBackend::Impl {
             }
         }
         std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
+            if (state_->pid != getpid()) {
+                std::fill(job_->results.begin(), job_->results.end(), EC_ERROR);
+                return std::move(job_->results);
+            }
             std::unique_lock<std::mutex> lock(state_->mutex);
             if (job_->published) {
                 std::fill(job_->results.begin(), job_->results.end(), EC_ERROR);
@@ -267,9 +274,17 @@ struct MetaRocksBackend::Impl {
     bool initialized = false;
     ErrorCode Read(std::string_view key, FieldMap &fields) {
         fields.clear();
+        std::shared_ptr<rocksdb::DB> database;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            const auto health = state->Health();
+            if (health != EC_OK) {
+                return health;
+            }
+            database = state->database;
+        }
         std::string encoded;
-        const auto status =
-            state->database->Get(rocksdb::ReadOptions{}, rocksdb::Slice(key.data(), key.size()), &encoded);
+        const auto status = database->Get(rocksdb::ReadOptions{}, rocksdb::Slice(key.data(), key.size()), &encoded);
         if (!status.ok()) {
             return StatusCode(status);
         }
@@ -294,10 +309,16 @@ MetaRocksBackend::~MetaRocksBackend() {
 }
 std::string MetaRocksBackend::GetStorageType() noexcept { return "rocksdb"; }
 ErrorCode MetaRocksBackend::GetHealth() const noexcept {
+    if (impl_->state->pid != getpid()) {
+        return EC_ERROR;
+    }
     std::lock_guard<std::mutex> lock(impl_->state->mutex);
     return impl_->state->Health();
 }
 size_t MetaRocksBackend::GetMemUsage() const noexcept {
+    if (impl_->state->pid != getpid()) {
+        return 0;
+    }
     std::lock_guard<std::mutex> lock(impl_->state->mutex);
     uint64_t bytes = impl_->state->queued_bytes;
     if (impl_->state->database) {
@@ -402,6 +423,10 @@ ErrorCode MetaRocksBackend::Open() noexcept {
             if (status.ok()) {
                 status = database->Get(rocksdb::ReadOptions{}, "S", &sequence);
             }
+            if (status.IsNotFound()) {
+                state.database.reset();
+                return EC_CORRUPTION;
+            }
         }
         if (!status.ok()) {
             state.database.reset();
@@ -468,7 +493,7 @@ ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
                                          const LocationIdsPerKey *ids,
                                          std::unique_ptr<MetaWriteReservation> *out) noexcept {
     try {
-        if (!out) {
+        if (!out || impl_->state->pid != getpid()) {
             return EC_BADARGS;
         }
         out->reset();
@@ -835,7 +860,16 @@ ErrorCode MetaRocksBackend::ListKeys(
         if (!SyncAll()) {
             return GetHealth() == EC_OK ? EC_TIMEOUT : GetHealth();
         }
-        std::unique_ptr<rocksdb::Iterator> iterator(impl_->state->database->NewIterator(rocksdb::ReadOptions{}));
+        std::shared_ptr<rocksdb::DB> database;
+        {
+            std::lock_guard<std::mutex> lock(impl_->state->mutex);
+            const auto health = impl_->state->Health();
+            if (health != EC_OK) {
+                return health;
+            }
+            database = impl_->state->database;
+        }
+        std::unique_ptr<rocksdb::Iterator> iterator(database->NewIterator(rocksdb::ReadOptions{}));
         iterator->Seek(start.empty() ? rocksdb::Slice("K") : rocksdb::Slice(start));
         if (!start.empty() && iterator->Valid() && iterator->key().ToStringView() == start) {
             iterator->Next();
