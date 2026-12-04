@@ -30,17 +30,18 @@ This restructure flattens the Master components directly under `src/master/` in 
 | *(none)* | `src/client/` | Reserved for the unified cache client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | Default open-source stubs aligned with the `src/` layout |
 
-### 2. Decoupled Dependency and Extension Repositories (`@tair_kvcache_deps` & `@tair_kvcache_ext`)
+### 2. Independent modules and explicit extension selection
 
-This restructure introduces two standard Bazel `local_repository` entry points in `WORKSPACE` to cleanly separate **third-party dependency sources** from **pluggable code extensions**, replacing the legacy tracked-symlink switching flow:
+`MODULE.bazel` is the independent build entry point. Public recipes remain in `open_source/deps/`, adapters and sources in `3rdparty/`,
+and existing patches in `patches/`; shared rules live under `bazel/`.
+An embedding root introduces this module and owns any dependency overrides.
 
-| Bazel Repository | Default Path | Responsibility | Why Separate / When to Override |
-| --- | --- | --- | --- |
-| `@tair_kvcache_deps` | `open_source/deps/` | **Third-party dependency declarations & mirrors**: hosts `http.bzl`, `git.bzl`, `pip.bzl`, `requirements_*.txt`, and external dependency BUILD definitions | Purely controls where external packages are fetched from; downstream or air-gapped environments can redirect via `--override_repository=tair_kvcache_deps=...` or `TAIR_KVCACHE_OVERLAY_ROOT` in `../.internal_bazelrc` without creating symlinks in this tree |
-| `@tair_kvcache_ext` | `open_source/` | **Pluggable source extensions & runtime wiring**: hosts `workspace.bzl`, `runtime_deps.bzl`, and default open-source stubs under `open_source/src/` (storage backends, service discovery, monitoring hooks, and client SDK hooks) | Controls compile-time business extensions; an enclosing superproject can inject custom backends, discovery plugins, or exporters cleanly via `.bazelrc` (`try-import %workspace%/../.internal_bazelrc`) and `TAIR_KVCACHE_OVERLAY_ROOT` (or `--override_repository=tair_kvcache_ext=...`) without modifying tracked files |
-
-- **Pluggable monitoring**: open-source builds keep core metrics interfaces, Prometheus exporter, and extension hooks, removing tight coupling to proprietary monitoring backends.
-- **Self-contained open-source defaults**: `.bazelversion`, `.bazeliskrc`, and public archive URLs work out of the box with no extra setup.
+The public build defines each extension interface, a default implementation and
+a configurable label flag. The embedding root selects its implementation;
+public build files never load the consumer's rules or a parent configuration.
+Storage, SDK, discovery, metrics and process lifecycle hooks use this boundary.
+See [Build dependencies](build_dependencies.md) and
+[Process extensions](process_extensions.md) for configuration examples.
 
 ### 3. CI and Documentation Alignment
 
@@ -54,7 +55,7 @@ This restructure introduces two standard Bazel `local_repository` entry points i
 ### 1. What Stays Compatible
 
 - **Service APIs & protocols**: MetaService, AdminService, and DebugService RPC/HTTP contracts (`kv_cache_manager.proto.*`) and configuration semantics are unchanged.
-- **C++ namespaces**: `namespace tair_kvcache` is the target unified namespace (adopted directly by new components under `src/common/`, `src/server/`, and `src/client/`; existing Master code temporarily stays in `namespace kv_cache_manager` during this restructure and will be migrated to `namespace tair_kvcache` in a dedicated follow-up).
+- **C++ namespaces**: existing sources and public APIs retain `kv_cache_manager`. Any product naming facade belongs to the embedding repository.
 - **C++ Client RPM & Python wheels**:
   - `kv-cache-manager-client` RPM continues to install public headers under `include/kv_cache_manager/*.h`;
   - `kvcm_vllm_connector`, `kvcm_sglang_connector`, `tair-kvcache-manager-client`, and `kvcm_py_client` wheels retain their existing `import kv_cache_manager.*` package names and public APIs.

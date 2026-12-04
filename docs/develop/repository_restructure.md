@@ -30,17 +30,15 @@
 | （无） | `src/client/` | 预留给后续开源的统一缓存 Client |
 | `open_source/kv_cache_manager/` | `open_source/src/{master,common,client}/` | 默认依赖与外部扩展桩实现同步对齐 `src/` 分层 |
 
-### 2. 构建与扩展机制解耦（`@tair_kvcache_deps` 与 `@tair_kvcache_ext`）
+### 2. 独立模块与显式扩展选择
 
-本次重构引入了两个标准 Bazel 本地外部仓库（在 `WORKSPACE` 中通过 `local_repository` 声明），分别负责**第三方依赖源**与**可插拔扩展实现**，替代旧的仓内目录软链切换机制：
+`MODULE.bazel` 是独立构建入口。公共配方保留在 `open_source/deps/`，适配/源码在 `3rdparty/`，现有补丁在 `patches/`；共享规则在 `bazel/`。使用方在自己的根模块引入
+本仓，并负责整体构建中的依赖覆盖。
 
-| Bazel 仓库名 | 默认指向路径 | 具体职责 | 为什么单独拆分 / 何时覆写 |
-| --- | --- | --- | --- |
-| `@tair_kvcache_deps` | `open_source/deps/` | **第三方依赖清单与下载源**：集中管理 `http.bzl`、`git.bzl`、`pip.bzl`、`requirements_*.txt` 及依赖构建规则 | 仅涉及第三方包镜像与版本锁定；如果下游/离线环境只需替换下载镜像，可通过 `--override_repository=tair_kvcache_deps=...` 或父仓 `.internal_bazelrc` 设置 `TAIR_KVCACHE_OVERLAY_ROOT` 覆写，无需在开源仓内建立软链 |
-| `@tair_kvcache_ext` | `open_source/` | **可插拔源码扩展与运行期装配**：包含 `workspace.bzl`、`runtime_deps.bzl`，以及开源主线预留扩展点的默认桩实现（位于 `open_source/src/`，涵盖存储后端、服务发现、监控扩展与客户端 SDK 接口） | 涉及编译期注入的业务扩展实现；下游作为父仓引入本仓时，`.bazelrc` 自动 `try-import %workspace%/../.internal_bazelrc` 并通过 `TAIR_KVCACHE_OVERLAY_ROOT`（或 `--override_repository=tair_kvcache_ext=...`）无侵入替换，不修改仓库内受控文件 |
-
-- **监控与扩展解耦**：开源仓库保留通用监控抽象、Prometheus exporter 及标准扩展注册接口，移除与特定专有监控后端的强耦合。
-- **独立纯开源配置**：默认直接以仓库内的 `.bazelversion`、`.bazeliskrc` 和公开下载源开箱编译，无需任何外部环境变量或覆写配置。
+公共构建定义扩展接口、默认实现和可配置 label flag；使用方从自己的根
+构建选择实现。公共构建不加载使用方规则或父目录配置。存储、SDK、服务
+发现、监控和进程生命周期扩展均遵循此边界。配置方式见
+[构建与依赖](build_dependencies.md)和[进程扩展](process_extensions.md)。
 
 ### 3. CI 与仓库元数据同步
 
@@ -54,7 +52,7 @@
 ### 1. 保持兼容（无需改动外部调用方）
 
 - **对外服务协议与 API**：gRPC / HTTP 的 MetaService、AdminService、DebugService 协议（`kv_cache_manager.proto.*`）及配置语义未作破坏性变更。
-- **C++ 命名空间**：目标统一命名空间为 `namespace tair_kvcache`（后续新增到 `src/common/`、`src/server/`、`src/client/` 的组件将直接使用，Master 既有代码本次暂沿用 `namespace kv_cache_manager`，后续再统一迁至 `namespace tair_kvcache`）。
+- **C++ 命名空间**：既有代码和公开 API 保持 `kv_cache_manager`；使用方在自己的仓库包装产品命名，本仓不因此进行 namespace 或 ABI 迁移。
 - **C++ Client RPM 与 Python Wheel**：
   - `kv-cache-manager-client` RPM 仍安装头文件至 `include/kv_cache_manager/*.h`；
   - `kvcm_vllm_connector`、`kvcm_sglang_connector`、`tair-kvcache-manager-client`、`kvcm_py_client` 四个 Python Wheel 的包名与 `import kv_cache_manager.*` 接口均保持 100% 不变。

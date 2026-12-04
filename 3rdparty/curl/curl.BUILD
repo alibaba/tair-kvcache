@@ -5,8 +5,14 @@ licenses(["notice"])  # MIT/X derivative license
 
 exports_files(["COPYING"])
 
+# Keep curl's internal include directory out of its public compilation context.
+cc_library(
+    name = "internal_headers",
+    hdrs = glob(["lib/**/*.h"]),
+    includes = ["lib"],
+)
+
 CURL_WIN_COPTS = [
-    "/Iexternal/curl/lib",
     "/DBUILDING_LIBCURL",
     "/DHAVE_CONFIG_H",
     "/DCURL_DISABLE_FTP",
@@ -248,7 +254,6 @@ cc_library(
         "include/curl/typecheck-gcc.h",
     ],
     copts = [
-            "-Iexternal/curl/lib",
             "-D_GNU_SOURCE",
             "-DBUILDING_LIBCURL",
             "-DHAVE_CONFIG_H",
@@ -263,18 +268,18 @@ cc_library(
     ],
     defines = ["CURL_STATICLIB"],
     includes = ["include"],
+    implementation_deps = [":internal_headers"],
     linkopts = [
         "-lrt",
     ],
     visibility = ["//visibility:public"],
     deps = [
         "@zlib_archive//:zlib",
-        "//external:libssl",
+        "@boringssl//:ssl",
     ],
 )
 
 CURL_BIN_WIN_COPTS = [
-    "/Iexternal/curl/lib",
     "/DHAVE_CONFIG_H",
     "/DCURL_DISABLE_LIBCURL_OPTION",
 ]
@@ -368,13 +373,12 @@ cc_binary(
         "src/tool_xattr.h",
     ],
     copts = [
-            "-Iexternal/curl/lib",
             "-D_GNU_SOURCE",
             "-DHAVE_CONFIG_H",
             "-DCURL_DISABLE_LIBCURL_OPTION",
             "-Wno-string-plus-int",
     ],
-    deps = [":curl"],
+    deps = [":curl", ":internal_headers"],
 )
 
 genrule(

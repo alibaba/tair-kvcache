@@ -1,5 +1,11 @@
 load("//bazel:bundle.bzl", "bundle_files")
 
+label_flag(
+    name = "embedding_workspace",
+    build_setting_default = "//:MODULE.bazel",
+    visibility = ["//visibility:public"],
+)
+
 genrule(
     name = "git_commit_version",
     srcs = [],
@@ -13,9 +19,10 @@ genrule(
     srcs = [
         ":git_log.py",
         ":git_commit_version",
+        ":embedding_workspace",
     ],
     outs = ["git_commit_log"],
-    cmd = "python3 $(location git_log.py) --status $(location :git_commit_version) -o $(OUTS)",
+    cmd = "python3 $(location git_log.py) --status $(location :git_commit_version) --host-workspace-file $(location :embedding_workspace) -o $(OUTS)",
 )
 
 bundle_files(

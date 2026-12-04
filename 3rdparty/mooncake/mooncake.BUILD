@@ -196,7 +196,7 @@ cc_library(
         "@jsoncpp_git//:jsoncpp",
         "@yalantinglibs//:ylt",
         "@glog//:glog",
-        "@//3rdparty/libnuma",
+        "@kv_cache_manager//3rdparty/libnuma",
     ] + select({
         ":enable_cuda": ["@local_config_cuda//cuda:cuda"],
         "//conditions:default": [],

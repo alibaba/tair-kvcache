@@ -1,15 +1,7 @@
-load("@rules_python//python:pip.bzl", "pip_parse")
+"""Arguments for the requirements update command; modules own pip repositories."""
 
 PIP_EXTRA_ARGS = [
     "--cache-dir=~/.cache/pip",
     "--index-url=https://mirrors.aliyun.com/pypi/simple/",
     "--verbose",
 ]
-
-def pip_deps():
-    pip_parse(
-        name = "pip_cpu",
-        requirements_lock = "@tair_kvcache_deps//:requirements_lock_cpu.txt",
-        extra_pip_args = PIP_EXTRA_ARGS,
-        timeout = 3600,
-    )

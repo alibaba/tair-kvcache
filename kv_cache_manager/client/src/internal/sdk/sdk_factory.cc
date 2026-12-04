@@ -7,9 +7,7 @@
 #ifdef ENABLE_MOONCAKE
 #include "kv_cache_manager/client/src/internal/sdk/mooncake_sdk.h"
 #endif
-#ifdef ENABLE_TAIR_MEMPOOL
-#include "src/client/internal_sdk/src/internal/sdk/tair_mempool_sdk.h"
-#endif
+#include "kv_cache_manager/client/src/internal/sdk/sdk_extension.h"
 #include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
@@ -59,17 +57,11 @@ std::shared_ptr<SdkInterface> SdkFactory::CreateSdkInstance(const DataStorageTyp
         sdk = std::make_shared<MooncakeSdk>();
         break;
 #endif
-#ifdef ENABLE_TAIR_MEMPOOL
-    case DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL:
-    case DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD:
-        sdk = std::make_shared<TairMempoolSdk>();
-        break;
-#endif
     case DataStorageType::DATA_STORAGE_TYPE_NFS:
         sdk = std::make_shared<LocalFileSdk>();
         break;
     default:
-        return nullptr;
+        return CreateSdkExtension(type);
     }
     return sdk;
 }

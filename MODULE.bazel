@@ -1,0 +1,103 @@
+module(name = "kv_cache_manager", version = "0.0.0")
+
+# Build rules resolve as modules; product C++ sources keep their pinned recipes.
+bazel_dep(name = "bazel_skylib", version = "1.6.1")
+bazel_dep(name = "rules_cc", version = "0.0.9")
+bazel_dep(name = "rules_python", version = "0.34.0")
+single_version_override(
+    module_name = "rules_python",
+    version = "0.34.0",
+    patches = ["//patches/rules_python:0001-xx.patch"],
+    patch_strip = 0,
+)
+bazel_dep(name = "rules_proto", version = "6.0.2")
+bazel_dep(name = "platforms", version = "0.0.10")
+
+deps = use_extension("//bazel:dependencies.bzl", "dependencies")
+use_repo(
+    deps,
+    "boost",
+    "boringssl",
+    "com_github_gflags_gflags",
+    "com_github_jupp0r_prometheus_cpp",
+    "com_github_nanopb_nanopb",
+    "com_google_absl",
+    "com_google_googletest",
+    "com_google_protobuf",
+    "cpp_stub",
+    "curl",
+    "glog",
+    "grpc",
+    "havenask",
+    "hedron_compile_commands",
+    "hf3fs_rpm_aarch64",
+    "hf3fs_rpm_x86_64",
+    "hiredis",
+    "httplib",
+    "io_bazel_rules_closure",
+    "jsoncpp_git",
+    "mooncake",
+    "msgpack_cxx",
+    "numactl-devel_rpm_aarch64",
+    "numactl-devel_rpm_x86_64",
+    "numactl-libs_rpm_aarch64",
+    "numactl-libs_rpm_x86_64",
+    "pybind11",
+    "pybind11_bazel",
+    "rapidjson",
+    "rules_cuda",
+    "rules_pkg",
+    "six_archive",
+    "xxhash",
+    "yalantinglibs",
+    "yaml-cpp",
+    "zlib_archive",
+    "zstd_lib",
+)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(python_version = "3.10", is_default = True, ignore_root_user_error = True)
+python.toolchain(python_version = "3.11", ignore_root_user_error = True)
+python.toolchain(python_version = "3.12", ignore_root_user_error = True)
+use_repo(python, "pythons_hub")
+register_toolchains("@pythons_hub//:all")
+
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip.parse(
+    hub_name = "pip_cpu",
+    python_version = "3.10",
+    requirements_lock = "//open_source/deps:requirements_lock_cpu.txt",
+    extra_pip_args = ["--index-url=https://mirrors.aliyun.com/pypi/simple/"],
+)
+pip.parse(
+    hub_name = "pip_cpu",
+    python_version = "3.11",
+    requirements_lock = "//open_source/deps:requirements_lock_cpu.txt",
+    extra_pip_args = ["--index-url=https://mirrors.aliyun.com/pypi/simple/"],
+)
+pip.parse(
+    hub_name = "pip_cpu",
+    python_version = "3.12",
+    requirements_lock = "//open_source/deps:requirements_lock_cpu.txt",
+    extra_pip_args = ["--index-url=https://mirrors.aliyun.com/pypi/simple/"],
+)
+use_repo(pip, "pip_cpu")
+
+toolchains = use_extension("//bazel:bzlmod_toolchains.bzl", "toolchains")
+use_repo(
+    toolchains,
+    "local_config_cuda",
+    "local_config_musa",
+    "local_config_python",
+    "local_cuda",
+    "python_abi",
+    "python_platform",
+    "rules_pkg_rpmbuild",
+)
+register_toolchains(
+    "@rules_pkg_rpmbuild//:rpmbuild_auto_toolchain",
+    "@rules_pkg//toolchains:rpmbuild_missing_toolchain",
+    "@local_cuda//toolchain:nvcc-local-toolchain",
+    "@local_cuda//toolchain/clang:clang-local-toolchain",
+    "@local_cuda//toolchain/disabled:disabled-local-toolchain",
+)

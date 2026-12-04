@@ -1,5 +1,5 @@
 exports_files(
-    ["LICENSE"],
+    ["LICENSE", "MODULE.bazel"],
     visibility = ["//visibility:public"],
 )
 
