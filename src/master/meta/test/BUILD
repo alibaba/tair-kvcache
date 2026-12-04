@@ -311,3 +311,17 @@ cc_test(
         "@rocksdb",
     ],
 )
+
+cc_test(
+    name = "meta_indexer_rocks_recovery_test",
+    srcs = ["meta_indexer_rocks_recovery_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_local_backend",
+    ],
+)
