@@ -203,7 +203,6 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//src/master/meta/simple:simple_kv_cache_backend",
         ":meta_storage_backend_testlib",
         "//src/master/common:unittest",
         "//src/master/meta:cache_location",
@@ -214,6 +213,7 @@ cc_test(
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",
+        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -286,5 +286,28 @@ cc_test(
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",
+    ],
+)
+
+cc_test(
+    name = "meta_rocks_codec_test",
+    srcs = ["meta_rocks_codec_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:meta_rocks_codec",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "meta_rocks_backend_test",
+    srcs = ["meta_rocks_backend_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:utils",
+        "@rocksdb",
     ],
 )
