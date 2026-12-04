@@ -32,11 +32,11 @@
 
 ### 2. 独立构建与显式扩展选择
 
-`WORKSPACE` 是独立构建入口，Bazel 保持 6.4.0。公共配方保留在 `open_source/deps/`，适配/源码在 `3rdparty/`，现有补丁在 `patches/`；共享规则在 `bazel/`。使用方用自己的 WORKSPACE 注册固定的公共仓，声明依赖并选择扩展实现；公开构建不读取使用方的目录或配置。详见[构建与依赖](build_dependencies.md)。
+`WORKSPACE` 是独立构建入口，Bazel 保持 6.4.0。公共配方保留在 `open_source/deps/`，适配/源码在 `3rdparty/`，现有补丁在 `patches/`；共享规则在 `bazel/`。直接构建和使用本项目时，使用仓库自带的默认实现即可，无需另建装配工程。
 
-公共构建定义扩展接口、默认实现和可配置 label flag；使用方从自己的根
-构建选择实现。公共构建不加载使用方规则或父目录配置。存储、SDK、服务
-发现、监控和进程生命周期扩展均遵循此边界。配置方式见
+只有需要定制或扩展功能时，才在独立的扩展工程中用 WORKSPACE 引入固定版本的本仓代码，声明额外依赖，并通过 label flag 选择扩展实现。本仓提供接口和默认实现，不读取扩展工程的目录、规则或父目录配置。
+
+存储、SDK、服务发现、监控和进程生命周期扩展均遵循此边界。配置方式见
 [构建与依赖](build_dependencies.md)和[进程扩展](process_extensions.md)。
 
 ### 3. CI 与仓库元数据同步
@@ -51,7 +51,7 @@
 ### 1. 保持兼容（无需改动外部调用方）
 
 - **对外服务协议与 API**：gRPC / HTTP 的 MetaService、AdminService、DebugService 协议（`kv_cache_manager.proto.*`）及配置语义未作破坏性变更。
-- **C++ 命名空间**：既有代码和公开 API 保持 `kv_cache_manager`；使用方在自己的仓库包装产品命名，本仓不因此进行 namespace 或 ABI 迁移。
+- **C++ 命名空间**：既有代码和公开 API 保持 `kv_cache_manager`；若定制产品需要不同的 API 命名，可在扩展工程中包装，本仓不因此进行 namespace 或 ABI 迁移。
 - **C++ Client RPM 与 Python Wheel**：
   - `kv-cache-manager-client` RPM 仍安装头文件至 `include/kv_cache_manager/*.h`；
   - `kvcm_vllm_connector`、`kvcm_sglang_connector`、`tair-kvcache-manager-client`、`kvcm_py_client` 四个 Python Wheel 的包名与 `import kv_cache_manager.*` 接口均保持 100% 不变。

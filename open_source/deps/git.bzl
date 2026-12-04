@@ -220,9 +220,13 @@ def zlib_archive_repository(**overrides):
     http_archive(**attrs)
 
 def vendored_dependencies():
-    vendored_repository(name = "com_google_protobuf", root = Label("//:WORKSPACE"), path = "3rdparty/protobuf")
-    vendored_repository(name = "httplib", root = Label("//:WORKSPACE"), path = "3rdparty/httplib")
-    vendored_repository(name = "cpp_stub", root = Label("//:WORKSPACE"), path = "3rdparty/cpp_stub")
+    for name, path in {
+        "com_google_protobuf": "3rdparty/protobuf",
+        "httplib": "3rdparty/httplib",
+        "cpp_stub": "3rdparty/cpp_stub",
+    }.items():
+        if not native.existing_rule(name):
+            vendored_repository(name = name, root = Label("//:WORKSPACE"), path = path)
 
 def git_deps():
     com_google_absl_repository()

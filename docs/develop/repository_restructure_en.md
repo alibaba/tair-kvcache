@@ -32,11 +32,10 @@ This restructure flattens the Master components directly under `src/master/` in 
 
 ### 2. Independent builds and explicit extension selection
 
-`WORKSPACE` is the independent build entry point, using Bazel 6.4.0. Public recipes remain in `open_source/deps/`, adapters and sources in `3rdparty/`, existing patches in `patches/`, and shared macros in `bazel/`. Consumers register the pinned public repository, declare dependencies and select extensions in their own WORKSPACE. The public build does not inspect consumer paths or configuration. See [Build dependencies](build_dependencies.md).
+`WORKSPACE` is the independent build entry point, using Bazel 6.4.0. Public recipes remain in `open_source/deps/`, adapters and sources in `3rdparty/`, existing patches in `patches/`, and shared macros in `bazel/`. Building and using this project directly requires only the included defaults; no separate assembly project is needed.
 
-The public build defines each extension interface, a default implementation and
-a configurable label flag. The embedding root selects its implementation;
-public build files never load the consumer's rules or a parent configuration.
+For custom features or extensions, a separate extension project can register a pinned checkout in its own WORKSPACE, declare additional dependencies and select implementations through label flags. This repository supplies the interfaces and defaults without reading the extension project's directories, rules or parent configuration.
+
 Storage, SDK, discovery, metrics and process lifecycle hooks use this boundary.
 See [Build dependencies](build_dependencies.md) and
 [Process extensions](process_extensions.md) for configuration examples.
@@ -53,7 +52,7 @@ See [Build dependencies](build_dependencies.md) and
 ### 1. What Stays Compatible
 
 - **Service APIs & protocols**: MetaService, AdminService, and DebugService RPC/HTTP contracts (`kv_cache_manager.proto.*`) and configuration semantics are unchanged.
-- **C++ namespaces**: existing sources and public APIs retain `kv_cache_manager`. Any product naming facade belongs to the embedding repository.
+- **C++ namespaces**: existing sources and public APIs retain `kv_cache_manager`. A custom product that needs different API names can provide a facade in its extension project.
 - **C++ Client RPM & Python wheels**:
   - `kv-cache-manager-client` RPM continues to install public headers under `include/kv_cache_manager/*.h`;
   - `kvcm_vllm_connector`, `kvcm_sglang_connector`, `tair-kvcache-manager-client`, and `kvcm_py_client` wheels retain their existing `import kv_cache_manager.*` package names and public APIs.

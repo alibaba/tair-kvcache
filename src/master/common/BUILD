@@ -367,7 +367,7 @@ cc_library(
 cc_library(
     name = "no_service_discovery_extension",
     srcs = ["service_discovery_extension.cc"],
-    deps = [":service_discovery_extension_api", ":service_discovery"],
+    deps = [":logger", ":service_discovery_extension_api", ":service_discovery", ":service_discovery_url"],
 )
 
 label_flag(

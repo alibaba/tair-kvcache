@@ -1,1 +1,1 @@
-exports_files(["repositories.bzl", "platforms-and-string-view.patch"])
+exports_files(["platforms-and-string-view.patch"])
