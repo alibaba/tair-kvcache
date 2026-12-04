@@ -14,14 +14,14 @@
 在项目主目录下构建 connector wheel：
 
 ```bash
-bazel build //src/master/kv_cache_manager/py_connector/sglang:kvcm_sglang_connector_wheel
+bazel build //kv_cache_manager/py_connector/sglang:kvcm_sglang_connector_wheel
 ```
 
-构建产物在 `bazel-bin/src/master/kv_cache_manager/py_connector/sglang/` 下。安装到 sglang venv 中：
+构建产物在 `bazel-bin/kv_cache_manager/py_connector/sglang/` 下。安装到 sglang venv 中：
 
 ```bash
 <sglang-venv>/bin/pip install --force-reinstall --no-deps \
-    bazel-bin/src/master/kv_cache_manager/py_connector/sglang/kvcm_sglang_connector-*.whl
+    bazel-bin/kv_cache_manager/py_connector/sglang/kvcm_sglang_connector-*.whl
 ```
 
 > **注意**：如果 bazel build 因网络问题失败（如无法拉取 rules_python），
@@ -52,7 +52,7 @@ EOF
 启动 manager（默认监听 6382 端口）：
 
 ```bash
-bazel-bin/src/master/kv_cache_manager/manager/kv_cache_manager_bin \
+bazel-bin/kv_cache_manager/manager/kv_cache_manager_bin \
     --startup_config_file=/tmp/kvcm_debug/startup_config.json
 ```
 

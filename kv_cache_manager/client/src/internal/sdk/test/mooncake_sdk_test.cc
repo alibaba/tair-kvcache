@@ -2,7 +2,7 @@
 
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/mooncake_sdk.h"
-#include "src/master/common/unittest.h"
+#include "kv_cache_manager/common/unittest.h"
 #ifdef USING_CUDA
 #include <cuda_runtime.h>
 #endif

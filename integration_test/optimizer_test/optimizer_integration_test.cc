@@ -7,10 +7,10 @@
 #include <tuple>
 #include <unistd.h>
 
-#include "src/master/common/unittest.h"
-#include "src/master/optimizer/service/online_optimizer_server.h"
-#include "src/master/protocol/protobuf/optimizer_service.grpc.pb.h"
-#include "src/master/protocol/protobuf/optimizer_service.pb.h"
+#include "kv_cache_manager/common/unittest.h"
+#include "kv_cache_manager/optimizer/service/online_optimizer_server.h"
+#include "kv_cache_manager/protocol/protobuf/optimizer_service.grpc.pb.h"
+#include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
 
 namespace kv_cache_manager {
 

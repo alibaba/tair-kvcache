@@ -483,7 +483,7 @@ V1 只保留能回答“是否在扫描、发现了什么、删除是否卡住�
 
 GC 将 `MightExist` 已确认缺失的 URI 传给 Executor，由对应 Backend 的 `ShouldSkipConfirmedMissingBackendDelete()` 决定是否跳过后端删除。TairMempool（`pace` / `pace_ssd`）默认仍发送 Backend Delete，以便经 Free 清理共享 KVCS 残留；仅当对应 Storage 的 `skip_confirmed_missing_backend_delete=true` 时跳过这些 URI。其他后端保留跳过行为，`metadata_only` 始终只删元数据。Location 的条件删除、并发保护和用量扣减不变。`Delete` 返回 `EC_NOENT` 也视为幂等成功。真实存储删除失败由 Executor 按 URI 记录 WARN，包含 instance、storage、URI 和错误码。`PlanExecuteResult.error_logged` 仅在结果中的所有失败已有诊断时置为 true，GC 始终记录结果指标，但只对尚未记录的错误输出 action WARN；准入失败、worker 异常和 EventReport metadata 清理异常因此仍可见。扫描错误日志另带 cursor 和 error stage。
 
-上述固定指标和带 `reason/status/stage` 标签的指标族同时进入本地 registry、Prometheus。
+上述固定指标和带 `reason/status/stage` 标签的指标族同时进入本地 registry、Prometheus 和 KMonitor；KMonitor 周期上报直接遍历 registry 中已 touched 的 series，避免另维护一份易遗漏的标签枚举。
 
 ## 8. 测试方案
 
@@ -558,6 +558,7 @@ NFS 只用于验证物理删除控制链路；Dummy 持久化文件用于构造�
 | `kv_cache_manager/manager/cache_manager.h/.cc` | 注入 Registry、MetaIndexer、DataStorage、Executor 等依赖，并管理 leader 启停和析构 |
 | `kv_cache_manager/meta/meta_indexer.h/.cc` | no-touch maintenance scan，以及沿用普通 mutation fence 的 no-touch expected-value RMW 入口 |
 | `kv_cache_manager/meta/meta_storage_backend*.h/.cc` | dual-backend cache-first maintenance scan、no-touch Location 读取/删除和 recovery fail-closed |
+| `kv_cache_manager/metrics/kmonitor_metrics_reporter.cc` | 注册并周期上报 GC 固定指标及带标签指标族 |
 | `kv_cache_manager/service/server_config.h/.cc` | GC 配置解析和校验 |
 | `kv_cache_manager/service/server.cc` | leader recovery/demotion 接线 |
 | `package/etc/default_server_config.conf`、`docs/configuration.md`、相关 BUILD | 配置、文档和构建目标 |

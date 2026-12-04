@@ -6,7 +6,7 @@ py_library(
         "debug_interface_cases.py",
     ],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["../testlib"],
     deps = [
@@ -32,8 +32,8 @@ py_test(
     tags = ["no-remote-exec"],
     deps = [
         "//integration_test/testlib:test_base",
-        "//src/master/protocol/protobuf:debug_service_py_proto",
-        "//src/master/protocol/protobuf:meta_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:debug_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:meta_service_py_proto",
         "@pip_cpu//grpcio",
         "@pip_cpu//protobuf",
     ],

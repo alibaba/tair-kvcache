@@ -16,7 +16,7 @@ sudo docker run -d -it \
     -v /mnt/vdb1:/data-mnt \
     --name kvcm-251109 \
     --entrypoint /bin/bash \
-    "${KVCM_DEV_IMAGE:?Set KVCM_DEV_IMAGE to your development image}"e
+    hub.docker.alibaba-inc.com/isearch/kv_cache_manager_prod:2025_11_09_21_00_e42bd6e
 
 apt install libaio-dev
 pip install kvcm_py_client-0.0.1-cp312-cp312-manylinux_2_35_x86_64.whl

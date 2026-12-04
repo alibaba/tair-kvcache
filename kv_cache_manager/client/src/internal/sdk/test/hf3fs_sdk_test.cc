@@ -10,7 +10,7 @@
 #include "kv_cache_manager/client/src/internal/sdk/hf3fs_mempool.h"
 #include "kv_cache_manager/client/src/internal/sdk/hf3fs_sdk.h"
 #include "kv_cache_manager/client/src/internal/sdk/test/mock/mock_hf3fs_usrbio_api.h"
-#include "src/master/common/unittest.h"
+#include "kv_cache_manager/common/unittest.h"
 
 using namespace ::testing;
 using namespace kv_cache_manager;

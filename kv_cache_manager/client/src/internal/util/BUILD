@@ -7,6 +7,6 @@ cc_library(
         "debug_string_util.h"
     ],
     deps = [
-        "//src/master/common",
+        "//kv_cache_manager/common",
     ],
 )

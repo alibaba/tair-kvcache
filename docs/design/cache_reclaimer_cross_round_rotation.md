@@ -166,7 +166,7 @@ std::map<std::string, FairRotationState> fair_rotation_by_group_;
 
 保留现有 `fair_plan_count`、计划 / 采样 / 提交 Instance 数、计划截断及无进展退避指标。截断仍是正常的过度逐出保护，不能把“截断指标不再增长”作为本改造的验收标准。
 
-新增两个低基数 counter，通过现有 metrics registry上报，不增加按 `instance_id` 展开的指标：
+新增两个低基数 counter，通过现有 metrics registry 和 KMonitor 链路上报，不增加按 `instance_id` 展开的指标：
 
 | 指标 | 含义 |
 |---|---|
@@ -203,6 +203,6 @@ DEBUG 日志记录 Group、本轮原始最大权重项、实际起始 ID、已�
 
 - `CacheReclaimer::PrepareFairExecutionOrder` / `TryReclaimOnGroupFair`：计划同步、按队列取项、尝试后推进；不修改整数分配实现。
 - `CacheReclaimer::PruneFairRotationStates` / `ReclaimCron` / `Stop`：Group 状态回收和线程归属。
-- `CacheReclaimer`：轮转指标注册、采集和上报。
+- `CacheReclaimer` 与 `kmonitor_metrics_reporter.cc`：轮转指标注册、采集和上报。
 - `cache_reclaimer_test.cc`：跨轮顺序、预算更新、失败让位、成员同步和生命周期回归代码，已通过。
 - 当前预算分配文档已同步执行顺序和提前停止行为；Group LRU 通过独立路径实现，两种策略可按配置切换。

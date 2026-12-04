@@ -5,6 +5,7 @@
 | 状态 | V1 已实现，包含 `CacheMetaDelRequest` 异步接口；未来扩展未纳入 |
 | 更新时间 | 2026-11-26 |
 | 涉及模块 | `manager`、`meta`、`metrics`、`service` |
+| 关联需求 | [CacheReclaimer 过度逐出优化](https://project.aone.alibaba-inc.com/v2/project/2137612/req/74289896)、[Reclaimer 删除请求提交异步化改造](https://project.aone.alibaba-inc.com/v2/project/2137612/req/80484236) |
 | 历史参考 | [PR #161](https://github.com/alibaba/tair-kvcache/pull/161) |
 
 本文档描述当前 V1 的行为契约和设计边界。历史实现与 PR 仅作为背景，实际行为以本文档及主干代码为准。
@@ -345,7 +346,7 @@ V1 提供以下指标：
 | executor waiting/executing task count | Executor 排队和执行状态 |
 
 日志和事件至少携带 trace id、instance id、Instance Group、block/location 数量和 bytes。Group/Type
-明细通过 metrics tags 保留。
+明细通过 metrics tags 保留，Kmonitor reporter 同时上报进程级聚合值。
 
 ## 8. 测试方案
 
@@ -408,6 +409,7 @@ V1 提供以下指标：
 | `manager/cache_manager.h/.cc` | 将异步删除配置装配到 Reclaimer |
 | `service/server_config.h/.cc` | 配置注册、默认值和合法性检查 |
 | `service/server.cc` | 从服务配置构造 `CacheReclaimerAsyncDeleteConfig` |
+| `metrics/kmonitor_metrics_reporter.cc` | 生命周期、credit、反压和退避指标上报 |
 
 V1 默认参数：
 

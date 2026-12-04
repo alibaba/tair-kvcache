@@ -4,7 +4,7 @@
 
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
-#include "src/master/data_storage/storage_config.h"
+#include "kv_cache_manager/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 

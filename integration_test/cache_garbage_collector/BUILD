@@ -4,7 +4,7 @@ py_test(
     name = "cache_garbage_collector_test",
     srcs = ["cache_garbage_collector_test.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     tags = ["no-remote-exec"],
     deps = [

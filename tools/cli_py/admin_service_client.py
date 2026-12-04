@@ -9,7 +9,7 @@ from typing import Any, AsyncGenerator, Optional
 import grpc
 from grpc import StatusCode
 
-from src.master.protocol.protobuf.admin_service_pb2 import (
+from kv_cache_manager.protocol.protobuf.admin_service_pb2 import (
     CommonResponse,
     Storage,
     MooncakeStorageSpec,
@@ -24,7 +24,7 @@ from src.master.protocol.protobuf.admin_service_pb2 import (
     ListInstanceGroupResponse,
 )
 
-from src.master.protocol.protobuf.admin_service_pb2_grpc import AdminServiceStub
+from kv_cache_manager.protocol.protobuf.admin_service_pb2_grpc import AdminServiceStub
 
 
 class AdminServiceClient(object):

@@ -27,7 +27,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_basic.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -44,7 +44,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_concurrent.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -61,7 +61,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_tp.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -78,7 +78,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_full_hit.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -95,7 +95,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_partial_hit.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -112,7 +112,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_load_failure.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -129,7 +129,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_multi_turn.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -146,7 +146,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_cross_request_prefix.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [
@@ -165,7 +165,7 @@ py_test(
     timeout = "eternal",
     srcs = ["test_mutation.py"],
     data = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     imports = ["."],
     tags = [

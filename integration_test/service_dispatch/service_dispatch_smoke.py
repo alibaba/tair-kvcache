@@ -20,8 +20,8 @@ import tempfile
 import time
 
 import grpc
-from src.master.protocol.protobuf import admin_service_pb2, admin_service_pb2_grpc
-from src.master.protocol.protobuf import meta_service_pb2, meta_service_pb2_grpc
+from kv_cache_manager.protocol.protobuf import admin_service_pb2, admin_service_pb2_grpc
+from kv_cache_manager.protocol.protobuf import meta_service_pb2, meta_service_pb2_grpc
 
 
 def check(condition, message):

@@ -20,7 +20,6 @@ py_package(
     ],
     packages = [
         "kv_cache_manager",
-        "tair_kvcache_plugins",
         "_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs"
         # Do not include cuda library & libnuma, use the system-installed dynamic libraries.
     ]
@@ -28,7 +27,6 @@ py_package(
 
 py_wheel(
     name = "kvcm_sglang_connector_wheel",
-    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",

@@ -274,7 +274,10 @@ For TairMempool, `healthy_status=1` means the backend is open for reads. A meta-
 
 Storage unload removes all metric series tagged with its unique name, including health, writability and capacity. Local sampling checks backend identity before publishing so unloaded backends cannot re-register old series. Unloaded backends are removed from the local registry rather than reporting artificial zero values. While a follower still has loaded backends, health and writability remain actual observations and capacity is omitted.
 
-The available metrics depend on the active reporter.
+Known KMonitor limitation: demotion, unload or same-name replacement between Local sampling and KMonitor submission may still allow the current round to push old samples, including capacity. The next Local interval refreshes collectors and capacity eligibility. Stopping pushes does not retract data already sent; downstream expiry and alert windows determine how long old values can affect alerts.
+
+The full list depends on the active `MetricsReporter` type. The
+`kmonitor` reporter populates the most complete set of metrics.
 
 The GetHostCacheState phase metrics above are nested:
 `meta_indexer.get_io_time_us` is inside `meta_searcher.indexer_get_time_us`, and
@@ -283,9 +286,18 @@ Progressive local queries pipeline backend reads with projection, so these
 intervals can overlap and must not be added together. `get_io_time_us` is a
 historical name; with `storage_type=local` it contains no Redis network operation.
 
-## QPS-style metrics
+## Mapping to KMonitor Metrics
 
-| Rate | Prometheus equivalent |
+KVCacheManager simultaneously exports metrics via KMonitor and via
+the Prometheus `/metrics` endpoint. The two pipelines write to
+different metric stores, so a few KMonitor metric names are not
+emitted by Prometheus *under the same name* — most commonly the
+`*.qps` family, which is materialized server-side by KMonitor's QPS
+reducer. Use `rate(<counter>[Xm])` in PromQL instead.
+
+### QPS-style metrics
+
+| KMonitor metric | Prometheus equivalent |
 |---|---|
 | `service.qps` | `rate(kvcm_service_query_counter[1m])` |
 | `service.error_qps` | `rate(kvcm_service_error_counter[1m])` |
@@ -293,7 +305,10 @@ historical name; with `storage_type=local` it contains no Redis network operatio
 | `data_storage.create_qps` | `rate(kvcm_data_storage_create_counter[1m])` |
 | `data_storage.create_keys_qps` | `rate(kvcm_data_storage_create_keys_counter[1m])` |
 
-The underlying counter increases monotonically. Use `rate` to query the per-second rate.
+The Prometheus side stores the underlying *counter* (monotonically
+increasing). KMonitor's `*.qps` value is computed by the agent at
+report time. Both views describe the same event stream — pick `rate`
+on the counter when querying Prometheus.
 
 Note that `data_storage.create_keys_qps` is also exported as a Prom
 gauge with the latest *batch size* (not a per-second rate). Prefer
@@ -320,7 +335,7 @@ Prometheus  --GET /metrics-->  AdminServiceHttp
 ```
 
 The endpoint is orthogonal to the `MetricsReporter` pipeline. Any
-reporter type (`local`, `logging`, `dummy`) populates
+reporter type (`kmonitor`, `local`, `logging`, `dummy`) populates
 the same `MetricsRegistry`, and the Prometheus endpoint reads from it.
 
 ### Active metadata Redis health checks

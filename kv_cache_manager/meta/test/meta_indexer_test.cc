@@ -1,0 +1,1993 @@
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "kv_cache_manager/common/request_context.h"
+#include "kv_cache_manager/common/unittest.h"
+#include "kv_cache_manager/config/instance_info.h"
+#include "kv_cache_manager/config/meta_indexer_config.h"
+#include "kv_cache_manager/meta//test/meta_indexer_test_base.h"
+#include "kv_cache_manager/meta/common.h"
+#include "kv_cache_manager/meta/meta_indexer.h"
+#include "kv_cache_manager/meta/meta_local_backend.h"
+#include "kv_cache_manager/meta/meta_storage_backend.h"
+#include "kv_cache_manager/meta/meta_storage_backend_manager.h"
+#include "kv_cache_manager/meta/query_executor.h"
+#include "kv_cache_manager/meta/storage_usage_data.h"
+#include "kv_cache_manager/meta/types.h"
+#include "kv_cache_manager/meta/utils.h"
+#include "kv_cache_manager/metrics/metrics_collector.h"
+#include "kv_cache_manager/metrics/metrics_registry.h"
+
+using namespace kv_cache_manager;
+
+namespace {
+// Helper: read the persistent backend's storage type through the new
+// MetaStorageBackendManager indirection. MetaIndexer no longer exposes a raw
+// `storage_` member - the backend lives inside `backend_manager_`.
+std::string GetPersistentStorageType(const MetaIndexer &indexer) {
+    return indexer.backend_manager_->persistent_backend_->GetStorageType();
+}
+
+class MalformedLocationReadBackend : public MetaLocalBackend {
+public:
+    enum class Shape {
+        kShortOuter,
+        kShortInner,
+        kNullValueWithOk,
+    };
+
+    void SetShape(Shape shape) { shape_ = shape; }
+
+    std::vector<ErrorCode> GetLocations(RequestContext * /*request_context*/,
+                                        const KeyTypeVec & /*keys*/,
+                                        CacheLocationMapVector &out_locations) noexcept override {
+        out_locations.clear();
+        return {EC_OK};
+    }
+
+    std::vector<std::vector<ErrorCode>> GetLocations(RequestContext * /*request_context*/,
+                                                     const KeyTypeVec &keys,
+                                                     const LocationIdsPerKey &location_ids,
+                                                     LocationsPerKey &out_locations) noexcept override {
+        if (shape_ == Shape::kShortOuter) {
+            out_locations.clear();
+            return {};
+        }
+        if (shape_ == Shape::kShortInner) {
+            out_locations.assign(keys.size(), CacheLocationVector{});
+            return std::vector<std::vector<ErrorCode>>(keys.size());
+        }
+        out_locations.resize(keys.size());
+        std::vector<std::vector<ErrorCode>> result(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
+            result[i].assign(location_ids[i].size(), EC_OK);
+        }
+        return result;
+    }
+
+    std::vector<ErrorCode> GetLocationValues(RequestContext * /*request_context*/,
+                                             const KeyTypeVec &keys,
+                                             LocationsPerKey &out_locations) noexcept override {
+        if (shape_ == Shape::kShortOuter) {
+            out_locations.clear();
+            return {EC_OK};
+        }
+        out_locations.assign(keys.size(), CacheLocationVector{});
+        return std::vector<ErrorCode>(keys.size(), EC_OK);
+    }
+
+    std::vector<ErrorCode> GetLocationValuesCompact(RequestContext * /*request_context*/,
+                                                    const KeyType * /*keys*/,
+                                                    size_t key_count,
+                                                    CompactLocationsPerKey &out_locations) noexcept override {
+        if (shape_ == Shape::kShortOuter) {
+            out_locations.Clear();
+            return {EC_OK};
+        }
+        out_locations.Clear(key_count);
+        for (size_t i = 0; i < key_count; ++i) {
+            out_locations.FinishKey();
+        }
+        return std::vector<ErrorCode>(key_count, EC_OK);
+    }
+
+private:
+    Shape shape_ = Shape::kShortOuter;
+};
+
+class PagedTrimBackend : public MetaLocalBackend {
+public:
+    ErrorCode ListKeys(RequestContext *,
+                       const std::string &,
+                       int64_t,
+                       std::string &out_next_cursor,
+                       KeyTypeVec &out_keys) noexcept override {
+        ++list_count;
+        out_keys.clear();
+        if (list_count == 1) {
+            out_next_cursor = "1";
+        } else {
+            out_next_cursor = SCAN_BASE_CURSOR;
+            out_keys = {11, 22};
+        }
+        return EC_OK;
+    }
+
+    std::vector<ErrorCode> ForceDelete(RequestContext *request_context, const KeyTypeVec &keys) noexcept override {
+        force_deleted_keys = keys;
+        return MetaLocalBackend::Delete(request_context, keys);
+    }
+
+    bool Sync(const KeyTypeVec &keys) noexcept override {
+        synced_keys = keys;
+        ++sync_count;
+        return sync_result;
+    }
+
+    int list_count = 0;
+    int sync_count = 0;
+    bool sync_result = true;
+    KeyTypeVec force_deleted_keys;
+    KeyTypeVec synced_keys;
+};
+
+// A deterministic async persistent view: accepted writes remain invisible
+// until Drain(), while reads keep returning the pre-delete value.
+class DeferredRecoveryRmwBackend : public MetaLocalBackend {
+public:
+    using MetaLocalBackend::GetLocations;
+
+    std::vector<std::vector<ErrorCode>> GetLocations(RequestContext *context,
+                                                     const KeyTypeVec &keys,
+                                                     const LocationIdsPerKey &ids,
+                                                     LocationsPerKey &locations) noexcept override {
+        ++target_read_calls;
+        return MetaLocalBackend::GetLocations(context, keys, ids, locations);
+    }
+
+    std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *context,
+                                                                   const KeyTypeVec &keys,
+                                                                   const LocationIdsPerKey &ids,
+                                                                   LocationsPerKey &locations) noexcept override {
+        ++maintenance_read_calls;
+        return MetaLocalBackend::GetLocationsForMaintenance(context, keys, ids, locations);
+    }
+
+    std::vector<ErrorCode> Delete(RequestContext *, const KeyTypeVec &keys) noexcept override {
+        if (on_delete) {
+            on_delete();
+        }
+        pending.emplace_back([this, keys] { (void)MetaLocalBackend::Delete(nullptr, keys); });
+        return std::vector<ErrorCode>(keys.size(), EC_OK);
+    }
+
+    std::vector<ErrorCode> Upsert(RequestContext *,
+                                  const KeyTypeVec &keys,
+                                  const CacheLocationMapVector &locations,
+                                  const PropertyMapVector &properties) noexcept override {
+        pending.emplace_back([this, keys, locations, properties] {
+            (void)MetaLocalBackend::Upsert(nullptr, keys, locations, properties);
+        });
+        return std::vector<ErrorCode>(keys.size(), EC_OK);
+    }
+
+    std::vector<ErrorCode> Upsert(RequestContext *context,
+                                  const KeyTypeVec &keys,
+                                  const CacheLocationMapVector &locations,
+                                  const PropertyMapVector &properties,
+                                  const std::vector<ErrorCode> &previous_error_codes) noexcept override {
+        if (previous_error_codes.size() != keys.size()) {
+            return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+        }
+        auto results = previous_error_codes;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] == EC_OK) {
+                results[i] = Upsert(context, {keys[i]}, {locations[i]}, {properties[i]}).front();
+            }
+        }
+        return results;
+    }
+
+    bool Sync(const KeyTypeVec &) noexcept override {
+        ++sync_calls;
+        if (on_sync) {
+            on_sync();
+        }
+        // A newly introduced business-side barrier would fail until the
+        // test explicitly permits consumption, instead of hanging the test.
+        return pending.empty();
+    }
+
+    void Drain() {
+        auto writes = std::move(pending);
+        pending.clear();
+        for (auto &write : writes) {
+            write();
+        }
+    }
+
+    int sync_calls = 0;
+    int target_read_calls = 0;
+    int maintenance_read_calls = 0;
+    std::function<void()> on_sync;
+    std::function<void()> on_delete;
+    std::vector<std::function<void()>> pending;
+};
+} // namespace
+
+class MetaIndexerTest : public MetaIndexerTestBase, public TESTBASE {
+public:
+    void SetUp() override;
+
+    void TearDown() override {}
+
+    ErrorCode InitIndexer(const std::string &configStr);
+};
+
+void MetaIndexerTest::SetUp() {
+    meta_indexer_ = std::make_shared<MetaIndexer>();
+    request_context_ = std::make_shared<RequestContext>("test_trace_id");
+}
+
+ErrorCode MetaIndexerTest::InitIndexer(const std::string &configStr) {
+    auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
+    meta_indexer_config->FromJsonString(configStr);
+    std::string local_path = GetPrivateTestRuntimeDataPath() + "meta_local_backend_file1";
+    meta_indexer_config->meta_storage_backend_config_->SetStorageUri("file://" + local_path);
+    return meta_indexer_->Init(/*instance_id*/ "test", meta_indexer_config);
+}
+
+TEST_F(MetaIndexerTest, TestInit) {
+    // test success
+    std::string configStr = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 8,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+    ASSERT_EQ(100, meta_indexer_->max_key_count_);
+    ASSERT_EQ(7, meta_indexer_->mutex_shard_mask_);
+    ASSERT_EQ(META_LOCAL_BACKEND_TYPE_STR, GetPersistentStorageType(*meta_indexer_));
+
+    // test failed
+    ASSERT_EQ(ErrorCode::EC_BADARGS, meta_indexer_->Init(/*instance_id*/ "test", nullptr));
+
+    auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
+    meta_indexer_config->meta_storage_backend_config_ = nullptr;
+    ASSERT_EQ(EC_BADARGS, meta_indexer_->Init(/*instance_id*/ "test", meta_indexer_config));
+
+    configStr = R"({
+        "meta_storage_backend_config" : { "storage_type" : "test" }
+    })";
+    ASSERT_EQ(EC_ERROR, InitIndexer(configStr));
+
+    configStr = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 10,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_CONFIG_ERROR, InitIndexer(configStr));
+
+    configStr = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 0,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_CONFIG_ERROR, InitIndexer(configStr));
+
+    configStr = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_CONFIG_ERROR, InitIndexer(configStr));
+}
+
+TEST_F(MetaIndexerTest, TestIsRecoveringReflectsBackendState) {
+    EXPECT_FALSE(meta_indexer_->IsRecovering());
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count": 100,
+        "mutex_shard_num": 8,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })"));
+    EXPECT_FALSE(meta_indexer_->IsRecovering());
+
+    auto &state = meta_indexer_->backend_manager_->recover_state_;
+    state.store(MetaStorageBackendManager::RecoverState::kRecover, std::memory_order_release);
+    EXPECT_TRUE(meta_indexer_->IsRecovering());
+    state.store(MetaStorageBackendManager::RecoverState::kRunning, std::memory_order_release);
+    EXPECT_FALSE(meta_indexer_->IsRecovering());
+}
+
+TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
+    const KeyVector keys = {11, 22, 33};
+
+    MetaIndexer::Result short_result(keys.size());
+    EXPECT_EQ(3, meta_indexer_->ProcessErrorCodes("trace", {EC_OK}, {}, keys, "test_short_result", short_result));
+    EXPECT_EQ(EC_MISMATCH, short_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH, EC_MISMATCH, EC_MISMATCH}), short_result.error_codes);
+
+    MetaIndexer::Result long_result(keys.size());
+    EXPECT_EQ(3,
+              meta_indexer_->ProcessErrorCodes(
+                  "trace", {EC_OK, EC_OK, EC_OK, EC_OK}, {}, keys, "test_long_result", long_result));
+    EXPECT_EQ(EC_MISMATCH, long_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH, EC_MISMATCH, EC_MISMATCH}), long_result.error_codes);
+}
+
+TEST_F(MetaIndexerTest, TestTrimResiduesContinuesAfterEmptyPersistentPage) {
+    const std::string config = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 8,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config));
+
+    auto backend_config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<PagedTrimBackend>();
+    auto *persistent_raw = persistent.get();
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, persistent->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, cache->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, cache->Open());
+
+    KeyVector keys{11, 22};
+    CacheLocationMapVector locations(2);
+    locations[0].emplace("loc_11", MakeLocation("loc_11", "uri_11"));
+    locations[1].emplace("loc_22", MakeLocation("loc_22", "uri_22"));
+    PropertyMapVector properties(2);
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), persistent->Put(nullptr, keys, locations, properties));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, cache->Put(nullptr, {11}, {locations[0]}, PropertyMapVector(1)));
+
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(cache);
+    manager.memory_primary_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    EXPECT_EQ(EC_OK, meta_indexer_->TrimResidues(request_context_.get(), 1));
+    EXPECT_EQ(0, persistent_raw->list_count);
+
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    persistent_raw->sync_result = false;
+    EXPECT_EQ(EC_ERROR, meta_indexer_->TrimResidues(request_context_.get(), 1));
+    EXPECT_EQ(2, persistent_raw->list_count);
+    EXPECT_EQ(KeyVector{22}, persistent_raw->force_deleted_keys);
+    EXPECT_EQ(KeyVector{22}, persistent_raw->synced_keys);
+
+    persistent_raw->sync_result = true;
+    EXPECT_EQ(EC_OK, meta_indexer_->TrimResidues(request_context_.get(), 1));
+    EXPECT_EQ(3, persistent_raw->list_count);
+    EXPECT_EQ(KeyVector{22}, persistent_raw->force_deleted_keys);
+    EXPECT_EQ(KeyVector{22}, persistent_raw->synced_keys);
+
+    std::vector<bool> exists;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), persistent_raw->Exists(nullptr, keys, exists));
+    EXPECT_EQ((std::vector<bool>{true, false}), exists);
+}
+
+TEST_F(MetaIndexerTest, TestTrimResiduesSyncsOncePerPersistentPage) {
+    const std::string config = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 8, "batch_key_size" : 1,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config));
+
+    auto backend_config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<PagedTrimBackend>();
+    auto *persistent_raw = persistent.get();
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, persistent->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, cache->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, cache->Open());
+
+    KeyVector keys{11, 22};
+    CacheLocationMapVector locations(2);
+    locations[0].emplace("loc_11", MakeLocation("loc_11", "uri_11"));
+    locations[1].emplace("loc_22", MakeLocation("loc_22", "uri_22"));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), persistent->Put(nullptr, keys, locations, PropertyMapVector(2)));
+
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(cache);
+    manager.memory_primary_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    EXPECT_EQ(EC_OK, meta_indexer_->TrimResidues(request_context_.get(), 2));
+    EXPECT_EQ(1, persistent_raw->sync_count);
+    EXPECT_THAT(persistent_raw->synced_keys, UnorderedElementsAre(11, 22));
+}
+
+TEST_F(MetaIndexerTest, TestParallelLocalLocationValuesMatchSerialAndPreserveErrors) {
+    constexpr std::size_t kKeyCount = 1024;
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 4, /*parallel_threshold*/ 64, /*chunk_size*/ 32, /*queue_capacity*/ 32));
+    const std::string config_str = R"({
+        "max_key_count" : 2048,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    KeyVector query_keys = data.keys;
+    constexpr std::size_t kMissingIndex = 333;
+    query_keys[kMissingIndex] = 100000;
+    LocationsPerKey parallel_values;
+    const auto parallel_result = meta_indexer_->GetLocationValues(request_context_.get(), query_keys, parallel_values);
+    ASSERT_EQ(EC_PARTIAL_OK, parallel_result.ec);
+    ASSERT_EQ(kKeyCount, parallel_result.error_codes.size());
+    ASSERT_EQ(kKeyCount, parallel_values.size());
+    for (std::size_t i = 0; i < kKeyCount; ++i) {
+        if (i == kMissingIndex) {
+            EXPECT_EQ(EC_NOENT, parallel_result.error_codes[i]);
+            EXPECT_TRUE(parallel_values[i].empty());
+            continue;
+        }
+        EXPECT_EQ(EC_OK, parallel_result.error_codes[i]) << "index=" << i;
+        ASSERT_EQ(1u, parallel_values[i].size()) << "index=" << i;
+        ASSERT_TRUE(parallel_values[i].front());
+        EXPECT_EQ("loc_" + std::to_string(query_keys[i]), parallel_values[i].front()->id());
+    }
+
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 1, /*parallel_threshold*/ 64, /*chunk_size*/ 32, /*queue_capacity*/ 1));
+    LocationsPerKey serial_values;
+    const auto serial_result = meta_indexer_->GetLocationValues(request_context_.get(), query_keys, serial_values);
+    EXPECT_EQ(parallel_result.ec, serial_result.ec);
+    EXPECT_EQ(parallel_result.error_codes, serial_result.error_codes);
+    ASSERT_EQ(parallel_values.size(), serial_values.size());
+    for (std::size_t i = 0; i < parallel_values.size(); ++i) {
+        ASSERT_EQ(parallel_values[i].size(), serial_values[i].size()) << "index=" << i;
+        for (std::size_t j = 0; j < parallel_values[i].size(); ++j) {
+            ASSERT_TRUE(serial_values[i][j]);
+            EXPECT_EQ(parallel_values[i][j]->id(), serial_values[i][j]->id()) << "index=" << i;
+        }
+    }
+}
+
+TEST_F(MetaIndexerTest, TestSimpleReadViewsPreserveResultsAndVisitorErrors) {
+    const std::string instance_id = "simple_prefix_visitor_error";
+    const std::vector<LocationSpecInfo> specs{LocationSpecInfo("tp0", 4096)};
+    auto info = std::make_shared<InstanceInfo>(
+        "", "group", instance_id, 1024, specs, ModelDeployment{}, std::vector<LocationSpecGroup>{}, 0);
+    info->set_disable_write_session(true);
+    meta_indexer_ = std::make_shared<MetaIndexer>(info);
+    auto config = std::make_shared<MetaIndexerConfig>();
+    config->SetMaxKeyCount(100);
+    config->SetMutexShardNum(8);
+    config->SetBatchKeySize(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Init(instance_id, config));
+    const std::string location_id = "kvs#event_report_l2#mem#127.0.0.1:1";
+    auto location = std::make_shared<CacheLocation>(
+        location_id,
+        CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "event_report://127.0.0.1:1/mem?s_v=11111111&size=7")});
+    const KeyVector keys{1, 2, 3};
+    const auto upsert = [location](const std::vector<ErrorCode> &,
+                                   const LocationIdVector &ids,
+                                   size_t key_index,
+                                   CacheLocationVector &locations,
+                                   PropertyMap &) {
+        auto per_key = std::make_shared<CacheLocation>(*location);
+        per_key->set_create_time(100 + key_index);
+        per_key->mutable_location_specs().front().set_uri(location->location_specs().front().uri() +
+                                                          "&key=" + std::to_string(key_index + 1));
+        locations.assign(ids.size(), per_key);
+        return LocationModifierResult{MA_OK, std::vector<ErrorCode>(ids.size(), EC_OK)};
+    };
+    ASSERT_EQ(
+        EC_OK,
+        meta_indexer_
+            ->ReadModifyWriteTargetLocations(request_context_.get(), keys, LocationIdsPerKey(3, {location_id}), upsert)
+            .ec);
+    const KeyVector query{3, 999, 1, 2, 3, 2, 1};
+    for (const size_t workers : {1u, 4u}) {
+        meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(workers, 1, 2, 8));
+        LocationsPerKey legacy;
+        const MetaIndexer::Result expected = meta_indexer_->GetLocationValues(request_context_.get(), query, legacy);
+        for (const bool read_views : {false, true}) {
+            const auto verify = [&] {
+                RequestContext context("simple_compact_read");
+                CompactLocationsPerKey batch(read_views);
+                const MetaIndexer::Result actual = meta_indexer_->GetLocationValues(&context, query, batch);
+                EXPECT_EQ(expected.ec, actual.ec);
+                EXPECT_EQ(expected.error_codes, actual.error_codes);
+                ASSERT_TRUE(batch.IsValid(query.size()));
+                EXPECT_EQ(read_views, batch.values.empty());
+                for (size_t i = 0; i < query.size(); ++i) {
+                    ASSERT_EQ(legacy[i].size(), batch.ReadViews(i).size()) << i;
+                    if (legacy[i].empty()) {
+                        continue;
+                    }
+                    const CacheLocationReadView view = *batch.ReadViews(i).begin();
+                    EXPECT_EQ(legacy[i][0]->id(), view.id());
+                    EXPECT_EQ(legacy[i][0]->status(), view.status());
+                    EXPECT_EQ(legacy[i][0]->create_time(), view.create_time());
+                    EXPECT_EQ(legacy[i][0]->type(), view.type());
+                    EXPECT_EQ(legacy[i][0]->location_specs().front().name(), view.SpecName(0));
+                    EXPECT_EQ(legacy[i][0]->location_specs().front().uri(), view.SpecUri(0));
+                    EXPECT_NE(std::string::npos, view.SpecUri(0).find("&key=" + std::to_string(query[i])));
+                }
+            };
+            verify();
+            EXPECT_TRUE(meta_indexer_->ParallelForQuery(16, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    verify();
+                }
+            }));
+        }
+    }
+    for (const bool read_views : {false, true}) {
+        for (const bool standard_exception : {true, false}) {
+            SCOPED_TRACE(standard_exception);
+            const auto visitor = [&keys, standard_exception, read_views](
+                                     size_t begin, const CompactLocationsPerKey &batch, size_t) -> size_t {
+                EXPECT_EQ(read_views, batch.values.empty());
+                EXPECT_EQ(1u, batch.ReadViews(0).size());
+                if (begin == 0) {
+                    return keys.size();
+                }
+                if (standard_exception) {
+                    throw std::runtime_error("visitor failed");
+                }
+                throw 1;
+            };
+            const MetaIndexer::PrefixLocationResult result =
+                meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), keys, visitor, read_views);
+            EXPECT_EQ(EC_ERROR, result.terminal_ec);
+            EXPECT_EQ(1u, result.valid_key_count);
+            EXPECT_EQ(2u, result.read_key_count);
+            EXPECT_FALSE(result.stopped_by_visitor);
+        }
+    }
+    CompactLocationsPerKey borrowed(true);
+    ASSERT_EQ(EC_OK, meta_indexer_->GetLocationValues(request_context_.get(), {1}, borrowed).ec);
+    ASSERT_TRUE(borrowed.IsValid(1));
+    const CacheLocationReadView pinned = *borrowed.ReadViews(0).begin();
+    const MetaIndexer::LocationViewModifierFunc overwrite = [&](const std::vector<ErrorCode> &errors,
+                                                                const LocationIdVector &ids,
+                                                                size_t,
+                                                                const std::vector<CacheLocationReadView> &previous,
+                                                                CacheLocationVector &locations,
+                                                                PropertyMap &) {
+        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), errors);
+        EXPECT_EQ(1u, previous.size());
+        EXPECT_FALSE(locations.front());
+        EXPECT_EQ(pinned.SpecUri(0).data(), previous.front().SpecUri(0).data());
+        EXPECT_EQ(100, previous.front().create_time());
+        auto updated = std::make_shared<CacheLocation>(*location);
+        updated->set_create_time(previous.front().create_time());
+        locations.front() = std::move(updated);
+        EXPECT_EQ(pinned.SpecUri(0), previous.front().SpecUri(0));
+        return LocationModifierResult{MA_OK, std::vector<ErrorCode>(ids.size(), EC_OK)};
+    };
+    EXPECT_EQ(
+        EC_OK,
+        meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), {1}, {{location_id}}, overwrite).ec);
+    EXPECT_EQ(3u, meta_indexer_->GetKeyCount());
+    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesStopsAtFirstMissingChunk) {
+    constexpr std::size_t kKeyCount = 16384;
+    constexpr std::size_t kChunkSize = 32;
+    // Pure-local scans deliberately use a larger bounded metadata-read window
+    // than the CPU projection chunk so LRU shard locks are amortized.
+    constexpr std::size_t kLocalReadWindow = 4096;
+    constexpr std::size_t kMissingIndex = 97;
+    // A single worker makes the amount of speculative work deterministic. The
+    // parallel case uses the same range callback and can read at most a bounded
+    // number of already-claimed chunks beyond the first miss.
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 1, /*parallel_threshold*/ 64, kChunkSize, /*queue_capacity*/ 1));
+    const std::string config_str = R"({
+        "max_key_count" : 32768,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    KeyVector query_keys = data.keys;
+    query_keys[kMissingIndex] = 100000;
+    std::vector<CacheLocationConstPtr> observed(kKeyCount);
+    const auto visitor = [&query_keys,
+                          &observed](size_t begin, const CompactLocationsPerKey &locations, size_t valid_count) {
+        for (size_t i = 0; i < valid_count; ++i) {
+            if (locations[i].size() == 1) {
+                observed[begin + i] = *locations[i].begin();
+            }
+        }
+        return query_keys.size();
+    };
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), query_keys, visitor, false);
+    EXPECT_EQ(EC_NOENT, prefix.terminal_ec);
+    EXPECT_EQ(kMissingIndex, prefix.valid_key_count);
+    EXPECT_EQ(kLocalReadWindow, prefix.read_key_count);
+    EXPECT_FALSE(prefix.stopped_by_visitor);
+    for (std::size_t i = 0; i < kMissingIndex; ++i) {
+        ASSERT_TRUE(observed[i]) << "index=" << i;
+        EXPECT_EQ("loc_" + std::to_string(query_keys[i]), observed[i]->id()) << "index=" << i;
+    }
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesHonorsVisitorStop) {
+    constexpr std::size_t kKeyCount = 16384;
+    constexpr std::size_t kChunkSize = 32;
+    constexpr std::size_t kLocalReadWindow = 4096;
+    constexpr std::size_t kVisitorStop = 97;
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 1, /*parallel_threshold*/ 64, kChunkSize, /*queue_capacity*/ 1));
+    const std::string config_str = R"({
+        "max_key_count" : 32768,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    std::atomic<size_t> visited_key_count(0);
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        request_context_.get(),
+        data.keys,
+        [&data, &visited_key_count](size_t begin, const CompactLocationsPerKey &, size_t valid_count) {
+            visited_key_count.fetch_add(valid_count, std::memory_order_relaxed);
+            return begin <= kVisitorStop && kVisitorStop < begin + valid_count ? kVisitorStop : data.keys.size();
+        },
+        false);
+    EXPECT_EQ(EC_OK, prefix.terminal_ec);
+    EXPECT_EQ(kVisitorStop, prefix.valid_key_count);
+    EXPECT_TRUE(prefix.stopped_by_visitor);
+    EXPECT_EQ(kLocalReadWindow, prefix.read_key_count);
+    EXPECT_EQ(prefix.read_key_count, visited_key_count.load(std::memory_order_relaxed));
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesReturnsEveryAllHitKey) {
+    constexpr std::size_t kKeyCount = 1024;
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 4, /*parallel_threshold*/ 64, /*chunk_size*/ 32, /*queue_capacity*/ 32));
+    const std::string config_str = R"({
+        "max_key_count" : 2048,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    std::vector<CacheLocationConstPtr> observed(kKeyCount);
+    const auto visitor = [&data, &observed](size_t begin, const CompactLocationsPerKey &locations, size_t valid_count) {
+        for (size_t i = 0; i < valid_count; ++i) {
+            if (locations[i].size() == 1) {
+                observed[begin + i] = *locations[i].begin();
+            }
+        }
+        return data.keys.size();
+    };
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), data.keys, visitor, false);
+    EXPECT_EQ(EC_OK, prefix.terminal_ec);
+    EXPECT_EQ(kKeyCount, prefix.valid_key_count);
+    EXPECT_EQ(kKeyCount, prefix.read_key_count);
+    EXPECT_FALSE(prefix.stopped_by_visitor);
+    for (std::size_t i = 0; i < observed.size(); ++i) {
+        ASSERT_TRUE(observed[i]) << "index=" << i;
+        EXPECT_EQ("loc_" + std::to_string(data.keys[i]), observed[i]->id()) << "index=" << i;
+    }
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesClampsOversizedConfiguredChunk) {
+    constexpr std::size_t kKeyCount = 5000;
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 4,
+        /*parallel_threshold*/ 1,
+        /*chunk_size*/ std::numeric_limits<std::size_t>::max(),
+        /*queue_capacity*/ 4));
+    const std::string config_str = R"({
+        "max_key_count" : 8192,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    std::vector<size_t> chunk_begins;
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        request_context_.get(),
+        data.keys,
+        [&data, &chunk_begins](size_t begin, const CompactLocationsPerKey &locations, size_t valid_count) {
+            chunk_begins.push_back(begin);
+            EXPECT_EQ(valid_count, locations.size());
+            return data.keys.size();
+        },
+        false);
+    EXPECT_EQ(EC_OK, prefix.terminal_ec);
+    EXPECT_EQ(kKeyCount, prefix.valid_key_count);
+    EXPECT_EQ(kKeyCount, prefix.read_key_count);
+    EXPECT_EQ((std::vector<size_t>{0, 4096}), chunk_begins);
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixGetIoMetricExcludesPipelinedVisitorTime) {
+    constexpr std::size_t kKeyCount = 5000;
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 1, /*parallel_threshold*/ 64, /*chunk_size*/ 32, /*queue_capacity*/ 1));
+    const std::string config_str = R"({
+        "max_key_count" : 8192,
+        "mutex_shard_num" : 64,
+        "batch_key_size" : 128,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KVData data;
+    MakeKVData(0, kKeyCount, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
+
+    auto metrics_registry = std::make_shared<MetricsRegistry>();
+    auto metrics_collector = std::make_shared<ServiceMetricsCollector>(metrics_registry);
+    ASSERT_TRUE(metrics_collector->Init());
+    RequestContext metrics_context("prefix_metric_test", metrics_collector);
+    size_t visitor_calls = 0;
+    const auto begin = std::chrono::steady_clock::now();
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        &metrics_context,
+        data.keys,
+        [&data, &visitor_calls](size_t, const CompactLocationsPerKey &, size_t) {
+            ++visitor_calls;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return data.keys.size();
+        },
+        false);
+    const auto elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+
+    EXPECT_EQ(EC_OK, prefix.terminal_ec);
+    EXPECT_EQ(2u, visitor_calls);
+    const auto backend_wall_us = metrics_collector->get_meta_indexer_get_io_time_us_metrics();
+    EXPECT_GT(backend_wall_us, 0);
+    EXPECT_GE(elapsed_us - static_cast<int64_t>(backend_wall_us), 30000);
+}
+
+TEST_F(MetaIndexerTest, TestRmwLockHoldMetricAccumulatesAcrossBatches) {
+    const std::string config_str = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "batch_key_size" : 1,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    KeyVector keys = {0};
+    for (KeyType key = 1; key < 100; ++key) {
+        if (meta_indexer_->GetMutexShardIndex(key) != meta_indexer_->GetMutexShardIndex(keys.front())) {
+            keys.push_back(key);
+            break;
+        }
+    }
+    ASSERT_EQ(2u, keys.size());
+
+    auto metrics_registry = std::make_shared<MetricsRegistry>();
+    auto metrics_collector = std::make_shared<ServiceMetricsCollector>(metrics_registry);
+    ASSERT_TRUE(metrics_collector->Init());
+    RequestContext metrics_context("rmw_lock_hold_metric_test", metrics_collector);
+    size_t modifier_calls = 0;
+    const auto result = meta_indexer_->ReadModifyWriteBlock(
+        &metrics_context,
+        keys,
+        [&modifier_calls](const LocationIdVector &, ErrorCode, size_t, PropertyMap &, CacheLocationMap &) {
+            ++modifier_calls;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return ModifierResult{MA_SKIP, EC_OK};
+        });
+
+    EXPECT_EQ(EC_OK, result.ec);
+    EXPECT_EQ(2u, modifier_calls);
+    EXPECT_GE(metrics_collector->get_meta_indexer_lock_hold_time_us_metrics(), 3000.);
+}
+
+TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesRejectsMalformedShape) {
+    meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(
+        /*worker_count*/ 4, /*parallel_threshold*/ 2, /*chunk_size*/ 2, /*queue_capacity*/ 4));
+    const std::string config_str = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    auto malformed = std::make_unique<MalformedLocationReadBackend>();
+    auto backend_config = std::make_shared<MetaStorageBackendConfig>();
+    ASSERT_EQ(EC_OK, malformed->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, malformed->Open());
+    malformed->SetShape(MalformedLocationReadBackend::Shape::kShortOuter);
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->persistent_backend_->Close());
+    meta_indexer_->backend_manager_->persistent_backend_ = std::move(malformed);
+    meta_indexer_->backend_manager_->cache_backend_.reset();
+
+    const KeyVector keys{1, 2, 3, 4};
+    std::atomic<size_t> visitor_calls(0);
+    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        request_context_.get(),
+        keys,
+        [&visitor_calls, &keys](size_t, const CompactLocationsPerKey &, size_t) {
+            visitor_calls.fetch_add(1, std::memory_order_relaxed);
+            return keys.size();
+        },
+        false);
+    EXPECT_EQ(EC_MISMATCH, prefix.terminal_ec);
+    EXPECT_EQ(0u, prefix.valid_key_count);
+    EXPECT_EQ(0u, visitor_calls.load(std::memory_order_relaxed));
+}
+
+TEST_F(MetaIndexerTest, TestReadModifyWriteLocationRejectsMalformedBackendResultShapes) {
+    const std::string config_str = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    auto malformed = std::make_unique<MalformedLocationReadBackend>();
+    auto backend_config = std::make_shared<MetaStorageBackendConfig>();
+    ASSERT_EQ(EC_OK, malformed->Init("test", backend_config));
+    ASSERT_EQ(EC_OK, malformed->Open());
+    auto *malformed_raw = malformed.get();
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->persistent_backend_->Close());
+    meta_indexer_->backend_manager_->persistent_backend_ = std::move(malformed);
+    meta_indexer_->backend_manager_->cache_backend_.reset();
+
+    const KeyVector keys{123};
+    const LocationIdsPerKey location_ids{{"loc"}};
+    size_t modifier_calls = 0;
+    const auto modifier =
+        [&modifier_calls](
+            const std::vector<ErrorCode> &, const LocationIdVector &ids, size_t, CacheLocationVector &, PropertyMap &) {
+            ++modifier_calls;
+            return LocationModifierResult{ModifierAction::MA_SKIP, std::vector<ErrorCode>(ids.size(), EC_OK)};
+        };
+
+    auto result =
+        meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, modifier, true, false);
+    EXPECT_EQ(EC_ERROR, result.ec);
+    ASSERT_EQ(1u, result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), result.per_location_error_codes[0]);
+    EXPECT_EQ(0u, modifier_calls);
+
+    malformed_raw->SetShape(MalformedLocationReadBackend::Shape::kShortInner);
+    result = meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, modifier, true, false);
+    EXPECT_EQ(EC_ERROR, result.ec);
+    ASSERT_EQ(1u, result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), result.per_location_error_codes[0]);
+    EXPECT_EQ(0u, modifier_calls);
+
+    malformed_raw->SetShape(MalformedLocationReadBackend::Shape::kNullValueWithOk);
+    result = meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, modifier, true, false);
+    EXPECT_EQ(EC_ERROR, result.ec);
+    ASSERT_EQ(1u, result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), result.per_location_error_codes[0]);
+    EXPECT_EQ(1u, modifier_calls);
+
+    LocationsPerKey locations;
+    auto get_result = meta_indexer_->GetLocations(request_context_.get(), keys, location_ids, locations);
+    EXPECT_EQ(EC_ERROR, get_result.ec);
+    ASSERT_EQ(1u, get_result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), get_result.per_location_error_codes[0]);
+    ASSERT_EQ(1u, locations.size());
+    ASSERT_EQ(1u, locations[0].size());
+    EXPECT_FALSE(locations[0][0]);
+
+    CacheLocationMapVector location_maps;
+    const auto get_all_result = meta_indexer_->GetLocations(request_context_.get(), keys, location_maps);
+    EXPECT_EQ(EC_ERROR, get_all_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), get_all_result.error_codes);
+    ASSERT_EQ(1u, location_maps.size());
+    EXPECT_TRUE(location_maps[0].empty());
+
+    malformed_raw->SetShape(MalformedLocationReadBackend::Shape::kShortOuter);
+    LocationsPerKey location_values;
+    const KeyVector two_keys{123, 124};
+    const auto get_values_result = meta_indexer_->GetLocationValues(request_context_.get(), two_keys, location_values);
+    EXPECT_EQ(EC_ERROR, get_values_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH, EC_MISMATCH}), get_values_result.error_codes);
+    ASSERT_EQ(2u, location_values.size());
+    EXPECT_TRUE(location_values[0].empty());
+    EXPECT_TRUE(location_values[1].empty());
+}
+
+TEST_F(MetaIndexerTest, TestReadModifyWriteLocationPreservesPartialModifierResult) {
+    const std::string config_str = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+
+    const KeyVector keys{124};
+    const LocationIdsPerKey location_ids{{"good", "bad"}};
+    const auto modifier = [](const std::vector<ErrorCode> &get_ecs,
+                             const LocationIdVector &ids,
+                             size_t,
+                             CacheLocationVector &locations,
+                             PropertyMap &) {
+        EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}), get_ecs);
+        auto good = std::make_shared<CacheLocation>();
+        good->set_id(ids[0]);
+        good->set_type(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2);
+        good->set_status(CLS_SERVING);
+        locations[0] = std::move(good);
+        return LocationModifierResult{MA_OK, {EC_OK, EC_BADARGS}};
+    };
+
+    const auto result =
+        meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, modifier, true, false);
+    // The RMW itself succeeded. A per-location validation failure is surfaced
+    // in the aligned result without turning the whole batch into an
+    // infrastructure failure.
+    EXPECT_EQ(EC_OK, result.ec);
+    ASSERT_EQ(1u, result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_BADARGS}), result.per_location_error_codes[0]);
+
+    LocationsPerKey stored_locations;
+    const auto get_result = meta_indexer_->GetLocations(request_context_.get(), keys, location_ids, stored_locations);
+    EXPECT_EQ(EC_PARTIAL_OK, get_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), get_result.per_location_error_codes[0]);
+    ASSERT_TRUE(stored_locations[0][0]);
+    EXPECT_EQ("good", stored_locations[0][0]->id());
+    EXPECT_FALSE(stored_locations[0][1]);
+}
+
+TEST_F(MetaIndexerTest, TestRecoverGcAllowsOnlineRmwRecreationBeforeDeleteConsumption) {
+    for (const bool memory_primary : {false, true}) {
+        for (const bool block_rmw : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "memory_primary=" << memory_primary << " block_rmw=" << block_rmw);
+            meta_indexer_ = std::make_shared<MetaIndexer>();
+            ASSERT_EQ(EC_OK, InitIndexer(R"({
+                "max_key_count":100, "mutex_shard_num":8,
+                "meta_storage_backend_config":{"storage_type":"local"}
+            })"));
+            auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+            auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+            auto *queued = persistent.get();
+            auto hot = std::make_unique<MetaLocalBackend>();
+            ASSERT_EQ(EC_OK, persistent->Init("test", config));
+            ASSERT_EQ(EC_OK, persistent->Open());
+            ASSERT_EQ(EC_OK, hot->Init("test", config));
+            ASSERT_EQ(EC_OK, hot->Open());
+            const KeyVector keys{42};
+            const CacheLocationMapVector old_locations{{{"L1", MakeLocation("L1", "old_uri")}}};
+            const PropertyMapVector properties(1);
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(nullptr, keys, old_locations, properties));
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, hot->Put(nullptr, keys, old_locations, properties));
+            auto &manager = *meta_indexer_->backend_manager_;
+            manager.persistent_backend_ = std::move(persistent);
+            manager.cache_backend_ = std::move(hot);
+            manager.memory_primary_ = memory_primary;
+            manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+            meta_indexer_->key_count_.store(1);
+
+            const auto remove = [](const std::vector<ErrorCode> &ecs,
+                                   const LocationIdVector &,
+                                   size_t,
+                                   CacheLocationVector &,
+                                   PropertyMap &) -> LocationModifierResult {
+                EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, ecs);
+                return {MA_DELETE, {EC_OK}};
+            };
+            ASSERT_EQ(EC_OK,
+                      meta_indexer_
+                          ->ReadModifyWriteLocationsForMaintenance(request_context_.get(), keys, {{"L1"}}, remove, true)
+                          .ec);
+            ASSERT_EQ(0u, meta_indexer_->GetKeyCount());
+            ASSERT_EQ(1u, queued->pending.size());
+            ASSERT_EQ(0, queued->sync_calls);
+
+            if (block_rmw) {
+                const auto add = [](const LocationIdVector &existing,
+                                    ErrorCode ec,
+                                    size_t,
+                                    PropertyMap &,
+                                    CacheLocationMap &locations) -> ModifierResult {
+                    EXPECT_EQ(EC_NOENT, ec);
+                    EXPECT_TRUE(existing.empty());
+                    locations.emplace("L2", MakeLocation("L2", "new_uri"));
+                    return {MA_OK, EC_OK};
+                };
+                ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteBlock(request_context_.get(), keys, add).ec);
+            } else {
+                const auto add = [](const std::vector<ErrorCode> &ecs,
+                                    const LocationIdVector &,
+                                    size_t,
+                                    CacheLocationVector &locations,
+                                    PropertyMap &) -> LocationModifierResult {
+                    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, ecs);
+                    EXPECT_EQ(nullptr, locations[0]);
+                    locations[0] = MakeLocation("L2", "new_uri");
+                    return {MA_OK, {EC_OK}};
+                };
+                ASSERT_EQ(
+                    EC_OK,
+                    meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), keys, {{"L2"}}, add).ec);
+            }
+            EXPECT_EQ(1u, meta_indexer_->GetKeyCount());
+            EXPECT_EQ(0, queued->sync_calls);
+            ASSERT_EQ(2u, queued->pending.size());
+            CacheLocationMapVector current;
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, keys, current));
+            EXPECT_EQ(1u, current[0].count("L1")); // DEL is still unconsumed.
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->GetLocations(nullptr, keys, current));
+            EXPECT_EQ(1u, current[0].size());
+            EXPECT_EQ(1u, current[0].count("L2"));
+
+            queued->Drain();
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, keys, current));
+            EXPECT_EQ(1u, current[0].size());
+            EXPECT_EQ(1u, current[0].count("L2"));
+            EXPECT_EQ(0, manager.BackfillKeysToCache(keys, old_locations, properties, {EC_OK}));
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.GetLocations(nullptr, keys, current));
+            EXPECT_EQ(1u, current[0].size());
+            EXPECT_EQ(1u, current[0].count("L2"));
+        }
+    }
+}
+
+TEST_F(MetaIndexerTest, TestMaintenanceKeepsRecoverWriteRouteWhenModifierFinishesRecovery) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"}
+    })"));
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+    auto *backend = persistent.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    auto *hot_backend = hot.get();
+    ASSERT_EQ(EC_OK, persistent->Init("test", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, hot->Init("test", config));
+    ASSERT_EQ(EC_OK, hot->Open());
+    const auto target = MakeLocation("L1", "target_uri");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(nullptr, {42}, {{{"L1", target}}}, PropertyMapVector(1)));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, hot->Put(nullptr, {42}, {{{"L1", target}}}, PropertyMapVector(1)));
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(hot);
+    manager.memory_primary_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    meta_indexer_->key_count_.store(1);
+    bool persistent_called_before_hot = false;
+    backend->on_delete = [hot_backend, &persistent_called_before_hot] {
+        std::vector<bool> exists;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, hot_backend->Exists(nullptr, {42}, exists));
+        persistent_called_before_hot = exists.size() == 1 && exists[0];
+    };
+    const auto remove = [&manager](const std::vector<ErrorCode> &ecs,
+                                   const LocationIdVector &,
+                                   size_t,
+                                   CacheLocationVector &,
+                                   PropertyMap &) -> LocationModifierResult {
+        manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+        return {MA_DELETE, ecs};
+    };
+    ASSERT_EQ(
+        EC_OK,
+        meta_indexer_->ReadModifyWriteLocationsForMaintenance(request_context_.get(), {42}, {{"L1"}}, remove, true).ec);
+    EXPECT_TRUE(persistent_called_before_hot);
+    EXPECT_EQ(0, backend->sync_calls);
+    EXPECT_EQ(0u, meta_indexer_->GetKeyCount());
+    EXPECT_TRUE(manager.deleted_keys_.empty());
+    backend->Drain();
+    CacheLocationMapVector remaining;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, backend->GetLocations(nullptr, {42}, remaining));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, hot_backend->GetLocations(nullptr, {42}, remaining));
+}
+
+TEST_F(MetaIndexerTest, TestCachedMaintenanceSeesOnlineUpdateWithoutDrainingRedis) {
+    for (const bool memory_primary : {false, true}) {
+        for (const bool recovering : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "memory_primary=" << memory_primary << " recovering=" << recovering);
+            meta_indexer_ = std::make_shared<MetaIndexer>();
+            ASSERT_EQ(EC_OK, InitIndexer(R"({
+                "max_key_count":100, "mutex_shard_num":8,
+                "meta_storage_backend_config":{"storage_type":"local"}
+            })"));
+            auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+            auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+            auto *queued = persistent.get();
+            auto hot = std::make_unique<MetaLocalBackend>();
+            ASSERT_EQ(EC_OK, persistent->Init("test", config));
+            ASSERT_EQ(EC_OK, persistent->Open());
+            ASSERT_EQ(EC_OK, hot->Init("test", config));
+            ASSERT_EQ(EC_OK, hot->Open());
+            const KeyVector keys{42};
+            const auto old_location = MakeLocation("L1", "old_uri");
+            const auto replacement = MakeLocation("L1", "new_uri");
+            const CacheLocationMapVector old_locations{{{"L1", old_location}}};
+            const PropertyMapVector properties(1);
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(nullptr, keys, old_locations, properties));
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, hot->Put(nullptr, keys, old_locations, properties));
+            auto &manager = *meta_indexer_->backend_manager_;
+            manager.persistent_backend_ = std::move(persistent);
+            manager.cache_backend_ = std::move(hot);
+            manager.memory_primary_ = memory_primary;
+            manager.recover_state_.store(recovering ? MetaStorageBackendManager::RecoverState::kRecover
+                                                    : MetaStorageBackendManager::RecoverState::kRunning);
+            meta_indexer_->key_count_.store(1);
+
+            // A successful business RMW updates hot while its Redis write is
+            // still queued. GC must reject the old expected value immediately.
+            BatchMetaData update;
+            update.batch_keys = keys;
+            update.batch_locations = {{{"L1", replacement}}};
+            update.batch_properties = properties;
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Upsert(nullptr, update));
+            ASSERT_EQ(1u, queued->pending.size());
+            int modifier_calls = 0;
+            const auto remove =
+                [&modifier_calls, &old_location, &replacement](const std::vector<ErrorCode> &ecs,
+                                                               const LocationIdVector &,
+                                                               size_t,
+                                                               CacheLocationVector &locations,
+                                                               PropertyMap &) -> LocationModifierResult {
+                ++modifier_calls;
+                EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, ecs);
+                EXPECT_EQ(replacement->ToJsonString(), locations[0]->ToJsonString());
+                return {MA_DELETE,
+                        {locations[0]->ToJsonString() == old_location->ToJsonString() ? EC_OK : EC_MISMATCH}};
+            };
+            const auto result = meta_indexer_->ReadModifyWriteLocationsForMaintenance(
+                request_context_.get(), keys, {{"L1"}}, remove, true);
+            EXPECT_EQ(EC_OK, result.ec);
+            ASSERT_EQ(1u, result.per_location_error_codes.size());
+            EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+            EXPECT_EQ(1, modifier_calls);
+            EXPECT_EQ(0, queued->sync_calls);
+            EXPECT_EQ(1u, queued->pending.size());
+            EXPECT_EQ(1u, meta_indexer_->GetKeyCount());
+            EXPECT_TRUE(manager.deleted_keys_.empty());
+
+            CacheLocationMapVector current;
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->GetLocations(nullptr, keys, current));
+            EXPECT_EQ(replacement->ToJsonString(), current[0].at("L1")->ToJsonString());
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, keys, current));
+            EXPECT_EQ(old_location->ToJsonString(), current[0].at("L1")->ToJsonString());
+            queued->Drain();
+        }
+    }
+}
+
+TEST_F(MetaIndexerTest, TestSingleBackendOrdinaryGcRetainsOrdinaryTargetRead) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"}
+    })"));
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+    auto *backend = persistent.get();
+    ASSERT_EQ(EC_OK, persistent->Init("test", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    const auto target = MakeLocation("L1", "target_uri");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(nullptr, {42}, {{{"L1", target}}}, PropertyMapVector(1)));
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_.reset();
+
+    // Ordinary GC does not fill missing keys without a hot mirror. Keep
+    // its original target read, including local access/LRU updates.
+    const auto result = meta_indexer_->ReadModifyWriteLocation(
+        request_context_.get(),
+        {42},
+        {{"L1"}},
+        [target](const std::vector<ErrorCode> &ecs,
+                 const LocationIdVector &,
+                 size_t,
+                 CacheLocationVector &locations,
+                 PropertyMap &) -> LocationModifierResult {
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, ecs);
+            EXPECT_EQ(target->ToJsonString(), locations[0]->ToJsonString());
+            return {MA_SKIP, ecs};
+        },
+        true,
+        true);
+    EXPECT_EQ(EC_OK, result.ec);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, result.per_location_error_codes[0]);
+    EXPECT_EQ(1, backend->target_read_calls);
+    EXPECT_EQ(0, backend->maintenance_read_calls);
+    EXPECT_EQ(0, backend->sync_calls);
+}
+
+TEST_F(MetaIndexerTest, TestSingleBackendMaintenancePreservesQueueBarriers) {
+    for (const bool drain_writes : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "drain_writes=" << drain_writes);
+        meta_indexer_ = std::make_shared<MetaIndexer>();
+        ASSERT_EQ(EC_OK, InitIndexer(R"({
+            "max_key_count":100, "mutex_shard_num":8,
+            "meta_storage_backend_config":{"storage_type":"local"}
+        })"));
+        auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+        auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+        auto *queued = persistent.get();
+        ASSERT_EQ(EC_OK, persistent->Init("test", config));
+        ASSERT_EQ(EC_OK, persistent->Open());
+        const auto target = MakeLocation("L1", "target_uri");
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                  persistent->Put(nullptr, {42}, {{{"L1", target}}}, PropertyMapVector(1)));
+        auto &manager = *meta_indexer_->backend_manager_;
+        manager.persistent_backend_ = std::move(persistent);
+        manager.cache_backend_.reset();
+        meta_indexer_->key_count_.store(1);
+        if (drain_writes) {
+            queued->on_sync = [queued] { queued->Drain(); };
+        } else {
+            // A pending write makes the single backend's pre-read barrier
+            // fail. It must not reach the modifier or enqueue a deletion.
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                      queued->Upsert(nullptr, {42}, {{{"L1", target}}}, PropertyMapVector(1)));
+        }
+        int modifier_calls = 0;
+        const auto removed = meta_indexer_->ReadModifyWriteLocationsForMaintenance(
+            request_context_.get(),
+            {42},
+            {{"L1"}},
+            [&modifier_calls](const std::vector<ErrorCode> &ecs,
+                              const LocationIdVector &,
+                              size_t,
+                              CacheLocationVector &,
+                              PropertyMap &) -> LocationModifierResult {
+                ++modifier_calls;
+                return {MA_DELETE, ecs};
+            },
+            true);
+        EXPECT_EQ(drain_writes ? EC_OK : EC_ERROR, removed.ec);
+        EXPECT_EQ(std::vector<ErrorCode>{drain_writes ? EC_OK : EC_TIMEOUT}, removed.per_location_error_codes[0]);
+        EXPECT_EQ(drain_writes ? 1 : 0, modifier_calls);
+        EXPECT_EQ(drain_writes ? 2 : 1, queued->sync_calls);
+        EXPECT_EQ(drain_writes ? 0u : 1u, queued->pending.size());
+        EXPECT_EQ(drain_writes ? 0u : 1u, meta_indexer_->GetKeyCount());
+        queued->Drain();
+    }
+}
+
+TEST_F(MetaIndexerTest, TestSingleTargetRmwPreservesCapacityAndExistingKeySemantics) {
+    const std::string config_str = R"({
+        "max_key_count" : 2,
+        "mutex_shard_num" : 2,
+        "batch_key_size" : 100,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config_str));
+    ASSERT_TRUE(meta_indexer_->SupportsSingleLocationRmw());
+
+    const std::string target_id = "target";
+    const std::string sibling_id = "sibling";
+    auto old_target = std::make_shared<CacheLocation>();
+    old_target->set_id(target_id);
+    auto sibling = std::make_shared<CacheLocation>();
+    sibling->set_id(sibling_id);
+    CacheLocationMapVector seed_locations(2);
+    seed_locations[0].emplace(target_id, old_target);
+    seed_locations[1].emplace(sibling_id, sibling);
+    PropertyMapVector seed_properties(2);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {1, 2}, seed_locations, seed_properties).ec);
+    ASSERT_EQ(2u, meta_indexer_->GetKeyCount());
+
+    const KeyVector keys{1, 2, 3};
+    const LocationIdRefVector target_ids{&target_id, &target_id, &target_id};
+    std::vector<CacheLocationConstPtr> replacements(keys.size());
+    const long old_target_use_count = old_target.use_count();
+    const auto modifier = [&replacements, &old_target, old_target_use_count](ErrorCode get_ec,
+                                                                             const LocationId &location_id,
+                                                                             size_t key_index,
+                                                                             const CacheLocation *existing_location,
+                                                                             CacheLocationConstPtr &out_location) {
+        if (key_index == 0) {
+            EXPECT_EQ(EC_OK, get_ec);
+            EXPECT_EQ(old_target.get(), existing_location);
+            // The fused local read borrows the immutable value from the pinned
+            // cache item; it must not increment the shared_ptr control block.
+            EXPECT_EQ(old_target_use_count, old_target.use_count());
+        } else {
+            EXPECT_EQ(EC_NOENT, get_ec);
+            EXPECT_EQ(nullptr, existing_location);
+        }
+        auto replacement = std::make_shared<CacheLocation>();
+        replacement->set_id(location_id);
+        replacement->set_status(CLS_SERVING);
+        replacements[key_index] = replacement;
+        out_location = std::move(replacement);
+        return ModifierResult{MA_OK, EC_OK};
+    };
+
+    const auto result =
+        meta_indexer_->ReadModifyWriteSingleTargetLocations(request_context_.get(), keys, target_ids, modifier);
+    EXPECT_EQ(EC_PARTIAL_OK, result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOSPC}), result.error_codes);
+    EXPECT_EQ(2u, meta_indexer_->GetKeyCount());
+    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
+
+    CacheLocationMapVector stored_locations;
+    const auto get_result = meta_indexer_->GetLocations(request_context_.get(), keys, stored_locations);
+    EXPECT_EQ(EC_PARTIAL_OK, get_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT}), get_result.error_codes);
+    ASSERT_EQ(1u, stored_locations[0].size());
+    EXPECT_EQ(replacements[0], stored_locations[0].at(target_id));
+    ASSERT_EQ(2u, stored_locations[1].size());
+    EXPECT_EQ(sibling, stored_locations[1].at(sibling_id));
+    EXPECT_EQ(replacements[1], stored_locations[1].at(target_id));
+    EXPECT_TRUE(stored_locations[2].empty());
+
+    size_t skip_calls = 0;
+    const auto skip_result =
+        meta_indexer_->ReadModifyWriteSingleTargetLocations(request_context_.get(),
+                                                            {3},
+                                                            LocationIdRefVector{&target_id},
+                                                            [&skip_calls](ErrorCode get_ec,
+                                                                          const LocationId &,
+                                                                          size_t,
+                                                                          const CacheLocation *existing_location,
+                                                                          CacheLocationConstPtr &) {
+                                                                ++skip_calls;
+                                                                EXPECT_EQ(EC_NOENT, get_ec);
+                                                                EXPECT_EQ(nullptr, existing_location);
+                                                                return ModifierResult{MA_SKIP, EC_OK};
+                                                            });
+    EXPECT_EQ(EC_OK, skip_result.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), skip_result.error_codes);
+    EXPECT_EQ(1u, skip_calls);
+    EXPECT_EQ(2u, meta_indexer_->GetKeyCount());
+
+    size_t duplicate_modifier_calls = 0;
+    const auto duplicate_result = meta_indexer_->ReadModifyWriteSingleTargetLocations(
+        request_context_.get(),
+        {4, 4},
+        LocationIdRefVector{&target_id, &target_id},
+        [&duplicate_modifier_calls](
+            ErrorCode, const LocationId &, size_t, const CacheLocation *, CacheLocationConstPtr &) {
+            ++duplicate_modifier_calls;
+            return ModifierResult{MA_SKIP, EC_OK};
+        });
+    EXPECT_EQ(EC_BADARGS, duplicate_result.ec);
+    EXPECT_TRUE(duplicate_result.error_codes.empty());
+    EXPECT_EQ(0u, duplicate_modifier_calls);
+}
+
+// Verifies the invariants of MakeBatches() that callers rely on, regardless
+// of the exact shard distribution (which is now hash-driven and therefore
+// not deterministic across keys):
+//   * every input key appears in exactly one batch;
+//   * global_indices preserves the original positions in `keys`;
+//   * within a batch, all keys belong to the shards listed in shard_indices;
+//   * each shard_indices entry is a distinct shard;
+//   * no key/location/property payload is copied into the descriptor.
+TEST_F(MetaIndexerTest, TestMakeBatches) {
+    std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "batch_key_size" : 2,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+    ASSERT_EQ(100, meta_indexer_->max_key_count_);
+    ASSERT_EQ(7, meta_indexer_->mutex_shard_mask_);
+    ASSERT_EQ(2, meta_indexer_->batch_key_size_);
+    ASSERT_EQ(META_LOCAL_BACKEND_TYPE_STR, GetPersistentStorageType(*meta_indexer_));
+
+    KeyVector keys = {0, 1, 2, 3, 4, 8, 9, 80, 800};
+    auto batches = meta_indexer_->MakeBatches(keys);
+
+    std::vector<int32_t> covered_indexs;
+    for (const auto &batch : batches) {
+        std::set<int32_t> shards_in_batch(batch.shard_indices.begin(), batch.shard_indices.end());
+        ASSERT_EQ(shards_in_batch.size(), batch.shard_indices.size()) << "duplicate shard in one batch";
+        ASSERT_TRUE(std::is_sorted(batch.shard_indices.begin(), batch.shard_indices.end()));
+        for (const int32_t origin_idx : batch.global_indices) {
+            const int32_t shard = meta_indexer_->GetMutexShardIndex(keys[origin_idx]);
+            ASSERT_TRUE(shards_in_batch.count(shard) > 0)
+                << "key " << keys[origin_idx] << " hashed to shard " << shard
+                << " but the batch only locked shards declared in shard_indices";
+            covered_indexs.push_back(origin_idx);
+        }
+    }
+    std::sort(covered_indexs.begin(), covered_indexs.end());
+    std::vector<int32_t> expected_indexs(keys.size());
+    std::iota(expected_indexs.begin(), expected_indexs.end(), 0);
+    ASSERT_EQ(expected_indexs, covered_indexs);
+}
+
+TEST_F(MetaIndexerTest, TestPureLocalMutexShardsReuseLruHashSeed) {
+    std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 16,
+        "batch_key_size" : 4,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+
+    auto *local_backend = dynamic_cast<MetaLocalBackend *>(meta_indexer_->backend_manager_->persistent_backend_.get());
+    ASSERT_NE(nullptr, local_backend);
+    uint32_t lru_hash_seed = 0;
+    ASSERT_TRUE(local_backend->GetCacheHashSeed(lru_hash_seed));
+    ASSERT_EQ(static_cast<uint64_t>(lru_hash_seed), meta_indexer_->mutex_shard_hash_seed_);
+
+    const KeyVector keys = {KeyType{0},
+                            KeyType{1},
+                            KeyType{2},
+                            KeyType{17},
+                            KeyType{1'000},
+                            KeyType{94'422},
+                            std::numeric_limits<KeyType>::max()};
+    for (KeyType key : keys) {
+        const uint64_t lru_hash = Hash64(reinterpret_cast<const char *>(&key), sizeof(key), lru_hash_seed);
+        EXPECT_EQ(static_cast<int32_t>(lru_hash & meta_indexer_->mutex_shard_mask_),
+                  meta_indexer_->GetMutexShardIndex(key));
+    }
+}
+
+TEST_F(MetaIndexerTest, TestMakeBatchesPreservesOrderWithinEachShard) {
+    std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 16,
+        "batch_key_size" : 3,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+    ASSERT_EQ(100, meta_indexer_->max_key_count_);
+    ASSERT_EQ(15, meta_indexer_->mutex_shard_mask_);
+    ASSERT_EQ(3, meta_indexer_->batch_key_size_);
+    ASSERT_EQ(META_LOCAL_BACKEND_TYPE_STR, GetPersistentStorageType(*meta_indexer_));
+
+    KeyVector keys = {0, 4, 7, 16, 20, 32, 33, 34, 35, 64};
+    auto batches = meta_indexer_->MakeBatches(keys);
+
+    std::vector<int32_t> covered_indexs;
+    for (const auto &batch : batches) {
+        int32_t previous_shard = -1;
+        int32_t previous_index = -1;
+        for (const int32_t origin_idx : batch.global_indices) {
+            const int32_t shard = meta_indexer_->GetMutexShardIndex(keys[origin_idx]);
+            EXPECT_GE(shard, previous_shard);
+            if (shard == previous_shard) {
+                EXPECT_GT(origin_idx, previous_index);
+            }
+            previous_shard = shard;
+            previous_index = origin_idx;
+            covered_indexs.push_back(origin_idx);
+        }
+    }
+    std::sort(covered_indexs.begin(), covered_indexs.end());
+    std::vector<int32_t> expected_indexs(keys.size());
+    std::iota(expected_indexs.begin(), expected_indexs.end(), 0);
+    ASSERT_EQ(expected_indexs, covered_indexs);
+}
+
+TEST_F(MetaIndexerTest, TestLocalSimple) {
+    std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,        
+        "batch_key_size" : 2,
+        "meta_storage_backend_config" : {
+            "storage_type" : "local"
+        }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+    ASSERT_EQ(100, meta_indexer_->max_key_count_);
+    ASSERT_EQ(7, meta_indexer_->mutex_shard_mask_);
+    ASSERT_EQ(META_LOCAL_BACKEND_TYPE_STR, GetPersistentStorageType(*meta_indexer_));
+    DoSimpleTest();
+}
+
+TEST_F(MetaIndexerTest, TestMultiThread) {
+    std::string configStr = R"({
+        "max_key_count" : 10000,
+        "mutex_shard_num" : 16,        
+        "batch_key_size" : 4,
+        "meta_storage_backend_config" : {
+            "storage_type" : "local"
+        }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+    ASSERT_EQ(10000, meta_indexer_->max_key_count_);
+    ASSERT_EQ(15, meta_indexer_->mutex_shard_mask_);
+    ASSERT_EQ(4, meta_indexer_->batch_key_size_);
+    ASSERT_EQ(META_LOCAL_BACKEND_TYPE_STR, GetPersistentStorageType(*meta_indexer_));
+    DoMultiThreadTest();
+}
+
+TEST_F(MetaIndexerTest, TestLogicalLocationCountTracksSuccessfulChanges) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({"max_key_count":100,"mutex_shard_num":8,"batch_key_size":2,
+                                  "meta_storage_backend_config":{"storage_type":"local"}})"));
+    CacheLocationMapVector seed{{{"a", MakeLocation("a", "uri_a")}, {"b", MakeLocation("b", "uri_b")}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {1}, seed, properties).ec);
+    EXPECT_EQ(2u, meta_indexer_->GetLocationCount());
+    seed = {{{"a", MakeLocation("a", "new_uri")}}};
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {1}, seed, properties).ec);
+    EXPECT_EQ(1u, meta_indexer_->GetLocationCount());
+
+    const auto upsert = [](const std::vector<ErrorCode> &,
+                           const LocationIdVector &ids,
+                           size_t,
+                           CacheLocationVector &locations,
+                           PropertyMap &) {
+        std::vector<ErrorCode> errors(ids.size(), EC_OK);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] == "rejected") {
+                errors[i] = EC_BADARGS;
+            } else {
+                locations[i] = MakeLocation(ids[i], "uri");
+            }
+        }
+        return LocationModifierResult{MA_OK, std::move(errors)};
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_EQ(
+            EC_OK,
+            meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), {1}, {{"a", "c", "rejected"}}, upsert)
+                .ec);
+        EXPECT_EQ(2u, meta_indexer_->GetLocationCount());
+    }
+    meta_indexer_->max_key_count_ = meta_indexer_->GetKeyCount();
+    const LocationResult rejected =
+        meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), {2}, {{"new"}}, upsert);
+    EXPECT_NE(EC_OK, rejected.ec);
+    EXPECT_EQ(2u, meta_indexer_->GetLocationCount());
+
+    const auto erase =
+        [](const std::vector<ErrorCode> &, const LocationIdVector &ids, size_t, CacheLocationVector &, PropertyMap &) {
+            return LocationModifierResult{MA_DELETE, std::vector<ErrorCode>(ids.size(), EC_OK)};
+        };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_EQ(
+            EC_OK,
+            meta_indexer_
+                ->ReadModifyWriteLocationsForMaintenance(request_context_.get(), {1}, {{"c", "missing"}}, erase, true)
+                .ec);
+        EXPECT_EQ(1u, meta_indexer_->GetLocationCount());
+    }
+    const auto add = [](const LocationIdVector &, ErrorCode, size_t, PropertyMap &, CacheLocationMap &locations) {
+        EXPECT_TRUE(locations.emplace("a", MakeLocation("a", "changed")).second);
+        EXPECT_TRUE(locations.emplace("extra", MakeLocation("extra", "uri")).second);
+        return std::make_pair(MA_OK, EC_OK);
+    };
+    ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteBlock(request_context_.get(), {1}, add).ec);
+    EXPECT_EQ(2u, meta_indexer_->GetLocationCount());
+    const auto remove = [](const LocationIdVector &, ErrorCode, size_t, PropertyMap &, CacheLocationMap &) {
+        return std::make_pair(MA_DELETE, EC_OK);
+    };
+    ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteBlock(request_context_.get(), {1}, remove).ec);
+    EXPECT_EQ(0u, meta_indexer_->GetLocationCount());
+    seed = {{{"a", MakeLocation("a", "uri")}, {"b", MakeLocation("b", "uri")}}};
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {1}, seed, properties).ec);
+    ASSERT_EQ(EC_OK, meta_indexer_->Delete(request_context_.get(), {1}).ec);
+    EXPECT_EQ(0u, meta_indexer_->GetLocationCount());
+}
+
+TEST_F(MetaIndexerTest, TestLegacyMetadataStartsLogicalLocationCountAtZero) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({"max_key_count":100,"mutex_shard_num":8,
+                                  "meta_storage_backend_config":{"storage_type":"dummy"}})"));
+    PropertyMap metadata{{METADATA_PROPERTY_KEY_COUNT, "3"}};
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->PutMetaData(metadata));
+    ASSERT_EQ(EC_OK, meta_indexer_->RecoverMetaData());
+    EXPECT_EQ(3, meta_indexer_->GetKeyCount());
+    EXPECT_EQ(0u, meta_indexer_->GetLocationCount());
+    ASSERT_EQ(EC_OK, meta_indexer_->SaveMetaData());
+    PropertyMap saved_metadata;
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->GetMetaData(saved_metadata));
+    EXPECT_EQ("3", saved_metadata[METADATA_PROPERTY_KEY_COUNT]);
+    EXPECT_EQ("0", saved_metadata[METADATA_PROPERTY_LOCATION_COUNT]);
+
+    metadata[METADATA_PROPERTY_LOCATION_COUNT] = "7";
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->PutMetaData(metadata));
+    ASSERT_EQ(EC_OK, meta_indexer_->RecoverMetaData());
+    EXPECT_EQ(7u, meta_indexer_->GetLocationCount());
+}
+
+TEST_F(MetaIndexerTest, TestMetadataPersistAndRecover) {
+    const std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "persist_metadata_interval_time_ms" : 0,
+        "meta_storage_backend_config" : { "storage_type" : "dummy" }
+    })";
+    const auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
+    meta_indexer_config->FromJsonString(configStr);
+    const std::string path = GetPrivateTestRuntimeDataPath() + "meta_dummy_backend_file";
+    meta_indexer_config->meta_storage_backend_config_->SetStorageUri("file://" + path);
+
+    // verify fresh init behavior
+    {
+        meta_indexer_ = std::make_shared<MetaIndexer>();
+        ASSERT_EQ(ErrorCode::EC_OK, meta_indexer_->Init(/* instance_id */ "test_instance_01", meta_indexer_config));
+
+        ASSERT_EQ(0, meta_indexer_->GetKeyCount());
+        for (auto &v : meta_indexer_->storage_usage_data_.storage_usage_by_type_) {
+            ASSERT_EQ(0, v.load());
+        }
+    }
+
+    // persist
+    meta_indexer_->key_count_.store(3);
+    meta_indexer_->location_count_.store(5);
+    const std::vector<std::uint64_t> expected_usage_vec{1, 100, 200, 300, 400, 500, 600, 700, 800, 900};
+    ASSERT_EQ(expected_usage_vec.size(), meta_indexer_->storage_usage_data_.storage_usage_by_type_.size());
+    for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+        meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).store(expected_usage_vec.at(i));
+    }
+    meta_indexer_->PersistMetaData();
+
+    // verify recovery behavior
+    {
+        meta_indexer_ = std::make_shared<MetaIndexer>();
+        ASSERT_EQ(ErrorCode::EC_OK, meta_indexer_->Init(/* instance_id */ "test_instance_01", meta_indexer_config));
+
+        ASSERT_EQ(3, meta_indexer_->GetKeyCount());
+        ASSERT_EQ(5u, meta_indexer_->GetLocationCount());
+        for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
+        }
+    }
+}
+
+TEST_F(MetaIndexerTest, TestRetireDeletesMetadataWithoutDestructorRewrite) {
+    auto config = std::make_shared<MetaIndexerConfig>();
+    config->SetMutexShardNum(8);
+    config->SetMaxKeyCount(100);
+    config->SetPersistMetaDataIntervalTimeMs(1000);
+    auto backend_config = std::make_shared<MetaStorageBackendConfig>("dummy");
+    const std::string path = GetPrivateTestRuntimeDataPath() + "finalize_removal";
+    backend_config->SetStorageUri("file://" + path);
+    config->SetMetaStorageBackendConfig(backend_config);
+
+    auto indexer = std::make_shared<MetaIndexer>();
+    ASSERT_EQ(EC_OK, indexer->Init("finalize_removal", config));
+    indexer->key_count_.store(3);
+    indexer->SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_NFS, 1024);
+    indexer->PersistMetaData();
+    indexer->key_count_.store(0);
+    indexer->storage_usage_data_.Reset();
+    ASSERT_EQ(EC_OK, indexer->Retire());
+    indexer.reset();
+    EXPECT_FALSE(std::filesystem::exists(path + "_finalize_removal"));
+
+    auto recovered = std::make_shared<MetaIndexer>();
+    ASSERT_EQ(EC_OK, recovered->Init("finalize_removal", config));
+    EXPECT_EQ(0, recovered->GetKeyCount());
+    EXPECT_EQ(0, recovered->GetStorageUsage());
+    FieldMap metadata;
+    EXPECT_EQ(EC_NOENT, recovered->backend_manager_->GetMetaData(metadata));
+}
+
+TEST_F(MetaIndexerTest, TestStorageUsageDataManipulation) {
+    std::string configStr = R"({
+        "max_key_count" : 100,
+        "mutex_shard_num" : 8,
+        "persist_metadata_interval_time_ms" : 0,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+
+    ASSERT_EQ(EC_OK, InitIndexer(configStr));
+
+    // test get/set
+    {
+        meta_indexer_->storage_usage_data_.Reset();
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsage());
+
+        auto type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+        std::vector<std::uint64_t> expected_usage_vec{0, 100, 200, 300, 400, 0, 0, 700, 800, 900};
+
+        type = DataStorageType::DATA_STORAGE_TYPE_HF3FS;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_MOONCAKE;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+
+        for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
+        }
+
+        type = DataStorageType::DATA_STORAGE_TYPE_HF3FS;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_MOONCAKE;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+        ASSERT_EQ(300, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+
+        std::uint64_t expect_usage = 0;
+        for (std::size_t i = 0; i < expected_usage_vec.size(); ++i) {
+            const auto usage_type = static_cast<DataStorageType>(i);
+            if (!IsEventReportStorageType(usage_type)) {
+                expect_usage += expected_usage_vec[i];
+            }
+        }
+        ASSERT_EQ(expect_usage, meta_indexer_->GetStorageUsage());
+    }
+
+    // test add/sub
+    {
+        meta_indexer_->storage_usage_data_.Reset();
+        auto type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+        std::vector<std::uint64_t> expected_usage_vec{0, 100, 200, 300, 400, 0, 0, 0, 0, 900};
+
+        type = DataStorageType::DATA_STORAGE_TYPE_HF3FS;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+        meta_indexer_->AddStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)) + 16,
+                  meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 1024);         // would underflow
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(type)); // expect to be proper handled
+
+        type = DataStorageType::DATA_STORAGE_TYPE_MOONCAKE;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+        meta_indexer_->AddStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)) + 16,
+                  meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 1024);         // would underflow
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(type)); // expect to be proper handled
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+        meta_indexer_->AddStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)) + 16,
+                  meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 1024);         // would underflow
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(type)); // expect to be proper handled
+
+        type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+        meta_indexer_->AddStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)) + 16,
+                  meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 1024);         // would underflow
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(type)); // expect to be proper handled
+
+        type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+        meta_indexer_->SetStorageUsageByType(type, expected_usage_vec.at(static_cast<std::size_t>(type)));
+        meta_indexer_->AddStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)) + 16,
+                  meta_indexer_->GetStorageUsageByType(type));
+        meta_indexer_->SubStorageUsageByType(type, 16);
+        ASSERT_EQ(expected_usage_vec.at(static_cast<std::size_t>(type)), meta_indexer_->GetStorageUsageByType(type));
+    }
+
+    // test special case: DATA_STORAGE_TYPE_VCNS_HF3FS behavior as DATA_STORAGE_TYPE_HF3FS
+    {
+        meta_indexer_->storage_usage_data_.Reset();
+        std::vector<std::uint64_t> expected_usage_vec{0, 128, 0, 0, 0, 0, 0, 0, 0, 0};
+
+        meta_indexer_->SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS, 128);
+        ASSERT_EQ(128, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS));
+        ASSERT_EQ(128, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+        for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
+        }
+
+        meta_indexer_->AddStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS, 16);
+        ASSERT_EQ(128 + 16, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS));
+        ASSERT_EQ(128 + 16, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+
+        meta_indexer_->SubStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS, 16);
+        ASSERT_EQ(128, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS));
+        ASSERT_EQ(128, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+        for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
+        }
+
+        meta_indexer_->SubStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS, 1024); // would underflow
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS));
+        ASSERT_EQ(0, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+        expected_usage_vec[1] = 0;
+        for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
+        }
+    }
+}
+
+TEST_F(MetaIndexerTest, TestStorageUsageDataSeriDeseri) {
+    StorageUsageData storage_usage_data;
+
+    // Successful round-trip: serialize then deserialize
+    {
+        std::vector<std::uint64_t> expected_usage_vec{1, 100, 200, 300, 400, 500, 600, 700, 800, 900};
+
+        storage_usage_data.Reset();
+        for (std::size_t i = 0; i != expected_usage_vec.size(); ++i) {
+            storage_usage_data.storage_usage_by_type_.at(i).store(expected_usage_vec.at(i));
+        }
+
+        std::string serialized = storage_usage_data.Serialize();
+        ASSERT_EQ(
+            R"({"unknown":1,"hf3fs":100,"mooncake":200,"pace":300,"file":400,"vcns_hf3fs":500,"dummy":600,"event_report_l1p5":700,"event_report_l2":800,"pace_ssd":900})",
+            serialized);
+
+        storage_usage_data.Reset();
+        ASSERT_EQ(EC_OK, storage_usage_data.Deserialize(serialized));
+        for (std::size_t i = 0; i != storage_usage_data.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), storage_usage_data.storage_usage_by_type_.at(i).load());
+        }
+    }
+
+    // Legal input: keys in different order
+    {
+        const std::vector<std::uint64_t> expected_usage_vec{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        storage_usage_data.Reset();
+        ASSERT_EQ(
+            EC_OK,
+            storage_usage_data.Deserialize(
+                R"({"pace_ssd":10,"event_report_l2":9,"event_report_l1p5":8,"dummy":7,"vcns_hf3fs":6,"file":5,"pace":4,"mooncake":3,"hf3fs":2,"unknown":1})"));
+        for (std::size_t i = 0; i != storage_usage_data.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), storage_usage_data.storage_usage_by_type_.at(i).load());
+        }
+    }
+
+    // Legal input: partial JSON (missing keys default to 0)
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 99);
+        ASSERT_EQ(EC_OK, storage_usage_data.Deserialize(R"({"hf3fs":100,"mooncake":200})"));
+        ASSERT_EQ(100, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+        ASSERT_EQ(200, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE));
+        ASSERT_EQ(0, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+        ASSERT_EQ(0, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD));
+        ASSERT_EQ(0, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_NFS));
+        ASSERT_EQ(0, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    }
+
+    // Keep persisted metadata readable by older binaries until SSD accounting
+    // is actually used; a zero-valued new field is intentionally omitted.
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 10);
+        EXPECT_EQ(
+            R"({"unknown":0,"hf3fs":0,"mooncake":0,"pace":10,"file":0,"vcns_hf3fs":0,"dummy":0,"event_report_l1p5":0,"event_report_l2":0})",
+            storage_usage_data.Serialize());
+    }
+
+    // Legal input: whitespace-padded JSON
+    {
+        const std::vector<std::uint64_t> expected_usage_vec{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        storage_usage_data.Reset();
+        ASSERT_EQ(EC_OK,
+                  storage_usage_data.Deserialize("  "
+                                                 "{\"unknown\":1,\"hf3fs\":2,\"mooncake\":3,\"pace\":4,\"file\":5,"
+                                                 "\"vcns_hf3fs\":6,\"dummy\":7,\"event_report_l1p5\":8,"
+                                                 "\"event_report_l2\":9,\"pace_ssd\":10}  "));
+        for (std::size_t i = 0; i != storage_usage_data.storage_usage_by_type_.size(); ++i) {
+            ASSERT_EQ(expected_usage_vec.at(i), storage_usage_data.storage_usage_by_type_.at(i).load());
+        }
+    }
+
+    // Empty string
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 888);
+        ASSERT_EQ(EC_ERROR, storage_usage_data.Deserialize(""));
+        // Original data must not be modified on error
+        ASSERT_EQ(888, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // Malformed data: not valid JSON (old comma-separated format)
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 777);
+        ASSERT_EQ(EC_ERROR, storage_usage_data.Deserialize("0,abc,2,3,4,5"));
+        // Original data must not be modified on error
+        ASSERT_EQ(777, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // Malformed data: JSON array instead of object
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 777);
+        ASSERT_EQ(EC_ERROR, storage_usage_data.Deserialize("[1,2,3,4,5,6]"));
+        // Original data must not be modified on error
+        ASSERT_EQ(777, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // Malformed data: non-integer value for a key
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 777);
+        ASSERT_EQ(EC_ERROR,
+                  storage_usage_data.Deserialize(
+                      R"({"unknown":0,"hf3fs":"not_a_number","mooncake":2,"pace":3,"file":4,"vcns_hf3fs":5})"));
+        // Original data must not be modified on error
+        ASSERT_EQ(777, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // Malformed data: floating-point value
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 777);
+        ASSERT_EQ(EC_ERROR,
+                  storage_usage_data.Deserialize(
+                      R"({"unknown":0,"hf3fs":1.5,"mooncake":2,"pace":3,"file":4,"vcns_hf3fs":5})"));
+        // Original data must not be modified on error
+        ASSERT_EQ(777, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // Unrecognized key: must be rejected and leave data unchanged
+    {
+        storage_usage_data.Reset();
+        storage_usage_data.SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 888);
+        ASSERT_EQ(EC_ERROR, storage_usage_data.Deserialize(R"({"future_type": 999, "hf3fs": 10})"));
+        // Original data must not be modified on error
+        ASSERT_EQ(888, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+
+    // "unknown" is a legitimate key and must still be accepted.
+    {
+        storage_usage_data.Reset();
+        ASSERT_EQ(EC_OK, storage_usage_data.Deserialize(R"({"unknown":7,"hf3fs":10})"));
+        ASSERT_EQ(7u,
+                  storage_usage_data.storage_usage_by_type_
+                      .at(static_cast<std::size_t>(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN))
+                      .load());
+        ASSERT_EQ(10, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+}

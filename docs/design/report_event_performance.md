@@ -629,7 +629,7 @@ key metadata miss 为 `0.438/0.438ms`。批量 LRU 前的同机 1M metadata/all-
 可复现命令：
 
 ```bash
-bazelisk test -c opt //src/master/kv_cache_manager/manager/test:GetHostCacheStateBenchmark \
+bazelisk test -c opt //kv_cache_manager/manager/test:GetHostCacheStateBenchmark \
   --test_output=streamed --test_arg=--gtest_also_run_disabled_tests
 ```
 
@@ -1061,7 +1061,7 @@ system-wide futex trace 在 792 个成功的 10k 请求窗口内，按当前 ser
 
 - Release 定向 `LruCacheTest`、`meta_local_backend_test`、`meta_indexer_test`、
   `ProtoMessageJsonUtilTest` 全绿；最终真实 HTTP snapshot/并发/失败功能套件 36/36 全绿；
-- `bazelisk test --config=release --test_output=errors --nocache_test_results //src/master/kv_cache_manager/...` 分析 351 个
+- `bazelisk test --config=release --test_output=errors --nocache_test_results //kv_cache_manager/...` 分析 351 个
   target，发现 107 个 test；106 个通过，唯一未执行的 `SdkBufferCheckUtilTest` 由 BUILD 在无 CUDA/MUSA 平台
   显式标记 incompatible；
 - 仓库根 `//...` 会在 analysis 阶段因可选 `//3rdparty/tair_mempool` 引用未声明的 `@tair_mempool` 失败，
@@ -1191,7 +1191,7 @@ binary 的 glibc 比例仍是保守上界；没有证据支持无界 object pool
 - `CacheManagerTest` 10 个 shard 覆盖 ADD/DELETE/SNAPSHOT、last-op-wins、failure closure、capacity 和同请求
   location-id 共享；真实 HTTP snapshot 套件 36/36、双类型兼容套件 20/20 通过；
 - reporter lifecycle 定向阻塞回归连续 50/50 通过；全量 `bazel test --config=release
-  //src/master/kv_cache_manager/...` 共发现 107 个目标，106 个可执行目标全部通过，另 1 个 GPU-only 目标因环境不兼容跳过；
+  //kv_cache_manager/...` 共发现 107 个目标，106 个可执行目标全部通过，另 1 个 GPU-only 目标因环境不兼容跳过；
 - 修改 canonical parser 时必须维持“无法证明 canonical 就 fallback”的 fail-safe 边界；修改 borrowed id 时
   必须证明 owner 覆盖整个同步 Batch 调用。不得把裸指针写入 backend、队列、cleanup callback 或 response。
 
@@ -1278,7 +1278,7 @@ parser，收益上界约 5% 且兼容性风险明显。shared_ptr/LRU 与最终 
   `meta_local_backend_test` 必须保持全绿；
 - 提交前必须重新跑 pure-local HTTP snapshot 套件 41/41（36 functional + 5 benchmark）、旧 ReportEvent
   兼容套件 21/21（20 functional + 1 benchmark）、完整 Release
-  `//src/master/kv_cache_manager/...`（无 GPU 环境预期 106 pass + 1 incompatible）；
+  `//kv_cache_manager/...`（无 GPU 环境预期 106 pass + 1 incompatible）；
 - 性能测试必须确认启动进程 maps 中加载 jemalloc。实验性 URI prefix cache、直接重建最终 spec vector 和 LRU
   shard rotation 都已因无收益或回退撤销，后续 AI 不应在没有新的 paired A/B 证据时重复引入。
 
@@ -1405,7 +1405,7 @@ batch vector，modifier 构造新 immutable value 时再释放这份临时引用
   subset validation 和旧值延迟析构；
 - `TestGetHostCacheStateConcurrentWithReportEventAndHostDown` 在 Release 下重复 200 个 sharded runs 全绿，覆盖查询
   与连续 immutable replacement、HOST_DOWN 可见性切换并发；定向 local backend、MetaIndexer、CacheManager 测试全绿；
-- 最终完整 Release `//src/master/kv_cache_manager/...` 为 106 个可执行测试全绿、1 个 GPU-only 测试按预期 skip；最终链接
+- 最终完整 Release `//kv_cache_manager/...` 为 106 个可执行测试全绿、1 个 GPU-only 测试按预期 skip；最终链接
   HTTP 二进制的 snapshot 套件 36 functional + 5 benchmark 全绿，旧协议/双类型套件 20 functional + 1 benchmark
   全绿。`/proc/<pid>/environ` 和 `maps` 同时确认加载 `/usr/lib64/libjemalloc.so.2`；
 - 八组交错顺序的同机 20K paired A/B：create `61.017 -> 60.911ms`（符合预期，new-key 路径基本中性），existing
@@ -1508,7 +1508,7 @@ escaped quote/backslash/newline、合法 `\u0000`、Unicode escape、raw NUL 拒
 
 最终源码重新构建后完成以下门禁（均为 pure-local metadata，不依赖 Redis）：
 
-- Release `//src/master/kv_cache_manager/...`：106 个可执行测试通过，1 个 GPU-only 测试按预期 skip；
+- Release `//kv_cache_manager/...`：106 个可执行测试通过，1 个 GPU-only 测试按预期 skip；
 - snapshot HTTP：36 functional + 5 benchmark 全绿；20K scaling 对 create/update 后逐点查询验证最终 URI；
 - 旧协议/双 storage type HTTP：20 functional + 1 mixed benchmark 全绿；
 - `TestGetHostCacheStateConcurrentWithReportEventAndHostDown` 连续 200 次通过；最终二进制的 8 writer × 50 个
@@ -1602,7 +1602,7 @@ HTTP body copy、RMW scratch、borrowed old owner 都已经收敛后重新按调
 
 全部测试使用 pure-local metadata，不依赖 Redis：
 
-- Release bazel test //src/master/kv_cache_manager/...：106 个可执行测试通过，1 个 GPU-only 测试按预期 skip；
+- Release bazel test //kv_cache_manager/...：106 个可执行测试通过，1 个 GPU-only 测试按预期 skip；
 - 最终 Release HTTP 二进制：snapshot 36 functional + 5 benchmark 全绿；旧协议/双 storage type
   20 functional + 1 benchmark 全绿；
 - snapshot 20K scaling 在同一最终进程中为 create/update 59.25/48.70ms，随后逐点查询校验最终 URI；
@@ -1638,7 +1638,7 @@ pure-local Release 验证结果：
 - `CacheManagerTest` 全量重跑通过；其中一次并行构建压力下已有的 `TestFilterWriteCache_StaleSuffix` 报
   `std::future_error: Broken promise`，该用例隔离重复 100 次以及随后全量重跑均未复现，因此未把偶发结果误判为
   本轮生产缺陷或静默修改无关代码；
-- `bazel test --config=release //src/master/kv_cache_manager/...` 共 106 个可执行测试通过，1 个 GPU-only 测试按预期跳过。
+- `bazel test --config=release //kv_cache_manager/...` 共 106 个可执行测试通过，1 个 GPU-only 测试按预期跳过。
 
 同一 Release 进程的功能后性能门禁仍保持：20K ReportEvent create/update 为 58.96/50.38ms；20K-key
 GetHostCacheState local serial p50/p99/avg 为 14.92/16.03/15.11ms。该共享机数据只证明本轮测试加强没有引入明显
@@ -1676,7 +1676,7 @@ pure-local Release 验证结果：
   重复 20 次通过；
 - 真实 HTTP snapshot 功能集 37/37、legacy/dual-storage 功能集 20/20 全绿；另外直接发送保留重复 JSON member
   的小 heartbeat 和大于 40 KiB heartbeat，均返回 HTTP 400，证明 handler 两条 parser 路径行为一致；
-- `bazel test --config=release //src/master/kv_cache_manager/... --nocache_test_results`：106 个可执行测试通过，1 个
+- `bazel test --config=release //kv_cache_manager/... --nocache_test_results`：106 个可执行测试通过，1 个
   GPU-only 测试按预期跳过；
 - 同一 Release + jemalloc 进程的 20K ReportEvent create/update 为 55.86/48.20ms；20K-key GetHostCacheState
   local serial p50/p99/avg 为 14.15/14.74/14.17ms，16-way p50/p99 为 35.88/50.53ms。数据表明本轮兼容修复和测试
@@ -1756,7 +1756,7 @@ location 指针带出 item lock 虽可少一次 owner add-ref，但 ReportEvent 
   多 presence word、75 个 required spec 跨 word，以及 40K key 跨 4096/16384 边界；Mamba fast path 与保留的
   full-materialize path 逐项差分；极端 `chunk_size=SIZE_MAX` 也会被安全收敛为单个 suffix range，不发生整数回绕；
 - 上述并行/生命周期重点用例 20 轮重复通过；MetaSearcherTest、CacheManagerTest 全量通过；
-- `bazel test --config=release --nocache_test_results //src/master/kv_cache_manager/...` 为 106 个测试通过，1 个 GPU-only 测试
+- `bazel test --config=release --nocache_test_results //kv_cache_manager/...` 为 106 个测试通过，1 个 GPU-only 测试
   按预期 skip；
 - 当前 Release server 的 snapshot HTTP 功能集 37/37 全绿，覆盖 ReportEvent ADD/DELETE/SNAPSHOT、heartbeat/
   host-down、部分失败、并发 generation 与 GetHostCacheState 可见性。
@@ -1792,7 +1792,7 @@ local compact read 还去掉了一个确定的逐 key 冗余：未配置 revisit
   host stop/metadata miss 为 0.43~0.47ms/0.42~0.44ms。共享机波动仍然明显，因此保留可配置 worker 数和默认 4，
   不把单机数字声明为 SLA。
 
-最终 `bazel test --config=release --nocache_test_results //src/master/kv_cache_manager/...` 为 106 个可执行测试全部通过，1 个
+最终 `bazel test --config=release --nocache_test_results //kv_cache_manager/...` 为 106 个可执行测试全部通过，1 个
 GPU-only 测试按预期跳过。上述 mixed 结果也说明渐进 query 没有通过扩大 LRU/item 锁范围把 ReportEvent 写路径拖慢。
 
 ### 5.28 2026-08-10 恢复数据 URI 校验、渐进取消差分与最终门禁
@@ -1839,6 +1839,6 @@ GPU-only 测试按预期跳过。上述 mixed 结果也说明渐进 query 没有
   连续 20 轮通过，ReportEvent/Get/host-down 并发生命周期用例在 Bazel 10-shard 配置下 300 个 run 全部通过；
 - MigrationManager 完整测试进程连续 50 轮通过，两个 stale-cache 用例各 500 个 shard-run 通过；
 - 使用当前工作树独立 Bazel output base 执行
-  `bazel test --config=release --nocache_test_results --test_output=errors --jobs=8 //src/master/kv_cache_manager/...`：
+  `bazel test --config=release --nocache_test_results --test_output=errors --jobs=8 //kv_cache_manager/...`：
   106 个可执行测试全部通过，1 个 GPU-only 测试按预期跳过。工作树迁移后复用旧绝对路径 output base 曾导致 7 个
   用例在 0ms 内因 runfiles 缺失失败；独立重建后这些用例全部通过，未把基础设施假失败当作代码缺陷。

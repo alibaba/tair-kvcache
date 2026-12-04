@@ -3,8 +3,8 @@
 #include <memory>
 #include <utility>
 
-#include "src/master/common/env_util.h"
-#include "src/master/common/hash_util.h"
+#include "kv_cache_manager/common/env_util.h"
+#include "kv_cache_manager/common/hash_util.h"
 namespace kv_cache_manager {
 
 size_t SdkBufferCheckUtil::min_cal_byte_size_ = EnvUtil::GetEnv("KVCM_CHECK_IOV_BYTE_SIZE", 4);

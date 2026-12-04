@@ -42,7 +42,7 @@ cc_library(
     deps = [
         "//kv_cache_manager/client:common",
         "//kv_cache_manager/client/src/internal/config",
-        "//src/master/data_storage:common_define",
+        "//kv_cache_manager/data_storage:common_define",
     ],
 )
 
@@ -91,13 +91,13 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
-        "//src/master/common:lock_free_thread_pool",
+        "//kv_cache_manager/common:lock_free_thread_pool",
         "//kv_cache_manager/client:common",
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/util",
-        "//src/master/common",
-        "//src/master/data_storage",
-        "//src/master/data_storage:common_define",
+        "//kv_cache_manager/common",
+        "//kv_cache_manager/data_storage",
+        "//kv_cache_manager/data_storage:common_define",
     ] + select({
         ":using_cuda": [
             ":sdk_buffer_check_util",
@@ -120,7 +120,7 @@ cc_library(
         "//conditions:default": [],
     }) + select({
         ":enable_tair_mempool": [
-            "@tair_kvcache_ext//src/client/internal_sdk/src/internal/sdk:tair_mempool_sdk",
+            "//stub_source/kv_cache_manager/client/src/internal/sdk:tair_mempool_sdk",
         ],
         "//conditions:default": [],
     }),
@@ -147,8 +147,8 @@ cuda_library(
     }),
     deps = [
         "//kv_cache_manager/client:common",
-        "//src/master/common:hash_util",
-        "//src/master/common:logger",
+        "//kv_cache_manager/common:hash_util",
+        "//kv_cache_manager/common:logger",
     ],
 )
 
@@ -183,8 +183,8 @@ cc_library(
     }),
     deps = [
         "//kv_cache_manager/client:common",
-        "//src/master/common:hash_util",
-        "//src/master/common:logger",
+        "//kv_cache_manager/common:hash_util",
+        "//kv_cache_manager/common:logger",
         "@local_config_musa//:musa",
     ],
 )

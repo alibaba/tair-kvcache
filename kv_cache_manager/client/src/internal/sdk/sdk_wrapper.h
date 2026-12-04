@@ -8,7 +8,7 @@
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_type.h"
-#include "src/master/data_storage/data_storage_uri.h"
+#include "kv_cache_manager/data_storage/data_storage_uri.h"
 
 namespace kv_cache_manager {
 class StorageConfig;

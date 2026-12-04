@@ -19,7 +19,7 @@ from kv_cache_manager.py_connector.common.service_discovery_factory import (
 
 
 _SPECTRUM_MODULE = (
-    "tair_kvcache_plugins.spectrum_service_discovery"
+    "stub_source.kv_cache_manager.py_connector.common.spectrum_service_discovery"
 )
 
 

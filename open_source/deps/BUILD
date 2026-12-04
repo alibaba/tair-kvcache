@@ -28,8 +28,8 @@ compile_pip_requirements(
     src = "requirements_cpu.txt",
     extra_args = PIP_EXTRA_ARGS,
     extra_data = [
-        "@tair_kvcache_deps//:requirements_base.txt",
-        "@tair_kvcache_deps//:requirements_kvcm_ops.txt",
+        "//open_source/deps:requirements_base.txt",
+        "//open_source/deps:requirements_kvcm_ops.txt",
     ],
     requirements_txt = "requirements_lock_cpu.txt",
     tags = ["manual"],

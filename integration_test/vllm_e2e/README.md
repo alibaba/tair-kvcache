@@ -74,7 +74,7 @@ them and they must be requested explicitly (see below).
 Build prerequisites (from the repo root):
 
 ```bash
-bazelisk build //src/master:kv_cache_manager_bin \
+bazelisk build //kv_cache_manager:kv_cache_manager_bin \
   //kv_cache_manager/client/pybind:kvcm_py_client_lib_wheel \
   //kv_cache_manager/py_connector/vllm:kvcm_vllm_connector_wheel \
   --per_file_copt='external/jsoncpp_git/.*@-Wno-error'

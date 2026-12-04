@@ -10,7 +10,7 @@ cc_library(
     ],
     deps = [
         ":base_stub",
-        "//src/master/protocol/protobuf:service_cc_grpc",
+        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
     ],
 )
 
@@ -22,8 +22,8 @@ cc_library(
     deps = [
         "//kv_cache_manager/client:client_api",
         "//kv_cache_manager/client/src/internal/util",
-        "//src/master/common:logger",
-        "//src/master/config",
-        "//src/master/service/util:manager_message_proto_util",
+        "//kv_cache_manager/common:logger",
+        "//kv_cache_manager/config",
+        "//kv_cache_manager/service/util:manager_message_proto_util",
     ],
 )

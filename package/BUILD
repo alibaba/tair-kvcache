@@ -16,7 +16,7 @@ bundle_tar(
 bundle_files(
     name = "pkg_bin",
     srcs = [
-        "//src/master:kv_cache_manager_bin",
+        "//kv_cache_manager:kv_cache_manager_bin",
     ],
     prefix = "bin",
 )
@@ -92,7 +92,7 @@ bundle_tar(
 bundle_files(
     name = "optimizer_pkg_bin",
     srcs = [
-        "//src/master/optimizer:online_optimizer_server_main",
+        "//kv_cache_manager/optimizer:online_optimizer_server_main",
     ],
     prefix = "bin",
 )

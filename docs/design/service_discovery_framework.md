@@ -517,7 +517,7 @@ type 读取以及 route-refresh 线程构造/启动中的任意一步失败时�
 `check_response=False`，也只跳过业务状态检查，不能跳过 HTTP 与公共 envelope 校验。
 
 开源构建可直接使用 `static://`；需要内部实现的 scheme 仍由对应的
-`internal_source` 实现提供，通用 Client 不依赖具体服务发现类型。
+`stub_source` 实现提供，通用 Client 不依赖具体服务发现类型。
 
 ### 配置集成示例
 

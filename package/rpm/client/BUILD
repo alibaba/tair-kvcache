@@ -4,7 +4,6 @@ load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 pkg_rpm(
     name = "kv-cache-manager-client-rpm",
     package_name = "kv-cache-manager-client",
-    visibility = ["//visibility:public"],
     srcs = [
         ":rpm_client_commit_info",
         ":rpm_client_include",

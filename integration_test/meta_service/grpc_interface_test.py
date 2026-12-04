@@ -3,7 +3,7 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.json_format import ParseDict
 
 # Import protobuf classes for gRPC client
-from src.master.protocol.protobuf.meta_service_pb2 import (
+from kv_cache_manager.protocol.protobuf.meta_service_pb2 import (
     RegisterInstanceRequest,
     GetInstanceInfoRequest,
     GetCacheLocationRequest,
@@ -22,7 +22,7 @@ from src.master.protocol.protobuf.meta_service_pb2 import (
     GetCacheLocationResponse,
     StartWriteCacheResponse,
 )
-from src.master.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
+from kv_cache_manager.protocol.protobuf.meta_service_pb2_grpc import MetaServiceStub
 import integration_test.meta_service.meta_interface_cases as cases
 
 

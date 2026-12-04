@@ -2,7 +2,7 @@
 
 #include "kv_cache_manager/client/src/meta_client_impl.h"
 #include "kv_cache_manager/client/src/transfer_client_impl.h"
-#include "src/master/common/logger.h"
+#include "kv_cache_manager/common/logger.h"
 
 #define DEFER(...) __VA_ARGS__
 #define CHECK_CLIENT_BASE(client, return_value)                                                                        \

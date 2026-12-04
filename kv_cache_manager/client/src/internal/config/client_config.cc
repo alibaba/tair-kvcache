@@ -1,7 +1,7 @@
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
-#include "src/master/common/logger.h"
+#include "kv_cache_manager/common/logger.h"
 namespace kv_cache_manager {
 
 bool ClientConfig::FromRapidValue(const rapidjson::Value &rapid_value) {

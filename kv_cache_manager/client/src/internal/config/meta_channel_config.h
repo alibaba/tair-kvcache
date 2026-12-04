@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/master/common/jsonizable.h"
+#include "kv_cache_manager/common/jsonizable.h"
 
 namespace kv_cache_manager {
 

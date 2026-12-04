@@ -6,11 +6,11 @@
 #include <unistd.h>
 #include <unordered_map>
 
-#include "src/master/common/lock_free_thread_pool.h"
+#include "kv_cache_manager/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
-#include "src/master/common/logger.h"
-#include "src/master/data_storage/storage_config.h"
+#include "kv_cache_manager/common/logger.h"
+#include "kv_cache_manager/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 

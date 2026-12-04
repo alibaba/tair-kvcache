@@ -3,7 +3,7 @@
 import grpc
 from google.protobuf.json_format import MessageToDict, ParseDict
 
-from src.master.protocol.protobuf.optimizer_service_pb2 import (
+from kv_cache_manager.protocol.protobuf.optimizer_service_pb2 import (
     CreateInstanceGroupRequest,
     UpdateInstanceGroupRequest,
     RemoveInstanceGroupRequest,
@@ -16,7 +16,7 @@ from src.master.protocol.protobuf.optimizer_service_pb2 import (
     OptimizerListInstancesRequest,
     OptimizerResetStatsRequest,
 )
-from src.master.protocol.protobuf.optimizer_service_pb2_grpc import OptimizerServiceStub
+from kv_cache_manager.protocol.protobuf.optimizer_service_pb2_grpc import OptimizerServiceStub
 
 import integration_test.optimizer_test.optimizer_interface_cases as cases
 

@@ -93,6 +93,6 @@ install -m 755 /usr/lib/*-linux-gnu/libcrypto.so.1.1 \
 /sbin/ldconfig
 
 %changelog
-* Thu Feb 05 2026 xiyu.wxy - 1.0.1-1
-* Fri May 23 2025 LXQ - 1.0.0-1
+* Thu Feb 05 2026 xiyu.wxy <xiyu.wxy@alibaba-inc.com> - 1.0.1-1
+* Fri May 23 2025 LXQ <lxq271332@alibaba-inc.com> - 1.0.0-1
 - Initial release

@@ -22,12 +22,6 @@ py_test(
 )
 
 py_test(
-    name = "test_service_discovery_factory",
-    srcs = ["test_service_discovery_factory.py"],
-    deps = ["//kv_cache_manager/py_connector/common:manager_client"],
-)
-
-py_test(
     name = "test_data_transfer_results",
     srcs = ["test_data_transfer_results.py"],
     tags = ["no-remote-exec"],

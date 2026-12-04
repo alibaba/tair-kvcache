@@ -16,8 +16,8 @@ py_binary(
     deps = [
         ":grpcio",
         ":protobuf",
-        "//src/master/protocol/protobuf:admin_service_py_proto",
-        "//src/master/protocol/protobuf:debug_service_py_proto",
-        "//src/master/protocol/protobuf:meta_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:admin_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:debug_service_py_proto",
+        "//kv_cache_manager/protocol/protobuf:meta_service_py_proto",
     ],
 )

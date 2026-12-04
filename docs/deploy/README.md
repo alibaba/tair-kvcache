@@ -18,7 +18,7 @@ docker run kv_cache_manager_prod
 - 如果需要修改参数，可以直接添加env ```docker run kv_cache_manager_prod --env xxxx=xxxx```
 ### 从源码启动
 ```
-bazel run //src/master:main
+bazel run //kv_cache_manager:main
 ```
 ### 参数配置
 可配置参数请参考文档：[configuration.md](../configuration.md)

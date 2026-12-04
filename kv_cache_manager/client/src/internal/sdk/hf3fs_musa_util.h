@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/master/common/logger.h"
+#include "kv_cache_manager/common/logger.h"
 
 #ifdef USING_MUSA
 #include <musa_runtime.h>

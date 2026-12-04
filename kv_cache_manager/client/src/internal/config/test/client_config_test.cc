@@ -4,7 +4,7 @@
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/config/test/config_test_base.h"
-#include "src/master/common/logger.h"
+#include "kv_cache_manager/common/logger.h"
 
 using namespace kv_cache_manager;
 

@@ -31,14 +31,14 @@
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
-#include "src/master/common/lock_free_thread_pool.h"
+#include "kv_cache_manager/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 #include "kv_cache_manager/client/src/internal/sdk/test/fake_slow_sdk.h"
-#include "src/master/common/unittest.h"
-#include "src/master/data_storage/data_storage_uri.h"
-#include "src/master/data_storage/storage_config.h"
+#include "kv_cache_manager/common/unittest.h"
+#include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "kv_cache_manager/data_storage/storage_config.h"
 
 using namespace kv_cache_manager;
 

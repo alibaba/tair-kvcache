@@ -61,7 +61,7 @@ grpc_max_threads 继续限制同步 Admin/Debug 和 Optimizer；正数也作为�
 ## 指标
 
 每个 metrics.report_interval_ms 周期先原子获取工作池快照，再调用 reporter；停机在周期线程退出后上报最终快照。
-以下指标进入 MetricsRegistry，支持 Logging、Prometheus。
+以下指标进入 MetricsRegistry，支持 Logging、Prometheus 和 KMonitor。
 
 | 指标 | 口径 |
 |---|---|
@@ -107,7 +107,7 @@ Worker 维护排空计数；异常只在协议边界转换，gRPC返回UNKNOWN�
 - MetaServiceGRpcDispatchTest：真实 socket、1/2/3/4/5 poller、满队列快速拒绝、持续 transport 回调下 BUSY 回包、陈旧时钟下的相对期限、取消/超时、门禁及停机。
 - CoroHttpDispatchTest：单 IO 线程推进、恢复 IO、Arena/缓存 JSON 生命周期。
 - ServerMetricsTest：窗口上报、空闲归零、累计计数、最终快照。
-- LoggingMetricsReporterTest：指标进入实际 reporter。
+- LoggingMetricsReporterTest / KmonitorMetricsReporterTest：指标进入实际 reporter。
 - //integration_test/service_dispatch:service_dispatch_smoke：独立真实进程、HTTP/gRPC、Logging、混合并发及停机。
 - //integration_test/meta_service:all：原有功能回归。
 

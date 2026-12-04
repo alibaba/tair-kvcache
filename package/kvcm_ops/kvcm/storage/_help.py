@@ -15,8 +15,8 @@ storage module:
         python3 -m kvcm_ops add_storage -u test_nfs_1 nfs -r /home/zhaotaonan.ztn/temp -k 16
 
         # add pace storage, given "global_unique_name, domain, timeout"
-        python3 -m kvcm_ops add_storage -u common_pace_storage pace -d 'http://metadata.example.org' -t 30 --media_type 2
-        python3 -m kvcm_ops add_storage -u common_pace_ssd_storage pace_ssd -d 'http://metadata.example.org' -t 30
+        python3 -m kvcm_ops add_storage -u common_pace_storage pace -d 'http://pace-meta-service-bj-1.alibaba-inc.com' -t 30 --media_type 2
+        python3 -m kvcm_ops add_storage -u common_pace_ssd_storage pace_ssd -d 'http://pace-meta-service-bj-1.alibaba-inc.com' -t 30
         # PACE GC sends Delete for missing URIs by default; opt in to skipping with:
         # --skip_confirmed_missing_backend_delete true (also supported by pace_ssd)
 
@@ -36,9 +36,9 @@ storage module:
         python3 -m kvcm_ops update_storage -u test_nfs_1 nfs -r /home/zhaotaonan.ztn/temp -k 64
         # omitting --media_type preserves the current PACE storage type/media, including legacy media_type=5
         # omitting --skip_confirmed_missing_backend_delete preserves its current value; pass false to disable skipping
-        python3 -m kvcm_ops update_storage -u common_pace_storage pace -d 'http://metadata.example.org' -t 60
+        python3 -m kvcm_ops update_storage -u common_pace_storage pace -d 'http://pace-meta-service-bj-1.alibaba-inc.com' -t 60
         # pace and pace_ssd only update storages registered with their respective storage type
-        python3 -m kvcm_ops update_storage -u common_pace_ssd_storage pace_ssd -d 'http://metadata.example.org' -t 30
+        python3 -m kvcm_ops update_storage -u common_pace_ssd_storage pace_ssd -d 'http://pace-meta-service-bj-1.alibaba-inc.com' -t 30
         python3 -m kvcm_ops update_storage -u test_vllm_1 event_report_l1p5 --heartbeat_timeout_ms 30000 --cleanup_grace_ms 300000 --liveness_check_interval_ms 5000 --snapshot_min_interval_ms 1000
     enable/disable storage:
         python3 -m kvcm_ops enable_storage --help

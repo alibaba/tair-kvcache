@@ -1,4 +1,4 @@
-"""Regression tests for generic internal_source build provenance."""
+"""Regression tests for generic stub_source build provenance."""
 
 import contextlib
 import importlib.util
@@ -30,7 +30,7 @@ class GitLogTest(unittest.TestCase):
         shutil.copyfile(str(SOURCE_ROOT / "bazel/workspace_status.sh"),
                         str(self.workspace / "bazel/workspace_status.sh"))
         (self.workspace / "open_source").mkdir()
-        self.stub = self.workspace / "internal_source"
+        self.stub = self.workspace / "stub_source"
         self.stub.symlink_to("open_source")
 
     def git(self, repo, *args):
@@ -62,7 +62,7 @@ class GitLogTest(unittest.TestCase):
             self.assertEqual(status["STABLE_GIT_" + suffix], status["STABLE_STUB_GIT_" + suffix])
         output = git_log.generate(self.workspace, status)
         self.assertEqual(output.count("commit " + status["STABLE_GIT_COMMIT_FULL"]), 1)
-        self.assertNotIn("=== internal_source (branch:", output)
+        self.assertNotIn("=== stub_source (branch:", output)
         self.assertNotIn("https://example.invalid/parent", output)
 
     def test_separate_stub_uses_stamped_revisions_and_git_file(self):
@@ -79,7 +79,7 @@ class GitLogTest(unittest.TestCase):
         output = git_log.generate(self.workspace, status)
         self.assertIn("commit " + status["STABLE_GIT_COMMIT_FULL"], output)
         self.assertIn("commit " + expected, output)
-        self.assertIn("=== internal_source (branch:", output)
+        self.assertIn("=== stub_source (branch:", output)
         self.assertNotIn("later parent change", output)
         self.assertNotIn("later workspace change", output)
         self.stub.unlink()
@@ -99,25 +99,15 @@ class GitLogTest(unittest.TestCase):
             with self.subTest(pretty=pretty):
                 self.git(self.workspace, "config", "format.pretty", pretty)
                 output = git_log.generate(self.workspace, status)
-                self.assertIn("=== internal_source (branch:", output)
-                stub_history = output.split("=== internal_source (branch: detached HEAD) ===", 1)[1].strip()
+                self.assertIn("=== stub_source (branch:", output)
+                stub_history = output.split("=== stub_source (branch: detached HEAD) ===", 1)[1].strip()
                 self.assertEqual(stub_history, self.git(worktree, "log", "-10", earlier))
-
-    def test_parent_overlay_without_symlink(self):
-        self.stub.unlink()
-        (self.parent / ".internal_bazelrc").write_text("common --repo_env=TAIR_KVCACHE_OVERLAY_ROOT=..\n")
-        status = self.status()
-        expected = self.git(self.parent, "rev-parse", "HEAD")
-        self.assertEqual(status["STABLE_STUB_GIT_COMMIT_FULL"], expected)
-        output = git_log.generate(self.workspace, status)
-        self.assertIn("=== internal_source (branch:", output)
-        self.assertIn("commit " + expected, output)
 
     def test_missing_stub_does_not_fall_back_to_workspace(self):
         self.stub.unlink()
         status = self.status()
         self.assertEqual(status["STABLE_STUB_GIT_COMMIT_FULL"], "unknown")
-        self.assertNotIn("=== internal_source (branch:", git_log.generate(self.workspace, status))
+        self.assertNotIn("=== stub_source (branch:", git_log.generate(self.workspace, status))
 
     def test_checkout_url_credentials_are_removed_from_both_repositories(self):
         self.stub.unlink()
@@ -158,13 +148,13 @@ class GitLogTest(unittest.TestCase):
     def test_real_submodule_repository(self):
         self.stub.unlink()
         self.git(self.workspace, "-c", "protocol.file.allow=always", "submodule", "add",
-                 str(self.parent), "internal_source")
+                 str(self.parent), "stub_source")
         self.assertIn(".git/modules/", (self.stub / ".git").read_text())
         status = self.status()
         self.assertEqual(status["STABLE_STUB_GIT_COMMIT_FULL"], self.git(self.parent, "rev-parse", "HEAD"))
-        self.assertEqual(git_log.repository_id(self.stub), (self.workspace / ".git/modules/internal_source").resolve())
+        self.assertEqual(git_log.repository_id(self.stub), (self.workspace / ".git/modules/stub_source").resolve())
         output = git_log.generate(self.workspace, status)
-        self.assertIn("=== internal_source (branch:", output)
+        self.assertIn("=== stub_source (branch:", output)
         self.assertIn("commit " + status["STABLE_STUB_GIT_COMMIT_FULL"], output)
 
     def test_separate_repositories_with_same_sha_keep_both_histories(self):
@@ -175,7 +165,7 @@ class GitLogTest(unittest.TestCase):
         status = self.status()
         self.assertEqual(status["STABLE_GIT_COMMIT_FULL"], status["STABLE_STUB_GIT_COMMIT_FULL"])
         output = git_log.generate(self.workspace, status)
-        self.assertIn("=== internal_source (branch:", output)
+        self.assertIn("=== stub_source (branch:", output)
         self.assertEqual(output.count("commit " + status["STABLE_GIT_COMMIT_FULL"]), 2)
 
     def test_named_branches_are_stamped_independently(self):
@@ -190,7 +180,7 @@ class GitLogTest(unittest.TestCase):
         self.git(self.parent, "checkout", "main")
         output = git_log.generate(self.workspace, status)
         self.assertTrue(output.startswith("=== workspace (branch: feature/log-branches) ===\n"))
-        self.assertIn("=== internal_source (branch: release/backend) ===", output)
+        self.assertIn("=== stub_source (branch: release/backend) ===", output)
 
     def test_detached_head_does_not_guess_a_containing_branch(self):
         self.stub.unlink()
@@ -202,7 +192,7 @@ class GitLogTest(unittest.TestCase):
         self.assertEqual(status["STABLE_STUB_GIT_BRANCH"], "detached HEAD")
         output = git_log.generate(self.workspace, status)
         self.assertTrue(output.startswith("=== workspace (branch: detached HEAD) ===\n"))
-        self.assertIn("=== internal_source (branch: detached HEAD) ===", output)
+        self.assertIn("=== stub_source (branch: detached HEAD) ===", output)
 
     def test_explicit_ci_branches_override_detached_head_per_repository(self):
         self.stub.unlink()
@@ -214,7 +204,7 @@ class GitLogTest(unittest.TestCase):
         self.assertEqual(status["STABLE_STUB_GIT_BRANCH"], "release/ci")
         output = git_log.generate(self.workspace, status)
         self.assertIn("=== workspace (branch: feature/ci) ===", output)
-        self.assertIn("=== internal_source (branch: release/ci) ===", output)
+        self.assertIn("=== stub_source (branch: release/ci) ===", output)
         self.assertNotIn("STABLE_STUB_", output)
         status = self.status({"KVCM_GIT_BRANCH": "feature/ci"})
         self.assertEqual(status["STABLE_STUB_GIT_BRANCH"], "detached HEAD")
@@ -238,7 +228,7 @@ class GitLogTest(unittest.TestCase):
             output = git_log.generate(self.workspace, status)
         self.assertIn("Git history unavailable", output)
         self.assertIn("WARNING: Git history unavailable", warning.getvalue())
-        self.assertIn("WARNING: internal_source revision unavailable", warning.getvalue())
+        self.assertIn("WARNING: stub_source revision unavailable", warning.getvalue())
 
 
 if __name__ == "__main__":

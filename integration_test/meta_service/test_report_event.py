@@ -4,7 +4,7 @@ Integration tests for Event Report ReportEvent HTTP interface.
 
 Usage:
     # 1. Start KVCM service locally:
-    #    bazel-bin/src/master/kv_cache_manager_bin \
+    #    bazel-bin/kv_cache_manager/kv_cache_manager_bin \
     #        --env kvcm.service.rpc_port=56010 \
     #        --env kvcm.service.http_port=56020 \
     #        --env kvcm.service.admin_rpc_port=56030 \

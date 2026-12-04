@@ -198,7 +198,7 @@ kvcm.cache_gc.event_report_cleanup_during_recover_enabled=true
 # 每个 GC tick 最多提交的 EventReport metadata Block key 数；Location 总数仍受 scan_batch_size 限制。
 kvcm.cache_gc.event_report_action_batch_size=256
 
-# 可选值有dummy，local，logging；若不配置或配置为空，默认使用local
+# 可选值有dummy，local，logging，kmonitor；若不配置或配置为空，默认使用local
 kvcm.metrics.reporter_type=local
 
 # 传递给metrics reporter的配置值

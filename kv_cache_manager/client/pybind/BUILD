@@ -29,7 +29,7 @@ cc_test(
     srcs = ["py_host_registration_test.cc"],
     deps = [
         ":py_host_registration",
-        "//src/master/common:unittest",
+        "//kv_cache_manager/common:unittest",
     ],
 )
 
@@ -52,7 +52,6 @@ py_package(
 
 py_wheel(
     name = "kvcm_py_client_lib_wheel",
-    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",

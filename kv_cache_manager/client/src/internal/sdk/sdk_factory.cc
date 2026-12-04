@@ -8,9 +8,9 @@
 #include "kv_cache_manager/client/src/internal/sdk/mooncake_sdk.h"
 #endif
 #ifdef ENABLE_TAIR_MEMPOOL
-#include "src/client/internal_sdk/src/internal/sdk/tair_mempool_sdk.h"
+#include "stub_source/kv_cache_manager/client/src/internal/sdk/tair_mempool_sdk.h"
 #endif
-#include "src/master/common/logger.h"
+#include "kv_cache_manager/common/logger.h"
 
 namespace kv_cache_manager {
 

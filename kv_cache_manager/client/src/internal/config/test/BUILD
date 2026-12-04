@@ -4,7 +4,7 @@ cc_library(
     name = "config_test_util",
     hdrs = ["config_test_base.h"],
     deps = [
-        "//src/master/common:unittest",
+        "//kv_cache_manager/common:unittest",
     ],
     testonly = 1,
 )
@@ -19,7 +19,7 @@ cc_test(
     deps = [
         ":config_test_util",
         "//kv_cache_manager/client/src/internal/config",
-        "//src/master/common:unittest",
+        "//kv_cache_manager/common:unittest",
     ],
 )
 
@@ -33,6 +33,6 @@ cc_test(
     deps = [
         ":config_test_util",
         "//kv_cache_manager/client/src/internal/config",
-        "//src/master/common:unittest",
+        "//kv_cache_manager/common:unittest",
     ],
 )

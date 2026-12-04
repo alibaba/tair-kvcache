@@ -17,7 +17,7 @@ address and leak checking remained enabled. Results include valid Bazel cache hi
 
 | Scope | Result |
 |---|---|
-| Open-source `//src/master/kv_cache_manager/... //integration_test/...` | 161 targets passed, 1 skipped |
+| Open-source `//kv_cache_manager/... //integration_test/...` | 161 targets passed, 1 skipped |
 | Internal applicable unit-test set | 146 targets passed, 1 skipped |
 | Standalone server scenarios | 7 passed |
 | Python syntax and `git diff --check` | Passed |
@@ -35,6 +35,7 @@ Focused XML case counts, all with zero failures/errors:
 | CoroHttpDispatchTest | 7 |
 | ServerMetricsTest | 5 |
 | LoggingMetricsReporterTest | 6 |
+| KmonitorMetricsReporterTest | 9 |
 
 gRPC tests use 1/2/4 CQ pollers and cover real sockets, saturation, deadlines, cancellation,
 leadership gates and startup failures. HTTP tests verify IO progress during blocked business/collector
@@ -133,9 +134,9 @@ performance acceptance.
 ```bash
 bazelisk test --config=debug --config=asan \
   --test_env=ASAN_OPTIONS=detect_odr_violation=0 \
-  //src/master/kv_cache_manager/... //integration_test/...
+  //kv_cache_manager/... //integration_test/...
 
 bazel-bin/integration_test/service_dispatch/service_dispatch_smoke \
-  --binary bazel-bin/src/master/kv_cache_manager/kv_cache_manager_bin \
+  --binary bazel-bin/kv_cache_manager/kv_cache_manager_bin \
   --evidence-dir /path/to/evidence
 ```

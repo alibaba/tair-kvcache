@@ -3,8 +3,8 @@
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/stub/grpc_stub.h"
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
-#include "src/master/common/logger.h"
-#include "src/master/common/string_util.h"
+#include "kv_cache_manager/common/logger.h"
+#include "kv_cache_manager/common/string_util.h"
 
 #define DEFER(...) __VA_ARGS__
 #define CHECK_INSTANCE_STUB_BASE(return_value)                                                                         \
