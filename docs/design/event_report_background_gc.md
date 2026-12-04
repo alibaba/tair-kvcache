@@ -183,7 +183,7 @@ V1 要求同一 InstanceGroup 内，每个 EventReport storage type 最多有一
 - `SchedulePlanExecutor` 的 worker；
 - Future 终态释放流程。
 
-这是 GC 调用方级的有界反压，不是 Executor 全局限流。即使 GC 只保留默认 64 个在途任务，Reclaimer、Migration 等其他调用方仍按现有 Executor 语义提交。V1 不修改公共队列容量、任务类别配额或全局 admission。
+这是 GC 调用方级的有界反压，不是 Executor 全局限流。即使 GC 只保留默认 32 个在途任务，Reclaimer、Migration 等其他调用方仍按现有 Executor 语义提交。V1 不修改公共队列容量、任务类别配额或全局 admission。
 
 ## 4. EventReport 判定契约
 
@@ -468,7 +468,7 @@ EventReport 事件不向 GC 写 intent，因此 `RequestStop` 之后仍可完成
 | `kvcm.cache_gc.scan_interval_ms` | 100 | active round 相邻 tick 最小间隔 |
 | `kvcm.cache_gc.round_pause_ms` | 300000 | full round 完成后的 cooldown；0 表示下一 tick 可开始新 round |
 | `kvcm.cache_gc.scan_batch_size` | 256 | scan key hint，也是单 tick Location 总预算 |
-| `kvcm.cache_gc.max_inflight_delete_requests` | 64 | 普通与 EventReport action 共用的 GC 在途上限 |
+| `kvcm.cache_gc.max_inflight_delete_requests` | 32 | 普通与 EventReport action 共用的 GC 在途上限 |
 | `kvcm.cache_gc.event_report_cleanup_enabled` | `true` | EventReport shared-round 子开关；仍受 GC 总开关控制，总开关关闭时保留 legacy 路径 |
 | `kvcm.cache_gc.event_report_cleanup_during_recover_enabled` | `true` | 是否允许 Recover Instance 的 EventReport 清理候选；false 不切换 legacy，重启生效 |
 | `kvcm.cache_gc.event_report_action_batch_size` | 256 | 单 tick EventReport action 的唯一 Block key 上限 |
