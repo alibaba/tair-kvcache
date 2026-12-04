@@ -426,7 +426,7 @@ void ServerConfig::UpdateDefaultConfig() {
     redis_health_probe_enabled_ = true;
     leader_elector_lease_ms_ = 10000;
     leader_elector_loop_interval_ms_ = 100;
-    schedule_plan_executor_thread_count_ = 2;
+    schedule_plan_executor_thread_count_ = 64;
     schedule_plan_migration_worker_budget_ = 1;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
@@ -449,7 +449,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_round_pause_ms_ = 5LL * 60 * 1000;
     cache_gc_scan_batch_size_ = 256;
     cache_gc_orphan_writing_grace_period_ms_ = 24LL * 60 * 60 * 1000;
-    cache_gc_max_inflight_delete_requests_ = 64;
+    cache_gc_max_inflight_delete_requests_ = 32;
     cache_gc_event_report_cleanup_enabled_ = true;
     cache_gc_event_report_cleanup_during_recover_enabled_ = true;
     cache_gc_event_report_action_batch_size_ = 256;

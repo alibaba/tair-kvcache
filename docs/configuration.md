@@ -110,7 +110,7 @@ kvcm.service.enable_debug_service=false
 kvcm.startup_config=package/etc/default_startup_config.json
 
 # 删除、系统任务与分层迁移共享的后台线程池总大小，必须大于 1
-kvcm.schedule_plan_executor_thread_count=8
+kvcm.schedule_plan_executor_thread_count=64
 
 # 分层迁移 Prepare/Copy/cleanup 最多同时占用的共享线程池 worker 数；必须满足
 # 0 < migration_worker_budget < executor_thread_count
@@ -153,9 +153,9 @@ kvcm.cache_gc.round_pause_ms=300000
 kvcm.cache_gc.scan_batch_size=256
 # orphan WRITING grace，最小 1 小时（3600000ms），默认 24 小时。
 kvcm.cache_gc.orphan_writing_grace_period_ms=86400000
-# 普通删除与 EventReport metadata action 共用的 GC 在途硬上限；默认 64。
+# 普通删除与 EventReport metadata action 共用的 GC 在途硬上限，默认 32。
 # 一个慢 action 只占一个槽位，全部槽位占满后暂停扫描。
-kvcm.cache_gc.max_inflight_delete_requests=64
+kvcm.cache_gc.max_inflight_delete_requests=32
 # 迁移期开关：由常规 GC round 基于 EventReportBackend 当前状态统一回收 metadata；
 # 默认开启，但仍受 kvcm.cache_gc.enabled 总开关控制；总开关关闭时保留 legacy 路径。
 kvcm.cache_gc.event_report_cleanup_enabled=true
@@ -227,8 +227,8 @@ Prometheus 的名称转换、冲突和保留 label 处理规则见
 
 `kvcm.schedule_plan_executor_thread_count` 是删除、系统任务和分层迁移共同使用的进程级线程池总大小；
 `kvcm.schedule_plan_migration_worker_budget` 是该线程池内同时运行的 Migration Prepare、Copy 和 cleanup
-任务上限，并不是额外创建的迁移线程数。随包提供的 `default_server_config.conf` 使用 `8/3`，未提供配置文件时
-代码级默认值为 `2/1`。
+任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。随包提供的 `default_server_config.conf`
+将迁移预算设为 `3`，代码级迁移预算默认为 `1`。
 
 两个参数必须满足：
 
