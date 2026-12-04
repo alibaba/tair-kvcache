@@ -672,6 +672,13 @@ private:
     bool released_ = false;
 };
 
+class PersistenceHealthBackend : public MetaLocalBackend {
+public:
+    bool SupportsReservedWrite() const noexcept override { return true; }
+    ErrorCode GetHealth() const noexcept override { return health.load(); }
+    std::atomic<ErrorCode> health{EC_OK};
+};
+
 class CacheManagerTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -14638,6 +14645,35 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     }
     EXPECT_EQ(1u, final[1].size());
     EXPECT_EQ(1u, final[2].size());
+}
+
+} // namespace kv_cache_manager
+
+namespace kv_cache_manager {
+
+TEST_F(CacheManagerTest, RecoveringAndFailedMetadataReturnErrorsInsteadOfCacheMiss) {
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    auto persistent = std::make_unique<PersistenceHealthBackend>();
+    ASSERT_EQ(EC_OK, persistent->Init("test_instance", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    auto *health = persistent.get();
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, cache->Init("test_instance", config));
+    ASSERT_EQ(EC_OK, cache->Open());
+    auto &manager = *indexer->backend_manager_;
+    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(cache);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    const BlockMask mask = static_cast<size_t>(0);
+    EXPECT_EQ(EC_TIMEOUT,
+              cache_manager_->GetCacheMeta(request_context_.get(), "test_instance", {123}, {}, mask, 0).first);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    health->health.store(EC_IO_ERROR);
+    EXPECT_EQ(EC_IO_ERROR,
+              cache_manager_->GetCacheMeta(request_context_.get(), "test_instance", {123}, {}, mask, 0).first);
 }
 
 } // namespace kv_cache_manager

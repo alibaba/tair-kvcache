@@ -1277,6 +1277,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                            primary_results.size(),
                            target_only_indexes.size());
             primary_results.assign(target_only_indexes.size(), EC_ERROR);
+            target_results.assign(target_only_indexes.size(), EC_ERROR);
         }
         if (route.secondary && !reservation && reserved == EC_OK) {
             auto secondary_results = route.secondary->DeleteLocationsForMaintenance(
@@ -1330,6 +1331,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                            primary_results.size(),
                            whole_key_indexes.size());
             primary_results.assign(whole_key_indexes.size(), EC_ERROR);
+            whole_results.assign(whole_key_indexes.size(), EC_ERROR);
         }
         // Register before removing the hot key. Backfill either precedes the
         // hot delete, or observes this marker under deleted_keys_mutex_.
@@ -1687,7 +1689,6 @@ MetaStorageBackendManager::GetLocationValuesCompact(RequestContext *request_cont
                                                     size_t key_count,
                                                     CompactLocationsPerKey &out_locations) noexcept {
     if (const auto health = GetHealth(); health != EC_OK) {
-        out_locations.assign(keys.size(), {});
         out_locations.Clear(key_count);
         for (size_t i = 0; i < key_count; ++i) {
             out_locations.FinishKey();
@@ -1737,6 +1738,7 @@ std::vector<std::vector<ErrorCode>> MetaStorageBackendManager::GetLocations(Requ
         std::vector<std::vector<ErrorCode>> errors(keys.size());
         for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
             errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
         }
         return errors;
     }
@@ -1876,6 +1878,7 @@ MetaStorageBackendManager::GetLocationsForMaintenance(RequestContext *request_co
         std::vector<std::vector<ErrorCode>> errors(keys.size());
         for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
             errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
         }
         return errors;
     }
@@ -1943,6 +1946,7 @@ MetaStorageBackendManager::GetLocationsWithKeyStatus(RequestContext *request_con
         std::vector<std::vector<ErrorCode>> errors(keys.size());
         for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
             errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
         }
         return errors;
     }

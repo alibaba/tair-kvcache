@@ -3462,7 +3462,7 @@ private:
     };
 };
 
-class RejectSecondLocal final : public MetaLocalBackend {
+class ReservedRejectSecondLocal final : public MetaLocalBackend {
 public:
     std::vector<ErrorCode> Put(RequestContext *context,
                                const KeyVector &keys,
@@ -3530,7 +3530,7 @@ TEST_F(MetaStorageBackendManagerTest, ReservedCapacityFailureDoesNotMutateLocal)
 
 TEST_F(MetaStorageBackendManagerTest, ReservedPublicationFiltersLocalFailures) {
     MetaStorageBackendManager manager;
-    auto *backup = InstallReservedBackup(manager, std::make_unique<RejectSecondLocal>());
+    auto *backup = InstallReservedBackup(manager, std::make_unique<ReservedRejectSecondLocal>());
     auto batch = MakeBatch({13, 14});
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), manager.Put(nullptr, batch));
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), backup->last_mask);
@@ -3597,6 +3597,48 @@ TEST_F(MetaStorageBackendManagerTest, ReservedRecoveryAndStickyFailureGateAllRea
     EXPECT_FALSE(manager.SyncAll());
     EXPECT_EQ(EC_IO_ERROR, manager.GetMetaData(aux));
     EXPECT_TRUE(aux.empty());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedCompactHealthFailureClearsValuesAndRetainedViews) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    const KeyType keys[]{21, 22, 23};
+    for (const bool read_views : {false, true}) {
+        SCOPED_TRACE(read_views);
+        for (const auto failure : {EC_TIMEOUT, EC_IO_ERROR}) {
+            SCOPED_TRACE(failure);
+            manager.recover_state_.store(failure == EC_TIMEOUT ? MetaStorageBackendManager::RecoverState::kRecover
+                                                               : MetaStorageBackendManager::RecoverState::kRunning);
+            backup->health = failure == EC_TIMEOUT ? EC_OK : failure;
+            CompactLocationsPerKey compact(read_views);
+            auto stale = MakeLocation("stale", "old_uri");
+            std::weak_ptr<const CacheLocation> stale_owner = stale;
+            if (read_views) {
+                compact.HoldReadOwner(stale);
+                compact.AppendReadView(CacheLocationReadView(stale));
+            } else {
+                compact.values.push_back(stale);
+            }
+            compact.FinishKey();
+            stale.reset();
+            ASSERT_TRUE(compact.IsValid(1));
+            ASSERT_FALSE(stale_owner.expired());
+
+            EXPECT_EQ(std::vector<ErrorCode>(3, failure), manager.GetLocationValuesCompact(nullptr, keys, 3, compact));
+            ASSERT_TRUE(compact.IsValid(3));
+            EXPECT_EQ((std::vector<size_t>{0, 0, 0, 0}), compact.offsets);
+            EXPECT_TRUE(compact.values.empty());
+            EXPECT_EQ(read_views, compact.ReadViewsRequested());
+            EXPECT_TRUE(stale_owner.expired());
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_TRUE(compact.ReadViews(i).empty());
+            }
+
+            EXPECT_TRUE(manager.GetLocationValuesCompact(nullptr, nullptr, 0, compact).empty());
+            EXPECT_TRUE(compact.IsValid(0));
+            EXPECT_EQ((std::vector<size_t>{0}), compact.offsets);
+        }
+    }
 }
 
 TEST_F(MetaStorageBackendManagerTest, BrokenReservedPublicationLatchesManagerIsolation) {

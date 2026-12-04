@@ -637,6 +637,21 @@ ErrorCode BatchAddLocationForTest(MetaSearcher *meta_searcher,
 }
 } // namespace
 
+class FailingPersistentReadBackend : public MetaLocalBackend {
+public:
+    bool SupportsReservedWrite() const noexcept override { return true; }
+    ErrorCode GetHealth() const noexcept override { return health_.load(); }
+    std::vector<ErrorCode>
+    GetLocations(RequestContext *context, const KeyTypeVec &keys, CacheLocationMapVector &locations) noexcept override {
+        auto result = MetaLocalBackend::GetLocations(context, keys, locations);
+        health_.store(EC_IO_ERROR);
+        return result;
+    }
+
+private:
+    std::atomic<ErrorCode> health_{EC_OK};
+};
+
 class MetaSearcherTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -7234,4 +7249,20 @@ TEST_F(LocationLifetimeTest, ConcurrentDeletesObserveOneLifetime) {
     auto first = std::async(std::launch::async, remove);
     auto second = std::async(std::launch::async, remove);
     EXPECT_EQ(1u, first.get() + second.get());
+}
+
+TEST_F(MetaSearcherTest, PersistenceFailureDuringPrefixReadDoesNotBecomeMiss) {
+    auto backend = std::make_unique<FailingPersistentReadBackend>();
+    ASSERT_EQ(EC_OK, backend->Init("test", ConstructMetaStorageBackendConfig()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto &manager = *meta_indexer_->backend_manager_;
+    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+    manager.persistent_backend_ = std::move(backend);
+    manager.cache_backend_.reset();
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    ASSERT_EQ(EC_OK, meta_searcher_->GetHealth());
+    CacheLocationVector locations;
+    const BlockMask mask = static_cast<size_t>(0);
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatch(request_context_.get(), {123}, mask, locations, &policy_));
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->GetHealth());
 }

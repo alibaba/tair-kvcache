@@ -56,8 +56,10 @@ bool Ready(MetaIndexer &indexer) {
     } while (Clock::now() < deadline);
     return false;
 }
-void ExpectResult(const MetaIndexer::Result &result, const std::vector<ErrorCode> &expected) {
-    ASSERT_EQ(EC_OK, result.ec);
+void ExpectResult(const MetaIndexer::Result &result,
+                  const std::vector<ErrorCode> &expected,
+                  ErrorCode aggregate = EC_OK) {
+    ASSERT_EQ(aggregate, result.ec);
     ASSERT_EQ(expected, result.error_codes);
 }
 void ExpectLocations(const CacheLocationMapVector &actual, const CacheLocationMapVector &expected) {
@@ -183,8 +185,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, ProductionFactoryRecoversHotLocationsProper
         ASSERT_TRUE(Ready(isolated));
         CacheLocationMapVector locations;
         PropertyMapVector properties;
-        ASSERT_NO_FATAL_FAILURE(
-            ExpectResult(recovered.Get(&context, {-3, 0, 19}, locations, properties), {EC_OK, EC_NOENT, EC_OK}));
+        ASSERT_NO_FATAL_FAILURE(ExpectResult(
+            recovered.Get(&context, {-3, 0, 19}, locations, properties), {EC_OK, EC_NOENT, EC_OK}, EC_PARTIAL_OK));
         ASSERT_NO_FATAL_FAILURE(ExpectLocations(locations, {expected[0], {}, expected[2]}));
         EXPECT_EQ("after", properties[0].at("BP#changed"));
         EXPECT_EQ(2u, recovered.GetKeyCount());
