@@ -99,4 +99,14 @@ bazelisk test \
   //src/master/manager/test:CacheManagerTest
 ```
 
+The CPU-only Client/Master restart regression also exercises real payloads:
+
+```sh
+bazelisk test //integration_test/client_test:rocksdb_client_restart_test
+```
+
+It starts the production Master with private RocksDB and file-storage directories, then uses the C++ Client to register, allocate, save, finish, match, load and remove cached blocks. Both asynchronous and synchronous persistence modes check byte contents, Instance isolation, new writes after restart, and deleted metadata remaining absent after a second restart. Each Client step runs in a new process. Master restarts use graceful shutdown, which drains pending persistence jobs.
+
+This test connects the Client directly to the Master. It does not cover a Proxy, GPU, remote data-storage service, abrupt termination or machine replacement. Removal checks metadata visibility; it does not assert physical file reclamation.
+
 The test target names and the current build configuration are defined by their BUILD files. Tests using isolated databases must use private temporary directories rather than a serving manager's database directory.

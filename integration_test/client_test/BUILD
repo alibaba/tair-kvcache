@@ -53,3 +53,20 @@ cc_binary(
     srcs = ["rocksdb_client_probe.cc"],
     deps = ["//kv_cache_manager/client:client"],
 )
+
+py_test(
+    name = "rocksdb_client_restart_test",
+    size = "large",
+    srcs = ["rocksdb_client_restart_test.py"],
+    args = [
+        "--master",
+        "$(location //src/master:kv_cache_manager_bin)",
+        "--client",
+        "$(location :rocksdb_client_probe)",
+    ],
+    data = [
+        ":rocksdb_client_probe",
+        "//src/master:kv_cache_manager_bin",
+    ],
+    tags = ["no-remote-exec"],
+)
