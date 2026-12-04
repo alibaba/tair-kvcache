@@ -1,5 +1,14 @@
 package(default_visibility = ["//integration_test/redis_coordination:__subpackages__"])
 
+py_test(
+    name = "redis_epoch_cluster_test",
+    srcs = ["redis_epoch_cluster_test.py"],
+    args = ["$(location //src/master/config/test:coordination_redis_epoch_cluster_test)"],
+    data = ["//src/master/config/test:coordination_redis_epoch_cluster_test"],
+    tags = ["manual", "no-remote-exec", "redis"],
+    deps = ["//integration_test/testlib:test_base"],
+)
+
 cc_binary(
     name = "leader_lock_deletion_test_driver",
     testonly = True,

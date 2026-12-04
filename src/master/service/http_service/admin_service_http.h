@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 
+#include "src/master/common/error_code.h"
 #include "src/master/metrics/metrics_collector.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/admin_service.pb.h"
@@ -25,6 +26,7 @@ public:
 
     void Init() override;
     void RegisterHandler() override;
+    void RegisterPartitionTargetHandler(std::function<ErrorCode(uint32_t, uint32_t)> assign);
 
     CachedJsonResponse AddStorage(coro_http::coro_http_connection *http_conn,
                                   proto::admin::AddStorageRequest *request,

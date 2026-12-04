@@ -263,6 +263,10 @@ public:
                                     const std::vector<int64_t> &explicit_block_keys,
                                     int64_t sample_count);
 
+    static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
+                                                const proto::meta::ReportEventRequest &request,
+                                                proto::meta::Status &response_status,
+                                                DataStorageType &requested_type);
     ErrorCode ReportEvent(RequestContext *request_context,
                           const proto::meta::ReportEventRequest *request,
                           proto::meta::ReportEventResponse *response);
@@ -305,10 +309,6 @@ public:
 
 private:
     class ReportEventProcessor;
-    static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
-                                                const proto::meta::ReportEventRequest &request,
-                                                proto::meta::Status &response_status,
-                                                DataStorageType &requested_type);
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,

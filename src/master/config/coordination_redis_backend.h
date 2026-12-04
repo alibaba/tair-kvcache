@@ -26,11 +26,14 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
+    ErrorCode UpdateEpochLease(
+        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
     ErrorCode
     GetLockHolder(const std::string &lock_key, std::string &out_current_value, int64_t &out_expire_time_ms) override;
+    ErrorCode CreateValue(const std::string &key, const std::string &value) override;
     ErrorCode SetValue(const std::string &key, const std::string &value) override;
     ErrorCode GetValue(const std::string &key, std::string &out_value) override;
 
@@ -46,6 +49,9 @@ private:
 
     // 生成Redis KV键名
     std::string GetRedisKVKey(const std::string &key) const;
+
+    // The epoch counter must share the existing lock's Redis Cluster slot.
+    std::string GetRedisEpochKey(const std::string &key) const;
 
     RedisClientHandle AcquireClient();
     std::string GetCachedScriptSha1(const std::string &cached_sha1) const;
@@ -139,6 +145,7 @@ private:
 
     // Lua脚本的SHA1缓存
     mutable std::mutex script_sha_mutex_;
+    std::string epoch_lease_sha1_;
     std::string try_lock_sha1_;
     std::string renew_lock_sha1_;
     std::string unlock_sha1_;
