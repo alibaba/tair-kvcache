@@ -303,31 +303,7 @@ void MergeLocationSpecsByName(std::vector<LocationSpec> &merged_specs,
     });
 }
 
-CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
-                                             CacheLocationMap &location_map,
-                                             CheckLocDataExistFunc check_loc_data_exist,
-                                             std::vector<std::string> &out_prune_loc_ids) {
-    // Filter valid locations into a shared map.
-    CacheLocationMap valid_map;
-    for (auto &[id, loc_ptr] : location_map) {
-        if (!loc_ptr) {
-            continue;
-        }
-        if (loc_ptr->status() != CacheLocationStatus::CLS_SERVING) {
-            continue;
-        }
-        if (check_loc_data_exist && !check_loc_data_exist(*loc_ptr)) {
-            if (!IsEventReportStorageType(loc_ptr->type())) {
-                out_prune_loc_ids.push_back(id);
-            }
-            continue;
-        }
-        valid_map.try_emplace(id, loc_ptr);
-    }
-    if (valid_map.empty()) {
-        return std::make_shared<CacheLocation>();
-    }
-
+CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy, CacheLocationMap &valid_map) {
     // Use the policy to select one winning location, which determines the
     // target storage backend instance.
     std::vector<std::string> unused_prune_ids;
@@ -602,6 +578,18 @@ CacheLocationMap FilterValidLocations(const CacheLocationMap &location_map,
         valid.try_emplace(id, loc);
     }
     return valid;
+}
+
+CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
+                                             const CacheLocationMap &location_map,
+                                             CheckLocDataExistFunc check_loc_data_exist,
+                                             std::vector<std::string> &out_prune_loc_ids) {
+    CacheLocationMap valid_map =
+        FilterValidLocations(location_map, std::move(check_loc_data_exist), out_prune_loc_ids);
+    if (valid_map.empty()) {
+        return std::make_shared<CacheLocation>();
+    }
+    return SelectAndMergeValidLocations(policy, valid_map);
 }
 
 using MediumViewSet = std::unordered_set<std::string_view>;
@@ -1845,7 +1833,10 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     SPAN_TRACER(request_context);
     out_locations.clear();
     out_locations.reserve(keys.size());
-    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    ServiceMetricsCollector *service_metrics_collector =
+        dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    std::int64_t candidate_check_us = 0;
+    std::int64_t select_merge_us = 0;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CacheLocationMapVector location_maps;
     auto result = meta_indexer_->GetLocations(request_context, keys, location_maps);
@@ -1868,13 +1859,24 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
             continue;
         }
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr merged =
-            SelectAndMergeForMatch(policy, location_map, check_loc_data_exist_func_, prune_loc_ids);
+        const std::int64_t check_begin_us = service_metrics_collector ? TimestampUtil::GetSteadyTimeUs() : 0;
+        CacheLocationMap valid_map = FilterValidLocations(location_map, check_loc_data_exist_func_, prune_loc_ids);
+        const std::int64_t select_begin_us = service_metrics_collector ? TimestampUtil::GetSteadyTimeUs() : 0;
+        if (service_metrics_collector) {
+            candidate_check_us += select_begin_us - check_begin_us;
+        }
+        CacheLocationConstPtr merged;
+        if (!valid_map.empty()) {
+            merged = SelectAndMergeValidLocations(policy, valid_map);
+            if (service_metrics_collector) {
+                select_merge_us += TimestampUtil::GetSteadyTimeUs() - select_begin_us;
+            }
+        }
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
         }
-        if (merged->location_specs().empty()) {
+        if (!merged || merged->location_specs().empty()) {
             out_locations.push_back(std::make_shared<CacheLocation>());
             continue;
         }
@@ -1885,7 +1887,14 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         submit_del_req_func_(prune_keys, prune_loc_ids_vec, {}, false);
     }
 
-    return out_locations.size() == keys.size() ? EC_OK : EC_ERROR;
+    if (out_locations.size() != keys.size()) {
+        return EC_ERROR;
+    }
+    KVCM_METRICS_COLLECTOR_SET_METRICS(
+        service_metrics_collector, meta_searcher, candidate_check_time_us, candidate_check_us);
+    KVCM_METRICS_COLLECTOR_SET_METRICS(
+        service_metrics_collector, meta_searcher, select_merge_time_us, select_merge_us);
+    return EC_OK;
 }
 
 ErrorCode MetaSearcher::BatchGetBestLocationByBackend(
