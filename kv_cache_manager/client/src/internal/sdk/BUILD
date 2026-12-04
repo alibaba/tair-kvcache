@@ -47,6 +47,31 @@ cc_library(
 )
 
 cc_library(
+    name = "sdk_extension_api",
+    hdrs = ["sdk_extension.h"],
+)
+
+cc_library(
+    name = "no_sdk_extension",
+    srcs = ["sdk_extension.cc"],
+    deps = [":sdk_extension_api"],
+)
+
+label_flag(
+    name = "sdk_extension_impl",
+    build_setting_default = ":default_sdk_extension",
+)
+
+# A consumer's explicit selection takes precedence over the standalone defaults.
+alias(
+    name = "default_sdk_extension",
+    actual = select({
+        ":enable_tair_mempool": "//open_source/src/client/internal_sdk/src/internal/sdk:sdk_extension",
+        "//conditions:default": ":no_sdk_extension",
+    }),
+)
+
+cc_library(
     name = "sdk",
     srcs = [
         "local_file_sdk.cc",
@@ -91,12 +116,13 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
+        ":sdk_extension_api",
+        ":sdk_extension_impl",
         "//src/master/common:lock_free_thread_pool",
         "//kv_cache_manager/client:common",
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/util",
         "//src/master/common",
-        "//src/master/data_storage",
         "//src/master/data_storage:common_define",
     ] + select({
         ":using_cuda": [
@@ -116,11 +142,6 @@ cc_library(
     }) + select({
         ":enable_hf3fs": [
             "//3rdparty/3fs:hf3fs",
-        ],
-        "//conditions:default": [],
-    }) + select({
-        ":enable_tair_mempool": [
-            "@tair_kvcache_ext//src/client/internal_sdk/src/internal/sdk:tair_mempool_sdk",
         ],
         "//conditions:default": [],
     }),

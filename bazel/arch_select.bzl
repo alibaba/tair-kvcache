@@ -1,3 +1,11 @@
-load("@tair_kvcache_ext//bazel:arch_select.bzl", _requirement = "requirement")
+load("@pip_cpu//:requirements.bzl", requirement_cpu="requirement")
 
-requirement = _requirement
+def requirement(names):
+    for name in names:
+        native.py_library(
+            name = name,
+            deps = select({
+                "//conditions:default": [requirement_cpu(name)],
+            }),
+            visibility = ["//visibility:public"],
+        )

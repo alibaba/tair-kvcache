@@ -29,9 +29,9 @@ build --workspace_status_command=bazel/workspace_status.sh
 | `STABLE_GIT_COMMIT` | `2cd6c5a9` | git short commit hash (8位) |
 | `STABLE_GIT_COMMIT_FULL` | `2cd6c5a9...` | git 完整 commit hash |
 | `STABLE_GIT_REPO` | `git@github.com:alibaba/tair-kvcache.git` | 远程仓库地址 |
-| `STABLE_STUB_GIT_COMMIT` | `2cd6c5a9` | `internal_source` 所属 Git 仓库的短 hash |
-| `STABLE_STUB_GIT_COMMIT_FULL` | `2cd6c5a9...` | `internal_source` 所属 Git 仓库的完整 hash |
-| `STABLE_STUB_GIT_REPO` | `https://example.com/team/backend.git` | `internal_source` 所属 Git 仓库的 origin 地址 |
+| `STABLE_STUB_GIT_COMMIT` | `2cd6c5a9` | 显式传入的扩展工程 Git 仓库的短 hash；未传入时为 `unknown` |
+| `STABLE_STUB_GIT_COMMIT_FULL` | `2cd6c5a9...` | 显式传入的扩展工程 Git 仓库的完整 hash |
+| `STABLE_STUB_GIT_REPO` | `https://example.com/team/backend.git` | 显式传入的扩展工程 Git 仓库的 origin 地址 |
 | `STABLE_KVCM_VERSION` | `0.0.1` | 语义版本号 |
 | `STABLE_BUILD_TIMESTAMP` | `20260409113826` | 构建日期+时间，用于完整版本号，避免同 commit 打包冲突 |
 | `BUILD_DATE` | `20260409` | 构建日期 |
@@ -219,16 +219,28 @@ echo "STABLE_KVCM_VERSION 0.0.1"
 - py_wheel stamp 中 `{STABLE_GIT_COMMIT}` 被替换为 `unknown`，wheel 正常构建
 - C++ 常量同理，编译不受影响
 
-## internal_source 版本溯源
+## 定制构建的双仓版本溯源
 
-`workspace_status.sh` 通过 `internal_source` 的真实目录采集其所属 Git 仓库版本，
-无需配置 provider 脚本。独立构建时扩展仓版本为 `unknown`。
-如果 `internal_source` 指向另一个仓库中的目录，`STABLE_STUB_GIT_*` 自动记录该仓库。
+直接在本仓独立构建时，无需额外设置。`workspace_status.sh` 记录当前工作目录
+的 Git 版本，不自动查找父仓或扩展工程；`STABLE_STUB_GIT_*` 为 `unknown`。
+
+需要记录定制构建的两个仓库时，扩展工程必须显式配置两个入口：
+
+1. 从本仓目录运行 `workspace_status.sh <扩展工程目录>`。当前工作目录写入
+   `STABLE_GIT_*`，参数指定的目录写入 `STABLE_STUB_GIT_*`。
+2. 将 `@kv_cache_manager//package/git_commit:embedding_workspace` 指向扩展工程
+   的 `WORKSPACE` 文件。`git_log.py` 通过该文件找到扩展工程目录，并读取前一步
+   记录的 commit 对应的历史。
+
+两项设置分别负责采集版本与定位历史，不能相互替代。完整的 wrapper、文件导出
+和 `.bazelrc` 示例见[构建与依赖](build_dependencies.md#recording-both-source-revisions)。
+脚本不读取父目录配置，也不再通过 `internal_source` 目录推断仓库。
 无法读取 Git 信息时，相应字段为 `unknown`。
 
 `git_commit` 规则复制全部 status，自动包含新增字段；`git_commit_log` 使用双方
 采集的完整 SHA 生成各自最近 10 条提交，同仓库同 SHA 时不重复。不同仓库的
-第二段以 `=== internal_source ===` 标识。生成过程支持子模块和 worktree 的 `.git` 文件。
+第二段沿用 `=== internal_source (branch: ...) ===` 标识以保持输出兼容；这个名称
+不表示还需要同名目录。生成过程支持子模块和 worktree 的 `.git` 文件。
 这两个文件由现有 Bazel 规则在打包前生成，原 target、包路径和版本号格式不变。
 `gen_version_info.py` 继续只消费已有字段，无需修改。
 

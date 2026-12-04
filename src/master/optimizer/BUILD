@@ -1,5 +1,10 @@
 package(default_visibility = ["//visibility:public"])
 
+label_flag(
+    name = "metrics_extension",
+    build_setting_default = "//open_source/src/master/metrics:optimizer",
+)
+
 cc_binary(
     name = "optimizer_main",
     srcs = [
@@ -184,7 +189,7 @@ cc_library(
         "//src/master/optimizer/manager:online_optimizer_manager",
         ":kvcm_event_subscriber",
         ":online_optimizer_server_config",
-        "@tair_kvcache_ext//src/master/metrics:optimizer",
+        ":metrics_extension",
         "//src/master/optimizer/metrics:optimizer_metrics_reporter",
         ":optimizer_service_grpc",
         ":optimizer_service_http",

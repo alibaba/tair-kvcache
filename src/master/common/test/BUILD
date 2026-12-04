@@ -256,7 +256,6 @@ cc_test(
         "//src/master/common:service_discovery_factory",
         "//src/master/common:static_service_discovery",
         "//src/master/common:unittest",
-        "@tair_kvcache_ext//src/common/service_discovery:spectrum_service_discovery",
     ],
 )
 
