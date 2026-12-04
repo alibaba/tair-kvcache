@@ -14,7 +14,7 @@ using namespace kv_cache_manager;
 #define D_NFS DataStorageType::DATA_STORAGE_TYPE_NFS
 #define D_UNKNOWN DataStorageType::DATA_STORAGE_TYPE_UNKNOWN
 
-// Unit tests for WeightSLPolicy::ExistsForWriteWithMinCount.
+// Unit tests for the write existence and replica count predicates.
 class FilterWriteCachePredicateTest : public TESTBASE {
 public:
     struct Meta {
@@ -96,6 +96,16 @@ TEST_F(FilterWriteCachePredicateTest, NotFoundLocationsAreExcluded) {
     });
     std::vector<std::string> prune;
     EXPECT_FALSE(policy.ExistsForWriteWithMinCount(m, /*min*/ 2, {}, nullptr, prune));
+}
+
+TEST_F(FilterWriteCachePredicateTest, DeletingLocationDoesNotBlockWrite) {
+    StaticWeightSLPolicy policy;
+    auto locations = MakeMap({{CLS_DELETING, D_NFS, "nfs_01"}});
+    std::vector<std::string> prune;
+    EXPECT_FALSE(policy.ExistsForWrite(locations, nullptr, prune));
+    EXPECT_FALSE(policy.ExistsForWrite(locations, {"tp0"}, nullptr, prune));
+    EXPECT_FALSE(policy.ExistsForWriteWithMinCount(locations, 1, {"tp0"}, nullptr, prune));
+    EXPECT_TRUE(prune.empty());
 }
 
 // (6) Stale replicas are subtracted; event report locations are filtered but not pruned.
