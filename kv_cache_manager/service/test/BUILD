@@ -343,3 +343,16 @@ cc_test(
         "@yalantinglibs//:ylt",
     ],
 )
+
+cc_test(
+    name = "MetaForwarderTest",
+    srcs = ["meta_forwarder_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
+        "//kv_cache_manager/routing",
+        "//kv_cache_manager/service:grpc_wrapper",
+        "//kv_cache_manager/service/proxy:meta_forwarder",
+    ],
+)

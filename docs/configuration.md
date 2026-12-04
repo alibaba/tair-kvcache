@@ -36,6 +36,32 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ## KVCacheManager Server Config
 
+### Proxy 启动方式
+
+打包入口 `start_server.sh` 默认只启动 KVCM。设置 `KVCM_ENABLE_PROXY=1`（或 `true`）后，
+在同一容器中额外启动 Proxy；默认 `0`（或 `false`）。初始化仍只访问 KVCM Admin。
+任一服务在运行阶段退出，入口终止并回收另一个服务后失败退出，由平台恢复容器。
+bootstrap 沿用现有同步流程，不新增其等待期间的并发监督。
+
+独立 Proxy 使用 `kvcm_service_worker_type=proxy`，或通过配置文件、
+`-e kvcm.service.worker_type=proxy` 指定；环境变量优先级与服务端配置一致。
+该模式忽略 `KVCM_ENABLE_PROXY`，跳过 KVCM Admin 等待、`kvcm_ops` 安装和 bootstrap。
+`start_server_spectrum.sh` 在独立 Proxy 模式下也跳过 KVCM 的 sidecar 探测。
+
+Proxy 使用 `etc/default_proxy_config.conf`，默认 gRPC 7381、HTTP 7382；KVCM 原端口不变。
+`KVCM_PROXY_CONFIG_FILE` 可指定 Proxy 配置文件；`KVCM_PROXY_RPC_PORT`、`KVCM_PROXY_HTTP_PORT`
+可覆盖 Proxy 端口。同容器 Proxy 不继承 KVCM 的公共端口环境变量或命令行参数；
+独立 Proxy 仍支持原来的 `-c`、`-e` 和服务端端口环境变量，显式 `KVCM_PROXY_*_PORT` 覆盖它们。
+
+Proxy 工作目录为 `/home/admin/logs/kvcm-proxy/`，使用独立 `proxy_logger_config.conf`；
+运行日志和访问日志位于此目录，路由快照位于其 `logs/proxy-routes-<rpc_port>/` 子目录。
+Proxy `GET /api/healthy` 只表示自身 HTTP/gRPC 已启动且未停止，不要求已有完整分区路由。
+KVCM 原健康接口及日志目录保持不变。
+
+KVCM 向 Proxy 上报继续使用 `kvcm_proxy_discovery_uri`，例如
+`vipserver://domain`。VipServer 直接使用发现结果中的注册端口；
+同容器部署时，将对应发现域的注册端口设置为 Proxy RPC 端口（默认 7381）。
+
 ### 通用服务配置
 
 KVCM server可识别的配置参数列表如下。可通过配置文件、启动参数--env、系统环境变量进行配置。

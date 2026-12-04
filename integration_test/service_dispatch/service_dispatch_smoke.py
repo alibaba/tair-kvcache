@@ -206,7 +206,6 @@ def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, s
                 "kvcm.registry_storage.uri": "local://",
                 "kvcm.coordination.uri": "memory://",
                 "kvcm.startup_config": startup_path,
-                "kvcm.service.advertised_host": "127.0.0.1",
                 "kvcm.service.rpc_port": ports[0],
                 "kvcm.service.http_port": ports[1],
                 "kvcm.service.admin_rpc_port": ports[2],

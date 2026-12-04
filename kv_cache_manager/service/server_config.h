@@ -19,6 +19,8 @@ private:
 public:
     bool Parse(const std::string &config_file, const EnvironMap &environ);
     bool Check();
+    const std::string &WorkerType() const { return worker_type_; }
+    const std::string &ProxyDiscoveryUri() const { return proxy_discovery_uri_; }
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
@@ -35,8 +37,12 @@ public:
     uint32_t ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const;
     uint32_t GetServiceWorkerQueueCapacity() const { return service_worker_queue_capacity_; }
     const std::string &GetServiceWorkerShutdownMode() const { return service_worker_shutdown_mode_; }
-    int32_t GetServiceRpcPort() const { return service_rpc_port_; }
-    int32_t GetServiceHttpPort() const { return service_http_port_; }
+    int32_t GetServiceRpcPort() const {
+        return worker_type_ == "proxy" && !service_rpc_port_configured_ ? 7381 : service_rpc_port_;
+    }
+    int32_t GetServiceHttpPort() const {
+        return worker_type_ == "proxy" && !service_http_port_configured_ ? 7382 : service_http_port_;
+    }
     int32_t GetServiceAdminRpcPort() const { return service_admin_rpc_port_; }
     int32_t GetServiceAdminHttpPort() const { return service_admin_http_port_; }
     bool IsEnableDebugService() const { return enable_debug_service_; }
@@ -113,6 +119,8 @@ private:
 
 private:
     std::string registry_storage_uri_;
+    std::string worker_type_ = "kvcm";
+    std::string proxy_discovery_uri_;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
     int64_t leader_elector_lease_ms_ = 0;
@@ -127,6 +135,8 @@ private:
     std::string service_worker_shutdown_mode_ = "discard_pending";
     int32_t service_rpc_port_ = 0;
     int32_t service_http_port_ = 0;
+    bool service_rpc_port_configured_ = false;
+    bool service_http_port_configured_ = false;
     int32_t service_admin_rpc_port_ = 0;
     int32_t service_admin_http_port_ = 0;
     bool enable_debug_service_ = false;
