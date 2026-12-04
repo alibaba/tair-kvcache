@@ -55,6 +55,15 @@ cc_binary(
 )
 
 py_test(
+    name = "rocksdb_client_readiness_test",
+    srcs = [
+        "rocksdb_client_readiness_test.py",
+        "rocksdb_client_restart_test.py",
+    ],
+    imports = ["."],
+)
+
+py_test(
     name = "rocksdb_client_restart_test",
     size = "large",
     srcs = ["rocksdb_client_restart_test.py"],

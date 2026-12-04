@@ -153,17 +153,51 @@ class RestartCase:
     def save_report(self):
         write_json(self.root / "report.json", self.report)
 
-    def request(self, path, payload, admin=False):
-        connection = http.client.HTTPConnection("127.0.0.1", self.ports[3 if admin else 1], timeout=2)
+    def request(self, path, payload):
+        connection = http.client.HTTPConnection("127.0.0.1", self.ports[1], timeout=2)
         try:
             connection.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
             response = connection.getresponse()
             value = json.loads(response.read())
-            require(response.status == 200, f"health HTTP status {response.status}")
-            require(value.get("header", {}).get("status", {}).get("code") == "OK", f"health API: {value}")
+            require(response.status == 200, f"{path}: HTTP status {response.status}")
             return value
         finally:
             connection.close()
+
+    def wait_ready(self, allow_missing=False, timeout=30):
+        pending = {"a", "b"}
+        last_responses = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            require(self.process.poll() is None, f"Master exited: see master-{self.term}.log")
+            for instance in sorted(pending):
+                try:
+                    response = self.request("/api/getCacheLocation", {
+                        "trace_id": "client-restart-ready",
+                        "instance_id": f"restart-instance-{instance}",
+                        "query_type": "QT_PREFIX_MATCH",
+                        "block_keys": [100000],
+                    })
+                except (OSError, http.client.HTTPException) as error:
+                    last_responses[instance] = str(error)
+                    continue
+                last_responses[instance] = response
+                status = response.get("header", {}).get("status", {})
+                code = status.get("code")
+                if code == ("INSTANCE_NOT_EXIST" if allow_missing else "OK"):
+                    pending.remove(instance)
+                elif code in ("SERVICE_NOT_READY", "SERVER_NOT_LEADER"):
+                    continue
+                elif (code == "INTERNAL_ERROR" and
+                      "metadata backend is recovering or unavailable" in status.get("message", "")):
+                    # Recovery and unavailable storage share this wire status; both remain bounded by the deadline.
+                    continue
+                else:
+                    raise AssertionError(f"Master readiness rejected for {instance}: {response}")
+            if not pending:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"Master readiness timed out: {last_responses}")
 
     def start(self):
         self.term += 1
@@ -180,17 +214,8 @@ class RestartCase:
             [str(self.master), "-c", str(self.config)], cwd=self.root,
             env=environment, stdout=self.log, stderr=subprocess.STDOUT
         )
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            require(self.process.poll() is None, f"Master exited: see master-{self.term}.log")
-            try:
-                health = self.request("/api/checkHealth", {"trace_id": "client-restart-ready"}, admin=True)
-                if health.get("is_health") and health.get("is_leader"):
-                    return
-            except (OSError, http.client.HTTPException, json.JSONDecodeError, AssertionError):
-                pass
-            time.sleep(0.05)
-        raise AssertionError("Master readiness timed out")
+        # Election precedes the request gate, and each Instance recovers independently after that gate opens.
+        self.wait_ready(allow_missing=self.term == 1)
 
     def stop(self):
         require(self.process is not None and self.process.poll() is None, "Master exited before shutdown")
@@ -212,7 +237,8 @@ class RestartCase:
             result = subprocess.run(
                 command, cwd=self.root, stdout=stream, stderr=subprocess.STDOUT, timeout=45
             )
-        require(result.returncode == 0, f"Client {phase}/{instance} failed: see {output.name}")
+        require(result.returncode == 0,
+                f"Client {phase}/{instance} failed: see {output.name}\n{output.read_text(errors='replace')[-4096:]}")
         receipts = []
         for line in output.read_text(errors="replace").splitlines():
             try:
@@ -235,6 +261,9 @@ class RestartCase:
     def run(self):
         try:
             self.start()
+            self.probe("a", "register", 17)
+            self.probe("b", "register", 29)
+            self.wait_ready()
             self.probe("a", "write", 17)
             self.probe("b", "miss", 29)
             self.probe("b", "write", 29)

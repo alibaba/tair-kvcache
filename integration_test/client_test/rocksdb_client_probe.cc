@@ -68,8 +68,9 @@ Options ParseOptions(int argc, char **argv) {
         }
     }
     if (options.config_path.empty() || options.spec.empty() ||
-        (options.phase != "write" && options.phase != "read" && options.phase != "remove" && options.phase != "miss")) {
-        throw std::runtime_error("config and phase (write/read/remove/miss) are required");
+        (options.phase != "register" && options.phase != "write" && options.phase != "read" &&
+         options.phase != "remove" && options.phase != "miss")) {
+        throw std::runtime_error("config and phase (register/write/read/remove/miss) are required");
     }
     constexpr size_t max_payload_bytes = 16 * 1024 * 1024;
     if (options.blocks == 0 || options.blocks > 64 || options.block_bytes == 0 ||
@@ -231,7 +232,7 @@ int main(int argc, char **argv) {
             WriteAndRead(*client, options, keys);
         } else if (options.phase == "read") {
             ReadAndCompare(*client, options, keys);
-        } else {
+        } else if (options.phase != "register") {
             if (options.phase == "remove") {
                 RequireOk(client->RemoveCache("rocks-client-probe-remove", keys, {}, BlockMaskOffset{0}),
                           "RemoveCache");
