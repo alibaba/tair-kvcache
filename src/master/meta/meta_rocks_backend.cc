@@ -243,8 +243,9 @@ struct MetaRocksBackend::Impl {
             }
             for (size_t i = 0; i < job_->entries.size(); ++i) {
                 const auto prior = previous.size() == job_->entries.size() ? previous[i] : EC_BADARGS;
-                job_->enabled[i] =
-                    error == EC_OK && (prior == EC_OK || (job_->kind == MetaWriteKind::kDelete && prior == EC_NOENT));
+                const bool deleting =
+                    job_->kind == MetaWriteKind::kDelete || job_->kind == MetaWriteKind::kDeleteLocations;
+                job_->enabled[i] = error == EC_OK && (prior == EC_OK || (deleting && prior == EC_NOENT));
                 job_->results[i] = error == EC_OK ? prior : error;
             }
             job_->cancelled = error != EC_OK;

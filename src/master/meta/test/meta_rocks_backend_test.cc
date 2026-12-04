@@ -276,7 +276,10 @@ TEST_F(MetaRocksBackendTest, LastFieldRemovalMetadataAndMaintenanceShapes) {
     auto location = std::make_shared<CacheLocation>();
     location->set_id("empty");
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {1}, {{{"empty", location}}}, {{}}));
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.DeleteLocations(nullptr, {1}, {{"empty"}}));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT}), backend.DeleteLocations(nullptr, {1}, {{"empty"}}, {EC_NOENT}));
+    ASSERT_TRUE(backend.SyncAll());
+    ASSERT_EQ(EC_OK, backend.Close());
+    ASSERT_EQ(EC_OK, backend.Open());
     std::vector<bool> exists;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Exists(nullptr, {1}, exists));
     EXPECT_FALSE(exists[0]);
