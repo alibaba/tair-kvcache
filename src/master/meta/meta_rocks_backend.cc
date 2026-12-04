@@ -287,7 +287,12 @@ struct MetaRocksBackend::Impl {
         std::string encoded;
         const auto status = database->Get(rocksdb::ReadOptions{}, rocksdb::Slice(key.data(), key.size()), &encoded);
         if (!status.ok()) {
-            return StatusCode(status);
+            const auto error = StatusCode(status);
+            if (error == EC_CORRUPTION || error == EC_IO_ERROR) {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->Fail(error);
+            }
+            return error;
         }
         if (!rocks_meta_detail::DecodeFields(encoded, &fields)) {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -903,7 +908,12 @@ ErrorCode MetaRocksBackend::ListKeys(
         }
         if (!iterator->status().ok()) {
             keys.clear();
-            return StatusCode(iterator->status());
+            const auto error = StatusCode(iterator->status());
+            if (error == EC_CORRUPTION || error == EC_IO_ERROR) {
+                std::lock_guard<std::mutex> lock(impl_->state->mutex);
+                impl_->state->Fail(error);
+            }
+            return error;
         }
         if (iterator->Valid() && iterator->key().starts_with("K")) {
             next = Hex(last);

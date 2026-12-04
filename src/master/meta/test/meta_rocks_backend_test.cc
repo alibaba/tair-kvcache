@@ -234,6 +234,44 @@ TEST_F(MetaRocksBackendTest, MissingIdentityIsCorruptionAndConcurrentCloseDoesNo
     database.reset();
     EXPECT_EQ(EC_CORRUPTION, backend.Open());
 }
+TEST_F(MetaRocksBackendTest, NativeMergeCorruptionIsStickyForReadsAndScans) {
+    const auto config = Config(root);
+    {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", config));
+        ASSERT_EQ(EC_OK, backend.Open());
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {1}, {{}}, {{{"BP#value", "safe"}}}));
+        ASSERT_TRUE(backend.SyncAll());
+    }
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, root + "/instance-696e7374616e6365", &raw).ok());
+    std::unique_ptr<rocksdb::DB> database(raw);
+    rocksdb::WriteOptions write;
+    write.sync = true;
+    const std::string key("K\x80\0\0\0\0\0\0\1", 9);
+    ASSERT_TRUE(database->Merge(write, key, "KFD1malformed-checksum").ok());
+    database.reset();
+    {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", config));
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector properties;
+        EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION}),
+                  backend.GetProperties(nullptr, {1}, {"BP#value"}, properties));
+        EXPECT_EQ(EC_CORRUPTION, backend.GetHealth());
+        EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION}), backend.Put(nullptr, {2}, {{}}, {{{"BP#value", "reject"}}}));
+    }
+    MetaRocksBackend scanning;
+    ASSERT_EQ(EC_OK, scanning.Init("instance", config));
+    ASSERT_EQ(EC_OK, scanning.Open());
+    std::string next;
+    KeyVector keys;
+    EXPECT_EQ(EC_CORRUPTION, scanning.ListKeys(nullptr, SCAN_BASE_CURSOR, 10, next, keys));
+    EXPECT_TRUE(keys.empty());
+    EXPECT_EQ(EC_CORRUPTION, scanning.GetHealth());
+}
 TEST_F(MetaRocksBackendTest, NormalAndCompactLocationFormatsRoundTripTransparently) {
     const auto name = std::make_shared<const std::string>("tp0");
     auto location = std::make_shared<CacheLocation>(
