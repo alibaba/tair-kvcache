@@ -1180,6 +1180,7 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
                                                   : meta_indexer->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = meta_indexer->GetHealth(); health != EC_OK) {
+        out_matches.clear();
         return health;
     }
     LogErrorCodes("PrefixMatchByHostWithRemote", result.error_codes, keys);
@@ -1404,6 +1405,7 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
         meta_indexer->VisitLocationValuesForPrefix(request_context, keys, visitor, request_check_location != nullptr);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = meta_indexer->GetHealth(); health != EC_OK) {
+        out_matches.clear();
         return health;
     }
     KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -1614,6 +1616,7 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
         meta_indexer->VisitLocationValuesForPrefix(request_context, keys, visitor, request_check_location != nullptr);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = meta_indexer->GetHealth(); health != EC_OK) {
+        out_matches.clear();
         return health;
     }
     KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -1805,6 +1808,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     const BlockMask &input_mask,
                                     CacheLocationVector &out_locations,
                                     SelectLocationPolicy *policy) const {
+    out_locations.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
@@ -1826,20 +1830,26 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy);
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
+        out_locations.clear();
+        return ec;
     }
-    return GetHealth();
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.clear();
+        return health;
+    }
+    return EC_OK;
 }
 
 ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
                                              const KeyVector &keys,
                                              CacheLocationVector &out_locations,
                                              SelectLocationPolicy *policy) const {
+    out_locations.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
-    out_locations.clear();
     out_locations.reserve(keys.size());
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
@@ -1894,13 +1904,12 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_co
                                                       const std::vector<BackendSelector> &selectors,
                                                       const std::vector<std::string> &requested_spec_names,
                                                       const BlockMask &input_mask) const {
+    out_locations.assign(keys.size(), CacheLocationVector{});
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
-    out_locations.clear();
-    out_locations.resize(keys.size());
     if (!requested_spec_names.empty() &&
         (requested_spec_names.size() != keys.size() ||
          std::any_of(requested_spec_names.begin(), requested_spec_names.end(), [](const std::string &name) {
@@ -2073,6 +2082,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                                     int32_t sw_size,
                                                     CacheLocationVector &out_locations,
                                                     SelectLocationPolicy *policy) const {
+    out_locations.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
@@ -2081,8 +2091,6 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     assert(keys.size() >= sw_size);
     assert(sw_size > 0);
     // TODO: error handle
-    out_locations.clear();
-    out_locations.clear();
     out_locations.reserve(keys.size());
     for (size_t idx = 0; idx < keys.size(); ++idx) {
         out_locations.push_back(std::make_shared<CacheLocation>());
@@ -2093,6 +2101,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     auto result = meta_indexer_->GetLocations(request_context, keys, location_maps);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.clear();
         return health;
     }
     bool is_match = false;
@@ -2158,11 +2167,11 @@ ErrorCode MetaSearcher::PrefixMatchByHost(RequestContext *request_context,
                                           const std::vector<DataStorageType> &backend_types,
                                           SelectLocationPolicy *policy,
                                           const ListHostCacheCandidateHostsFunc *list_candidate_hosts) const {
+    out_matches.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
     SPAN_TRACER(request_context);
-    out_matches.clear();
     if (keys.empty()) {
         return EC_OK;
     }
@@ -2204,9 +2213,6 @@ ErrorCode MetaSearcher::PrefixMatchWithMambaByHost(RequestContext *request_conte
                                                    const std::vector<DataStorageType> &backend_types,
                                                    SelectLocationPolicy *policy,
                                                    const ListHostCacheCandidateHostsFunc *list_candidate_hosts) const {
-    if (const auto health = GetHealth(); health != EC_OK) {
-        return health;
-    }
     return PrefixMatchWithGroupsByHost(request_context,
                                        keys,
                                        use_eagle_pop,
@@ -2234,9 +2240,6 @@ ErrorCode MetaSearcher::PrefixMatchWithSwaByHost(RequestContext *request_context
                                                  const std::vector<DataStorageType> &backend_types,
                                                  SelectLocationPolicy *policy,
                                                  const ListHostCacheCandidateHostsFunc *list_candidate_hosts) const {
-    if (const auto health = GetHealth(); health != EC_OK) {
-        return health;
-    }
     return PrefixMatchWithGroupsByHost(request_context,
                                        keys,
                                        use_eagle_pop,
@@ -2265,11 +2268,11 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
                                                     const ListHostCacheCandidateHostsFunc *list_candidate_hosts,
                                                     char state_category,
                                                     size_t window_blocks) const {
+    out_matches.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
     SPAN_TRACER(request_context);
-    out_matches.clear();
     if (keys.empty()) {
         return EC_OK;
     }
@@ -2314,10 +2317,10 @@ ErrorCode MetaSearcher::BatchGetLocation(RequestContext *request_context,
                                          const KeyVector &keys,
                                          const BlockMask &input_mask,
                                          std::vector<CacheLocationMap> &out_location_maps) {
+    out_location_maps.clear();
     if (const auto health = GetHealth(); health != EC_OK) {
         return health;
     }
-    out_location_maps.clear();
 
     KeyVector query_keys;
     for (size_t idx = 0; idx < keys.size(); idx++) {
@@ -2335,6 +2338,7 @@ ErrorCode MetaSearcher::BatchGetLocation(RequestContext *request_context,
     auto result = meta_indexer_->GetLocations(request_context, query_keys, out_location_maps);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = GetHealth(); health != EC_OK) {
+        out_location_maps.clear();
         return health;
     }
     for (size_t idx = 0; idx < query_keys.size(); idx++) {
@@ -2351,12 +2355,12 @@ ErrorCode MetaSearcher::BatchGetRawMeta(RequestContext *request_context,
                                         CacheLocationMapVector &out_location_maps,
                                         PropertyMapVector &out_properties,
                                         std::vector<ErrorCode> &out_error_codes) {
-    if (const auto health = GetHealth(); health != EC_OK) {
-        return health;
-    }
     out_location_maps.clear();
     out_properties.clear();
     out_error_codes.clear();
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return health;
+    }
 
     if (keys.empty()) {
         return EC_OK;
@@ -2367,6 +2371,8 @@ ErrorCode MetaSearcher::BatchGetRawMeta(RequestContext *request_context,
     auto result = meta_indexer_->Get(request_context, keys, out_location_maps, out_properties);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (const auto health = GetHealth(); health != EC_OK) {
+        out_location_maps.clear();
+        out_properties.clear();
         return health;
     }
     out_error_codes = std::move(result.error_codes);

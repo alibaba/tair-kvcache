@@ -14647,10 +14647,6 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     EXPECT_EQ(1u, final[2].size());
 }
 
-} // namespace kv_cache_manager
-
-namespace kv_cache_manager {
-
 TEST_F(CacheManagerTest, RecoveringAndFailedMetadataReturnErrorsInsteadOfCacheMiss) {
     auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
     ASSERT_NE(nullptr, indexer);

@@ -717,11 +717,11 @@ MetaStorageBackendManager::PublishLocalWrite(std::unique_ptr<MetaWriteReservatio
         }
     }
     const auto health = StorageHealth();
-    if (health != EC_OK) {
-        for (size_t i = 0; i < keys.size(); ++i) {
-            if (local_results[i] == EC_OK || (deleting && local_results[i] == EC_NOENT)) {
-                published[i] = health;
-            }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (local_results[i] != EC_OK && !(deleting && local_results[i] == EC_NOENT)) {
+            published[i] = local_results[i];
+        } else if (health != EC_OK) {
+            published[i] = health;
         }
     }
     return published;
