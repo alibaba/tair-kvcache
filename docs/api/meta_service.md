@@ -66,6 +66,9 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 `GetCacheLocationsByBackend` 使用同名开关和相同语义。
 
 ## Start Write Cache
+
+`StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
   -H "Content-Type: application/json" \
