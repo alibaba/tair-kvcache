@@ -96,7 +96,7 @@ HTTP 请求示例：
 | 条件 | 新模式规则 |
 |---|---|
 | 存储类型 | 指定模式只计匹配类型；排除模式只计不在排除列表中的类型；范围外类型不参与计数及本次存在性检查 |
-| 状态 | 沿用 `ExistsForWriteWithMinCount`：直接排除 `NOT_FOUND`，其余状态继续按已有可用性、存在性和 spec 条件判断；不新增状态白名单 |
+| 状态 | `NOT_FOUND`、`DELETING` 不参与计数，其余状态按可用性、存在性和 spec 条件判断 |
 | 可用性及数据存在性 | 复用当前选择策略及 `GetCheckLocDataExistFunc`，不改它们的公共实现 |
 | specs | 沿用现有 min-replica 规则：指定非空 spec group 时，按名称检查单个 Location 是否覆盖该组；未指定时不额外检查 spec 覆盖 |
 
@@ -112,11 +112,11 @@ HTTP 请求示例：
 
 `WRITING` 按当前元数据中可见的在写状态计数，不检查尚未写完的数据是否已经存在；其失败、超时和清理继续由现有 write session 流程负责，不增加新的租约或过期规则。`SERVING` 的存在性检查及失效 Location 清理复用现有逻辑。
 
-`NEW` 是 `CacheLocation` 的默认构造态，正常 `BatchAddLocation` 会先把它转为 `WRITING` 再登记元数据。现有 min-replica 计数未专门排除 `NEW` 或 `DELETING`，本次也不额外排除；若要调整这些状态是否应当阻止补写，需单独讨论，不与按存储类型计数捆绑。
+`NEW` 是 `CacheLocation` 的默认构造态，正常 `BatchAddLocation` 会先把它转为 `WRITING` 再登记元数据。`DELETING` 已进入回收流程，一旦标记就从补写计数中排除。例如目标为 2 份时，1 份 `SERVING` 加 1 份 `DELETING` 只计 1 份。
 
-**N 是补写判断的门槛，不是可读副本数的下限。** `WRITING` 尚未完成，`DELETING` 也可能在删除完成前继续计数并阻止本次补写；本参数不改变回收行为、不保护最后 N 份数据，也不承诺持续维持 N 份。
+**N 是补写判断的门槛。** 计数可以包含尚未完成的 `WRITING`，因此达到 N 时未必已有 N 份可读副本。数量不足时在后端可写且配额允许的前提下申请新 Location。副本后续仍会按回收规则淘汰，下一次写入请求会重新判断数量。
 
-**两种新模式与原 min-replica 共用有效 Location 的判断规则，新增的计数条件仅为类型范围。** 状态、spec group 解析及缺省值、可用性、数据存在性和逐 Location 计数均沿用原逻辑；不单独定义一套“新模式有效性”规则。旧默认写入、旧 min-replica 的当前处理保持原样，不修改公共 `ExistsForWrite*` 的行为。
+普通写入、旧 min-replica 与按存储类型补写通过 [ExistsForWrite*](../../src/master/manager/select_location_policy.cc) 共用状态规则。按类型补写在此基础上限定参与计数的存储类型。
 
 ## 4. 最小实现路径
 
@@ -128,7 +128,7 @@ HTTP 请求示例：
 
 1. `MetaServiceImpl` 解析新 message，转换存储类型并透传到 `CacheManager::StartWriteCache`。HTTP/gRPC 共用这一路径。
 2. `FilterWriteCache` 在原有 `min_replica_count > 1` 分流前识别新模式，将 `storage_replica_requirement.min_location_count` 作为门槛传入现有 `FilterWriteCacheWithMinReplica`。旧顶层参数 0 只用于表达未启用旧模式，不能将它当作新门槛。目标为 1 时同样走新模式，不能退回普通“有任意副本就跳过”的路径。
-3. 在该函数内仅对新模式按类型筛选 Location，构造临时 `CacheLocationMap`，复用 [ExistsForWriteWithMinCount](../../kv_cache_manager/manager/select_location_policy.cc) 完成计数、状态判断、spec 覆盖和已有可用性检查，不在调用前增加状态过滤。临时 map 只复制共享指针，不复制 Location 数据。两种模式共用现有的请求 spec group 解析和缺省值；旧调用仍传原 map。
+3. 在该函数内仅对新模式按类型筛选 Location，构造临时 `CacheLocationMap`，复用 [ExistsForWriteWithMinCount](../../src/master/manager/select_location_policy.cc) 完成计数、状态判断、spec 覆盖和已有可用性检查，不在调用前增加状态过滤。临时 map 只复制共享指针，不复制 Location 数据。两种模式共用现有的请求 spec group 解析和缺省值；旧调用仍传原 map。
 4. 指定模式跳过 StartWrite 的 Mark 引导；排除模式复用原 min-replica 的 Mark 联合判断，只过滤本次目标类型被排除的 Mark，不因此清除元数据中的 Mark。继续复用已有 `block_mask`、待写 key 和 spec group 的组织逻辑。
 5. 数量不足或有可执行且未满足的 Mark 的 key 进入 `GenWriteLocation`；Mark 目标沿用具体后端分配路径，普通分配入口传入目标类型或排除列表，复用已有 `GenWriteLocationOnStorage`。
 6. 后续 `BatchAddLocation → WRITING → write session → FinishWriteCache` 原样执行，复用失败回滚、超时清理、用量记录和响应结构。
