@@ -83,6 +83,7 @@ public:
 
     // Read-only snapshot of the backend recovery state; deletion still revalidates it.
     bool IsRecovering() const noexcept;
+    ErrorCode GetHealth() const noexcept;
     bool SupportsWriteSession() const noexcept;
 
     // Preserve the global RMW shard boundaries when materializing write payloads lazily.
