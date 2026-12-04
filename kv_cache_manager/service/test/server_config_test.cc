@@ -20,7 +20,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         std::unordered_map<std::string, std::string> environ;
         ASSERT_TRUE(config.Parse("", environ));
         ASSERT_TRUE(config.Check());
-        ASSERT_EQ(2, config.GetSchedulePlanExecutorThreadCount());
+        ASSERT_EQ(64, config.GetSchedulePlanExecutorThreadCount());
         ASSERT_EQ(0, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(0u, config.GetServiceGrpcMemoryQuotaBytes());
         ASSERT_EQ(1u, config.GetSchedulePlanMigrationWorkerBudget());
@@ -38,7 +38,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(300000, config.GetCacheGcRoundPauseMs());
         ASSERT_EQ(256, config.GetCacheGcScanBatchSize());
         ASSERT_EQ(86400000, config.GetCacheGcOrphanWritingGracePeriodMs());
-        ASSERT_EQ(64, config.GetCacheGcMaxInflightDeleteRequests());
+        ASSERT_EQ(32, config.GetCacheGcMaxInflightDeleteRequests());
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupEnabled());
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupDuringRecoverEnabled());
         ASSERT_EQ(256, config.GetCacheGcEventReportActionBatchSize());
