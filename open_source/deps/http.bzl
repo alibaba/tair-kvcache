@@ -1,10 +1,13 @@
-load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
+load("@//3rdparty/rocksdb:rocksdb_repository.bzl", "rocksdb_repository")
 load("@//bazel:tf_http_archive.bzl", "tf_http_archive")
+load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
 
 def clean_dep(dep):
     return str(Label(dep))
 
 def http_deps():
+    rocksdb_repository(name = "rocksdb")
+
     http_archive(
         name = "com_github_jupp0r_prometheus_cpp",
         urls = ["https://codeload.github.com/jupp0r/prometheus-cpp/tar.gz/refs/tags/v1.1.0"],

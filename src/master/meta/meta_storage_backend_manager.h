@@ -51,6 +51,9 @@ public:
     ErrorCode Close() noexcept;
 
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
+    // Reserved local-first persistence requires a complete recovered index.
+    // Other backends retain their existing recovery and error semantics.
+    ErrorCode GetHealth() const noexcept;
 
     // ----- Write APIs -----
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
@@ -234,8 +237,7 @@ private:
     struct WriteRoute {
         MetaStorageBackend &primary;
         MetaStorageBackend *secondary;
-        // When true, the local primary result is authoritative; the persistent
-        // secondary is a best-effort backup whose result does not fail the operation.
+        // When true, mutate the cache before publishing the persistent backup.
         bool local_primary;
     };
     WriteRoute GetWriteRoute(bool local_primary) noexcept {
@@ -243,6 +245,20 @@ private:
                 local_primary ? persistent_backend_.get() : cache_backend_.get(),
                 local_primary};
     }
+    ErrorCode StorageHealth() const noexcept;
+    ErrorCode ReserveLocalWrite(const WriteRoute &,
+                                MetaWriteKind,
+                                RequestContext *,
+                                const KeyVector &,
+                                const CacheLocationMapVector *,
+                                const PropertyMapVector *,
+                                const LocationIdsPerKey *,
+                                std::unique_ptr<MetaWriteReservation> &) noexcept;
+    std::vector<ErrorCode> PublishLocalWrite(std::unique_ptr<MetaWriteReservation> &,
+                                             MetaWriteKind,
+                                             const KeyVector &,
+                                             const std::vector<ErrorCode> &) noexcept;
+    std::atomic<ErrorCode> persistence_error_{EC_OK};
     std::vector<ErrorCode>
     WritePrimary(RequestContext *request_context, BatchMetaData &batch, const WriteRoute &route, bool replace) noexcept;
     void AsyncRecoverTask() noexcept;

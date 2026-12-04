@@ -148,6 +148,10 @@ bool MetaIndexer::SupportsWriteSession() const noexcept {
     return !instance_info_ || !instance_info_->disable_write_session();
 }
 
+ErrorCode MetaIndexer::GetHealth() const noexcept {
+    return backend_manager_ ? backend_manager_->GetHealth() : EC_ERROR;
+}
+
 MetaIndexer::~MetaIndexer() {
     // try to persist metadata when quit gracefully
     if (backend_manager_) {
@@ -179,6 +183,9 @@ ErrorCode MetaIndexer::Retire() noexcept {
     const ErrorCode ec = backend_manager_->DeleteMetaData();
     if (ec != EC_OK) {
         return ec;
+    }
+    if (!backend_manager_->SyncAll()) {
+        return EC_ERROR;
     }
     backend_manager_.reset();
     return EC_OK;
@@ -219,7 +226,8 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
             const std::string persistent_type = uri.GetParam("persistent_type");
             const std::string cache_type = uri.GetParam("cache_type");
             if ((!persistent_type.empty() && persistent_type != META_REDIS_BACKEND_TYPE_STR &&
-                 persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR) ||
+                 persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR &&
+                 persistent_type != META_ROCKS_BACKEND_TYPE_STR) ||
                 (!cache_type.empty() && cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
                 KVCM_LOG_ERROR("instance[%s] unsupported simple cached backend types", instance_id.c_str());
                 return EC_CONFIG_ERROR;

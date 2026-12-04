@@ -14,6 +14,22 @@ class MetaStorageBackendConfig;
 class RevisitIntervalHistogram;
 class RequestContext;
 
+enum class MetaWriteKind {
+    kPut,
+    kUpsert,
+    kDelete,
+    kDeleteLocations
+};
+
+// Owns bounded persistence capacity and an immutable write payload. Destruction
+// before Publish cancels the reservation. Publish must not need fresh queue
+// capacity or allocate another payload after the local index has changed.
+class MetaWriteReservation {
+public:
+    virtual ~MetaWriteReservation() = default;
+    virtual std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &local_results) noexcept = 0;
+};
+
 // MetaStorageBackend — MetaIndexer 后端存储抽象基类
 //
 // 数据模型：
@@ -31,6 +47,26 @@ public:
     virtual ~MetaStorageBackend() = default;
 
     virtual std::string GetStorageType() noexcept = 0;
+
+    // Existing backends retain their original health and write ordering.
+    virtual ErrorCode GetHealth() const noexcept { return EC_OK; }
+    virtual bool SupportsReservedWrite() const noexcept { return false; }
+    // The returned reservation owns everything it needs; the input views need
+    // only remain valid during this call. A failed reserve has no side effects.
+    // Publish accepts EC_OK, plus EC_NOENT for deletes, and preserves other
+    // per-key failures without writing those entries.
+    virtual ErrorCode ReserveWrite(MetaWriteKind,
+                                   RequestContext *,
+                                   const KeyTypeVec &,
+                                   const CacheLocationMapVector *,
+                                   const PropertyMapVector *,
+                                   const LocationIdsPerKey *,
+                                   std::unique_ptr<MetaWriteReservation> *reservation) noexcept {
+        if (reservation) {
+            reservation->reset();
+        }
+        return EC_UNIMPLEMENTED;
+    }
 
     // Metadata memory accounted for in this process; remote storage contributes zero.
     virtual size_t GetMemUsage() const noexcept = 0;

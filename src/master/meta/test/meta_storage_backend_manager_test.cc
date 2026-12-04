@@ -3377,4 +3377,320 @@ TEST_F(MetaStorageBackendManagerTest, TestMultiKeyPartialReclamation) {
     ASSERT_EQ(EC_OK, mgr.Close());
 }
 
+namespace {
+class ReservedBackup final : public MetaLocalBackend {
+public:
+    ErrorCode health = EC_OK;
+    ErrorCode reserve_error = EC_OK;
+    ErrorCode publish_error = EC_OK;
+    bool malformed_publish = false;
+    bool ignore_local_failures = false;
+    bool durable = false;
+    size_t reservations = 0, publications = 0, cancellations = 0, syncs = 0;
+    MetaWriteKind last_kind = MetaWriteKind::kPut;
+    KeyVector last_keys;
+    LocationIdsPerKey last_ids;
+    std::vector<ErrorCode> last_mask;
+    std::function<void()> before_reserve, before_publish;
+
+    ErrorCode GetHealth() const noexcept override { return health; }
+    bool SupportsReservedWrite() const noexcept override { return true; }
+    ErrorCode ReserveWrite(MetaWriteKind kind,
+                           RequestContext *,
+                           const KeyVector &keys,
+                           const CacheLocationMapVector *,
+                           const PropertyMapVector *,
+                           const LocationIdsPerKey *ids,
+                           std::unique_ptr<MetaWriteReservation> *out) noexcept override {
+        ++reservations;
+        out->reset();
+        if (reserve_error != EC_OK) {
+            return reserve_error;
+        }
+        last_kind = kind;
+        last_keys = keys;
+        last_ids = ids ? *ids : LocationIdsPerKey{};
+        last_mask.resize(keys.size());
+        if (before_reserve) {
+            before_reserve();
+        }
+        *out = std::make_unique<Reservation>(*this, keys.size());
+        return EC_OK;
+    }
+    bool Sync(const KeyVector &) noexcept override {
+        ++syncs;
+        return durable && health == EC_OK;
+    }
+    bool SyncAll() noexcept override {
+        ++syncs;
+        return durable && health == EC_OK;
+    }
+    ErrorCode GetMetaData(FieldMap &out) noexcept override {
+        out = {{"aux", "available"}};
+        return health;
+    }
+
+private:
+    class Reservation final : public MetaWriteReservation {
+    public:
+        Reservation(ReservedBackup &owner, size_t count) : owner_(owner), result_(count) {}
+        ~Reservation() override {
+            if (!published_) {
+                ++owner_.cancellations;
+            }
+        }
+        std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &local) noexcept override {
+            ++owner_.publications;
+            published_ = true;
+            if (owner_.before_publish) {
+                owner_.before_publish();
+            }
+            if (local.size() != result_.size() || owner_.malformed_publish) {
+                result_.clear();
+                return std::move(result_);
+            }
+            for (size_t i = 0; i < local.size(); ++i) {
+                owner_.last_mask[i] = local[i];
+                result_[i] = (local[i] == EC_OK && owner_.publish_error != EC_OK) ? owner_.publish_error : local[i];
+                if (owner_.ignore_local_failures && local[i] != EC_OK) {
+                    result_[i] = EC_OK;
+                }
+            }
+            return std::move(result_);
+        }
+
+    private:
+        ReservedBackup &owner_;
+        std::vector<ErrorCode> result_;
+        bool published_ = false;
+    };
+};
+
+class ReservedRejectSecondLocal final : public MetaLocalBackend {
+public:
+    std::vector<ErrorCode> Put(RequestContext *context,
+                               const KeyVector &keys,
+                               const CacheLocationMapVector &locations,
+                               const PropertyMapVector &properties) noexcept override {
+        if (keys.size() == 2) {
+            auto result = MetaLocalBackend::Put(context, {keys[0]}, {locations[0]}, {properties[0]});
+            result.push_back(EC_NOSPC);
+            return result;
+        }
+        return MetaLocalBackend::Put(context, keys, locations, properties);
+    }
+};
+
+ReservedBackup *InstallReservedBackup(MetaStorageBackendManager &manager,
+                                      std::unique_ptr<MetaLocalBackend> local = std::make_unique<MetaLocalBackend>()) {
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    EXPECT_EQ(EC_OK, local->Init("reserved-test", config));
+    EXPECT_EQ(EC_OK, local->Open());
+    auto backup = std::make_unique<ReservedBackup>();
+    EXPECT_EQ(EC_OK, backup->Init("reserved-test", config));
+    EXPECT_EQ(EC_OK, backup->Open());
+    auto *raw = backup.get();
+    manager.cache_backend_ = std::move(local);
+    manager.persistent_backend_ = std::move(backup);
+    manager.memory_primary_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    return raw;
+}
+} // namespace
+
+TEST_F(MetaStorageBackendManagerTest, ReservedWritePrecedesLocalAndDoesNotWaitForDurability) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto batch = MakeBatch({11});
+    backup->before_reserve = [&] {
+        CacheLocationMapVector found;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager.cache_backend_->GetLocations(nullptr, {11}, found));
+    };
+    backup->before_publish = [&] {
+        CacheLocationMapVector found;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->GetLocations(nullptr, {11}, found));
+        EXPECT_EQ(1u, found[0].size());
+    };
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, batch));
+    EXPECT_EQ(1u, backup->reservations);
+    EXPECT_EQ(1u, backup->publications);
+    EXPECT_EQ(0u, backup->syncs);
+    EXPECT_FALSE(manager.Sync({11}));
+    backup->durable = true;
+    EXPECT_TRUE(manager.Sync({11}));
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedCapacityFailureDoesNotMutateLocal) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto batch = MakeBatch({12});
+    backup->reserve_error = EC_OUT_OF_LIMIT;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OUT_OF_LIMIT}, manager.Put(nullptr, batch));
+    EXPECT_EQ(0u, backup->publications);
+    CacheLocationMapVector found;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager.GetLocations(nullptr, {12}, found));
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedPublicationFiltersLocalFailures) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager, std::make_unique<ReservedRejectSecondLocal>());
+    auto batch = MakeBatch({13, 14});
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), manager.Put(nullptr, batch));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), backup->last_mask);
+    CacheLocationMapVector found;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), manager.GetLocations(nullptr, {13, 14}, found));
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedPublicationCannotPromoteFailedLocalItems) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager, std::make_unique<ReservedRejectSecondLocal>());
+    backup->ignore_local_failures = true;
+    auto batch = MakeBatch({13, 14});
+    EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION, EC_NOSPC}), manager.Put(nullptr, batch));
+    EXPECT_EQ(EC_CORRUPTION, manager.GetHealth());
+    CacheLocationMapVector found;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
+              manager.cache_backend_->GetLocations(nullptr, {13, 14}, found));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION, EC_CORRUPTION}), manager.GetLocations(nullptr, {13, 14}, found));
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedMaintenanceKeepsPartialAndWholeDeleteOrder) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto batch = MakeBatch({15});
+    batch.batch_locations[0].emplace("sibling", MakeLocation("sibling", "second"));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, batch));
+    int32_t reclaimed = -1;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              manager.DeleteLocationsForMaintenance(nullptr, {15}, {{"loc_15"}}, reclaimed, true));
+    EXPECT_EQ(0, reclaimed);
+    EXPECT_EQ(MetaWriteKind::kDeleteLocations, backup->last_kind);
+    EXPECT_EQ((LocationIdsPerKey{{"loc_15"}}), backup->last_ids);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              manager.DeleteLocationsForMaintenance(nullptr, {15}, {{"sibling"}}, reclaimed, true));
+    EXPECT_EQ(1, reclaimed);
+    EXPECT_EQ(MetaWriteKind::kDelete, backup->last_kind);
+    CacheLocationMapVector found;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager.GetLocations(nullptr, {15}, found));
+    EXPECT_EQ(0u, backup->syncs);
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedMaintenanceKeepsEarlierSuccessWhenLaterAdmissionFails) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto batch = MakeBatch({15, 16});
+    batch.batch_locations[0].emplace("sibling", MakeLocation("sibling", "second"));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.Put(nullptr, batch));
+    backup->before_reserve = [&] { backup->reserve_error = EC_OUT_OF_LIMIT; };
+    int32_t reclaimed = -1;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OUT_OF_LIMIT}),
+              manager.DeleteLocationsForMaintenance(nullptr, {15, 16}, {{"loc_15"}, {"loc_16"}}, reclaimed, true));
+    EXPECT_EQ(0, reclaimed);
+    CacheLocationMapVector found;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.GetLocations(nullptr, {15, 16}, found));
+    ASSERT_EQ(2u, found.size());
+    EXPECT_EQ(0u, found[0].count("loc_15"));
+    EXPECT_EQ(1u, found[0].count("sibling"));
+    EXPECT_EQ(1u, found[1].count("loc_16"));
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedRecoveryAndStickyFailureGateAllReadPaths) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto batch = MakeBatch({16});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, batch));
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    CacheLocationMapVector locations;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_TIMEOUT}, manager.GetLocations(nullptr, {16}, locations));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_TIMEOUT}, manager.Upsert(nullptr, batch));
+    FieldMap aux;
+    EXPECT_EQ(EC_OK, manager.GetMetaData(aux));
+    EXPECT_EQ("available", aux["aux"]);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    backup->health = EC_IO_ERROR;
+    PropertyMapVector properties;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Get(nullptr, {16}, locations, properties));
+    EXPECT_TRUE(locations[0].empty());
+    EXPECT_TRUE(properties[0].empty());
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.GetLocationsFromPrimary(nullptr, {16}, locations));
+    CompactLocationsPerKey compact;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR},
+              manager.GetLocationValuesCompact(nullptr, batch.batch_keys.data(), 1, compact));
+    EXPECT_TRUE(compact.values.empty());
+    std::vector<bool> exists;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Exists(nullptr, {16}, exists));
+    EXPECT_FALSE(exists[0]);
+    MaintenanceScanBatch scan;
+    EXPECT_EQ(EC_IO_ERROR, manager.ScanLocationsForMaintenance(nullptr, "0", 10, scan));
+    KeyVector sampled;
+    EXPECT_EQ(EC_IO_ERROR, manager.RandomSample(nullptr, 1, sampled));
+    std::string cursor;
+    EXPECT_EQ(EC_IO_ERROR, manager.ListPersistentKeys(nullptr, "0", 10, cursor, sampled));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Put(nullptr, batch));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Delete(nullptr, {16}));
+    EXPECT_FALSE(manager.SyncAll());
+    EXPECT_EQ(EC_IO_ERROR, manager.GetMetaData(aux));
+    EXPECT_TRUE(aux.empty());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedCompactHealthFailureClearsValuesAndRetainedViews) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    const KeyType keys[]{21, 22, 23};
+    for (const bool read_views : {false, true}) {
+        SCOPED_TRACE(read_views);
+        for (const auto failure : {EC_TIMEOUT, EC_IO_ERROR}) {
+            SCOPED_TRACE(failure);
+            manager.recover_state_.store(failure == EC_TIMEOUT ? MetaStorageBackendManager::RecoverState::kRecover
+                                                               : MetaStorageBackendManager::RecoverState::kRunning);
+            backup->health = failure == EC_TIMEOUT ? EC_OK : failure;
+            CompactLocationsPerKey compact(read_views);
+            auto stale = MakeLocation("stale", "old_uri");
+            std::weak_ptr<const CacheLocation> stale_owner = stale;
+            if (read_views) {
+                compact.HoldReadOwner(stale);
+                compact.AppendReadView(CacheLocationReadView(stale));
+            } else {
+                compact.values.push_back(stale);
+            }
+            compact.FinishKey();
+            stale.reset();
+            ASSERT_TRUE(compact.IsValid(1));
+            ASSERT_FALSE(stale_owner.expired());
+
+            EXPECT_EQ(std::vector<ErrorCode>(3, failure), manager.GetLocationValuesCompact(nullptr, keys, 3, compact));
+            ASSERT_TRUE(compact.IsValid(3));
+            EXPECT_EQ((std::vector<size_t>{0, 0, 0, 0}), compact.offsets);
+            EXPECT_TRUE(compact.values.empty());
+            EXPECT_EQ(read_views, compact.ReadViewsRequested());
+            EXPECT_TRUE(stale_owner.expired());
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_TRUE(compact.ReadViews(i).empty());
+            }
+
+            EXPECT_TRUE(manager.GetLocationValuesCompact(nullptr, nullptr, 0, compact).empty());
+            EXPECT_TRUE(compact.IsValid(0));
+            EXPECT_EQ((std::vector<size_t>{0}), compact.offsets);
+        }
+    }
+}
+
+TEST_F(MetaStorageBackendManagerTest, BrokenReservedPublicationLatchesManagerIsolation) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    backup->malformed_publish = true;
+    auto batch = MakeBatch({17});
+    EXPECT_EQ(std::vector<ErrorCode>{EC_CORRUPTION}, manager.Put(nullptr, batch));
+    EXPECT_EQ(EC_OK, backup->GetHealth());
+    EXPECT_EQ(EC_CORRUPTION, manager.GetHealth());
+    backup->malformed_publish = false;
+    CacheLocationMapVector found;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_CORRUPTION}, manager.GetLocations(nullptr, {17}, found));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_CORRUPTION}, manager.Upsert(nullptr, batch));
+    EXPECT_FALSE(manager.Sync({17}));
+}
+
 } // namespace kv_cache_manager

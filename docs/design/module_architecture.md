@@ -32,6 +32,8 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ---
 
+元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引，通过预留队列和字段 Merge 写入每个 Instance 的本地数据库。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。
+
 ## 2. 模块职责
 
 进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展实现通过 `@tair_kvcache_ext` 工厂选择，默认实现不执行额外操作。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。

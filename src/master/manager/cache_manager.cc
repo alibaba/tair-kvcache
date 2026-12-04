@@ -1898,6 +1898,10 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         request_context->error_tracer()->AddErrorMsg("instance not exist");
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "finish write cache failed: meta searcher not found");
     }
+    if (const auto health = meta_searcher->GetHealth(); health != EC_OK) {
+        request_context->error_tracer()->AddErrorMsg("metadata backend is recovering or unavailable");
+        return health;
+    }
     WriteLocationManager::WriteLocationInfo location_info;
     if (options.write_location_info_internal != nullptr) {
         location_info = std::move(*options.write_location_info_internal);
@@ -3581,6 +3585,12 @@ private:
             return EC_INSTANCE_NOT_EXIST;
         }
 
+        if (const auto health = meta_searcher_->GetHealth(); health != EC_OK) {
+            response_status_.set_code(ToPbError<proto::meta::ErrorCode>(health));
+            response_status_.set_message("metadata backend is recovering or unavailable");
+            return health;
+        }
+
         instance_info_ = manager_.registry_manager_->GetInstanceInfo(&request_context_, instance_id_);
         if (!instance_info_) {
             KVCM_LOG_WARN("trace_id [%s] | ReportEvent: instance info not found for instance [%s]",
@@ -5228,6 +5238,10 @@ CacheManager::CheckInputAndGetMetaSearcher(RequestContext *request_context,
         PREFIX_LOG(WARN, "empty input");
         request_context->error_tracer()->AddErrorMsg("empty input");
         return {EC_BADARGS, nullptr};
+    }
+    if (const auto health = meta_searcher->GetHealth(); health != EC_OK) {
+        request_context->error_tracer()->AddErrorMsg("metadata backend is recovering or unavailable");
+        return {health, nullptr};
     }
     return {EC_OK, meta_searcher};
 }

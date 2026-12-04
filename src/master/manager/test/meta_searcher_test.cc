@@ -637,6 +637,30 @@ ErrorCode BatchAddLocationForTest(MetaSearcher *meta_searcher,
 }
 } // namespace
 
+class FailingPersistentReadBackend : public MetaLocalBackend {
+public:
+    bool SupportsReservedWrite() const noexcept override { return true; }
+    ErrorCode GetHealth() const noexcept override { return health_.load(); }
+    void SetHealth(ErrorCode health) { health_.store(health); }
+    std::vector<ErrorCode> Get(RequestContext *context,
+                               const KeyTypeVec &keys,
+                               CacheLocationMapVector &locations,
+                               PropertyMapVector &properties) noexcept override {
+        auto result = MetaLocalBackend::Get(context, keys, locations, properties);
+        health_.store(EC_IO_ERROR);
+        return result;
+    }
+    std::vector<ErrorCode>
+    GetLocations(RequestContext *context, const KeyTypeVec &keys, CacheLocationMapVector &locations) noexcept override {
+        auto result = MetaLocalBackend::GetLocations(context, keys, locations);
+        health_.store(EC_IO_ERROR);
+        return result;
+    }
+
+private:
+    std::atomic<ErrorCode> health_{EC_OK};
+};
+
 class MetaSearcherTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -674,6 +698,19 @@ public:
             return nullptr;
         }
         return indexer;
+    }
+
+    FailingPersistentReadBackend *ReplaceWithFailingPersistentReadBackend() {
+        auto backend = std::make_unique<FailingPersistentReadBackend>();
+        EXPECT_EQ(EC_OK, backend->Init("test", ConstructMetaStorageBackendConfig()));
+        EXPECT_EQ(EC_OK, backend->Open());
+        auto *raw = backend.get();
+        auto &manager = *meta_indexer_->backend_manager_;
+        EXPECT_EQ(EC_OK, manager.persistent_backend_->Close());
+        manager.persistent_backend_ = std::move(backend);
+        manager.cache_backend_.reset();
+        manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+        return raw;
     }
 
     FaultyTargetedLocationBackend *ReplaceWithFaultyBackend() {
@@ -7234,4 +7271,84 @@ TEST_F(LocationLifetimeTest, ConcurrentDeletesObserveOneLifetime) {
     auto first = std::async(std::launch::async, remove);
     auto second = std::async(std::launch::async, remove);
     EXPECT_EQ(1u, first.get() + second.get());
+}
+
+TEST_F(MetaSearcherTest, PersistenceFailureDuringPrefixReadDoesNotBecomeMiss) {
+    ReplaceWithFailingPersistentReadBackend();
+    ASSERT_EQ(EC_OK, meta_searcher_->GetHealth());
+    CacheLocationVector locations;
+    const BlockMask mask = static_cast<size_t>(0);
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatch(request_context_.get(), {123}, mask, locations, &policy_));
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->GetHealth());
+}
+
+TEST_F(MetaSearcherTest, PersistenceFailureClearsReusedQueryOutputs) {
+    auto *backend = ReplaceWithFailingPersistentReadBackend();
+    backend->SetHealth(EC_IO_ERROR);
+    const KeyVector keys{123, 456};
+    const BlockMask mask = static_cast<size_t>(0);
+    const auto stale = MetaSearcherTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {LocationSpec("spec", "nfs:///old")});
+    CacheLocationVector locations{stale};
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatch(request_context_.get(), keys, mask, locations, &policy_));
+    EXPECT_TRUE(locations.empty());
+    locations = {stale};
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, locations, &policy_));
+    EXPECT_TRUE(locations.empty());
+    locations = {stale};
+    EXPECT_EQ(EC_IO_ERROR,
+              meta_searcher_->ReverseRollSlideWindowMatch(request_context_.get(), keys, 1, locations, &policy_));
+    EXPECT_TRUE(locations.empty());
+
+    LocationsPerKey backend_locations{{stale}};
+    EXPECT_EQ(
+        EC_IO_ERROR,
+        meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(), keys, backend_locations, &policy_, {}));
+    ASSERT_EQ(keys.size(), backend_locations.size());
+    for (const auto &row : backend_locations) {
+        EXPECT_TRUE(row.empty());
+    }
+    CacheLocationMapVector maps{{{"old", stale}}};
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, maps));
+    EXPECT_TRUE(maps.empty());
+    maps = {{{"old", stale}}};
+    PropertyMapVector properties{{{"BP#old", "value"}}};
+    std::vector<ErrorCode> errors{EC_OK};
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetRawMeta(request_context_.get(), keys, maps, properties, errors));
+    EXPECT_TRUE(maps.empty());
+    EXPECT_TRUE(properties.empty());
+    EXPECT_TRUE(errors.empty());
+
+    std::vector<MetaSearcher::HostCacheMatch> matches{{"old-host", 1, 1}};
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatchByHost(request_context_.get(), keys, false, {}, matches));
+    EXPECT_TRUE(matches.empty());
+    matches = {{"old-host", 1, 1}};
+    EXPECT_EQ(EC_IO_ERROR,
+              meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(), keys, false, {}, {}, matches));
+    EXPECT_TRUE(matches.empty());
+    matches = {{"old-host", 1, 1}};
+    EXPECT_EQ(EC_IO_ERROR,
+              meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(), keys, 1, false, {}, {}, matches));
+    EXPECT_TRUE(matches.empty());
+}
+
+TEST_F(MetaSearcherTest, PersistenceFailureDuringRawReadClearsReadValues) {
+    auto *backend = ReplaceWithFailingPersistentReadBackend();
+    const auto location =
+        std::make_shared<CacheLocation>("location",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_NFS,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("spec", "nfs:///current")});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              backend->Put(nullptr, {123}, {{{"location", location}}}, {{{"BP#owner", "current"}}}));
+    ASSERT_EQ(EC_OK, meta_searcher_->GetHealth());
+    CacheLocationMapVector maps;
+    PropertyMapVector properties;
+    std::vector<ErrorCode> errors;
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetRawMeta(request_context_.get(), {123}, maps, properties, errors));
+    EXPECT_TRUE(maps.empty());
+    EXPECT_TRUE(properties.empty());
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->GetHealth());
 }

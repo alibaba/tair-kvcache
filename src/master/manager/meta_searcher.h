@@ -80,6 +80,8 @@ public:
                  SubmitDelReqFunc submit_del_req);
     ~MetaSearcher();
 
+    ErrorCode GetHealth() const noexcept;
+
     static std::string BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results);
 
     ErrorCode PrefixMatch(RequestContext *request_context,

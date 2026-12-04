@@ -128,8 +128,9 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         persistent_type = persistent_type.empty() ? META_REDIS_BACKEND_TYPE_STR : persistent_type;
         cache_type = cache_type.empty() ? META_LOCAL_BACKEND_TYPE_STR : cache_type;
         if (config->GetMemoryPrimary() &&
-            (persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR || cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
-            KVCM_LOG_ERROR("memory_primary requires cached local + async_redis");
+            ((persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR && persistent_type != META_ROCKS_BACKEND_TYPE_STR) ||
+             cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
+            KVCM_LOG_ERROR("memory_primary requires cached local + async_redis or rocksdb");
             return EC_BADARGS;
         }
 
@@ -652,6 +653,80 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
     return backfilled_count;
 }
 
+ErrorCode MetaStorageBackendManager::StorageHealth() const noexcept {
+    const auto failed = persistence_error_.load(std::memory_order_acquire);
+    if (failed != EC_OK) {
+        return failed;
+    }
+    return persistent_backend_ && persistent_backend_->SupportsReservedWrite() ? persistent_backend_->GetHealth()
+                                                                               : EC_OK;
+}
+
+ErrorCode MetaStorageBackendManager::GetHealth() const noexcept {
+    const auto health = StorageHealth();
+    if (health != EC_OK) {
+        return health;
+    }
+    if (persistent_backend_ && persistent_backend_->SupportsReservedWrite() && cache_backend_ &&
+        GetRecoverState() != RecoverState::kRunning) {
+        return EC_TIMEOUT;
+    }
+    return EC_OK;
+}
+
+ErrorCode MetaStorageBackendManager::ReserveLocalWrite(const WriteRoute &route,
+                                                       MetaWriteKind kind,
+                                                       RequestContext *context,
+                                                       const KeyVector &keys,
+                                                       const CacheLocationMapVector *locations,
+                                                       const PropertyMapVector *properties,
+                                                       const LocationIdsPerKey *ids,
+                                                       std::unique_ptr<MetaWriteReservation> &reservation) noexcept {
+    if (!route.local_primary || !route.secondary || !route.secondary->SupportsReservedWrite()) {
+        return EC_OK;
+    }
+    const auto health = GetHealth();
+    if (health != EC_OK) {
+        return health;
+    }
+    const auto status = route.secondary->ReserveWrite(kind, context, keys, locations, properties, ids, &reservation);
+    if (status == EC_OK && !reservation) {
+        return EC_CORRUPTION;
+    }
+    return status;
+}
+
+std::vector<ErrorCode>
+MetaStorageBackendManager::PublishLocalWrite(std::unique_ptr<MetaWriteReservation> &reservation,
+                                             MetaWriteKind kind,
+                                             const KeyVector &keys,
+                                             const std::vector<ErrorCode> &local_results) noexcept {
+    if (local_results.size() != keys.size()) {
+        persistence_error_.store(EC_CORRUPTION, std::memory_order_release);
+        return std::vector<ErrorCode>(keys.size(), EC_CORRUPTION);
+    }
+    auto published = reservation->Publish(local_results);
+    if (published.size() != keys.size()) {
+        persistence_error_.store(EC_CORRUPTION, std::memory_order_release);
+        return std::vector<ErrorCode>(keys.size(), EC_CORRUPTION);
+    }
+    const bool deleting = kind == MetaWriteKind::kDelete || kind == MetaWriteKind::kDeleteLocations;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (published[i] != local_results[i] && !(deleting && local_results[i] == EC_NOENT && published[i] == EC_OK)) {
+            persistence_error_.store(published[i] == EC_OK ? EC_CORRUPTION : EC_IO_ERROR, std::memory_order_release);
+        }
+    }
+    const auto health = StorageHealth();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (local_results[i] != EC_OK && !(deleting && local_results[i] == EC_NOENT)) {
+            published[i] = local_results[i];
+        } else if (health != EC_OK) {
+            published[i] = health;
+        }
+    }
+    return published;
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::WritePrimary(RequestContext *request_context,
                                                                BatchMetaData &batch,
                                                                const WriteRoute &route,
@@ -701,17 +776,30 @@ std::vector<ErrorCode> MetaStorageBackendManager::WritePrimary(RequestContext *r
 
 std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_context, BatchMetaData &batch) noexcept {
     const KeyVector &keys = batch.batch_keys;
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     batch.EnsureLocationsAndPropertiesResized();
     CacheLocationMapVector &locations = batch.batch_locations;
     PropertyMapVector &properties = batch.batch_properties;
     const WriteRoute route =
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
+    std::unique_ptr<MetaWriteReservation> reservation;
+    const auto reserved = ReserveLocalWrite(
+        route, MetaWriteKind::kPut, request_context, keys, &locations, &properties, nullptr, reservation);
+    if (reserved != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), reserved);
+    }
     const int64_t cache_begin = route.local_primary ? TimestampUtil::GetCurrentTimeUs() : 0;
     std::vector<ErrorCode> primary_results = WritePrimary(request_context, batch, route, true);
     if (route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_put_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
+    }
+    if (reservation) {
+        return PublishLocalWrite(reservation, MetaWriteKind::kPut, keys, primary_results);
     }
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Put results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
@@ -740,6 +828,10 @@ std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_co
 std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request_context,
                                                          BatchMetaData &batch) noexcept {
     const KeyVector &keys = batch.batch_keys;
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     batch.EnsureLocationsAndPropertiesResized();
     CacheLocationMapVector &locations = batch.batch_locations;
     PropertyMapVector &properties = batch.batch_properties;
@@ -753,12 +845,21 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
             return std::vector<ErrorCode>(keys.size(), EC_ERROR);
         }
     }
+    std::unique_ptr<MetaWriteReservation> reservation;
+    const auto reserved = ReserveLocalWrite(
+        route, MetaWriteKind::kUpsert, request_context, keys, &locations, &properties, nullptr, reservation);
+    if (reserved != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), reserved);
+    }
     const int64_t cache_begin = route.local_primary ? TimestampUtil::GetCurrentTimeUs() : 0;
     std::vector<ErrorCode> primary_results = WritePrimary(request_context, batch, route, false);
     if (route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_upsert_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
+    }
+    if (reservation) {
+        return PublishLocalWrite(reservation, MetaWriteKind::kUpsert, keys, primary_results);
     }
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Upsert results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
@@ -821,6 +922,10 @@ std::vector<ErrorCode> MetaStorageBackendManager::UpsertSingleLocations(RequestC
                                                                         const KeyVector &keys,
                                                                         const LocationIdRefVector &location_ids,
                                                                         const CacheLocationVector &locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!SupportsSingleLocationRmw()) {
         KVCM_LOG_ERROR("single-location upsert requires a pure local metadata backend");
         return std::vector<ErrorCode>(keys.size(), EC_UNIMPLEMENTED);
@@ -842,6 +947,12 @@ void MetaStorageBackendManager::UpsertSingleLocationsInto(RequestContext *reques
                                                           const CacheLocationVector &locations,
                                                           std::vector<ErrorCode> &out_results,
                                                           SingleLocationRmwScratch &scratch) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_results.assign(keys.size(), health);
+        scratch.ReleaseRetainedHandles();
+        return;
+    }
+
     if (!SupportsSingleLocationRmw()) {
         KVCM_LOG_ERROR("single-location upsert requires a pure local metadata backend");
         out_results.assign(keys.size(), EC_UNIMPLEMENTED);
@@ -859,6 +970,12 @@ void MetaStorageBackendManager::UpsertSingleLocationsUsingRetainedHandlesInto(
     const std::vector<size_t> &read_indices,
     std::vector<ErrorCode> &out_results,
     SingleLocationRmwScratch &scratch) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_results.assign(keys.size(), health);
+        scratch.ReleaseRetainedHandles();
+        return;
+    }
+
     if (!SupportsSingleLocationRmw()) {
         KVCM_LOG_ERROR("retained-handle single-location upsert requires a pure local metadata backend");
         out_results.assign(keys.size(), EC_UNIMPLEMENTED);
@@ -872,14 +989,27 @@ void MetaStorageBackendManager::UpsertSingleLocationsUsingRetainedHandlesInto(
 
 std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request_context,
                                                          const KeyVector &keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     const WriteRoute route =
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
+    std::unique_ptr<MetaWriteReservation> reservation;
+    const auto reserved =
+        ReserveLocalWrite(route, MetaWriteKind::kDelete, request_context, keys, nullptr, nullptr, nullptr, reservation);
+    if (reserved != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), reserved);
+    }
     const int64_t cache_begin = route.local_primary ? TimestampUtil::GetCurrentTimeUs() : 0;
     std::vector<ErrorCode> primary_results = route.primary.Delete(request_context, keys);
     if (route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
+    }
+    if (reservation) {
+        return PublishLocalWrite(reservation, MetaWriteKind::kDelete, keys, primary_results);
     }
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Delete results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
@@ -910,6 +1040,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
                                                          const KeyVector &keys,
                                                          const LocationIdsPerKey &location_ids,
                                                          int32_t &out_reclaimed_count) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_reclaimed_count = 0;
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     out_reclaimed_count = 0;
     if (keys.empty()) {
         return {};
@@ -929,12 +1064,23 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         }
     }
 
+    std::unique_ptr<MetaWriteReservation> reservation;
+    const auto reserved = ReserveLocalWrite(
+        route, MetaWriteKind::kDeleteLocations, request_context, keys, nullptr, nullptr, &location_ids, reservation);
+    if (reserved != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), reserved);
+    }
     const int64_t cache_begin = route.local_primary ? TimestampUtil::GetCurrentTimeUs() : 0;
     std::vector<ErrorCode> primary_results = route.primary.DeleteLocations(request_context, keys, location_ids);
     if (route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
+    }
+    if (reservation) {
+        auto results = PublishLocalWrite(reservation, MetaWriteKind::kDeleteLocations, keys, primary_results);
+        out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, results);
+        return results;
     }
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary DeleteLocations results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
@@ -964,6 +1110,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
 ErrorCode MetaStorageBackendManager::TrimPersistentOrphans(RequestContext *request_context,
                                                            const KeyVector &keys,
                                                            KeyVector &out_trimmed_keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_trimmed_keys.clear();
+        return health;
+    }
+
     out_trimmed_keys.clear();
     std::vector<bool> local_exists;
     const auto exists_results = cache_backend_->Exists(request_context, keys, local_exists);
@@ -1015,6 +1166,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                                                                                 const LocationIdsPerKey &location_ids,
                                                                                 int32_t &out_reclaimed_count,
                                                                                 bool local_primary) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_reclaimed_count = 0;
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     out_reclaimed_count = 0;
     if (keys.empty()) {
         return {};
@@ -1100,16 +1256,30 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
             target_location_ids.push_back(location_ids[index]);
         }
 
+        std::unique_ptr<MetaWriteReservation> reservation;
+        const auto reserved = ReserveLocalWrite(route,
+                                                MetaWriteKind::kDeleteLocations,
+                                                request_context,
+                                                target_keys,
+                                                nullptr,
+                                                nullptr,
+                                                &target_location_ids,
+                                                reservation);
         std::vector<ErrorCode> primary_results =
-            route.primary.DeleteLocationsForMaintenance(request_context, target_keys, target_location_ids);
+            reserved == EC_OK
+                ? route.primary.DeleteLocationsForMaintenance(request_context, target_keys, target_location_ids)
+                : std::vector<ErrorCode>(target_keys.size(), reserved);
+        std::vector<ErrorCode> target_results =
+            reservation ? PublishLocalWrite(reservation, MetaWriteKind::kDeleteLocations, target_keys, primary_results)
+                        : primary_results;
         if (primary_results.size() != target_only_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance target delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
                            target_only_indexes.size());
             primary_results.assign(target_only_indexes.size(), EC_ERROR);
+            target_results.assign(target_only_indexes.size(), EC_ERROR);
         }
-        std::vector<ErrorCode> target_results = primary_results;
-        if (route.secondary) {
+        if (route.secondary && !reservation && reserved == EC_OK) {
             auto secondary_results = route.secondary->DeleteLocationsForMaintenance(
                 request_context, target_keys, target_location_ids, primary_results);
             if (!route.local_primary) {
@@ -1147,18 +1317,26 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
             whole_keys.push_back(keys[index]);
         }
 
-        std::vector<ErrorCode> primary_results = route.primary.Delete(request_context, whole_keys);
+        std::unique_ptr<MetaWriteReservation> reservation;
+        const auto reserved = ReserveLocalWrite(
+            route, MetaWriteKind::kDelete, request_context, whole_keys, nullptr, nullptr, nullptr, reservation);
+        std::vector<ErrorCode> primary_results = reserved == EC_OK
+                                                     ? route.primary.Delete(request_context, whole_keys)
+                                                     : std::vector<ErrorCode>(whole_keys.size(), reserved);
+        std::vector<ErrorCode> whole_results =
+            reservation ? PublishLocalWrite(reservation, MetaWriteKind::kDelete, whole_keys, primary_results)
+                        : primary_results;
         if (primary_results.size() != whole_key_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance whole-key delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
                            whole_key_indexes.size());
             primary_results.assign(whole_key_indexes.size(), EC_ERROR);
+            whole_results.assign(whole_key_indexes.size(), EC_ERROR);
         }
         // Register before removing the hot key. Backfill either precedes the
         // hot delete, or observes this marker under deleted_keys_mutex_.
         RecordRecoverDeletedKeys(whole_keys, primary_results);
-        std::vector<ErrorCode> whole_results = primary_results;
-        if (route.secondary) {
+        if (route.secondary && !reservation && reserved == EC_OK) {
             // A key already absent from persistent still needs its hot copy
             // removed in the original mode. Normalize only that local gate;
             // async Redis accepts NOENT as an idempotent backup delete.
@@ -1271,6 +1449,12 @@ std::vector<ErrorCode> MetaStorageBackendManager::Get(RequestContext *request_co
                                                       const KeyVector &keys,
                                                       CacheLocationMapVector &out_locations,
                                                       PropertyMapVector &out_properties) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        out_properties.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->Get(request_context, keys, out_locations, out_properties);
     }
@@ -1333,6 +1517,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::Get(RequestContext *request_co
 std::vector<ErrorCode> MetaStorageBackendManager::GetLocations(RequestContext *request_context,
                                                                const KeyVector &keys,
                                                                CacheLocationMapVector &out_location_maps) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_location_maps.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->GetLocations(request_context, keys, out_location_maps);
     }
@@ -1387,6 +1576,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocations(RequestContext *r
 std::vector<ErrorCode> MetaStorageBackendManager::GetLocationValues(RequestContext *request_context,
                                                                     const KeyVector &keys,
                                                                     LocationsPerKey &out_locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->GetLocationValues(request_context, keys, out_locations);
     }
@@ -1441,6 +1635,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocationValues(RequestConte
 
 std::vector<ErrorCode> MetaStorageBackendManager::GetLocationsFromPrimary(
     RequestContext *request_context, const KeyVector &keys, CacheLocationMapVector &out_location_maps) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_location_maps.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     out_location_maps.clear();
     if (keys.empty()) {
         return {};
@@ -1467,6 +1666,10 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocationsFromPrimary(
 
 std::vector<ErrorCode>
 MetaStorageBackendManager::EnsureCacheForGc(RequestContext *request_context, const KeyVector &keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     if (!cache_backend_ || GetRecoverState() != RecoverState::kRecover) {
         return results;
@@ -1485,6 +1688,14 @@ MetaStorageBackendManager::GetLocationValuesCompact(RequestContext *request_cont
                                                     const KeyType *keys,
                                                     size_t key_count,
                                                     CompactLocationsPerKey &out_locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.Clear(key_count);
+        for (size_t i = 0; i < key_count; ++i) {
+            out_locations.FinishKey();
+        }
+        return std::vector<ErrorCode>(key_count, health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->GetLocationValuesCompact(request_context, keys, key_count, out_locations);
     }
@@ -1522,6 +1733,16 @@ std::vector<std::vector<ErrorCode>> MetaStorageBackendManager::GetLocations(Requ
                                                                             const KeyVector &keys,
                                                                             const LocationIdsPerKey &location_ids,
                                                                             LocationsPerKey &out_locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        std::vector<std::vector<ErrorCode>> errors(keys.size());
+        for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
+            errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
+        }
+        return errors;
+    }
+
     if (keys.size() != location_ids.size()) {
         out_locations.assign(keys.size(), CacheLocationVector{});
         return std::vector<std::vector<ErrorCode>>(keys.size(), std::vector<ErrorCode>{EC_BADARGS});
@@ -1652,6 +1873,16 @@ MetaStorageBackendManager::GetLocationsForMaintenance(RequestContext *request_co
                                                       const KeyVector &keys,
                                                       const LocationIdsPerKey &location_ids,
                                                       LocationsPerKey &out_locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        std::vector<std::vector<ErrorCode>> errors(keys.size());
+        for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
+            errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
+        }
+        return errors;
+    }
+
     if (keys.size() != location_ids.size()) {
         out_locations.assign(keys.size(), CacheLocationVector{});
         return std::vector<std::vector<ErrorCode>>(keys.size(), std::vector<ErrorCode>{EC_BADARGS});
@@ -1709,6 +1940,17 @@ MetaStorageBackendManager::GetLocationsWithKeyStatus(RequestContext *request_con
                                                      const LocationIdsPerKey &location_ids,
                                                      LocationsPerKey &out_locations,
                                                      std::vector<ErrorCode> &out_key_error_codes) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        out_key_error_codes.assign(keys.size(), health);
+        std::vector<std::vector<ErrorCode>> errors(keys.size());
+        for (size_t i = 0; i < keys.size() && i < location_ids.size(); ++i) {
+            errors[i].assign(location_ids[i].size(), health);
+            out_locations[i].assign(location_ids[i].size(), CacheLocationConstPtr{});
+        }
+        return errors;
+    }
+
     if (keys.size() != location_ids.size()) {
         out_locations.assign(keys.size(), CacheLocationVector{});
         out_key_error_codes.assign(keys.size(), EC_BADARGS);
@@ -1813,6 +2055,12 @@ MetaStorageBackendManager::GetSingleLocationsWithKeyStatus(RequestContext *reque
                                                            const LocationIdRefVector &location_ids,
                                                            CacheLocationVector &out_locations,
                                                            std::vector<ErrorCode> &out_key_error_codes) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        out_key_error_codes.assign(keys.size(), health);
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!SupportsSingleLocationRmw()) {
         out_locations.assign(keys.size(), CacheLocationConstPtr{});
         out_key_error_codes.assign(keys.size(), EC_UNIMPLEMENTED);
@@ -1830,6 +2078,14 @@ void MetaStorageBackendManager::GetSingleLocationsWithKeyStatusInto(RequestConte
                                                                     std::vector<ErrorCode> &out_results,
                                                                     SingleLocationRmwScratch &scratch,
                                                                     bool retain_handles) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        out_key_error_codes.assign(keys.size(), health);
+        out_results.assign(keys.size(), health);
+        scratch.ReleaseRetainedHandles();
+        return;
+    }
+
     if (!SupportsSingleLocationRmw()) {
         out_locations.assign(keys.size(), CacheLocationConstPtr{});
         out_key_error_codes.assign(keys.size(), EC_UNIMPLEMENTED);
@@ -1855,6 +2111,14 @@ void MetaStorageBackendManager::GetSingleLocationViewsWithKeyStatusInto(RequestC
                                                                         std::vector<ErrorCode> &out_key_error_codes,
                                                                         std::vector<ErrorCode> &out_results,
                                                                         SingleLocationRmwScratch &scratch) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        out_key_error_codes.assign(keys.size(), health);
+        out_results.assign(keys.size(), health);
+        scratch.ReleaseRetainedHandles();
+        return;
+    }
+
     if (!SupportsSingleLocationRmw()) {
         out_locations.assign(keys.size(), nullptr);
         out_key_error_codes.assign(keys.size(), EC_UNIMPLEMENTED);
@@ -1892,6 +2156,11 @@ bool MetaStorageBackendManager::GetPureLocalCacheHashSeed(uint32_t &out_hash_see
 std::vector<ErrorCode> MetaStorageBackendManager::GetLocationIds(RequestContext *request_context,
                                                                  const KeyVector &keys,
                                                                  LocationIdsPerKey &out_location_ids) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_location_ids.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->GetLocationIds(request_context, keys, out_location_ids);
     }
@@ -2000,6 +2269,11 @@ std::vector<ErrorCode> ReadForMaintenance(const KeyVector &keys,
 
 std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(
     RequestContext *request_context, const KeyVector &keys, CacheLocationMapVector &out_locations) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_locations.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     return ReadForMaintenance(keys,
                               cache_backend_.get(),
                               persistent_backend_.get(),
@@ -2017,6 +2291,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetProperties(RequestContext *
                                                                 const KeyVector &keys,
                                                                 const std::vector<std::string> &field_names,
                                                                 PropertyMapVector &out_properties) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_properties.assign(keys.size(), {});
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->GetProperties(request_context, keys, field_names, out_properties);
     }
@@ -2071,6 +2350,11 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetProperties(RequestContext *
 std::vector<ErrorCode> MetaStorageBackendManager::Exists(RequestContext *request_context,
                                                          const KeyVector &keys,
                                                          std::vector<bool> &out_is_exist_vec) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_is_exist_vec.assign(keys.size(), false);
+        return std::vector<ErrorCode>(keys.size(), health);
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->Exists(request_context, keys, out_is_exist_vec);
     }
@@ -2128,6 +2412,12 @@ ErrorCode MetaStorageBackendManager::ListKeys(RequestContext *request_context,
                                               const int64_t limit,
                                               std::string &out_next_cursor,
                                               KeyTypeVec &out_keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_keys.clear();
+        out_next_cursor = cursor;
+        return health;
+    }
+
     if (!cache_backend_) {
         return persistent_backend_->ListKeys(request_context, cursor, limit, out_next_cursor, out_keys);
     }
@@ -2162,6 +2452,12 @@ ErrorCode MetaStorageBackendManager::ListPersistentKeys(RequestContext *request_
                                                         const int64_t limit,
                                                         std::string &out_next_cursor,
                                                         KeyTypeVec &out_keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_keys.clear();
+        out_next_cursor = cursor;
+        return health;
+    }
+
     return persistent_backend_->ListKeys(request_context, cursor, limit, out_next_cursor, out_keys);
 }
 
@@ -2169,6 +2465,11 @@ ErrorCode MetaStorageBackendManager::ScanLocationsForMaintenance(RequestContext 
                                                                  const std::string &cursor,
                                                                  const int64_t limit,
                                                                  MaintenanceScanBatch &out) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out = {};
+        return health;
+    }
+
     out.Clear();
     // In dual-backend mode the in-memory backend is the GC discovery view.
     // It is expected to contain the useful metadata working set and avoids a
@@ -2204,6 +2505,11 @@ ErrorCode MetaStorageBackendManager::ScanLocationsForMaintenance(RequestContext 
 ErrorCode MetaStorageBackendManager::RandomSample(RequestContext *request_context,
                                                   const int64_t count,
                                                   KeyTypeVec &out_keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_keys.clear();
+        return health;
+    }
+
     if (cache_backend_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         return cache_backend_->RandomSample(request_context, count, out_keys);
     }
@@ -2213,6 +2519,11 @@ ErrorCode MetaStorageBackendManager::RandomSample(RequestContext *request_contex
 ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_context,
                                                        const int64_t count,
                                                        KeyTypeVec &out_keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_keys.clear();
+        return health;
+    }
+
     if (count <= 0) {
         return EC_OK;
     }
@@ -2237,6 +2548,10 @@ bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept
 }
 
 size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        return 0;
+    }
+
     if (keys.empty() || !PreferSingleTaskReclaimSampling()) {
         return 0;
     }
@@ -2248,6 +2563,11 @@ ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *req
                                                              const int64_t count,
                                                              ReclaimCandidateVector &out_candidates,
                                                              bool require_read_success) noexcept {
+    if (const auto health = GetHealth(); health != EC_OK) {
+        out_candidates.clear();
+        return health;
+    }
+
     out_candidates.clear();
     if (count <= 0) {
         return EC_OK;
@@ -2308,16 +2628,31 @@ ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *req
 }
 
 ErrorCode MetaStorageBackendManager::PutMetaData(const FieldMap &field_maps) noexcept {
+    if (const auto health = StorageHealth(); health != EC_OK) {
+        return health;
+    }
     return persistent_backend_->PutMetaData(field_maps);
 }
 
 ErrorCode MetaStorageBackendManager::GetMetaData(FieldMap &field_maps) noexcept {
+    if (const auto health = StorageHealth(); health != EC_OK) {
+        field_maps.clear();
+        return health;
+    }
     return persistent_backend_->GetMetaData(field_maps);
 }
 
-ErrorCode MetaStorageBackendManager::DeleteMetaData() noexcept { return persistent_backend_->DeleteMetaData(); }
+ErrorCode MetaStorageBackendManager::DeleteMetaData() noexcept {
+    if (const auto health = StorageHealth(); health != EC_OK) {
+        return health;
+    }
+    return persistent_backend_->DeleteMetaData();
+}
 
 bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
+    if (StorageHealth() != EC_OK) {
+        return false;
+    }
     if (!persistent_backend_) {
         return true;
     }
@@ -2325,6 +2660,9 @@ bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
 }
 
 bool MetaStorageBackendManager::SyncAll() noexcept {
+    if (StorageHealth() != EC_OK) {
+        return false;
+    }
     if (!persistent_backend_) {
         return true;
     }
