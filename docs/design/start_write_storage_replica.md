@@ -18,7 +18,7 @@
 - 指定模式的显式目标优先于 Mark；排除模式中，范围内尚未满足且可执行的 Mark 优先引导写入，即使数量已满足也可补写。期望数是写入门槛，允许因 Mark 或并发超过目标。
 - 新参数只作用于本次请求，不持久化为 Instance 策略，也不触发后台自动补副本。
 
-实现以新增参数是否存在作为行为边界：未设置时保持现有路径，不顺带修改公共计数规则、读路径、迁移、回收或客户端数据传输。
+按存储类型筛选由新参数启用。引入该参数后，`StartWriteCache` 的公共状态规则将 `DELETING` 纳入排除范围，详见[计数口径](#3-新模式的计数口径)。
 
 ## 2. 请求协议
 
@@ -96,8 +96,8 @@ HTTP 请求示例：
 | 条件 | 新模式规则 |
 |---|---|
 | 存储类型 | 指定模式只计匹配类型；排除模式只计不在排除列表中的类型；范围外类型不参与计数及本次存在性检查 |
-| 状态 | 沿用 `ExistsForWriteWithMinCount`：直接排除 `NOT_FOUND`，其余状态继续按已有可用性、存在性和 spec 条件判断；不新增状态白名单 |
-| 可用性及数据存在性 | 复用当前选择策略及 `GetCheckLocDataExistFunc`，不改它们的公共实现 |
+| 状态 | `NOT_FOUND`、`DELETING` 不参与计数，其余状态按可用性、存在性和 spec 条件判断 |
+| 可用性及数据存在性 | 仅计入选择策略权重大于 0 的 Location。启用数据存在性检查时，通过 `GetCheckLocDataExistFunc` 提供的回调检查 `SERVING` Location 的数据是否存在 |
 | specs | 沿用现有 min-replica 规则：指定非空 spec group 时，按名称检查单个 Location 是否覆盖该组；未指定时不额外检查 spec 覆盖 |
 
 请求类型按后端注册配置识别。VCNS 为复用 3FS 协议，其 `GetType()` 和已有 Location 的 `type` 可以是 HF3FS，但配置类型仍是 VCNS；指定 `ST_VCNS_3FS` 或排除它时，应识别这个配置身份。只有请求需要区分 3FS 与 VCNS 时，计数才对这两类 Location 根据 URI 中的后端名称查询配置；无法定位后端或 URI 无效时，不猜测其身份、不计入本次门槛。两类均允许或均排除时无需该查询，日常排除 EventReport 的请求保持原判断。筛选后的 Location 仍以原对象进入公共计数函数，不改元数据或响应中的协议类型，也不改变状态、spec、配额和有效性规则。
@@ -112,11 +112,11 @@ HTTP 请求示例：
 
 `WRITING` 按当前元数据中可见的在写状态计数，不检查尚未写完的数据是否已经存在；其失败、超时和清理继续由现有 write session 流程负责，不增加新的租约或过期规则。`SERVING` 的存在性检查及失效 Location 清理复用现有逻辑。
 
-`NEW` 是 `CacheLocation` 的默认构造态，正常 `BatchAddLocation` 会先把它转为 `WRITING` 再登记元数据。现有 min-replica 计数未专门排除 `NEW` 或 `DELETING`，本次也不额外排除；若要调整这些状态是否应当阻止补写，需单独讨论，不与按存储类型计数捆绑。
+`NEW` 是 `CacheLocation` 的默认构造态，正常 `BatchAddLocation` 会先把它转为 `WRITING` 再登记元数据。`DELETING` 已进入回收流程，一旦标记就从补写计数中排除。例如目标为 2 份时，1 份 `SERVING` 加 1 份 `DELETING` 只计 1 份。
 
-**N 是补写判断的门槛，不是可读副本数的下限。** `WRITING` 尚未完成，`DELETING` 也可能在删除完成前继续计数并阻止本次补写；本参数不改变回收行为、不保护最后 N 份数据，也不承诺持续维持 N 份。
+**N 是补写判断的门槛。** 计数可以包含尚未完成的 `WRITING`，因此达到 N 时未必已有 N 份可读副本。数量不足时在后端可写且配额允许的前提下申请新 Location。副本后续仍会按回收规则淘汰，下一次写入请求会重新判断数量。
 
-**两种新模式与原 min-replica 共用有效 Location 的判断规则，新增的计数条件仅为类型范围。** 状态、spec group 解析及缺省值、可用性、数据存在性和逐 Location 计数均沿用原逻辑；不单独定义一套“新模式有效性”规则。旧默认写入、旧 min-replica 的当前处理保持原样，不修改公共 `ExistsForWrite*` 的行为。
+普通写入、旧 min-replica 与按存储类型补写通过 [ExistsForWrite*](../../kv_cache_manager/manager/select_location_policy.cc) 共用状态规则。按类型补写在此基础上限定参与计数的存储类型。
 
 ## 4. 最小实现路径
 
@@ -206,6 +206,10 @@ HTTP 请求示例：
 本次把数量定义为补写门槛，既不主动删除超过目标的副本，也不增加锁、原子名额预留或条件插入。后续若需要严格并发上限，应单独设计，不能把它作为本次功能已经提供的保证。
 
 ### 4.4 Known Issue
+
+HF3FS、Mooncake 等后端按逻辑 key 生成固定的物理地址。旧 Location 处于 `DELETING` 且尚未物理删除时，在同一后端补写相同 key 和 spec 可能复用该地址，旧删除任务随后可能删掉新写入的数据。旧 `min_replica_count >= 2` 在副本数不足时也可能触发这个问题。排除 `DELETING` 后，门槛为 1 且只剩待删副本时也会尝试补写。
+
+V6D + TairMempool 补写时由后端重新申请 GA，旧 GA 仍被占用时，新分配使用其他可用 GA。后续考虑为 HF3FS 和 Mooncake 的每次分配生成独立的物理 key。
 
 1. **特定分支仍存在与 key / location 数量呈线性（$O(N)$）的 `DataStorageManager::rw_lock_` 读锁获取**：
    - `FilterWriteCacheWithMinReplica` 在 `distinguish_hf3fs_types == true`（请求需区分 `HF3FS` 与 `VCNS_HF3FS`）分支中，批量预检（`CheckOrdinaryServingLocationsExist`）与逐 key `existsForWrite` 会各自对每个 HF3FS/VCNS_HF3FS Location 调用一次 `GetReplicaStorageType`；该函数每次都会解析 URI 并调用 `DataStorageManager::GetDataStorageBackend`，产生总计 $2N$ 次 `rw_lock_` 读锁获取。

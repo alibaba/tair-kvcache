@@ -2322,35 +2322,48 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementCountsOnlyTargetType) {
     EXPECT_EQ(102u, maps[0].size());
 }
 
-TEST_F(CacheManagerTest, TestStorageReplicaRequirementPreservesStatesAndBatchMask) {
+TEST_F(CacheManagerTest, TestStorageReplicaRequirementSkipsDeletingAndPreservesBatchMask) {
     registry_manager_->instance_group_configs_.at("default")->set_storage_candidates({"hot_01", "cold_01"});
     auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
-    const std::vector<CacheLocationStatus> states{CLS_WRITING, CLS_NOT_FOUND, CLS_NEW, CLS_DELETING, CLS_SERVING};
-    const CacheManager::KeyVector keys{900, 901, 902, 903, 904, 905};
+    const std::array storages{"hot_01", "cold_01"};
+    const std::vector<std::array<CacheLocationStatus, 2>> states{
+        {CLS_WRITING, CLS_WRITING},
+        {CLS_NOT_FOUND, CLS_NOT_FOUND},
+        {CLS_NEW, CLS_NEW},
+        {CLS_DELETING, CLS_DELETING},
+        {CLS_SERVING, CLS_SERVING},
+        {CLS_SERVING, CLS_DELETING},
+    };
+    const CacheManager::KeyVector keys{900, 901, 902, 903, 904, 905, 906};
     for (size_t i = 0; i < states.size(); ++i) {
-        for (const auto &storage : {"hot_01", "cold_01"}) {
+        for (size_t replica = 0; replica < storages.size(); ++replica) {
+            const auto status = states[i][replica];
             auto loc = std::make_shared<CacheLocation>(
                 DataStorageType::DATA_STORAGE_TYPE_DUMMY,
                 1,
-                std::vector<LocationSpec>{LocationSpec("tp0", std::string("dummy://") + storage + "/state?size=1")});
+                std::vector<LocationSpec>{
+                    LocationSpec("tp0", std::string("dummy://") + storages[replica] + "/state?size=1")});
             std::vector<std::string> ids;
             ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), {keys[i + 1]}, {loc}, ids));
-            if (states[i] != CLS_WRITING) {
+            if (status != CLS_WRITING) {
                 std::vector<std::vector<ErrorCode>> results;
                 ASSERT_EQ(
                     EC_OK,
                     searcher->BatchCASLocationStatus(request_context_.get(),
                                                      {keys[i + 1]},
-                                                     {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, states[i]}}},
+                                                     {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, status}}},
                                                      results));
                 ASSERT_EQ(EC_OK, results.at(0).at(0));
             }
         }
     }
-    // Count both same-type backends. Preserve legacy state decisions and the
-    // non-suffix write mask, without changing the shared predicate.
-    for (const auto target :
-         {std::optional<DataStorageType>{}, std::optional<DataStorageType>{DataStorageType::DATA_STORAGE_TYPE_DUMMY}}) {
+    // Legacy min-replica, exact type and exclusion mode share the same state rules.
+    const std::vector<std::pair<std::optional<DataStorageType>, std::vector<DataStorageType>>> modes{
+        {std::nullopt, {}},
+        {DataStorageType::DATA_STORAGE_TYPE_DUMMY, {}},
+        {std::nullopt, {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}},
+    };
+    for (const auto &[target, excluded] : modes) {
         CacheManager::KeyVector new_keys;
         std::vector<std::string_view> new_groups;
         std::vector<std::string> new_targets;
@@ -2366,11 +2379,17 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementPreservesStatesAndBatchMas
                                                    mask,
                                                    2,
                                                    new_targets,
-                                                   target));
-        EXPECT_EQ((CacheManager::KeyVector{900, 902}), new_keys);
+                                                   target,
+                                                   excluded));
+        EXPECT_EQ((CacheManager::KeyVector{900, 902, 904, 906}), new_keys);
         ASSERT_TRUE(std::holds_alternative<BlockMaskVector>(mask));
-        EXPECT_EQ((BlockMaskVector{false, true, false, true, true, true}), std::get<BlockMaskVector>(mask));
+        EXPECT_EQ((BlockMaskVector{false, true, false, true, false, true, false}), std::get<BlockMaskVector>(mask));
     }
+
+    auto [rewrite_ec, rewrite] =
+        cache_manager_->StartWriteCache(request_context_.get(), "test_instance", {906}, {}, {}, 600, 2);
+    ASSERT_EQ(EC_OK, rewrite_ec);
+    EXPECT_EQ(1u, rewrite.locations().cache_locations_view().size());
 
     ASSERT_EQ(EC_OK,
               cache_manager_
@@ -9427,7 +9446,8 @@ TEST_F(CacheManagerTest, TestReportEventDeleteMatchesLogicalSpecStoredByAddAndSn
     for (bool snapshot : {false, true}) {
         SCOPED_TRACE(snapshot);
         {
-            auto report = snapshot ? MakeSnapshotRequest(host, {{key, "physical"}}) : MakeAddRequest(host, key, "physical");
+            auto report =
+                snapshot ? MakeSnapshotRequest(host, {{key, "physical"}}) : MakeAddRequest(host, key, "physical");
             auto *event = report.mutable_events(0);
             auto *logical = snapshot ? event->mutable_block_snapshot()->mutable_blocks(0)->add_specs()
                                      : event->mutable_block_add()->add_specs();
@@ -11657,16 +11677,16 @@ TEST_F(HostCacheStateWithoutP2PTest, GetLocationsChecksTairOncePerStorage) {
 
     const std::vector<BackendSelector> selectors = {
         {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
-    const std::pair<ErrorCode, BatchLocationsView> result = cache_manager_->GetCacheLocationsByBackend(
-        request_context_.get(),
-        instance_id_,
-        CacheManager::QueryType::QT_BATCH_GET,
-        {101, 102, 103},
-        {},
-        size_t{0},
-        0,
-        {},
-        selectors);
+    const std::pair<ErrorCode, BatchLocationsView> result =
+        cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                   instance_id_,
+                                                   CacheManager::QueryType::QT_BATCH_GET,
+                                                   {101, 102, 103},
+                                                   {},
+                                                   size_t{0},
+                                                   0,
+                                                   {},
+                                                   selectors);
     ASSERT_EQ(EC_OK, result.first);
     const BatchLocationsView &locations = result.second;
     ASSERT_EQ(3u, locations.size());

@@ -10,6 +10,12 @@
 
 namespace kv_cache_manager {
 
+namespace {
+bool IsExcludedFromWriteCount(CacheLocationStatus status) {
+    return status == CacheLocationStatus::CLS_NOT_FOUND || status == CacheLocationStatus::CLS_DELETING;
+}
+} // namespace
+
 CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView locations,
                                                      CheckLocDataExistFunc check_loc_data_exist,
                                                      std::vector<std::string> &out_prune_loc_ids) const {
@@ -63,20 +69,18 @@ bool WeightSLPolicy::ExistsForWrite(const CacheLocationMap &location_map,
     bool exists = false;
     out_prune_loc_ids.clear();
     for (const auto &kv : location_map) {
-        if (!kv.second) {
+        if (!kv.second || IsExcludedFromWriteCount(kv.second->status())) {
             continue;
         }
-        if (kv.second->status() != CacheLocationStatus::CLS_NOT_FOUND) {
-            if (kv.second->status() == CacheLocationStatus::CLS_SERVING && check_loc_data_exist &&
-                !check_loc_data_exist(*kv.second)) {
-                if (!IsEventReportStorageType(kv.second->type())) {
-                    out_prune_loc_ids.emplace_back(kv.first);
-                }
-                continue;
+        if (kv.second->status() == CacheLocationStatus::CLS_SERVING && check_loc_data_exist &&
+            !check_loc_data_exist(*kv.second)) {
+            if (!IsEventReportStorageType(kv.second->type())) {
+                out_prune_loc_ids.emplace_back(kv.first);
             }
-            if (!exists && GetWeight(*kv.second) > 0) {
-                exists = true;
-            }
+            continue;
+        }
+        if (!exists && GetWeight(*kv.second) > 0) {
+            exists = true;
         }
     }
     return exists;
@@ -90,16 +94,13 @@ bool WeightSLPolicy::ExistsForWrite(const CacheLocationMap &location_map,
     if (requested_spec_names.empty()) {
         return ExistsForWrite(location_map, check_loc_data_exist, out_prune_loc_ids);
     }
-    // Check if any single serving location already covers ALL requested specs.
+    // Check if any single eligible location covers all requested specs.
     // Use linear search on location_specs (typically 2-4 elements) instead of
     // building a hash set — avoids heap allocation and string copies.
     bool exists = false;
     out_prune_loc_ids.clear();
     for (const auto &kv : location_map) {
-        if (!kv.second) {
-            continue;
-        }
-        if (kv.second->status() == CacheLocationStatus::CLS_NOT_FOUND) {
+        if (!kv.second || IsExcludedFromWriteCount(kv.second->status())) {
             continue;
         }
         if (kv.second->status() == CacheLocationStatus::CLS_SERVING && check_loc_data_exist &&
@@ -136,10 +137,7 @@ bool WeightSLPolicy::ExistsForWriteWithMinCount(const CacheLocationMap &location
     out_prune_loc_ids.clear();
     int32_t count = 0;
     for (const auto &kv : location_map) {
-        if (!kv.second) {
-            continue;
-        }
-        if (kv.second->status() == CacheLocationStatus::CLS_NOT_FOUND) {
+        if (!kv.second || IsExcludedFromWriteCount(kv.second->status())) {
             continue;
         }
         if (check_loc_data_exist && kv.second->status() == CacheLocationStatus::CLS_SERVING &&
