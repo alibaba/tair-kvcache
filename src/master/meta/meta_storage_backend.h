@@ -14,7 +14,12 @@ class MetaStorageBackendConfig;
 class RevisitIntervalHistogram;
 class RequestContext;
 
-enum class MetaWriteKind { kPut, kUpsert, kDelete, kDeleteLocations };
+enum class MetaWriteKind {
+    kPut,
+    kUpsert,
+    kDelete,
+    kDeleteLocations
+};
 
 // Owns bounded persistence capacity and an immutable write payload. Destruction
 // before Publish cancels the reservation. Publish must not need fresh queue

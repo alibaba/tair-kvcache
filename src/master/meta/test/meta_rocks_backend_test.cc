@@ -180,6 +180,59 @@ TEST_F(MetaRocksBackendTest, CloseCancelsUnpublishedReservationsAndNeverBlocksOn
     EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR}), reservation->Publish({EC_OK}));
     reservation.reset();
 }
+
+TEST_F(MetaRocksBackendTest, CloseFailsPendingSyncBeforeSkippingAnUnpublishedWrite) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {1}, {{}}, {{{"BP#f", "first"}}}));
+    ASSERT_TRUE(gate->Entered());
+    std::unique_ptr<MetaWriteReservation> unpublished;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveWrite(MetaWriteKind::kDelete, nullptr, {2}, nullptr, nullptr, nullptr, &unpublished));
+    auto sync = std::async(std::launch::async, [&] { return backend.SyncAll(); });
+    EXPECT_EQ(std::future_status::timeout, sync.wait_for(20ms));
+    auto close = std::async(std::launch::async, [&] { return backend.Close(); });
+    // The writer is still blocked; an unknown Local change must fail the
+    // waiter before cancellation could be mistaken for a durable no-op.
+    const auto sync_state = sync.wait_for(1s);
+    gate->Release();
+    EXPECT_EQ(std::future_status::ready, sync_state);
+    EXPECT_FALSE(sync.get());
+    EXPECT_EQ(EC_ERROR, close.get());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR}), unpublished->Publish({EC_OK}));
+}
+
+TEST_F(MetaRocksBackendTest, ConcurrentCloseCallsDrainOneWriterAndAllowReopen) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {1}, {{}}, {{{"BP#f", "durable"}}}));
+    ASSERT_TRUE(gate->Entered());
+    auto first = std::async(std::launch::async, [&] { return backend.Close(); });
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (backend.GetHealth() == EC_OK && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const auto closing_health = backend.GetHealth();
+    auto second = std::async(std::launch::async, [&] { return backend.Close(); });
+    const auto second_state = second.wait_for(20ms);
+    gate->Release();
+    EXPECT_EQ(EC_ERROR, closing_health);
+    EXPECT_EQ(std::future_status::timeout, second_state);
+    EXPECT_EQ(EC_OK, first.get());
+    EXPECT_EQ(EC_OK, second.get());
+    ASSERT_EQ(EC_OK, backend.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#f"}, properties));
+    EXPECT_EQ("durable", properties[0].at("BP#f"));
+}
 TEST_F(MetaRocksBackendTest, QueueByteBudgetAndInstancePathsAreIndependent) {
     MetaRocksBackend a, b, locked;
     ASSERT_EQ(EC_OK, a.Init("a/../b", Config(root, "&rocksdb_queue_bytes=4096")));
@@ -222,7 +275,9 @@ TEST_F(MetaRocksBackendTest, MissingIdentityIsCorruptionAndConcurrentCloseDoesNo
         std::this_thread::yield();
     }
     EXPECT_EQ(EC_OK, backend.Close());
+    EXPECT_EQ(EC_OK, backend.Open());
     EXPECT_TRUE(reader.get());
+    EXPECT_EQ(EC_OK, backend.Close());
     rocksdb::Options options;
     options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
     rocksdb::DB *raw = nullptr;
@@ -233,6 +288,11 @@ TEST_F(MetaRocksBackendTest, MissingIdentityIsCorruptionAndConcurrentCloseDoesNo
     ASSERT_TRUE(database->Delete(write, "I").ok());
     database.reset();
     EXPECT_EQ(EC_CORRUPTION, backend.Open());
+    ASSERT_TRUE(rocksdb::DB::Open(options, root + "/instance-696e7374616e6365", &raw).ok());
+    database.reset(raw);
+    ASSERT_TRUE(database->Put(write, "I", "instance").ok());
+    database.reset();
+    EXPECT_EQ(EC_OK, backend.Open());
 }
 TEST_F(MetaRocksBackendTest, NativeMergeCorruptionIsStickyForReadsAndScans) {
     const auto config = Config(root);

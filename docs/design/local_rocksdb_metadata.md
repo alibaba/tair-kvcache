@@ -51,7 +51,7 @@ Queue reservation happens before the Local mutation. A queue-capacity rejection 
 
 With `rocksdb_async=true`, a successful response can precede WAL completion. A process crash can lose that acknowledged tail even when its disk survives. With `rocksdb_async=false`, the corresponding successful metadata write waits for its WAL. This setting does not change the other steps required by the original public operation.
 
-`Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys. Normal Close drains published jobs. An unpublished reservation at Close is cancelled and reported as an unsuccessful close.
+`Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys. Normal Close drains published jobs. An unpublished reservation at Close immediately fails pending waits and makes Close unsuccessful. Concurrent Close calls are serialized; active disk readers finish before the database is released.
 
 Background write failures and native RocksDB corruption/IO failures remain sticky. The affected Instance rejects further metadata operations. A failed write is not skipped to publish a later durable prefix. Existing requests may already have changed memory, so an error must not be interpreted as proof that nothing happened.
 
@@ -79,7 +79,7 @@ The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; the database ma
 
 On restart, RocksDB opens the same Instance directory and recovers its SST/WAL state. The existing cached-backend recovery scans persisted keys, decodes their location/property values, and fills the existing Local index. The manager keeps ordinary operations for that Instance unavailable until the recovery pass is complete. Auxiliary metadata reads needed by recovery remain available.
 
-The query layer propagates recovery and persistence-health errors instead of reporting them as ordinary cache misses. Write sessions retain their original process-local lifecycle; persistence of a location does not make an old write session resumable.
+The query layer propagates recovery and persistence-health errors instead of reporting them as ordinary cache misses. Write sessions retain their original process-local lifecycle; persistence of a location does not make an old write session resumable. Auxiliary counters keep their existing periodic-snapshot behavior and may lag record changes after an abrupt exit. Retiring an indexer waits for auxiliary-metadata deletion to reach WAL before releasing its backend.
 
 A lost disk is outside this single-node recovery boundary. Keeping a second manager process without metadata replication does not provide replacement-machine recovery for this backend.
 
