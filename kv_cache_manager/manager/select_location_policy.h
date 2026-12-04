@@ -23,8 +23,7 @@ public:
     virtual bool ExistsForWrite(const CacheLocationMap &location_map,
                                 CheckLocDataExistFunc check_loc_data_exist,
                                 std::vector<std::string> &out_prune_loc_ids) const = 0;
-    // for write : spec-group aware version, returns true only if some serving
-    // location already covers all requested_spec_names
+    // For spec-group writes, returns true if one eligible location covers all requested specs.
     virtual bool ExistsForWrite(const CacheLocationMap &location_map,
                                 const std::vector<std::string> &requested_spec_names,
                                 CheckLocDataExistFunc check_loc_data_exist,
