@@ -1,6 +1,6 @@
-#include <gtest/gtest.h>
 #include <rocksdb/merge_operator.h>
 
+#include "src/master/common/unittest.h"
 #include "src/master/meta/meta_rocks_codec.h"
 
 namespace kv_cache_manager::rocks_meta_detail {

@@ -3,12 +3,12 @@
 #include <condition_variable>
 #include <filesystem>
 #include <future>
-#include <gtest/gtest.h>
 #include <mutex>
 #include <rocksdb/db.h>
 #include <thread>
 #include <unistd.h>
 
+#include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_rocks_backend.h"

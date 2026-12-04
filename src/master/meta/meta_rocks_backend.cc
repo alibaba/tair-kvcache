@@ -371,8 +371,11 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
 ErrorCode MetaRocksBackend::Open() noexcept {
     try {
         auto &state = *impl_->state;
+        if (state.pid != getpid()) {
+            return EC_ERROR;
+        }
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (!impl_->initialized || state.opened || state.pid != getpid() || state.failure != EC_OK) {
+        if (!impl_->initialized || state.opened || state.failure != EC_OK) {
             return EC_ERROR;
         }
         if (std::filesystem::is_symlink(impl_->path)) {
@@ -668,6 +671,9 @@ void MetaRocksBackend::SetBeforeWriteHookForTesting(std::function<ErrorCode()> h
     impl_->state->before_write = std::move(hook);
 }
 MetaStorageBackend::AsyncWriteStats MetaRocksBackend::GetAsyncWriteStats() noexcept {
+    if (impl_->state->pid != getpid()) {
+        return {};
+    }
     std::lock_guard<std::mutex> lock(impl_->state->mutex);
     auto stats = impl_->state->stats;
     stats.max_async_queue_size = impl_->state->queue.size();
@@ -1012,6 +1018,9 @@ ErrorCode MetaRocksBackend::SampleReclaimCandidates(RequestContext *context,
     }
 }
 ErrorCode MetaRocksBackend::SubmitMetadata(const FieldMap *fields) noexcept {
+    if (impl_->state->pid != getpid()) {
+        return EC_ERROR;
+    }
     try {
         auto job = std::make_shared<Impl::Job>();
         job->kind = fields && !fields->empty() ? MetaWriteKind::kPut : MetaWriteKind::kDelete;
