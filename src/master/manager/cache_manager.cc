@@ -94,6 +94,47 @@ namespace kv_cache_manager {
     } while (0)
 
 namespace {
+
+MetaSearcher::MissingStorageLocations FindMissingStorageLocations(DataStorageManager &storage_manager,
+                                                                  const std::vector<const CacheLocation *> &locations) {
+    struct StorageBatch {
+        std::vector<DataStorageUri> uris;
+        std::vector<std::pair<const CacheLocation *, size_t>> location_ends;
+    };
+    std::unordered_map<std::string, StorageBatch> batches;
+    for (const auto *location : locations) {
+        StorageBatch *batch = nullptr;
+        for (const auto &spec : location->location_specs()) {
+            DataStorageUri uri{spec.uri()};
+            if (!uri.Valid()) {
+                continue;
+            }
+            // The first valid URI selects the backend, as in the single-location check.
+            if (!batch) {
+                batch = &batches[uri.GetHostName()];
+            }
+            batch->uris.push_back(std::move(uri));
+        }
+        if (batch) {
+            batch->location_ends.emplace_back(location, batch->uris.size());
+        }
+    }
+
+    MetaSearcher::MissingStorageLocations missing;
+    for (const auto &[name, batch] : batches) {
+        const auto result = storage_manager.Exist(name, batch.uris, true);
+        size_t begin = 0;
+        for (const auto &[location, end] : batch.location_ends) {
+            if (result.size() != batch.uris.size() ||
+                std::find(result.begin() + begin, result.begin() + end, false) != result.begin() + end) {
+                missing.insert(location);
+            }
+            begin = end;
+        }
+    }
+    return missing;
+}
+
 class InstanceRemovalGuard {
 public:
     InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id)
@@ -1438,7 +1479,8 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                                       policy.get(),
                                                       backend_selectors,
                                                       location_spec_names,
-                                                      block_mask);
+                                                      block_mask,
+                                                      GetFindMissingStorageLocationsFunc());
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -5690,9 +5732,16 @@ CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &
     };
 }
 
-CacheManager::HostCacheQueryCallbacks
+MetaSearcher::FindMissingStorageLocationsFunc CacheManager::GetFindMissingStorageLocationsFunc() const {
+    auto storage_manager = registry_manager_->data_storage_manager();
+    return [storage_manager = std::move(storage_manager)](const std::vector<const CacheLocation *> &locations) {
+        return storage_manager ? FindMissingStorageLocations(*storage_manager, locations)
+                               : MetaSearcher::MissingStorageLocations{};
+    };
+}
+
+MetaSearcher::HostCacheQueryCallbacks
 CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) const {
-    auto fallback = GetCheckLocDataExistFunc(instance_id);
     struct EventVisibilitySnapshot {
         std::shared_ptr<EventReportBackend> backend;
         EventReportBackend::QueryVisibilitySnapshot reporters;
@@ -5766,14 +5815,12 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
         }
     };
 
-    HostCacheQueryCallbacks callbacks;
-    callbacks.check_location = [fallback = std::move(fallback), event_snapshots, initialize_event_snapshots](
-                                   const CacheLocationReadView &location,
-                                   MetaSearcher::HostCacheLocationInfo &out_info) -> bool {
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.find_missing_storage_locations = GetFindMissingStorageLocationsFunc();
+    callbacks.check_event_report_location =
+        [event_snapshots, initialize_event_snapshots](const CacheLocationReadView &location,
+                                                      MetaSearcher::HostCacheLocationInfo &out_info) -> bool {
         out_info = {};
-        if (!IsEventReportStorageType(location.type())) {
-            return fallback ? fallback(location.OriginalLocation()) : true;
-        }
         // Initialization is intentionally lazy: MetaSearcher reads metadata
         // before invoking this callback, so the request-level liveness/version
         // snapshot is taken after the potentially expensive metadata I/O.
@@ -5941,11 +5988,10 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                               use_eagle_pop,
                                               medium_filter,
                                               host_matches,
-                                              &query_callbacks.check_location,
+                                              &query_callbacks,
                                               top_k_host_count,
                                               backend_types,
-                                              policy.get(),
-                                              &query_callbacks.list_candidate_hosts);
+                                              policy.get());
         break;
     }
     case QueryType::QT_PREFIX_MATCH_WITH_MAMBA: {
@@ -5955,11 +6001,10 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                                        medium_filter,
                                                        instance_info->location_spec_groups(),
                                                        host_matches,
-                                                       &query_callbacks.check_location,
+                                                       &query_callbacks,
                                                        top_k_host_count,
                                                        backend_types,
-                                                       policy.get(),
-                                                       &query_callbacks.list_candidate_hosts);
+                                                       policy.get());
         break;
     }
     case QueryType::QT_PREFIX_MATCH_WITH_SWA: {
@@ -5970,11 +6015,10 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                                      medium_filter,
                                                      instance_info->location_spec_groups(),
                                                      host_matches,
-                                                     &query_callbacks.check_location,
+                                                     &query_callbacks,
                                                      top_k_host_count,
                                                      backend_types,
-                                                     policy.get(),
-                                                     &query_callbacks.list_candidate_hosts);
+                                                     policy.get());
         break;
     }
     default:

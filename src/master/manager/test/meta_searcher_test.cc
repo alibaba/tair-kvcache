@@ -1916,8 +1916,10 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
     };
     ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), keys, ids, upsert).ec);
     const MetaSearcher::KeyVector query{1, 2, 3, 4, 999};
-    const MetaSearcher::CheckHostCacheLocationFunc checker = [](const CacheLocationReadView &,
-                                                                MetaSearcher::HostCacheLocationInfo &out) {
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.check_event_report_location = [](const CacheLocationReadView &location,
+                                               MetaSearcher::HostCacheLocationInfo &out) {
+        EXPECT_TRUE(IsEventReportStorageType(location.type()));
         out = {};
         return true;
     };
@@ -1925,20 +1927,12 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                                                 DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL};
     for (const size_t top_k : {0u, 1u, 2u}) {
         for (const int query_type : {0, 1, 2}) {
-            const auto run = [&](const MetaSearcher::CheckHostCacheLocationFunc *check) {
+            const auto run = [&](const MetaSearcher::HostCacheQueryCallbacks *check) {
                 std::vector<MetaSearcher::HostCacheMatch> matches;
                 ErrorCode ec;
                 if (query_type == 0) {
-                    ec = meta_searcher_->PrefixMatchByHost(request_context_.get(),
-                                                           query,
-                                                           false,
-                                                           {"mem"},
-                                                           matches,
-                                                           check,
-                                                           top_k,
-                                                           backends,
-                                                           &policy_,
-                                                           nullptr);
+                    ec = meta_searcher_->PrefixMatchByHost(
+                        request_context_.get(), query, false, {"mem"}, matches, check, top_k, backends, &policy_);
                 } else if (query_type == 1) {
                     ec = meta_searcher_->PrefixMatchWithMambaByHost(
                         request_context_.get(),
@@ -1950,8 +1944,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                         check,
                         top_k,
                         backends,
-                        &policy_,
-                        nullptr);
+                        &policy_);
                 } else {
                     ec = meta_searcher_->PrefixMatchWithSwaByHost(
                         request_context_.get(),
@@ -1964,8 +1957,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                         check,
                         top_k,
                         backends,
-                        &policy_,
-                        nullptr);
+                        &policy_);
                 }
                 EXPECT_EQ(EC_OK, ec);
                 std::sort(matches.begin(),
@@ -1976,7 +1968,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                 return matches;
             };
             const std::vector<MetaSearcher::HostCacheMatch> expected = run(nullptr);
-            const std::vector<MetaSearcher::HostCacheMatch> actual = run(&checker);
+            const std::vector<MetaSearcher::HostCacheMatch> actual = run(&callbacks);
             ASSERT_EQ(2u, expected.size());
             ASSERT_EQ(expected.size(), actual.size());
             for (size_t i = 0; i < expected.size(); ++i) {

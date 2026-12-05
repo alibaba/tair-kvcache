@@ -11477,14 +11477,20 @@ protected:
         ASSERT_EQ(EC_OK, cache_manager_->ReportEvent(request_context_.get(), &request, &response));
     }
 
-    void AddTair(int64_t key, const std::string &name) {
-        const std::string uri = "tair://" + tair_name_ + "/" + std::to_string(key) + "/" + name;
-        ASSERT_TRUE(DataStorageUri(uri).Valid());
-        tair_uris_.insert(uri);
+    void AddTair(int64_t key, const std::string &name) { AddTairLocation(key, tair_name_, {name}); }
+
+    void AddTairLocation(int64_t key, const std::string &storage, const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            const std::string uri = "tair://" + storage + "/" + std::to_string(key) + "/" + name;
+            ASSERT_TRUE(DataStorageUri(uri).Valid());
+            tair_uris_.insert(uri);
+            specs.emplace_back(name, uri);
+        }
         auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id_);
         ASSERT_NE(nullptr, searcher);
-        auto location = std::make_shared<CacheLocation>(
-            DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 1, std::vector<LocationSpec>{LocationSpec(name, uri)});
+        auto location =
+            std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 1, std::move(specs));
         std::vector<std::string> ids;
         ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), {key}, {location}, ids));
         ASSERT_EQ(1u, ids.size());
@@ -11514,17 +11520,16 @@ protected:
         ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(tair_.get()));
 
         for (bool readable : {true, false}) {
-            std::set<std::string> checked_uris;
-            EXPECT_CALL(*tair_, MightExist(_))
-                .Times(testing::AtLeast(1))
-                .WillRepeatedly([&](const std::vector<DataStorageUri> &uris) {
-                    for (const auto &uri : uris) {
-                        checked_uris.insert(uri.ToUriString());
-                    }
-                    return std::vector<bool>(uris.size(), readable);
-                });
+            EXPECT_CALL(*tair_, MightExist(_)).Times(4).WillRepeatedly([&](const std::vector<DataStorageUri> &uris) {
+                std::set<std::string> checked_uris;
+                for (const auto &uri : uris) {
+                    checked_uris.insert(uri.ToUriString());
+                }
+                EXPECT_EQ(tair_uris_, checked_uris);
+                EXPECT_EQ(tair_uris_.size(), uris.size());
+                return std::vector<bool>(uris.size(), readable);
+            });
             query(1, tair, readable ? 3 : 1);
-            EXPECT_EQ(tair_uris_, checked_uris); // Exercise the Manager's real location checker.
             query(1, {tair[0], p2p[0]}, readable ? 4 : 1);
             query(1, {p2p[0], tair[0]}, readable ? 4 : 1);
             query(1, {p2p[0], tair[0], p2p[0], tair[0]}, readable ? 4 : 1);
@@ -11532,6 +11537,94 @@ protected:
         }
     }
 };
+
+TEST_F(HostCacheStateWithoutP2PTest, GetLocationsChecksTairOncePerStorage) {
+    Prepare(CacheManager::QueryType::QT_UNSPECIFIED, createLocationSpecInfos());
+    const std::string second_store = "second_tair";
+    auto second_backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    ON_CALL(*second_backend, Available()).WillByDefault(testing::Return(true));
+    registry_manager_->data_storage_manager_->storage_map_[second_store] = second_backend;
+    AddTair(101, "tp0");
+    AddTairLocation(102, tair_name_, {"tp0", "tp1"});
+    AddTairLocation(103, second_store, {"tp0"});
+
+    EXPECT_CALL(*tair_, MightExist(_)).WillOnce([&](const std::vector<DataStorageUri> &uris) {
+        EXPECT_EQ(3u, uris.size());
+        std::vector<bool> result;
+        for (const auto &uri : uris) {
+            EXPECT_EQ(tair_name_, uri.GetHostName());
+            result.push_back(uri.GetPath() != "/102/tp1");
+        }
+        return result;
+    });
+    EXPECT_CALL(*second_backend, MightExist(_)).WillOnce([&](const std::vector<DataStorageUri> &uris) {
+        EXPECT_EQ(1u, uris.size());
+        EXPECT_EQ(second_store, uris.front().GetHostName());
+        return std::vector<bool>{true};
+    });
+
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+    auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                                      instance_id_,
+                                                                      CacheManager::QueryType::QT_BATCH_GET,
+                                                                      {101, 102, 103},
+                                                                      {},
+                                                                      size_t{0},
+                                                                      0,
+                                                                      {},
+                                                                      selectors);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(3u, locations.size());
+    EXPECT_EQ(1u, locations[0].cache_locations_view().size());
+    EXPECT_TRUE(locations[1].cache_locations_view().empty());
+    EXPECT_EQ(1u, locations[2].cache_locations_view().size());
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, SharedStorageDoesNotBecomeALocalHost) {
+    Prepare(CacheManager::QueryType::QT_PREFIX_MATCH, createLocationSpecInfos());
+    Report(101, {"tp0"});
+    AddTair(102, "tp0");
+    AddTair(103, "tp0");
+
+    const std::string storage_name = "shared_hf3fs";
+    auto backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    registry_manager_->data_storage_manager_->storage_map_[storage_name] = backend;
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id_);
+    ASSERT_NE(nullptr, searcher);
+    auto location = std::make_shared<CacheLocation>(
+        DataStorageType::DATA_STORAGE_TYPE_HF3FS,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "hf3fs://" + storage_name + "/block?size=1")});
+    std::vector<std::string> ids;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), {101}, {location}, ids));
+    ASSERT_EQ(1u, ids.size());
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK,
+              searcher->BatchUpdateLocationStatus(request_context_.get(), {101}, {{{ids[0], CLS_SERVING}}}, results));
+
+    const auto query = [&](size_t top_k, int64_t global) {
+        auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(),
+                                                               instance_id_,
+                                                               CacheManager::QueryType::QT_PREFIX_MATCH,
+                                                               {101, 102, 103},
+                                                               {},
+                                                               top_k,
+                                                               {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(worker_, matches[0].host_ip_port);
+        EXPECT_EQ(1, matches[0].local);
+        EXPECT_EQ(global, matches[0].global);
+    };
+
+    EXPECT_CALL(*backend, MightExist(_)).Times(0);
+    EXPECT_CALL(*tair_, MightExist(_)).Times(0);
+    query(0, 1);
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(tair_.get()));
+    EXPECT_CALL(*tair_, MightExist(testing::SizeIs(2))).WillOnce(testing::Return(std::vector<bool>{true, true}));
+    query(1, 3);
+}
 
 TEST_F(HostCacheStateWithoutP2PTest, PureTairUsesAvailableReporterHosts) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH, createLocationSpecInfos());
