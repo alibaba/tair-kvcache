@@ -87,8 +87,7 @@ std::shared_ptr<MetaSearcher> MetaSearcherManager::TryCreateMetaSearcher(Request
 std::shared_ptr<MetaSearcher> MetaSearcherManager::CreateMetaSearcher(const std::shared_ptr<MetaIndexer> &indexer,
                                                                       const CheckLocDataExistFunc &check_loc_data_exist,
                                                                       const SubmitDelReqFunc &submit_del_req) {
-    return std::make_shared<MetaSearcher>(
-        indexer, check_loc_data_exist, submit_del_req, registry_manager_->data_storage_manager());
+    return std::make_shared<MetaSearcher>(indexer, check_loc_data_exist, submit_del_req);
 }
 
 std::shared_ptr<std::mutex> MetaSearcherManager::GetInstanceMutex(const std::string &instance_id) {
