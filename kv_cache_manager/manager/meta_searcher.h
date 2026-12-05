@@ -17,6 +17,8 @@
 
 namespace kv_cache_manager {
 
+class DataStorageManager;
+
 using SubmitDelReqFunc = std::function<void(const std::vector<std::int64_t> &blk_keys,
                                             const std::vector<std::vector<std::string>> &loc_ids,
                                             const std::vector<std::vector<std::string>> &expected_location_values,
@@ -77,7 +79,8 @@ public:
     explicit MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_manager);
     MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_indexer,
                  CheckLocDataExistFunc check_loc_data_exist,
-                 SubmitDelReqFunc submit_del_req);
+                 SubmitDelReqFunc submit_del_req,
+                 std::shared_ptr<DataStorageManager> storage_manager = nullptr);
     ~MetaSearcher();
 
     static std::string BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results);
@@ -480,6 +483,7 @@ private:
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
     SubmitDelReqFunc submit_del_req_func_;
+    std::shared_ptr<DataStorageManager> storage_manager_;
 };
 
 } // namespace kv_cache_manager

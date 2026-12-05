@@ -139,6 +139,7 @@ cc_library(
         "//kv_cache_manager/meta:meta_indexer",
         ":select_location_policy",
         "//kv_cache_manager/common",
+        "//kv_cache_manager/data_storage",
         "//kv_cache_manager/meta",
         "//kv_cache_manager/meta:cache_location",
     ],
