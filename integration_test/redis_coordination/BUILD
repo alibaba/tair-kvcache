@@ -6,11 +6,11 @@ cc_binary(
     srcs = ["leader_lock_deletion_test_driver.cc"],
     copts = ["-fno-access-control"],
     deps = [
-        "//kv_cache_manager/common:redis_client_ext",
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/config:coordination_backend",
-        "//kv_cache_manager/config:leader_elector_base",
+        "//src/master/common:redis_client_ext",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
     ],
 )
 
@@ -23,7 +23,7 @@ py_test(
     ],
     data = [
         ":leader_lock_deletion_test_driver",
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     main = "redis_leader_recovery_test.py",
     tags = [
@@ -38,7 +38,7 @@ py_test(
     name = "redis_cluster_isolation_test",
     srcs = ["redis_cluster_isolation_test.py"],
     data = [
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     tags = [
         "manual",

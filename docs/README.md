@@ -25,6 +25,7 @@
 - [元数据内存紧凑化设计与实现](design/meta_location_item_memory_compaction.md) - Location、spec name、item 与分段锁的实现及容量验收边界
 
 ### 开发文档
+- [仓库多组件架构重构与开发者迁移指南](develop/repository_restructure.md)（[English](develop/repository_restructure_en.md)） - `src/` 多组件布局、依赖与扩展机制升级、兼容性及新旧构建命令对照
 - [开发指南](develop/README.md) - 开发者入门指南和开发环境配置
 - [Group LRU 持续流量验证](../integration_test/reclaimer/group_lru_validation.md) - 多 Instance 持续写入、停止访问后的清零、采样比例对照、结果口径与复现方法
 - [Commit 要求](develop/commit_requirements.md) - 提交前检查和 commit message 格式约定

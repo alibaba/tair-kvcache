@@ -1,0 +1,185 @@
+package(default_visibility = ["//visibility:public"])
+
+label_flag(
+    name = "process_extension_impl",
+    build_setting_default = "//open_source/src/master/service:process_extension",
+)
+
+cc_library(
+    name = "process_extension",
+    hdrs = ["process_extension.h"],
+)
+
+config_setting(
+    name = "client_only_header",
+    values = {"define": "CLIENT_ONLY_HEADER=true"},
+)
+
+cc_library(
+    name = "service",
+    srcs = [
+        "command_line.cc",
+        "server.cc",
+        "server_config.cc",
+    ],
+    hdrs = [
+        "command_line.h",
+        "server.h",
+        "server_config.h",
+    ],
+    copts = [
+        "-std=c++20",
+        "-fcoroutines",
+    ],
+    deps = [
+        ":service_request_executor",
+        ":process_extension",
+        ":process_extension_impl",
+        "//src/master/common:build_version",
+        ":grpc_wrapper",
+        "//src/master/common",
+        "//src/master/common:crash_handler",
+        "//src/master/common:loop_thread",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
+        "//src/master/event:event_publisher",
+        "//src/master/event:event_publishers_config",
+        "//src/master/event/optimizer_stream:subscription_event_sink",
+        "//src/master/manager:cache_garbage_collector",
+        "//src/master/event:optimizer_event_publisher",
+        "//src/master/manager:cache_location_view",
+        "//src/master/manager:cache_manager",
+        "//src/master/manager:write_location_manager",
+        "//src/master/metrics:metrics_lifecycle",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/metrics:metrics_reporter_factory",
+        "//src/master/metrics:redis_health_metrics",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/service/grpc_service",
+        "//src/master/service/grpc_service:grpc_server_options",
+        "//src/master/service/grpc_service:optimizer_event_service_grpc",
+        "//src/master/service/http_service",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:report_event_body_budget",
+        "//src/master/service/util:service_call_guard",
+    ],
+)
+
+cc_library(
+    name = "service_request_executor",
+    srcs = ["service_request_executor.cc"],
+    hdrs = ["service_request_executor.h"],
+    deps = ["//src/master/common"],
+)
+
+cc_library(
+    name = "service_impl_base",
+    srcs = [
+        "service_impl_base.cc",
+    ],
+    hdrs = [
+        "service_impl_base.h",
+    ],
+    deps = [
+        ":grpc_wrapper",
+        "//src/master/common",
+    ],
+)
+
+cc_library(
+    name = "meta_service_impl",
+    srcs = glob([
+        "meta_service_impl.cc",
+    ]),
+    hdrs = glob([
+        "meta_service_impl.h",
+    ]),
+    deps = [
+        ":grpc_wrapper",
+        ":service_impl_base",
+        "//src/master/common",
+        "//src/master/config:leader_elector_base",
+        "//src/master/manager:cache_location_view",
+        "//src/master/manager:cache_manager",
+        "//src/master/manager:write_location_manager",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:fault_injector",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:proto_message_json_util",
+        "//src/master/service/util:service_call_guard",
+        "@rapidjson",
+    ],
+)
+
+cc_library(
+    name = "admin_service_impl",
+    srcs = glob([
+        "admin_service_impl.cc",
+    ]),
+    hdrs = glob([
+        "admin_service_impl.h",
+    ]),
+    deps = [
+        ":grpc_wrapper",
+        ":service_impl_base",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/config:leader_elector_base",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_manager",
+        "//src/master/metrics:metrics_lifecycle",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:proto_message_json_util",
+        "//src/master/service/util:service_call_guard",
+    ],
+)
+
+cc_library(
+    name = "debug_service_impl",
+    srcs = glob([
+        "debug_service_impl.cc",
+    ]),
+    hdrs = glob([
+        "debug_service_impl.h",
+    ]),
+    deps = [
+        ":grpc_wrapper",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_manager",
+        "//src/master/service/util:fault_injector",
+        "//src/master/service/util:manager_message_proto_util",
+        "//src/master/service/util:service_call_guard",
+    ],
+)
+
+cc_library(
+    name = "grpc_wrapper",
+    deps = select({
+        "client_only_header": [
+            "@grpc//:grpc++_public_hdrs",
+        ],
+        "//conditions:default": [
+            "@grpc//:grpc++",
+        ],
+    }),
+)
+
+cc_library(
+    name = "meta_service_metrics_base",
+    srcs = [
+        "meta_service_metrics_base.cc",
+    ],
+    hdrs = [
+        "meta_service_metrics_base.h",
+    ],
+    deps = [
+        "//src/master/config",
+        "//src/master/metrics:node_status_metrics",
+        "//src/master/metrics:metrics_collector",
+        "//src/master/metrics:metrics_lifecycle",
+        "//src/master/service/util:common",
+    ],
+)

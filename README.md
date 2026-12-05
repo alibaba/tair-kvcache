@@ -12,6 +12,8 @@ Currently, the global KVCache management system Tair KVCache Manager and the LLM
 
 ## Tair KVCache Manager
 
+The repository uses a multi-component layout under `src/` (`src/master`, with `src/common`, `src/server`, and `src/client` reserved for upcoming shared and open-sourced components). The KVCM Master source lives directly under `src/master/` (build with `bazelisk build //src/master:main`), while existing client SDKs and Python connectors remain under `kv_cache_manager/` (`client/`, `client_java/`, `manager_client/`, `py_connector/`) for now to preserve downstream Python wheel compatibility. For full details on the repository restructure and developer migration steps, see the [Repository Restructure and Migration Guide](docs/develop/repository_restructure_en.md).
+
 Tair KVCache Manager (KVCM) is a global KVCache metadata management service for LLM inference. It separates KVCache location, state, and capacity management from individual inference instances, enabling engines to reuse KVCache across requests and nodes within the same instance—reducing recomputation, lowering inference cost, and improving time-to-first-token (TTFT) and throughput.
 
 ### Key capabilities
@@ -22,7 +24,7 @@ Tair KVCache Manager (KVCM) is a global KVCache metadata management service for 
 - **Tiered storage**: DRAM/SSD hot-cold tiers, watermark-triggered background Copy or Mark writes, expanding effective cache capacity while controlling the hot tier.
 - **Inference-side cache state reporting**: inference services use ReportEvent incremental updates + optional snapshots to bring L1.5/L2 cache state into the global index; GetHostCacheState evaluates host-local and global hits.
 - **Enterprise HA**: active-standby deployment, Redis/File/Memory-based leader election, automatic failover, and client-side leader discovery.
-- **Observability and operations**: Prometheus/KMonitor metrics, access logs, RequestContext tracing, crash stack decoding, and the kvcm_ops CLI.
+- **Observability and operations**: Prometheus metrics, access logs, RequestContext tracing, crash stack decoding, and the kvcm_ops CLI.
 - **Optimization loop**: offline trace replay for eviction and capacity planning, LiteHit for fast multi-capacity hit-rate projection, and an online optimizer that replays KVCM events in real time.
 
 ### System Architecture

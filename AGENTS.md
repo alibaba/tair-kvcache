@@ -13,6 +13,8 @@
 ```mermaid
 flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
+    main --> command["CommandLine（进程生命周期）"]
+    command --> process_extension["ProcessExtension（可选进程扩展）"]
     service --> manager["manager（CacheManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/选主）"]
@@ -45,6 +47,9 @@ flowchart TD
 > 若模块职责、依赖方向或调用关系变动，或新增/删除模块，请同步更新本图与 [docs/design/module_architecture.md](docs/design/module_architecture.md)。
 
 ## 约束
+
+- `CommandLine` 在 Server 初始化前启动可选 `ProcessExtension`，在 Server 停止、等待并销毁后关闭扩展；扩展不改变分片选主与 Storage 生命周期。默认扩展为空实现；需要定制功能时，可通过公开的 Bazel label flag 选择实现，详见 [进程扩展](docs/develop/process_extensions.md)。
+- 本仓库必须能够独立构建。扩展接口及默认实现定义在本仓；需要定制功能时，由独立的扩展工程绑定其依赖、配置和实现。本仓不读取父目录、不注册扩展工程仓库、不导入扩展工程构建文件，详见 [构建与依赖](docs/develop/build_dependencies.md)。
 
 - **Instance 隔离**：KVCache 仅在同一个 `instance_id` 内复用，跨 Instance 不匹配。
 

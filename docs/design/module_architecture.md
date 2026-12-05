@@ -34,6 +34,8 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
 ### 服务端核心（自上而下的调用链）
@@ -52,7 +54,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **common** | `common/` | 基础设施层：日志、JSON、错误码、Redis 客户端、`RequestContext`（逐请求追踪上下文）、`concurrent_hash_map`、`lru_cache`、`loop_thread`、SDK 与存储后端共用的 `LockFreeThreadPool`、服务发现、崩溃处理等。几乎所有 C++ 模块都依赖它。 |
-| **metrics** | `metrics/` | 可观测性。`MetricsRegistry`/`MetricsCollector` 收集指标，多种 reporter（kmonitor/local/logging/dummy）上报，`PrometheusExporter` 通过 HTTP 暴露。 |
+| **metrics** | `metrics/` | 可观测性。`MetricsRegistry`/`MetricsCollector` 收集指标，多种 reporter（local/logging/dummy）上报，`PrometheusExporter` 通过 HTTP 暴露。 |
 | **event** | `event/` | 轻量事件总线。`EventManager` 将领域事件分发给注册的 `EventPublisher`；除默认日志发布器外，`OptimizerEventPublisher` 会将缓存读取事件转换为 protocol 中的 `TraceQueryRequest`，再经 `SubscriptionEventSink` 交给 service 层的 gRPC 流。 |
 | **protocol** | `protocol/protobuf/` | gRPC/proto 契约。定义 meta/admin/debug/kv_meta 以及 optimizer 事件流服务，生成 C++ 与 Python 桩。 |
 
@@ -135,6 +137,8 @@ service → manager → meta → config → data_storage → common
 ```mermaid
 flowchart TD
     main["main.cpp（入口）"]
+    main --> command["CommandLine（进程生命周期）"]
+    command --> process_extension["ProcessExtension（可选进程扩展）"]
 
     subgraph access["接入层"]
         service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]

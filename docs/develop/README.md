@@ -10,20 +10,20 @@
 ## 编译运行
 该项目采用 Bazel 作为构建系统。开发镜像中已经预装bazelisk。
 ```bash
-bazelisk run //kv_cache_manager:main
+bazelisk run //src/master:main
 ```
 
 Mooncake 和 VCNS 后端默认不参与编译，需要时通过 Bazel 配置显式启用：
 
 ```bash
 # Mooncake（包含 CUDA、HTTP 和 TCP 支持）
-bazelisk run //kv_cache_manager:main --config=mooncake
+bazelisk run //src/master:main --config=mooncake
 
 # Mooncake（不启用 CUDA）
-bazelisk run //kv_cache_manager:main --config=mooncake_common
+bazelisk run //src/master:main --config=mooncake_common
 
 # VCNS（仅内源模式提供真实实现）
-bazelisk run //kv_cache_manager:main --config=vcns
+bazelisk run //src/master:main --config=vcns
 ```
 
 两个后端可通过同时传入 `--config=mooncake` 和 `--config=vcns` 一起启用。`--config=client` 会继续启用客户端所需的 Mooncake 支持。
@@ -60,12 +60,12 @@ bazelisk info --announce_rc repository_cache
 构建结束时关注 summary 中的 `disk cache hit` 和 `local` 数量。如果新 worktree 首次构建仍有大量 `local` C++ 编译，通常说明 cache 之前没有预热、构建参数/工具链发生变化、修改触发了相关 action key 变化，或启用 stamp 的目标受 stable status 变化影响。
 
 ## 测试
-- 单元测试： ```bazelisk test //kv_cache_manager/...```
+- 单元测试： ```bazelisk test //src/master/... //kv_cache_manager/...```
 - 集成测试： ```bazelisk test //integration_test/...```
-- C++客户端测试： ```bazelisk test //kv_cache_manager/... --config=client```
+- C++客户端测试： ```bazelisk test //kv_cache_manager/client/... --config=client```
 - 依赖Redis的测试：
   - 需要本地启动一个Redis或Valkey。
-  - ```bazelisk test //kv_cache_manager/common/test:redis_client_real_service_test //kv_cache_manager/meta/test:meta_redis_backend_real_service_test //kv_cache_manager/meta/test:meta_storage_backend_manager_real_redis_test //kv_cache_manager/meta/test:meta_indexer_redis_test //kv_cache_manager/manager/test:MetaSearcherRedisTest //kv_cache_manager/config/test:registry_manager_redis_backend_test --test_tag_filters=redis```
+  - ```bazelisk test //src/master/common/test:redis_client_real_service_test //src/master/meta/test:meta_redis_backend_real_service_test //src/master/meta/test:meta_storage_backend_manager_real_redis_test //src/master/meta/test:meta_indexer_redis_test //src/master/manager/test:MetaSearcherRedisTest //src/master/config/test:registry_manager_redis_backend_test --test_tag_filters=redis```
   - 选主故障注入集成测试自行启动独立 Valkey/Redis，要求 PATH 中有 `valkey-server` / `redis-server`，或设置 `--test_env=REDIS_SERVER_BIN=/path/to/server`。
     - 运行：```bazelisk test //integration_test/redis_coordination:redis_leader_recovery_test```。覆盖恢复期间外部删锁、反复删锁后恢复、连接中断、续约响应丢失/迟到和 Redis 重启，验证 Meta/Admin 门禁以及双节点切主。
     - 只跑外部删锁用例：```bazelisk test //integration_test/redis_coordination:redis_leader_recovery_test --test_arg=-k --test_arg=external_lock_deletion```。确定性恢复窗口由该目标自动编译并启动 C++ 测试驱动，无需单独配置共享 Redis。

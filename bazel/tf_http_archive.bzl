@@ -60,7 +60,8 @@ def _execute_and_check_ret_code(repo_ctx, cmd_and_args):
         ))
 
 def _repos_are_siblings():
-    return Label("@foo//bar").workspace_root.startswith("../")
+    # Probe a repository available in both standalone and embedding builds.
+    return Label("@bazel_tools//tools/cpp:toolchain_type").workspace_root.startswith("../")
 
 # Apply a patch_file to the repository root directory
 # Runs 'patch -p1'

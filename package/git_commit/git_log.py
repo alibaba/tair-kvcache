@@ -1,4 +1,4 @@
-"""Generate history for the stamped workspace and stub_source revisions."""
+"""Generate history for the stamped workspace and internal_source revisions."""
 
 import argparse
 from pathlib import Path
@@ -32,34 +32,36 @@ def history(repo, revision):
     return message + "\n"
 
 
-def generate(workspace, status):
+def generate(workspace, status, host_workspace=None):
     revision = status.get("STABLE_GIT_COMMIT_FULL", "unknown")
     branch = status.get("STABLE_GIT_BRANCH", "unknown")
     output = "=== workspace (branch: {}) ===\n\n".format(branch) + history(workspace, revision)
-    stub = workspace / "stub_source"
+    stub = host_workspace
     stub_revision = status.get("STABLE_STUB_GIT_COMMIT_FULL", "unknown")
-    if stub_revision == "unknown":
-        print("WARNING: stub_source revision unavailable.", file=sys.stderr)
+    if stub_revision == "unknown" or stub is None:
+        print("WARNING: internal_source revision unavailable.", file=sys.stderr)
         return output
     # Worktrees may share a repository but build different revisions.
     same_repository = repository_id(workspace) == repository_id(stub)
     if same_repository and revision == stub_revision:
         return output
     stub_branch = status.get("STABLE_STUB_GIT_BRANCH", "unknown")
-    return output + "\n=== stub_source (branch: {}) ===\n\n".format(stub_branch) + history(stub, stub_revision)
+    return output + "\n=== internal_source (branch: {}) ===\n\n".format(stub_branch) + history(stub, stub_revision)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-o", "--out", required=True)
     parser.add_argument("--status", required=True)
+    parser.add_argument("--host-workspace-file", type=Path)
     args = parser.parse_args()
     status = {}
     for line in Path(args.status).read_text().splitlines():
         key, _, value = line.partition(" ")
         status[key] = value
     workspace = Path(__file__).resolve().parents[2]
-    Path(args.out).write_text(generate(workspace, status))
+    host_workspace = args.host_workspace_file.resolve().parent if args.host_workspace_file else None
+    Path(args.out).write_text(generate(workspace, status, host_workspace))
 
 
 if __name__ == "__main__":

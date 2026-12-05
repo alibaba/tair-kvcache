@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from hisim.simulation.sglang.version import VersionDispatcher
 
 try:
-    from kv_cache_manager.optimizer.pybind import kvcm_py_optimizer
+    from src.master.optimizer.pybind import kvcm_py_optimizer
 except ImportError:
     kvcm_py_optimizer = None
 
@@ -1054,7 +1054,8 @@ class MockHiCacheStorage:
         project_root = _CURRENT_DIR.parents[4]
         config_path = (
             project_root
-            / "kv_cache_manager"
+            / "src"
+            / "master"
             / "optimizer"
             / "test"
             / "testdata"

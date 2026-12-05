@@ -19,7 +19,7 @@ KVCacheManager Optimizer 是一个独立的缓存优化分析模块，通过回�
 ## 编译
 
 ```bash
-bazel build //kv_cache_manager/optimizer:optimizer_main
+bazel build //src/master/optimizer:optimizer_main
 ```
 
 ## 配置文件
@@ -90,32 +90,32 @@ bazel build //kv_cache_manager/optimizer:optimizer_main
 ### 运行 Optimizer
 
 ```bash
-bazel run //kv_cache_manager/optimizer:optimizer_main -- /path/to/config.json
+bazel run //src/master/optimizer:optimizer_main -- /path/to/config.json
 ```
 
 ### 可视化分析
 
 **命中率随时间变化图表**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:optimizer_run -- \
+bazel run //src/master/optimizer/analysis/script:optimizer_run -- \
     -c /path/to/config.json --draw-chart
 ```
 
 **Radix Tree 可视化**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:visualize_tree -- \
+bazel run //src/master/optimizer/analysis/script:visualize_tree -- \
     -c /path/to/config.json
 ```
 
 **Trade-off 曲线分析**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff_analysis_run_by_instances -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff_analysis_run_by_instances -- \
     -c /path/to/config.json
 ```
 
 **多策略对比分析**：
 ```bash
-bazel run //kv_cache_manager/optimizer/analysis/script:tradeoff_analysis_run_by_policies -- \
+bazel run //src/master/optimizer/analysis/script:tradeoff_analysis_run_by_policies -- \
     -c /path/to/config.json --eviction-policies lru random_lru leaf_aware_lru ttl
 ```
 

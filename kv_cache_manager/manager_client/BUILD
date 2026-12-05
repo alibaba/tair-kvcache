@@ -16,7 +16,8 @@ py_package(
     name = "kv_cache_manager_manager_client_pkg",
     packages = [
         "kv_cache_manager",
-        "stub_source",
+        "tair_kvcache_plugins",
+        "open_source.tair_kvcache_plugins",
     ],
     deps = [
         ":kv_cache_manager_manager_client",
@@ -47,6 +48,7 @@ py_wheel(
         "requests>=2.31.0,<3",
     ],
     stamp = 1,
+    strip_path_prefixes = ["open_source/"],
     summary = "Python HTTP client for Tair KVCache Manager",
     version = "{STABLE_KVCM_VERSION}+{STABLE_BUILD_TIMESTAMP}.{STABLE_GIT_COMMIT}",
     deps = [

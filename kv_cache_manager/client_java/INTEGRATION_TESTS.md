@@ -14,14 +14,14 @@ Integration tests for the Java MetaClient that verify correct behavior against a
    ```bash
    # Build the server binary (if not already built)
    cd /path/to/tair-kvcache
-   bazelisk build //kv_cache_manager:kv_cache_manager_bin
+   bazelisk build //src/master/kv_cache_manager:kv_cache_manager_bin
    
-   # Binary will be at: bazel-bin/kv_cache_manager/kv_cache_manager_bin
+   # Binary will be at: bazel-bin/src/master/kv_cache_manager_bin
    ```
 
 2. **Set Environment Variable**: Point to the server binary
    ```bash
-   export KVCM_BIN=/path/to/tair-kvcache/bazel-bin/kv_cache_manager/kv_cache_manager_bin
+   export KVCM_BIN=/path/to/tair-kvcache/bazel-bin/src/master/kv_cache_manager_bin
    ```
 
 ## Running Tests
@@ -139,7 +139,7 @@ Add to your CI pipeline:
 ```yaml
 - name: Run Java Integration Tests
   env:
-    KVCM_BIN: ${{ github.workspace }}/bazel-bin/kv_cache_manager/kv_cache_manager_bin
+    KVCM_BIN: ${{ github.workspace }}/bazel-bin/src/master/kv_cache_manager_bin
   run: |
     cd kv_cache_manager/client_java
     ./gradlew integrationTest

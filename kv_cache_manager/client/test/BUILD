@@ -11,7 +11,7 @@ cc_test(
     data = [],
     deps = [
         "//kv_cache_manager/client",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -24,7 +24,7 @@ cc_test(
     data = [],
     deps = [
         "//kv_cache_manager/client",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -36,7 +36,7 @@ cc_test(
     data = [],
     deps = [
         "//kv_cache_manager/client:common",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 

@@ -1,7 +1,7 @@
 import grpc
 from google.protobuf.json_format import MessageToDict, ParseDict
 
-from kv_cache_manager.protocol.protobuf.admin_service_pb2 import (
+from src.master.protocol.protobuf.admin_service_pb2 import (
     AddStorageRequest,
     EnableStorageRequest,
     DisableStorageRequest,
@@ -34,7 +34,7 @@ from kv_cache_manager.protocol.protobuf.admin_service_pb2 import (
     GetLeaderElectorConfigResponse,
     UpdateLeaderElectorConfigRequest,
 )
-from kv_cache_manager.protocol.protobuf.admin_service_pb2_grpc import AdminServiceStub
+from src.master.protocol.protobuf.admin_service_pb2_grpc import AdminServiceStub
 
 import integration_test.admin_service.admin_interface_cases as cases
 

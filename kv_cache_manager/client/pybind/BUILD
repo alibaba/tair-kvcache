@@ -4,7 +4,17 @@ load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 load("@python_abi//:abi.bzl", "python_abi")
 load("@python_platform//:platform.bzl", "python_platform")
+load("//bazel:shared_libraries.bzl", "cc_shared_libraries")
 
+cc_shared_libraries(
+    name = "hf3fs_runtime_libraries",
+    directory = "hf3fs.libs",
+    deps = select({
+        "//kv_cache_manager/client/src/internal/sdk:enable_hf3fs": ["//3rdparty/3fs:hf3fs"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
 
 cc_library(
     name = "py_host_registration",
@@ -17,6 +27,12 @@ cc_library(
 pybind_extension(
     name = "kvcm_py_client",
     srcs = ["py_client_binding.cc"],
+    # Wheels strip the external-repository prefix, so Bazel's solib RPATH alone
+    # cannot locate packaged libraries in an embedded build.
+    linkopts = select({
+        "//kv_cache_manager/client/src/internal/sdk:enable_hf3fs": ["-Wl,-rpath,$$ORIGIN/hf3fs.libs"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":py_host_registration",
         "//kv_cache_manager/client:client",
@@ -29,7 +45,7 @@ cc_test(
     srcs = ["py_host_registration_test.cc"],
     deps = [
         ":py_host_registration",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -52,6 +68,7 @@ py_package(
 
 py_wheel(
     name = "kvcm_py_client_lib_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",

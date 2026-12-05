@@ -171,10 +171,10 @@ JSON 语义相同、两边输出均可由另一边解析回原消息。
 
 ```bash
 # 构建项目
-bazel build //kv_cache_manager/...
+bazel build //src/master/...
 
 # 运行相关测试
-bazel test //kv_cache_manager/xxxx:xxxx
+bazel test //src/master/xxxx:xxxx
 ```
 
 ### 6. 更新docs中的示例文档
