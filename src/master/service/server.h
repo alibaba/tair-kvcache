@@ -48,6 +48,10 @@ public:
     bool Wait();
     void Stop();
 
+    // Shared metrics registry (valid after Init); for post-hoc injection into
+    // process-scoped host services.
+    std::shared_ptr<MetricsRegistry> GetMetricsRegistry() const { return metrics_registry_; }
+
 private:
     bool StartRpcServer();
     bool StartSeparateAdminRpcServer();

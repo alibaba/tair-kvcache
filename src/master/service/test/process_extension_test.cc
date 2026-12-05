@@ -38,6 +38,10 @@ public:
         return failure_ != Failure::START;
     }
     void Stop() noexcept override { events_.push_back("stop"); }
+    void OnServerReady(std::shared_ptr<MetricsRegistry> metrics_registry) override {
+        events_.push_back(metrics_registry ? "server_ready" : "server_ready_null");
+    }
+    void OnServerShutdown() override { events_.push_back("server_shutdown"); }
 
 private:
     std::vector<std::string> &events_;
@@ -83,7 +87,18 @@ void RunFailure(Failure failure) {
             close(reservation);
         }
     }
-    const std::vector<std::string> expected{"start", "context", "stop", "destroy"};
+    // Hook ordering per failure mode: OnServerReady follows a successful
+    // Server::Init; OnServerShutdown runs whenever a Server object exists,
+    // before extension Stop. Start failures never create the Server.
+    std::vector<std::string> expected{"start", "context"};
+    if (failure == Failure::SERVER_START || failure == Failure::TERMINATE_DURING_START) {
+        expected.push_back("server_ready");
+    }
+    if (failure != Failure::START && failure != Failure::EXCEPTION) {
+        expected.push_back("server_shutdown");
+    }
+    expected.push_back("stop");
+    expected.push_back("destroy");
     const int expected_result = failure == Failure::TERMINATE_DURING_START ? 0 : -1;
     _exit(result == expected_result && events == expected ? 0 : 1);
 }

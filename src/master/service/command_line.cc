@@ -142,12 +142,19 @@ int CommandLine::Run(int argc, const char *argv[]) {
             server_.reset(new Server);
             if (!server_->Init(config)) {
                 fprintf(stderr, "Server init failed.\n");
-            } else if (!server_->Start()) {
-                fprintf(stderr, "Server start failed.\n");
             } else {
-                WaitForTerminationSignal();
-                KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
-                result = 0;
+                // Server::Init has built the metrics_registry; inject it into
+                // process-scoped extensions (metrics bridge) before Start.
+                if (extension_) {
+                    extension_->OnServerReady(server_->GetMetricsRegistry());
+                }
+                if (!server_->Start()) {
+                    fprintf(stderr, "Server start failed.\n");
+                } else {
+                    WaitForTerminationSignal();
+                    KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
+                    result = 0;
+                }
             }
         }
     } catch (...) {
@@ -158,6 +165,11 @@ int CommandLine::Run(int argc, const char *argv[]) {
     if (server_) {
         server_->Stop();
         server_->Wait();
+        // The Server is about to be destroyed: let extensions release registry
+        // references and stop writing before the registry goes away.
+        if (extension_) {
+            extension_->OnServerShutdown();
+        }
         server_.reset();
     }
     if (extension_) {
