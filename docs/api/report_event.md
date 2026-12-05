@@ -699,7 +699,7 @@ HTTP 接口为 `POST /api/getHostCacheState`：
 - SWA 返回最大的 `k`：Full 在 `[1,k]` 完整，W 在 `[max(1,k-w+1),k]` 完整；不足一整个窗口的起始前缀也可以命中。W 的缺口不终止后续窗口搜索；
 - Eagle 先将 Full 前缀上限减一，再寻找 Mamba 状态或 SWA 窗口，不能对最终结果直接减一；
 - local 按逻辑 engine 身份汇总，独立 rank 不合并；共享 V6D 沿 reporter 映射贡献给对应 rank；
-- `local` 包含同一 host 的 subscriber 与 Vineyard 上报；
+- `local` 仅统计同一 host 的 EventReport 上报（subscriber 和 Vineyard）；
 - 非混合注意力对 full local-miss 使用 Prefix 选择远端 Vineyard；混合注意力先对
   FullAttention group 使用 Prefix，再对 Full 可恢复范围内的 Mamba/SWA local-miss spec 使用 Coverage；
 - `top_k_host_count`（默认 0，不能为负）控制按 local 降序选出的逻辑 engine 数，同分按 host 升序；local 为 0 的候选也可入选并计算联合命中；
