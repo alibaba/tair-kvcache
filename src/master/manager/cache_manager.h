@@ -308,7 +308,8 @@ private:
     static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
                                                 const proto::meta::ReportEventRequest &request,
                                                 proto::meta::Status &response_status,
-                                                DataStorageType &requested_type);
+                                                DataStorageType &requested_type,
+                                                EventReportClientTag &client_tag);
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,

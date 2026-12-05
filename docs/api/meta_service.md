@@ -178,6 +178,12 @@ curl -g -vvv -X POST http://localhost:6382/api/removeCache \
 完整的调用方接口契约、错误处理、查询可见性和自动化测试矩阵见
 [ReportEvent 与查询接口行为说明](report_event.md)。
 
+An L2 reporter can send a lowercase UUID v4 in `client_id` (HTTP also accepts
+`clientId`). Keep the ID for the reporter process lifetime. A valid REGISTER
+with a new ID switches the active process for that reporter. Events from a
+superseded process are acknowledged and ignored. See the [ReportEvent API
+contract](report_event.md) for admission and rollback behavior.
+
 `reportEvent` is the cache-subscriber ingestion API. Subscribers use ordered
 incremental events for steady-state traffic and may use a complete snapshot to
 repair the baseline:

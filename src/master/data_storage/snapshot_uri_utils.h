@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,6 +44,21 @@ struct CanonicalSnapshotUriAppendInfo {
     size_t insertion_offset = 0;
     std::uint64_t size = 0;
     bool has_query = false;
+    size_t client_tag_offset = std::string_view::npos;
+};
+
+// Lossless base64url representation of a reporter's UUID. An empty tag
+// represents a reporter in legacy mode.
+struct EventReportClientTag {
+    static constexpr size_t kLength = 22;
+    std::array<char, kLength> text{};
+
+    bool empty() const noexcept { return text.front() == '\0'; }
+    std::string_view View() const noexcept {
+        return empty() ? std::string_view{} : std::string_view(text.data(), text.size());
+    }
+    bool operator==(const EventReportClientTag &other) const noexcept { return text == other.text; }
+    bool operator!=(const EventReportClientTag &other) const noexcept { return !(*this == other); }
 };
 
 class SnapshotUriUtils {
@@ -51,6 +67,47 @@ public:
     inline static constexpr size_t kSnapshotVersionHexLength = 8;
     inline static constexpr const char *kLegacySnapshotVersionParam = "s_version";
     inline static constexpr size_t kLegacySnapshotVersionHexLength = 32;
+    inline static constexpr const char *kClientTagParam = "c";
+
+    static bool EncodeClientId(std::string_view id, EventReportClientTag &out) noexcept {
+        out = {};
+        if (id.size() != 36 || id[14] != '4' || std::string_view("89ab").find(id[19]) == std::string_view::npos) {
+            return false;
+        }
+
+        std::array<uint8_t, 16> bytes{};
+        size_t nibble = 0;
+        for (size_t i = 0; i < id.size(); ++i) {
+            const char ch = id[i];
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (ch != '-') {
+                    return false;
+                }
+                continue;
+            }
+            uint8_t value;
+            if (ch >= '0' && ch <= '9') {
+                value = ch - '0';
+            } else if (ch >= 'a' && ch <= 'f') {
+                value = ch - 'a' + 10;
+            } else {
+                return false;
+            }
+            bytes[nibble / 2] |= (nibble % 2 == 0) ? (value << 4) : value;
+            ++nibble;
+        }
+
+        size_t encoded = 0;
+        for (size_t i = 0; i + 2 < bytes.size(); i += 3) {
+            out.text[encoded++] = kBase64Url[bytes[i] >> 2];
+            out.text[encoded++] = kBase64Url[((bytes[i] & 3) << 4) | (bytes[i + 1] >> 4)];
+            out.text[encoded++] = kBase64Url[((bytes[i + 1] & 15) << 2) | (bytes[i + 2] >> 6)];
+            out.text[encoded++] = kBase64Url[bytes[i + 2] & 63];
+        }
+        out.text[encoded++] = kBase64Url[bytes.back() >> 2];
+        out.text[encoded] = kBase64Url[(bytes.back() & 3) << 4];
+        return true;
+    }
 
     static bool IsValidLocationIdComponent(const std::string &value) {
         return !value.empty() && value.find('#') == std::string::npos;
@@ -97,8 +154,12 @@ public:
     // The returned view borrows uri_text and must not outlive it.
     static bool InspectSnapshotUriForVisibility(std::string_view uri_text,
                                                 std::string_view &out_version,
-                                                bool uri_structure_prevalidated = false) noexcept {
+                                                bool uri_structure_prevalidated = false,
+                                                std::string_view *out_client_tag = nullptr) noexcept {
         out_version = {};
+        if (out_client_tag) {
+            *out_client_tag = {};
+        }
 
         // Match the observable validity conditions used by StandardUri
         // without rebuilding its strings and parameter map. In addition to a
@@ -163,6 +224,17 @@ public:
                     return false;
                 }
                 found_version = true;
+            } else if (out_client_tag && key == kClientTagParam) {
+                if (!out_client_tag->empty() || equals == std::string_view::npos || equals >= end) {
+                    return false;
+                }
+                const auto tag = uri_text.substr(equals + 1, end - equals - 1);
+                if (tag.size() != EventReportClientTag::kLength ||
+                    tag.find_first_not_of(kBase64Url) != std::string_view::npos ||
+                    std::string_view("AQgw").find(tag.back()) == std::string_view::npos) {
+                    return false;
+                }
+                *out_client_tag = tag;
             }
             if (end == uri_text.size()) {
                 break;
@@ -174,6 +246,24 @@ public:
         return true;
     }
 
+    static bool HasClientTag(std::string_view uri,
+                             const EventReportClientTag &tag,
+                             bool uri_structure_prevalidated = false) noexcept {
+        std::string_view version;
+        std::string_view client_tag;
+        return InspectSnapshotUriForVisibility(uri, version, uri_structure_prevalidated, &client_tag) &&
+               client_tag == tag.View();
+    }
+
+    template <typename Range, typename UriOf>
+    static bool IsOldClientLocation(const Range &specs, const EventReportClientTag &active, UriOf uri_of) noexcept {
+        return !specs.empty() && std::all_of(specs.begin(), specs.end(), [&](const auto &spec) {
+            std::string_view version;
+            std::string_view tag;
+            return InspectSnapshotUriForVisibility(uri_of(spec), version, false, &tag) && tag != active.View();
+        });
+    }
+
     static bool HasEventReportInternalUriMetadata(const DataStorageUri &uri) {
         return uri.HasParam(kSnapshotVersionParam) || uri.HasParam(kLegacySnapshotVersionParam);
     }
@@ -183,8 +273,10 @@ public:
     // positive canonical port, explicit `key=value` query entries, and unique
     // keys in strict lexical order. Noncanonical-but-valid input returns false
     // so callers can use the full StandardUri fallback without changing wire
-    // compatibility. The returned offset inserts s_v in sorted order.
-    static bool ParseCanonicalUriForSnapshotAppend(std::string_view uri, CanonicalSnapshotUriAppendInfo &out) noexcept {
+    // compatibility. The offsets insert s_v and, when requested, c in sorted order.
+    static bool ParseCanonicalUriForSnapshotAppend(std::string_view uri,
+                                                   CanonicalSnapshotUriAppendInfo &out,
+                                                   bool add_client_tag = false) noexcept {
         out = {};
         const size_t protocol_end = uri.find("://");
         if (protocol_end == std::string_view::npos || protocol_end == 0) {
@@ -220,6 +312,7 @@ public:
         }
 
         out.insertion_offset = uri.size();
+        out.client_tag_offset = add_client_tag ? uri.size() : std::string_view::npos;
         if (query_start == std::string_view::npos) {
             return true;
         }
@@ -242,11 +335,14 @@ public:
             const std::string_view key = uri.substr(param_start, equals - param_start);
             const std::string_view value = uri.substr(equals + 1, param_end - equals - 1);
             if ((has_previous_key && !(previous_key < key)) || key == kSnapshotVersionParam ||
-                key == kLegacySnapshotVersionParam) {
+                key == kLegacySnapshotVersionParam || (add_client_tag && key == kClientTagParam)) {
                 return false;
             }
             if (out.insertion_offset == uri.size() && std::string_view(kSnapshotVersionParam) < key) {
                 out.insertion_offset = param_start;
+            }
+            if (add_client_tag && out.client_tag_offset == uri.size() && std::string_view(kClientTagParam) < key) {
+                out.client_tag_offset = param_start;
             }
             if (key == "size") {
                 std::uint64_t parsed_size = 0;
@@ -285,10 +381,37 @@ public:
     static bool AddPrevalidatedSnapshotVersionToCanonicalUri(std::string_view uri,
                                                              const CanonicalSnapshotUriAppendInfo &info,
                                                              const std::string &version,
-                                                             std::string &out_uri) {
+                                                             std::string &out_uri,
+                                                             const EventReportClientTag &tag = {}) {
         out_uri.clear();
         if (info.insertion_offset > uri.size()) {
             return false;
+        }
+        if (!tag.empty()) {
+            const size_t client_offset = info.client_tag_offset;
+            const size_t snapshot_offset = info.insertion_offset;
+            if (client_offset > snapshot_offset) {
+                return false;
+            }
+            const auto tag_text = tag.View();
+            out_uri.reserve(uri.size() + 3 + tag_text.size() + 5 + version.size());
+            out_uri.append(uri.substr(0, client_offset));
+            if (client_offset == uri.size()) {
+                out_uri.push_back(info.has_query ? '&' : '?');
+            }
+            out_uri.append(kClientTagParam).push_back('=');
+            out_uri.append(tag_text).push_back('&');
+            out_uri.append(uri.substr(client_offset, snapshot_offset - client_offset));
+            if (client_offset < snapshot_offset && snapshot_offset == uri.size()) {
+                out_uri.push_back('&');
+            }
+            out_uri.append(kSnapshotVersionParam).push_back('=');
+            out_uri.append(version);
+            if (snapshot_offset < uri.size()) {
+                out_uri.push_back('&');
+                out_uri.append(uri.substr(snapshot_offset));
+            }
+            return true;
         }
         out_uri.reserve(uri.size() + std::char_traits<char>::length(kSnapshotVersionParam) + version.size() + 2);
         if (info.insertion_offset == uri.size()) {
@@ -423,6 +546,9 @@ public:
     }
 
 private:
+    inline static constexpr std::string_view kBase64Url =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
     static bool IsValidHexVersion(std::string_view version, size_t length) noexcept {
         if (version.size() != length) {
             return false;

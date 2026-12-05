@@ -274,9 +274,52 @@ void EventReportBackend::SetCleanupCallback(CleanupCallback cb) {
     cleanup_cb_set_.store(cleanup_callback_ != nullptr, std::memory_order_release);
 }
 
+ErrorCode EventReportBackend::CheckClientReportLocked(const LifecycleFence *fence,
+                                                      ClientEvent event,
+                                                      ClientReportContext *client) {
+    if (!client) {
+        return EC_OK;
+    }
+    client->skip_reason = nullptr;
+    client->replaced_identity = false;
+    if (!fence || !fence->client_identity_established) {
+        if (event == ClientEvent::kHostDown && !client->tag.empty()) {
+            client->skip_reason = "unknown_host_down";
+        }
+    } else if (fence->client_tag != client->tag) {
+        const auto &retired = fence->retired_client_tags;
+        if (!client->tag.empty() && std::find(retired.begin(), retired.end(), client->tag) != retired.end()) {
+            client->skip_reason = ClientReportContext::kSupersededClientId;
+        } else if (event == ClientEvent::kRegister) {
+            client->replaced_identity = true;
+        } else if (client->tag.empty()) {
+            client->skip_reason = "missing_client_id";
+        } else if (event == ClientEvent::kHostDown) {
+            client->skip_reason = "unknown_host_down";
+        } else {
+            return EC_NODE_NOT_REGISTERED;
+        }
+    }
+    return EC_OK;
+}
+
+ErrorCode EventReportBackend::CheckClientReport(const ReporterSnapshotKey &reporter_key,
+                                                ClientReportContext *client) const {
+    if (!client) {
+        return EC_OK;
+    }
+    const auto fence = FindLifecycleFence(reporter_key);
+    if (!fence) {
+        return CheckClientReportLocked(nullptr, ClientEvent::kReport, client);
+    }
+    std::lock_guard<std::mutex> lock(fence->state_mutex);
+    return CheckClientReportLocked(fence.get(), ClientEvent::kReport, client);
+}
+
 ErrorCode EventReportBackend::RegisterNode(const std::string &instance_id,
                                            const std::string &host_ip_port,
-                                           const std::vector<std::string> &mediums) {
+                                           const std::vector<std::string> &mediums,
+                                           ClientReportContext *client) {
     if (instance_id.empty() || !SnapshotUriUtils::IsValidLocationIdComponent(host_ip_port) ||
         std::any_of(mediums.begin(), mediums.end(), [](const std::string &medium) {
             return !SnapshotUriUtils::IsValidLocationIdComponent(medium);
@@ -294,15 +337,39 @@ ErrorCode EventReportBackend::RegisterNode(const std::string &instance_id,
     }
     std::unique_lock<std::shared_mutex> lock(nodes_mutex_);
     std::lock_guard<std::mutex> state_lock(lifecycle_fence->state_mutex);
+    const ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kRegister, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
+    }
     auto &host_map = instance_nodes_[instance_id];
     auto it = host_map.find(host_ip_port);
+    const bool replaced_identity = client && client->replaced_identity;
+    if (replaced_identity) {
+        if (!lifecycle_fence->client_tag.empty()) {
+            lifecycle_fence->retired_client_tags.push_back(lifecycle_fence->client_tag);
+        }
+        ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.committed);
+        ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.in_flight);
+        lifecycle_fence->snapshot_state = {};
+        lifecycle_fence->snapshot_state_cv.notify_all();
+    }
+    lifecycle_fence->client_identity_established = true;
+    if (client) {
+        lifecycle_fence->client_tag = client->tag;
+    }
     ++node_generation_[instance_id][host_ip_port];
     lifecycle_fence->generation = node_generation_[instance_id][host_ip_port];
+    if (client) {
+        client->generation = lifecycle_fence->generation;
+    }
     lifecycle_fence->registered = true;
     int64_t now_ms = NowMillis();
     if (it != host_map.end()) {
         auto &info = *it->second;
         info.lifecycle_fence = lifecycle_fence;
+        if (replaced_identity) {
+            info.mediums.clear();
+        }
         for (const auto &m : mediums) {
             if (std::find(info.mediums.begin(), info.mediums.end(), m) == info.mediums.end()) {
                 info.mediums.push_back(m);
@@ -344,7 +411,8 @@ ErrorCode EventReportBackend::RegisterNode(const std::string &instance_id,
 
 ErrorCode EventReportBackend::EnsureNodeRegistered(const std::string &instance_id,
                                                    const std::string &host_ip_port,
-                                                   const std::vector<std::string> &mediums) {
+                                                   const std::vector<std::string> &mediums,
+                                                   ClientReportContext *client) {
     if (instance_id.empty() || !SnapshotUriUtils::IsValidLocationIdComponent(host_ip_port) ||
         std::any_of(mediums.begin(), mediums.end(), [](const std::string &medium) {
             return !SnapshotUriUtils::IsValidLocationIdComponent(medium);
@@ -374,6 +442,11 @@ ErrorCode EventReportBackend::EnsureNodeRegistered(const std::string &instance_i
         if (instance_it != instance_nodes_.end()) {
             auto node_it = instance_it->second.find(host_ip_port);
             if (node_it != instance_it->second.end() && node_it->second) {
+                const ErrorCode ec =
+                    CheckClientReportLocked(node_it->second->lifecycle_fence.get(), ClientEvent::kReport, client);
+                if (ec != EC_OK || (client && client->skip_reason)) {
+                    return ec;
+                }
                 const auto &known_mediums = node_it->second->mediums;
                 const bool all_known =
                     std::all_of(mediums.begin(), mediums.end(), [&known_mediums](const auto &medium) {
@@ -399,6 +472,11 @@ ErrorCode EventReportBackend::EnsureNodeRegistered(const std::string &instance_i
         if (instance_it != instance_nodes_.end()) {
             auto node_it = instance_it->second.find(host_ip_port);
             if (node_it != instance_it->second.end() && node_it->second) {
+                const ErrorCode ec =
+                    CheckClientReportLocked(node_it->second->lifecycle_fence.get(), ClientEvent::kReport, client);
+                if (ec != EC_OK || (client && client->skip_reason)) {
+                    return ec;
+                }
                 merge_mediums(*node_it->second);
                 return EC_OK;
             }
@@ -413,6 +491,10 @@ ErrorCode EventReportBackend::EnsureNodeRegistered(const std::string &instance_i
     }
     std::unique_lock<std::shared_mutex> lock(nodes_mutex_);
     std::lock_guard<std::mutex> state_lock(lifecycle_fence->state_mutex);
+    const ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
+    }
     auto &host_map = instance_nodes_[instance_id];
     if (auto it = host_map.find(host_ip_port); it != host_map.end()) {
         // Another request may have created the node between the fast-path
@@ -431,6 +513,10 @@ ErrorCode EventReportBackend::EnsureNodeRegistered(const std::string &instance_i
     const uint64_t generation = ++node_generation_[instance_id][host_ip_port];
     lifecycle_fence->generation = generation;
     lifecycle_fence->registered = true;
+    lifecycle_fence->client_identity_established = true;
+    if (client) {
+        lifecycle_fence->client_tag = client->tag;
+    }
     auto info = std::make_unique<NodeInfo>();
     info->lifecycle_fence = lifecycle_fence;
     info->last_heartbeat_ms.store(NowMillis(), std::memory_order_relaxed);
@@ -464,14 +550,23 @@ ErrorCode EventReportBackend::UnregisterNode(const std::string &instance_id, con
 
 ErrorCode EventReportBackend::UnregisterNodeForHostDown(const std::string &instance_id,
                                                         const std::string &host_ip_port,
-                                                        uint64_t &out_generation) {
+                                                        uint64_t &out_generation,
+                                                        ClientReportContext *client) {
     const ReporterSnapshotKey reporter_key{instance_id, host_ip_port};
-    const auto lifecycle_fence = GetOrCreateLifecycleFence(reporter_key);
+    const auto lifecycle_fence =
+        client && !client->tag.empty() ? FindLifecycleFence(reporter_key) : GetOrCreateLifecycleFence(reporter_key);
+    if (!lifecycle_fence) {
+        return CheckClientReportLocked(nullptr, ClientEvent::kHostDown, client);
+    }
     std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_fence->mutex);
     if (!AcceptingReports()) {
         return EC_INSTANCE_NOT_EXIST;
     }
     std::unique_lock<std::shared_mutex> lock(nodes_mutex_);
+    const ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kHostDown, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
+    }
     out_generation = node_generation_[instance_id][host_ip_port];
     const auto instance_it = instance_nodes_.find(instance_id);
     if (instance_it == instance_nodes_.end() || instance_it->second.find(host_ip_port) == instance_it->second.end()) {
@@ -561,7 +656,8 @@ ErrorCode EventReportBackend::UnregisterNodeLocked(const std::string &instance_i
 
 ErrorCode EventReportBackend::OnHeartbeat(const std::string &instance_id,
                                           const std::string &host_ip_port,
-                                          const std::map<std::string, std::string> &system_status) {
+                                          const std::map<std::string, std::string> &system_status,
+                                          ClientReportContext *client) {
     if (instance_id.empty() || !SnapshotUriUtils::IsValidLocationIdComponent(host_ip_port)) {
         return EC_BADARGS;
     }
@@ -577,7 +673,14 @@ ErrorCode EventReportBackend::OnHeartbeat(const std::string &instance_id,
             return EC_INSTANCE_NOT_EXIST;
         }
         std::unique_lock<std::shared_mutex> nodes_lock(nodes_mutex_);
+        const ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+        if (client_ec != EC_OK || (client && client->skip_reason)) {
+            return client_ec;
+        }
         if (TryPublishSteadyHeartbeatLocked(reporter_key, *lifecycle_fence, system_status, nodes_lock)) {
+            if (client) {
+                client->generation = lifecycle_fence->generation;
+            }
             return EC_OK;
         }
     }
@@ -591,6 +694,10 @@ ErrorCode EventReportBackend::OnHeartbeat(const std::string &instance_id,
     }
     std::unique_lock<std::shared_mutex> nodes_lock(nodes_mutex_);
     std::unique_lock<std::mutex> state_lock(lifecycle_fence->state_mutex);
+    const ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
+    }
     auto &host_map = instance_nodes_[instance_id];
     auto it = host_map.find(host_ip_port);
     if (it == host_map.end()) {
@@ -605,6 +712,10 @@ ErrorCode EventReportBackend::OnHeartbeat(const std::string &instance_id,
         const uint64_t generation = ++node_generation_[instance_id][host_ip_port];
         lifecycle_fence->generation = generation;
         lifecycle_fence->registered = true;
+        lifecycle_fence->client_identity_established = true;
+        if (client) {
+            lifecycle_fence->client_tag = client->tag;
+        }
         auto new_info = std::make_unique<NodeInfo>();
         new_info->lifecycle_fence = lifecycle_fence;
         new_info->last_heartbeat_ms.store(NowMillis(), std::memory_order_relaxed);
@@ -640,6 +751,9 @@ ErrorCode EventReportBackend::OnHeartbeat(const std::string &instance_id,
     }
     lifecycle_fence->generation = node_generation_[instance_id][host_ip_port];
     lifecycle_fence->registered = true;
+    if (client) {
+        client->generation = lifecycle_fence->generation;
+    }
     state_lock.unlock();
     PublishHeartbeatStatus(info, system_status, nodes_lock);
     return EC_OK;
@@ -1009,7 +1123,8 @@ std::string EventReportBackend::HostSuffix(const std::string &host_ip_port) cons
 ErrorCode EventReportBackend::BeginDeltaMutation(const ReporterSnapshotKey &reporter_key,
                                                  std::string &out_committed_version,
                                                  uint64_t *out_lifecycle_generation,
-                                                 bool *out_created_generation) {
+                                                 bool *out_created_generation,
+                                                 ClientReportContext *client) {
     out_committed_version.clear();
     if (out_lifecycle_generation) {
         *out_lifecycle_generation = 0;
@@ -1028,11 +1143,16 @@ ErrorCode EventReportBackend::BeginDeltaMutation(const ReporterSnapshotKey &repo
         return EC_SNAPSHOT_REQUIRED;
     }
     std::unique_lock<std::mutex> lock(lifecycle_fence->state_mutex);
+    ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
+    }
     const int64_t snapshot_wait_timeout_ms = snapshot_delta_drain_timeout_ms_;
     const bool snapshot_finished =
         lifecycle_fence->snapshot_state_cv.wait_for(lock, std::chrono::milliseconds(snapshot_wait_timeout_ms), [&] {
             return !AcceptingReports() || !lifecycle_fence->registered ||
-                   lifecycle_fence->snapshot_state.in_flight.empty();
+                   lifecycle_fence->snapshot_state.in_flight.empty() ||
+                   (client && client->tag != lifecycle_fence->client_tag);
         });
     if (!snapshot_finished) {
         return EC_SNAPSHOT_IN_PROGRESS;
@@ -1041,6 +1161,10 @@ ErrorCode EventReportBackend::BeginDeltaMutation(const ReporterSnapshotKey &repo
     // reporter-local predicate before creating or incrementing mutation state.
     if (!AcceptingReports()) {
         return EC_INSTANCE_NOT_EXIST;
+    }
+    client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
     }
     if (!lifecycle_fence->registered) {
         return EC_SNAPSHOT_REQUIRED;
@@ -1112,7 +1236,8 @@ void EventReportBackend::EndDeltaMutation(const ReporterSnapshotKey &reporter_ke
 ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_key,
                                             std::string &out_candidate_version,
                                             uint64_t &out_retry_after_ms,
-                                            uint64_t *out_lifecycle_generation) {
+                                            uint64_t *out_lifecycle_generation,
+                                            ClientReportContext *client) {
     out_candidate_version.clear();
     out_retry_after_ms = 0;
     if (reporter_key.instance_id.empty() || reporter_key.host_ip_port.empty()) {
@@ -1127,6 +1252,10 @@ ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_
     std::unique_lock<std::mutex> lock(lifecycle_fence->state_mutex);
     if (!AcceptingReports()) {
         return EC_INSTANCE_NOT_EXIST;
+    }
+    ErrorCode client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+    if (client_ec != EC_OK || (client && client->skip_reason)) {
+        return client_ec;
     }
     if (!lifecycle_fence->registered) {
         return EC_SNAPSHOT_REQUIRED;
@@ -1194,6 +1323,10 @@ ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_
     }
     if (!lifecycle_fence->registered || state.in_flight != out_candidate_version) {
         out_candidate_version.clear();
+        client_ec = CheckClientReportLocked(lifecycle_fence.get(), ClientEvent::kReport, client);
+        if (client_ec != EC_OK || (client && client->skip_reason)) {
+            return client_ec;
+        }
         return EC_SNAPSHOT_REQUIRED;
     }
     if (out_lifecycle_generation) {
@@ -1268,6 +1401,25 @@ ErrorCode EventReportBackend::AcquireLifecycleCleanupLease(const ReporterSnapsho
     // from deleting metadata that still belongs to an active reporter, while
     // the generation check fences a concurrent re-registration.
     if (!AcceptingReports() || lifecycle_fence->registered || lifecycle_fence->generation != expected_generation) {
+        return EC_MISMATCH;
+    }
+    out_lease = std::move(lease);
+    return EC_OK;
+}
+
+ErrorCode EventReportBackend::AcquireClientCleanupLease(const ReporterSnapshotKey &reporter_key,
+                                                        uint64_t expected_generation,
+                                                        const EventReportClientTag &expected_client_tag,
+                                                        LifecycleMutationLease &out_lease) const {
+    out_lease.reset();
+    const auto fence = FindLifecycleFence(reporter_key);
+    if (!fence || expected_client_tag.empty()) {
+        return EC_MISMATCH;
+    }
+    // Legacy cleanup acquires this lease before locking the metadata shard.
+    auto lease = std::make_shared<std::shared_lock<std::shared_mutex>>(fence->mutex);
+    if (!AcceptingReports() || !fence->registered || fence->generation != expected_generation ||
+        fence->client_tag != expected_client_tag) {
         return EC_MISMATCH;
     }
     out_lease = std::move(lease);
@@ -1383,6 +1535,17 @@ EventReportBackend::ProbeLocationsForMaintenance(const std::vector<MaintenanceLo
 
             const auto &lifecycle_fence = *node->lifecycle_fence;
             std::lock_guard<std::mutex> state_lock(lifecycle_fence.state_mutex);
+            const auto &tag = lifecycle_fence.client_tag;
+            if (lifecycle_fence.registered && !tag.empty() &&
+                SnapshotUriUtils::IsOldClientLocation(
+                    probe.storage_uris, tag, [](const std::string &uri) { return std::string_view(uri); })) {
+                result.decision = MaintenanceCleanupDecision::kDeleteMetadata;
+                result.token.reason = MaintenanceCleanupReason::kStaleClientId;
+                result.token.reporter_key = std::move(reporter_key);
+                result.token.lifecycle_generation = lifecycle_fence.generation;
+                result.token.client_tag = tag;
+                continue;
+            }
             const auto &state = lifecycle_fence.snapshot_state;
             if (state.committed.empty() || !state.strict_query_visibility) {
                 // Before the first successful complete snapshot, after a
@@ -1493,7 +1656,8 @@ EventReportBackend::AcquireMaintenanceCleanupLease(const MaintenanceCleanupToken
         return CleanupLeaseAcquireResult::kBusy;
     }
     switch (token.reason) {
-    case MaintenanceCleanupReason::kStaleSnapshot: {
+    case MaintenanceCleanupReason::kStaleSnapshot:
+    case MaintenanceCleanupReason::kStaleClientId: {
         const auto lifecycle_fence = FindLifecycleFence(token.reporter_key);
         if (!lifecycle_fence) {
             return CleanupLeaseAcquireResult::kStale;
@@ -1507,8 +1671,11 @@ EventReportBackend::AcquireMaintenanceCleanupLease(const MaintenanceCleanupToken
         }
         std::lock_guard<std::mutex> state_lock(lifecycle_fence->state_mutex);
         const auto &state = lifecycle_fence->snapshot_state;
-        if (!state.strict_query_visibility || state.committed != token.committed_version ||
-            state.attempt_epoch != token.snapshot_attempt_epoch) {
+        const bool valid = token.reason == MaintenanceCleanupReason::kStaleClientId
+                               ? !token.client_tag.empty() && lifecycle_fence->client_tag == token.client_tag
+                               : state.strict_query_visibility && state.committed == token.committed_version &&
+                                     state.attempt_epoch == token.snapshot_attempt_epoch;
+        if (!valid) {
             return CleanupLeaseAcquireResult::kStale;
         }
         out_lease = std::move(lease);
@@ -1588,13 +1755,22 @@ void EventReportBackend::AbortSnapshotVersion(const ReporterSnapshotKey &reporte
     }
 }
 
-std::string EventReportBackend::GetSnapshotVersion(const ReporterSnapshotKey &reporter_key) const {
+std::string EventReportBackend::GetSnapshotVersion(const ReporterSnapshotKey &reporter_key,
+                                                   const EventReportClientTag *expected_client_tag,
+                                                   bool *client_matches) const {
     const auto lifecycle_fence = FindLifecycleFence(reporter_key);
     if (!lifecycle_fence) {
+        if (client_matches) {
+            *client_matches = !expected_client_tag || expected_client_tag->empty();
+        }
         return {};
     }
     std::unique_lock<std::mutex> lock(lifecycle_fence->state_mutex);
-    return lifecycle_fence->snapshot_state.committed;
+    const bool matches = !expected_client_tag || *expected_client_tag == lifecycle_fence->client_tag;
+    if (client_matches) {
+        *client_matches = matches;
+    }
+    return matches ? lifecycle_fence->snapshot_state.committed : std::string{};
 }
 
 void EventReportBackend::GetSnapshotVersionTokens(const ReporterSnapshotKey &reporter_key,
@@ -1613,7 +1789,8 @@ void EventReportBackend::GetSnapshotVersionTokens(const ReporterSnapshotKey &rep
 
 bool EventReportBackend::GetQueryVisibilityState(const ReporterSnapshotKey &reporter_key,
                                                  bool &out_strict,
-                                                 std::string &out_committed) const {
+                                                 std::string &out_committed,
+                                                 EventReportClientTag *out_client_tag) const {
     out_strict = false;
     out_committed.clear();
     if (!AcceptingReports()) {
@@ -1633,6 +1810,9 @@ bool EventReportBackend::GetQueryVisibilityState(const ReporterSnapshotKey &repo
     std::lock_guard<std::mutex> state_lock(lifecycle_fence.state_mutex);
     out_strict = lifecycle_fence.snapshot_state.strict_query_visibility;
     out_committed = lifecycle_fence.snapshot_state.committed;
+    if (out_client_tag) {
+        *out_client_tag = lifecycle_fence.client_tag;
+    }
     return true;
 }
 
@@ -1658,6 +1838,7 @@ void EventReportBackend::GetQueryVisibilitySnapshot(const std::string &instance_
             std::lock_guard<std::mutex> state_lock(lifecycle_fence.state_mutex);
             state.strict = lifecycle_fence.snapshot_state.strict_query_visibility;
             state.committed_version = lifecycle_fence.snapshot_state.committed;
+            state.client_tag = lifecycle_fence.client_tag;
         }
         out_snapshot.emplace(host_ip_port, std::move(state));
     }

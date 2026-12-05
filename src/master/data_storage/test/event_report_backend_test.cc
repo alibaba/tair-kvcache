@@ -2413,6 +2413,64 @@ TEST(EventReportBackendSnapshotTest, MightExistBatchPreservesOrderAcrossTokenAnd
               backend.MightExist({current_a_uri, old_a_uri, unknown_uri, current_b_uri, malformed_uri, current_a_uri}));
 }
 
+TEST_F(EventReportBackendTest, MaintenanceClientIdentityWorksInSoftModeAndFencesOldCandidates) {
+    using Decision = EventReportBackend::MaintenanceCleanupDecision;
+    using Reason = EventReportBackend::MaintenanceCleanupReason;
+    using LeaseResult = EventReportBackend::CleanupLeaseAcquireResult;
+    EventReportBackend backend(metrics_registry_);
+    ASSERT_EQ(EC_OK,
+              backend.Open(MakeConfig(5000, 10000, 1000, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2), "trace"));
+    const ReporterSnapshotKey reporter{"instance-a", "10.0.0.91:8080"};
+    EventReportBackend::ClientReportContext old_client;
+    EventReportBackend::ClientReportContext current_client;
+    ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000001", old_client.tag));
+    ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000002", current_client.tag));
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &old_client));
+    backend.SetSnapshotMinIntervalMsForTest(0);
+    std::string old_committed;
+    std::string old_in_flight;
+    uint64_t retry_after_ms = 0;
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, old_committed, retry_after_ms, nullptr, &old_client));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, old_committed));
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, old_in_flight, retry_after_ms, nullptr, &old_client));
+    ASSERT_EQ(2u, backend.snapshot_token_owners_.size());
+    backend.SetSnapshotMinIntervalMsForTest(60000);
+
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &current_client));
+    EXPECT_TRUE(current_client.replaced_identity);
+    EXPECT_TRUE(backend.GetSnapshotVersion(reporter).empty());
+    EXPECT_TRUE(backend.snapshot_token_owners_.empty());
+    std::string new_candidate;
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, new_candidate, retry_after_ms, nullptr, &current_client));
+    backend.AbortSnapshotVersion(reporter, new_candidate);
+
+    const std::string location_id = backend.BuildLocationId("mem", reporter.host_ip_port);
+    const std::string uri = "vineyard://physical-cache:9600/mem";
+    const std::string old_uri = uri + "?c=" + std::string(old_client.tag.View());
+    const std::string current_uri = uri + "?c=" + std::string(current_client.tag.View());
+    const auto results = backend.ProbeLocationsForMaintenance({
+        {reporter.instance_id, location_id, {old_uri, uri}},
+        {reporter.instance_id, location_id, {old_uri, current_uri}},
+        {reporter.instance_id, location_id, {old_uri, uri + "?c=invalid"}},
+    });
+    ASSERT_EQ(3u, results.size());
+    EXPECT_EQ(Decision::kDeleteMetadata, results[0].decision);
+    EXPECT_EQ(Reason::kStaleClientId, results[0].token.reason);
+    EXPECT_NE(Decision::kDeleteMetadata, results[1].decision);
+    EXPECT_NE(Decision::kDeleteMetadata, results[2].decision);
+
+    EventReportBackend::LifecycleMutationLease lease;
+    EXPECT_EQ(LeaseResult::kAcquired, backend.AcquireMaintenanceCleanupLease(results[0].token, lease));
+    lease.reset();
+    EventReportBackend::ClientReportContext next_client;
+    ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000003", next_client.tag));
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}, &next_client));
+    EXPECT_EQ(LeaseResult::kStale, backend.AcquireMaintenanceCleanupLease(results[0].token, lease));
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"disk"}, &old_client));
+    EXPECT_STREQ("superseded_client_id", old_client.skip_reason);
+    EXPECT_EQ(next_client.generation, backend.GetNodeGeneration(reporter.instance_id, reporter.host_ip_port));
+}
+
 TEST_F(EventReportBackendTest, MaintenanceProbeUsesCurrentSnapshotAndFailsClosedForMalformedMetadata) {
     EventReportBackend backend(metrics_registry_);
     ASSERT_EQ(EC_OK, backend.Open(MakeConfig(/*hb*/ 5000, /*grace*/ 10000, /*tick*/ 1000), "trace"));

@@ -47,6 +47,7 @@ constexpr const char *kOperationErrorMetricName = "cache_gc.operation_error_coun
 constexpr const char *kOrphanWritingReason = "orphan_writing";
 constexpr const char *kStorageMissingReason = "storage_missing";
 constexpr const char *kEventReportStaleSnapshotReason = "event_report_stale_snapshot";
+constexpr const char *kEventReportStaleClientIdReason = "event_report_stale_client_id";
 constexpr const char *kEventReportDownHostReason = "event_report_down_host";
 constexpr const char *kEventReportRecoveryAbsentHostReason = "event_report_recovery_absent_host";
 constexpr const char *kCandidateDroppedMetricName = "cache_gc.candidate_dropped_count";
@@ -63,6 +64,7 @@ enum class CandidateReason {
     kOrphanWriting,
     kStorageMissing,
     kEventReportStaleSnapshot,
+    kEventReportStaleClientId,
     kEventReportDownHost,
     kEventReportRecoveryAbsentHost,
 };
@@ -79,6 +81,8 @@ const char *CandidateReasonName(CandidateReason reason) {
         return kEventReportRecoveryAbsentHostReason;
     case CandidateReason::kEventReportStaleSnapshot:
         return kEventReportStaleSnapshotReason;
+    case CandidateReason::kEventReportStaleClientId:
+        return kEventReportStaleClientIdReason;
     }
     return "unknown";
 }
@@ -94,6 +98,7 @@ int CandidatePriority(CandidateReason reason) {
     case CandidateReason::kEventReportRecoveryAbsentHost:
         return 3;
     case CandidateReason::kEventReportStaleSnapshot:
+    case CandidateReason::kEventReportStaleClientId:
         return 4;
     }
     return 5;
@@ -101,13 +106,16 @@ int CandidatePriority(CandidateReason reason) {
 
 bool IsEventReportReason(CandidateReason reason) {
     return reason == CandidateReason::kEventReportStaleSnapshot || reason == CandidateReason::kEventReportDownHost ||
-           reason == CandidateReason::kEventReportRecoveryAbsentHost;
+           reason == CandidateReason::kEventReportRecoveryAbsentHost ||
+           reason == CandidateReason::kEventReportStaleClientId;
 }
 
 CandidateReason EventReportTokenReason(const EventReportBackend::MaintenanceCleanupToken &token) {
     switch (token.reason) {
     case EventReportBackend::MaintenanceCleanupReason::kStaleSnapshot:
         return CandidateReason::kEventReportStaleSnapshot;
+    case EventReportBackend::MaintenanceCleanupReason::kStaleClientId:
+        return CandidateReason::kEventReportStaleClientId;
     case EventReportBackend::MaintenanceCleanupReason::kDownHost:
         return CandidateReason::kEventReportDownHost;
     case EventReportBackend::MaintenanceCleanupReason::kRecoveryAbsentHost:
@@ -1142,17 +1150,10 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     }
                     RecordEventReportProbe("delete");
                     const auto &entry = event_report_probe_entries[probe_batch.probe_indexes[offset + i]];
-                    CandidateReason reason = CandidateReason::kEventReportStaleSnapshot;
-                    if (probe_result.token.reason == EventReportBackend::MaintenanceCleanupReason::kDownHost) {
-                        reason = CandidateReason::kEventReportDownHost;
-                    } else if (probe_result.token.reason ==
-                               EventReportBackend::MaintenanceCleanupReason::kRecoveryAbsentHost) {
-                        reason = CandidateReason::kEventReportRecoveryAbsentHost;
-                    }
                     candidates.emplace(entry.key,
                                        DeleteCandidate{
                                            .expected_location_value = entry.location->ToJsonString(),
-                                           .reason = reason,
+                                           .reason = EventReportTokenReason(probe_result.token),
                                            .event_report_backend = probe_batch.backend,
                                            .event_report_backend_unique_name = probe_batch.backend_unique_name,
                                            .event_report_cleanup_token = probe_result.token,

@@ -30,6 +30,15 @@ public:
         bool strict = false;
         std::string committed_version;
         std::vector<std::string> mediums;
+        EventReportClientTag client_tag;
+    };
+    struct ClientReportContext {
+        static constexpr const char *kSupersededClientId = "superseded_client_id";
+
+        EventReportClientTag tag;
+        uint64_t generation = 0;
+        bool replaced_identity = false;
+        const char *skip_reason = nullptr;
     };
     // Transparent ordering lets GetHostCacheState probe the request snapshot
     // with a string_view borrowed from CacheLocation::id without allocating a
@@ -74,24 +83,29 @@ public:
 
     ErrorCode RegisterNode(const std::string &instance_id,
                            const std::string &host_ip_port,
-                           const std::vector<std::string> &mediums);
+                           const std::vector<std::string> &mediums,
+                           ClientReportContext *client = nullptr);
     // Rebuilds a missing process-local reporter entry on the first valid
     // report from a fresh caller or after KVCM restart. Unlike an explicit
     // REGISTER, the fast path does not refresh liveness, revive an unavailable
     // reporter, or clear a same-process unregister tombstone.
     ErrorCode EnsureNodeRegistered(const std::string &instance_id,
                                    const std::string &host_ip_port,
-                                   const std::vector<std::string> &mediums);
+                                   const std::vector<std::string> &mediums,
+                                   ClientReportContext *client = nullptr);
     ErrorCode UnregisterNode(const std::string &instance_id, const std::string &host_ip_port);
     ErrorCode UnregisterNodeForHostDown(const std::string &instance_id,
                                         const std::string &host_ip_port,
-                                        uint64_t &out_generation);
+                                        uint64_t &out_generation,
+                                        ClientReportContext *client = nullptr);
     ErrorCode UnregisterNodeIfGeneration(const std::string &instance_id,
                                          const std::string &host_ip_port,
                                          uint64_t expected_generation);
     ErrorCode OnHeartbeat(const std::string &instance_id,
                           const std::string &host_ip_port,
-                          const std::map<std::string, std::string> &system_status);
+                          const std::map<std::string, std::string> &system_status,
+                          ClientReportContext *client = nullptr);
+    ErrorCode CheckClientReport(const ReporterSnapshotKey &reporter_key, ClientReportContext *client) const;
     void SetNodeUnavailable(const std::string &instance_id, const std::string &host_ip_port);
     bool IsNodeRegistered(const std::string &instance_id, const std::string &host_ip_port) const;
     bool IsNodeAvailable(const std::string &instance_id, const std::string &host_ip_port) const;
@@ -110,14 +124,16 @@ public:
     ErrorCode BeginDeltaMutation(const ReporterSnapshotKey &reporter_key,
                                  std::string &out_committed_version,
                                  uint64_t *out_lifecycle_generation = nullptr,
-                                 bool *out_created_generation = nullptr);
+                                 bool *out_created_generation = nullptr,
+                                 ClientReportContext *client = nullptr);
     void EndDeltaMutation(const ReporterSnapshotKey &reporter_key,
                           uint64_t lifecycle_generation = 0,
                           const std::string &expected_snapshot_version = {});
     ErrorCode BeginSnapshot(const ReporterSnapshotKey &reporter_key,
                             std::string &out_candidate_version,
                             uint64_t &out_retry_after_ms,
-                            uint64_t *out_lifecycle_generation = nullptr);
+                            uint64_t *out_lifecycle_generation = nullptr,
+                            ClientReportContext *client = nullptr);
     using LifecycleMutationLease = std::shared_ptr<std::shared_lock<std::shared_mutex>>;
     using MaintenanceBackendLease = std::shared_ptr<std::shared_lock<std::shared_mutex>>;
     enum class CleanupLeaseAcquireResult {
@@ -134,6 +150,7 @@ public:
         kStaleSnapshot,
         kDownHost,
         kRecoveryAbsentHost,
+        kStaleClientId,
     };
     enum class MaintenanceProbeUnknownReason {
         kNone,
@@ -154,6 +171,7 @@ public:
         uint64_t lifecycle_generation{0};
         std::string committed_version;
         uint64_t snapshot_attempt_epoch{0};
+        EventReportClientTag client_tag;
     };
     struct MaintenanceLocationProbeResult {
         MaintenanceCleanupDecision decision{MaintenanceCleanupDecision::kUnknown};
@@ -166,6 +184,10 @@ public:
     ErrorCode AcquireLifecycleCleanupLease(const ReporterSnapshotKey &reporter_key,
                                            uint64_t expected_generation,
                                            LifecycleMutationLease &out_lease) const;
+    ErrorCode AcquireClientCleanupLease(const ReporterSnapshotKey &reporter_key,
+                                        uint64_t expected_generation,
+                                        const EventReportClientTag &expected_client_tag,
+                                        LifecycleMutationLease &out_lease) const;
     // Atomically fences a stale-snapshot cleanup against both reporter
     // lifecycle changes and the start of a later snapshot attempt. The lease
     // must be retained through the metadata compare-and-delete.
@@ -200,7 +222,9 @@ public:
                                                              LifecycleMutationLease &out_lease);
     bool CommitSnapshotVersion(const ReporterSnapshotKey &reporter_key, const std::string &version);
     void AbortSnapshotVersion(const ReporterSnapshotKey &reporter_key, const std::string &version);
-    std::string GetSnapshotVersion(const ReporterSnapshotKey &reporter_key) const;
+    std::string GetSnapshotVersion(const ReporterSnapshotKey &reporter_key,
+                                   const EventReportClientTag *expected_client_tag = nullptr,
+                                   bool *client_matches = nullptr) const;
     void GetSnapshotVersionTokens(const ReporterSnapshotKey &reporter_key,
                                   std::string &out_committed,
                                   std::string &out_in_flight) const;
@@ -211,7 +235,8 @@ public:
     // accept all well-formed historical generations to avoid false negatives.
     bool GetQueryVisibilityState(const ReporterSnapshotKey &reporter_key,
                                  bool &out_strict,
-                                 std::string &out_committed) const;
+                                 std::string &out_committed,
+                                 EventReportClientTag *out_client_tag = nullptr) const;
     // Captures every currently queryable reporter for one instance under one
     // node-table read lock. GetHostCacheState uses this request-level snapshot
     // instead of repeating registry/backend lookups and nodes_mutex_ acquisition
@@ -260,7 +285,18 @@ private:
         uint64_t generation = 0;
         bool registered = false;
         SnapshotVersionState snapshot_state;
+        // Writer changes are published under both nodes_mutex_ and state_mutex.
+        bool client_identity_established = false;
+        EventReportClientTag client_tag;
+        std::vector<EventReportClientTag> retired_client_tags;
     };
+    enum class ClientEvent {
+        kRegister,
+        kReport,
+        kHostDown
+    };
+    static ErrorCode
+    CheckClientReportLocked(const LifecycleFence *fence, ClientEvent event, ClientReportContext *client);
     std::shared_ptr<LifecycleFence> GetOrCreateLifecycleFence(const ReporterSnapshotKey &reporter_key);
     std::shared_ptr<LifecycleFence> FindLifecycleFence(const ReporterSnapshotKey &reporter_key) const;
     std::vector<std::shared_ptr<LifecycleFence>> GetLifecycleFences() const;

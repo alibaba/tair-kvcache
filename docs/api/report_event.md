@@ -179,6 +179,7 @@ HTTP 接口为 `POST /api/reportEvent`，gRPC 方法为 `ReportEvent`。
 | `instance_id` | 必填，必须已经通过 `RegisterInstance` 创建 |
 | `host_ip_port` | 必填，必须稳定且与查询侧识别的 worker 地址一致；不能包含 location id 分隔符 `#` |
 | `storage_type` | 非空请求必填，只支持 `ST_EVENT_REPORT_L1P5`、`ST_EVENT_REPORT_L2` |
+| `client_id` | 可选。L2 Reporter 每次启动生成一个小写 UUID v4，本进程的所有上报沿用同一个值。HTTP 也接受 `clientId` |
 | `events` | 有序事件列表；空列表是 no-op success |
 | `trace_id` | 建议每次请求唯一，便于排查 |
 
@@ -186,6 +187,13 @@ HTTP 接口为 `POST /api/reportEvent`，gRPC 方法为 `ReportEvent`。
 即使 `node_register`、`heartbeat`、`host_down` 的消息内容为空，对应字段本身也必须出现。
 event type 与 payload 缺失或错配时，该 item 返回 `INVALID_ARGUMENT`，不会把错误 payload
 当成目标事件执行。
+
+非空 `client_id` 的格式错误，或用于 L1.5 的非空事件请求时，返回 `INVALID_ARGUMENT`。省略字段等同空字符串。
+同一 Reporter 成功注册新 ID 后，查询只返回属于当前 ID 的位置。`StartWriteCache` 的去重和最小副本数判定也跳过旧 ID 的位置。已被取代的 ID 发来的合法事件返回 `OK` 并跳过，也跳过快照状态的返回。
+已建立身份的 Reporter 收到此前未识别的非空 ID 时，通过有效 REGISTER 接管。该 ID 的其他上报返回 `NODE_NOT_REGISTERED`，其中 `HOST_DOWN` 返回 `OK` 并跳过。
+无 ID 模式沿用原有规则。带 ID 模式收到空 ID 的普通上报时，返回 `OK` 并跳过。旧版 v6d 回滚时，先停止新版，再用有效的空 ID REGISTER 切回无 ID 模式。发布顺序与恢复边界见 [client_id 设计](../design/report_event_client_id.md)。
+
+每个请求最多记录一条身份跳过汇总日志。`manager.report_event_skipped_event_count` 按 `event_type` 和 `reason` 统计跳过的合法事件数。
 
 InstanceGroup 必须把对应 EventReport storage 配置在
 `event_report_storage_candidates` 中，否则返回 `INSTANCE_NOT_EXIST`。
@@ -906,6 +914,12 @@ heartbeat/grace 短时序测试使用独立 storage/instance group，不得缩�
 | V-05 | DELETE 的 key、medium、spec_names 数量/空值/重复完整校验且无副作用 | `TestReportEventMutationValidationMatrixHasNoSideEffects`；snapshot 集成 `test_19/33` |
 | V-06 | SNAPSHOT 的 key、medium、spec、URI、s_v、重复 block 完整校验且无副作用 | `TestReportEventMutationValidationMatrixHasNoSideEffects`；snapshot 集成 `test_19/27/33` |
 | V-07 | snapshot+delta、双 snapshot、HOST_DOWN 混发均在任何副作用前整批拒绝 | `TestReportEventRejectsRequestShapeBeforeAnySideEffect`；snapshot 集成 `test_17/33` |
+| ID-01 | L2 接管后查询隔离旧位置，迟到事件保留逐项校验及跳过计数，空 ID REGISTER 可在批内完成回滚 | `TestReportEventClientIdTakeoverIsolatesReadsAndDropsOldWrites` |
+| ID-02 | 写入去重和最小副本数判定只计入当前身份的 L2 位置 | `TestStartWriteCacheIgnoresSupersededClientReplicas` |
+| ID-03 | 已过准入的旧 ADD/SNAPSHOT 受接管代号隔离，快照 token 和限流状态随接管重置 | `TestAdmittedClientWritesAreFencedByTakeover`、`MaintenanceClientIdentityWorksInSoftModeAndFencesOldCandidates` |
+| ID-04 | 同址接管下线节点，SNAPSHOT 整组替换和 DELETE 标签过滤，URI 标签插入次序和兼容解析 | `TestClientSnapshotAndDeleteHandleOldSpecsAcrossTakeover`、`CanonicalSnapshotAppendRequiresPrevalidatedClientTagOffset` |
+| ID-05 | soft 下回收旧和无标签位置，整值比较跳过已覆盖的位置，legacy 首次恢复不扫描且临时锁竞争可继续 | `TestClientIdentityGcDeletesOnlyUnchangedOldLocations`、`TestLegacyClientCleanupWaitsForLockAndOnlyRunsOnTakeover` |
+| ID-06 | 非法 ID、L1.5 带 ID 和调用方自带标签被拒绝，空事件保持 no-op | `TestReportEventRejectsInvalidClientIdAndCallerTagBeforeAdmission` |
 | CFG-01 | snapshot interval/drain timeout 默认值、正数校验、负数拒绝、JSON/proto round trip，并由 backend 加载 | `TestEventReportStorageSpecSnapshotSettingsDefaultAndValidation`、`TestEventReportStorageSpecJsonRoundTripIncludesSnapshotSettings`、`EventReportStorageSpecProtoRoundTripPreservesSnapshotSettings`、`BasicAccessors` |
 | PERF-01 | 100 线程共 1 万 ADD、50 线程共 5000 混合批次均无错误 | `EventReportBenchTest.test_17/18` |
 | PERF-02 | 10 reporter × 每台 5000 blocks 完整 snapshot，并查询每台首/中/末 block | `EventReportBenchTest.test_19_ten_reporters_full_snapshot_capacity` |
