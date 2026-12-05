@@ -662,68 +662,30 @@ bool IsReporterMediumMatched(std::string_view medium, const MediumViewSet &mediu
     return medium_set.empty() || medium_set.find(medium) != medium_set.end();
 }
 
-bool IsHostLocationCandidate(const CacheLocationReadView &loc) {
-    // GetHostCacheState reports readable data, not metadata intent.
-    if (!loc || loc.status() != CLS_SERVING || loc.SpecCount() == 0) {
-        return false;
-    }
-    const auto type = loc.type();
-    return !IsTairMempoolStorageType(type) && type != DataStorageType::DATA_STORAGE_TYPE_NFS;
-}
-
-template <typename LocationBatch>
-MetaSearcher::MissingStorageLocations FindMissingHostStorageLocations(
-    const LocationBatch &locations, size_t key_count, const MetaSearcher::HostCacheQueryCallbacks *callbacks) {
-    if (!callbacks || !callbacks->find_missing_storage_locations) {
-        return {};
-    }
-    std::vector<const CacheLocation *> candidates;
-    for (size_t i = 0; i < key_count; ++i) {
-        for (const auto &loc : locations[i]) {
-            if (IsHostLocationCandidate(loc) && !IsEventReportStorageType(loc->type())) {
-                candidates.push_back(loc.get());
-            }
-        }
-    }
-    return candidates.empty() ? MetaSearcher::MissingStorageLocations{}
-                              : callbacks->find_missing_storage_locations(candidates);
-}
-
-struct HostLocationChecks {
-    const CheckLocDataExistFunc &check_location;
-    const MetaSearcher::HostCacheQueryCallbacks *callbacks;
-    const MetaSearcher::MissingStorageLocations &missing_storage_locations;
-};
-
 template <typename LocationRange, typename Visitor>
 void VisitHostSpecsForOneKey(const LocationRange &locations,
-                             const HostLocationChecks &checks,
+                             const CheckLocDataExistFunc &check_location,
+                             const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                              const MediumViewSet &medium_set,
                              bool visit_spec_names,
                              Visitor &&visitor) {
     for (const CacheLocationReadView loc : locations) {
-        if (!IsHostLocationCandidate(loc)) {
+        if (!loc || !IsEventReportStorageType(loc.type()) || loc.status() != CLS_SERVING || loc.SpecCount() == 0) {
             continue;
         }
 
-        const bool is_event_report = IsEventReportStorageType(loc.type());
-        const bool check_event_report =
-            is_event_report && checks.callbacks && checks.callbacks->check_event_report_location;
+        const bool check_event_report = callbacks && callbacks->check_event_report_location;
         MetaSearcher::HostCacheLocationInfo location_info;
         if (check_event_report) {
-            if (!checks.callbacks->check_event_report_location(loc, location_info)) {
+            if (!callbacks->check_event_report_location(loc, location_info)) {
                 continue;
             }
-        } else if (!is_event_report && checks.callbacks && checks.callbacks->find_missing_storage_locations) {
-            if (checks.missing_storage_locations.count(&loc.OriginalLocation()) != 0) {
-                continue;
-            }
-        } else if (checks.check_location && !checks.check_location(loc.OriginalLocation())) {
+        } else if (check_location && !check_location(loc.OriginalLocation())) {
             continue;
         }
 
-        bool has_reporter_identity = is_event_report && location_info.has_reporter_identity;
-        if (!has_reporter_identity && is_event_report) {
+        bool has_reporter_identity = location_info.has_reporter_identity;
+        if (!has_reporter_identity) {
             std::string_view storage_type;
             has_reporter_identity = SnapshotUriUtils::ParseEventReportLocationIdView(
                 loc.id(), storage_type, location_info.reporter_medium, location_info.reporter_host);
@@ -783,12 +745,14 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
 
 template <typename LocationRange>
 void BuildHostsForOneKey(const LocationRange &locations,
-                         const HostLocationChecks &checks,
+                         const CheckLocDataExistFunc &check_location,
+                         const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                          const MediumViewSet &medium_set,
                          std::vector<std::string> &hosts) {
     VisitHostSpecsForOneKey(
         locations,
-        checks,
+        check_location,
+        callbacks,
         medium_set,
         false,
         [&hosts](std::string_view host, std::string_view, bool, std::string_view) { hosts.emplace_back(host); });
@@ -798,13 +762,15 @@ void BuildHostsForOneKey(const LocationRange &locations,
 
 template <typename LocationRange>
 void BuildCandidatePresenceForOneKey(const LocationRange &locations,
-                                     const HostLocationChecks &checks,
+                                     const CheckLocDataExistFunc &check_location,
+                                     const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                      const MediumViewSet &medium_set,
                                      const std::vector<std::string> &candidate_hosts,
                                      std::uint64_t *presence_words) {
     VisitHostSpecsForOneKey(
         locations,
-        checks,
+        check_location,
+        callbacks,
         medium_set,
         false,
         [&candidate_hosts, presence_words](std::string_view host, std::string_view, bool, std::string_view) {
@@ -849,14 +815,16 @@ std::vector<size_t> SelectTopHostIndicesByLocal(const std::vector<MetaSearcher::
 
 template <typename LocationRange>
 void BuildHostSpecNamesForOneKey(const LocationRange &locations,
-                                 const HostLocationChecks &checks,
+                                 const CheckLocDataExistFunc &check_location,
+                                 const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                  const MediumViewSet &medium_set,
                                  HostToSpecNames &host_specs,
                                  HostToSpecNames &vineyard_host_specs,
                                  HostToSpecNames *local_peers = nullptr) {
     VisitHostSpecsForOneKey(
         locations,
-        checks,
+        check_location,
+        callbacks,
         medium_set,
         true,
         [&host_specs, &vineyard_host_specs, local_peers](
@@ -1238,25 +1206,20 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     std::vector<HostCacheProjection> projection(key_count);
     const auto mediums = BuildMediumViewSet(medium_filter);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostProjection);
-    MetaSearcher::MissingStorageLocations missing_host_storage_locations;
-    if (!read_views) {
-        missing_host_storage_locations = FindMissingHostStorageLocations(locations, key_count, callbacks);
-    } else if (!compact.values.empty()) {
-        missing_host_storage_locations = FindMissingHostStorageLocations(compact, key_count, callbacks);
-    }
-    const HostLocationChecks host_checks{check_location, callbacks, missing_host_storage_locations};
     const bool projected = meta_indexer->ParallelForQuery(key_count, [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
             if (read_views) {
                 BuildHostSpecNamesForOneKey(compact.ReadViews(i),
-                                            host_checks,
+                                            check_location,
+                                            callbacks,
                                             mediums,
                                             projection[i].hosts,
                                             projection[i].peers,
                                             enable_p2p ? &projection[i].local_peers : nullptr);
             } else {
                 BuildHostSpecNamesForOneKey(locations[i],
-                                            host_checks,
+                                            check_location,
+                                            callbacks,
                                             mediums,
                                             projection[i].hosts,
                                             projection[i].peers,
@@ -1381,13 +1344,10 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
          &presence_word_count,
          &projection_wall_timer](std::size_t begin, const CompactLocationsPerKey &locations, std::size_t valid_count) {
             auto projection_scope = projection_wall_timer.Measure();
-            auto missing_storage_locations = locations.values.empty()
-                                                 ? MetaSearcher::MissingStorageLocations{}
-                                                 : FindMissingHostStorageLocations(locations, valid_count, callbacks);
-            const HostLocationChecks checks{check_loc_data_exist, callbacks, missing_storage_locations};
             std::size_t first_local_index = 0;
             if (begin == 0) {
-                BuildHostsForOneKey(locations.ReadViews(0), checks, medium_set, candidate_hosts);
+                BuildHostsForOneKey(
+                    locations.ReadViews(0), check_loc_data_exist, callbacks, medium_set, candidate_hosts);
                 if (candidate_hosts.empty()) {
                     return size_t{0};
                 }
@@ -1417,8 +1377,12 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
                 }
 
                 std::fill(presence_words.begin(), presence_words.end(), 0);
-                BuildCandidatePresenceForOneKey(
-                    locations.ReadViews(local_index), checks, medium_set, candidate_hosts, presence_words.data());
+                BuildCandidatePresenceForOneKey(locations.ReadViews(local_index),
+                                                check_loc_data_exist,
+                                                callbacks,
+                                                medium_set,
+                                                candidate_hosts,
+                                                presence_words.data());
                 for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
                     std::size_t current = prefix_stops[host_index].load(std::memory_order_relaxed);
                     if (key_index >= current) {
@@ -1550,12 +1514,8 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                           spec_word_count](
                              std::size_t begin, const CompactLocationsPerKey &locations, std::size_t valid_count) {
         auto projection_scope = projection_wall_timer.Measure();
-        auto missing_storage_locations = locations.values.empty()
-                                             ? MetaSearcher::MissingStorageLocations{}
-                                             : FindMissingHostStorageLocations(locations, valid_count, callbacks);
-        const HostLocationChecks checks{check_loc_data_exist, callbacks, missing_storage_locations};
         if (begin == 0) {
-            BuildHostsForOneKey(locations.ReadViews(0), checks, medium_set, candidate_hosts);
+            BuildHostsForOneKey(locations.ReadViews(0), check_loc_data_exist, callbacks, medium_set, candidate_hosts);
             if (candidate_hosts.empty()) {
                 return size_t{0};
             }
@@ -1593,7 +1553,8 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
             std::fill(host_present.begin(), host_present.end(), 0);
             VisitHostSpecsForOneKey(
                 locations.ReadViews(local_index),
-                checks,
+                check_loc_data_exist,
+                callbacks,
                 medium_set,
                 true,
                 [&candidate_hosts, &required_spec_names, &seen_words, &host_present, spec_word_count](
