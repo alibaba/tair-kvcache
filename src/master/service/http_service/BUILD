@@ -1,8 +1,5 @@
-package(default_visibility = [
-    "//src/master/optimizer:__pkg__",
-    "//src/master/service:__subpackages__",
-    "@tair_kvcache_ext//:__subpackages__",
-])
+# HTTP services can be reused by separately built process extensions.
+package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "http_service",

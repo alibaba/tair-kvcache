@@ -1,5 +1,10 @@
 package(default_visibility = ["//visibility:public"])
 
+label_flag(
+    name = "process_extension_impl",
+    build_setting_default = "//open_source/src/master/service:process_extension",
+)
+
 cc_library(
     name = "process_extension",
     hdrs = ["process_extension.h"],
@@ -29,7 +34,7 @@ cc_library(
     deps = [
         ":service_request_executor",
         ":process_extension",
-        "@tair_kvcache_ext//src/master/service:process_extension",
+        ":process_extension_impl",
         "//src/master/common:build_version",
         ":grpc_wrapper",
         "//src/master/common",

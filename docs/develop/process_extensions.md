@@ -1,8 +1,8 @@
 # Process extensions
 
 The server keeps its existing `main → CommandLine::Run → Server` entry point.
-`ProcessExtension` supports optional process-scoped services through the existing
-`@tair_kvcache_ext` extension boundary. The default open-source factory returns a no-op;
+`ProcessExtension` supports optional process-scoped services through an interface
+and a configurable factory defined in this repository. The default factory returns a no-op;
 building and running the open-source server requires no other implementation.
 
 The interface is in `src/master/service/process_extension.h`. An extension
@@ -47,9 +47,16 @@ termination request received during extension startup is retained until Server
 startup completes. This does not cancel an extension blocked inside `Start`;
 implementations should bound their own initialization operations.
 
-The `@tair_kvcache_ext//bazel:server_build.bzl` file supplies optional final server
-linker features/options. Both lists are empty for the open-source build.
-It does not replace the main function or the existing server product targets.
+An embedding Bazel root selects its implementation with
+`--@kv_cache_manager//src/master/service:process_extension_impl=//extensions:process_extension`.
+The selected target implements the factory declared by `process_extension.h` and
+depends only on the public interface target, not on the full service library.
+This preserves the shared main function and avoids a dependency cycle.
+
+The public build never imports build files from the embedding repository. Hosts
+that link a static TLS implementation may set `--define=server_hide_tls_symbols=true`
+on Linux to hide the bundled TLS archive symbols from dynamically loaded clients.
+See [Build dependencies](build_dependencies.md) for workspace and factory configuration.
 
 Regression targets: `ProcessExtensionTest`, `CommandLineTest`,
 `ServerConfigTest`, and `ServerEventPublisherTest` under

@@ -44,3 +44,8 @@ TEST_F(ServiceDiscoveryFactoryTest, TestSpectrumEmptyVsidReturnsNullptr) {
 TEST_F(ServiceDiscoveryFactoryTest, TestVipserverEmptyDomainReturnsNullptr) {
     EXPECT_EQ(ServiceDiscoveryFactory::CreateServiceDiscovery("vipserver://"), nullptr);
 }
+
+TEST_F(ServiceDiscoveryFactoryTest, TestNonemptyUrlRequiresDiscoveryExtension) {
+    EXPECT_EQ(ServiceDiscoveryFactory::CreateServiceDiscovery("vipserver://service.example.invalid"), nullptr);
+    EXPECT_EQ(ServiceDiscoveryFactory::CreateServiceDiscovery("spectrum://example-service?cache_time=30"), nullptr);
+}
