@@ -16,7 +16,8 @@ enum class Failure {
     EXCEPTION,
     SERVER_INIT,
     SERVER_START,
-    TERMINATE_DURING_START
+    TERMINATE_DURING_START,
+    SHUTDOWN_EXCEPTION
 };
 
 class RecordingExtension final : public ProcessExtension {
@@ -41,7 +42,12 @@ public:
     void OnServerReady(std::shared_ptr<MetricsRegistry> metrics_registry) override {
         events_.push_back(metrics_registry ? "server_ready" : "server_ready_null");
     }
-    void OnServerShutdown() override { events_.push_back("server_shutdown"); }
+    void OnServerShutdown() override {
+        events_.push_back("server_shutdown");
+        if (failure_ == Failure::SHUTDOWN_EXCEPTION) {
+            throw std::runtime_error("shutdown hook failure");
+        }
+    }
 
 private:
     std::vector<std::string> &events_;
@@ -54,8 +60,9 @@ void RunFailure(Failure failure) {
     {
         CommandLine command(std::make_unique<RecordingExtension>(events, failure));
         // Invalid URI forces Server::Init failure, after extension startup.
-        const char *uri = failure == Failure::SERVER_INIT ? "kvcm.coordination.uri=unsupported://"
-                                                          : "kvcm.coordination.uri=memory://";
+        const char *uri = (failure == Failure::SERVER_INIT || failure == Failure::SHUTDOWN_EXCEPTION)
+                              ? "kvcm.coordination.uri=unsupported://"
+                              : "kvcm.coordination.uri=memory://";
         int reservation = -1;
         sockaddr_in address{};
         if (failure == Failure::SERVER_START) {
@@ -129,6 +136,12 @@ TEST(ProcessExtensionTest, ServerStartFailureStopsExtension) {
 
 TEST(ProcessExtensionTest, TerminationDuringExtensionStartDrainsServerBeforeReturning) {
     EXPECT_EXIT(RunFailure(Failure::TERMINATE_DURING_START), testing::ExitedWithCode(0), "");
+}
+
+TEST(ProcessExtensionTest, ThrowingServerShutdownStillCompletesTeardown) {
+    // A throwing OnServerShutdown must be contained: extension Stop/destroy
+    // and logger teardown still run, and Run returns the startup-failure code.
+    EXPECT_EXIT(RunFailure(Failure::SHUTDOWN_EXCEPTION), testing::ExitedWithCode(0), "");
 }
 } // namespace
 } // namespace kv_cache_manager

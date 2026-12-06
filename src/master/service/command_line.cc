@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
@@ -166,9 +167,17 @@ int CommandLine::Run(int argc, const char *argv[]) {
         server_->Stop();
         server_->Wait();
         // The Server is about to be destroyed: let extensions release registry
-        // references and stop writing before the registry goes away.
+        // references and stop writing before the registry goes away. A throwing
+        // hook must not skip the remaining teardown (server destruction,
+        // extension Stop, logger destruction).
         if (extension_) {
-            extension_->OnServerShutdown();
+            try {
+                extension_->OnServerShutdown();
+            } catch (const std::exception &e) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: %s", e.what());
+            } catch (...) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: unknown exception");
+            }
         }
         server_.reset();
     }
