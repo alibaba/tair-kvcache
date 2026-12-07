@@ -21,9 +21,10 @@ enum class MetaWriteKind {
     kDeleteLocations
 };
 
-// Owns bounded persistence capacity and an immutable write payload. Destruction
-// before Publish cancels the reservation. Publish must not need fresh queue
-// capacity or allocate another payload after the local index has changed.
+// Owns bounded persistence capacity and a write payload, or a configured
+// best-effort drop decision. Destruction before Publish cancels the reservation.
+// Publish must not need fresh queue capacity or another payload allocation
+// after the local index has changed.
 class MetaWriteReservation {
 public:
     virtual ~MetaWriteReservation() = default;

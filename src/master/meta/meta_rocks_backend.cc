@@ -1,5 +1,6 @@
 #include "src/master/meta/meta_rocks_backend.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 #include <utility>
 
+#include "src/master/common/logger.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
@@ -30,9 +32,27 @@ constexpr char kInstanceKey[] = "I";
 constexpr char kSequenceKey[] = "S";
 constexpr char kMetadataKey[] = "M";
 constexpr char kFormatVersion[] = "kvcm-fieldmap-v1";
-constexpr uint64_t kDefaultQueueItems = 1024;
+constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultQueueBytes = 64u << 20;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
+constexpr uint64_t kMaxBatchJobs = 64;
+constexpr uint64_t kDefaultMaxBatchKeys = 204800;
+constexpr uint64_t kMaxBatchBytes = 16u << 20;
+constexpr auto kDropWarningInterval = std::chrono::seconds(30);
+
+const char *WriteKindName(MetaWriteKind kind) {
+    switch (kind) {
+    case MetaWriteKind::kPut:
+        return "put";
+    case MetaWriteKind::kUpsert:
+        return "upsert";
+    case MetaWriteKind::kDelete:
+        return "delete";
+    case MetaWriteKind::kDeleteLocations:
+        return "delete_locations";
+    }
+    return "unknown";
+}
 
 ErrorCode StatusCode(const rocksdb::Status &status) {
     if (status.ok()) {
@@ -107,6 +127,22 @@ bool PositiveParameter(const StandardUri &uri, const char *name, uint64_t fallba
     const auto result = std::from_chars(text.data(), text.data() + text.size(), out);
     return result.ec == std::errc{} && result.ptr == text.data() + text.size() && out > 0;
 }
+bool BooleanParameter(const StandardUri &uri, const char *name, bool fallback, bool &out) {
+    if (!uri.HasParam(name)) {
+        out = fallback;
+        return true;
+    }
+    const auto value = uri.GetParam(name);
+    if (value == "true" || value == "1") {
+        out = true;
+        return true;
+    }
+    if (value == "false" || value == "0") {
+        out = false;
+        return true;
+    }
+    return false;
+}
 } // namespace
 struct MetaRocksBackend::Impl {
     struct Entry {
@@ -122,22 +158,31 @@ struct MetaRocksBackend::Impl {
         uint64_t bytes = 0;
         bool published = false;
         bool cancelled = false;
+        uint64_t ReservedKeys() const { return std::max<uint64_t>(entries.size(), 1); }
     };
     struct State {
         mutable std::mutex mutex;
         std::condition_variable changed;
+        std::string instance;
         std::unique_ptr<rocksdb::DB> database;
         std::deque<std::shared_ptr<Job>> queue;
+        std::vector<std::shared_ptr<Job>> batch_jobs;
         std::thread writer;
         uint64_t accepted = 0;
         uint64_t durable = 0;
         uint64_t queued_bytes = 0;
-        uint64_t queue_items = kDefaultQueueItems;
+        uint64_t queued_keys = 0;
+        uint64_t queue_keys = kDefaultQueueKeys;
         uint64_t queue_bytes = kDefaultQueueBytes;
         uint64_t timeout_ms = kDefaultSyncTimeoutMs;
+        uint64_t max_batch_keys = kDefaultMaxBatchKeys;
         bool opened = false;
         bool closing = false;
         bool asynchronous = true;
+        bool drop_on_queue_full = true;
+        bool backup_incomplete = false;
+        uint64_t dropped_keys_total = 0;
+        Clock::time_point last_drop_warning;
         ErrorCode failure = EC_OK;
         const pid_t pid = getpid();
         AsyncWriteStats stats;
@@ -160,31 +205,41 @@ struct MetaRocksBackend::Impl {
             }
             return durable >= target ? EC_OK : EC_ERROR;
         }
-        ErrorCode WriteJob(const Job &job, const std::function<ErrorCode()> &hook) {
+        ErrorCode WriteBatch(const std::function<ErrorCode()> &hook) {
             rocksdb::WriteBatch batch;
-            for (size_t i = 0; i < job.entries.size(); ++i) {
-                if (!job.enabled[i]) {
+            bool has_published_write = false;
+            for (const auto &job : batch_jobs) {
+                if (job->cancelled) {
                     continue;
                 }
-                const auto &entry = job.entries[i];
-                rocksdb::Status status;
-                switch (job.kind) {
-                case MetaWriteKind::kPut:
-                    status = batch.Put(entry.key, entry.payload);
-                    break;
-                case MetaWriteKind::kDelete:
-                    status = batch.Delete(entry.key);
-                    break;
-                case MetaWriteKind::kUpsert:
-                case MetaWriteKind::kDeleteLocations:
-                    status = batch.Merge(entry.key, entry.payload);
-                    break;
-                }
-                if (!status.ok()) {
-                    return StatusCode(status);
+                has_published_write = true;
+                for (size_t i = 0; i < job->entries.size(); ++i) {
+                    if (!job->enabled[i]) {
+                        continue;
+                    }
+                    const auto &entry = job->entries[i];
+                    rocksdb::Status status;
+                    switch (job->kind) {
+                    case MetaWriteKind::kPut:
+                        status = batch.Put(entry.key, entry.payload);
+                        break;
+                    case MetaWriteKind::kDelete:
+                        status = batch.Delete(entry.key);
+                        break;
+                    case MetaWriteKind::kUpsert:
+                    case MetaWriteKind::kDeleteLocations:
+                        status = batch.Merge(entry.key, entry.payload);
+                        break;
+                    }
+                    if (!status.ok()) {
+                        return StatusCode(status);
+                    }
                 }
             }
-            const auto status = batch.Put(kSequenceKey, std::to_string(job.sequence));
+            if (!has_published_write) {
+                return EC_OK;
+            }
+            const auto status = batch.Put(kSequenceKey, std::to_string(batch_jobs.back()->sequence));
             if (!status.ok()) {
                 return StatusCode(status);
             }
@@ -200,7 +255,7 @@ struct MetaRocksBackend::Impl {
         }
         void Run() noexcept {
             for (;;) {
-                std::shared_ptr<Job> job;
+                batch_jobs.clear();
                 std::function<ErrorCode()> hook;
                 ErrorCode error = EC_OK;
                 {
@@ -211,7 +266,22 @@ struct MetaRocksBackend::Impl {
                     if (queue.empty()) {
                         break;
                     }
-                    job = queue.front();
+                    uint64_t keys = 0, bytes = 0;
+                    for (const auto &job : queue) {
+                        if (!job->published || batch_jobs.size() == kMaxBatchJobs) {
+                            break;
+                        }
+                        // A job already admitted to the queue must make progress,
+                        // even when it exceeds a batch limit on its own.
+                        if (!batch_jobs.empty() &&
+                            (keys >= max_batch_keys || job->entries.size() > max_batch_keys - keys ||
+                             bytes >= kMaxBatchBytes || job->bytes > kMaxBatchBytes - bytes)) {
+                            break;
+                        }
+                        batch_jobs.push_back(job);
+                        keys += job->entries.size();
+                        bytes += job->bytes;
+                    }
                     try {
                         hook = before_write;
                     } catch (...) {
@@ -221,8 +291,8 @@ struct MetaRocksBackend::Impl {
                 }
                 const auto begin = Clock::now();
                 try {
-                    if (error == EC_OK && !job->cancelled) {
-                        error = WriteJob(*job, hook);
+                    if (error == EC_OK) {
+                        error = WriteBatch(hook);
                     }
                 } catch (...) {
                     error = EC_IO_ERROR;
@@ -233,15 +303,20 @@ struct MetaRocksBackend::Impl {
                         Fail(error);
                         ++stats.pipeline_error_count;
                     } else {
-                        durable = job->sequence;
-                        if (!job->cancelled) {
-                            for (const bool selected : job->enabled) {
-                                stats.flush_key_count += selected;
+                        durable = batch_jobs.back()->sequence;
+                        for (const auto &job : batch_jobs) {
+                            if (!job->cancelled) {
+                                for (const bool selected : job->enabled) {
+                                    stats.flush_key_count += selected;
+                                }
                             }
                         }
                     }
-                    queued_bytes -= job->bytes;
-                    queue.pop_front();
+                    for (const auto &job : batch_jobs) {
+                        queued_bytes -= job->bytes;
+                        queued_keys -= job->ReservedKeys();
+                        queue.pop_front();
+                    }
                     stats.batch_flush_time_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
                     changed.notify_all();
@@ -305,13 +380,102 @@ struct MetaRocksBackend::Impl {
         std::shared_ptr<State> state_;
         std::shared_ptr<Job> job_;
     };
+    class DroppedReservation final : public MetaWriteReservation {
+    public:
+        DroppedReservation(std::shared_ptr<State> state, MetaWriteKind kind, size_t size, uint64_t incoming_bytes)
+            : state_(std::move(state))
+            , kind_(kind)
+            , results_(size, EC_ERROR)
+            , incoming_bytes_(incoming_bytes)
+            , queued_jobs_(state_->queue.size())
+            , queued_keys_(state_->queued_keys)
+            , queued_bytes_(state_->queued_bytes) {
+            if (incoming_bytes > state_->queue_bytes) {
+                reason_ = "job_byte_limit";
+            } else if (std::max<uint64_t>(size, 1) > state_->queue_keys - queued_keys_) {
+                reason_ = "queue_key_limit";
+            } else {
+                reason_ = "queue_byte_limit";
+            }
+        }
+
+        std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
+            if (state_->pid != getpid()) {
+                return std::move(results_);
+            }
+            size_t dropped_keys = 0;
+            uint64_t dropped_keys_total = 0;
+            bool warn = false;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                if (published_ || previous.size() != results_.size()) {
+                    std::fill(results_.begin(), results_.end(), EC_BADARGS);
+                    return std::move(results_);
+                }
+                published_ = true;
+                const auto health = state_->Health();
+                const bool deleting = kind_ == MetaWriteKind::kDelete || kind_ == MetaWriteKind::kDeleteLocations;
+                for (size_t i = 0; i < previous.size(); ++i) {
+                    results_[i] = previous[i];
+                    if (previous[i] == EC_OK || (deleting && previous[i] == EC_NOENT)) {
+                        if (health != EC_OK) {
+                            results_[i] = health;
+                        } else {
+                            ++dropped_keys;
+                        }
+                    }
+                }
+                if (dropped_keys > 0) {
+                    state_->stats.dropped_key_count += dropped_keys;
+                    state_->dropped_keys_total += dropped_keys;
+                    state_->backup_incomplete = true;
+                    const auto now = Clock::now();
+                    if (LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN) &&
+                        (state_->last_drop_warning == Clock::time_point{} ||
+                         now - state_->last_drop_warning >= kDropWarningInterval)) {
+                        state_->last_drop_warning = now;
+                        dropped_keys_total = state_->dropped_keys_total;
+                        warn = true;
+                    }
+                }
+            }
+            if (warn) {
+                KVCM_LOG_WARN("rocksdb persistence backup dropped, memory write accepted, instance[%s] op[%s] "
+                              "reason[%s] dropped_keys[%zu] dropped_keys_total[%llu] queue_jobs[%zu] "
+                              "queue_keys[%llu/%llu] "
+                              "queue_bytes[%llu/%llu] incoming_bytes[%llu] warn_interval_s[30]",
+                              state_->instance.c_str(),
+                              WriteKindName(kind_),
+                              reason_,
+                              dropped_keys,
+                              static_cast<unsigned long long>(dropped_keys_total),
+                              queued_jobs_,
+                              static_cast<unsigned long long>(queued_keys_),
+                              static_cast<unsigned long long>(state_->queue_keys),
+                              static_cast<unsigned long long>(queued_bytes_),
+                              static_cast<unsigned long long>(state_->queue_bytes),
+                              static_cast<unsigned long long>(incoming_bytes_));
+            }
+            return std::move(results_);
+        }
+
+    private:
+        std::shared_ptr<State> state_;
+        MetaWriteKind kind_;
+        std::vector<ErrorCode> results_;
+        uint64_t incoming_bytes_;
+        size_t queued_jobs_;
+        uint64_t queued_keys_;
+        uint64_t queued_bytes_;
+        const char *reason_;
+        bool published_ = false;
+    };
     explicit Impl(RedisLocationCodec value) : codec(std::move(value)), state(std::make_shared<State>()) {}
     RedisLocationCodec codec;
     LocationIdInterner ids;
     LocationSpecNameInterner names;
     std::shared_ptr<State> state;
     std::shared_mutex lifecycle_mutex; // Exclusive for Open/Close, shared for active disk readers.
-    std::string instance;
     std::string path;
     bool initialized = false;
 
@@ -346,7 +510,7 @@ struct MetaRocksBackend::Impl {
             }
             rocksdb::WriteBatch header;
             for (const auto &[key, value] :
-                 FieldMap{{kFormatKey, kFormatVersion}, {kInstanceKey, instance}, {kSequenceKey, "0"}}) {
+                 FieldMap{{kFormatKey, kFormatVersion}, {kInstanceKey, state->instance}, {kSequenceKey, "0"}}) {
                 status = header.Put(key, value);
                 if (!status.ok()) {
                     return StatusCode(status);
@@ -364,7 +528,7 @@ struct MetaRocksBackend::Impl {
             return EC_CORRUPTION;
         }
         status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &stored_instance);
-        if (status.ok() && stored_instance != instance) {
+        if (status.ok() && stored_instance != state->instance) {
             return EC_BADARGS;
         }
         if (status.ok()) {
@@ -380,7 +544,24 @@ struct MetaRocksBackend::Impl {
         }
         return EC_OK;
     }
-    ErrorCode ReserveJob(const std::shared_ptr<Job> &job, std::unique_ptr<MetaWriteReservation> &out) {
+    ErrorCode ReserveDroppedWrite(MetaWriteKind kind,
+                                  size_t size,
+                                  uint64_t incoming_bytes,
+                                  bool allow_drop,
+                                  std::unique_ptr<MetaWriteReservation> &out) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        const auto health = state->Health();
+        if (health != EC_OK) {
+            return health;
+        }
+        if (!allow_drop || !state->drop_on_queue_full) {
+            return EC_OUT_OF_LIMIT;
+        }
+        out = std::make_unique<DroppedReservation>(state, kind, size, incoming_bytes);
+        return EC_OK;
+    }
+    ErrorCode
+    ReserveJob(const std::shared_ptr<Job> &job, std::unique_ptr<MetaWriteReservation> &out, bool allow_drop = false) {
         for (const auto &entry : job->entries) {
             if (entry.key.size() > std::numeric_limits<uint32_t>::max() ||
                 entry.payload.size() > std::numeric_limits<uint32_t>::max()) {
@@ -393,7 +574,12 @@ struct MetaRocksBackend::Impl {
         if (health != EC_OK) {
             return health;
         }
-        if (state->queue.size() >= state->queue_items || job->bytes > state->queue_bytes - state->queued_bytes) {
+        if (job->ReservedKeys() > state->queue_keys - state->queued_keys ||
+            job->bytes > state->queue_bytes - state->queued_bytes) {
+            if (allow_drop && state->drop_on_queue_full) {
+                out = std::make_unique<DroppedReservation>(state, job->kind, job->entries.size(), job->bytes);
+                return EC_OK;
+            }
             return EC_OUT_OF_LIMIT;
         }
         if (state->accepted == std::numeric_limits<uint64_t>::max()) {
@@ -403,6 +589,7 @@ struct MetaRocksBackend::Impl {
         state->queue.push_back(job);
         state->accepted = job->sequence;
         state->queued_bytes += job->bytes;
+        state->queued_keys += job->ReservedKeys();
         out = std::move(reservation);
         return EC_OK;
     }
@@ -495,27 +682,44 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             return EC_BADARGS;
         }
         const auto uri = StandardUri::FromUri(config->GetStorageUri());
-        auto root = uri.GetParam("rocksdb_path");
-        if (root.empty() && uri.GetProtocol() == "rocksdb") {
-            root = uri.GetPath();
+        if (!uri.Valid() || uri.GetProtocol() != "rocksdb") {
+            return EC_BADARGS;
         }
+        constexpr std::pair<const char *, const char *> removed_parameters[]{
+            {"rocksdb_path", "put the local path in the rocksdb URI"},
+            {"rocksdb_queue_items", "use async_max_size in Key-operation units"},
+            {"rocksdb_max_batch_keys", "use async_max_batch"},
+            {"rocksdb_sync_timeout_ms", "use async_sync_timeout_ms"},
+            {"rocksdb_max_batch_jobs", "use async_max_batch; job grouping is managed internally"},
+            {"rocksdb_max_batch_bytes", "use async_max_batch; byte grouping is managed internally"}};
+        for (const auto &[name, replacement] : removed_parameters) {
+            if (uri.HasParam(name)) {
+                KVCM_LOG_ERROR("metadata parameter[%s] was removed: %s", name, replacement);
+                return EC_BADARGS;
+            }
+        }
+        const auto root = uri.GetPath();
         if (root.empty() || root.find('\0') != std::string::npos || !std::filesystem::path(root).is_absolute()) {
             return EC_BADARGS;
         }
         auto &state = *impl_->state;
-        if (!PositiveParameter(uri, "rocksdb_queue_items", kDefaultQueueItems, state.queue_items) ||
+        if (!PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, state.queue_keys) ||
             !PositiveParameter(uri, "rocksdb_queue_bytes", kDefaultQueueBytes, state.queue_bytes) ||
-            !PositiveParameter(uri, "rocksdb_sync_timeout_ms", kDefaultSyncTimeoutMs, state.timeout_ms) ||
-            state.timeout_ms > 3600000 || state.queue_items > 1000000 || state.queue_bytes > (uint64_t{1} << 40)) {
+            !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, state.timeout_ms) ||
+            !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, state.max_batch_keys) ||
+            state.timeout_ms > 3600000 || state.queue_keys > (uint64_t{1} << 32) ||
+            state.queue_bytes > (uint64_t{1} << 40) || state.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
         }
-        const auto asynchronous = uri.GetParam("rocksdb_async");
-        if (uri.HasParam("rocksdb_async") && asynchronous != "true" && asynchronous != "false" && asynchronous != "1" &&
-            asynchronous != "0") {
+        if (!BooleanParameter(uri, "rocksdb_async", true, state.asynchronous)) {
             return EC_BADARGS;
         }
-        state.asynchronous = asynchronous != "false" && asynchronous != "0";
-        impl_->instance = instance;
+        const bool can_drop = state.asynchronous && config->GetMemoryPrimary();
+        if (!BooleanParameter(uri, "rocksdb_drop_on_queue_full", can_drop, state.drop_on_queue_full) ||
+            (state.drop_on_queue_full && !can_drop)) {
+            return EC_BADARGS;
+        }
+        state.instance = instance;
         impl_->path = (std::filesystem::path(root).lexically_normal() / ("instance-" + Hex(instance))).string();
         impl_->initialized = true;
         return EC_OK;
@@ -547,6 +751,7 @@ ErrorCode MetaRocksBackend::Open() noexcept {
         state.closing = false;
         state.opened = true;
         try {
+            state.batch_jobs.reserve(kMaxBatchJobs);
             state.writer = std::thread([shared = impl_->state] { shared->Run(); });
         } catch (...) {
             state.opened = false;
@@ -599,6 +804,16 @@ ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
                                          const PropertyMapVector *properties,
                                          const LocationIdsPerKey *ids,
                                          std::unique_ptr<MetaWriteReservation> *out) noexcept {
+    return ReserveWriteImpl(kind, keys, locations, properties, ids, out, true);
+}
+
+ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
+                                             const KeyVector &keys,
+                                             const CacheLocationMapVector *locations,
+                                             const PropertyMapVector *properties,
+                                             const LocationIdsPerKey *ids,
+                                             std::unique_ptr<MetaWriteReservation> *out,
+                                             bool allow_drop) noexcept {
     try {
         if (!out || impl_->state->pid != getpid()) {
             return EC_BADARGS;
@@ -643,18 +858,18 @@ ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
             }
             const auto bytes = entry.key.capacity() + entry.payload.capacity() + 2;
             if (job->bytes > state.queue_bytes || bytes > state.queue_bytes - job->bytes) {
-                return EC_OUT_OF_LIMIT;
+                return impl_->ReserveDroppedWrite(kind, keys.size(), job->bytes + bytes, allow_drop, *out);
             }
             job->bytes += bytes;
         }
-        return impl_->ReserveJob(job, *out);
+        return impl_->ReserveJob(job, *out, allow_drop);
     } catch (...) {
         return EC_ERROR;
     }
 }
 
 std::vector<ErrorCode> MetaRocksBackend::Submit(MetaWriteKind kind,
-                                                RequestContext *context,
+                                                RequestContext *,
                                                 const KeyVector &keys,
                                                 const CacheLocationMapVector *locations,
                                                 const PropertyMapVector *properties,
@@ -678,7 +893,7 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(MetaWriteKind kind,
             }
         }
         std::unique_ptr<MetaWriteReservation> reservation;
-        const auto error = ReserveWrite(kind, context, keys, locations, properties, ids, &reservation);
+        const auto error = ReserveWriteImpl(kind, keys, locations, properties, ids, &reservation, false);
         if (error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
@@ -756,7 +971,13 @@ std::vector<ErrorCode> MetaRocksBackend::DeleteLocations(RequestContext *request
 
 bool MetaRocksBackend::Sync(const KeyVector &) noexcept { return SyncAll(); }
 
-bool MetaRocksBackend::SyncAll() noexcept { return impl_->WaitForPendingWrites() == EC_OK; }
+bool MetaRocksBackend::SyncAll() noexcept {
+    if (impl_->WaitForPendingWrites() != EC_OK) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->state->mutex);
+    return impl_->state->Health() == EC_OK && !impl_->state->backup_incomplete;
+}
 
 void MetaRocksBackend::SetBeforeWriteHookForTesting(std::function<ErrorCode()> hook) {
     std::lock_guard<std::mutex> lock(impl_->state->mutex);
@@ -769,7 +990,7 @@ MetaStorageBackend::AsyncWriteStats MetaRocksBackend::GetAsyncWriteStats() noexc
     }
     std::lock_guard<std::mutex> lock(impl_->state->mutex);
     auto stats = impl_->state->stats;
-    stats.max_async_queue_size = impl_->state->queue.size();
+    stats.max_async_queue_size = impl_->state->queued_keys;
     stats.avg_async_queue_size = stats.max_async_queue_size;
     impl_->state->stats = {};
     return stats;

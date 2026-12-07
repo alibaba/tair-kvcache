@@ -12,19 +12,64 @@ Use the existing cached backend with a Local index and a RocksDB persistent back
 {
   "storage_type": "cached",
   "memory_primary": true,
-  "storage_uri": "rocksdb:///var/lib/tair-kvcache/meta?persistent_type=rocksdb&cache_type=local&capacity=1024&rocksdb_async=true"
+  "storage_uri": "rocksdb:///var/lib/tair-kvcache/meta?persistent_type=rocksdb&capacity=1024"
 }
 ```
 
 Place this object in the existing `meta_storage_backend_config`. `capacity` is the Local backend's capacity in MiB. Changing the metadata backend does not change the data-storage URI or move cached payload bytes.
 
-| URI parameter | Default | Meaning |
+Normal startup does not require RocksDB-specific queue or batch parameters. For tuning, reuse these async Redis parameter names:
+
+| Shared URI parameter | RocksDB default | Meaning |
 | --- | --- | --- |
-| URI path, or `rocksdb_path` | required absolute path | Parent directory for the local databases |
-| `rocksdb_async` | `true` | Return after Local publication and queue publication; `false` additionally waits for the corresponding WAL write |
-| `rocksdb_queue_items` | `1024` | Maximum queued/reserved persistence jobs |
-| `rocksdb_queue_bytes` | `67108864` | Maximum retained encoded job memory |
-| `rocksdb_sync_timeout_ms` | `30000` | Timeout for a persistence-prefix wait |
+| `async_max_size` | `102400` | Maximum reserved/queued/in-flight Key operations in this Instance's single write queue |
+| `async_max_batch` | `204800` | Maximum Key entries combined in one background write |
+| `async_sync_timeout_ms` | `30000` | Timeout for an explicit persistence-prefix wait, in milliseconds |
+
+For example, append `&async_max_size=204800&async_max_batch=204800` to reuse existing capacity and batch-size settings. A multi-Key request consumes one capacity slot per Key operation; repeated keys count separately. Metadata and empty jobs each reserve one slot so they cannot bypass the limit. Capacity is released only after the writer removes a completed or cancelled job. The queue-size metrics also use Key-operation units, matching async Redis. Redis applies its capacity per queue; RocksDB has one queue and does not multiply capacity by `async_queue_count`.
+
+The writer drains currently available jobs without an intentional batching delay. Redis's queue-count, enqueue-wait and batch-wait settings do not configure the RocksDB writer. Internal defaults also bound retained job memory to 64 MiB and each write group to 64 jobs / 16 MiB. These byte budgets protect memory independently of the shared Key limits. A first accepted job larger than a batch limit runs alone; batch limits do not reject an otherwise admitted job.
+
+Only three RocksDB-specific controls remain:
+
+| URI parameter | Default | Purpose |
+| --- | --- | --- |
+| `rocksdb_async` | `true` | Return after Local and queue publication; `false` waits for the corresponding WAL write |
+| `rocksdb_drop_on_queue_full` | `true` in asynchronous memory-primary mode | Preserve accepted ordinary memory operations when their persistence backup cannot fit in the queue; `false` rejects before changing Local |
+| `rocksdb_queue_bytes` | `67108864` | Limit retained pending persistence-job memory in bytes, independently of Key count |
+
+These controls are independent: `memory_primary` selects the authoritative view, rather than whether to wait for WAL; `force_deleting_async_enqueue` governs specific forced-deletion paths, rather than the ordinary-write overload policy; Local `capacity` budgets the online index in MiB, rather than pending persistence bytes.
+
+Queue-full dropping defaults to strict admission in synchronous and non-memory-primary modes; explicitly enabling dropping there returns `EC_BADARGS`. Recovery, direct persistent, forced and per-instance metadata writes remain strict in all modes.
+
+The following existing configuration fields and Local/indexer options continue to be used:
+
+| Existing setting | Purpose |
+| --- | --- |
+| `storage_type=cached`, `storage_uri` | Combine the Local online index and selected persistent backend |
+| `memory_primary=true` | Serve from Local after recovery and apply ordinary memory operations first |
+| `persistent_type=rocksdb` | Select the new RocksDB backend through the existing backend-selection field |
+| `cache_type=local` | Select the existing Local backend; this is already the default cache type |
+| URI path | Locate the persistent database root, for example `rocksdb:///var/lib/tair-kvcache/meta` |
+| `capacity` | Local online-index budget in MiB |
+| `num_shard_bits`, `num_item_mutex_shard_bits` | Local data and item-lock shard sizing, expressed as powers of two |
+| `sample_times` | Existing Local sampling control |
+| `max_key_count`, `mutex_shard_num`, `batch_key_size` | Existing per-indexer Key capacity, lock-shard count and request-batch splitting |
+| `persist_metadata_interval_time_ms` | Existing interval for auxiliary metadata snapshots |
+| `force_deleting_async_enqueue` | Existing forced-enqueue policy for specific deletion paths |
+
+Redundant configuration entry points have been removed, including their aliases:
+
+| Removed parameter | Replacement |
+| --- | --- |
+| `rocksdb_path` | Put the local root in the `rocksdb://` URI path |
+| `rocksdb_queue_items` | Use `async_max_size`, in Key-operation units |
+| `rocksdb_max_batch_keys` | Use `async_max_batch` |
+| `rocksdb_sync_timeout_ms` | Use `async_sync_timeout_ms` |
+| `rocksdb_max_batch_jobs` | Internal 64-job grouping protection; tune logical batch size through `async_max_batch` |
+| `rocksdb_max_batch_bytes` | Internal 16 MiB grouping protection; tune logical batch size through `async_max_batch` |
+
+Supplying any removed name returns `EC_BADARGS` with a migration message, even when its replacement is also supplied. There is no legacy Job-capacity mode. Do not copy an old Job-count value directly into the Key limit: a 1024-Key job consumes 1024 Key slots. Removing the old entry points does not change the independent byte budget; retain `rocksdb_queue_bytes=268435456` when the intended pending-job budget is 256 MiB.
 
 Each Instance uses a separate `instance-<hex-encoded-instance-id>` database directory below the configured root. Preserve these directories across manager restarts. Database file locking prevents concurrent opens of the same directory. Stored format and Instance identity are checked before using an existing database.
 
@@ -36,22 +81,40 @@ The serving data stays in the existing Local backend. There is no additional gen
 
 ```text
 Validate and prepare the requested location/property changes
-  -> Reserve bounded persistence queue space and encode the field changes
+  -> Reserve persistence queue space and encode the field changes
+     (or prepare a dropped-backup result if the configured policy permits it)
   -> Apply the original Local operation
-  -> Publish only the items accepted by Local
+  -> Publish or count dropped backups only for items accepted by Local
   -> Return the original per-item result, subject to persistence admission errors
 
 Background writer, in reservation order:
-  -> Build one WriteBatch for the job
-  -> Write the field changes and persistence sequence with WAL enabled, sync=true
-  -> Complete the job and release queue capacity
+  -> Take consecutive published jobs already available at the queue head
+  -> Combine their changes in one WriteBatch, within the batch limits
+  -> Write the changes and final sequence with WAL enabled, sync=true
+  -> Complete the group and release its queue capacity
 ```
 
-Queue reservation happens before the Local mutation. A queue-capacity rejection therefore leaves the Local index unchanged. An abandoned reservation is cancelled so it cannot block later jobs. This mechanism does not wait for several client requests to accumulate.
+One writer serves each Instance database. It preserves job and field-operation order and does not pass an unpublished reservation at the queue head. It drains currently available jobs without an intentional batching delay. A write failure does not advance the durable prefix or allow later writes to bypass that failure. Grouping amortizes a WAL synchronization across jobs; it does not increase the queue's capacity.
+
+Queue reservation happens before the Local mutation. With `rocksdb_drop_on_queue_full=false`, a capacity rejection returns `EC_OUT_OF_LIMIT` with the Local index unchanged. An abandoned reservation is cancelled so it cannot block later jobs.
+
+With `rocksdb_drop_on_queue_full=true`, an ordinary Running memory-primary write may update Local successfully even when its persistence backup cannot enter the queue. Local failures are still returned unchanged. Only the backup is dropped; it receives no persistence sequence and is not retried automatically. A Local-accepted deletion with `EC_NOENT` also counts as a dropped backup because an older persistent value may still need removal. Abandoned reservations and items rejected by Local do not count as dropped backups.
+
+The policy applies only to queue-capacity exhaustion. Invalid requests, allocation failures and real RocksDB IO or corruption errors are not converted into successful writes. Dropping backups protects foreground availability during overload; increasing queue limits only absorbs a longer burst and does not increase sustained persistence throughput.
 
 With `rocksdb_async=true`, a successful response can precede WAL completion. A process crash can lose that acknowledged tail even when its disk survives. With `rocksdb_async=false`, the corresponding successful metadata write waits for its WAL. This setting does not change the other steps required by the original public operation.
 
-`Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys. Normal Close drains published jobs. An unpublished reservation at Close immediately fails pending waits and makes Close unsuccessful. Concurrent Close calls are serialized; active disk readers finish before the database is released.
+Without dropped backups, `Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys.
+
+The first backup actually dropped after a Local-accepted change marks that backend object's backup as incomplete. Ordinary memory-index service continues, but explicit `Sync(keys)` and `SyncAll()` return `false`: draining the admitted jobs cannot prove that the dropped memory changes were persisted. This flag survives Close/Open on the same backend object. It conservatively pauses physical reclamation paths that require a successful Sync, including reclamation for unrelated keys. Indexer retirement also fails while this object cannot satisfy its SyncAll barrier. Direct and forced persistence operations remain strict, and internal disk reads and metadata operations can still wait for the actual admitted prefix. A successful later Merge or an empty queue does not clear the incomplete-backup flag.
+
+Normal Close drains published jobs. Successful queue draining or resource closure does not mean that previously dropped backups were recovered. An unpublished reservation at Close immediately fails pending waits and makes Close unsuccessful. Concurrent Close calls are serialized; active disk readers finish before the database is released.
+
+`AsyncWriteStats.dropped_key_count` records Local-accepted key operations whose backups were dropped, including repeated updates to the same key. Queue-size metrics count reserved Key slots, including metadata and empty-job slots; flush-key metrics count applied Key entries. These sampled statistics can be reset by collection; a zero sample does not prove that no backup has ever been dropped.
+
+The existing async Redis reporting path also exports this count as `cache_manager_instance.async_dropped_key_count`, with `instance_group` and `instance_id` labels. The default Prometheus name is `kvcm_cache_manager_instance_async_dropped_key_count`. It is a gauge of drops during the collection interval, normally five seconds, rather than a lifetime counter. A value above zero indicates dropped backups; do not apply a counter rate function to it.
+
+The first actual drop also emits a WARN containing `rocksdb persistence backup dropped`. Further warnings are limited to once per 30 seconds per backend object while drops continue. Each warning includes the Instance, operation, capacity-limit reason, current operation's dropped key count, lifetime dropped key count, incoming bytes, and the Job count, Key occupancy/capacity and byte occupancy/capacity captured when admission failed. For an oversized request, incoming bytes include the encoded prefix through the first entry that exceeds the limit, rather than the unencoded remainder. Reasons distinguish an exhausted Key limit (`queue_key_limit`), exhausted queued bytes (`queue_byte_limit`), and a single job exceeding the byte limit (`job_byte_limit`). Lifetime warning counts and throttling are independent of sampled metrics; every accepted dropped key still contributes to the metric. Logging happens after releasing the persistence-state lock and does not include keys, values or storage URIs.
 
 Background write failures and native RocksDB corruption/IO failures remain sticky. The affected Instance rejects further metadata operations. A failed write is not skipped to publish a later durable prefix. Existing requests may already have changed memory, so an error must not be interpreted as proof that nothing happened.
 
@@ -71,7 +134,7 @@ The same codec also handles the existing compact location representation. Values
 - `DeleteLocations`: Merge erasures for the supplied location fields.
 - `Delete`: remove the whole business key.
 
-Deleted or failed Local items retain the original conditional second-stage semantics. In particular, a deletion with `EC_NOENT` can still remove an older persistent value. Empty field maps are treated consistently by lookup, existence checks and scans. Recreating a deleted key cannot resurrect fields from its previous value.
+Deleted or failed Local items retain the original conditional second-stage semantics. In particular, an admitted deletion with `EC_NOENT` can still remove an older persistent value. Empty field maps are treated consistently by lookup, existence checks and scans. When the relevant writes are admitted, recreating a deleted key cannot resurrect fields from its previous value. Dropped backups do not have this convergence guarantee.
 
 The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; the database marker is `kvcm-fieldmap-v1`. Metadata counters use a separate key. Each persistence batch records its sequence together with its changes. Automatic RocksDB flush and compaction remain enabled; no periodic full-database compaction or 100 ms WAL timer is introduced.
 
@@ -79,7 +142,9 @@ The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; the database ma
 
 On restart, RocksDB opens the same Instance directory and recovers its SST/WAL state. The existing cached-backend recovery scans persisted keys, decodes their location/property values, and fills the existing Local index. The manager keeps ordinary operations for that Instance unavailable until the recovery pass is complete. Auxiliary metadata reads needed by recovery remain available.
 
-The query layer propagates recovery and persistence-health errors instead of reporting them as ordinary cache misses. Write sessions retain their original process-local lifecycle; persistence of a location does not make an old write session resumable. Auxiliary counters keep their existing periodic-snapshot behavior and may lag record changes after an abrupt exit. Retiring an indexer waits for auxiliary-metadata deletion to reach WAL before releasing its backend.
+When dropping on a full queue is enabled, persisted metadata can omit successful memory updates or retain records and fields that memory has removed. Recovery can therefore produce missing or stale index entries, even after a graceful shutdown. Later partial Merge operations do not reconstruct dropped fields or deletions. Creating a new backend object removes the old object's in-memory incomplete-backup flag, but does not repair its database. This default policy in asynchronous memory-primary mode provides best-effort backups rather than complete recovery of the pre-restart Local index.
+
+The query layer propagates recovery and persistence-health errors instead of reporting them as ordinary cache misses. Write sessions retain their original process-local lifecycle; persistence of a location does not make an old write session resumable. Auxiliary counters keep their existing periodic-snapshot behavior and may lag record changes after an abrupt exit. With dropped backups, these counters may differ in either direction from the persisted records and cannot prove backup completeness. Retiring an indexer waits for auxiliary-metadata deletion to reach WAL before releasing its backend.
 
 A lost disk is outside this single-node recovery boundary. Keeping a second manager process without metadata replication does not provide replacement-machine recovery for this backend.
 

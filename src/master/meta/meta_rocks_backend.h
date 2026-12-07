@@ -122,6 +122,13 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
+    ErrorCode ReserveWriteImpl(MetaWriteKind kind,
+                               const KeyVector &keys,
+                               const CacheLocationMapVector *locations,
+                               const PropertyMapVector *properties,
+                               const LocationIdsPerKey *location_ids,
+                               std::unique_ptr<MetaWriteReservation> *reservation,
+                               bool allow_drop) noexcept;
     ErrorCode SubmitMetadata(const FieldMap *fields) noexcept;
     std::vector<ErrorCode> Submit(MetaWriteKind kind,
                                   RequestContext *request_context,

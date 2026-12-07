@@ -1,8 +1,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -24,11 +27,12 @@ extern char **environ;
 namespace kv_cache_manager {
 namespace {
 using Clock = std::chrono::steady_clock;
-std::shared_ptr<MetaIndexerConfig> RocksConfig(const std::string &root) {
+std::shared_ptr<MetaIndexerConfig> RocksConfig(const std::string &root, const std::string &parameters = "") {
     auto storage = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
     storage->SetStorageUri("rocksdb://" + root +
                            "?persistent_type=rocksdb&cache_type=local&capacity=16&num_shard_bits=2&"
-                           "num_item_mutex_shard_bits=2&rocksdb_async=true&rocksdb_sync_timeout_ms=10000");
+                           "num_item_mutex_shard_bits=2&rocksdb_async=true&async_sync_timeout_ms=10000" +
+                           parameters);
     storage->SetMemoryPrimary(true);
     auto config = std::make_shared<MetaIndexerConfig>(1000, 4, 16, storage);
     config->SetPersistMetaDataIntervalTimeMs(0);
@@ -75,6 +79,31 @@ void ExpectLocations(const CacheLocationMapVector &actual, const CacheLocationMa
         }
     }
 }
+struct WriteGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false, released = false;
+    ErrorCode Wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+        return EC_OK;
+    }
+    bool Entered() {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+    }
+    void Release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        changed.notify_all();
+    }
+};
+struct ReleaseWriteOnExit {
+    std::shared_ptr<WriteGate> gate;
+    ~ReleaseWriteOnExit() { gate->Release(); }
+};
 class MetaIndexerRocksRecoveryTest : public testing::Test {
 protected:
     std::string root;
@@ -89,6 +118,78 @@ protected:
         std::filesystem::remove_all(root, ignored);
     }
 };
+TEST_F(MetaIndexerRocksRecoveryTest, QueueOverflowPolicyControlsLocalWritesAndRecoversOnlyPersistedKeys) {
+    RequestContext context("native-rocks-queue-overflow");
+    const KeyVector keys{1, 2};
+    const CacheLocationMapVector expected{{{"first", Location("first", "persisted")}},
+                                          {{"second", Location("second", "not-persisted")}}};
+    for (const std::string setting : {"", "false", "true"}) {
+        const bool drop = setting != "false";
+        const std::string instance = setting.empty() ? "default-instance" : setting + "-instance";
+        SCOPED_TRACE(instance);
+        const auto config =
+            RocksConfig(root, "&async_max_size=1" + (setting.empty() ? "" : "&rocksdb_drop_on_queue_full=" + setting));
+        {
+            MetaIndexer writer;
+            ASSERT_EQ(EC_OK, writer.Init(instance, config));
+            ASSERT_TRUE(Ready(writer));
+            ASSERT_TRUE(writer.SyncAll());
+            auto *rocks = dynamic_cast<MetaRocksBackend *>(writer.backend_manager_->persistent_backend_.get());
+            ASSERT_NE(nullptr, rocks);
+            const auto gate = std::make_shared<WriteGate>();
+            ReleaseWriteOnExit release{gate};
+            rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+
+            CacheLocationMapVector first{expected[0]};
+            PropertyMapVector first_properties{{{"BP#value", "persisted"}}};
+            ASSERT_NO_FATAL_FAILURE(ExpectResult(writer.Put(&context, {1}, first, first_properties), {EC_OK}));
+            ASSERT_TRUE(gate->Entered());
+            CacheLocationMapVector second{expected[1]};
+            PropertyMapVector second_properties{{{"BP#value", "not-persisted"}}};
+            ASSERT_NO_FATAL_FAILURE(ExpectResult(writer.Put(&context, {2}, second, second_properties),
+                                                 {drop ? EC_OK : EC_OUT_OF_LIMIT},
+                                                 drop ? EC_OK : EC_ERROR));
+
+            CacheLocationMapVector queried;
+            PropertyMapVector properties;
+            const std::vector<ErrorCode> errors{EC_OK, drop ? EC_OK : EC_NOENT};
+            ASSERT_NO_FATAL_FAILURE(
+                ExpectResult(writer.Get(&context, keys, queried, properties), errors, drop ? EC_OK : EC_PARTIAL_OK));
+            ASSERT_NO_FATAL_FAILURE(
+                ExpectLocations(queried, drop ? expected : CacheLocationMapVector{expected[0], {}}));
+            ASSERT_TRUE(writer.backend_manager_->cache_backend_);
+            CacheLocationMapVector hot;
+            PropertyMapVector hot_properties;
+            ASSERT_EQ(errors, writer.backend_manager_->cache_backend_->Get(&context, keys, hot, hot_properties));
+            ASSERT_NO_FATAL_FAILURE(ExpectLocations(hot, queried));
+            EXPECT_EQ(EC_OK, writer.GetHealth());
+            EXPECT_EQ(drop ? 1 : 0, rocks->GetAsyncWriteStats().dropped_key_count);
+            EXPECT_EQ(0, rocks->GetAsyncWriteStats().dropped_key_count);
+
+            gate->Release();
+            EXPECT_EQ(!drop, writer.SyncAll());
+            EXPECT_EQ(EC_OK, writer.GetHealth());
+        }
+        {
+            MetaIndexer recovered;
+            ASSERT_EQ(EC_OK, recovered.Init(instance, config));
+            ASSERT_TRUE(Ready(recovered));
+            CacheLocationMapVector hot;
+            PropertyMapVector properties;
+            ASSERT_TRUE(recovered.backend_manager_->cache_backend_);
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
+                      recovered.backend_manager_->cache_backend_->Get(&context, keys, hot, properties));
+            ASSERT_NO_FATAL_FAILURE(ExpectLocations(hot, {expected[0], {}}));
+            EXPECT_EQ("persisted", properties[0].at("BP#value"));
+            CacheLocationMapVector queried;
+            ASSERT_NO_FATAL_FAILURE(
+                ExpectResult(recovered.Get(&context, keys, queried, properties), {EC_OK, EC_NOENT}, EC_PARTIAL_OK));
+            ASSERT_NO_FATAL_FAILURE(ExpectLocations(queried, hot));
+            EXPECT_TRUE(recovered.SyncAll());
+            EXPECT_EQ(EC_OK, recovered.GetHealth());
+        }
+    }
+}
 TEST_F(MetaIndexerRocksRecoveryTest, ProductionFactoryRecoversHotLocationsPropertiesAndDeletesWithoutRevival) {
     RequestContext context("native-rocks-recovery");
     const auto config = RocksConfig(root);
