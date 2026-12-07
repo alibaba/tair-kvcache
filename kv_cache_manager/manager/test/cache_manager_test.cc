@@ -9263,10 +9263,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
          [=](auto *event, int64_t key, const std::string &host) {
              configure_valid_add(event, key, host)->mutable_specs(0)->clear_name();
          }},
-        {"add_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &host) {
-             configure_valid_add(event, key, host)->mutable_specs(0)->set_name("unregistered");
-         }},
         {"add_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
              auto *params = configure_valid_add(event, key, host);
@@ -9314,10 +9310,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->set_spec_names(0, "");
          }},
-        {"delete_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &) {
-             configure_valid_delete(event, key)->set_spec_names(0, "unregistered");
-         }},
         {"delete_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->add_spec_names("tp0");
@@ -9341,10 +9333,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
         {"snapshot_empty_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
              configure_valid_snapshot(event, key, host)->mutable_specs(0)->clear_name();
-         }},
-        {"snapshot_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &host) {
-             configure_valid_snapshot(event, key, host)->mutable_specs(0)->set_name("unregistered");
          }},
         {"snapshot_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
@@ -9408,7 +9396,7 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
     }
 }
 
-TEST_F(CacheManagerTest, TestReportEventUnregisteredSpecIsIsolatedFromValidItem) {
+TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromLogicalSpec) {
     const std::string host = "192.168.12.200:8080";
     const int64_t invalid_key = 95'900;
     const int64_t valid_key = 95'901;
@@ -9416,11 +9404,13 @@ TEST_F(CacheManagerTest, TestReportEventUnregisteredSpecIsIsolatedFromValidItem)
     ASSERT_NE(nullptr, event_backend);
     ASSERT_EQ(EC_OK, event_backend->RegisterNode("test_instance", host, {"mem"}));
 
-    auto request = MakeAddRequest(host, invalid_key, "unregistered_spec");
-    request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_name("unregistered");
-    *request.add_events() = MakeAddRequest(host, valid_key, "registered_spec").events(0);
+    auto request = MakeAddRequest(host, invalid_key, "empty_spec");
+    request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->clear_name();
+    auto *valid = request.add_events();
+    *valid = MakeAddRequest(host, valid_key, "logical_spec").events(0);
+    valid->mutable_block_add()->mutable_specs(0)->set_name("F");
 
-    const auto [ec, response] = CallReportEvent(request, "unregistered_spec_isolated");
+    const auto [ec, response] = CallReportEvent(request, "empty_spec_isolated");
     EXPECT_EQ(EC_PARTIAL_OK, ec);
     EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.header().status().code());
     ASSERT_EQ(2, response.item_results_size());
@@ -9428,6 +9418,38 @@ TEST_F(CacheManagerTest, TestReportEventUnregisteredSpecIsIsolatedFromValidItem)
     EXPECT_EQ(proto::meta::OK, response.item_results(1));
     EXPECT_TRUE(QueryRawEventReportUris(invalid_key).empty());
     EXPECT_FALSE(QueryRawEventReportUris(valid_key).empty());
+}
+
+TEST_F(CacheManagerTest, TestReportEventDeleteMatchesLogicalSpecStoredByAddAndSnapshot) {
+    const std::string host = "192.168.12.201:8080";
+    constexpr int64_t key = 95'902;
+    ASSERT_NE(nullptr, InstallEventReportBackend());
+    for (bool snapshot : {false, true}) {
+        SCOPED_TRACE(snapshot);
+        {
+            auto report = snapshot ? MakeSnapshotRequest(host, {{key, "physical"}}) : MakeAddRequest(host, key, "physical");
+            auto *event = report.mutable_events(0);
+            auto *logical = snapshot ? event->mutable_block_snapshot()->mutable_blocks(0)->add_specs()
+                                     : event->mutable_block_add()->add_specs();
+            logical->set_name("F");
+            logical->set_uri("event_report://" + host + "/mem?source=logical");
+            ASSERT_EQ(EC_OK, CallReportEvent(report, "report_two_specs").first);
+        }
+        ASSERT_EQ(2u, QueryRawEventReportUris(key).size());
+
+        auto remove = MakeAddRequest(host, key, "");
+        auto *event = remove.mutable_events(0);
+        event->Clear();
+        event->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+        auto *delta = event->mutable_block_delete();
+        delta->set_block_key(std::to_string(key));
+        delta->set_medium("mem");
+        delta->add_spec_names("F");
+        ASSERT_EQ(EC_OK, CallReportEvent(remove, "delete_logical").first);
+        const auto remaining = QueryRawEventReportUris(key);
+        ASSERT_EQ(1u, remaining.size());
+        EXPECT_NE(std::string::npos, remaining.front().find("source=physical"));
+    }
 }
 
 TEST_F(CacheManagerTest, TestReportEventAcceptsSignedAndUnsignedBlockKeySpellingsWithoutChangingBitPattern) {
@@ -15090,7 +15112,7 @@ TEST_F(SnapshotBatchTest, RejectsInvalidTailBeforeWritingAnyBatch) {
             params->mutable_blocks(4)->mutable_specs(0)->set_uri("invalid_uri");
         },
         [](proto::meta::BlockSnapshotEventParams *params) {
-            params->mutable_blocks(4)->mutable_specs(0)->set_name("unknown_spec");
+            params->mutable_blocks(4)->mutable_specs(0)->clear_name();
         },
         [](proto::meta::BlockSnapshotEventParams *params) { *params->add_blocks() = params->blocks(0); },
         [](proto::meta::BlockSnapshotEventParams *params) {
