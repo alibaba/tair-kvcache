@@ -13,6 +13,8 @@ namespace kv_cache_manager {
 class MetricsRegistry;
 class MetricsReporter;
 
+inline constexpr int kMetaGrpcMaxReceiveMessageBytes = 8 * 1024 * 1024;
+
 // Resolve 0 to hardware concurrency, with at least a poller and a handler,
 // plus one thread per allowed long-lived synchronous stream.
 // -1 keeps the framework default; positive values are explicit limits.

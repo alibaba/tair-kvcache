@@ -1,8 +1,10 @@
 #include "src/master/config/coordination_redis_backend.h"
 
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
@@ -10,6 +12,19 @@
 #include "src/master/common/standard_uri.h"
 
 namespace kv_cache_manager {
+
+namespace {
+uint16_t RedisSlot(std::string_view value) {
+    uint16_t crc = 0;
+    for (unsigned char byte : value) {
+        crc ^= static_cast<uint16_t>(byte) << 8;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+        }
+    }
+    return crc % 16384;
+}
+} // namespace
 
 CoordinationRedisBackend::CoordinationRedisBackend() = default;
 
@@ -134,8 +149,11 @@ ErrorCode CoordinationRedisBackend::Init(const StandardUri &standard_uri) noexce
 
     KVCM_LOG_INFO("Redis coordination backend initialized, cluster_name[%s], lock_prefix[%s], kv_prefix[%s], "
                   "client pool min[%d], max[%d]",
-                  cluster_name.c_str(), lock_key_prefix_.c_str(), kv_key_prefix_.c_str(),
-                  client_min_pool_size, client_max_pool_size);
+                  cluster_name.c_str(),
+                  lock_key_prefix_.c_str(),
+                  kv_key_prefix_.c_str(),
+                  client_min_pool_size,
+                  client_max_pool_size);
     return EC_OK;
 }
 
@@ -306,6 +324,101 @@ ErrorCode CoordinationRedisBackend::Unlock(const std::string &lock_key, const st
     }
 }
 
+std::string CoordinationRedisBackend::GetRedisEpochKey(const std::string &key) const {
+    const auto lock_key = GetRedisLockKey(key);
+    const auto open = lock_key.find('{');
+    const auto close = open == std::string::npos ? std::string::npos : lock_key.find('}', open + 1);
+    std::string tag = lock_key;
+    if (close != std::string::npos && close > open + 1) {
+        tag = lock_key.substr(open + 1, close - open - 1);
+    } else if (lock_key.find('}') != std::string::npos) {
+        // Empty or unmatched braces make Redis hash the entire lock key.
+        // Find a printable tag for that slot instead of embedding those braces.
+        const auto slot = RedisSlot(lock_key);
+        uint32_t candidate = 0;
+        do {
+            tag = std::to_string(candidate++);
+        } while (RedisSlot(tag) != slot);
+    }
+    return "kvcm_epoch:{" + tag + "}:" + lock_key;
+}
+
+ErrorCode CoordinationRedisBackend::UpdateEpochLease(
+    const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+    if (key.empty() || owner.empty() || (action != LeaseAction::Release && ttl_ms <= 0)) {
+        return EC_BADARGS;
+    }
+    // Keep the lock value readable by existing discovery. Its epoch key has no TTL.
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:epoch_lease
+        local holder = redis.call('GET', KEYS[1])
+        local epoch = redis.call('GET', KEYS[2])
+        if ARGV[1] == 'acquire' then
+            if holder then
+                if holder ~= ARGV[2] then return 'busy' end
+                if not epoch then return 'stale' end
+                return epoch
+            else
+                if not epoch and ARGV[5] ~= '' then
+                    redis.call('SET', KEYS[2], ARGV[5])
+                end
+                redis.call('INCR', KEYS[2])
+                epoch = redis.call('GET', KEYS[2])
+            end
+            redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+            return epoch
+        end
+        if not holder then return 'absent' end
+        if holder ~= ARGV[2] or epoch ~= ARGV[4] then return 'stale' end
+        if ARGV[1] == 'renew' then redis.call('PEXPIRE', KEYS[1], ARGV[3])
+        else redis.call('DEL', KEYS[1]) end
+        return epoch
+    )";
+    auto handle = AcquireClient();
+    if (!handle)
+        return EC_TIMEOUT;
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto legacy_key = GetRedisKVKey(key + ".epoch");
+    std::string legacy_epoch;
+    if (action == LeaseAction::Acquire) {
+        // Preserve counters written before the same-slot key format. All old
+        // partition replicas must be stopped before upgrading the cluster.
+        const auto ec = handle->Get(legacy_key, legacy_epoch);
+        if (ec != EC_OK && ec != EC_NOENT)
+            return ec;
+        if (ec == EC_OK) {
+            int64_t value = 0;
+            const auto parsed = std::from_chars(legacy_epoch.data(), legacy_epoch.data() + legacy_epoch.size(), value);
+            if (parsed.ec != std::errc{} || parsed.ptr != legacy_epoch.data() + legacy_epoch.size() || value < 0)
+                return EC_ERROR;
+        }
+    }
+    const char *op = action == LeaseAction::Acquire ? "acquire" : action == LeaseAction::Renew ? "renew" : "release";
+    auto sha = GetCachedScriptSha1(epoch_lease_sha1_);
+    std::string result;
+    auto ec =
+        handle->ExecuteScriptWithFallback(script,
+                                          {GetRedisLockKey(key), epoch_key},
+                                          {op, owner, std::to_string(ttl_ms), std::to_string(epoch), legacy_epoch},
+                                          sha,
+                                          result);
+    if (ec != EC_OK)
+        return ec;
+    UpdateCachedScriptSha1(epoch_lease_sha1_, sha);
+    if (result == "busy")
+        return EC_EXIST;
+    if (result == "absent")
+        return EC_NOENT;
+    if (result == "stale")
+        return EC_MISMATCH;
+    uint64_t value = 0;
+    auto parsed = std::from_chars(result.data(), result.data() + result.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != result.data() + result.size() || !value)
+        return EC_ERROR;
+    epoch = value;
+    return EC_OK;
+}
+
 ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,
                                                   std::string &out_current_value,
                                                   int64_t &out_expire_time_ms) {
@@ -364,6 +477,25 @@ ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,
 }
 
 std::string CoordinationRedisBackend::GetRedisKVKey(const std::string &key) const { return kv_key_prefix_ + key; }
+
+ErrorCode CoordinationRedisBackend::CreateValue(const std::string &key, const std::string &value) {
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    std::string created;
+    auto ec = handle->Eval("return redis.call('SETNX', KEYS[1], ARGV[1])", {GetRedisKVKey(key)}, {value}, created);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    if (created == "0") {
+        return EC_EXIST;
+    }
+    return created == "1" ? EC_OK : EC_ERROR;
+}
 
 ErrorCode CoordinationRedisBackend::SetValue(const std::string &key, const std::string &value) {
     if (!initialized_.load(std::memory_order_acquire)) {

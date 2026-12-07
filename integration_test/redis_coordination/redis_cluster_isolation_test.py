@@ -103,7 +103,6 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
                     "kvcm.leader_elector.node_id": f"{cluster}_node_{node_idx}",
                     "kvcm.leader_elector.lease_ms": 5000,
                     "kvcm.leader_elector.loop_interval_ms": 100,
-                    "kvcm.service.advertised_host": "127.0.0.1",
                     "kvcm.service.custom_info": f"{cluster}-worker-{node_idx}",
                     "kvcm.startup_config": self._shell_arg(self._startup_configs[cluster]),
                 })
@@ -341,7 +340,8 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
         leader_ep = cluster_resp["leader_endpoint"]
         node_idx = self.CLUSTER_WORKERS[cluster].index(leader_id)
         self.assertEqual(leader_ep["node_id"], f"{cluster}_node_{node_idx}")
-        self.assertEqual(leader_ep["host"], "127.0.0.1")
+        advertised = KVCMHttpClient(f"http://{leader_ep['host']}:{leader_ep['admin_http_port']}")
+        self.assertTrue(advertised.check_health({"trace_id": "advertised-endpoint"})["is_leader"])
         self.assertEqual(leader_ep["custom_info"], f"{cluster}-worker-{node_idx}")
 
         follower_id = next(worker_id for worker_id in self.CLUSTER_WORKERS[cluster] if worker_id != leader_id)
@@ -349,6 +349,7 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
             "trace_id": f"trace_follower_cluster_info_{cluster}",
         })
         self.assertEqual(follower_resp["leader_node_id"], cluster_resp["leader_node_id"])
+        self.assertEqual(follower_resp["leader_endpoint"]["host"], leader_ep["host"])
         self.assertEqual(follower_resp["leader_endpoint"]["admin_http_port"], leader_ep["admin_http_port"])
 
     def _assert_cluster_leader(self, cluster, expected_leader_id, admin_clients):
