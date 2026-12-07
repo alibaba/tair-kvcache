@@ -36,9 +36,10 @@ class CoverageReportTest(unittest.TestCase):
                 workspace,
                 ["kv_cache_manager/"],
             )
+            self.assertEqual(set(coverage), {"kv_cache_manager/manager/cache_manager.cc"})
             self.assertEqual(
-                coverage,
-                {"kv_cache_manager/manager/cache_manager.cc": {10: 1, 11: 0, 12: 3}},
+                coverage["kv_cache_manager/manager/cache_manager.cc"].lines,
+                {10: 1, 11: 0, 12: 3},
             )
 
             diff = coverage_report.parse_unified_diff(
@@ -68,6 +69,8 @@ class CoverageReportTest(unittest.TestCase):
             overall = coverage_report.summarize_coverage(coverage)
             self.assertEqual(overall["covered_lines"], 2)
             self.assertEqual(overall["coverable_lines"], 3)
+            self.assertIsNone(overall["function_rate"])
+            self.assertIsNone(overall["branch_rate"])
 
             diff_summary = coverage_report.summarize_diff_coverage(coverage, diff)
             self.assertEqual(diff_summary["covered_lines"], 2)
@@ -76,6 +79,9 @@ class CoverageReportTest(unittest.TestCase):
                 diff_summary["uncovered_lines"],
                 {"kv_cache_manager/manager/cache_manager.cc": [11]},
             )
+            comment = coverage_report.render_markdown(overall, diff_summary, "main", "HEAD")
+            self.assertIn("| Overall | 66.67% (2 / 3) | N/A | N/A |", comment)
+            self.assertIn("| Changed lines | 66.67% (2 / 3) | — | — |", comment)
 
     def test_empty_diff_rate_is_not_applicable(self):
         diff_summary = coverage_report.summarize_diff_coverage({}, {})
@@ -99,7 +105,10 @@ class CoverageReportTest(unittest.TestCase):
                 lcov, workspace, ["src/master/", "kv_cache_manager/"]
             )
 
-        self.assertEqual(coverage, {master_source: {7: 1}, client_source: {9: 2}})
+        self.assertEqual(
+            {path: file.lines for path, file in coverage.items()},
+            {master_source: {7: 1}, client_source: {9: 2}},
+        )
 
     def test_lcov_duplicate_source_records_are_accumulated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -110,12 +119,25 @@ class CoverageReportTest(unittest.TestCase):
                     """\
                     TN:
                     SF:kv_cache_manager/common/env_util.cc
+                    FNDA:0,covered_later
+                    FNDA:0,never_called
+                    BRDA:7,0,0,-
+                    BRDA:7,1,0,0
+                    BRDA:7,1,0,-
                     DA:7,1
                     DA:8,0
                     end_of_record
                     SF:kv_cache_manager/common/env_util.cc
+                    FNDA:2,covered_later
+                    BRDA:7,0,0,2
+                    BRDA:7,1,0,-4
+                    BRDA:7,1,1,1
                     DA:7,2
                     DA:8,3
+                    end_of_record
+                    SF:external/dependency.cc
+                    FNDA:1,excluded
+                    BRDA:7,0,0,1
                     end_of_record
                     """
                 ),
@@ -124,7 +146,15 @@ class CoverageReportTest(unittest.TestCase):
 
             coverage = coverage_report.parse_lcov(lcov, workspace, ["kv_cache_manager/"])
 
-        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"], {7: 3, 8: 3})
+        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"].lines, {7: 3, 8: 3})
+        overall = coverage_report.summarize_coverage(coverage)
+        self.assertEqual(overall["covered_functions"], 1)
+        self.assertEqual(overall["coverable_functions"], 2)
+        self.assertEqual(overall["covered_branches"], 2)
+        self.assertEqual(overall["coverable_branches"], 3)
+        diff = coverage_report.summarize_diff_coverage(coverage, {})
+        comment = coverage_report.render_markdown(overall, diff, "main", "HEAD")
+        self.assertIn("| Overall | 100.00% (2 / 2) | 50.00% (1 / 2) | 66.67% (2 / 3) |", comment)
 
     def test_lcov_duplicate_lines_within_record_are_accumulated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -141,7 +171,7 @@ class CoverageReportTest(unittest.TestCase):
 
             coverage = coverage_report.parse_lcov(lcov, workspace, ["kv_cache_manager/"])
 
-        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"], {7: 3})
+        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"].lines, {7: 3})
 
     def test_lcov_negative_line_hits_are_clamped_to_zero(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -161,7 +191,7 @@ class CoverageReportTest(unittest.TestCase):
 
             coverage = coverage_report.parse_lcov(lcov, workspace, ["kv_cache_manager/"])
 
-        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"], {7: 0})
+        self.assertEqual(coverage["kv_cache_manager/common/env_util.cc"].lines, {7: 0})
 
 
 if __name__ == "__main__":

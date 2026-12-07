@@ -72,7 +72,7 @@ bazelisk info --announce_rc repository_cache
 - 启用ASAN：上述命令后添加 ```--config=debug --config=asan --test_env ASAN_OPTIONS=detect_odr_violation=0```
 - 覆盖率：
   - ```tools/coverage/run_coverage.sh``` 默认运行 ```//src/master/... //kv_cache_manager/... //integration_test/...```，摘要统计 ```src/master/``` 和 ```kv_cache_manager/``` 下的源码。需安装 ```genhtml```，也可以加 ```--no-html``` 跳过 HTML 报告。
-  - 查看 ```coverage/coverage-summary.md``` 中的全量/增量结果，或打开 ```coverage/html/index.html``` 查看逐文件、逐行和分支覆盖率。CI 会在 PR 中更新摘要并上传完整报告。
+  - ```coverage/coverage-summary.md``` 和 PR 评论展示全量行、函数、分支覆盖率，以及改动行覆盖率。打开 ```coverage/html/index.html``` 可查看详细报告，CI 会将其随覆盖率产物上传。
 ### 测试资源清理
 
 测试结束后会自动清理资源。测试工作目录位于 bazel runfiles 目录中，不会污染源代码目录。如果测试异常退出，可能需要手动清理：
