@@ -1162,6 +1162,22 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     return {ec, CacheLocationViewVecWrapper(std::move(cache_locations))};
 }
 
+ErrorCode CacheManager::UpdateCacheKeyMeta(RequestContext *request_context,
+                                           const std::string &instance_id,
+                                           const KeyVector &keys,
+                                           const std::string &cache_key_meta) {
+    SPAN_TRACER(request_context);
+    if (instance_id.empty() || cache_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes) {
+        request_context->error_tracer()->AddErrorMsg("invalid instance_id or cache_key_meta size");
+        return EC_BADARGS;
+    }
+    const auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
+    if (!indexer) {
+        return EC_INSTANCE_NOT_EXIST;
+    }
+    return indexer->UpdateCacheKeyMeta(request_context, keys, cache_key_meta).ec;
+}
+
 ErrorCode CacheManager::ReportOptimizerEvent(RequestContext *request_context,
                                              const std::string &instance_id,
                                              const KeyVector &keys,

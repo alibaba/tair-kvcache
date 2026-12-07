@@ -158,10 +158,14 @@ public:
         // EC_OK 时是可供业务使用的 location id；失败时若非空，仅可作为回滚定位符。
         std::string location_id;
     };
+    // Migration may name source replicas whose current metadata is inherited
+    // under the same shard lock as destination admission; missing/non-serving
+    // sources fail without creating a destination.
     ErrorCode BatchAddLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
-                               std::vector<AddLocationResult> &out_results);
+                               std::vector<AddLocationResult> &out_results,
+                               const LocationIdVector &metadata_source_ids = {});
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.

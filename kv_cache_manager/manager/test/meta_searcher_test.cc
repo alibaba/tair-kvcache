@@ -957,6 +957,32 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsAppendsAndOverwrites) {
     EXPECT_EQ("event_report://127.0.0.1:8080/mem", spec_uris["full_3"]);
 }
 
+TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
+    for (const bool replace : {false, true}) {
+        const KeyType key = replace ? 10021 : 10020;
+        const std::string id = "kvs#event_report_l2#mem#refresh:8080";
+        std::vector<std::vector<MetaSearcher::MergeLocationSpecsTask>> merge{{
+            {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
+             {LocationSpec("tp0", "event_report://refresh:8080/mem?size=7")}}
+        }};
+        std::vector<ErrorCode> results;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
+        ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {key}, "P").ec);
+        if (replace) {
+            std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks{{
+                {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
+                 {LocationSpec("tp0", "event_report://refresh:8080/mem?size=9")}}
+            }};
+            ASSERT_EQ(EC_OK, meta_searcher_->BatchReplaceLocationSpecs(request_context_.get(), {key}, tasks, results));
+        } else {
+            ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
+        }
+        CacheLocationMapVector current;
+        ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), {key}, current).ec);
+        EXPECT_EQ("P", current[0].at(id)->cache_key_meta());
+    }
+}
+
 TEST_F(MetaSearcherTest, TestBatchMergeSingleSpecReplacementCachesValidatedTotalSize) {
     const KeyType key = 10009;
     const std::string location_id = "kvs#event_report_l2#mem#size-hint:8080";

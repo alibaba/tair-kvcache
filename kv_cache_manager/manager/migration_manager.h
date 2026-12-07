@@ -72,6 +72,8 @@ public:
         // 可留空，由 PrepareCopyTask 兼容性地重读 meta。
         std::vector<LocationSpec> src_specs;
         int64_t src_create_time = 0;
+        // Admission snapshot only. Destination admission rereads metadata
+        // under the shard lock; this value must never overwrite that result.
         std::string src_cache_key_meta;
     };
 

@@ -74,6 +74,12 @@ public:
                                              const BlockMask &success_block,
                                              const Locations &locations) = 0;
 
+    virtual ClientErrorCode UpdateCacheKeyMeta(const std::string &trace_id,
+                                               const std::string &instance_id,
+                                               const KeyVector &keys,
+                                               const std::string &cache_key_meta) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
     virtual ClientErrorCode RemoveCache(const std::string &trace_id,
                                         const std::string &instance_id,
                                         const KeyVector &keys,

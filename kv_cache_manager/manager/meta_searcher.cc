@@ -2318,9 +2318,11 @@ ErrorCode MetaSearcher::BatchGetLocation(RequestContext *request_context,
 ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
                                          const KeyVector &keys,
                                          const CacheLocationVector &locations,
-                                         std::vector<AddLocationResult> &out_results) {
+                                         std::vector<AddLocationResult> &out_results,
+                                         const LocationIdVector &metadata_source_ids) {
     out_results.assign(keys.size(), AddLocationResult{});
-    if (keys.size() != locations.size()) {
+    if (keys.size() != locations.size() ||
+        (!metadata_source_ids.empty() && metadata_source_ids.size() != keys.size())) {
         for (auto &result : out_results) {
             result.ec = EC_BADARGS;
         }
@@ -2334,7 +2336,8 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
                         ErrorCode get_ec,
                         size_t index,
                         PropertyMap &upsert_property_map,
-                        CacheLocationMap &out_new_locations) -> ModifierResult {
+                        CacheLocationMap &out_new_locations,
+                        const CacheLocation *metadata_source = nullptr) -> ModifierResult {
         if (get_ec != ErrorCode::EC_OK && get_ec != ErrorCode::EC_NOENT) {
             KVCM_LOG_WARN("load location failed, key[%lu](%lu) return %d", index, keys[index], get_ec);
             return {ModifierAction::MA_FAIL, get_ec};
@@ -2356,6 +2359,9 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
 
         // build the new CacheLocation with status = CLS_WRITING
         auto new_loc = std::make_shared<CacheLocation>(*locations[index]);
+        if (metadata_source) {
+            new_loc->set_cache_key_meta(metadata_source->cache_key_meta());
+        }
         new_loc->set_id(location_id);
         new_loc->set_status(CLS_WRITING);
         new_loc->set_create_time(batch_create_time);
@@ -2378,7 +2384,29 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteBlock);
-    auto result = meta_indexer_->ReadModifyWriteBlock(request_context, keys, modifier);
+    auto result = metadata_source_ids.empty()
+        ? meta_indexer_->ReadModifyWriteBlock(request_context, keys, modifier)
+        : meta_indexer_->ReadModifyWriteAllLocations(
+              request_context, keys,
+              [&](const CacheLocationMap &existing, ErrorCode ec, size_t index,
+                  PropertyMap &properties, CacheLocationMap &replacements) -> ModifierResult {
+                  if (ec != EC_OK) {
+                      return {MA_FAIL, ec};
+                  }
+                  const auto source = existing.find(metadata_source_ids[index]);
+                  if (source == existing.end() || !source->second || source->second->status() != CLS_SERVING) {
+                      return {MA_FAIL, EC_NOENT};
+                  }
+                  LocationIdVector ids;
+                  ids.reserve(existing.size());
+                  for (const auto &[id, location] : existing) {
+                      ids.push_back(id);
+                  }
+                  // Admission and metadata inheritance share the shard fence
+                  // with UpdateCacheKeyMeta. Never replay the migration's old
+                  // source metadata snapshot after a completed update.
+                  return modifier(ids, ec, index, properties, replacements, source->second.get());
+              });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteBlock);
 
     ErrorCode aggregate_ec = result.ec;
@@ -2738,6 +2766,7 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
                     usage.old_size = GetLocationSpecsSize(locations[location_index]->location_specs());
                 }
                 usage.has_old = true;
+                new_location->set_cache_key_meta(locations[location_index]->cache_key_meta());
             }
             if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
                 // New locations and legacy owned-id locations converge to the
@@ -3029,6 +3058,7 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
                 // directly for this exact case; every CacheLocation field is
                 // assigned below and the incoming spec is still copied once.
                 new_location = std::make_shared<CacheLocation>();
+                new_location->set_cache_key_meta(existing_location->cache_key_meta());
                 if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
                     new_location->set_id(*interned_location_id);
                 } else {

@@ -116,6 +116,45 @@ curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
 
 在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；Group 总配额已满或分配失败返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
 
+## Update Cache Key Metadata
+
+`UpdateCacheKeyMeta` / `POST /api/updateCacheKeyMeta` updates the opaque metadata of
+all current `SERVING` and `WRITING` replicas for the supplied block keys in one
+instance, without transferring KV payload. It does not change location IDs,
+URIs, checksums, creation times, or status. Missing keys and an empty key list are
+successful no-ops; retired replicas are unchanged. Empty metadata clears the
+value, and values exceeding 256 bytes are rejected before any updates.
+
+```bash
+curl -X POST http://localhost:6382/api/updateCacheKeyMeta \
+  -H "Content-Type: application/json" \
+  -d '{"trace_id":"consume_1","instance_id":"shared_instance","block_keys":[1234,5678],"cache_key_meta":"UA=="}'
+```
+
+`UA==` encodes the single byte `P`; KVCM does not interpret that value. The C++ SDK
+exposes the non-virtual `MetaClient::UpdateCacheKeyMeta(trace_id, keys, metadata)`
+and `KVCM_HAS_CACHE_KEY_META_UPDATE`. Python HTTP clients use
+`update_cache_key_meta(data)`, with Base64 metadata as in the request above.
+Custom legacy C++ clients and servers without this RPC return
+`ER_SERVICE_UNSUPPORTED`.
+
+The response is `CommonResponse`. Updates are serialized per key with write
+admission, deletion, and migration under the metadata shard lock; a multi-key
+request is not a transaction and can partially succeed on backend errors.
+Retries with the same value are idempotent. Persistence follows the configured
+metadata backend's existing write contract. With an asynchronous backend and no
+synchronous hot cache, this operation waits for accepted writes before
+returning success so that a subsequent ordinary location update sees its result.
+Already-returned read snapshots retain their original metadata. Migration
+copies the source's current metadata when admitting its destination; updates
+to an existing `WRITING` destination survive copy completion. A fresh replica
+written after this update can carry its new writer's metadata; the operation
+does not retain tombstones for missing keys or impose ordering on future writes.
+
+For instance-wide consumption accounting, a caller can retain metadata from
+its read snapshot for statistics, then update all complete prompt block keys
+after successful Prefill. The caller owns these lifecycle semantics.
+
 ## Finish Write Cache
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/finishWriteCache \

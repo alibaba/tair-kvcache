@@ -60,6 +60,27 @@ def _make_mock_response(json_data, status_code=200):
 class TestServiceDiscoveryInit(unittest.TestCase):
     """Tests for resolving manager service-discovery URLs."""
 
+    def test_update_cache_key_meta_sends_opaque_base64_through_http(self):
+        client = KvCacheManagerClient("http://manager.test:8080", auto_discover_leader=False)
+        try:
+            client.session.post = MagicMock(
+                return_value=_make_mock_response(_ok_response_json())
+            )
+            request = {
+                "trace_id": "consume",
+                "instance_id": "shared",
+                "block_keys": [1, 2],
+                "cache_key_meta": "UAA=",
+            }
+            self.assertEqual(client.update_cache_key_meta(request)["header"]["status"]["code"], "OK")
+            self.assertEqual(
+                client.session.post.call_args[0][0],
+                "http://manager.test:8080/api/updateCacheKeyMeta",
+            )
+            self.assertEqual(client.session.post.call_args.kwargs["json"], request)
+        finally:
+            client.close()
+
     def test_static_url_resolves_before_api_request(self):
         client = KvCacheManagerClient(
             "static://10.0.0.1:8080,10.0.0.2:9090",

@@ -198,6 +198,10 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {});
+    ErrorCode UpdateCacheKeyMeta(RequestContext *request_context,
+                                 const std::string &instance_id,
+                                 const KeyVector &keys,
+                                 const std::string &cache_key_meta);
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {

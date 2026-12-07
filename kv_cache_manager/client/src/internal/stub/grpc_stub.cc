@@ -479,6 +479,31 @@ ClientErrorCode GrpcStub::FinishWriteCache(const std::string &trace_id,
     return ER_OK;
 }
 
+ClientErrorCode GrpcStub::UpdateCacheKeyMeta(const std::string &trace_id,
+                                             const std::string &instance_id,
+                                             const KeyVector &keys,
+                                             const std::string &cache_key_meta) {
+    if (cache_key_meta.size() > 256) {
+        return ER_INVALID_PARAMS;
+    }
+    auto stub = GET_AND_CHECK_STUB();
+    proto::meta::UpdateCacheKeyMetaRequest request;
+    SetCommonInfo(request, trace_id, instance_id);
+    for (const auto key : keys) {
+        request.add_block_keys(key);
+    }
+    request.set_cache_key_meta(cache_key_meta);
+    grpc::ClientContext context;
+    proto::meta::CommonResponse response;
+    const auto grpc_status = stub->UpdateCacheKeyMeta(&context, request, &response);
+    if (grpc_status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
+    CHECK_GRPC_STATUS(grpc_status);
+    CHECK_COMMON_HEADER(response);
+    return ER_OK;
+}
+
 ClientErrorCode GrpcStub::RemoveCache(const std::string &trace_id,
                                       const std::string &instance_id,
                                       const KeyVector &keys,
