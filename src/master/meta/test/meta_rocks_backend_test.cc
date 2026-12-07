@@ -6,6 +6,8 @@
 #include <future>
 #include <mutex>
 #include <rocksdb/db.h>
+#include <rocksdb/env.h>
+#include <rocksdb/perf_context.h>
 #include <thread>
 #include <unistd.h>
 
@@ -30,6 +32,14 @@ std::shared_ptr<MetaStorageBackendConfig> Config(const std::string &root, const 
     return config;
 }
 class MetaRocksBackendTest : public testing::Test {
+public:
+    static void SetUpTestSuite() {
+        // Keep the C++ runtime's TLS cleanup key alive until the shared
+        // RocksDB background pools have joined during process shutdown.
+        (void)rocksdb::get_perf_context();
+        (void)rocksdb::Env::Default();
+    }
+
 protected:
     std::string root = Root();
     void TearDown() override {
