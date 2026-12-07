@@ -3492,9 +3492,9 @@ private:
             response_status_.set_message("instance info not found for instance: " + instance_id_);
             return EC_INSTANCE_NOT_EXIST;
         }
-        registered_spec_names_.reserve(instance_info_->location_spec_infos().size());
+        event_spec_names_.reserve(instance_info_->location_spec_infos().size());
         for (const LocationSpecInfo &spec_info : instance_info_->location_spec_infos()) {
-            registered_spec_names_.emplace(spec_info.name(), SharedLocationSpecName(instance_info_, &spec_info.name()));
+            event_spec_names_.emplace(spec_info.name(), SharedLocationSpecName(instance_info_, &spec_info.name()));
         }
 
         return EC_OK;
@@ -3763,6 +3763,15 @@ private:
         ++location.spec_count;
     }
 
+    // Reuse instance-owned names and share each logical name across locations in this request.
+    SharedLocationSpecName ShareSpecName(const std::string &name) {
+        auto [it, inserted] = event_spec_names_.try_emplace(name);
+        if (inserted) {
+            it->second = std::make_shared<const std::string>(name);
+        }
+        return it->second;
+    }
+
     bool BuildSnapshotTask(const ValidatedSnapshotBlock &block, MetaSearcher::ReplaceLocationSpecsTask &task) {
         task = {{}, requested_type_, CacheLocationStatus::CLS_SERVING, {}};
         task.borrowed_interned_location_id = &GetLocationId(*block.medium);
@@ -3786,7 +3795,7 @@ private:
                 }
             }
             LocationSpec spec;
-            spec.set_name(registered_spec_names_.find(source.name())->second);
+            spec.set_name(ShareSpecName(source.name()));
             spec.set_uri(std::move(versioned_uri));
             spec.set_checksum(source.checksum());
             task.specs.push_back(std::move(spec));
@@ -3866,10 +3875,7 @@ private:
         }
         std::uint64_t event_total_size = 0;
         for (const proto::meta::LocationSpec &spec : params.specs()) {
-            const std::unordered_map<std::string_view, SharedLocationSpecName>::const_iterator name_it =
-                registered_spec_names_.find(spec.name());
-            if (name_it == registered_spec_names_.end() ||
-                (params.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second)) {
+            if (params.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second) {
                 per_item_ec_[i] = EC_BADARGS;
                 break;
             }
@@ -3880,7 +3886,7 @@ private:
                 per_item_ec_[i] = spec_ec != EC_OK ? spec_ec : EC_BADARGS;
                 break;
             }
-            validated_spec.name = name_it->second;
+            validated_spec.name = ShareSpecName(spec.name());
             event_total_size += validated_spec.size;
             specs.Push(std::move(validated_spec), params.specs_size());
         }
@@ -3965,7 +3971,7 @@ private:
             seen_spec_names.reserve(params.spec_names_size());
         }
         for (const std::string &spec_name : params.spec_names()) {
-            if (spec_name.empty() || registered_spec_names_.find(spec_name) == registered_spec_names_.end() ||
+            if (spec_name.empty() ||
                 (params.spec_names_size() > 1 && !seen_spec_names.insert(std::string_view(spec_name)).second)) {
                 per_item_ec_[i] = EC_BADARGS;
                 break;
@@ -3999,7 +4005,7 @@ private:
         }
         for (const std::string &spec_name : params.spec_names()) {
             LocationSpec spec;
-            spec.set_name(registered_spec_names_.find(spec_name)->second);
+            spec.set_name(ShareSpecName(spec_name));
             ApplyDeltaSpec(location_mutation, false, std::move(spec), 0);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
@@ -4040,10 +4046,7 @@ private:
                 seen_spec_names.reserve(block.specs_size());
             }
             for (const proto::meta::LocationSpec &spec : block.specs()) {
-                const std::unordered_map<std::string_view, SharedLocationSpecName>::const_iterator name_it =
-                    registered_spec_names_.find(spec.name());
-                if (name_it == registered_spec_names_.end() ||
-                    (block.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second)) {
+                if (block.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second) {
                     per_item_ec_[i] = EC_BADARGS;
                     break;
                 }
@@ -4874,7 +4877,7 @@ private:
     bool event_report_gc_cleanup_ = false;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
-    std::unordered_map<std::string_view, SharedLocationSpecName> registered_spec_names_;
+    std::unordered_map<std::string_view, SharedLocationSpecName> event_spec_names_;
     std::vector<ErrorCode> per_item_ec_;
     std::optional<DeltaMutationGuard> delta_mutations_;
     uint64_t mutation_lifecycle_generation_ = 0;
