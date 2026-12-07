@@ -807,6 +807,16 @@ ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
     return ReserveWriteImpl(kind, keys, locations, properties, ids, out, true);
 }
 
+ErrorCode MetaRocksBackend::ReserveStrictWrite(MetaWriteKind kind,
+                                               RequestContext *,
+                                               const KeyVector &keys,
+                                               const CacheLocationMapVector *locations,
+                                               const PropertyMapVector *properties,
+                                               const LocationIdsPerKey *ids,
+                                               std::unique_ptr<MetaWriteReservation> *out) noexcept {
+    return ReserveWriteImpl(kind, keys, locations, properties, ids, out, false);
+}
+
 ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
                                              const KeyVector &keys,
                                              const CacheLocationMapVector *locations,

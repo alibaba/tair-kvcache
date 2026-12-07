@@ -33,6 +33,13 @@ public:
                            const PropertyMapVector *properties,
                            const LocationIdsPerKey *location_ids,
                            std::unique_ptr<MetaWriteReservation> *reservation) noexcept override;
+    ErrorCode ReserveStrictWrite(MetaWriteKind kind,
+                                 RequestContext *request_context,
+                                 const KeyVector &keys,
+                                 const CacheLocationMapVector *locations,
+                                 const PropertyMapVector *properties,
+                                 const LocationIdsPerKey *location_ids,
+                                 std::unique_ptr<MetaWriteReservation> *reservation) noexcept override;
 
     std::vector<ErrorCode> Put(RequestContext *request_context,
                                const KeyVector &keys,

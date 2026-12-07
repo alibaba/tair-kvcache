@@ -495,9 +495,8 @@ class RecoverFailureLocal : public MetaLocalBackend {
 public:
     using MetaLocalBackend::Delete;
 
-    std::vector<ErrorCode> Delete(RequestContext *ctx,
-                                   const KeyTypeVec &keys,
-                                   const std::vector<ErrorCode> &gate) noexcept override {
+    std::vector<ErrorCode>
+    Delete(RequestContext *ctx, const KeyTypeVec &keys, const std::vector<ErrorCode> &gate) noexcept override {
         if (fail_delete) {
             return std::vector<ErrorCode>(keys.size(), EC_ERROR);
         }
@@ -505,9 +504,9 @@ public:
     }
 
     std::vector<ErrorCode> Get(RequestContext *ctx,
-                                const KeyTypeVec &keys,
-                                CacheLocationMapVector &locations,
-                                PropertyMapVector &properties) noexcept override {
+                               const KeyTypeVec &keys,
+                               CacheLocationMapVector &locations,
+                               PropertyMapVector &properties) noexcept override {
         if (fail_reads) {
             locations.assign(keys.size(), {});
             properties.assign(keys.size(), {});
@@ -819,9 +818,9 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         BatchMetaData cache_batch = MakeBatch({12});
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
                   mgr.cache_backend_->Put(request_context_.get(),
-                                           cache_batch.batch_keys,
-                                           cache_batch.batch_locations,
-                                           cache_batch.batch_properties));
+                                          cache_batch.batch_keys,
+                                          cache_batch.batch_locations,
+                                          cache_batch.batch_properties));
         const size_t persistent_usage = mgr.persistent_backend_->GetMemUsage();
         const size_t cache_usage = mgr.cache_backend_->GetMemUsage();
         ASSERT_GT(persistent_usage, 0u);
@@ -862,8 +861,6 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         EXPECT_EQ(INT64_MAX, dummy.GetOldestAccessTime());
     }
 }
-
-
 
 TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryConfigValidationAndForwarding) {
     auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
@@ -1053,9 +1050,9 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryMaintenanceUsesLocalAndDo
         DeleteLocationsForMaintenance(_, KeyVector{11}, LocationIdsPerKey{{"loc_11"}}, std::vector<ErrorCode>{EC_OK}))
         .WillOnce(Return(std::vector<ErrorCode>{EC_ERROR}));
     int32_t reclaimed = 0;
-    EXPECT_EQ(std::vector<ErrorCode>{EC_OK},
-              mgr.DeleteLocationsForMaintenance(
-                  nullptr, {11}, {{"loc_11"}}, reclaimed, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        std::vector<ErrorCode>{EC_OK},
+        mgr.DeleteLocationsForMaintenance(nullptr, {11}, {{"loc_11"}}, reclaimed, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(0, reclaimed);
     EXPECT_EQ(oldest, mgr.GetOldestAccessTime());
     EXPECT_CALL(*backup, Delete(_, KeyVector{11}, std::vector<ErrorCode>{EC_OK}))
@@ -2233,9 +2230,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteMirrorsPersistentAndH
     EXPECT_EQ(1u, hot_locations[0].count("loc_second"));
     EXPECT_EQ(1u, persistent_locations[0].count("loc_second"));
 
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {888}, {{"loc_second"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    ASSERT_EQ(
+        (std::vector<ErrorCode>{EC_OK}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {888}, {{"loc_second"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(1, reclaimed_count);
     ASSERT_EQ(EC_OK, mgr.Close());
 }
@@ -2323,8 +2321,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
                   mgr.GetLocations(nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values));
         std::vector<ErrorCode> key_ecs;
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT}, {EC_OK}}),
-                  mgr.GetLocationsWithKeyStatus(
-                      nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values, key_ecs));
+                  mgr.GetLocationsWithKeyStatus(nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values, key_ecs));
         EXPECT_EQ(expected, key_ecs);
 
         auto replacement = MakeBatch({889});
@@ -2342,8 +2339,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
         EXPECT_EQ(0u, properties[0].count("p0"));
         EXPECT_EQ("new_value", properties[0].at("new_property"));
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT, EC_OK}}),
-                  mgr.GetLocationsWithKeyStatus(
-                      nullptr, {889}, {{"loc_889", "new_location"}}, values, key_ecs));
+                  mgr.GetLocationsWithKeyStatus(nullptr, {889}, {{"loc_889", "new_location"}}, values, key_ecs));
         EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, key_ecs); // new hot key wins over its tombstone
         EXPECT_EQ(0, mgr.BackfillKeysToCache(old.batch_keys, old.batch_locations, old.batch_properties, {EC_OK}));
         EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.EnsureCacheForGc(nullptr, {889}));
@@ -2376,20 +2372,19 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenancePartialDeleteDefersO
         // has disappeared from hot between discovery and execution.
         ASSERT_EQ(2,
                   mgr.BackfillKeysToCache({892, 893},
-                                         {seed.batch_locations[1], seed.batch_locations[2]},
-                                         {seed.batch_properties[1], seed.batch_properties[2]},
-                                         {EC_OK, EC_OK}));
+                                          {seed.batch_locations[1], seed.batch_locations[2]},
+                                          {seed.batch_properties[1], seed.batch_properties[2]},
+                                          {EC_OK, EC_OK}));
         std::vector<int64_t> before;
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
                   mgr.cache_backend_->GetLastAccessTimesForMaintenance(nullptr, {892}, before));
         int32_t reclaimed = 0;
         EXPECT_EQ((std::vector<ErrorCode>{EC_OUT_OF_LIMIT, EC_OK, EC_OK}),
-                  mgr.DeleteLocationsForMaintenance(
-                      nullptr,
-                      {891, 892, 893},
-                      {{"loc_891"}, {"loc_892"}, {"loc_893"}},
-                      reclaimed,
-                      mgr.UseLocalPrimaryForMaintenance()));
+                  mgr.DeleteLocationsForMaintenance(nullptr,
+                                                    {891, 892, 893},
+                                                    {{"loc_891"}, {"loc_892"}, {"loc_893"}},
+                                                    reclaimed,
+                                                    mgr.UseLocalPrimaryForMaintenance()));
         EXPECT_EQ(1, reclaimed);
         EXPECT_EQ(0u, mgr.deleted_keys_.count(891));
         EXPECT_EQ(0u, mgr.deleted_keys_.count(892));
@@ -2404,8 +2399,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenancePartialDeleteDefersO
         EXPECT_EQ(2u, maps[0].size());
         EXPECT_EQ(1u, maps[1].size());
         EXPECT_EQ(1u, maps[1].count("sibling"));
-        EXPECT_EQ(0,
-                  mgr.BackfillKeysToCache({892}, {seed.batch_locations[1]}, {seed.batch_properties[1]}, {EC_OK}));
+        EXPECT_EQ(0, mgr.BackfillKeysToCache({892}, {seed.batch_locations[1]}, {seed.batch_properties[1]}, {EC_OK}));
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->GetLocations(nullptr, {892}, maps));
         EXPECT_EQ(1u, maps[0].size());
         EXPECT_EQ(1u, maps[0].count("sibling"));
@@ -2527,8 +2521,7 @@ TEST_F(MetaStorageBackendManagerTest, TestGcFillsOnlyUnmarkedMissingKeysDuringRe
         // An empty hot key still exists and must not regain its old Location.
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->Put(nullptr, {901}, {{}}, {{{"new", "value"}}}));
         mgr.deleted_keys_.insert(902);
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
-                  mgr.EnsureCacheForGc(nullptr, {901, 902, 903}));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.EnsureCacheForGc(nullptr, {901, 902, 903}));
         EXPECT_EQ((std::vector<KeyTypeVec>{{903}}), backup->full_get_keys);
         CacheLocationMapVector maps;
         PropertyMapVector properties;
@@ -2563,8 +2556,7 @@ TEST_F(MetaStorageBackendManagerTest, TestGcFillFailureDoesNotBlockOtherKeys) {
               backup->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
               mgr.cache_backend_->Put(nullptr, {904}, {seed.batch_locations[0]}, {seed.batch_properties[0]}));
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_TIMEOUT, EC_OK}),
-              mgr.EnsureCacheForGc(nullptr, {904, 905, 906}));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_TIMEOUT, EC_OK}), mgr.EnsureCacheForGc(nullptr, {904, 905, 906}));
     EXPECT_EQ((std::vector<KeyTypeVec>{{905, 906}}), backup->full_get_keys);
     CacheLocationMapVector maps;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
@@ -2641,9 +2633,9 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceReadUsesHotWithoutRedisFall
                           nullptr, current.batch_keys, current.batch_locations, current.batch_properties));
 
             LocationsPerKey values;
-            EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}, {EC_NOENT}}),
-                      mgr.GetLocationsForMaintenance(
-                          nullptr, {1000, 1001}, {{"loc_1000", "removed"}, {"loc_1001"}}, values));
+            EXPECT_EQ(
+                (std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}, {EC_NOENT}}),
+                mgr.GetLocationsForMaintenance(nullptr, {1000, 1001}, {{"loc_1000", "removed"}, {"loc_1001"}}, values));
             ASSERT_TRUE(values[0][0]);
             EXPECT_EQ(current.batch_locations[0].at("loc_1000")->ToJsonString(), values[0][0]->ToJsonString());
             EXPECT_FALSE(values[0][1]);
@@ -2679,10 +2671,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteUsesHotSiblingsAndSki
         int32_t reclaimed = 0;
         EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT, EC_OUT_OF_LIMIT}),
                   mgr.DeleteLocationsForMaintenance(nullptr,
-                                                     {1001, 1002, 1003, 1004},
-                                                     {{"loc_1001"}, {"loc_1002"}, {"loc_1003"}, {"loc_1004"}},
-                                                     reclaimed,
-                                                     mgr.UseLocalPrimaryForMaintenance()));
+                                                    {1001, 1002, 1003, 1004},
+                                                    {{"loc_1001"}, {"loc_1002"}, {"loc_1003"}, {"loc_1004"}},
+                                                    reclaimed,
+                                                    mgr.UseLocalPrimaryForMaintenance()));
         EXPECT_EQ(1, reclaimed);
         EXPECT_EQ(1u, mgr.deleted_keys_.count(1002));
         EXPECT_EQ(1u, mgr.deleted_keys_.size());
@@ -2698,8 +2690,7 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteUsesHotSiblingsAndSki
         ASSERT_EQ(1u, backup->writes.size());
         EXPECT_EQ((KeyTypeVec{1002}), backup->writes[0].keys);
         backup->Drain();
-        EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}),
-                  backup->GetLocations(nullptr, {1002, 1004}, maps));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}), backup->GetLocations(nullptr, {1002, 1004}, maps));
     }
 }
 
@@ -2723,9 +2714,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceWholeKeyDeleteFailureRemain
     failing_backend_ptr->FailNextDelete();
 
     int32_t reclaimed_count = 0;
-    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        (std::vector<ErrorCode>{EC_ERROR}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(0, reclaimed_count);
     CacheLocationMapVector hot_locations;
     CacheLocationMapVector persistent_locations;
@@ -2735,9 +2727,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceWholeKeyDeleteFailureRemain
     EXPECT_EQ(1u, hot_locations[0].count("loc_1003"));
     EXPECT_EQ(1u, persistent_locations[0].count("loc_1003"));
 
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        (std::vector<ErrorCode>{EC_OK}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(1, reclaimed_count);
     std::vector<bool> exists;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.cache_backend_->Exists(nullptr, {1003}, exists));
@@ -3385,8 +3378,10 @@ public:
     ErrorCode publish_error = EC_OK;
     bool malformed_publish = false;
     bool ignore_local_failures = false;
+    bool best_effort_on_full = false;
     bool durable = false;
     size_t reservations = 0, publications = 0, cancellations = 0, syncs = 0;
+    size_t strict_reservations = 0, dropped_reservations = 0;
     MetaWriteKind last_kind = MetaWriteKind::kPut;
     KeyVector last_keys;
     LocationIdsPerKey last_ids;
@@ -3402,20 +3397,17 @@ public:
                            const PropertyMapVector *,
                            const LocationIdsPerKey *ids,
                            std::unique_ptr<MetaWriteReservation> *out) noexcept override {
-        ++reservations;
-        out->reset();
-        if (reserve_error != EC_OK) {
-            return reserve_error;
-        }
-        last_kind = kind;
-        last_keys = keys;
-        last_ids = ids ? *ids : LocationIdsPerKey{};
-        last_mask.resize(keys.size());
-        if (before_reserve) {
-            before_reserve();
-        }
-        *out = std::make_unique<Reservation>(*this, keys.size());
-        return EC_OK;
+        return Reserve(kind, keys, ids, out, false);
+    }
+    ErrorCode ReserveStrictWrite(MetaWriteKind kind,
+                                 RequestContext *,
+                                 const KeyVector &keys,
+                                 const CacheLocationMapVector *,
+                                 const PropertyMapVector *,
+                                 const LocationIdsPerKey *ids,
+                                 std::unique_ptr<MetaWriteReservation> *out) noexcept override {
+        ++strict_reservations;
+        return Reserve(kind, keys, ids, out, true);
     }
     bool Sync(const KeyVector &) noexcept override {
         ++syncs;
@@ -3431,6 +3423,29 @@ public:
     }
 
 private:
+    ErrorCode Reserve(MetaWriteKind kind,
+                      const KeyVector &keys,
+                      const LocationIdsPerKey *ids,
+                      std::unique_ptr<MetaWriteReservation> *out,
+                      bool strict) noexcept {
+        ++reservations;
+        out->reset();
+        if (reserve_error != EC_OK && (strict || !best_effort_on_full || reserve_error != EC_OUT_OF_LIMIT)) {
+            return reserve_error;
+        }
+        if (reserve_error == EC_OUT_OF_LIMIT) {
+            ++dropped_reservations;
+        }
+        last_kind = kind;
+        last_keys = keys;
+        last_ids = ids ? *ids : LocationIdsPerKey{};
+        last_mask.resize(keys.size());
+        if (before_reserve) {
+            before_reserve();
+        }
+        *out = std::make_unique<Reservation>(*this, keys.size());
+        return EC_OK;
+    }
     class Reservation final : public MetaWriteReservation {
     public:
         Reservation(ReservedBackup &owner, size_t count) : owner_(owner), result_(count) {}
@@ -3451,7 +3466,10 @@ private:
             }
             for (size_t i = 0; i < local.size(); ++i) {
                 owner_.last_mask[i] = local[i];
-                result_[i] = (local[i] == EC_OK && owner_.publish_error != EC_OK) ? owner_.publish_error : local[i];
+                const bool deleting =
+                    owner_.last_kind == MetaWriteKind::kDelete || owner_.last_kind == MetaWriteKind::kDeleteLocations;
+                const bool accepted = local[i] == EC_OK || (deleting && local[i] == EC_NOENT);
+                result_[i] = accepted && owner_.publish_error != EC_OK ? owner_.publish_error : local[i];
                 if (owner_.ignore_local_failures && local[i] != EC_OK) {
                     result_[i] = EC_OK;
                 }
@@ -3543,6 +3561,102 @@ TEST_F(MetaStorageBackendManagerTest, ReservedPublicationFiltersLocalFailures) {
     EXPECT_EQ(EC_OK, manager.GetHealth());
 }
 
+TEST_F(MetaStorageBackendManagerTest, ReservedPublicationTimeoutKeepsHealthyLocalReadsAndLaterWritesAvailable) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager, std::make_unique<ReservedRejectSecondLocal>());
+    backup->publish_error = EC_TIMEOUT;
+    auto batch = MakeBatch({13, 14});
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, EC_NOSPC}), manager.Put(nullptr, batch));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), backup->last_mask);
+    EXPECT_EQ(EC_OK, backup->GetHealth());
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+    CacheLocationMapVector found;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), manager.GetLocations(nullptr, {13, 14}, found));
+    EXPECT_FALSE(manager.SyncAll());
+
+    backup->publish_error = EC_OK;
+    auto retry = MakeBatch({14});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, retry));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.GetLocations(nullptr, {13, 14}, found));
+    backup->durable = true;
+    EXPECT_TRUE(manager.SyncAll());
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedDeleteNoentTimeoutDoesNotFenceHealthyBackend) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    backup->publish_error = EC_TIMEOUT;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_TIMEOUT}, manager.Delete(nullptr, {18}));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, backup->last_mask);
+    EXPECT_EQ(EC_OK, manager.GetHealth());
+    CacheLocationMapVector found;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager.GetLocations(nullptr, {18}, found));
+
+    backup->publish_error = EC_OK;
+    auto batch = MakeBatch({18});
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, batch));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager.GetLocations(nullptr, {18}, found));
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedPublicationTimeoutDoesNotHideBackendIoFailure) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    backup->publish_error = EC_TIMEOUT;
+    backup->before_publish = [&] { backup->health = EC_IO_ERROR; };
+    auto batch = MakeBatch({18});
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Put(nullptr, batch));
+    EXPECT_EQ(EC_IO_ERROR, manager.GetHealth());
+
+    backup->publish_error = EC_OK;
+    backup->before_publish = {};
+    CacheLocationMapVector found;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.GetLocations(nullptr, {18}, found));
+    EXPECT_TRUE(found[0].empty());
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, manager.Upsert(nullptr, batch));
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedDeletingUpsertRequiresAdmissionBeforeChangingLocal) {
+    for (const bool force_enqueue : {false, true}) {
+        SCOPED_TRACE(force_enqueue);
+        MetaStorageBackendManager manager;
+        auto *backup = InstallReservedBackup(manager);
+        manager.force_deleting_async_enqueue_ = force_enqueue;
+        auto original = MakeBatch({18});
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, original));
+        auto deleting = MakeBatch({18});
+        auto location = std::make_shared<CacheLocation>(*deleting.batch_locations[0].at("loc_18"));
+        location->set_status(CLS_DELETING);
+        deleting.batch_locations[0]["loc_18"] = std::move(location);
+        deleting.batch_properties[0]["p0"] = "must-not-commit";
+        deleting.batch_secondary_admission_indices = {0};
+
+        backup->reserve_error = EC_OUT_OF_LIMIT;
+        backup->best_effort_on_full = true;
+        const auto publications = backup->publications;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OUT_OF_LIMIT}, manager.Upsert(nullptr, deleting));
+        EXPECT_EQ(1u, backup->strict_reservations);
+        EXPECT_EQ(0u, backup->dropped_reservations);
+        EXPECT_EQ(publications, backup->publications);
+        CacheLocationMapVector found;
+        PropertyMapVector properties;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Get(nullptr, {18}, found, properties));
+        ASSERT_EQ(1u, found[0].size());
+        EXPECT_EQ(CLS_SERVING, found[0].at("loc_18")->status());
+        EXPECT_EQ("p0_18", properties[0].at("p0"));
+        EXPECT_EQ(EC_OK, manager.GetHealth());
+
+        auto ordinary = MakeBatch({19});
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, ordinary));
+        EXPECT_EQ(1u, backup->dropped_reservations);
+        backup->reserve_error = EC_OK;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Upsert(nullptr, deleting));
+        EXPECT_EQ(2u, backup->strict_reservations);
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.GetLocations(nullptr, {18}, found));
+        EXPECT_EQ(CLS_DELETING, found[0].at("loc_18")->status());
+    }
+}
+
 TEST_F(MetaStorageBackendManagerTest, ReservedPublicationCannotPromoteFailedLocalItems) {
     MetaStorageBackendManager manager;
     auto *backup = InstallReservedBackup(manager, std::make_unique<ReservedRejectSecondLocal>());
@@ -3554,6 +3668,48 @@ TEST_F(MetaStorageBackendManagerTest, ReservedPublicationCannotPromoteFailedLoca
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
               manager.cache_backend_->GetLocations(nullptr, {13, 14}, found));
     EXPECT_EQ((std::vector<ErrorCode>{EC_CORRUPTION, EC_CORRUPTION}), manager.GetLocations(nullptr, {13, 14}, found));
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReservedMaintenanceRejectsFullQueueBeforePartialOrWholeLocalDelete) {
+    for (const bool partial_delete : {false, true}) {
+        SCOPED_TRACE(partial_delete);
+        MetaStorageBackendManager manager;
+        auto *backup = InstallReservedBackup(manager);
+        auto batch = MakeBatch({20});
+        if (partial_delete) {
+            batch.batch_locations[0].emplace("sibling", MakeLocation("sibling", "uri_sibling"));
+        }
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Put(nullptr, batch));
+        backup->reserve_error = EC_OUT_OF_LIMIT;
+        backup->best_effort_on_full = true;
+        const auto publications = backup->publications;
+        int32_t reclaimed = -1;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OUT_OF_LIMIT},
+                  manager.DeleteLocationsForMaintenance(nullptr, {20}, {{"loc_20"}}, reclaimed, true));
+        EXPECT_EQ(0, reclaimed);
+        EXPECT_EQ(1u, backup->strict_reservations);
+        EXPECT_EQ(0u, backup->dropped_reservations);
+        EXPECT_EQ(publications, backup->publications);
+        CacheLocationMapVector found;
+        PropertyMapVector properties;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.Get(nullptr, {20}, found, properties));
+        EXPECT_EQ(partial_delete ? 2u : 1u, found[0].size());
+        EXPECT_EQ(CLS_SERVING, found[0].at("loc_20")->status());
+        EXPECT_EQ("p0_20", properties[0].at("p0"));
+        EXPECT_EQ(EC_OK, manager.GetHealth());
+
+        backup->reserve_error = EC_OK;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                  manager.DeleteLocationsForMaintenance(nullptr, {20}, {{"loc_20"}}, reclaimed, true));
+        EXPECT_EQ(partial_delete ? 0 : 1, reclaimed);
+        EXPECT_EQ(2u, backup->strict_reservations);
+        const auto result = manager.GetLocations(nullptr, {20}, found);
+        EXPECT_EQ(std::vector<ErrorCode>{partial_delete ? EC_OK : EC_NOENT}, result);
+        if (partial_delete) {
+            ASSERT_EQ(1u, found[0].size());
+            EXPECT_EQ(1u, found[0].count("sibling"));
+        }
+    }
 }
 
 TEST_F(MetaStorageBackendManagerTest, ReservedMaintenanceKeepsPartialAndWholeDeleteOrder) {

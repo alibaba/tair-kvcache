@@ -384,6 +384,38 @@ TEST_F(MetaRocksBackendTest, SharedSyncTimeoutHonorsTheQueuedPrefixBarrier) {
     EXPECT_TRUE(backend.SyncAll());
 }
 
+TEST_F(MetaRocksBackendTest, SynchronousPublicationTimeoutCanCompleteWithoutBackendFailure) {
+    auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+    config->SetStorageUri("rocksdb://" + root + "?rocksdb_async=false&async_sync_timeout_ms=20");
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    const CacheLocationMapVector locations(1);
+    const PropertyMapVector properties{{{"BP#field", "value"}}};
+    std::unique_ptr<MetaWriteReservation> reservation;
+    ASSERT_EQ(
+        EC_OK,
+        backend.ReserveWrite(MetaWriteKind::kUpsert, nullptr, {1}, &locations, &properties, nullptr, &reservation));
+    auto published = std::async(std::launch::async, [&] { return reservation->Publish({EC_OK}); });
+    const bool entered = gate->Entered();
+    const auto status = published.wait_for(5s);
+    EXPECT_EQ(EC_OK, backend.GetHealth());
+    gate->Release();
+    ASSERT_TRUE(entered);
+    ASSERT_EQ(std::future_status::ready, status);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), published.get());
+    ASSERT_TRUE(WaitForQueueToDrain(backend));
+    ASSERT_TRUE(backend.SyncAll());
+    PropertyMapVector restored;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#field"}, restored));
+    ASSERT_EQ(1, restored.size());
+    EXPECT_EQ("value", restored[0].at("BP#field"));
+    EXPECT_EQ(EC_OK, backend.GetHealth());
+}
+
 TEST_F(MetaRocksBackendTest, DefaultDropPreservesLocalResultsAndDoesNotAllocateASequence) {
     const auto config = Config(root, "&async_max_size=1");
     config->SetMemoryPrimary(true);
@@ -489,9 +521,30 @@ TEST_F(MetaRocksBackendTest, DirectWritesAndMetadataKeepStrictAdmissionWithDropE
     EXPECT_EQ(rejected, backend.DeleteLocations(nullptr, {1}, {{"missing"}}, {EC_OK}));
     EXPECT_EQ(EC_OUT_OF_LIMIT, backend.PutMetaData({{"key_count", "1"}}));
     EXPECT_EQ(EC_OUT_OF_LIMIT, backend.DeleteMetaData());
+    const CacheLocationMapVector locations(1);
+    const PropertyMapVector properties{{{"BP#field", "value"}}};
+    const LocationIdsPerKey location_ids{{"missing"}};
+    for (const auto kind :
+         {MetaWriteKind::kPut, MetaWriteKind::kUpsert, MetaWriteKind::kDelete, MetaWriteKind::kDeleteLocations}) {
+        std::unique_ptr<MetaWriteReservation> reservation;
+        EXPECT_EQ(EC_OUT_OF_LIMIT,
+                  backend.ReserveStrictWrite(kind, nullptr, {2}, &locations, &properties, &location_ids, &reservation));
+        EXPECT_FALSE(reservation);
+    }
     EXPECT_EQ(0, backend.GetAsyncWriteStats().dropped_key_count);
     gate->Release();
-    EXPECT_TRUE(backend.SyncAll());
+    ASSERT_TRUE(backend.SyncAll());
+    std::unique_ptr<MetaWriteReservation> reservation;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kUpsert, nullptr, {2}, &locations, &properties, nullptr, &reservation));
+    ASSERT_TRUE(reservation);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), reservation->Publish({EC_OK}));
+    ASSERT_TRUE(backend.SyncAll());
+    PropertyMapVector restored;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {2}, {"BP#field"}, restored));
+    ASSERT_EQ(1, restored.size());
+    EXPECT_EQ("value", restored[0].at("BP#field"));
 }
 
 TEST_F(MetaRocksBackendTest, ByteLimitCanDropReservedBackups) {

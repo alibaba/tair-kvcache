@@ -102,7 +102,11 @@ With `rocksdb_drop_on_queue_full=true`, an ordinary Running memory-primary write
 
 The policy applies only to queue-capacity exhaustion. Invalid requests, allocation failures and real RocksDB IO or corruption errors are not converted into successful writes. Dropping backups protects foreground availability during overload; increasing queue limits only absorbs a longer burst and does not increase sustained persistence throughput.
 
+DELETING state transitions and maintenance deletes use non-droppable reservations. If a batch contains such a transition, the entire batch must reserve persistence capacity before changing Local. A full queue rejects that batch without changing the memory index; ordinary backups retain the configured drop policy.
+
 With `rocksdb_async=true`, a successful response can precede WAL completion. A process crash can lose that acknowledged tail even when its disk survives. With `rocksdb_async=false`, the corresponding successful metadata write waits for its WAL. This setting does not change the other steps required by the original public operation.
+
+A synchronous wait that exceeds `async_sync_timeout_ms` returns `EC_TIMEOUT`; its write may still complete. This unknown outcome does not permanently fence a healthy Instance. Actual backend IO or corruption failures still fence the Instance, including when they occur after a timeout.
 
 Without dropped backups, `Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys.
 

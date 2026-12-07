@@ -203,9 +203,7 @@ public:
     bool UseLocalPrimaryForMaintenance() const noexcept {
         return memory_primary_ && GetRecoverState() == RecoverState::kRunning;
     }
-    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept {
-        return cache_backend_ || Sync(keys);
-    }
+    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
 
@@ -253,7 +251,8 @@ private:
                                 const CacheLocationMapVector *,
                                 const PropertyMapVector *,
                                 const LocationIdsPerKey *,
-                                std::unique_ptr<MetaWriteReservation> &) noexcept;
+                                std::unique_ptr<MetaWriteReservation> &,
+                                bool require_persistence = false) noexcept;
     std::vector<ErrorCode> PublishLocalWrite(std::unique_ptr<MetaWriteReservation> &,
                                              MetaWriteKind,
                                              const KeyVector &,

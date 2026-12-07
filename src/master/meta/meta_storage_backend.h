@@ -69,6 +69,21 @@ public:
         return EC_UNIMPLEMENTED;
     }
 
+    // Critical mutations must reserve real queue capacity before changing Local.
+    // Backends must explicitly support this; an ordinary reservation may drop.
+    virtual ErrorCode ReserveStrictWrite(MetaWriteKind,
+                                         RequestContext *,
+                                         const KeyTypeVec &,
+                                         const CacheLocationMapVector *,
+                                         const PropertyMapVector *,
+                                         const LocationIdsPerKey *,
+                                         std::unique_ptr<MetaWriteReservation> *reservation) noexcept {
+        if (reservation) {
+            reservation->reset();
+        }
+        return EC_UNIMPLEMENTED;
+    }
+
     // Metadata memory accounted for in this process; remote storage contributes zero.
     virtual size_t GetMemUsage() const noexcept = 0;
 
