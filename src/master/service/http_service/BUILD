@@ -32,6 +32,8 @@ cc_library(
         "//src/master/service:admin_service_impl",
         "//src/master/service:debug_service_impl",
         "//src/master/service:meta_service_impl",
+        "//src/master/service/proxy:meta_forwarder",
+        "//src/master/service/proxy:meta_route",
         "//src/master/service:meta_service_metrics_base",
         "//src/master/service:service_request_executor",
         "//src/master/service/util:proto_message_json_util",

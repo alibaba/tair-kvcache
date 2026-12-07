@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -34,6 +35,13 @@ bool ParseUint32Setting(const std::string &value, uint32_t &out) {
 
 } // namespace
 
+uint32_t ServerConfig::ResolveServiceIoThreadNum(unsigned int hardware_threads) const {
+    if (service_io_thread_num_ > 0) {
+        return static_cast<uint32_t>(service_io_thread_num_);
+    }
+    return std::max(1u, hardware_threads);
+}
+
 uint32_t ServerConfig::ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const {
     if (service_worker_thread_num_ > 0) {
         return service_worker_thread_num_;
@@ -59,6 +67,14 @@ const std::vector<double> &ServerConfig::GetDefaultRevisitIntervalBuckets() {
 
 // clang-format off
 std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSettingsMap = {
+    {"kvcm.service.worker_type", [](const std::string &value, ServerConfig *config) {
+         config->worker_type_ = value;
+         return value == "kvcm" || value == "proxy";
+     }},
+    {"kvcm.proxy.discovery_uri", [](const std::string &value, ServerConfig *config) {
+         config->proxy_discovery_uri_ = value;
+         return !value.empty();
+     }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
          config->registry_storage_uri_ = value;
@@ -154,11 +170,13 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.service.rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_rpc_port_ = std::stoi(value);
+         config->service_rpc_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.http_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_http_port_ = std::stoi(value);
+         config->service_http_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.admin_rpc_port",
@@ -466,6 +484,11 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 }
 
 void ServerConfig::UpdateDefaultConfig() {
+    worker_type_ = "kvcm";
+    service_rpc_port_configured_ = false;
+    service_http_port_configured_ = false;
+    proxy_discovery_uri_.clear();
+    advertised_host_.clear();
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;
@@ -601,15 +624,16 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
     // 替换为 `_` 后查（如 kvcm_registry_storage_uri），兼容 bash 等不支持
     // 变量名包含 `.` 的场景。
     for (const auto &[key, _] : kSettingsMap) {
-        std::string value = EnvUtil::GetEnv(key, "");
-        if (value.empty()) {
+        const bool keep_empty = key == "kvcm.proxy.discovery_uri";
+        const char *value = std::getenv(key.c_str());
+        if (!value || (!*value && !keep_empty)) {
             std::string underscore_key = key;
             std::replace(underscore_key.begin(), underscore_key.end(), '.', '_');
             if (underscore_key != key) {
-                value = EnvUtil::GetEnv(underscore_key, "");
+                value = std::getenv(underscore_key.c_str());
             }
         }
-        if (!value.empty()) {
+        if (value && (*value || keep_empty)) {
             environ[key] = value;
         }
     }

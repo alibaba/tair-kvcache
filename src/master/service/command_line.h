@@ -21,7 +21,7 @@ __/\\\________/\\\__/\\\________/\\\________/\\\\\\\\\__/\\\\____________/\\\\
         _\///________\///________\///______________\/////////__\///______________\///_
 )D";
 
-class Server;
+class Worker;
 class ProcessExtension;
 class CommandLine;
 
@@ -63,7 +63,7 @@ private:
 
 private:
     std::unique_ptr<ProcessExtension> extension_;
-    std::shared_ptr<Server> server_;
+    std::shared_ptr<Worker> server_;
 };
 
 } // namespace kv_cache_manager

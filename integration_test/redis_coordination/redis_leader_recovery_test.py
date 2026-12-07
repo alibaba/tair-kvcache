@@ -38,7 +38,6 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             "kvcm.leader_elector.node_id": self._node(worker_id),
             "kvcm.leader_elector.lease_ms": self.LEASE_MS,
             "kvcm.leader_elector.loop_interval_ms": 100,
-            "kvcm.service.advertised_host": "127.0.0.1",
         }))
         self._wait(lambda: self._status(self._post(worker_id, "checkHealth")) == "OK")
         if through_proxy:
