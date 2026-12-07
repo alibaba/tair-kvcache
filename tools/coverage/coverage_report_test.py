@@ -82,6 +82,25 @@ class CoverageReportTest(unittest.TestCase):
         self.assertIsNone(diff_summary["line_rate"])
         self.assertEqual(diff_summary["changed_lines"], 0)
 
+    def test_lcov_includes_master_and_client_sources(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir) / "workspace"
+            master_source = "src/master/common/loop_thread.cc"
+            client_source = "kv_cache_manager/client/src/internal/config/client_config.cc"
+            execroot = Path(tmpdir) / "execroot" / "kv_cache_manager"
+            lcov = Path(tmpdir) / "coverage.dat"
+            lcov.write_text(
+                f"SF:{execroot / master_source}\nDA:7,1\nend_of_record\n"
+                f"SF:{client_source}\nDA:9,2\nend_of_record\n",
+                encoding="utf-8",
+            )
+
+            coverage = coverage_report.parse_lcov(
+                lcov, workspace, ["src/master/", "kv_cache_manager/"]
+            )
+
+        self.assertEqual(coverage, {master_source: {7: 1}, client_source: {9: 2}})
+
     def test_lcov_duplicate_source_records_are_accumulated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)

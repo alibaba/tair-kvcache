@@ -71,7 +71,7 @@ bazelisk info --announce_rc repository_cache
     - 只跑外部删锁用例：```bazelisk test //integration_test/redis_coordination:redis_leader_recovery_test --test_arg=-k --test_arg=external_lock_deletion```。确定性恢复窗口由该目标自动编译并启动 C++ 测试驱动，无需单独配置共享 Redis。
 - 启用ASAN：上述命令后添加 ```--config=debug --config=asan --test_env ASAN_OPTIONS=detect_odr_violation=0```
 - 覆盖率：
-  - ```tools/coverage/run_coverage.sh --base-ref origin/main``` 默认运行单元测试和集成测试。需安装 ```genhtml```；没有时可加 ```--no-html```。
+  - ```tools/coverage/run_coverage.sh``` 默认运行 ```//src/master/... //kv_cache_manager/... //integration_test/...```，摘要统计 ```src/master/``` 和 ```kv_cache_manager/``` 下的源码。需安装 ```genhtml```，也可以加 ```--no-html``` 跳过 HTML 报告。
   - 查看 ```coverage/coverage-summary.md``` 中的全量/增量结果，或打开 ```coverage/html/index.html``` 查看逐文件、逐行和分支覆盖率。CI 会在 PR 中更新摘要并上传完整报告。
 ### 测试资源清理
 

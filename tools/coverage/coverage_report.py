@@ -22,7 +22,7 @@ def normalize_source_path(source_path, workspace):
             return resolved.relative_to(workspace).as_posix()
         except ValueError:
             text = resolved.as_posix()
-            for prefix in ("kv_cache_manager/", "integration_test/", "tools/"):
+            for prefix in ("src/master/", "kv_cache_manager/", "integration_test/", "tools/"):
                 marker = "/" + prefix
                 index = text.rfind(marker)
                 if index >= 0:
