@@ -22,13 +22,18 @@ Normal startup does not require RocksDB-specific queue or batch parameters. For 
 
 | Shared URI parameter | RocksDB default | Meaning |
 | --- | --- | --- |
-| `async_max_size` | `102400` | Maximum reserved/queued/in-flight Key operations in this Instance's single write queue |
+| `async_queue_count` | `1` | Number of write queues and writer threads sharing this Instance's database; valid range is 1–2048 |
+| `async_max_size` | `102400` | Total maximum reserved/queued/in-flight Key operations across this Instance's write queues |
 | `async_max_batch` | `204800` | Maximum Key entries combined in one background write |
 | `async_sync_timeout_ms` | `30000` | Timeout for an explicit persistence-prefix wait, in milliseconds |
 
-For example, append `&async_max_size=204800&async_max_batch=204800` to reuse existing capacity and batch-size settings. A multi-Key request consumes one capacity slot per Key operation; repeated keys count separately. Metadata and empty jobs each reserve one slot so they cannot bypass the limit. Capacity is released only after the writer removes a completed or cancelled job. The queue-size metrics also use Key-operation units, matching async Redis. Redis applies its capacity per queue; RocksDB has one queue and does not multiply capacity by `async_queue_count`.
+For example, append `&async_max_size=204800&async_max_batch=204800` to reuse existing capacity and batch-size settings. A multi-Key request consumes one capacity slot per Key operation; repeated keys count separately. Metadata and empty jobs each reserve one slot so they cannot bypass the limit. Capacity is released only after the writer removes a completed or cancelled job. The queue-size metrics also use Key-operation units, matching async Redis. Redis applies its capacity per queue; RocksDB treats `async_max_size` as a total and does not multiply it by `async_queue_count`.
 
-The writer drains currently available jobs without an intentional batching delay. Redis's queue-count, enqueue-wait and batch-wait settings do not configure the RocksDB writer. Internal defaults also bound retained job memory to 64 MiB and each write group to 64 jobs / 16 MiB. These byte budgets protect memory independently of the shared Key limits. A first accepted job larger than a batch limit runs alone; batch limits do not reject an otherwise admitted job.
+Each writer drains currently available jobs without an intentional batching delay. Redis's enqueue-wait and batch-wait settings do not configure the RocksDB writer. Internal defaults bound retained job memory to 64 MiB in total and each writer's write group to 64 jobs / 16 MiB. These byte budgets protect memory independently of the shared Key limits. A first accepted job larger than a batch limit runs alone; batch limits do not reject an otherwise admitted job.
+
+Multiple queues are optional. For example, `&async_queue_count=4` runs four writers against the same database, WAL and local disk; it does not create four database copies. Keys route through `HashKey(key) % async_queue_count`, so all operations for the same Key retain one queue's order. Key and pending-byte budgets are divided evenly, with the remainder assigned to lower queue indices. Both total budgets must be at least the queue count. A request that concentrates on one queue may exhaust that queue while another has space.
+
+Keep the default single queue unless measurements of the intended workload justify changing it. Concurrent producers can benefit from multiple writers, but batch size, Key skew, CPU and disk behavior determine the result. Extra writers also add thread and queue overhead and can reduce batch sizes. A persistence-only benchmark does not establish a general improvement in complete manager RPC performance.
 
 Only three RocksDB-specific controls remain:
 
@@ -87,14 +92,16 @@ Validate and prepare the requested location/property changes
   -> Publish or count dropped backups only for items accepted by Local
   -> Return the original per-item result, subject to persistence admission errors
 
-Background writer, in reservation order:
+Each background writer, in its queue's reservation order:
   -> Take consecutive published jobs already available at the queue head
   -> Combine their changes in one WriteBatch, within the batch limits
   -> Write the changes and final sequence with WAL enabled, sync=true
   -> Complete the group and release its queue capacity
 ```
 
-One writer serves each Instance database. It preserves job and field-operation order and does not pass an unpublished reservation at the queue head. It drains currently available jobs without an intentional batching delay. A write failure does not advance the durable prefix or allow later writes to bypass that failure. Grouping amortizes a WAL synchronization across jobs; it does not increase the queue's capacity.
+One writer serves each configured queue of an Instance database. It preserves job and field-operation order and does not pass an unpublished reservation at that queue's head. Another queue can make progress independently. A request spanning queues reserves all required capacity before changing Local; a strict rejection releases any provisional reservations and changes neither Local nor a subset of persistent records. Multi-queue scheduling does not introduce a cross-Key transaction or global write order.
+
+All writers share database health. A write failure wakes waiters across queues, rejects further operations and does not publish the failed prefix as durable. Grouping amortizes a WAL synchronization across jobs; it does not increase the queue's capacity. RocksDB may also group concurrent writer calls internally, so writer-call counts are not disk-sync counts.
 
 Queue reservation happens before the Local mutation. With `rocksdb_drop_on_queue_full=false`, a capacity rejection returns `EC_OUT_OF_LIMIT` with the Local index unchanged. An abandoned reservation is cancelled so it cannot block later jobs.
 
@@ -108,13 +115,15 @@ With `rocksdb_async=true`, a successful response can precede WAL completion. A p
 
 A synchronous wait that exceeds `async_sync_timeout_ms` returns `EC_TIMEOUT`; its write may still complete. This unknown outcome does not permanently fence a healthy Instance. Actual backend IO or corruption failures still fence the Instance, including when they occur after a timeout.
 
-Without dropped backups, `Sync(keys)` and `SyncAll()` wait for the real accepted persistence prefix, even in asynchronous mode. The current implementation uses a global prefix for both methods; it may wait for unrelated earlier keys.
+Without dropped backups, `Sync(keys)` and `SyncAll()` wait for a snapshot of the real accepted persistence prefix of every queue, even in asynchronous mode. Both methods use the same global barrier and a shared timeout deadline; they may wait for unrelated earlier keys. An unpublished reservation in any queue remains a hole in that barrier. Persistent reads and scans likewise wait for the captured prefixes. Auxiliary-metadata writes first wait for all queue prefixes, then use strict admission through queue zero.
 
 The first backup actually dropped after a Local-accepted change marks that backend object's backup as incomplete. Ordinary memory-index service continues, but explicit `Sync(keys)` and `SyncAll()` return `false`: draining the admitted jobs cannot prove that the dropped memory changes were persisted. This flag survives Close/Open on the same backend object. It conservatively pauses physical reclamation paths that require a successful Sync, including reclamation for unrelated keys. Indexer retirement also fails while this object cannot satisfy its SyncAll barrier. Direct and forced persistence operations remain strict, and internal disk reads and metadata operations can still wait for the actual admitted prefix. A successful later Merge or an empty queue does not clear the incomplete-backup flag.
 
 Normal Close drains published jobs. Successful queue draining or resource closure does not mean that previously dropped backups were recovered. An unpublished reservation at Close immediately fails pending waits and makes Close unsuccessful. Concurrent Close calls are serialized; active disk readers finish before the database is released.
 
 `AsyncWriteStats.dropped_key_count` records Local-accepted key operations whose backups were dropped, including repeated updates to the same key. Queue-size metrics count reserved Key slots, including metadata and empty-job slots; flush-key metrics count applied Key entries. These sampled statistics can be reset by collection; a zero sample does not prove that no backup has ever been dropped.
+
+With multiple queues, `max_async_queue_size` is the maximum occupancy of any queue and `avg_async_queue_size` is the integer mean across queues, rather than the total occupancy. Flush and dropped-Key statistics aggregate all writers of the Instance. The queues are sampled in turn, so a zero maximum is an observation of empty queues, not an all-queue persistence barrier or repair of previously dropped backups.
 
 The existing async Redis reporting path also exports this count as `cache_manager_instance.async_dropped_key_count`, with `instance_group` and `instance_id` labels. The default Prometheus name is `kvcm_cache_manager_instance_async_dropped_key_count`. It is a gauge of drops during the collection interval, normally five seconds, rather than a lifetime counter. A value above zero indicates dropped backups; do not apply a counter rate function to it.
 
@@ -140,7 +149,11 @@ The same codec also handles the existing compact location representation. Values
 
 Deleted or failed Local items retain the original conditional second-stage semantics. In particular, an admitted deletion with `EC_NOENT` can still remove an older persistent value. Empty field maps are treated consistently by lookup, existence checks and scans. When the relevant writes are admitted, recreating a deleted key cannot resurrect fields from its previous value. Dropped backups do not have this convergence guarantee.
 
-The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; the database marker is `kvcm-fieldmap-v1`. Metadata counters use a separate key. Each persistence batch records its sequence together with its changes. Automatic RocksDB flush and compaction remain enabled; no periodic full-database compaction or 100 ms WAL timer is introduced.
+The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`. Location/property records and auxiliary metadata keep their existing encoding. Each persistence batch records the writing queue's sequence together with its changes. Automatic RocksDB flush and compaction remain enabled; no periodic full-database compaction or 100 ms WAL timer is introduced.
+
+New single-queue databases retain format `kvcm-fieldmap-v1`, including the original `S` sequence marker. Opening an existing v1 database with multiple queues atomically upgrades it to `kvcm-fieldmap-v2`: `Q` records the queue count and `S/0`, `S/1`, and subsequent markers record per-queue sequences. Opening a v2 database with a different queue count first validates the stored queue count and all old sequence markers, then atomically replaces them with the new count and zeroed sequences. RocksDB has already recovered the database's WAL before this transition. The stored Key records and auxiliary metadata are neither moved nor reconstructed from queue sequence numbers.
+
+Changing a v2 database back to one queue is supported by the updated binary, but it remains v2 with `Q=1` and `S/0`. It is not a downgrade to the old on-disk format. Older binaries that support only v1 cannot open v2; rolling back the binary requires an appropriate pre-upgrade database or a separately validated migration. Missing or malformed queue/sequence markers cause corruption errors rather than being silently reset by a queue-count change.
 
 ## Restart recovery
 

@@ -1,6 +1,7 @@
 #include "src/master/meta/meta_rocks_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +33,9 @@ constexpr char kInstanceKey[] = "I";
 constexpr char kSequenceKey[] = "S";
 constexpr char kMetadataKey[] = "M";
 constexpr char kFormatVersion[] = "kvcm-fieldmap-v1";
+constexpr char kMultiQueueFormatVersion[] = "kvcm-fieldmap-v2";
+constexpr char kQueueCountKey[] = "Q";
+constexpr uint64_t kMaxQueueCount = 2048;
 constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultQueueBytes = 64u << 20;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
@@ -145,6 +149,38 @@ bool BooleanParameter(const StandardUri &uri, const char *name, bool fallback, b
 }
 } // namespace
 struct MetaRocksBackend::Impl {
+    struct State;
+    struct Runtime {
+        std::unique_ptr<rocksdb::DB> database;
+        std::shared_mutex lifecycle_mutex;
+        std::vector<std::weak_ptr<State>> lanes;
+        std::string instance;
+        std::atomic<ErrorCode> failure{EC_OK};
+        std::atomic<bool> opened{false};
+        std::atomic<bool> closing{false};
+        std::atomic<bool> backup_incomplete{false};
+        std::atomic<int64_t> dropped_keys_sample{0};
+        std::mutex drop_mutex;
+        uint64_t dropped_keys_total = 0;
+        Clock::time_point last_drop_warning;
+        uint64_t timeout_ms = kDefaultSyncTimeoutMs;
+        uint64_t max_batch_keys = kDefaultMaxBatchKeys;
+        bool asynchronous = true;
+        bool drop_on_queue_full = true;
+        const pid_t pid = getpid();
+
+        ErrorCode Health() const {
+            if (pid != getpid() || !opened.load() || closing.load()) {
+                return EC_ERROR;
+            }
+            return failure.load();
+        }
+        void Fail(ErrorCode error) {
+            auto expected = EC_OK;
+            failure.compare_exchange_strong(expected, error == EC_OK ? EC_IO_ERROR : error);
+        }
+        void NotifyAll();
+    };
     struct Entry {
         std::string key;
         std::string payload;
@@ -161,45 +197,33 @@ struct MetaRocksBackend::Impl {
         uint64_t ReservedKeys() const { return std::max<uint64_t>(entries.size(), 1); }
     };
     struct State {
+        explicit State(std::shared_ptr<Runtime> shared) : runtime(std::move(shared)) {}
+        std::shared_ptr<Runtime> runtime;
         mutable std::mutex mutex;
         std::condition_variable changed;
-        std::string instance;
-        std::unique_ptr<rocksdb::DB> database;
         std::deque<std::shared_ptr<Job>> queue;
         std::vector<std::shared_ptr<Job>> batch_jobs;
         std::thread writer;
+        size_t queue_index = 0;
+        std::string sequence_key;
         uint64_t accepted = 0;
         uint64_t durable = 0;
         uint64_t queued_bytes = 0;
         uint64_t queued_keys = 0;
         uint64_t queue_keys = kDefaultQueueKeys;
         uint64_t queue_bytes = kDefaultQueueBytes;
-        uint64_t timeout_ms = kDefaultSyncTimeoutMs;
-        uint64_t max_batch_keys = kDefaultMaxBatchKeys;
-        bool opened = false;
-        bool closing = false;
-        bool asynchronous = true;
-        bool drop_on_queue_full = true;
-        bool backup_incomplete = false;
-        uint64_t dropped_keys_total = 0;
-        Clock::time_point last_drop_warning;
-        ErrorCode failure = EC_OK;
-        const pid_t pid = getpid();
         AsyncWriteStats stats;
+        uint64_t flush_count = 0;
+        uint64_t flush_time_us = 0;
         std::function<ErrorCode()> before_write;
-        void Fail(ErrorCode error) {
-            if (failure == EC_OK) {
-                failure = error == EC_OK ? EC_IO_ERROR : error;
-            }
-            changed.notify_all();
-        }
-        ErrorCode Health() const { return pid != getpid() || !opened || closing ? EC_ERROR : failure; }
-        ErrorCode WaitForSequence(uint64_t target, std::unique_lock<std::mutex> &lock) {
-            if (!changed.wait_until(lock, Clock::now() + std::chrono::milliseconds(timeout_ms), [&] {
-                    return durable >= target || failure != EC_OK || !opened;
+
+        ErrorCode WaitForSequence(uint64_t target, std::unique_lock<std::mutex> &lock, Clock::time_point deadline) {
+            if (!changed.wait_until(lock, deadline, [&] {
+                    return durable >= target || runtime->failure.load() != EC_OK || !runtime->opened.load();
                 })) {
                 return EC_TIMEOUT;
             }
+            const auto failure = runtime->failure.load();
             if (failure != EC_OK) {
                 return failure;
             }
@@ -239,7 +263,7 @@ struct MetaRocksBackend::Impl {
             if (!has_published_write) {
                 return EC_OK;
             }
-            const auto status = batch.Put(kSequenceKey, std::to_string(batch_jobs.back()->sequence));
+            const auto status = batch.Put(sequence_key, std::to_string(batch_jobs.back()->sequence));
             if (!status.ok()) {
                 return StatusCode(status);
             }
@@ -251,7 +275,7 @@ struct MetaRocksBackend::Impl {
             }
             rocksdb::WriteOptions options;
             options.sync = true;
-            return StatusCode(database->Write(options, &batch));
+            return StatusCode(runtime->database->Write(options, &batch));
         }
         void Run() noexcept {
             for (;;) {
@@ -261,7 +285,8 @@ struct MetaRocksBackend::Impl {
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     changed.wait(lock, [&] {
-                        return (closing && queue.empty()) || (!queue.empty() && queue.front()->published);
+                        return (runtime->closing.load() && queue.empty()) ||
+                               (!queue.empty() && queue.front()->published);
                     });
                     if (queue.empty()) {
                         break;
@@ -271,10 +296,9 @@ struct MetaRocksBackend::Impl {
                         if (!job->published || batch_jobs.size() == kMaxBatchJobs) {
                             break;
                         }
-                        // A job already admitted to the queue must make progress,
-                        // even when it exceeds a batch limit on its own.
+                        // An admitted job must progress even if it exceeds a group limit alone.
                         if (!batch_jobs.empty() &&
-                            (keys >= max_batch_keys || job->entries.size() > max_batch_keys - keys ||
+                            (keys >= runtime->max_batch_keys || job->entries.size() > runtime->max_batch_keys - keys ||
                              bytes >= kMaxBatchBytes || job->bytes > kMaxBatchBytes - bytes)) {
                             break;
                         }
@@ -285,9 +309,9 @@ struct MetaRocksBackend::Impl {
                     try {
                         hook = before_write;
                     } catch (...) {
-                        Fail(EC_ERROR);
+                        runtime->Fail(EC_ERROR);
                     }
-                    error = failure;
+                    error = runtime->failure.load();
                 }
                 const auto begin = Clock::now();
                 try {
@@ -300,7 +324,7 @@ struct MetaRocksBackend::Impl {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (error != EC_OK) {
-                        Fail(error);
+                        runtime->Fail(error);
                         ++stats.pipeline_error_count;
                     } else {
                         durable = batch_jobs.back()->sequence;
@@ -317,9 +341,13 @@ struct MetaRocksBackend::Impl {
                         queued_keys -= job->ReservedKeys();
                         queue.pop_front();
                     }
-                    stats.batch_flush_time_us =
+                    ++flush_count;
+                    flush_time_us +=
                         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
                     changed.notify_all();
+                }
+                if (error != EC_OK) {
+                    runtime->NotifyAll();
                 }
             }
         }
@@ -329,7 +357,7 @@ struct MetaRocksBackend::Impl {
         Reservation(std::shared_ptr<State> state, std::shared_ptr<Job> job)
             : state_(std::move(state)), job_(std::move(job)) {}
         ~Reservation() override {
-            if (state_->pid != getpid()) {
+            if (state_->runtime->pid != getpid()) {
                 return;
             }
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -340,7 +368,7 @@ struct MetaRocksBackend::Impl {
             }
         }
         std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
-            if (state_->pid != getpid()) {
+            if (state_->runtime->pid != getpid()) {
                 std::fill(job_->results.begin(), job_->results.end(), EC_ERROR);
                 return std::move(job_->results);
             }
@@ -349,25 +377,25 @@ struct MetaRocksBackend::Impl {
                 std::fill(job_->results.begin(), job_->results.end(), EC_ERROR);
                 return std::move(job_->results);
             }
-            ErrorCode error = state_->Health();
+            ErrorCode error = state_->runtime->Health();
             if (previous.size() != job_->entries.size()) {
                 error = EC_BADARGS;
             }
+            const bool deleting = job_->kind == MetaWriteKind::kDelete || job_->kind == MetaWriteKind::kDeleteLocations;
             for (size_t i = 0; i < job_->entries.size(); ++i) {
                 const auto prior = previous.size() == job_->entries.size() ? previous[i] : EC_BADARGS;
-                const bool deleting =
-                    job_->kind == MetaWriteKind::kDelete || job_->kind == MetaWriteKind::kDeleteLocations;
                 job_->enabled[i] = error == EC_OK && (prior == EC_OK || (deleting && prior == EC_NOENT));
                 job_->results[i] = error == EC_OK ? prior : error;
             }
             job_->cancelled = error != EC_OK;
             job_->published = true;
             state_->changed.notify_all();
-            if (error == EC_OK && !state_->asynchronous) {
-                error = state_->WaitForSequence(job_->sequence, lock);
+            if (error == EC_OK && !state_->runtime->asynchronous) {
+                error = state_->WaitForSequence(
+                    job_->sequence, lock, Clock::now() + std::chrono::milliseconds(state_->runtime->timeout_ms));
                 if (error != EC_OK) {
                     for (auto &result : job_->results) {
-                        if (result == EC_OK || result == EC_NOENT) {
+                        if (result == EC_OK || (deleting && result == EC_NOENT)) {
                             result = error;
                         }
                     }
@@ -380,106 +408,240 @@ struct MetaRocksBackend::Impl {
         std::shared_ptr<State> state_;
         std::shared_ptr<Job> job_;
     };
+    struct Part {
+        std::shared_ptr<State> state;
+        std::shared_ptr<Job> job;
+        std::vector<size_t> indices;
+        uint64_t sequence = 0;
+    };
+    class CompositeReservation final : public MetaWriteReservation {
+    public:
+        struct LockGuard {
+            explicit LockGuard(std::vector<std::unique_lock<std::mutex>> &locks) : locks_(locks) {}
+            ~LockGuard() {
+                for (auto it = locks_.rbegin(); it != locks_.rend(); ++it) {
+                    if (it->owns_lock()) {
+                        it->unlock();
+                    }
+                }
+            }
+            std::vector<std::unique_lock<std::mutex>> &locks_;
+        };
+        CompositeReservation(std::vector<Part> parts, size_t size)
+            : parts_(std::move(parts))
+            , deleting_(parts_.front().job->kind == MetaWriteKind::kDelete ||
+                        parts_.front().job->kind == MetaWriteKind::kDeleteLocations)
+            , results_(size, EC_ERROR) {
+            locks_.reserve(parts_.size());
+            for (const auto &part : parts_) {
+                locks_.emplace_back(part.state->mutex, std::defer_lock);
+            }
+        }
+        ~CompositeReservation() override {
+            if (!armed_ || published_ || parts_.front().state->runtime->pid != getpid()) {
+                return;
+            }
+            {
+                LockGuard unlock(locks_);
+                Lock();
+                for (const auto &part : parts_) {
+                    if (!part.job->published) {
+                        part.job->cancelled = true;
+                        part.job->published = true;
+                    }
+                }
+            }
+            Notify();
+        }
+        void Lock() {
+            for (auto &lock : locks_) {
+                lock.lock();
+            }
+        }
+        void Notify() {
+            for (const auto &part : parts_) {
+                part.state->changed.notify_all();
+            }
+        }
+        uint64_t OverheadBytes() const {
+            return sizeof(*this) + parts_.capacity() * sizeof(Part) + results_.capacity() * sizeof(ErrorCode) +
+                   locks_.capacity() * sizeof(locks_[0]);
+        }
+        std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
+            const auto &runtime = parts_.front().state->runtime;
+            if (runtime->pid != getpid()) {
+                return std::move(results_);
+            }
+            ErrorCode error = EC_OK;
+            {
+                LockGuard unlock(locks_);
+                Lock();
+                if (published_) {
+                    std::fill(results_.begin(), results_.end(), EC_ERROR);
+                    return std::move(results_);
+                }
+                published_ = true;
+                error = previous.size() == results_.size() ? runtime->Health() : EC_BADARGS;
+                for (const auto &part : parts_) {
+                    for (size_t i = 0; i < part.indices.size(); ++i) {
+                        const auto index = part.indices[i];
+                        const auto prior = previous.size() == results_.size() ? previous[index] : EC_BADARGS;
+                        part.job->enabled[i] = error == EC_OK && (prior == EC_OK || (deleting_ && prior == EC_NOENT));
+                        results_[index] = error == EC_OK ? prior : error;
+                    }
+                    part.job->cancelled = error != EC_OK;
+                    part.job->published = true;
+                }
+            }
+            Notify();
+            // The queues now own the payloads. Retaining completed lane jobs
+            // while waiting for a slower lane would outlive their byte budget.
+            for (auto &part : parts_) {
+                part.job.reset();
+                std::vector<size_t>().swap(part.indices);
+            }
+            if (error == EC_OK && !runtime->asynchronous) {
+                const auto deadline = Clock::now() + std::chrono::milliseconds(runtime->timeout_ms);
+                for (const auto &part : parts_) {
+                    std::unique_lock<std::mutex> lock(part.state->mutex);
+                    error = part.state->WaitForSequence(part.sequence, lock, deadline);
+                    if (error != EC_OK) {
+                        break;
+                    }
+                }
+                if (error != EC_OK) {
+                    for (auto &result : results_) {
+                        if (result == EC_OK || (deleting_ && result == EC_NOENT)) {
+                            result = error;
+                        }
+                    }
+                }
+            }
+            return std::move(results_);
+        }
+        std::vector<Part> parts_;
+        std::vector<std::unique_lock<std::mutex>> locks_;
+        bool armed_ = false;
+
+    private:
+        const bool deleting_;
+        std::vector<ErrorCode> results_;
+        bool published_ = false;
+    };
     class DroppedReservation final : public MetaWriteReservation {
     public:
-        DroppedReservation(std::shared_ptr<State> state, MetaWriteKind kind, size_t size, uint64_t incoming_bytes)
-            : state_(std::move(state))
+        DroppedReservation(const std::shared_ptr<State> &lane,
+                           MetaWriteKind kind,
+                           size_t size,
+                           uint64_t incoming_bytes,
+                           size_t incoming_keys)
+            : runtime_(lane->runtime)
             , kind_(kind)
             , results_(size, EC_ERROR)
             , incoming_bytes_(incoming_bytes)
-            , queued_jobs_(state_->queue.size())
-            , queued_keys_(state_->queued_keys)
-            , queued_bytes_(state_->queued_bytes) {
-            if (incoming_bytes > state_->queue_bytes) {
+            , queue_index_(lane->queue_index)
+            , queued_jobs_(lane->queue.size())
+            , queued_keys_(lane->queued_keys)
+            , queued_bytes_(lane->queued_bytes)
+            , queue_keys_(lane->queue_keys)
+            , queue_bytes_(lane->queue_bytes) {
+            if (incoming_bytes > queue_bytes_) {
                 reason_ = "job_byte_limit";
-            } else if (std::max<uint64_t>(size, 1) > state_->queue_keys - queued_keys_) {
+            } else if (std::max<uint64_t>(incoming_keys, 1) > queue_keys_ - queued_keys_) {
                 reason_ = "queue_key_limit";
             } else {
                 reason_ = "queue_byte_limit";
             }
         }
-
         std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
-            if (state_->pid != getpid()) {
+            if (runtime_->pid != getpid()) {
                 return std::move(results_);
             }
+            if (published_ || previous.size() != results_.size()) {
+                std::fill(results_.begin(), results_.end(), EC_BADARGS);
+                return std::move(results_);
+            }
+            published_ = true;
+            const auto health = runtime_->Health();
+            const bool deleting = kind_ == MetaWriteKind::kDelete || kind_ == MetaWriteKind::kDeleteLocations;
             size_t dropped_keys = 0;
-            uint64_t dropped_keys_total = 0;
+            for (size_t i = 0; i < previous.size(); ++i) {
+                results_[i] = previous[i];
+                if (previous[i] == EC_OK || (deleting && previous[i] == EC_NOENT)) {
+                    if (health != EC_OK) {
+                        results_[i] = health;
+                    } else {
+                        ++dropped_keys;
+                    }
+                }
+            }
             bool warn = false;
-            {
-                std::lock_guard<std::mutex> lock(state_->mutex);
-                if (published_ || previous.size() != results_.size()) {
-                    std::fill(results_.begin(), results_.end(), EC_BADARGS);
-                    return std::move(results_);
-                }
-                published_ = true;
-                const auto health = state_->Health();
-                const bool deleting = kind_ == MetaWriteKind::kDelete || kind_ == MetaWriteKind::kDeleteLocations;
-                for (size_t i = 0; i < previous.size(); ++i) {
-                    results_[i] = previous[i];
-                    if (previous[i] == EC_OK || (deleting && previous[i] == EC_NOENT)) {
-                        if (health != EC_OK) {
-                            results_[i] = health;
-                        } else {
-                            ++dropped_keys;
-                        }
-                    }
-                }
-                if (dropped_keys > 0) {
-                    state_->stats.dropped_key_count += dropped_keys;
-                    state_->dropped_keys_total += dropped_keys;
-                    state_->backup_incomplete = true;
-                    const auto now = Clock::now();
-                    if (LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN) &&
-                        (state_->last_drop_warning == Clock::time_point{} ||
-                         now - state_->last_drop_warning >= kDropWarningInterval)) {
-                        state_->last_drop_warning = now;
-                        dropped_keys_total = state_->dropped_keys_total;
-                        warn = true;
-                    }
+            uint64_t dropped_keys_total = 0;
+            if (dropped_keys > 0) {
+                runtime_->dropped_keys_sample.fetch_add(dropped_keys);
+                runtime_->backup_incomplete.store(true);
+                std::lock_guard<std::mutex> lock(runtime_->drop_mutex);
+                runtime_->dropped_keys_total += dropped_keys;
+                const auto now = Clock::now();
+                if (LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN) &&
+                    (runtime_->last_drop_warning == Clock::time_point{} ||
+                     now - runtime_->last_drop_warning >= kDropWarningInterval)) {
+                    runtime_->last_drop_warning = now;
+                    dropped_keys_total = runtime_->dropped_keys_total;
+                    warn = true;
                 }
             }
             if (warn) {
                 KVCM_LOG_WARN("rocksdb persistence backup dropped, memory write accepted, instance[%s] op[%s] "
                               "reason[%s] dropped_keys[%zu] dropped_keys_total[%llu] queue_jobs[%zu] "
-                              "queue_keys[%llu/%llu] "
-                              "queue_bytes[%llu/%llu] incoming_bytes[%llu] warn_interval_s[30]",
-                              state_->instance.c_str(),
+                              "queue_keys[%llu/%llu] queue_bytes[%llu/%llu] incoming_bytes[%llu] warn_interval_s[30] "
+                              "queue_index[%zu]",
+                              runtime_->instance.c_str(),
                               WriteKindName(kind_),
                               reason_,
                               dropped_keys,
                               static_cast<unsigned long long>(dropped_keys_total),
                               queued_jobs_,
                               static_cast<unsigned long long>(queued_keys_),
-                              static_cast<unsigned long long>(state_->queue_keys),
+                              static_cast<unsigned long long>(queue_keys_),
                               static_cast<unsigned long long>(queued_bytes_),
-                              static_cast<unsigned long long>(state_->queue_bytes),
-                              static_cast<unsigned long long>(incoming_bytes_));
+                              static_cast<unsigned long long>(queue_bytes_),
+                              static_cast<unsigned long long>(incoming_bytes_),
+                              queue_index_);
             }
             return std::move(results_);
         }
 
     private:
-        std::shared_ptr<State> state_;
+        std::shared_ptr<Runtime> runtime_;
         MetaWriteKind kind_;
         std::vector<ErrorCode> results_;
         uint64_t incoming_bytes_;
+        size_t queue_index_;
         size_t queued_jobs_;
         uint64_t queued_keys_;
         uint64_t queued_bytes_;
+        uint64_t queue_keys_;
+        uint64_t queue_bytes_;
         const char *reason_;
         bool published_ = false;
     };
-    explicit Impl(RedisLocationCodec value) : codec(std::move(value)), state(std::make_shared<State>()) {}
+    explicit Impl(RedisLocationCodec value) : codec(std::move(value)), state(std::make_shared<Runtime>()) {}
     RedisLocationCodec codec;
     LocationIdInterner ids;
     LocationSpecNameInterner names;
-    std::shared_ptr<State> state;
-    std::shared_mutex lifecycle_mutex; // Exclusive for Open/Close, shared for active disk readers.
+    std::shared_ptr<Runtime> state;
+    std::vector<std::shared_ptr<State>> lanes;
     std::string path;
     bool initialized = false;
 
-    ErrorCode OpenDatabase(std::unique_ptr<rocksdb::DB> &database, uint64_t &sequence) {
+    size_t QueueIndex(KeyType key) const { return HashKey(key) % lanes.size(); }
+    static std::string SequenceKey(size_t queue) { return "S/" + std::to_string(queue); }
+    static bool DecodeSequence(std::string_view text, uint64_t &sequence) {
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), sequence);
+        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+    }
+    ErrorCode OpenDatabase(std::unique_ptr<rocksdb::DB> &database, std::vector<uint64_t> &sequences) {
         if (std::filesystem::is_symlink(path)) {
             return EC_BADARGS;
         }
@@ -495,11 +657,13 @@ struct MetaRocksBackend::Impl {
         if (!status.ok()) {
             return StatusCode(status);
         }
-        std::string format;
-        std::string stored_instance;
-        std::string stored_sequence;
+        sequences.assign(lanes.size(), 0);
+        std::string format, stored_instance, text;
         status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
-        if (status.IsNotFound()) {
+        const bool fresh = status.IsNotFound();
+        bool legacy = false;
+        uint64_t stored_count = 0;
+        if (fresh) {
             std::unique_ptr<rocksdb::Iterator> iterator(database->NewIterator(rocksdb::ReadOptions{}));
             iterator->SeekToFirst();
             if (!iterator->status().ok()) {
@@ -508,48 +672,95 @@ struct MetaRocksBackend::Impl {
             if (iterator->Valid()) {
                 return EC_CORRUPTION;
             }
-            rocksdb::WriteBatch header;
-            for (const auto &[key, value] :
-                 FieldMap{{kFormatKey, kFormatVersion}, {kInstanceKey, state->instance}, {kSequenceKey, "0"}}) {
-                status = header.Put(key, value);
-                if (!status.ok()) {
-                    return StatusCode(status);
+        } else {
+            if (!status.ok()) {
+                return StatusCode(status);
+            }
+            legacy = format == kFormatVersion;
+            if (!legacy && format != kMultiQueueFormatVersion) {
+                return EC_CORRUPTION;
+            }
+            status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &stored_instance);
+            if (!status.ok()) {
+                return status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
+            }
+            if (stored_instance != state->instance) {
+                return EC_BADARGS;
+            }
+            if (legacy) {
+                status = database->Get(rocksdb::ReadOptions{}, kSequenceKey, &text);
+                uint64_t sequence = 0;
+                if (!status.ok() || !DecodeSequence(text, sequence)) {
+                    return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
+                }
+                if (lanes.size() == 1) {
+                    lanes[0]->sequence_key = kSequenceKey;
+                    sequences[0] = sequence;
+                    return EC_OK;
+                }
+            } else {
+                status = database->Get(rocksdb::ReadOptions{}, kQueueCountKey, &text);
+                if (!status.ok() || !DecodeSequence(text, stored_count) || stored_count == 0 ||
+                    stored_count > kMaxQueueCount) {
+                    return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
+                }
+                for (size_t i = 0; i < stored_count; ++i) {
+                    status = database->Get(rocksdb::ReadOptions{}, SequenceKey(i), &text);
+                    uint64_t sequence = 0;
+                    if (!status.ok() || !DecodeSequence(text, sequence)) {
+                        return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
+                    }
+                    if (i < sequences.size()) {
+                        sequences[i] = sequence;
+                    }
+                }
+                if (stored_count == lanes.size()) {
+                    for (size_t i = 0; i < lanes.size(); ++i) {
+                        lanes[i]->sequence_key = SequenceKey(i);
+                    }
+                    return EC_OK;
                 }
             }
-            rocksdb::WriteOptions write;
-            write.sync = true;
-            sequence = 0;
-            return StatusCode(database->Write(write, &header));
+        }
+        const bool single = fresh && lanes.size() == 1;
+        rocksdb::WriteBatch header;
+        status = header.Put(kFormatKey, single ? kFormatVersion : kMultiQueueFormatVersion);
+        if (status.ok()) {
+            status = header.Put(kInstanceKey, state->instance);
+        }
+        if (status.ok() && single) {
+            status = header.Put(kSequenceKey, "0");
+            lanes[0]->sequence_key = kSequenceKey;
+        } else if (status.ok()) {
+            status = header.Put(kQueueCountKey, std::to_string(lanes.size()));
+            if (status.ok() && legacy) {
+                status = header.Delete(kSequenceKey);
+            }
+            for (size_t i = 0; status.ok() && i < stored_count; ++i) {
+                status = header.Delete(SequenceKey(i));
+            }
+            for (size_t i = 0; status.ok() && i < lanes.size(); ++i) {
+                lanes[i]->sequence_key = SequenceKey(i);
+                sequences[i] = 0;
+                status = header.Put(lanes[i]->sequence_key, "0");
+            }
         }
         if (!status.ok()) {
             return StatusCode(status);
         }
-        if (format != kFormatVersion) {
-            return EC_CORRUPTION;
-        }
-        status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &stored_instance);
-        if (status.ok() && stored_instance != state->instance) {
-            return EC_BADARGS;
-        }
-        if (status.ok()) {
-            status = database->Get(rocksdb::ReadOptions{}, kSequenceKey, &stored_sequence);
-        }
-        if (!status.ok()) {
-            return status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
-        }
-        const auto parsed =
-            std::from_chars(stored_sequence.data(), stored_sequence.data() + stored_sequence.size(), sequence);
-        if (parsed.ec != std::errc{} || parsed.ptr != stored_sequence.data() + stored_sequence.size()) {
-            return EC_CORRUPTION;
-        }
-        return EC_OK;
+        // Open holds the DB lock, and all previous WAL writes have recovered.
+        // Queue counters can be reset atomically without repartitioning records.
+        rocksdb::WriteOptions write;
+        write.sync = true;
+        return StatusCode(database->Write(write, &header));
     }
-    ErrorCode ReserveDroppedWrite(MetaWriteKind kind,
+    ErrorCode ReserveDroppedWrite(const std::shared_ptr<State> &lane,
+                                  MetaWriteKind kind,
                                   size_t size,
                                   uint64_t incoming_bytes,
                                   bool allow_drop,
                                   std::unique_ptr<MetaWriteReservation> &out) {
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> lock(lane->mutex);
         const auto health = state->Health();
         if (health != EC_OK) {
             return health;
@@ -557,39 +768,96 @@ struct MetaRocksBackend::Impl {
         if (!allow_drop || !state->drop_on_queue_full) {
             return EC_OUT_OF_LIMIT;
         }
-        out = std::make_unique<DroppedReservation>(state, kind, size, incoming_bytes);
+        out = std::make_unique<DroppedReservation>(lane, kind, size, incoming_bytes, size);
         return EC_OK;
     }
-    ErrorCode
-    ReserveJob(const std::shared_ptr<Job> &job, std::unique_ptr<MetaWriteReservation> &out, bool allow_drop = false) {
+    ErrorCode ReserveJob(const std::shared_ptr<State> &lane,
+                         const std::shared_ptr<Job> &job,
+                         std::unique_ptr<MetaWriteReservation> &out,
+                         bool allow_drop = false) {
         for (const auto &entry : job->entries) {
             if (entry.key.size() > std::numeric_limits<uint32_t>::max() ||
                 entry.payload.size() > std::numeric_limits<uint32_t>::max()) {
                 return EC_OUT_OF_LIMIT;
             }
         }
-        auto reservation = std::make_unique<Reservation>(state, job);
-        std::lock_guard<std::mutex> lock(state->mutex);
+        auto reservation = std::make_unique<Reservation>(lane, job);
+        std::lock_guard<std::mutex> lock(lane->mutex);
         const auto health = state->Health();
         if (health != EC_OK) {
             return health;
         }
-        if (job->ReservedKeys() > state->queue_keys - state->queued_keys ||
-            job->bytes > state->queue_bytes - state->queued_bytes) {
+        if (job->ReservedKeys() > lane->queue_keys - lane->queued_keys ||
+            job->bytes > lane->queue_bytes - lane->queued_bytes) {
             if (allow_drop && state->drop_on_queue_full) {
-                out = std::make_unique<DroppedReservation>(state, job->kind, job->entries.size(), job->bytes);
+                out = std::make_unique<DroppedReservation>(
+                    lane, job->kind, job->entries.size(), job->bytes, job->entries.size());
                 return EC_OK;
             }
             return EC_OUT_OF_LIMIT;
         }
-        if (state->accepted == std::numeric_limits<uint64_t>::max()) {
+        if (lane->accepted == std::numeric_limits<uint64_t>::max()) {
             return EC_OUT_OF_RANGE;
         }
-        job->sequence = state->accepted + 1;
-        state->queue.push_back(job);
-        state->accepted = job->sequence;
-        state->queued_bytes += job->bytes;
-        state->queued_keys += job->ReservedKeys();
+        job->sequence = lane->accepted + 1;
+        lane->queue.push_back(job);
+        lane->accepted = job->sequence;
+        lane->queued_bytes += job->bytes;
+        lane->queued_keys += job->ReservedKeys();
+        out = std::move(reservation);
+        return EC_OK;
+    }
+    ErrorCode
+    ReserveParts(std::vector<Part> parts, size_t size, std::unique_ptr<MetaWriteReservation> &out, bool allow_drop) {
+        auto reservation = std::make_unique<CompositeReservation>(std::move(parts), size);
+        // Keep shared control memory charged until the last participating lane
+        // completes, even if earlier lanes release their payloads first.
+        const auto overhead = reservation->OverheadBytes();
+        for (const auto &part : reservation->parts_) {
+            part.job->bytes += overhead;
+        }
+        {
+            CompositeReservation::LockGuard unlock(reservation->locks_);
+            reservation->Lock();
+            if (const auto health = state->Health(); health != EC_OK) {
+                return health;
+            }
+            for (const auto &part : reservation->parts_) {
+                const auto &lane = part.state;
+                const auto &job = part.job;
+                if (job->ReservedKeys() > lane->queue_keys - lane->queued_keys ||
+                    job->bytes > lane->queue_bytes - lane->queued_bytes) {
+                    if (allow_drop && state->drop_on_queue_full) {
+                        out = std::make_unique<DroppedReservation>(
+                            lane, job->kind, size, job->bytes, job->entries.size());
+                        return EC_OK;
+                    }
+                    return EC_OUT_OF_LIMIT;
+                }
+                if (lane->accepted == std::numeric_limits<uint64_t>::max()) {
+                    return EC_OUT_OF_RANGE;
+                }
+            }
+            size_t appended = 0;
+            try {
+                for (const auto &part : reservation->parts_) {
+                    part.state->queue.push_back(part.job);
+                    ++appended;
+                }
+            } catch (...) {
+                for (size_t i = 0; i < appended; ++i) {
+                    reservation->parts_[i].state->queue.pop_back();
+                }
+                throw;
+            }
+            for (auto &part : reservation->parts_) {
+                part.job->sequence = ++part.state->accepted;
+                part.sequence = part.job->sequence;
+                part.state->queued_bytes += part.job->bytes;
+                part.state->queued_keys += part.job->ReservedKeys();
+            }
+            reservation->armed_ = true;
+        }
         out = std::move(reservation);
         return EC_OK;
     }
@@ -597,30 +865,50 @@ struct MetaRocksBackend::Impl {
         if (state->pid != getpid()) {
             return EC_ERROR;
         }
-        std::unique_lock<std::mutex> lock(state->mutex);
-        const auto health = state->Health();
-        return health == EC_OK ? state->WaitForSequence(state->accepted, lock) : health;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(state->timeout_ms);
+        if (lanes.size() == 1) {
+            std::unique_lock<std::mutex> lock(lanes[0]->mutex);
+            const auto health = state->Health();
+            return health == EC_OK ? lanes[0]->WaitForSequence(lanes[0]->accepted, lock, deadline) : health;
+        }
+        std::vector<std::unique_lock<std::mutex>> locks;
+        std::vector<uint64_t> targets;
+        locks.reserve(lanes.size());
+        targets.reserve(lanes.size());
+        for (const auto &lane : lanes) {
+            locks.emplace_back(lane->mutex);
+            targets.push_back(lane->accepted);
+        }
+        if (const auto health = state->Health(); health != EC_OK) {
+            return health;
+        }
+        for (auto &lock : locks) {
+            lock.unlock();
+        }
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            std::unique_lock<std::mutex> lock(lanes[i]->mutex);
+            const auto error = lanes[i]->WaitForSequence(targets[i], lock, deadline);
+            if (error != EC_OK) {
+                return error;
+            }
+        }
+        return state->Health();
     }
     void ReportReadError(ErrorCode error) {
         if (error == EC_CORRUPTION || error == EC_IO_ERROR) {
-            std::lock_guard<std::mutex> lock(state->mutex);
             state->Fail(error);
+            state->NotifyAll();
         }
     }
     ErrorCode Read(std::string_view key, FieldMap &fields) {
         fields.clear();
-        std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex);
-        rocksdb::DB *database = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            const auto health = state->Health();
-            if (health != EC_OK) {
-                return health;
-            }
-            database = state->database.get();
+        std::shared_lock<std::shared_mutex> lifecycle_lock(state->lifecycle_mutex);
+        if (const auto health = state->Health(); health != EC_OK) {
+            return health;
         }
         std::string encoded;
-        const auto status = database->Get(rocksdb::ReadOptions{}, rocksdb::Slice(key.data(), key.size()), &encoded);
+        const auto status =
+            state->database->Get(rocksdb::ReadOptions{}, rocksdb::Slice(key.data(), key.size()), &encoded);
         if (!status.ok()) {
             const auto error = StatusCode(status);
             ReportReadError(error);
@@ -634,6 +922,17 @@ struct MetaRocksBackend::Impl {
         return fields.empty() ? EC_NOENT : EC_OK;
     }
 };
+
+void MetaRocksBackend::Impl::Runtime::NotifyAll() {
+    // Serialize with each waiter's predicate check. An atomic error plus a
+    // notification alone can race the transition into condition_variable::wait.
+    for (const auto &weak : lanes) {
+        if (auto lane = weak.lock()) {
+            std::lock_guard<std::mutex> lock(lane->mutex);
+            lane->changed.notify_all();
+        }
+    }
+}
 MetaRocksBackend::MetaRocksBackend() : MetaRocksBackend(RedisLocationCodec{}) {}
 
 MetaRocksBackend::MetaRocksBackend(RedisLocationCodec codec) : impl_(std::make_unique<Impl>(std::move(codec))) {}
@@ -649,20 +948,18 @@ MetaRocksBackend::~MetaRocksBackend() {
 
 std::string MetaRocksBackend::GetStorageType() noexcept { return "rocksdb"; }
 
-ErrorCode MetaRocksBackend::GetHealth() const noexcept {
-    if (impl_->state->pid != getpid()) {
-        return EC_ERROR;
-    }
-    std::lock_guard<std::mutex> lock(impl_->state->mutex);
-    return impl_->state->Health();
-}
+ErrorCode MetaRocksBackend::GetHealth() const noexcept { return impl_->state->Health(); }
 
 size_t MetaRocksBackend::GetMemUsage() const noexcept {
     if (impl_->state->pid != getpid()) {
         return 0;
     }
-    std::lock_guard<std::mutex> lock(impl_->state->mutex);
-    uint64_t bytes = impl_->state->queued_bytes;
+    std::shared_lock<std::shared_mutex> lifecycle_lock(impl_->state->lifecycle_mutex);
+    uint64_t bytes = 0;
+    for (const auto &lane : impl_->lanes) {
+        std::lock_guard<std::mutex> lock(lane->mutex);
+        bytes += lane->queued_bytes;
+    }
     if (impl_->state->database) {
         uint64_t resident = 0;
         if (impl_->state->database->GetIntProperty("rocksdb.cur-size-all-mem-tables", &resident)) {
@@ -702,25 +999,44 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
         if (root.empty() || root.find('\0') != std::string::npos || !std::filesystem::path(root).is_absolute()) {
             return EC_BADARGS;
         }
-        auto &state = *impl_->state;
-        if (!PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, state.queue_keys) ||
-            !PositiveParameter(uri, "rocksdb_queue_bytes", kDefaultQueueBytes, state.queue_bytes) ||
-            !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, state.timeout_ms) ||
-            !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, state.max_batch_keys) ||
-            state.timeout_ms > 3600000 || state.queue_keys > (uint64_t{1} << 32) ||
-            state.queue_bytes > (uint64_t{1} << 40) || state.max_batch_keys > (uint64_t{1} << 32)) {
+        auto &runtime = *impl_->state;
+        uint64_t queue_count = 1;
+        uint64_t queue_keys = kDefaultQueueKeys;
+        uint64_t queue_bytes = kDefaultQueueBytes;
+        if (!PositiveParameter(uri, "async_queue_count", 1, queue_count) ||
+            !PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, queue_keys) ||
+            !PositiveParameter(uri, "rocksdb_queue_bytes", kDefaultQueueBytes, queue_bytes) ||
+            !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, runtime.timeout_ms) ||
+            !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, runtime.max_batch_keys) ||
+            queue_count > kMaxQueueCount || queue_count > queue_keys || queue_count > queue_bytes ||
+            runtime.timeout_ms > 3600000 || queue_keys > (uint64_t{1} << 32) || queue_bytes > (uint64_t{1} << 40) ||
+            runtime.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
         }
-        if (!BooleanParameter(uri, "rocksdb_async", true, state.asynchronous)) {
+        if (!BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
             return EC_BADARGS;
         }
-        const bool can_drop = state.asynchronous && config->GetMemoryPrimary();
-        if (!BooleanParameter(uri, "rocksdb_drop_on_queue_full", can_drop, state.drop_on_queue_full) ||
-            (state.drop_on_queue_full && !can_drop)) {
+        const bool can_drop = runtime.asynchronous && config->GetMemoryPrimary();
+        if (!BooleanParameter(uri, "rocksdb_drop_on_queue_full", can_drop, runtime.drop_on_queue_full) ||
+            (runtime.drop_on_queue_full && !can_drop)) {
             return EC_BADARGS;
         }
-        state.instance = instance;
+        std::vector<std::shared_ptr<Impl::State>> lanes;
+        std::vector<std::weak_ptr<Impl::State>> weak_lanes;
+        lanes.reserve(queue_count);
+        weak_lanes.reserve(queue_count);
+        for (size_t i = 0; i < queue_count; ++i) {
+            auto lane = std::make_shared<Impl::State>(impl_->state);
+            lane->queue_index = i;
+            lane->queue_keys = queue_keys / queue_count + (i < queue_keys % queue_count);
+            lane->queue_bytes = queue_bytes / queue_count + (i < queue_bytes % queue_count);
+            weak_lanes.emplace_back(lane);
+            lanes.push_back(std::move(lane));
+        }
+        runtime.instance = instance;
         impl_->path = (std::filesystem::path(root).lexically_normal() / ("instance-" + Hex(instance))).string();
+        runtime.lanes = std::move(weak_lanes);
+        impl_->lanes = std::move(lanes);
         impl_->initialized = true;
         return EC_OK;
     } catch (...) {
@@ -729,72 +1045,86 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
 }
 
 ErrorCode MetaRocksBackend::Open() noexcept {
-    auto &state = *impl_->state;
-    if (state.pid != getpid()) {
+    auto &runtime = *impl_->state;
+    if (runtime.pid != getpid()) {
         return EC_ERROR;
     }
     try {
-        std::unique_lock<std::shared_mutex> lifecycle_lock(impl_->lifecycle_mutex);
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (!impl_->initialized || state.opened || state.failure != EC_OK) {
+        std::unique_lock<std::shared_mutex> lifecycle_lock(runtime.lifecycle_mutex);
+        if (!impl_->initialized || runtime.opened.load() || runtime.failure.load() != EC_OK) {
             return EC_ERROR;
         }
         std::unique_ptr<rocksdb::DB> database;
-        uint64_t sequence = 0;
-        const auto error = impl_->OpenDatabase(database, sequence);
+        std::vector<uint64_t> sequences;
+        const auto error = impl_->OpenDatabase(database, sequences);
         if (error != EC_OK) {
             return error;
         }
-        state.database = std::move(database);
-        state.accepted = sequence;
-        state.durable = sequence;
-        state.closing = false;
-        state.opened = true;
+        runtime.database = std::move(database);
+        runtime.closing.store(false);
         try {
-            state.batch_jobs.reserve(kMaxBatchJobs);
-            state.writer = std::thread([shared = impl_->state] { shared->Run(); });
+            for (size_t i = 0; i < impl_->lanes.size(); ++i) {
+                auto &lane = impl_->lanes[i];
+                {
+                    std::lock_guard<std::mutex> lock(lane->mutex);
+                    lane->accepted = sequences[i];
+                    lane->durable = sequences[i];
+                    lane->batch_jobs.reserve(kMaxBatchJobs);
+                }
+                lane->writer = std::thread([lane] { lane->Run(); });
+            }
         } catch (...) {
-            state.opened = false;
-            state.database.reset();
+            runtime.closing.store(true);
+            runtime.NotifyAll();
+            for (const auto &lane : impl_->lanes) {
+                if (lane->writer.joinable()) {
+                    lane->writer.join();
+                }
+            }
+            runtime.database.reset();
             return EC_ERROR;
         }
+        runtime.opened.store(true);
         return EC_OK;
     } catch (...) {
-        return EC_ERROR;
+        return EC_IO_ERROR;
     }
 }
 
 ErrorCode MetaRocksBackend::Close() noexcept {
-    auto &state = *impl_->state;
-    if (state.pid != getpid()) {
+    auto &runtime = *impl_->state;
+    if (runtime.pid != getpid()) {
         return EC_ERROR;
     }
-    std::unique_lock<std::shared_mutex> lifecycle_lock(impl_->lifecycle_mutex);
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (!state.opened) {
-            return state.failure;
-        }
-        state.closing = true;
-        for (const auto &job : state.queue) {
+    std::unique_lock<std::shared_mutex> lifecycle_lock(runtime.lifecycle_mutex);
+    if (!runtime.opened.load()) {
+        return runtime.failure.load();
+    }
+    // Each admission rechecks closing while holding its target lane locks.
+    runtime.closing.store(true);
+    for (const auto &lane : impl_->lanes) {
+        std::lock_guard<std::mutex> lock(lane->mutex);
+        for (const auto &job : lane->queue) {
             if (!job->published) {
                 // Local may already contain this unpublished change. Fail
-                // waiters before the writer can skip it and advance the prefix.
-                state.Fail(EC_ERROR);
+                // waiters before any lane can skip it and advance its prefix.
+                runtime.Fail(EC_ERROR);
                 job->cancelled = true;
                 job->published = true;
             }
         }
-        state.changed.notify_all();
+        lane->changed.notify_all();
     }
-    if (state.writer.joinable()) {
-        state.writer.join();
+    runtime.NotifyAll();
+    for (const auto &lane : impl_->lanes) {
+        if (lane->writer.joinable()) {
+            lane->writer.join();
+        }
     }
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.opened = false;
-    state.database.reset();
-    state.changed.notify_all();
-    return state.failure;
+    runtime.opened.store(false);
+    runtime.database.reset();
+    runtime.NotifyAll();
+    return runtime.failure.load();
 }
 
 ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
@@ -837,19 +1167,23 @@ ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
              kind != MetaWriteKind::kDeleteLocations)) {
             return EC_BADARGS;
         }
-        auto job = std::make_shared<Impl::Job>();
-        job->kind = kind;
-        job->entries.resize(keys.size());
-        job->enabled.assign(keys.size(), false);
-        job->results.assign(keys.size(), EC_ERROR);
-        job->bytes = sizeof(Impl::Job) + 128 + job->entries.capacity() * sizeof(Impl::Entry) +
-                     job->results.capacity() * sizeof(ErrorCode) + keys.size();
-        auto &state = *impl_->state;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            auto &entry = job->entries[i];
+        if (impl_->lanes.empty()) {
+            return EC_ERROR;
+        }
+        auto make_job = [&](size_t size) {
+            auto job = std::make_shared<Impl::Job>();
+            job->kind = kind;
+            job->entries.resize(size);
+            job->enabled.assign(size, false);
+            job->results.assign(size, EC_ERROR);
+            job->bytes = sizeof(Impl::Job) + 128 + job->entries.capacity() * sizeof(Impl::Entry) +
+                         job->results.capacity() * sizeof(ErrorCode) + size;
+            return job;
+        };
+        auto encode_entry = [&](Impl::Entry &entry, size_t i) -> ErrorCode {
             entry.key = DiskKey(keys[i]);
             if (fields) {
-                auto encoded = impl_->codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
+                const auto encoded = impl_->codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
                 const bool valid = kind == MetaWriteKind::kPut
                                        ? rocks_meta_detail::EncodeFields(encoded, &entry.payload)
                                        : rocks_meta_detail::EncodeDelta(encoded, {}, &entry.payload);
@@ -866,13 +1200,74 @@ ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
                     return EC_ERROR;
                 }
             }
-            const auto bytes = entry.key.capacity() + entry.payload.capacity() + 2;
-            if (job->bytes > state.queue_bytes || bytes > state.queue_bytes - job->bytes) {
-                return impl_->ReserveDroppedWrite(kind, keys.size(), job->bytes + bytes, allow_drop, *out);
+            return entry.key.size() > std::numeric_limits<uint32_t>::max() ||
+                           entry.payload.size() > std::numeric_limits<uint32_t>::max()
+                       ? EC_OUT_OF_LIMIT
+                       : EC_OK;
+        };
+        const size_t first_queue = keys.empty() || impl_->lanes.size() == 1 ? 0 : impl_->QueueIndex(keys[0]);
+        bool single_queue = true;
+        if (impl_->lanes.size() > 1) {
+            for (size_t i = 1; i < keys.size(); ++i) {
+                if (impl_->QueueIndex(keys[i]) != first_queue) {
+                    single_queue = false;
+                    break;
+                }
             }
-            job->bytes += bytes;
         }
-        return impl_->ReserveJob(job, *out, allow_drop);
+        if (single_queue) {
+            const auto &lane = impl_->lanes[first_queue];
+            auto job = make_job(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto &entry = job->entries[i];
+                if (const auto error = encode_entry(entry, i); error != EC_OK) {
+                    return error;
+                }
+                const auto bytes = entry.key.capacity() + entry.payload.capacity() + 2;
+                if (job->bytes > lane->queue_bytes || bytes > lane->queue_bytes - job->bytes) {
+                    return impl_->ReserveDroppedWrite(lane, kind, keys.size(), job->bytes + bytes, allow_drop, *out);
+                }
+                job->bytes += bytes;
+            }
+            return impl_->ReserveJob(lane, job, *out, allow_drop);
+        }
+        std::vector<size_t> queue_to_part(impl_->lanes.size(), 0);
+        for (const auto key : keys) {
+            ++queue_to_part[impl_->QueueIndex(key)];
+        }
+        std::vector<Impl::Part> parts;
+        parts.reserve(std::min(keys.size(), impl_->lanes.size()));
+        for (size_t i = 0; i < queue_to_part.size(); ++i) {
+            if (queue_to_part[i] == 0) {
+                continue;
+            }
+            Impl::Part part;
+            part.state = impl_->lanes[i];
+            part.job = make_job(queue_to_part[i]);
+            part.indices.reserve(queue_to_part[i]);
+            queue_to_part[i] = parts.size();
+            parts.push_back(std::move(part));
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            parts[queue_to_part[impl_->QueueIndex(keys[i])]].indices.push_back(i);
+        }
+        for (const auto &part : parts) {
+            auto &job = *part.job;
+            job.bytes += part.indices.capacity() * sizeof(size_t);
+            for (size_t i = 0; i < part.indices.size(); ++i) {
+                auto &entry = job.entries[i];
+                if (const auto error = encode_entry(entry, part.indices[i]); error != EC_OK) {
+                    return error;
+                }
+                const auto bytes = entry.key.capacity() + entry.payload.capacity() + 2;
+                if (job.bytes > part.state->queue_bytes || bytes > part.state->queue_bytes - job.bytes) {
+                    return impl_->ReserveDroppedWrite(
+                        part.state, kind, keys.size(), job.bytes + bytes, allow_drop, *out);
+                }
+                job.bytes += bytes;
+            }
+        }
+        return impl_->ReserveParts(std::move(parts), keys.size(), *out, allow_drop);
     } catch (...) {
         return EC_ERROR;
     }
@@ -982,27 +1377,56 @@ std::vector<ErrorCode> MetaRocksBackend::DeleteLocations(RequestContext *request
 bool MetaRocksBackend::Sync(const KeyVector &) noexcept { return SyncAll(); }
 
 bool MetaRocksBackend::SyncAll() noexcept {
-    if (impl_->WaitForPendingWrites() != EC_OK) {
+    try {
+        return impl_->WaitForPendingWrites() == EC_OK && impl_->state->Health() == EC_OK &&
+               !impl_->state->backup_incomplete.load();
+    } catch (...) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(impl_->state->mutex);
-    return impl_->state->Health() == EC_OK && !impl_->state->backup_incomplete;
 }
 
 void MetaRocksBackend::SetBeforeWriteHookForTesting(std::function<ErrorCode()> hook) {
-    std::lock_guard<std::mutex> lock(impl_->state->mutex);
-    impl_->state->before_write = std::move(hook);
+    if (impl_->state->pid != getpid()) {
+        return;
+    }
+    for (const auto &lane : impl_->lanes) {
+        std::lock_guard<std::mutex> lock(lane->mutex);
+        lane->before_write = hook;
+    }
+}
+
+void MetaRocksBackend::SetBeforeWriteHookForTesting(size_t queue_index, std::function<ErrorCode()> hook) {
+    if (impl_->state->pid != getpid() || queue_index >= impl_->lanes.size()) {
+        return;
+    }
+    const auto &lane = impl_->lanes[queue_index];
+    std::lock_guard<std::mutex> lock(lane->mutex);
+    lane->before_write = std::move(hook);
 }
 
 MetaStorageBackend::AsyncWriteStats MetaRocksBackend::GetAsyncWriteStats() noexcept {
     if (impl_->state->pid != getpid()) {
         return {};
     }
-    std::lock_guard<std::mutex> lock(impl_->state->mutex);
-    auto stats = impl_->state->stats;
-    stats.max_async_queue_size = impl_->state->queued_keys;
-    stats.avg_async_queue_size = stats.max_async_queue_size;
-    impl_->state->stats = {};
+    AsyncWriteStats stats;
+    uint64_t queued_keys = 0;
+    uint64_t flush_count = 0;
+    uint64_t flush_time_us = 0;
+    for (const auto &lane : impl_->lanes) {
+        std::lock_guard<std::mutex> lock(lane->mutex);
+        stats.max_async_queue_size = std::max<int64_t>(stats.max_async_queue_size, lane->queued_keys);
+        queued_keys += lane->queued_keys;
+        stats.flush_key_count += lane->stats.flush_key_count;
+        stats.pipeline_error_count += lane->stats.pipeline_error_count;
+        flush_count += lane->flush_count;
+        flush_time_us += lane->flush_time_us;
+        lane->stats = {};
+        lane->flush_count = 0;
+        lane->flush_time_us = 0;
+    }
+    stats.avg_async_queue_size = impl_->lanes.empty() ? 0 : queued_keys / impl_->lanes.size();
+    stats.batch_flush_time_us = flush_count ? flush_time_us / flush_count : 0;
+    stats.dropped_key_count = impl_->state->dropped_keys_sample.exchange(0);
     return stats;
 }
 
@@ -1203,16 +1627,11 @@ ErrorCode MetaRocksBackend::ListKeys(
         if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
             return error;
         }
-        std::shared_lock<std::shared_mutex> lifecycle_lock(impl_->lifecycle_mutex);
-        rocksdb::DB *database = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(impl_->state->mutex);
-            const auto health = impl_->state->Health();
-            if (health != EC_OK) {
-                return health;
-            }
-            database = impl_->state->database.get();
+        std::shared_lock<std::shared_mutex> lifecycle_lock(impl_->state->lifecycle_mutex);
+        if (const auto health = impl_->state->Health(); health != EC_OK) {
+            return health;
         }
+        auto *database = impl_->state->database.get();
         std::unique_ptr<rocksdb::Iterator> iterator(database->NewIterator(rocksdb::ReadOptions{}));
         iterator->Seek(start.empty() ? rocksdb::Slice("K") : rocksdb::Slice(start));
         if (!start.empty() && iterator->Valid() && iterator->key().ToStringView() == start) {
@@ -1365,6 +1784,14 @@ ErrorCode MetaRocksBackend::SubmitMetadata(const FieldMap *fields) noexcept {
         return EC_ERROR;
     }
     try {
+        if (impl_->lanes.empty()) {
+            return EC_ERROR;
+        }
+        if (impl_->lanes.size() > 1) {
+            if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+                return error;
+            }
+        }
         auto job = std::make_shared<Impl::Job>();
         job->kind = fields && !fields->empty() ? MetaWriteKind::kPut : MetaWriteKind::kDelete;
         job->entries.resize(1);
@@ -1376,7 +1803,7 @@ ErrorCode MetaRocksBackend::SubmitMetadata(const FieldMap *fields) noexcept {
         job->results.assign(1, EC_ERROR);
         job->bytes = sizeof(Impl::Job) + sizeof(Impl::Entry) + 256 + job->entries[0].payload.capacity();
         std::unique_ptr<MetaWriteReservation> reservation;
-        const auto error = impl_->ReserveJob(job, reservation);
+        const auto error = impl_->ReserveJob(impl_->lanes[0], job, reservation);
         if (error != EC_OK) {
             return error;
         }

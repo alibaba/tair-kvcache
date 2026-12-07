@@ -124,6 +124,7 @@ public:
 
     // Runs on the writer thread immediately before DB::Write.
     void SetBeforeWriteHookForTesting(std::function<ErrorCode()> hook);
+    void SetBeforeWriteHookForTesting(size_t queue_index, std::function<ErrorCode()> hook);
 
 private:
     struct Impl;

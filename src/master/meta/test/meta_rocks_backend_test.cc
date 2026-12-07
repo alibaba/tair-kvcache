@@ -73,6 +73,57 @@ bool WaitForQueueToDrain(MetaRocksBackend &backend) {
     return false;
 }
 
+KeyVector KeysInLane(size_t lane, size_t count, size_t lanes) {
+    KeyVector keys;
+    for (KeyType key = 0; keys.size() < count; ++key) {
+        if (HashKey(key) % lanes == lane) {
+            keys.push_back(key);
+        }
+    }
+    return keys;
+}
+
+FieldMap DatabaseFields(const std::string &root, const std::vector<std::string> &keys) {
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    const auto status = rocksdb::DB::Open(options, root + "/instance-696e7374616e6365", &raw);
+    std::unique_ptr<rocksdb::DB> database(raw);
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    FieldMap fields;
+    if (!status.ok()) {
+        return fields;
+    }
+    for (const auto &key : keys) {
+        std::string value;
+        const auto found = database->Get(rocksdb::ReadOptions{}, key, &value);
+        EXPECT_TRUE(found.ok() || found.IsNotFound()) << found.ToString();
+        if (found.ok()) {
+            fields.emplace(key, std::move(value));
+        }
+    }
+    return fields;
+}
+
+void ChangeDatabaseFields(const std::string &root,
+                          const FieldMap &updates,
+                          const std::vector<std::string> &removed = {}) {
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    const auto status = rocksdb::DB::Open(options, root + "/instance-696e7374616e6365", &raw);
+    std::unique_ptr<rocksdb::DB> database(raw);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    rocksdb::WriteOptions write;
+    write.sync = true;
+    for (const auto &[key, value] : updates) {
+        ASSERT_TRUE(database->Put(write, key, value).ok());
+    }
+    for (const auto &key : removed) {
+        ASSERT_TRUE(database->Delete(write, key).ok());
+    }
+}
+
 TEST_F(MetaRocksBackendTest, PublishedJobsShareWalCommitAndKeepSameKeyOrder) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
@@ -688,6 +739,7 @@ TEST_F(MetaRocksDropLoggingTest, ActualDropsWarnImmediatelyAndThrottleIndependen
     EXPECT_THAT(logs, HasSubstr("queue_bytes["));
     EXPECT_THAT(logs, HasSubstr("incoming_bytes["));
     EXPECT_THAT(logs, HasSubstr("warn_interval_s[30]"));
+    EXPECT_THAT(logs, HasSubstr("queue_index[0]"));
     EXPECT_THAT(logs, Not(HasSubstr("private-payload-must-not-be-logged")));
     EXPECT_EQ(20, first.GetAsyncWriteStats().dropped_key_count);
     EXPECT_EQ(0, first.GetAsyncWriteStats().dropped_key_count);
@@ -1189,6 +1241,414 @@ TEST_F(MetaRocksBackendTest, LastFieldRemovalMetadataAndMaintenanceShapes) {
     EXPECT_EQ((FieldMap{{"key_count", "2"}}), metadata);
     EXPECT_EQ(EC_OK, backend.DeleteMetaData());
     EXPECT_EQ(EC_NOENT, backend.GetMetaData(metadata));
+}
+TEST_F(MetaRocksBackendTest, MultipleQueuesKeepDuplicateKeyFieldOrderAndOriginalResultPositions) {
+    for (const size_t lanes : {2u, 4u}) {
+        SCOPED_TRACE(lanes);
+        const auto path = root + "/lanes-" + std::to_string(lanes);
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(path, "&async_queue_count=" + std::to_string(lanes))));
+        ASSERT_EQ(EC_OK, backend.Open());
+        KeyVector keys;
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            keys.push_back(KeysInLane(lane, 1, lanes)[0]);
+        }
+        std::reverse(keys.begin(), keys.end());
+        const KeyVector repeated{keys[0], keys.back(), keys[0]};
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
+                  backend.Put(nullptr,
+                              repeated,
+                              {{}, {}, {}},
+                              {{{"BP#old", "first"}}, {{"BP#other", "kept"}}, {{"BP#old", "second"}}}));
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC, EC_OK}),
+                  backend.Upsert(nullptr,
+                                 repeated,
+                                 {{}, {}, {}},
+                                 {{{"BP#added", "gone"}}, {{"BP#other", "rejected"}}, {{"BP#added", "last"}}},
+                                 {EC_OK, EC_NOSPC, EC_OK}));
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Delete(nullptr, {keys[0]}, {EC_OK}));
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Upsert(nullptr, {keys[0]}, {{}}, {{{"BP#fresh", "only"}}}));
+        PropertyMapVector expected;
+        for (auto key : keys) {
+            if (key == keys[0]) {
+                expected.push_back({{"BP#fresh", "only"}});
+            } else if (key == keys.back()) {
+                expected.push_back({{"BP#other", "kept"}});
+            } else {
+                ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+                          backend.Put(nullptr, {key}, {{}}, {{{"BP#lane", std::to_string(HashKey(key) % lanes)}}}));
+                expected.push_back({{"BP#lane", std::to_string(HashKey(key) % lanes)}});
+            }
+        }
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector actual;
+        ASSERT_EQ(
+            std::vector<ErrorCode>(keys.size(), EC_OK),
+            backend.GetProperties(nullptr, keys, {"BP#old", "BP#added", "BP#fresh", "BP#other", "BP#lane"}, actual));
+        EXPECT_EQ(expected, actual);
+    }
+}
+
+TEST_F(MetaRocksBackendTest, IndependentQueueMakesProgressWhileSyncWaitsForEveryUnpublishedPrefix) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    std::future<bool> sync;
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting(0, [gate] { return gate->Wait(); });
+    const CacheLocationMapVector locations{{}};
+    const PropertyMapVector properties{{{"BP#value", "pending"}}};
+    std::unique_ptr<MetaWriteReservation> unpublished;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, KeysInLane(1, 1, 2), &locations, &properties, nullptr, &unpublished));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              backend.Put(nullptr, KeysInLane(0, 1, 2), {{}}, {{{"BP#value", "independent"}}}));
+    ASSERT_TRUE(gate->Entered());
+    sync = std::async(std::launch::async, [&] { return backend.SyncAll(); });
+    gate->Release();
+    EXPECT_EQ(std::future_status::timeout, sync.wait_for(20ms));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), unpublished->Publish({EC_OK}));
+    unpublished.reset();
+    ASSERT_EQ(std::future_status::ready, sync.wait_for(5s));
+    EXPECT_TRUE(sync.get());
+}
+
+TEST_F(MetaRocksBackendTest, QueueFullInLaterLaneRejectsAllStrictReservationsWithoutCapacityLeaks) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2&async_max_size=2")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting(1, [gate] { return gate->Wait(); });
+    const auto busy_keys = KeysInLane(1, 2, 2);
+    const auto free_key = KeysInLane(0, 1, 2)[0];
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {busy_keys[0]}, {{}}, {{{"BP#v", "kept"}}}));
+    ASSERT_TRUE(gate->Entered());
+    const CacheLocationMapVector locations(2);
+    const PropertyMapVector properties(2, {{"BP#v", "rejected"}});
+    std::unique_ptr<MetaWriteReservation> rejected;
+    EXPECT_EQ(EC_OUT_OF_LIMIT,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, {free_key, busy_keys[1]}, &locations, &properties, nullptr, &rejected));
+    EXPECT_FALSE(rejected);
+    EXPECT_EQ(1, backend.GetAsyncWriteStats().max_async_queue_size);
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {free_key}, {{}}, {{{"BP#v", "accepted"}}}));
+    gate->Release();
+    ASSERT_TRUE(backend.SyncAll());
+    EXPECT_EQ(0, backend.GetAsyncWriteStats().max_async_queue_size);
+    PropertyMapVector actual;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
+              backend.GetProperties(nullptr, {free_key, busy_keys[1]}, {"BP#v"}, actual));
+    ASSERT_EQ(2u, actual.size());
+    EXPECT_EQ((PropertyMap{{"BP#v", "accepted"}}), actual[0]);
+}
+
+TEST_F(MetaRocksBackendTest, MultiQueueDropDiscardsTheWholeBackupAndAllocatesNoFreeLaneSequence) {
+    auto config = Config(root, "&async_queue_count=2&async_max_size=2&rocksdb_drop_on_queue_full=true");
+    config->SetMemoryPrimary(true);
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting(1, [gate] { return gate->Wait(); });
+    const auto busy_keys = KeysInLane(1, 2, 2);
+    const auto free_key = KeysInLane(0, 1, 2)[0];
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {busy_keys[0]}, {{}}, {{{"BP#v", "kept"}}}));
+    ASSERT_TRUE(gate->Entered());
+    const CacheLocationMapVector locations(2);
+    const PropertyMapVector properties(2, {{"BP#v", "not-persisted"}});
+    std::unique_ptr<MetaWriteReservation> dropped;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveWrite(
+                  MetaWriteKind::kPut, nullptr, {free_key, busy_keys[1]}, &locations, &properties, nullptr, &dropped));
+    ASSERT_TRUE(dropped);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC}), dropped->Publish({EC_OK, EC_NOSPC}));
+    dropped.reset();
+    const auto stats = backend.GetAsyncWriteStats();
+    EXPECT_EQ(1, stats.dropped_key_count);
+    EXPECT_EQ(1, stats.max_async_queue_size);
+    gate->Release();
+    EXPECT_FALSE(backend.SyncAll());
+    ASSERT_EQ(EC_OK, backend.Close());
+    EXPECT_EQ((FieldMap{{"S/0", "0"}, {"S/1", "1"}}), DatabaseFields(root, {"S/0", "S/1"}));
+    ASSERT_EQ(EC_OK, backend.Open());
+    EXPECT_FALSE(backend.SyncAll());
+    PropertyMapVector actual;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}),
+              backend.GetProperties(nullptr, {free_key, busy_keys[1]}, {"BP#v"}, actual));
+}
+
+TEST_F(MetaRocksBackendTest, MetadataWaitsForOtherQueueBeforePublishingItsSnapshot) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const CacheLocationMapVector locations{{}};
+    const PropertyMapVector properties{{{"BP#v", "before-snapshot"}}};
+    std::future<ErrorCode> metadata;
+    std::unique_ptr<MetaWriteReservation> unpublished;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, KeysInLane(1, 1, 2), &locations, &properties, nullptr, &unpublished));
+    metadata = std::async(std::launch::async, [&] { return backend.PutMetaData({{"key_count", "1"}}); });
+    EXPECT_EQ(std::future_status::timeout, metadata.wait_for(20ms));
+    EXPECT_EQ(1, backend.GetAsyncWriteStats().max_async_queue_size);
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), unpublished->Publish({EC_OK}));
+    unpublished.reset();
+    ASSERT_EQ(std::future_status::ready, metadata.wait_for(5s));
+    EXPECT_EQ(EC_OK, metadata.get());
+    FieldMap fields;
+    ASSERT_EQ(EC_OK, backend.GetMetaData(fields));
+    EXPECT_EQ((FieldMap{{"key_count", "1"}}), fields);
+}
+
+TEST_F(MetaRocksBackendTest, FailureInOneWriterWakesWaitersForEveryQueue) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    std::future<bool> sync;
+    const auto failed = std::make_shared<Gate>();
+    const auto blocked = std::make_shared<Gate>();
+    ReleaseOnExit release_failed{failed};
+    ReleaseOnExit release_blocked{blocked};
+    backend.SetBeforeWriteHookForTesting(1, [failed] {
+        failed->Wait();
+        return EC_IO_ERROR;
+    });
+    // SyncAll waits for lane zero first; lane one's failure must wake it.
+    backend.SetBeforeWriteHookForTesting(0, [blocked] { return blocked->Wait(); });
+    for (size_t lane = 0; lane < 2; ++lane) {
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+                  backend.Put(nullptr, KeysInLane(lane, 1, 2), {{}}, {{{"BP#v", "v"}}}));
+    }
+    ASSERT_TRUE(failed->Entered());
+    ASSERT_TRUE(blocked->Entered());
+    sync = std::async(std::launch::async, [&] { return backend.SyncAll(); });
+    failed->Release();
+    const auto state = sync.wait_for(1s);
+    blocked->Release();
+    ASSERT_EQ(std::future_status::ready, state);
+    EXPECT_FALSE(sync.get());
+    EXPECT_EQ(EC_IO_ERROR, backend.GetHealth());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_IO_ERROR}),
+              backend.Put(nullptr, KeysInLane(0, 1, 2), {{}}, {{{"BP#v", "rejected"}}}));
+    EXPECT_EQ(EC_IO_ERROR, backend.PutMetaData({{"key_count", "1"}}));
+    EXPECT_EQ(EC_IO_ERROR, backend.Close());
+}
+
+TEST_F(MetaRocksBackendTest, CloseCancelsReservationsInAllQueuesAndReleasesConcurrentReads) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=4")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const CacheLocationMapVector locations(4);
+    const PropertyMapVector properties(4, {{"BP#v", "unpublished"}});
+    KeyVector keys;
+    for (size_t lane = 0; lane < 4; ++lane) {
+        keys.push_back(KeysInLane(lane, 1, 4)[0]);
+    }
+    std::unique_ptr<MetaWriteReservation> unpublished;
+    ASSERT_EQ(
+        EC_OK,
+        backend.ReserveStrictWrite(MetaWriteKind::kPut, nullptr, keys, &locations, &properties, nullptr, &unpublished));
+    auto reader = std::async(std::launch::async, [&] {
+        PropertyMapVector found;
+        return backend.GetProperties(nullptr, keys, {"BP#v"}, found);
+    });
+    auto sync = std::async(std::launch::async, [&] { return backend.SyncAll(); });
+    EXPECT_EQ(EC_ERROR, backend.Close());
+    ASSERT_EQ(std::future_status::ready, reader.wait_for(5s));
+    EXPECT_EQ(std::vector<ErrorCode>(4, EC_ERROR), reader.get());
+    ASSERT_EQ(std::future_status::ready, sync.wait_for(5s));
+    EXPECT_FALSE(sync.get());
+    unpublished.reset();
+}
+
+TEST_F(MetaRocksBackendTest, AllUnpublishedQueuePrefixesUseTheConfiguredTimeoutAndRemainHealthy) {
+    auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+    config->SetStorageUri("rocksdb://" + root + "?async_queue_count=4&async_sync_timeout_ms=20");
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    KeyVector keys;
+    for (size_t lane = 0; lane < 4; ++lane) {
+        keys.push_back(KeysInLane(lane, 1, 4)[0]);
+    }
+    const CacheLocationMapVector locations(4);
+    const PropertyMapVector properties(4);
+    std::unique_ptr<MetaWriteReservation> unpublished;
+    ASSERT_EQ(
+        EC_OK,
+        backend.ReserveStrictWrite(MetaWriteKind::kPut, nullptr, keys, &locations, &properties, nullptr, &unpublished));
+    EXPECT_FALSE(backend.SyncAll());
+    EXPECT_EQ(EC_OK, backend.GetHealth());
+    ASSERT_EQ(std::vector<ErrorCode>(4, EC_OK), unpublished->Publish(std::vector<ErrorCode>(4, EC_OK)));
+    unpublished.reset();
+    ASSERT_EQ(EC_OK, backend.Close());
+    ASSERT_EQ(EC_OK, backend.Open());
+    EXPECT_TRUE(backend.SyncAll());
+}
+
+TEST_F(MetaRocksBackendTest, QueueCountRequiresAPositiveKeyAndByteBudgetForEveryLane) {
+    for (const auto *parameters : {"&async_queue_count=0",
+                                   "&async_queue_count=2049",
+                                   "&async_queue_count=bad",
+                                   "&async_queue_count=4&async_max_size=3",
+                                   "&async_queue_count=4&rocksdb_queue_bytes=3"}) {
+        SCOPED_TRACE(parameters);
+        MetaRocksBackend backend;
+        EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, parameters)));
+    }
+}
+
+TEST_F(MetaRocksBackendTest, SynchronousTimeoutOnlyRewritesResultsAcceptedByLocal) {
+    for (const size_t lanes : {1u, 2u}) {
+        for (const auto kind :
+             {MetaWriteKind::kPut, MetaWriteKind::kUpsert, MetaWriteKind::kDelete, MetaWriteKind::kDeleteLocations}) {
+            SCOPED_TRACE(lanes);
+            SCOPED_TRACE(static_cast<int>(kind));
+            const auto path = root + "/timeout-" + std::to_string(lanes) + "-" + std::to_string(static_cast<int>(kind));
+            auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+            config->SetStorageUri(
+                "rocksdb://" + path +
+                "?rocksdb_async=false&async_sync_timeout_ms=20&async_queue_count=" + std::to_string(lanes));
+            MetaRocksBackend backend;
+            ASSERT_EQ(EC_OK, backend.Init("instance", config));
+            ASSERT_EQ(EC_OK, backend.Open());
+            std::future<std::vector<ErrorCode>> publication;
+            const auto gate = std::make_shared<Gate>();
+            ReleaseOnExit release{gate};
+            backend.SetBeforeWriteHookForTesting(0, [gate] { return gate->Wait(); });
+            const auto same_lane = KeysInLane(0, 2, lanes);
+            const KeyVector keys{same_lane[0], lanes == 1 ? same_lane[1] : KeysInLane(1, 1, lanes)[0]};
+            const CacheLocationMapVector locations(2);
+            const PropertyMapVector properties(2, {{"BP#v", "persisted-only-if-accepted"}});
+            const LocationIdsPerKey ids(2, {"missing"});
+            std::unique_ptr<MetaWriteReservation> reservation;
+            ASSERT_EQ(EC_OK,
+                      backend.ReserveStrictWrite(kind, nullptr, keys, &locations, &properties, &ids, &reservation));
+            publication = std::async(std::launch::async, [reservation = std::move(reservation)]() mutable {
+                return reservation->Publish({EC_OK, EC_NOENT});
+            });
+            ASSERT_TRUE(gate->Entered());
+            const auto status = publication.wait_for(5s);
+            gate->Release();
+            ASSERT_EQ(std::future_status::ready, status);
+            const bool deleting = kind == MetaWriteKind::kDelete || kind == MetaWriteKind::kDeleteLocations;
+            EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, deleting ? EC_TIMEOUT : EC_NOENT}), publication.get());
+            EXPECT_EQ(EC_OK, backend.GetHealth());
+            ASSERT_EQ(EC_OK, backend.Close());
+            ASSERT_EQ(EC_OK, backend.Open());
+            PropertyMapVector actual;
+            EXPECT_EQ((std::vector<ErrorCode>{deleting ? EC_NOENT : EC_OK, EC_NOENT}),
+                      backend.GetProperties(nullptr, keys, {"BP#v"}, actual));
+        }
+    }
+}
+
+TEST_F(MetaRocksBackendTest, UnevenKeyBudgetsGiveRemainderToLowerLaneWithoutIncreasingTheTotal) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2&async_max_size=3")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto lane0 = KeysInLane(0, 2, 2);
+    const auto lane1 = KeysInLane(1, 2, 2);
+    const CacheLocationMapVector two_locations(2), one_location(1);
+    const PropertyMapVector two_properties(2), one_property(1);
+    std::unique_ptr<MetaWriteReservation> first, second, rejected;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, lane0, &two_locations, &two_properties, nullptr, &first));
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, {lane1[0]}, &one_location, &one_property, nullptr, &second));
+    const auto stats = backend.GetAsyncWriteStats();
+    EXPECT_EQ(2, stats.max_async_queue_size);
+    EXPECT_EQ(1, stats.avg_async_queue_size);
+    EXPECT_EQ(EC_OUT_OF_LIMIT,
+              backend.ReserveStrictWrite(
+                  MetaWriteKind::kPut, nullptr, {lane1[1]}, &one_location, &one_property, nullptr, &rejected));
+    EXPECT_FALSE(rejected);
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), first->Publish({EC_OK, EC_OK}));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), second->Publish({EC_OK}));
+    ASSERT_TRUE(backend.SyncAll());
+}
+
+TEST_F(MetaRocksBackendTest, ByteBudgetIsDividedAcrossQueuesInsteadOfMultiplied) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2&rocksdb_queue_bytes=4096")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const CacheLocationMapVector locations(1);
+    const PropertyMapVector properties(1, {{"BP#large", std::string(3000, 'x')}});
+    std::unique_ptr<MetaWriteReservation> rejected;
+    for (size_t lane = 0; lane < 2; ++lane) {
+        EXPECT_EQ(
+            EC_OUT_OF_LIMIT,
+            backend.ReserveStrictWrite(
+                MetaWriteKind::kPut, nullptr, KeysInLane(lane, 1, 2), &locations, &properties, nullptr, &rejected));
+        EXPECT_FALSE(rejected);
+        EXPECT_EQ(0, backend.GetAsyncWriteStats().max_async_queue_size);
+    }
+    EXPECT_TRUE(backend.SyncAll());
+}
+
+TEST_F(MetaRocksBackendTest, SingleQueuePreservesLegacyFormatAndMultipleQueuesUpgradeWithoutMovingKeys) {
+    {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=1")));
+        ASSERT_EQ(EC_OK, backend.Open());
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {9}, {{}}, {{{"BP#v", "legacy"}}}));
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+    }
+    EXPECT_EQ((FieldMap{{"F", "kvcm-fieldmap-v1"}, {"S", "1"}}), DatabaseFields(root, {"F", "S", "Q", "S/0"}));
+    for (const size_t lanes : {2u, 4u, 1u}) {
+        SCOPED_TRACE(lanes);
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=" + std::to_string(lanes))));
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector found;
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {9}, {"BP#v"}, found));
+        EXPECT_EQ((PropertyMap{{"BP#v", "legacy"}}), found[0]);
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Upsert(nullptr, {9}, {{}}, {{{"BP#v", "legacy"}}}));
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+        const auto metadata = DatabaseFields(root, {"F", "Q", "S", "S/0", "S/1", "S/2", "S/3"});
+        FieldMap expected{{"F", "kvcm-fieldmap-v2"}, {"Q", std::to_string(lanes)}};
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            expected["S/" + std::to_string(lane)] = HashKey(9) % lanes == lane ? "1" : "0";
+        }
+        EXPECT_EQ(expected, metadata);
+    }
+}
+
+TEST_F(MetaRocksBackendTest, MultiQueueRestartRejectsDamagedQueueCountAndSequenceMarkers) {
+    const std::vector<FieldMap> invalid{{{"Q", "not-a-count"}},
+                                        {{"Q", "0"}},
+                                        {{"Q", "2049"}},
+                                        {{"S/1", "bad"}},
+                                        {{"S/1", "-1"}},
+                                        {{"S/1", "18446744073709551616"}}};
+    for (size_t i = 0; i < invalid.size() + 2; ++i) {
+        SCOPED_TRACE(i);
+        const auto path = root + "/corrupt-" + std::to_string(i);
+        {
+            MetaRocksBackend backend;
+            ASSERT_EQ(EC_OK, backend.Init("instance", Config(path, "&async_queue_count=2")));
+            ASSERT_EQ(EC_OK, backend.Open());
+            ASSERT_EQ(EC_OK, backend.Close());
+        }
+        if (i >= invalid.size()) {
+            ASSERT_NO_FATAL_FAILURE(ChangeDatabaseFields(path, {}, {i == invalid.size() ? "S/1" : "Q"}));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(ChangeDatabaseFields(path, invalid[i]));
+        }
+        MetaRocksBackend reopened;
+        ASSERT_EQ(EC_OK, reopened.Init("instance", Config(path, "&async_queue_count=4")));
+        EXPECT_EQ(EC_CORRUPTION, reopened.Open());
+    }
 }
 } // namespace
 } // namespace kv_cache_manager
