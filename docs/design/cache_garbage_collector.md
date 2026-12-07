@@ -217,7 +217,7 @@ std::set<PendingLocationKey> pending_locations;
 10. 当前 `buffered_scan` 非空时，下一 tick 继续消费该 Instance，不发起新 Scan，也不轮转；缓存耗尽后轮转到下一个未完成 Instance，不等待已提交删除的 Future。只有 cursor 回到 base 且缓存为空时，当前 Instance 才正常完成。单个 Instance 在同一 round 内连续 3 次 Scan 失败后也标记为本轮完成，剩余 keyspace 延迟到下一 round 从 base cursor 重试，避免一个故障 Instance 永久卡住其他 Instance 和 Registry 新快照。全部 Instance 完成后结束 round，并设置 `next_round_at = now + round_pause_ms`。
 11. tick 结束后至少等待 `scan_interval_ms`。慢调用返回后不追赶错过的 tick。
 
-窗口默认包含 64 个请求。一个慢或卡住的物理删除或 metadata action 只占用一个槽位，其他槽位仍可继续扫描和提交；只有全部槽位被占用时才暂停扫描。这为当前无容量上限的 Executor 队列提供 GC 调用方侧的硬反压，同时利用 #234 已提供的 worker 并发。基础 GC 每 tick 最多提交一个物理删除；EventReport 扩展开启时，同一批最多再提交一个 metadata action。`inflight_delete_count` 和 `inflight_delete_age_ms` 分别表示当前 GC 在途 action 数和最老任务年龄。
+窗口默认包含 32 个请求。一个慢或卡住的物理删除或 metadata action 只占用一个槽位，其他槽位仍可继续扫描和提交；只有全部槽位被占用时才暂停扫描。这为当前无容量上限的 Executor 队列提供 GC 调用方侧的硬反压，同时利用 #234 已提供的 worker 并发。基础 GC 每 tick 最多提交一个物理删除；EventReport 扩展开启时，同一批最多再提交一个 metadata action。`inflight_delete_count` 和 `inflight_delete_age_ms` 分别表示当前 GC 在途 action 数和最老任务年龄。
 
 `GetNextMaintenanceBatch` 只负责缓存复用、必要的 Scan、切片及剩余快照保留；`RunOneTick` 先取小批，再调用 `BuildDeleteActions`，最后提交请求、跟踪 Future 和轮转。固定优先级为 orphan WRITING、ordinary storage-missing、EventReport down host、recovery-absent host、stale snapshot；它只对输入小批排序，不是 Reclaimer 的 LRU 冷度。排在后续小批的 orphan WRITING 可能晚于前面小批的 EventReport 垃圾提交，这是按扫描顺序逐批消费的显式取舍。
 
@@ -576,7 +576,7 @@ V1 不修改 `write_location_manager.*`、`cache_reclaimer.*` 或 `migration_man
 | `kvcm.cache_gc.round_pause_ms` | 300000 | 完成一个 full round 后的 cooldown；0 表示下一 tick 可开始新 round |
 | `kvcm.cache_gc.scan_batch_size` | 256 | backend key 数 hint，同时作为单 tick 两类请求合计的 Location 上限；不是缓存大小硬上限 |
 | `kvcm.cache_gc.orphan_writing_grace_period_ms` | 86400000 | WRITING 自动清理 grace，必须不小于 3600000 ms |
-| `kvcm.cache_gc.max_inflight_delete_requests` | 64 | 普通删除与 EventReport action 共用的 GC 在途硬上限，必须大于 0 |
+| `kvcm.cache_gc.max_inflight_delete_requests` | 32 | 普通删除与 EventReport action 共用的 GC 在途硬上限，必须大于 0 |
 | `kvcm.cache_gc.event_report_cleanup_enabled` | `true` | EventReport shared-round 子开关；仍受 GC 总开关控制，总开关关闭时保留 legacy 路径 |
 | `kvcm.cache_gc.event_report_cleanup_during_recover_enabled` | `true` | 是否允许 Recover Instance 的 EventReport 清理候选；false 不影响普通 GC 或切换 legacy，重启生效 |
 | `kvcm.cache_gc.event_report_action_batch_size` | 256 | 单 tick EventReport metadata action 的唯一 Block key 上限；Location 总数仍受 `scan_batch_size` 限制 |

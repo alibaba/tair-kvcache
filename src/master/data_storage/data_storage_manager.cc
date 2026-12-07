@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "src/master/common/logger.h"
+#include "src/master/data_storage/backend_factory.h"
 #include "src/master/data_storage/dummy_backend.h"
 #include "src/master/data_storage/event_report_backend.h"
 #include "src/master/data_storage/hf3fs_backend.h"
@@ -15,10 +16,6 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/metrics/metrics_collector.h"
 #include "src/master/metrics/metrics_registry.h"
-#include "src/master/data_storage/tair_mempool_backend.h"
-#ifdef ENABLE_VCNS
-#include "src/master/data_storage/vcns_hf3fs_backend.h"
-#endif
 
 namespace kv_cache_manager {
 
@@ -207,17 +204,10 @@ std::shared_ptr<DataStorageBackend> DataStorageManager::CreateStorageBackend(con
     switch (type) {
     case DataStorageType::DATA_STORAGE_TYPE_HF3FS:
         return std::make_shared<Hf3fsBackend>(metrics_registry_);
-#ifdef ENABLE_VCNS
-    case DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS:
-        return std::make_shared<VcnsHf3fsBackend>(metrics_registry_);
-#endif
 #ifdef ENABLE_MOONCAKE
     case DataStorageType::DATA_STORAGE_TYPE_MOONCAKE:
         return std::make_shared<MooncakeBackend>(metrics_registry_);
 #endif
-    case DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL:
-    case DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD:
-        return std::make_shared<TairMempoolBackend>(metrics_registry_);
     case DataStorageType::DATA_STORAGE_TYPE_NFS:
         return std::make_shared<NfsBackend>(metrics_registry_);
     case DataStorageType::DATA_STORAGE_TYPE_DUMMY:
@@ -226,7 +216,7 @@ std::shared_ptr<DataStorageBackend> DataStorageManager::CreateStorageBackend(con
     case DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2:
         return std::make_shared<EventReportBackend>(metrics_registry_);
     default:
-        return nullptr;
+        return CreateStorageBackendExtension(type, metrics_registry_);
     }
 }
 

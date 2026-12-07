@@ -10,17 +10,16 @@ namespace kv_cache_manager {
 /**
  * 按 URL 形式的服务发现配置创建并初始化对应的 ServiceDiscovery 实例。
  *
- * 支持的 URL：
- *   - vipserver://<domain>[?timeout=<sec>]
- *       例：vipserver://pace.meta.vipserver?timeout=10
- *   - spectrum://<virtual_service_id>[?cache_time=<sec>&retry_time=<n>&timeout=<ms>]
- *       例：spectrum://v-ad2d143d?cache_time=30&retry_time=3&timeout=5000
+ * 默认支持的 URL：
  *   - static://<ip:port>[,<ip:port>...]
  *       例：static://11.22.33.44:8080,33.55.66.77:8080
  *   - 空字符串：返回 nullptr，调用方按"不使用服务发现"语义降级（走静态 domain）
  *
+ * 其他 scheme 由构建时选择的 service_discovery_extension_impl 提供。
+ * vipserver://、spectrum:// 等需要对应扩展；默认扩展打印 warning 并返回 nullptr。
+ *
  * 行为：
- *   - URL 为空 / 解析失败 / 子类 Init 失败：返回 nullptr 并打印 warning
+ *   - URL 为空：直接返回 nullptr；解析失败 / 子类 Init 失败：返回 nullptr 并打印 warning
  *   - URL 中的可选参数缺失时各实现使用默认值
  *
  * 调用方需要把「nullptr」当作合法的"不使用服务发现"语义来处理。

@@ -150,7 +150,7 @@ A lost disk is outside this single-node recovery boundary. Keeping a second mana
 
 ## Build and tests
 
-The production Bazel graph builds pinned RocksDB 9.10.0 from its public source archive, with a fixed SHA-256 and without optional compression-library dependencies. Both standalone and parent-overlay dependency declarations use the same repository rule.
+The production Bazel graph builds pinned RocksDB 9.10.0 from its public source archive, with a fixed SHA-256 and without optional compression-library dependencies. Standalone and custom-workspace dependency declarations use the same public repository recipe.
 
 From the public workspace, run the relevant targets using the repository's configured toolchain:
 

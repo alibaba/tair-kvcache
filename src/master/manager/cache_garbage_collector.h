@@ -64,7 +64,7 @@ public:
         int64_t round_pause_ms{5LL * 60 * 1000};
         size_t scan_batch_size{256};
         int64_t orphan_writing_grace_period_ms{24LL * 60 * 60 * 1000};
-        size_t max_inflight_delete_requests{64};
+        size_t max_inflight_delete_requests{32};
         bool event_report_cleanup_enabled{true};
         // Startup-only admission gate; does not select legacy event cleanup.
         bool event_report_cleanup_during_recover_enabled{true};

@@ -1,5 +1,10 @@
 package(default_visibility = ["//visibility:public"])
 
+label_flag(
+    name = "reporter_extension",
+    build_setting_default = "//open_source/src/master/metrics:reporter",
+)
+
 cc_library(
     name = "metrics_registry",
     srcs = [
@@ -109,7 +114,7 @@ cc_library(
     deps = [
         ":metrics_registry",
         ":metrics_reporter",
-        "@tair_kvcache_ext//src/master/metrics:reporter",
+        ":reporter_extension",
         "//src/master/common:logger",
     ],
 )

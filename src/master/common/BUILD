@@ -360,6 +360,22 @@ cc_library(
 )
 
 cc_library(
+    name = "service_discovery_extension_api",
+    hdrs = ["service_discovery_extension.h"],
+)
+
+cc_library(
+    name = "no_service_discovery_extension",
+    srcs = ["service_discovery_extension.cc"],
+    deps = [":logger", ":service_discovery_extension_api", ":service_discovery", ":service_discovery_url"],
+)
+
+label_flag(
+    name = "service_discovery_extension_impl",
+    build_setting_default = ":no_service_discovery_extension",
+)
+
+cc_library(
     name = "service_discovery_factory",
     srcs = [
         "service_discovery_factory.cc",
@@ -372,7 +388,7 @@ cc_library(
         ":service_discovery",
         ":service_discovery_url",
         ":static_service_discovery",
-        "@tair_kvcache_ext//src/common/service_discovery:spectrum_service_discovery",
-        "@tair_kvcache_ext//src/common/service_discovery:vipserver_service_discovery",
+        ":service_discovery_extension_api",
+        ":service_discovery_extension_impl",
     ],
 )

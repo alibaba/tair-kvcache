@@ -284,7 +284,7 @@ def cc_proto_library(
 
     grpc_cpp_plugin = None
     if use_grpc_plugin:
-        grpc_cpp_plugin = "//external:grpc_cpp_plugin"
+        grpc_cpp_plugin = "@grpc//:grpc_cpp_plugin"
 
     gen_srcs = _CcSrcs(srcs, use_grpc_plugin)
     gen_hdrs = _CcHdrs(srcs, use_grpc_plugin)
@@ -306,7 +306,7 @@ def cc_proto_library(
     if default_runtime and not default_runtime in cc_libs:
         cc_libs = cc_libs + [default_runtime]
     if use_grpc_plugin:
-        cc_libs = cc_libs + ["//external:grpc_lib"]
+        cc_libs = cc_libs + ["@grpc//:grpc++"]
 
     native.cc_library(
         name = name,
@@ -323,7 +323,7 @@ def internal_gen_well_known_protos_java(srcs):
     Args:
       srcs: the well known protos
     """
-    root = Label("%s//protobuf_java" % (native.repository_name())).workspace_root
+    root = Label("//:protobuf.bzl").workspace_root
     pkg = native.package_name() + "/" if native.package_name() else ""
     if root == "":
         include = " -I%ssrc " % pkg
@@ -414,7 +414,7 @@ def py_proto_library(
 
     grpc_python_plugin = None
     if use_grpc_plugin:
-        grpc_python_plugin = "//external:grpc_python_plugin"
+        grpc_python_plugin = "@grpc//:grpc_python_plugin"
         # Note: Generated grpc code depends on Python grpc module. This dependency
         # is not explicitly listed in py_libs. Instead, host system is assumed to
         # have grpc installed.

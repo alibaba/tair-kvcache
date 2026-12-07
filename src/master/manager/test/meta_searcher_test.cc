@@ -28,6 +28,7 @@
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/simple/simple_kv_cache_backend.h"
 #include "src/master/meta/utils.h"
+#include "src/master/metrics/metrics_collector.h"
 
 using namespace kv_cache_manager;
 
@@ -1952,8 +1953,10 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
     };
     ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), keys, ids, upsert).ec);
     const MetaSearcher::KeyVector query{1, 2, 3, 4, 999};
-    const MetaSearcher::CheckHostCacheLocationFunc checker = [](const CacheLocationReadView &,
-                                                                MetaSearcher::HostCacheLocationInfo &out) {
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.check_event_report_location = [](const CacheLocationReadView &location,
+                                               MetaSearcher::HostCacheLocationInfo &out) {
+        EXPECT_TRUE(IsEventReportStorageType(location.type()));
         out = {};
         return true;
     };
@@ -1961,20 +1964,12 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                                                 DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL};
     for (const size_t top_k : {0u, 1u, 2u}) {
         for (const int query_type : {0, 1, 2}) {
-            const auto run = [&](const MetaSearcher::CheckHostCacheLocationFunc *check) {
+            const auto run = [&](const MetaSearcher::HostCacheQueryCallbacks *check) {
                 std::vector<MetaSearcher::HostCacheMatch> matches;
                 ErrorCode ec;
                 if (query_type == 0) {
-                    ec = meta_searcher_->PrefixMatchByHost(request_context_.get(),
-                                                           query,
-                                                           false,
-                                                           {"mem"},
-                                                           matches,
-                                                           check,
-                                                           top_k,
-                                                           backends,
-                                                           &policy_,
-                                                           nullptr);
+                    ec = meta_searcher_->PrefixMatchByHost(
+                        request_context_.get(), query, false, {"mem"}, matches, check, top_k, backends, &policy_);
                 } else if (query_type == 1) {
                     ec = meta_searcher_->PrefixMatchWithMambaByHost(
                         request_context_.get(),
@@ -1986,8 +1981,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                         check,
                         top_k,
                         backends,
-                        &policy_,
-                        nullptr);
+                        &policy_);
                 } else {
                     ec = meta_searcher_->PrefixMatchWithSwaByHost(
                         request_context_.get(),
@@ -2000,8 +1994,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                         check,
                         top_k,
                         backends,
-                        &policy_,
-                        nullptr);
+                        &policy_);
                 }
                 EXPECT_EQ(EC_OK, ec);
                 std::sort(matches.begin(),
@@ -2012,7 +2005,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                 return matches;
             };
             const std::vector<MetaSearcher::HostCacheMatch> expected = run(nullptr);
-            const std::vector<MetaSearcher::HostCacheMatch> actual = run(&checker);
+            const std::vector<MetaSearcher::HostCacheMatch> actual = run(&callbacks);
             ASSERT_EQ(2u, expected.size());
             ASSERT_EQ(expected.size(), actual.size());
             for (size_t i = 0; i < expected.size(); ++i) {
@@ -5863,11 +5856,17 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
         ASSERT_EQ(ec, ErrorCode::EC_OK);
     }
 
-    // BatchGetBestLocation
+    auto metrics_registry = std::make_shared<MetricsRegistry>();
+    auto collector = std::make_shared<ServiceMetricsCollector>(metrics_registry);
+    ASSERT_TRUE(collector->Init());
+    SET_METRICS_(collector, meta_searcher, candidate_check_time_us, -1.0);
+    SET_METRICS_(collector, meta_searcher, select_merge_time_us, -1.0);
+    RequestContext query("batch_get", collector);
     CacheLocationVector out_locations;
-    ErrorCode ec = meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, out_locations, &policy_);
-    ASSERT_EQ(ec, ErrorCode::EC_OK);
-    ASSERT_EQ(out_locations.size(), 2);
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(&query, keys, out_locations, &policy_));
+    ASSERT_EQ(out_locations.size(), 2u);
+    EXPECT_GE(collector->get_meta_searcher_candidate_check_time_us_metrics(), 0.0);
+    EXPECT_GE(collector->get_meta_searcher_select_merge_time_us_metrics(), 0.0);
 
     // Key 60000: both locations are NFS, specs should be merged → 2 specs
     {

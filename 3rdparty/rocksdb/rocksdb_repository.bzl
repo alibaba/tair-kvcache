@@ -1,4 +1,4 @@
-"""Pinned RocksDB source repository shared by public and optional overlays."""
+"""Pinned RocksDB sources for standalone and embedding builds."""
 
 ROCKSDB_VERSION = "9.10.0"
 ROCKSDB_SHA256 = "fdccab16133c9d927a183c2648bcea8d956fb41eb1df2aacaa73eb0b95e43724"
@@ -23,9 +23,9 @@ def _manifest_sources(manifest, variable):
 
 def _rocksdb_repository_impl(ctx):
     ctx.download_and_extract(
-        url = ROCKSDB_URL,
-        sha256 = ROCKSDB_SHA256,
-        stripPrefix = "rocksdb-" + ROCKSDB_VERSION,
+        url = ctx.attr.urls,
+        sha256 = ctx.attr.sha256,
+        stripPrefix = ctx.attr.strip_prefix,
         type = "tar.gz",
     )
 
@@ -45,10 +45,10 @@ def _rocksdb_repository_impl(ctx):
     # No Git executable, wall clock, CMake or host RocksDB package is needed.
     ctx.template("util/build_version.cc", "util/build_version.cc.in", substitutions = {
         "@GIT_SHA@": "0",
-        "@GIT_TAG@": "v" + ROCKSDB_VERSION,
+        "@GIT_TAG@": "v" + ctx.attr.version,
         "@GIT_MOD@": "1",
         "@GIT_DATE@": "",
-        "@BUILD_DATE@": "source-archive-v" + ROCKSDB_VERSION,
+        "@BUILD_DATE@": "source-archive-v" + ctx.attr.version,
         "@ROCKSDB_PLUGIN_EXTERNS@": "",
         "@ROCKSDB_PLUGIN_BUILTINS@": "",
     })
@@ -58,6 +58,13 @@ def _rocksdb_repository_impl(ctx):
 rocksdb_repository = repository_rule(
     implementation = _rocksdb_repository_impl,
     attrs = {
-        "build_file": attr.label(default = Label("@//3rdparty/rocksdb:rocksdb.BUILD")),
+        "version": attr.string(default = ROCKSDB_VERSION),
+        "urls": attr.string_list(default = [ROCKSDB_URL]),
+        "sha256": attr.string(default = ROCKSDB_SHA256),
+        "strip_prefix": attr.string(default = "rocksdb-" + ROCKSDB_VERSION),
+        "build_file": attr.label(
+            default = Label("//3rdparty/rocksdb:rocksdb.BUILD"),
+            allow_single_file = True,
+        ),
     },
 )
