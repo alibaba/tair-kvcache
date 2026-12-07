@@ -13,7 +13,7 @@ WORKSPACE="${DEFAULT_WORKSPACE}"
 BASE_REF="origin/main"
 HEAD_REF="HEAD"
 OUTPUT_DIR="coverage"
-INCLUDE_PREFIX="kv_cache_manager/"
+INCLUDE_PREFIXES=()
 JOBS="8"
 LOCAL_TEST_JOBS="8"
 TEST_TIMEOUT="900"
@@ -31,7 +31,8 @@ Options:
   --base-ref REF          Base ref for incremental coverage. Defaults to origin/main.
   --head-ref REF          Head ref for incremental coverage. Defaults to HEAD.
   --output-dir DIR        Output directory. Defaults to coverage.
-  --include-prefix PATH   Include files under this path in summaries. Defaults to kv_cache_manager/.
+  --include-prefix PATH   Include files under this path in summaries. Repeatable.
+                          Defaults to src/master/ and kv_cache_manager/.
   --jobs N                Bazel build jobs. Defaults to 8.
   --local-test-jobs N     Bazel local test jobs. Defaults to 8.
   --test-timeout SECONDS  Bazel test timeout. Defaults to 900.
@@ -67,7 +68,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --include-prefix)
-      INCLUDE_PREFIX="$2"
+      INCLUDE_PREFIXES+=("$2")
       shift 2
       ;;
     --jobs)
@@ -112,8 +113,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=(//kv_cache_manager/... //integration_test/...)
+  TARGETS=(//src/master/... //kv_cache_manager/... //integration_test/...)
 fi
+
+if [[ ${#INCLUDE_PREFIXES[@]} -eq 0 ]]; then
+  INCLUDE_PREFIXES=(src/master/ kv_cache_manager/)
+fi
+REPORT_ARGS=()
+for prefix in "${INCLUDE_PREFIXES[@]}"; do
+  REPORT_ARGS+=(--include-prefix "${prefix}")
+done
 
 cd "${WORKSPACE}"
 
@@ -149,7 +158,7 @@ bazelisk coverage \
   --config=debug \
   --config=ci_fast \
   --combined_report=lcov \
-  --instrumentation_filter="^//kv_cache_manager" \
+  --instrumentation_filter="^//src/master[/:],^//kv_cache_manager[/:]" \
   --action_env=GCOV="${GCOV}" \
   --test_env=GCOV="${GCOV}" \
   --action_env=KVCM_REAL_GCOV="${KVCM_REAL_GCOV}" \
@@ -175,8 +184,8 @@ python3 "${SCRIPT_DIR}/coverage_report.py" \
   --workspace "${WORKSPACE}" \
   --base-ref "${BASE_REF}" \
   --head-ref "${HEAD_REF}" \
-  --include-prefix "${INCLUDE_PREFIX}" \
-  --output-dir "${OUTPUT_DIR}"
+  --output-dir "${OUTPUT_DIR}" \
+  "${REPORT_ARGS[@]}"
 
 if [[ "${GENERATE_HTML}" == "1" ]]; then
   if ! command -v genhtml >/dev/null 2>&1; then
