@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <openssl/sha.h>
 #include <random>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
@@ -103,6 +104,15 @@ std::string Hex(std::string_view bytes) {
         encoded.push_back(alphabet[byte & 15]);
     }
     return encoded;
+}
+std::string InstanceDirectory(std::string_view instance) {
+    // Preserve existing names that fit a 255-byte filesystem component.
+    if (instance.size() <= 123) {
+        return "instance-" + Hex(instance);
+    }
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char *>(instance.data()), instance.size(), digest);
+    return "instance-sha256-" + Hex(std::string_view(reinterpret_cast<const char *>(digest), sizeof(digest)));
 }
 bool Unhex(std::string_view encoded, std::string &bytes) {
     if (encoded.size() != 18) {
@@ -528,6 +538,57 @@ struct MetaRocksBackend::Impl {
         std::vector<ErrorCode> results_;
         bool published_ = false;
     };
+    class FilteringReservation final : public MetaWriteReservation {
+    public:
+        FilteringReservation(std::shared_ptr<Runtime> runtime, size_t size, std::vector<size_t> indices)
+            : runtime_(std::move(runtime))
+            , indices_(std::move(indices))
+            , active_results_(indices_.size(), EC_ERROR)
+            , results_(size, EC_ERROR) {}
+        uint64_t OverheadBytes() const {
+            return sizeof(*this) + indices_.capacity() * sizeof(size_t) +
+                   (active_results_.capacity() + results_.capacity()) * sizeof(ErrorCode);
+        }
+        std::vector<ErrorCode> Publish(const std::vector<ErrorCode> &previous) noexcept override {
+            if (runtime_->pid != getpid()) {
+                std::fill(results_.begin(), results_.end(), EC_ERROR);
+                return std::move(results_);
+            }
+            if (published_ || previous.size() != results_.size()) {
+                published_ = true;
+                active_.reset();
+                std::fill(results_.begin(), results_.end(), EC_BADARGS);
+                return std::move(results_);
+            }
+            published_ = true;
+            std::copy(previous.begin(), previous.end(), results_.begin());
+            if (active_) {
+                for (size_t i = 0; i < indices_.size(); ++i) {
+                    active_results_[i] = previous[indices_[i]];
+                }
+                auto written = active_->Publish(active_results_);
+                if (written.size() != indices_.size()) {
+                    runtime_->Fail(EC_CORRUPTION);
+                    runtime_->NotifyAll();
+                    std::fill(results_.begin(), results_.end(), EC_CORRUPTION);
+                } else {
+                    for (size_t i = 0; i < indices_.size(); ++i) {
+                        results_[indices_[i]] = written[i];
+                    }
+                }
+                active_.reset();
+            }
+            return std::move(results_);
+        }
+        std::unique_ptr<MetaWriteReservation> active_;
+
+    private:
+        std::shared_ptr<Runtime> runtime_;
+        std::vector<size_t> indices_;
+        std::vector<ErrorCode> active_results_;
+        std::vector<ErrorCode> results_;
+        bool published_ = false;
+    };
     class DroppedReservation final : public MetaWriteReservation {
     public:
         DroppedReservation(const std::shared_ptr<State> &lane,
@@ -634,6 +695,8 @@ struct MetaRocksBackend::Impl {
     std::vector<std::shared_ptr<State>> lanes;
     std::string path;
     bool initialized = false;
+    bool retiring = false;
+    bool retired = false;
 
     size_t QueueIndex(KeyType key) const { return HashKey(key) % lanes.size(); }
     static std::string SequenceKey(size_t queue) { return "S/" + std::to_string(queue); }
@@ -1034,7 +1097,7 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             lanes.push_back(std::move(lane));
         }
         runtime.instance = instance;
-        impl_->path = (std::filesystem::path(root).lexically_normal() / ("instance-" + Hex(instance))).string();
+        impl_->path = (std::filesystem::path(root).lexically_normal() / InstanceDirectory(instance)).string();
         runtime.lanes = std::move(weak_lanes);
         impl_->lanes = std::move(lanes);
         impl_->initialized = true;
@@ -1051,7 +1114,7 @@ ErrorCode MetaRocksBackend::Open() noexcept {
     }
     try {
         std::unique_lock<std::shared_mutex> lifecycle_lock(runtime.lifecycle_mutex);
-        if (!impl_->initialized || runtime.opened.load() || runtime.failure.load() != EC_OK) {
+        if (!impl_->initialized || impl_->retiring || runtime.opened.load() || runtime.failure.load() != EC_OK) {
             return EC_ERROR;
         }
         std::unique_ptr<rocksdb::DB> database;
@@ -1127,6 +1190,64 @@ ErrorCode MetaRocksBackend::Close() noexcept {
     return runtime.failure.load();
 }
 
+ErrorCode MetaRocksBackend::Retire() noexcept {
+    auto &runtime = *impl_->state;
+    if (runtime.pid != getpid()) {
+        return EC_ERROR;
+    }
+    try {
+        {
+            std::unique_lock<std::shared_mutex> lifecycle_lock(runtime.lifecycle_mutex);
+            if (impl_->retired) {
+                return EC_OK;
+            }
+            if (!impl_->retiring) {
+                if (!runtime.opened.load() || !SyncAll()) {
+                    return EC_ERROR;
+                }
+                impl_->retiring = true;
+                runtime.closing.store(true);
+            }
+        }
+        const auto close_ec = Close();
+        if (close_ec != EC_OK) {
+            return close_ec;
+        }
+        std::unique_lock<std::shared_mutex> lifecycle_lock(runtime.lifecycle_mutex);
+        if (impl_->retired) {
+            return EC_OK;
+        }
+        std::error_code error;
+        const auto path_status = std::filesystem::symlink_status(impl_->path, error);
+        if (error && error != std::errc::no_such_file_or_directory) {
+            return EC_IO_ERROR;
+        }
+        if (!std::filesystem::exists(path_status)) {
+            impl_->retired = true;
+            return EC_OK;
+        }
+        if (!std::filesystem::is_directory(path_status)) {
+            return EC_BADARGS;
+        }
+        const auto status = rocksdb::DestroyDB(impl_->path, rocksdb::Options{});
+        if (!status.ok()) {
+            KVCM_LOG_ERROR("retire rocks metadata failed, instance[%s], error[%s]",
+                           runtime.instance.c_str(),
+                           status.ToString().c_str());
+            return StatusCode(status);
+        }
+        // DestroyDB ignores directory-removal failures and unrelated files.
+        // Leave those files untouched and keep retirement retryable.
+        if (std::filesystem::exists(impl_->path, error) || error) {
+            return EC_IO_ERROR;
+        }
+        impl_->retired = true;
+        return EC_OK;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
 ErrorCode MetaRocksBackend::ReserveWrite(MetaWriteKind kind,
                                          RequestContext *,
                                          const KeyVector &keys,
@@ -1153,7 +1274,8 @@ ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
                                              const PropertyMapVector *properties,
                                              const LocationIdsPerKey *ids,
                                              std::unique_ptr<MetaWriteReservation> *out,
-                                             bool allow_drop) noexcept {
+                                             bool allow_drop,
+                                             uint64_t extra_bytes) noexcept {
     try {
         if (!out || impl_->state->pid != getpid()) {
             return EC_BADARGS;
@@ -1170,6 +1292,45 @@ ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
         if (impl_->lanes.empty()) {
             return EC_ERROR;
         }
+        if (kind == MetaWriteKind::kDeleteLocations) {
+            const size_t active_count =
+                std::count_if(ids->begin(), ids->end(), [](const auto &item) { return !item.empty(); });
+            if (active_count != keys.size() || keys.empty()) {
+                if (const auto health = impl_->state->Health(); health != EC_OK) {
+                    return health;
+                }
+                KeyVector active_keys;
+                LocationIdsPerKey active_ids;
+                std::vector<size_t> indices;
+                active_keys.reserve(active_count);
+                active_ids.reserve(active_count);
+                indices.reserve(active_count);
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (!(*ids)[i].empty()) {
+                        active_keys.push_back(keys[i]);
+                        active_ids.push_back((*ids)[i]);
+                        indices.push_back(i);
+                    }
+                }
+                auto filtered =
+                    std::make_unique<Impl::FilteringReservation>(impl_->state, keys.size(), std::move(indices));
+                if (active_count != 0) {
+                    const auto status = ReserveWriteImpl(kind,
+                                                         active_keys,
+                                                         nullptr,
+                                                         nullptr,
+                                                         &active_ids,
+                                                         &filtered->active_,
+                                                         allow_drop,
+                                                         extra_bytes + filtered->OverheadBytes());
+                    if (status != EC_OK) {
+                        return status;
+                    }
+                }
+                *out = std::move(filtered);
+                return EC_OK;
+            }
+        }
         auto make_job = [&](size_t size) {
             auto job = std::make_shared<Impl::Job>();
             job->kind = kind;
@@ -1177,7 +1338,7 @@ ErrorCode MetaRocksBackend::ReserveWriteImpl(MetaWriteKind kind,
             job->enabled.assign(size, false);
             job->results.assign(size, EC_ERROR);
             job->bytes = sizeof(Impl::Job) + 128 + job->entries.capacity() * sizeof(Impl::Entry) +
-                         job->results.capacity() * sizeof(ErrorCode) + size;
+                         job->results.capacity() * sizeof(ErrorCode) + size + extra_bytes;
             return job;
         };
         auto encode_entry = [&](Impl::Entry &entry, size_t i) -> ErrorCode {
@@ -1280,14 +1441,31 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(MetaWriteKind kind,
                                                 const PropertyMapVector *properties,
                                                 const LocationIdsPerKey *ids,
                                                 const std::vector<ErrorCode> *previous) noexcept {
+    const bool location_delete = kind == MetaWriteKind::kDeleteLocations && ids && ids->size() == keys.size();
+    const auto failed = [&](ErrorCode error) {
+        std::vector<ErrorCode> results(keys.size(), error);
+        if (location_delete) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if ((*ids)[i].empty()) {
+                    results[i] = previous && previous->size() == keys.size() ? (*previous)[i] : EC_OK;
+                }
+            }
+        }
+        return results;
+    };
     try {
         std::vector<ErrorCode> gate = previous ? *previous : std::vector<ErrorCode>(keys.size(), EC_OK);
         if (gate.size() != keys.size()) {
             return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
         }
-        if (!previous && (kind == MetaWriteKind::kDelete || kind == MetaWriteKind::kDeleteLocations)) {
+        if (kind == MetaWriteKind::kDeleteLocations && !location_delete) {
+            return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+        }
+        const bool has_location_work =
+            location_delete && std::any_of(ids->begin(), ids->end(), [](const auto &item) { return !item.empty(); });
+        if (!previous && (kind == MetaWriteKind::kDelete || has_location_work)) {
             if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
-                return std::vector<ErrorCode>(keys.size(), error);
+                return failed(error);
             }
             for (size_t i = 0; i < keys.size(); ++i) {
                 if (kind == MetaWriteKind::kDeleteLocations && ids && ids->size() == keys.size() && (*ids)[i].empty()) {
@@ -1300,11 +1478,11 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(MetaWriteKind kind,
         std::unique_ptr<MetaWriteReservation> reservation;
         const auto error = ReserveWriteImpl(kind, keys, locations, properties, ids, &reservation, false);
         if (error != EC_OK) {
-            return std::vector<ErrorCode>(keys.size(), error);
+            return failed(error);
         }
         return reservation->Publish(gate);
     } catch (...) {
-        return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+        return failed(EC_ERROR);
     }
 }
 

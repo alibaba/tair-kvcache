@@ -27,7 +27,7 @@ Normal startup does not require RocksDB-specific queue or batch parameters. For 
 | `async_max_batch` | `204800` | Maximum Key entries combined in one background write |
 | `async_sync_timeout_ms` | `30000` | Timeout for an explicit persistence-prefix wait, in milliseconds |
 
-For example, append `&async_max_size=204800&async_max_batch=204800` to reuse existing capacity and batch-size settings. A multi-Key request consumes one capacity slot per Key operation; repeated keys count separately. Metadata and empty jobs each reserve one slot so they cannot bypass the limit. Capacity is released only after the writer removes a completed or cancelled job. The queue-size metrics also use Key-operation units, matching async Redis. Redis applies its capacity per queue; RocksDB treats `async_max_size` as a total and does not multiply it by `async_queue_count`.
+For example, append `&async_max_size=204800&async_max_batch=204800` to reuse existing capacity and batch-size settings. A multi-Key request consumes one capacity slot per active Key operation; repeated keys count separately. Empty location deletions are no-ops and consume no slots. Metadata and other empty jobs each reserve one slot so they cannot bypass the limit. Capacity is released only after the writer removes a completed or cancelled job. The queue-size metrics also use Key-operation units, matching async Redis. Redis applies its capacity per queue; RocksDB treats `async_max_size` as a total and does not multiply it by `async_queue_count`.
 
 Each writer drains currently available jobs without an intentional batching delay. Redis's enqueue-wait and batch-wait settings do not configure the RocksDB writer. Internal defaults bound retained job memory to 64 MiB in total and each writer's write group to 64 jobs / 16 MiB. These byte budgets protect memory independently of the shared Key limits. A first accepted job larger than a batch limit runs alone; batch limits do not reject an otherwise admitted job.
 
@@ -76,9 +76,9 @@ Redundant configuration entry points have been removed, including their aliases:
 
 Supplying any removed name returns `EC_BADARGS` with a migration message, even when its replacement is also supplied. There is no legacy Job-capacity mode. Do not copy an old Job-count value directly into the Key limit: a 1024-Key job consumes 1024 Key slots. Removing the old entry points does not change the independent byte budget; retain `rocksdb_queue_bytes=268435456` when the intended pending-job budget is 256 MiB.
 
-Each Instance uses a separate `instance-<hex-encoded-instance-id>` database directory below the configured root. Preserve these directories across manager restarts. Database file locking prevents concurrent opens of the same directory. Stored format and Instance identity are checked before using an existing database.
+Each Instance uses a separate database directory below the configured root. IDs up to 123 bytes retain the existing `instance-<hex-encoded-instance-id>` name, which fits a 255-byte filesystem component. Longer IDs use `instance-sha256-<SHA-256 of the original ID bytes>` to keep the component length fixed. The threshold is in bytes, including for UTF-8 IDs. Preserve these directories across manager restarts. Database file locking prevents concurrent opens of the same directory. Stored format and the full original Instance identity are still checked before using an existing database.
 
-The existing Redis and pure Local configurations keep their original behavior. RocksDB is registered as a persistent backend for `cached`, rather than as a replacement for the Local online index. The existing restriction on combining `disable_write_session` with `memory_primary` is retained.
+The existing Redis and pure Local configurations keep their original behavior. RocksDB is registered as a persistent backend for `cached`, rather than as a replacement for the Local online index. Simple cached Instances can also use RocksDB with one named location spec and `memory_primary=false`. The existing restriction on combining `disable_write_session` with `memory_primary` is retained.
 
 ## Memory and write flow
 
@@ -121,6 +121,8 @@ The first backup actually dropped after a Local-accepted change marks that backe
 
 Normal Close drains published jobs. Successful queue draining or resource closure does not mean that previously dropped backups were recovered. An unpublished reservation at Close immediately fails pending waits and makes Close unsuccessful. Concurrent Close calls are serialized; active disk readers finish before the database is released.
 
+Instance retirement is separate from normal Close. Once requests have drained, retirement synchronizes writes and deletes the per-Instance counters, then closes and destroys only that Instance's database. A failed barrier leaves the database intact. If cleanup fails after preparation, the Instance remains pending removal and retry resumes cleanup after draining outstanding references; it does not repeat Trim or scan a closed database. RocksDB file locking prevents deleting an open database. Unknown files are retained, cleanup reports an error, and removal can be retried after resolving the residue. Ordinary shutdown continues to preserve the database for recovery.
+
 `AsyncWriteStats.dropped_key_count` records Local-accepted key operations whose backups were dropped, including repeated updates to the same key. Queue-size metrics count reserved Key slots, including metadata and empty-job slots; flush-key metrics count applied Key entries. These sampled statistics can be reset by collection; a zero sample does not prove that no backup has ever been dropped.
 
 With multiple queues, `max_async_queue_size` is the maximum occupancy of any queue and `avg_async_queue_size` is the integer mean across queues, rather than the total occupancy. Flush and dropped-Key statistics aggregate all writers of the Instance. The queues are sampled in turn, so a zero maximum is an observation of empty queues, not an all-queue persistence barrier or repair of previously dropped backups.
@@ -144,10 +146,12 @@ The same codec also handles the existing compact location representation. Values
 
 - `Put`: replace the complete field map for that key.
 - `Upsert`: Merge the supplied fields.
-- `DeleteLocations`: Merge erasures for the supplied location fields.
+- `DeleteLocations`: Merge erasures for the supplied location fields. A Key with an empty location-ID list is a no-op: it does not reserve queue capacity, allocate a persistence sequence, create a record, count a dropped backup or mark the backup incomplete.
 - `Delete`: remove the whole business key.
 
 Deleted or failed Local items retain the original conditional second-stage semantics. In particular, an admitted deletion with `EC_NOENT` can still remove an older persistent value. Empty field maps are treated consistently by lookup, existence checks and scans. When the relevant writes are admitted, recreating a deleted key cannot resurrect fields from its previous value. Dropped backups do not have this convergence guarantee.
+
+Mixed location-deletion requests keep the original result positions. Only nonempty deletion lists enter persistence; strict admission failure leaves Local unchanged, reports the failure for active items and `EC_OK` for no-op items. No-op items do not trigger empty-key reclamation. An explicit reservation's Publish still preserves the supplied Local result for each no-op, including an earlier Local error.
 
 The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`. Location/property records and auxiliary metadata keep their existing encoding. Each persistence batch records the writing queue's sequence together with its changes. Automatic RocksDB flush and compaction remain enabled; no periodic full-database compaction or 100 ms WAL timer is introduced.
 

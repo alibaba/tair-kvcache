@@ -49,6 +49,9 @@ public:
 
     ErrorCode Open() noexcept;
     ErrorCode Close() noexcept;
+    ErrorCode Retire() noexcept;
+    // Metadata deletion is durable; retries must only release resources.
+    bool IsRetiring() const noexcept { return retire_prepared_.load(std::memory_order_acquire); }
 
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
     // Reserved local-first persistence requires a complete recovered index.
@@ -296,6 +299,7 @@ private:
     // std::terminate even though Open() is noexcept).
     mutable std::mutex lifecycle_mutex_;
     bool opened_ = false;
+    std::atomic<bool> retire_prepared_{false};
 
     mutable std::mutex deleted_keys_mutex_;
     std::unordered_set<KeyType> deleted_keys_;

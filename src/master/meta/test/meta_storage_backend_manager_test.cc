@@ -3499,6 +3499,16 @@ public:
     }
 };
 
+class DeleteLocationsRecordingLocal final : public MetaLocalBackend {
+public:
+    size_t deletion_calls = 0;
+    std::vector<ErrorCode>
+    DeleteLocations(RequestContext *context, const KeyVector &keys, const LocationIdsPerKey &ids) noexcept override {
+        ++deletion_calls;
+        return MetaLocalBackend::DeleteLocations(context, keys, ids);
+    }
+};
+
 ReservedBackup *InstallReservedBackup(MetaStorageBackendManager &manager,
                                       std::unique_ptr<MetaLocalBackend> local = std::make_unique<MetaLocalBackend>()) {
     auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
@@ -3536,6 +3546,59 @@ TEST_F(MetaStorageBackendManagerTest, ReservedWritePrecedesLocalAndDoesNotWaitFo
     EXPECT_FALSE(manager.Sync({11}));
     backup->durable = true;
     EXPECT_TRUE(manager.Sync({11}));
+}
+
+TEST_F(MetaStorageBackendManagerTest, MixedNoopLocationDeleteReportsStrictFailureBeforeCallingLocal) {
+    MetaStorageBackendManager manager;
+    auto local = std::make_unique<DeleteLocationsRecordingLocal>();
+    auto *local_calls = local.get();
+    auto *backup = InstallReservedBackup(manager, std::move(local));
+    auto batch = MakeBatch({11, 12});
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.Put(nullptr, batch));
+    backup->reserve_error = EC_OUT_OF_LIMIT;
+    const auto publications = backup->publications;
+    int32_t reclaimed = 99;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OUT_OF_LIMIT, EC_OK}),
+              manager.Delete(nullptr, {11, 12, 13}, {{}, {"loc_12"}, {}}, reclaimed));
+    EXPECT_EQ(0, reclaimed);
+    EXPECT_EQ(0u, local_calls->deletion_calls);
+    EXPECT_EQ(publications, backup->publications);
+    CacheLocationMapVector locations;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              manager.cache_backend_->GetLocations(nullptr, {11, 12}, locations));
+    EXPECT_EQ(1u, locations[0].count("loc_11"));
+    EXPECT_EQ(1u, locations[1].count("loc_12"));
+    const auto reservations = backup->reservations;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.Delete(nullptr, {11, 13}, {{}, {}}, reclaimed));
+    EXPECT_EQ(0, reclaimed);
+    EXPECT_EQ(0u, local_calls->deletion_calls);
+    EXPECT_EQ(reservations, backup->reservations);
+}
+
+TEST_F(MetaStorageBackendManagerTest, NoopLocationDeletesNeverReclaimPropertyOnlyKeys) {
+    MetaStorageBackendManager manager;
+    auto *backup = InstallReservedBackup(manager);
+    auto property_only = MakeBatch({41});
+    property_only.batch_locations[0].clear();
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), manager.Put(nullptr, property_only));
+    const auto reservations = backup->reservations;
+    int32_t reclaimed = 99;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager.Delete(nullptr, {41, 999}, {{}, {}}, reclaimed));
+    EXPECT_EQ(0, reclaimed);
+    EXPECT_EQ(reservations, backup->reservations);
+    auto active = MakeBatch({42});
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), manager.Put(nullptr, active));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
+              manager.Delete(nullptr, {41, 42, 999}, {{}, {"loc_42"}, {}}, reclaimed));
+    EXPECT_EQ(1, reclaimed);
+    std::vector<bool> exists;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
+              manager.cache_backend_->Exists(nullptr, {41, 42, 999}, exists));
+    EXPECT_EQ((std::vector<bool>{true, false, false}), exists);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              manager.cache_backend_->GetProperties(nullptr, {41}, {"p0"}, properties));
+    EXPECT_EQ("p0_41", properties[0].at("p0"));
 }
 
 TEST_F(MetaStorageBackendManagerTest, ReservedCapacityFailureDoesNotMutateLocal) {

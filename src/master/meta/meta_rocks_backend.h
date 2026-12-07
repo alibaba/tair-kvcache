@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -26,6 +27,7 @@ public:
                    const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept override;
     ErrorCode Open() noexcept override;
     ErrorCode Close() noexcept override;
+    ErrorCode Retire() noexcept override;
     ErrorCode ReserveWrite(MetaWriteKind kind,
                            RequestContext *request_context,
                            const KeyVector &keys,
@@ -136,7 +138,8 @@ private:
                                const PropertyMapVector *properties,
                                const LocationIdsPerKey *location_ids,
                                std::unique_ptr<MetaWriteReservation> *reservation,
-                               bool allow_drop) noexcept;
+                               bool allow_drop,
+                               uint64_t extra_bytes = 0) noexcept;
     ErrorCode SubmitMetadata(const FieldMap *fields) noexcept;
     std::vector<ErrorCode> Submit(MetaWriteKind kind,
                                   RequestContext *request_context,

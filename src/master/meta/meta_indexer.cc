@@ -154,7 +154,7 @@ ErrorCode MetaIndexer::GetHealth() const noexcept {
 
 MetaIndexer::~MetaIndexer() {
     // try to persist metadata when quit gracefully
-    if (backend_manager_) {
+    if (backend_manager_ && !IsRetiring()) {
         if (SupportsWriteSession()) {
             PersistMetaData();
         } else {
@@ -177,19 +177,15 @@ ErrorCode MetaIndexer::Retire() noexcept {
     if (!backend_manager_) {
         return EC_OK;
     }
-    if (!backend_manager_->SyncAll()) {
-        return EC_ERROR;
-    }
-    const ErrorCode ec = backend_manager_->DeleteMetaData();
+    const ErrorCode ec = backend_manager_->Retire();
     if (ec != EC_OK) {
         return ec;
-    }
-    if (!backend_manager_->SyncAll()) {
-        return EC_ERROR;
     }
     backend_manager_.reset();
     return EC_OK;
 }
+
+bool MetaIndexer::IsRetiring() const noexcept { return backend_manager_ && backend_manager_->IsRetiring(); }
 
 ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_ptr<MetaIndexerConfig> &config) noexcept {
     if (!config || !config->GetMetaStorageBackendConfig()) {
@@ -898,14 +894,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache) noexcept {
-    return ReadModifyWriteLocationImpl(request_context,
-                                       keys,
-                                       location_ids,
-                                       modifier,
-                                       adjust_reclaimed_key_count,
-                                       false,
-                                       fill_missing_cache,
-                                       false);
+    return ReadModifyWriteLocationImpl(
+        request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
 
 MetaIndexer::LocationResult

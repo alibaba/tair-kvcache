@@ -322,6 +322,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, RetireWaitsForMetadataDeletionAndRetainsFai
         EXPECT_EQ(1u, writes.load());
         EXPECT_EQ(manager, indexer.backend_manager_.get());
         EXPECT_EQ(EC_IO_ERROR, indexer.GetHealth());
+        EXPECT_FALSE(indexer.IsRetiring());
+        EXPECT_TRUE(std::filesystem::is_directory(root));
         EXPECT_EQ(EC_ERROR, indexer.Retire());
         EXPECT_EQ(manager, indexer.backend_manager_.get());
     }
@@ -334,12 +336,59 @@ TEST_F(MetaIndexerRocksRecoveryTest, RetireWaitsForMetadataDeletionAndRetainsFai
         EXPECT_EQ(persisted, actual);
         ASSERT_EQ(EC_OK, recovered.Retire());
         EXPECT_EQ(nullptr, recovered.backend_manager_);
+        EXPECT_TRUE(std::filesystem::is_empty(root));
     }
     MetaIndexer empty;
     ASSERT_EQ(EC_OK, empty.Init("retire-instance", config));
     ASSERT_TRUE(Ready(empty));
     FieldMap actual;
     EXPECT_EQ(EC_NOENT, empty.backend_manager_->GetMetaData(actual));
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, RetireCleanupFailureKeepsThePreparedBackendForRetry) {
+    MetaIndexer indexer;
+    ASSERT_EQ(EC_OK, indexer.Init("retire-instance", RocksConfig(root)));
+    ASSERT_TRUE(Ready(indexer));
+    indexer.PersistMetaData();
+    ASSERT_TRUE(indexer.SyncAll());
+    auto *manager = indexer.backend_manager_.get();
+    const auto entry = std::filesystem::directory_iterator(root);
+    ASSERT_NE(std::filesystem::directory_iterator{}, entry);
+    const auto path = entry->path();
+    const auto marker = path / "operator-marker";
+    ASSERT_TRUE(std::filesystem::create_directory(marker));
+
+    EXPECT_EQ(EC_IO_ERROR, indexer.Retire());
+    EXPECT_EQ(manager, indexer.backend_manager_.get());
+    EXPECT_TRUE(indexer.IsRetiring());
+    EXPECT_TRUE(std::filesystem::is_directory(marker));
+    EXPECT_FALSE(std::filesystem::exists(path / "CURRENT"));
+    EXPECT_EQ(EC_IO_ERROR, indexer.Retire());
+    EXPECT_EQ(manager, indexer.backend_manager_.get());
+
+    ASSERT_TRUE(std::filesystem::remove(marker));
+    EXPECT_EQ(EC_OK, indexer.Retire());
+    EXPECT_EQ(nullptr, indexer.backend_manager_);
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, FailedRetirementDoesNotRewriteMetadataDuringDestruction) {
+    std::filesystem::path path;
+    {
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK, indexer.Init("retire-instance", RocksConfig(root)));
+        ASSERT_TRUE(Ready(indexer));
+        indexer.PersistMetaData();
+        ASSERT_TRUE(indexer.SyncAll());
+        const auto entry = std::filesystem::directory_iterator(root);
+        ASSERT_NE(std::filesystem::directory_iterator{}, entry);
+        path = entry->path();
+        ASSERT_TRUE(std::filesystem::create_directory(path / "operator-marker"));
+        ASSERT_EQ(EC_IO_ERROR, indexer.Retire());
+        EXPECT_TRUE(indexer.IsRetiring());
+    }
+    EXPECT_TRUE(std::filesystem::is_directory(path / "operator-marker"));
+    EXPECT_FALSE(std::filesystem::exists(path / "CURRENT"));
 }
 
 TEST_F(MetaIndexerRocksRecoveryTest, SynchronizedPrefixSurvivesSigkillWithoutRunningDestructors) {

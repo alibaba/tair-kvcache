@@ -1479,6 +1479,31 @@ TEST_F(CacheManagerTest, TestRemoveInstanceRetriesAfterMetadataDeleteFailure) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
 }
 
+TEST_F(CacheManagerTest, TestRemoveInstancePreparedRetirementSkipsTrimAndDrainsIndexerOwners) {
+    ASSERT_EQ(EC_OK,
+              cache_manager_->TrimCache(
+                  request_context_.get(), "test_instance", proto::meta::TrimStrategy::TS_REMOVE_ALL_CACHE));
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+    ASSERT_EQ(EC_OK, indexer->backend_manager_->Retire());
+    ASSERT_TRUE(indexer->IsRetiring());
+
+    Stub stub;
+    stub.set(ADDR(MetaIndexer, TrimResidues), remove_instance_trim_stub::Fail);
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("retry_prepared_retirement");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    for (int i = 0; i < 3000 && cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
+    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
+    indexer.reset();
+    EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+}
+
 TEST_F(CacheManagerTest, TestRemoveInstanceRetainsIndexerAfterTrimFailure) {
     {
         Stub stub;

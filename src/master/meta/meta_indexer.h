@@ -213,9 +213,10 @@ public:
     bool ParallelForQuery(std::size_t count, const QueryExecutor::RangeFunction &fn) const noexcept;
 
     void PersistMetaData() noexcept;
-    // Flush outstanding writes and remove persistent per-instance counters.
+    // Flush outstanding writes and release persistent per-instance resources.
     // On success the backend is released so destruction cannot recreate them.
     ErrorCode Retire() noexcept;
+    bool IsRetiring() const noexcept;
     size_t GetKeyCount() const noexcept;
     // Local container occupancy for monitoring, independent of the persisted logical count.
     size_t GetMaxKeyCount() const noexcept;

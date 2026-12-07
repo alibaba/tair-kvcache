@@ -884,14 +884,20 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     std::optional<KeyType> previous_residual;
     const char *failure_reason = "scan remaining cache";
     for (size_t trim_round = 1; trim_round <= kMaxTrimRounds; ++trim_round) {
-        ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
-        if (ec != EC_OK) {
-            failure_reason = "trim cache";
-            break;
+        if (!meta_indexer->IsRetiring()) {
+            ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
+            if (ec != EC_OK) {
+                failure_reason = "trim cache";
+                break;
+            }
         }
         if (!WaitForOtherOwners(meta_indexer, /*timeout_seconds*/ 30)) {
             ec = EC_TIMEOUT;
             failure_reason = "indexer drain timeout";
+            break;
+        }
+        // A prepared retirement already finished Trim and may have closed its backend.
+        if (meta_indexer->IsRetiring()) {
             break;
         }
 

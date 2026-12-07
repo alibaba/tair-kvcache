@@ -134,6 +134,100 @@ void ChangeDatabaseFields(const std::string &root,
     }
 }
 
+TEST_F(MetaRocksBackendTest, CloseRetainsDataWhileRetireRemovesOnlyItsInstanceDirectory) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "kept"}}}));
+    ASSERT_TRUE(backend.SyncAll());
+    const auto path = std::filesystem::path(root) / "instance-696e7374616e6365";
+    ASSERT_EQ(EC_OK, backend.Close());
+    EXPECT_TRUE(std::filesystem::exists(path / "CURRENT"));
+    ASSERT_EQ(EC_OK, backend.Open());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Get(nullptr, {7}, locations, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+
+    MetaRocksBackend neighbor;
+    ASSERT_EQ(EC_OK, neighbor.Init("neighbor", Config(root)));
+    ASSERT_EQ(EC_OK, neighbor.Open());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, neighbor.Put(nullptr, {7}, {{}}, {{{"BP#value", "other"}}}));
+    ASSERT_TRUE(neighbor.SyncAll());
+
+    ASSERT_EQ(EC_OK, backend.Retire());
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::is_directory(root));
+    EXPECT_EQ(EC_OK, backend.Retire());
+    EXPECT_EQ(EC_ERROR, backend.Open());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, neighbor.Get(nullptr, {7}, locations, properties));
+    EXPECT_EQ("other", properties[0].at("BP#value"));
+}
+
+TEST_F(MetaRocksBackendTest, RetireRetainsTheDatabaseWhenItsWriteBarrierFails) {
+    {
+        MetaRocksBackend stored;
+        ASSERT_EQ(EC_OK, stored.Init("instance", Config(root)));
+        ASSERT_EQ(EC_OK, stored.Open());
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, stored.Put(nullptr, {7}, {{}}, {{{"BP#value", "kept"}}}));
+        ASSERT_TRUE(stored.SyncAll());
+    }
+    auto config = Config(root);
+    config->SetStorageUri("rocksdb://" + root + "?async_sync_timeout_ms=100");
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    std::unique_ptr<MetaWriteReservation> pending;
+    ASSERT_EQ(EC_OK,
+              backend.ReserveStrictWrite(MetaWriteKind::kDelete, nullptr, {7}, nullptr, nullptr, nullptr, &pending));
+    ASSERT_NE(nullptr, pending);
+    EXPECT_EQ(EC_ERROR, backend.Retire());
+    EXPECT_EQ(EC_OK, backend.GetHealth());
+    EXPECT_TRUE(std::filesystem::exists(root + "/instance-696e7374616e6365/CURRENT"));
+    pending.reset();
+    ASSERT_EQ(EC_OK, backend.Close());
+
+    MetaRocksBackend reopened;
+    ASSERT_EQ(EC_OK, reopened.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, reopened.Get(nullptr, {7}, locations, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+    EXPECT_EQ(EC_OK, reopened.Retire());
+}
+
+TEST_F(MetaRocksBackendTest, RetireRetriesCleanupAndRespectsAnOpenDatabaseLock) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto path = std::filesystem::path(root) / "instance-696e7374616e6365";
+    const auto marker = path / "operator-marker";
+    ASSERT_TRUE(std::filesystem::create_directory(marker));
+    EXPECT_EQ(EC_IO_ERROR, backend.Retire());
+    EXPECT_TRUE(std::filesystem::is_directory(marker));
+    EXPECT_EQ(EC_ERROR, backend.Open());
+
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    const auto status = rocksdb::DB::Open(options, path.string(), &raw);
+    std::unique_ptr<rocksdb::DB> other(raw);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    ASSERT_TRUE(other->Put(rocksdb::WriteOptions{}, "held", "value").ok());
+    ASSERT_TRUE(std::filesystem::remove(marker));
+
+    EXPECT_EQ(EC_IO_ERROR, backend.Retire());
+    std::string value;
+    ASSERT_TRUE(other->Get(rocksdb::ReadOptions{}, "held", &value).ok());
+    EXPECT_EQ("value", value);
+    EXPECT_TRUE(std::filesystem::exists(path / "CURRENT"));
+    other.reset();
+    EXPECT_EQ(EC_OK, backend.Retire());
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
 TEST_F(MetaRocksBackendTest, PublishedJobsShareWalCommitAndKeepSameKeyOrder) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
@@ -1659,6 +1753,291 @@ TEST_F(MetaRocksBackendTest, MultiQueueRestartRejectsDamagedQueueCountAndSequenc
         ASSERT_EQ(EC_OK, reopened.Init("instance", Config(path, "&async_queue_count=4")));
         EXPECT_EQ(EC_CORRUPTION, reopened.Open());
     }
+}
+
+TEST_F(MetaRocksBackendTest, EmptyLocationDeletesNeverConsumeCapacityOrMarkBackupIncomplete) {
+    for (const size_t lanes : {1u, 4u}) {
+        for (const bool drop : {false, true}) {
+            SCOPED_TRACE(lanes);
+            SCOPED_TRACE(drop);
+            const auto path = root + "/noop-" + std::to_string(lanes) + (drop ? "-drop" : "-strict");
+            auto config =
+                Config(path,
+                       "&async_queue_count=" + std::to_string(lanes) + "&async_max_size=" + std::to_string(lanes) +
+                           "&rocksdb_drop_on_queue_full=" + (drop ? "true" : "false"));
+            config->SetMemoryPrimary(true);
+            MetaRocksBackend backend;
+            ASSERT_EQ(EC_OK, backend.Init("instance", config));
+            ASSERT_EQ(EC_OK, backend.Open());
+            const auto existing = KeysInLane(0, 3, lanes);
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+                      backend.Put(nullptr, {existing[0]}, {{}}, {{{"BP#value", "unchanged"}}}));
+            ASSERT_TRUE(backend.SyncAll());
+            backend.GetAsyncWriteStats();
+            const auto gate = std::make_shared<Gate>();
+            ReleaseOnExit release{gate};
+            backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+            KeyVector busy;
+            for (size_t lane = 0; lane < lanes; ++lane) {
+                busy.push_back(KeysInLane(lane, 2, lanes)[1]);
+            }
+            ASSERT_EQ(
+                std::vector<ErrorCode>(lanes, EC_OK),
+                backend.Put(
+                    nullptr, busy, CacheLocationMapVector(lanes), PropertyMapVector(lanes, {{"BP#busy", "queued"}})));
+            ASSERT_TRUE(gate->Entered());
+            const KeyVector keys{existing[0], existing[2], existing[2]};
+            const LocationIdsPerKey ids(keys.size());
+            EXPECT_EQ(std::vector<ErrorCode>(3, EC_OK), backend.DeleteLocations(nullptr, keys, ids));
+            const std::vector<ErrorCode> previous{EC_NOENT, EC_NOSPC, EC_OK};
+            EXPECT_EQ(previous, backend.DeleteLocations(nullptr, keys, ids, previous));
+            for (const bool strict : {false, true}) {
+                std::unique_ptr<MetaWriteReservation> reservation;
+                const auto status =
+                    strict ? backend.ReserveStrictWrite(
+                                 MetaWriteKind::kDeleteLocations, nullptr, keys, nullptr, nullptr, &ids, &reservation)
+                           : backend.ReserveWrite(
+                                 MetaWriteKind::kDeleteLocations, nullptr, keys, nullptr, nullptr, &ids, &reservation);
+                ASSERT_EQ(EC_OK, status);
+                ASSERT_TRUE(reservation);
+                EXPECT_EQ(previous, reservation->Publish(previous));
+            }
+            const auto stats = backend.GetAsyncWriteStats();
+            EXPECT_EQ(1, stats.max_async_queue_size);
+            EXPECT_EQ(0, stats.dropped_key_count);
+            gate->Release();
+            ASSERT_TRUE(backend.SyncAll());
+            ASSERT_EQ(EC_OK, backend.Close());
+            FieldMap expected;
+            std::vector<std::string> markers;
+            for (size_t lane = 0; lane < lanes; ++lane) {
+                const auto marker = lanes == 1 ? "S" : "S/" + std::to_string(lane);
+                markers.push_back(marker);
+                expected[marker] = lane == 0 ? "2" : "1";
+            }
+            EXPECT_EQ(expected, DatabaseFields(path, markers));
+            ASSERT_EQ(EC_OK, backend.Open());
+            PropertyMapVector properties;
+            EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
+                      backend.GetProperties(nullptr, {existing[0], existing[2]}, {"BP#value"}, properties));
+            ASSERT_EQ(2u, properties.size());
+            EXPECT_EQ((PropertyMap{{"BP#value", "unchanged"}}), properties[0]);
+        }
+    }
+}
+
+TEST_F(MetaRocksBackendTest, MixedEmptyLocationDeletesPreservePositionsAcrossStrictDropAndSuccessfulWrites) {
+    for (const size_t lanes : {1u, 4u}) {
+        for (const bool drop : {false, true}) {
+            SCOPED_TRACE(lanes);
+            SCOPED_TRACE(drop);
+            const auto path = root + "/mixed-noop-" + std::to_string(lanes) + (drop ? "-drop" : "-strict");
+            auto config =
+                Config(path,
+                       "&async_queue_count=" + std::to_string(lanes) + "&async_max_size=" + std::to_string(lanes * 2) +
+                           "&rocksdb_drop_on_queue_full=" + (drop ? "true" : "false"));
+            config->SetMemoryPrimary(true);
+            const auto first = KeysInLane(0, 6, lanes);
+            const auto last = KeysInLane(lanes - 1, 4, lanes);
+            const KeyVector targets{first[0], lanes == 1 ? first[1] : last[0]};
+            auto location = std::make_shared<CacheLocation>();
+            location->set_id("victim");
+            MetaRocksBackend backend;
+            ASSERT_EQ(EC_OK, backend.Init("instance", config));
+            ASSERT_EQ(EC_OK, backend.Open());
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+                      backend.Put(nullptr,
+                                  targets,
+                                  CacheLocationMapVector(2, {{"victim", location}}),
+                                  PropertyMapVector(2, {{"BP#keep", "value"}})));
+            ASSERT_TRUE(backend.SyncAll());
+            const auto gate = std::make_shared<Gate>();
+            ReleaseOnExit release{gate};
+            backend.SetBeforeWriteHookForTesting(lanes - 1, [gate] { return gate->Wait(); });
+            const KeyVector busy = lanes == 1 ? KeyVector{first[2], first[3]} : KeyVector{last[1], last[2]};
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+                      backend.Put(nullptr, busy, CacheLocationMapVector(2), PropertyMapVector(2, {{"BP#busy", "v"}})));
+            ASSERT_TRUE(gate->Entered());
+            const KeyVector keys{first[4], targets[0], first[5], targets[1]};
+            const LocationIdsPerKey ids{{}, {"victim"}, {}, {"victim"}};
+            const std::vector<ErrorCode> accepted(4, EC_OK);
+            EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OUT_OF_LIMIT, EC_OK, EC_OUT_OF_LIMIT}),
+                      backend.DeleteLocations(nullptr, keys, ids, accepted));
+            std::unique_ptr<MetaWriteReservation> strict;
+            EXPECT_EQ(EC_OUT_OF_LIMIT,
+                      backend.ReserveStrictWrite(
+                          MetaWriteKind::kDeleteLocations, nullptr, keys, nullptr, nullptr, &ids, &strict));
+            EXPECT_FALSE(strict);
+            std::unique_ptr<MetaWriteReservation> reservation;
+            const auto status = backend.ReserveWrite(
+                MetaWriteKind::kDeleteLocations, nullptr, keys, nullptr, nullptr, &ids, &reservation);
+            ASSERT_EQ(drop ? EC_OK : EC_OUT_OF_LIMIT, status);
+            if (drop) {
+                ASSERT_TRUE(reservation);
+                const std::vector<ErrorCode> previous{EC_OK, EC_OK, EC_NOENT, EC_NOSPC};
+                EXPECT_EQ(previous, reservation->Publish(previous));
+            } else {
+                EXPECT_FALSE(reservation);
+            }
+            EXPECT_EQ(drop ? 1 : 0, backend.GetAsyncWriteStats().dropped_key_count);
+            gate->Release();
+            EXPECT_EQ(!drop, backend.SyncAll());
+            ASSERT_EQ(EC_OK, backend.Close());
+            MetaRocksBackend recovered;
+            ASSERT_EQ(EC_OK, recovered.Init("instance", config));
+            ASSERT_EQ(EC_OK, recovered.Open());
+            CacheLocationMapVector locations;
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), recovered.GetLocations(nullptr, targets, locations));
+            ASSERT_EQ(2u, locations.size());
+            EXPECT_EQ(1u, locations[0].count("victim"));
+            EXPECT_EQ(1u, locations[1].count("victim"));
+            EXPECT_EQ(accepted, recovered.DeleteLocations(nullptr, keys, ids));
+            ASSERT_TRUE(recovered.SyncAll());
+            std::vector<bool> exists;
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), recovered.ExistsLocation(nullptr, targets, exists));
+            EXPECT_EQ((std::vector<bool>{false, false}), exists);
+            PropertyMapVector properties;
+            ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+                      recovered.GetProperties(nullptr, targets, {"BP#keep"}, properties));
+            EXPECT_EQ((PropertyMap{{"BP#keep", "value"}}), properties[0]);
+            EXPECT_EQ((PropertyMap{{"BP#keep", "value"}}), properties[1]);
+            for (const bool strict_admission : {false, true}) {
+                ASSERT_EQ(
+                    (std::vector<ErrorCode>{EC_OK, EC_OK}),
+                    recovered.Upsert(
+                        nullptr, targets, CacheLocationMapVector(2, {{"victim", location}}), PropertyMapVector(2)));
+                ASSERT_TRUE(recovered.SyncAll());
+                auto input_keys = keys;
+                auto input_ids = ids;
+                std::unique_ptr<MetaWriteReservation> admitted;
+                const auto reserved = strict_admission ? recovered.ReserveStrictWrite(MetaWriteKind::kDeleteLocations,
+                                                                                      nullptr,
+                                                                                      input_keys,
+                                                                                      nullptr,
+                                                                                      nullptr,
+                                                                                      &input_ids,
+                                                                                      &admitted)
+                                                       : recovered.ReserveWrite(MetaWriteKind::kDeleteLocations,
+                                                                                nullptr,
+                                                                                input_keys,
+                                                                                nullptr,
+                                                                                nullptr,
+                                                                                &input_ids,
+                                                                                &admitted);
+                ASSERT_EQ(EC_OK, reserved);
+                ASSERT_TRUE(admitted);
+                input_keys.clear();
+                input_ids.clear();
+                const std::vector<ErrorCode> local{EC_OK, EC_OK, EC_NOENT, EC_NOSPC};
+                EXPECT_EQ(local, admitted->Publish(local));
+                ASSERT_TRUE(recovered.SyncAll());
+                ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), recovered.ExistsLocation(nullptr, targets, exists));
+                EXPECT_EQ((std::vector<bool>{false, true}), exists);
+                EXPECT_EQ(0, recovered.GetAsyncWriteStats().dropped_key_count);
+            }
+            ASSERT_EQ(EC_OK, recovered.Close());
+        }
+    }
+}
+
+TEST_F(MetaRocksBackendTest, InstancePathsPreserveShortNamesAndHashLongByteIdentifiers) {
+    const std::string boundary(123, 'a');
+    const std::string first(124, 'a');
+    const std::string second(124, 'b');
+    std::string boundary_directory = "instance-";
+    for (size_t i = 0; i < boundary.size(); ++i) {
+        boundary_directory += "61";
+    }
+    const std::vector<std::pair<std::string, std::string>> ids{
+        {boundary, boundary_directory},
+        {first, "instance-sha256-9c1ed60a6337af7d1659339ef95dccb7c91a55b9eaab349341a7f97198eee519"},
+        {second, "instance-sha256-f26c32691b6e2d32aa83604d5c94e8bb1901116e0a9cc389287a536b87edd152"}};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init(ids[i].first, Config(root)));
+        ASSERT_EQ(EC_OK, backend.Open());
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+                  backend.Put(nullptr, {7}, {{}}, {{{"BP#identity", std::to_string(i)}}}));
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+        const auto &directory = ids[i].second;
+        EXPECT_EQ(i == 0 ? 255u : 80u, directory.size());
+        EXPECT_TRUE(std::filesystem::is_directory(std::filesystem::path(root) / directory));
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init(ids[i].first, Config(root)));
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector properties;
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {7}, {"BP#identity"}, properties));
+        EXPECT_EQ(std::to_string(i), properties[0].at("BP#identity"));
+    }
+}
+
+TEST_F(MetaRocksBackendTest, MalformedFilteredPublicationCancelsActiveReservationsImmediately) {
+    for (const size_t lanes : {1u, 4u}) {
+        const auto path = root + "/malformed-filter-" + std::to_string(lanes);
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(path, "&async_queue_count=" + std::to_string(lanes))));
+        ASSERT_EQ(EC_OK, backend.Open());
+        const auto first = KeysInLane(0, 4, lanes);
+        const KeyVector keys{first[2], first[0], first[3], lanes == 1 ? first[1] : KeysInLane(3, 1, lanes)[0]};
+        const LocationIdsPerKey ids{{}, {"victim"}, {}, {"victim"}};
+        std::unique_ptr<MetaWriteReservation> reservation;
+        ASSERT_EQ(EC_OK,
+                  backend.ReserveStrictWrite(
+                      MetaWriteKind::kDeleteLocations, nullptr, keys, nullptr, nullptr, &ids, &reservation));
+        ASSERT_TRUE(reservation);
+        EXPECT_EQ(std::vector<ErrorCode>(4, EC_BADARGS), reservation->Publish({EC_OK}));
+        ASSERT_TRUE(backend.SyncAll());
+        const auto stats = backend.GetAsyncWriteStats();
+        EXPECT_EQ(0, stats.flush_key_count);
+        EXPECT_EQ(0, stats.dropped_key_count);
+        EXPECT_EQ(0, stats.max_async_queue_size);
+        ASSERT_EQ(EC_OK, backend.Close());
+    }
+}
+
+TEST_F(MetaRocksBackendTest, UnicodeInstancePathsUseByteLengthAndKeepStoredIdentityChecks) {
+    std::string short_id, long_id;
+    for (size_t i = 0; i < 41; ++i) {
+        short_id += "\xe7\xa7\x9f";
+    }
+    long_id = short_id + "\xe7\xa7\x9f";
+    ASSERT_EQ(123u, short_id.size());
+    ASSERT_EQ(126u, long_id.size());
+    for (const auto &id : {short_id, long_id}) {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init(id, Config(root)));
+        ASSERT_EQ(EC_OK, backend.Open());
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {8}, {{}}, {{{"BP#id", id}}}));
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector properties;
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {8}, {"BP#id"}, properties));
+        EXPECT_EQ(id, properties[0].at("BP#id"));
+        ASSERT_EQ(EC_OK, backend.Close());
+    }
+    std::filesystem::path long_path;
+    for (const auto &entry : std::filesystem::directory_iterator(root)) {
+        if (entry.path().filename().string().find("instance-sha256-") == 0) {
+            long_path = entry.path();
+        }
+    }
+    ASSERT_FALSE(long_path.empty());
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, long_path.string(), &raw).ok());
+    std::unique_ptr<rocksdb::DB> database(raw);
+    rocksdb::WriteOptions write;
+    write.sync = true;
+    ASSERT_TRUE(database->Put(write, "I", short_id).ok());
+    database.reset();
+    MetaRocksBackend mismatched;
+    ASSERT_EQ(EC_OK, mismatched.Init(long_id, Config(root)));
+    EXPECT_EQ(EC_BADARGS, mismatched.Open());
 }
 } // namespace
 } // namespace kv_cache_manager

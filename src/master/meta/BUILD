@@ -303,6 +303,7 @@ cc_library(
         "//src/master/common",
         "//src/master/common:standard_uri",
         "//src/master/config",
+        "@boringssl//:crypto",
         "@rocksdb",
     ],
 )

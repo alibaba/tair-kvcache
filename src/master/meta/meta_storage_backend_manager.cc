@@ -183,7 +183,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
 
 ErrorCode MetaStorageBackendManager::Open() noexcept {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
-    if (opened_) {
+    if (opened_ || IsRetiring()) {
         KVCM_LOG_ERROR("meta storage backend manager is already open, instance[%s]", instance_id_.c_str());
         return EC_ERROR;
     }
@@ -293,6 +293,31 @@ ErrorCode MetaStorageBackendManager::Close() noexcept {
     opened_ = false;
     KVCM_LOG_INFO("meta storage backend manager closed, instance[%s]", instance_id_.c_str());
     return EC_OK;
+}
+
+ErrorCode MetaStorageBackendManager::Retire() noexcept {
+    std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
+    if (!persistent_backend_) {
+        return EC_ERROR;
+    }
+    if (!IsRetiring()) {
+        if (!SyncAll()) {
+            return EC_ERROR;
+        }
+        const ErrorCode ec = DeleteMetaData();
+        if (ec != EC_OK) {
+            return ec;
+        }
+        if (!SyncAll()) {
+            return EC_ERROR;
+        }
+        retire_prepared_.store(true, std::memory_order_release);
+    }
+    is_closed_.store(true, std::memory_order_release);
+    if (recover_thread_.joinable()) {
+        recover_thread_.join();
+    }
+    return persistent_backend_->Retire();
 }
 
 void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
@@ -1072,6 +1097,25 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
     }
 
+    const bool has_noop =
+        std::any_of(location_ids.begin(), location_ids.end(), [](const auto &ids) { return ids.empty(); });
+    if (has_noop &&
+        std::all_of(location_ids.begin(), location_ids.end(), [](const auto &ids) { return ids.empty(); })) {
+        return std::vector<ErrorCode>(keys.size(), EC_OK);
+    }
+    const auto reclaim_changed_keys = [&](const std::vector<ErrorCode> &results) {
+        if (!has_noop) {
+            return MaybeReclaimEmptyKeys(request_context, keys, results);
+        }
+        auto changed_results = results;
+        for (size_t i = 0; i < changed_results.size(); ++i) {
+            if (location_ids[i].empty()) {
+                changed_results[i] = EC_NOENT;
+            }
+        }
+        return MaybeReclaimEmptyKeys(request_context, keys, changed_results);
+    };
+
     const WriteRoute route =
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
     // Partial-delete during Recover: fill cache from persistent first so
@@ -1087,7 +1131,13 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
     const auto reserved = ReserveLocalWrite(
         route, MetaWriteKind::kDeleteLocations, request_context, keys, nullptr, nullptr, &location_ids, reservation);
     if (reserved != EC_OK) {
-        return std::vector<ErrorCode>(keys.size(), reserved);
+        auto results = std::vector<ErrorCode>(keys.size(), reserved);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (location_ids[i].empty()) {
+                results[i] = EC_OK;
+            }
+        }
+        return results;
     }
     const int64_t cache_begin = route.local_primary ? TimestampUtil::GetCurrentTimeUs() : 0;
     std::vector<ErrorCode> primary_results = route.primary.DeleteLocations(request_context, keys, location_ids);
@@ -1098,7 +1148,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
     }
     if (reservation) {
         auto results = PublishLocalWrite(reservation, MetaWriteKind::kDeleteLocations, keys, primary_results);
-        out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, results);
+        out_reclaimed_count = reclaim_changed_keys(results);
         return results;
     }
     if (primary_results.size() != keys.size()) {
@@ -1122,7 +1172,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
     }
 
-    out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, results);
+    out_reclaimed_count = reclaim_changed_keys(results);
     return route.local_primary || !route.secondary ? std::move(primary_results) : std::move(secondary_results);
 }
 

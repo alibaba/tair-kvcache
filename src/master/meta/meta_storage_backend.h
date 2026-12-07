@@ -107,6 +107,11 @@ public:
     // @return EC_OK 成功；EC_ERROR 关闭时出错
     virtual ErrorCode Close() noexcept = 0;
 
+    // Release persistent resources after instance retirement has drained writes.
+    // Ordinary Close retains data for recovery; backends without local files
+    // retain their existing metadata deletion and Close lifecycle.
+    virtual ErrorCode Retire() noexcept { return EC_OK; }
+
     // =====================================================================
     // Write APIs
     // =====================================================================
