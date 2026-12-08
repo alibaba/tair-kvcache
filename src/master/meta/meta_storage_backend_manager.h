@@ -23,9 +23,9 @@ struct SingleLocationRmwScratch;
 //   * Dual-backend: persistent (source-of-truth) + cache (hot cache).
 //     Writes go persistent-first then cache; reads are cache-first,
 //     falling back to persistent during Recover.
-//     memory_primary keeps that write order during Recover, then makes local
-//     the ordinary-write primary after recovery; Redis remains the recovery
-//     source and backup.
+//     memory_primary makes Local the write primary after recovery. Reserved
+//     persistent backends also use Local-first in Running so a WAL timeout
+//     cannot leave the serving cache behind a write that completes later.
 //   * Single-backend: persistent only (cache is null, no Recover).
 //
 // Callers must partition requests via MetaIndexer::MakeBatches and hold
@@ -204,7 +204,7 @@ public:
     // Capture once under the RMW shard fence for the deletion write order.
     // Cached maintenance reads always use hot, independently of this route.
     bool UseLocalPrimaryForMaintenance() const noexcept {
-        return memory_primary_ && GetRecoverState() == RecoverState::kRunning;
+        return GetRecoverState() == RecoverState::kRunning && (memory_primary_ || UsesReservedLocalWrites());
     }
     bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
@@ -242,9 +242,14 @@ private:
         bool local_primary;
     };
     WriteRoute GetWriteRoute(bool local_primary) noexcept {
+        local_primary = local_primary || UsesReservedLocalWrites();
         return {local_primary ? *cache_backend_ : *persistent_backend_,
                 local_primary ? persistent_backend_.get() : cache_backend_.get(),
                 local_primary};
+    }
+    bool UsesReservedLocalWrites() const noexcept {
+        return cache_backend_ && persistent_backend_ && persistent_backend_->SupportsReservedWrite() &&
+               GetRecoverState() == RecoverState::kRunning;
     }
     ErrorCode StorageHealth() const noexcept;
     ErrorCode ReserveLocalWrite(const WriteRoute &,

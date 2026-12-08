@@ -82,7 +82,7 @@ The existing Redis and pure Local configurations keep their original behavior. R
 
 ## Memory and write flow
 
-The serving data stays in the existing Local backend. There is no additional generic full-record image or query directory. Pending encoded persistence jobs and RocksDB's own MemTable/read caches also use memory.
+The serving data stays in the existing Local backend. There is no additional generic full-record image or query directory. Pending encoded persistence jobs and RocksDB's own MemTable/read caches also use memory. In Running, cached RocksDB uses the following reserved Local-first write path for both values of `memory_primary`. With `memory_primary=false`, queue admission remains strict and `GetLocationsFromPrimary` continues to read RocksDB; Redis keeps its existing write order.
 
 ```text
 Validate and prepare the requested location/property changes
@@ -113,7 +113,7 @@ DELETING state transitions and maintenance deletes use non-droppable reservation
 
 With `rocksdb_async=true`, a successful response can precede WAL completion. A process crash can lose that acknowledged tail even when its disk survives. With `rocksdb_async=false`, the corresponding successful metadata write waits for its WAL. This setting does not change the other steps required by the original public operation.
 
-A synchronous wait that exceeds `async_sync_timeout_ms` returns `EC_TIMEOUT`; its write may still complete. This unknown outcome does not permanently fence a healthy Instance. Actual backend IO or corruption failures still fence the Instance, including when they occur after a timeout.
+A synchronous wait that exceeds `async_sync_timeout_ms` returns `EC_TIMEOUT`; its write may still complete. Local retains the admitted change, so the serving view cannot remain stale when that WAL write finishes. A successful synchronous response still requires WAL completion; a timeout is not a success. This unknown outcome does not permanently fence a healthy Instance. Actual backend IO or corruption failures still fence the Instance, including when they occur after a timeout.
 
 Without dropped backups, `Sync(keys)` and `SyncAll()` wait for a snapshot of the real accepted persistence prefix of every queue, even in asynchronous mode. Both methods use the same global barrier and a shared timeout deadline; they may wait for unrelated earlier keys. An unpublished reservation in any queue remains a hole in that barrier. Persistent reads and scans likewise wait for the captured prefixes. Auxiliary-metadata writes first wait for all queue prefixes, then use strict admission through queue zero.
 
