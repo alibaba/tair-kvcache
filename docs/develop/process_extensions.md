@@ -24,6 +24,8 @@ guaranteed to be paired: `OnServerShutdown()` runs whenever a Server object
 was created, including when `Server::Init` fails and `OnServerReady()` was
 never called, so implementations must tolerate a never-acquired registry
 there (release nothing / stop writing unconditionally).
+Proxy workers (`kvcm.service.worker_type=proxy`) own no metrics registry;
+`OnServerReady()` is skipped for them while `OnServerShutdown()` still runs.
 
 Lifecycle order:
 

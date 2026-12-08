@@ -154,8 +154,11 @@ int CommandLine::Run(int argc, const char *argv[]) {
             } else {
                 // Server::Init has built the metrics_registry; inject it into
                 // process-scoped extensions (metrics bridge) before Start.
+                // Proxy workers own no metrics registry: skip injection there.
                 if (extension_) {
-                    extension_->OnServerReady(server_->GetMetricsRegistry());
+                    if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
+                        extension_->OnServerReady(server->GetMetricsRegistry());
+                    }
                 }
                 if (!server_->Start()) {
                     fprintf(stderr, "Server start failed.\n");
