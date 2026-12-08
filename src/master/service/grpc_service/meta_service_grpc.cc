@@ -361,6 +361,7 @@ private:
         ADD_METHOD(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse);
         ADD_METHOD(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse);
         ADD_METHOD(FinishWriteCache, FinishWriteCacheRequest, CommonResponse);
+        ADD_METHOD(UpdateCacheKeyMeta, UpdateCacheKeyMetaRequest, CommonResponse);
         ADD_METHOD(RemoveCache, RemoveCacheRequest, CommonResponse);
         ADD_METHOD(TrimCache, TrimCacheRequest, CommonResponse);
         ADD_METHOD(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse);
@@ -469,6 +470,13 @@ bool MetaServiceGRpc::PrepareFinishWriteCache(RequestContext *request_context,
                                               const proto::meta::FinishWriteCacheRequest *request,
                                               proto::meta::CommonResponse *response) {
     API_CONTEXT_GET_AND_INIT_COLLECTOR(FinishWriteCache, false);
+    request_context->InitMetricsCollector(std::move(metrics_collector));
+    return true;
+}
+bool MetaServiceGRpc::PrepareUpdateCacheKeyMeta(RequestContext *request_context,
+                                              const proto::meta::UpdateCacheKeyMetaRequest *request,
+                                              proto::meta::CommonResponse *response) {
+    API_CONTEXT_GET_AND_INIT_COLLECTOR(UpdateCacheKeyMeta, false);
     request_context->InitMetricsCollector(std::move(metrics_collector));
     return true;
 }

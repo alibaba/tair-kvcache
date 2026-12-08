@@ -148,6 +148,7 @@ cc_library(
         "//src/master/common",
         "//src/master/common:string_util",
         "//src/master/data_storage:common_define",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 

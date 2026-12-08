@@ -1,4 +1,5 @@
 """Exercise control, forwarding, snapshots and failover with two proxies and two replicated columns."""
+import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
@@ -531,7 +532,7 @@ def run(binary, fault_binary, root, stack):
     for i in range(2):
         eventually(lambda: code(http(proxies[i][1], "registerInstance", register)) == "OK", processes)
     print("2 proxies and 4 masters: assignment, shared RPC, snapshots, conflicting standby and lease recovery passed", flush=True)
-    started = http(proxies[0][1], "startWriteCache", dict(key, block_keys=[123], write_timeout_seconds=30))
+    started = http(proxies[0][1], "startWriteCache", dict(key, block_keys=[123], write_timeout_seconds=30, cache_key_metas=["RA=="]))
     assert code(started) == "OK" and started["write_session_id"] and started["locations"], started
     processes[0].terminate()
     assert processes[0].wait(timeout=45) == 0
@@ -542,6 +543,24 @@ def run(binary, fault_binary, root, stack):
     assert finished.header.status.code == meta.OK, finished
     matched = http(proxies[1][1], "getCacheLocationLen", dict(key, query_type="QT_PREFIX_MATCH", block_keys=[123]))
     assert code(matched) == "OK" and int(matched["cache_location_len"]) == 1, matched
+    def origin():
+        reply = http(proxies[1][1], "getCacheLocation", dict(key, query_type="QT_PREFIX_MATCH", block_keys=[123]))
+        assert code(reply) == "OK" and len(reply["locations"]) == 1, reply
+        return base64.b64decode(reply["locations"][0]["cache_key_meta"])
+
+    assert origin() == b"D"
+    update = dict(key, block_keys=[123], cache_key_meta="UA==")
+    missing_route = dict(update)
+    missing_route.pop("session_id")
+    assert code(http(proxies[1][1], "updateCacheKeyMeta", missing_route)) == "INVALID_ARGUMENT"
+    # A key absent from the other partition is a successful no-op, not a broadcast.
+    assert code(http(proxies[1][1], "updateCacheKeyMeta", dict(update, session_id=sessions[1]))) == "OK"
+    assert origin() == b"D"
+    assert code(http(proxies[1][1], "updateCacheKeyMeta", update)) == "OK"
+    assert origin() == b"P"
+    updated = stub.UpdateCacheKeyMeta(meta.UpdateCacheKeyMetaRequest(**key, block_keys=[123], cache_key_meta=b"D"), timeout=5)
+    assert updated.header.status.code == meta.OK, updated
+    assert origin() == b"D"
     # Partition failure cannot redirect to an unrelated healthy KVCM.
     masters[2].terminate()
     assert masters[2].wait(timeout=45) == 0

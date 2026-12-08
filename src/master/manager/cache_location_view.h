@@ -39,6 +39,7 @@ public:
     using LocationSpecViewVec = std::vector<LocationSpecView>;
     explicit CacheLocationView(const CacheLocation &cache_location);
     inline DataStorageType type() const { return cache_location_.type(); }
+    inline std::string_view cache_key_meta() const { return cache_location_.cache_key_meta(); }
     inline int32_t spec_size() const { return cache_location_.spec_size(); }
     inline const LocationSpecViewVec &location_specs() const { return location_specs_view_; }
 

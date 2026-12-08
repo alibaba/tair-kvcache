@@ -7,6 +7,20 @@ using namespace kv_cache_manager;
 
 class ManagerMessageProtoUtilTest : public TESTBASE {};
 
+TEST_F(ManagerMessageProtoUtilTest, CacheKeyMetaRoundTripsThroughLocationAndQueryView) {
+    CacheLocation location;
+    const std::string bytes("\xff\0", 2);
+    location.set_cache_key_meta(bytes);
+    proto::meta::CacheLocation response;
+    ProtoConvert::CacheLocationViewToProto(CacheLocationView(location), &response, false);
+    ASSERT_EQ(bytes, response.cache_key_meta());
+    CacheLocation parsed;
+    ProtoConvert::CacheLocationFromProto(&response, parsed);
+    proto::admin::CacheLocation admin;
+    ProtoConvert::CacheLocationToProto(parsed, &admin);
+    EXPECT_EQ(bytes, admin.cache_key_meta());
+}
+
 TEST_F(ManagerMessageProtoUtilTest, EmbeddedNulChecksumSurvivesProtoAndQueryView) {
     CacheLocation loc;
     std::vector<LocationSpec> specs;

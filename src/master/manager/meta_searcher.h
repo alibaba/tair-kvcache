@@ -96,11 +96,13 @@ public:
                           const KeyVector &keys,
                           const BlockMask &input_mask,
                           CacheLocationVector &out_locations,
-                          SelectLocationPolicy *policy) const;
+                          SelectLocationPolicy *policy,
+                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
-                                   SelectLocationPolicy *policy) const;
+                                   SelectLocationPolicy *policy,
+                                   const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode
     BatchGetBestLocationByBackend(RequestContext *request_context,
                                   const KeyVector &keys,
@@ -114,7 +116,8 @@ public:
                                           const KeyVector &keys,
                                           int32_t sw_size,
                                           CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -159,10 +162,14 @@ public:
                               CacheLocationMapVector &out_location_maps,
                               PropertyMapVector &out_properties,
                               std::vector<ErrorCode> &out_error_codes);
+    // Migration may name source replicas whose current metadata is inherited
+    // under the same shard lock as destination admission; missing/non-serving
+    // sources fail without creating a destination.
     ErrorCode BatchAddLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
-                               std::vector<AddLocationResult> &out_results);
+                               std::vector<AddLocationResult> &out_results,
+                               const LocationIdVector &metadata_source_ids = {});
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.
@@ -483,7 +490,8 @@ private:
     ErrorCode PrefixMatchBestLocationImpl(RequestContext *request_context,
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs = {}) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
