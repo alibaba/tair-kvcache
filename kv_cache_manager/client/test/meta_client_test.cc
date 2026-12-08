@@ -242,6 +242,27 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                   .first);
 }
 
+TEST_F(MetaClientTest, TestStartWriteMetadataAndStorageReplicaRequirement) {
+    using ::testing::_;
+    auto mock_stub = new MockStub();
+    auto client = std::make_unique<MetaClientImpl>();
+    client->stub_.reset(mock_stub);
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", _)).WillOnce(::testing::Return(ER_OK));
+    EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("{}"))));
+    ASSERT_EQ(ER_OK, client->Init(client_config_, init_params_));
+    const std::vector<std::string> metadata{"D"};
+    EXPECT_CALL(*mock_stub,
+                StartWriteCache("target-meta", "test_instance", _, _, _, 60, 0,
+                                ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
+                                    return requirement && requirement->storage_type == StorageType::ST_NFS &&
+                                           requirement->min_location_count == 1;
+                                }), metadata))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
+    EXPECT_EQ(ER_OK, client->StartWriteWithMeta("target-meta", {42}, {}, {}, 60, 0, metadata,
+                                               StorageReplicaRequirement{StorageType::ST_NFS, 1}).first);
+}
+
 TEST_F(MetaClientTest, TestCreateWithLeaderMode) {
     auto mock_stub = new MockStub();
     auto client = std::make_unique<MetaClientImpl>();

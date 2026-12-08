@@ -8381,7 +8381,7 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
     // Write F0 group
     {
         auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"F0", "F0", "F0"}, 100000000, 1, {"P", "P", "D"});
+            request_context_.get(), "test_roundtrip", keys, {}, {"F0", "F0", "F0"}, 100000000, 1, std::nullopt, {"P", "P", "D"});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(
@@ -8392,7 +8392,7 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
     // Write L1 group
     {
         auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"L1", "L1", "L1"}, 100000000, 1, {"P", "D", ""});
+            request_context_.get(), "test_roundtrip", keys, {}, {"L1", "L1", "L1"}, 100000000, 1, std::nullopt, {"P", "D", ""});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(

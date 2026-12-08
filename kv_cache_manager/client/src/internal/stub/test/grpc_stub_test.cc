@@ -381,7 +381,7 @@ TEST_F(GrpcStubTest, TestStartWriteCache) {
 TEST_F(GrpcStubTest, UpdateCacheKeyMetaRoundTripsWithoutChangingPayloadLocations) {
     ASSERT_EQ(ER_OK, stub_->RegisterInstance(
         "register", "default", "meta_update", 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
-    auto [write_ec, write] = stub_->StartWriteCache("write", "meta_update", {1}, {}, {}, 1000, 1, {"D"});
+    auto [write_ec, write] = stub_->StartWriteCache("write", "meta_update", {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
     ASSERT_EQ(ER_OK, write_ec);
     // Update also consumes an allocated WRITING replica. Finish must retain it.
     const std::string metadata("P\0", 2);
@@ -574,7 +574,7 @@ TEST_F(GrpcStubTest, TestGetCacheLocationPrefixMatch) {
     Locations target_locations;
     {
         auto [success, write_location] = stub_->StartWriteCache(
-            "trace2", "instance1", {1, 2, 3, 4}, {}, {}, 1000000, 0, {"prefill", "decode", "", ""});
+            "trace2", "instance1", {1, 2, 3, 4}, {}, {}, 1000000, 0, std::nullopt, {"prefill", "decode", "", ""});
         ASSERT_EQ(ER_OK, success);
         write_session_id = write_location.write_session_id;
         target_locations = write_location.locations;
@@ -1129,6 +1129,15 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     EXPECT_EQ(ER_OK, stub.StartWriteCache("write", "instance", keys, {}, {}, 600, 3, std::nullopt, metas).first);
     EXPECT_EQ(metas, std::vector<std::string>(service.write.cache_key_metas().begin(),
                                               service.write.cache_key_metas().end()));
+    // Both fields must survive the same RPC without reusing upstream's field 8.
+    ASSERT_EQ(ER_OK, stub.StartWriteCache("target-meta", "instance", keys, {}, {}, 600, 0, requirement, metas).first);
+    ASSERT_TRUE(service.write.has_storage_replica_requirement());
+    EXPECT_EQ(proto::meta::ST_TAIRMEMPOOL, service.write.storage_replica_requirement().storage_type());
+    EXPECT_EQ(2, service.write.storage_replica_requirement().min_location_count());
+    EXPECT_EQ(metas, std::vector<std::string>(service.write.cache_key_metas().begin(),
+                                             service.write.cache_key_metas().end()));
+    EXPECT_EQ(8, proto::meta::StartWriteCacheRequest::kStorageReplicaRequirementFieldNumber);
+    EXPECT_EQ(9, proto::meta::StartWriteCacheRequest::kCacheKeyMetasFieldNumber);
     std::vector<std::string> match_metas{"stale"};
     const auto [match_ec, match] = stub.GetCacheLocation(
         "match", "instance", QueryType::QT_BATCH_GET, {1, 2}, {}, BlockMaskOffset{0}, 0, {}, &match_metas);
