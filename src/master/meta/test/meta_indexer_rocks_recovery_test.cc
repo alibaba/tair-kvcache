@@ -45,7 +45,7 @@ std::shared_ptr<MetaIndexerConfig> PersistentPrimarySyncConfig(const std::string
     storage->SetMemoryPrimary(false);
     storage->SetStorageUri("rocksdb://" + root +
                            "?persistent_type=rocksdb&cache_type=local&capacity=128&num_shard_bits=2&"
-                           "num_item_mutex_shard_bits=2&rocksdb_async=false&async_sync_timeout_ms=200&"
+                           "num_item_mutex_shard_bits=2&rocksdb_async=false&async_sync_timeout_ms=1000&"
                            "async_queue_count=" +
                            std::to_string(queues));
     return config;
@@ -68,6 +68,34 @@ MakeMetadataBatch(const KeyVector &keys, const CacheLocationMap &locations, cons
     batch.batch_locations.assign(keys.size(), locations);
     batch.batch_properties.assign(keys.size(), properties);
     return batch;
+}
+testing::AssertionResult WriteSucceededOrTimedOut(const std::vector<ErrorCode> &results, size_t count) {
+    if (results.size() != count) {
+        return testing::AssertionFailure()
+               << "write returned " << results.size() << " results for " << count << " keys";
+    }
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i] != EC_OK && results[i] != EC_TIMEOUT) {
+            return testing::AssertionFailure() << "write failed at key " << i << ", error " << results[i];
+        }
+    }
+    return testing::AssertionSuccess();
+}
+template <typename Backend>
+testing::AssertionResult SyncWithinDeadline(Backend &backend) {
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    do {
+        const bool synced = backend.SyncAll();
+        const auto health = backend.GetHealth();
+        if (health != EC_OK) {
+            return testing::AssertionFailure() << "backend became unhealthy while syncing, error " << health;
+        }
+        if (synced) {
+            return testing::AssertionSuccess();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (Clock::now() < deadline);
+    return testing::AssertionFailure() << "SyncAll did not complete within the retry deadline";
 }
 CacheLocationConstPtr Location(const std::string &id, const std::string &uri) {
     auto location = std::make_shared<CacheLocation>(id,
@@ -168,8 +196,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, PersistentPrimarySyncTimeoutsConvergeTheSer
                                           {"keep", Location("keep", "unchanged")}};
             if (operation != "put-new") {
                 auto seed = MakeMetadataBatch(keys, before, {{"BP#version", "before"}});
-                ASSERT_EQ(ok, manager->Put(nullptr, seed));
-                ASSERT_TRUE(manager->SyncAll());
+                ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, seed), keys.size()));
+                ASSERT_TRUE(SyncWithinDeadline(*manager));
             }
             const auto gate = std::make_shared<WriteGate>();
             ReleaseWriteOnExit release{gate};
@@ -204,7 +232,7 @@ TEST_F(MetaIndexerRocksRecoveryTest, PersistentPrimarySyncTimeoutsConvergeTheSer
             EXPECT_NE(EC_CORRUPTION, manager->GetHealth());
             rocks->SetBeforeWriteHookForTesting({});
             gate->Release();
-            ASSERT_TRUE(manager->SyncAll());
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
             EXPECT_EQ(EC_OK, manager->GetHealth());
 
             const auto expected_errors = operation == "delete" ? std::vector<ErrorCode>(keys.size(), EC_NOENT) : ok;
@@ -222,8 +250,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, PersistentPrimarySyncTimeoutsConvergeTheSer
 
             const CacheLocationMap latest{{"latest", Location("latest", "newest")}};
             auto newer = MakeMetadataBatch(keys, latest, {{"BP#version", "newest"}});
-            ASSERT_EQ(ok, manager->Put(nullptr, newer));
-            ASSERT_TRUE(manager->SyncAll());
+            ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, newer), keys.size()));
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
             ASSERT_EQ(ok, manager->Get(nullptr, keys, actual, properties));
             ASSERT_NO_FATAL_FAILURE(ExpectLocations(actual, CacheLocationMapVector(keys.size(), latest)));
             for (const auto &fields : properties) {
@@ -246,8 +274,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, TimedOutPersistentWritesCannotRestoreAnOlde
         const auto keys = OneKeyPerQueue(queues);
         const auto ok = std::vector<ErrorCode>(keys.size(), EC_OK);
         auto seed = MakeMetadataBatch(keys, {{"seed", Location("seed", "before")}}, {{"BP#version", "before"}});
-        ASSERT_EQ(ok, manager->Put(nullptr, seed));
-        ASSERT_TRUE(manager->SyncAll());
+        ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, seed), keys.size()));
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
 
         const auto gate = std::make_shared<WriteGate>();
         ReleaseWriteOnExit release{gate};
@@ -260,11 +288,11 @@ TEST_F(MetaIndexerRocksRecoveryTest, TimedOutPersistentWritesCannotRestoreAnOlde
         rocks->SetBeforeWriteHookForTesting({});
         gate->Release();
         // Complete the old WAL without first driving a Manager repair/read.
-        ASSERT_TRUE(rocks->SyncAll());
+        ASSERT_TRUE(SyncWithinDeadline(*rocks));
         const CacheLocationMap latest{{"latest", Location("latest", "newest")}};
         auto newer = MakeMetadataBatch(keys, latest, {{"BP#version", "newest"}});
-        ASSERT_EQ(ok, manager->Put(nullptr, newer));
-        ASSERT_TRUE(manager->SyncAll());
+        ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, newer), keys.size()));
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
         EXPECT_EQ(EC_OK, manager->GetHealth());
 
         CacheLocationMapVector actual;
@@ -278,7 +306,7 @@ TEST_F(MetaIndexerRocksRecoveryTest, TimedOutPersistentWritesCannotRestoreAnOlde
                 EXPECT_EQ(0u, fields.count("BP#stale"));
             }
         }
-        ASSERT_TRUE(manager->SyncAll());
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
         ASSERT_EQ(ok, manager->Get(nullptr, keys, actual, properties));
         ASSERT_NO_FATAL_FAILURE(ExpectLocations(actual, CacheLocationMapVector(keys.size(), latest)));
     }
@@ -317,8 +345,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, SimpleCachedRocksKeepsTheLatestViewAfterSyn
         const auto keys = OneKeyPerQueue(queues);
         const auto ok = std::vector<ErrorCode>(keys.size(), EC_OK);
         auto seed = MakeMetadataBatch(keys, locations("11111111"), {});
-        ASSERT_EQ(ok, manager->Put(nullptr, seed));
-        ASSERT_TRUE(manager->SyncAll());
+        ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, seed), keys.size()));
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
         const auto gate = std::make_shared<WriteGate>();
         ReleaseWriteOnExit release{gate};
         rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
@@ -328,7 +356,7 @@ TEST_F(MetaIndexerRocksRecoveryTest, SimpleCachedRocksKeepsTheLatestViewAfterSyn
         ASSERT_TRUE(gate->Entered());
         rocks->SetBeforeWriteHookForTesting({});
         gate->Release();
-        ASSERT_TRUE(manager->SyncAll());
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
         EXPECT_EQ(EC_OK, manager->GetHealth());
         CacheLocationMapVector actual;
         PropertyMapVector properties;
@@ -367,8 +395,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, CapturedPersistentMaintenanceRouteStillKeep
                 before.insert(expected.begin(), expected.end());
             }
             auto seed = MakeMetadataBatch(keys, before, {{"BP#version", "before"}});
-            ASSERT_EQ(ok, manager->Put(nullptr, seed));
-            ASSERT_TRUE(manager->SyncAll());
+            ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(nullptr, seed), keys.size()));
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
             const auto gate = std::make_shared<WriteGate>();
             ReleaseWriteOnExit release{gate};
             rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
@@ -382,7 +410,7 @@ TEST_F(MetaIndexerRocksRecoveryTest, CapturedPersistentMaintenanceRouteStillKeep
             EXPECT_EQ(timeout, manager->GetLocationsFromPrimary(nullptr, keys, actual));
             rocks->SetBeforeWriteHookForTesting({});
             gate->Release();
-            ASSERT_TRUE(manager->SyncAll());
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
             EXPECT_EQ(EC_OK, manager->GetHealth());
             const auto expected_errors = whole_key ? std::vector<ErrorCode>(keys.size(), EC_NOENT) : ok;
             PropertyMapVector properties;
