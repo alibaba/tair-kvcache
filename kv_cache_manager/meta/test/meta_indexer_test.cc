@@ -313,6 +313,91 @@ TEST_F(MetaIndexerTest, TestIsRecoveringReflectsBackendState) {
     EXPECT_FALSE(meta_indexer_->IsRecovering());
 }
 
+TEST_F(MetaIndexerTest, UpdateCacheKeyMetaPreservesSnapshotsAndOnlyChangesLiveReplicas) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count": 100, "mutex_shard_num": 8,
+        "meta_storage_backend_config": {"storage_type": "local"},
+        "meta_cache_policy_config": {"capacity": 0}
+    })"));
+    CacheLocationMapVector maps(1);
+    const std::vector<CacheLocationStatus> statuses{CLS_SERVING, CLS_WRITING, CLS_DELETING, CLS_NEW, CLS_NOT_FOUND};
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        auto loc = std::make_shared<CacheLocation>(*MakeLocation(std::to_string(i), "uri_" + std::to_string(i)));
+        loc->set_status(statuses[i]);
+        loc->set_cache_key_meta("D");
+        loc->mutable_location_specs()[0].set_checksum("checksum");
+        maps[0].emplace(loc->id(), loc);
+    }
+    PropertyMapVector props(1);
+    props[0]["preserved"] = "value";
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {10}, maps, props).ec);
+    CacheLocationMapVector before;
+    ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), {10}, before).ec);
+    const auto key_count = meta_indexer_->GetKeyCount();
+    const std::string binary_meta("P\0", 2);
+    ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {10, 11, 10}, binary_meta).ec);
+    EXPECT_EQ(key_count, meta_indexer_->GetKeyCount());
+    CacheLocationMapVector after;
+    PropertyMapVector after_props;
+    ASSERT_EQ(EC_OK, meta_indexer_->Get(request_context_.get(), {10}, after, after_props).ec);
+    ASSERT_EQ(5u, after[0].size());
+    ASSERT_EQ(1u, after_props.size());
+    EXPECT_EQ("value", after_props[0].at("preserved"));
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        const auto &old_loc = before[0].at(std::to_string(i));
+        const auto &new_loc = after[0].at(std::to_string(i));
+        EXPECT_EQ("D", old_loc->cache_key_meta());
+        EXPECT_EQ(i < 2 ? binary_meta : "D", new_loc->cache_key_meta());
+        EXPECT_EQ(old_loc->status(), new_loc->status());
+        EXPECT_EQ(old_loc->create_time(), new_loc->create_time());
+        EXPECT_EQ(old_loc->location_specs()[0].uri(), new_loc->location_specs()[0].uri());
+        EXPECT_EQ("checksum", new_loc->location_specs()[0].checksum());
+    }
+    std::vector<bool> exists;
+    ASSERT_EQ(EC_OK, meta_indexer_->Exist(request_context_.get(), {11}, exists).ec);
+    EXPECT_FALSE(exists[0]);
+    EXPECT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {}, "P").ec);
+    EXPECT_EQ(EC_BADARGS, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {10}, std::string(257, 'x')).ec);
+    ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {10}, "").ec);
+    ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), {10}, after).ec);
+    EXPECT_TRUE(after[0].at("0")->cache_key_meta().empty());
+    EXPECT_EQ("D", after[0].at("2")->cache_key_meta());
+}
+
+TEST_F(MetaIndexerTest, UpdateCacheKeyMetaDrainsAcceptedAsyncWritesBeforeReadAndPersistsReplacement) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"},
+        "meta_cache_policy_config":{"capacity":0}
+    })"));
+    auto backend = std::make_unique<DeferredRecoveryRmwBackend>();
+    auto *queued = backend.get();
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    ASSERT_EQ(EC_OK, backend->Init("test", config));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto loc = std::make_shared<CacheLocation>(*MakeLocation("live", "new-uri"));
+    loc->set_status(CLS_WRITING);
+    loc->set_cache_key_meta("D");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->Upsert(nullptr, {42}, {{{"live", loc}}}, PropertyMapVector(1)));
+    auto &manager = *meta_indexer_->backend_manager_;
+    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+    manager.persistent_backend_ = std::move(backend);
+    manager.cache_backend_.reset();
+    // A failed barrier must not interpret a queued write as a cache miss.
+    const auto blocked = meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {42}, "P");
+    ASSERT_EQ(1u, blocked.error_codes.size());
+    EXPECT_EQ(EC_TIMEOUT, blocked.error_codes[0]);
+    queued->on_sync = [queued] { queued->Drain(); };
+    ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {42}, "P").ec);
+    // The next ordinary RMW need not issue its own barrier to see this value.
+    EXPECT_TRUE(queued->pending.empty());
+    CacheLocationMapVector persisted;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, {42}, persisted));
+    EXPECT_EQ("P", persisted[0].at("live")->cache_key_meta());
+    EXPECT_EQ("new-uri", persisted[0].at("live")->location_specs()[0].uri());
+    EXPECT_EQ(CLS_WRITING, persisted[0].at("live")->status());
+}
+
 TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
     const KeyVector keys = {11, 22, 33};
 
