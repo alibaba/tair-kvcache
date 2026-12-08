@@ -355,16 +355,3 @@ cc_test(
         "@yalantinglibs//:ylt",
     ],
 )
-
-cc_test(
-    name = "MetaForwarderTest",
-    srcs = ["meta_forwarder_test.cc"],
-    copts = ["-fno-access-control"],
-    deps = [
-        "//src/master/common:unittest",
-        "//src/master/protocol/protobuf:service_cc_grpc",
-        "//src/master/routing",
-        "//src/master/service:grpc_wrapper",
-        "//src/master/service/proxy:meta_forwarder",
-    ],
-)

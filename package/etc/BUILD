@@ -6,11 +6,9 @@ filegroup(
     name = "default_server_confs",
     srcs = [
         "default_logger_config.conf",
-        "default_proxy_config.conf",
         "default_server_config.conf",
         "default_startup_config.json",
         "home_admin_logger_config.conf",
-        "proxy_logger_config.conf",
     ],
     visibility = ["//visibility:public"],
 )

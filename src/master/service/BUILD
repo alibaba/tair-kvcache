@@ -15,37 +15,48 @@ config_setting(
     values = {"define": "CLIENT_ONLY_HEADER=true"},
 )
 
+label_flag(
+    name = "worker_factory_impl",
+    build_setting_default = "//open_source/src/master/service:worker_factory",
+)
+
 cc_library(
-    name = "service",
-    srcs = [
-        "command_line.cc",
-        "proxy_worker.cc",
-        "server.cc",
-        "server_config.cc",
-    ],
-    hdrs = [
-        "command_line.h",
-        "proxy_worker.h",
-        "worker.h",
-        "server.h",
-        "server_config.h",
-    ],
-    copts = [
-        "-std=c++20",
-        "-fcoroutines",
-    ],
+    name = "worker_api",
+    hdrs = ["worker.h", "worker_factory.h"],
+)
+
+cc_library(
+    name = "meta_request_handler",
+    hdrs = ["meta_request_handler.h"],
+    deps = [":grpc_wrapper", "//src/master/common:timestamp_util", "//src/master/protocol/protobuf:service_cc_proto"],
+)
+
+cc_library(
+    name = "server_config",
+    srcs = ["server_config.cc"],
+    hdrs = ["server_config.h"],
     deps = [
-        ":service_request_executor",
-        ":process_extension",
-        ":process_extension_impl",
-        "//src/master/service/proxy:meta_forwarder",
-        "//src/master/service/proxy:partition_reporter",
-        "//src/master/routing",
-        "//src/master/protocol/protobuf:proxy_control_grpc",
+        "//src/master/common",
+        "//src/master/manager:cache_garbage_collector",
+        "//src/master/metrics:metrics_reporter_factory",
+        "//src/master/metrics:prometheus_exporter",
+        "//src/master/service/util:report_event_body_budget",
+    ],
+)
+
+cc_library(
+    name = "server",
+    srcs = ["server.cc"],
+    hdrs = ["server.h"],
+    copts = ["-std=c++20", "-fcoroutines"],
+    deps = [
+        ":command_line_api",
+        ":server_config",
+        ":worker_api",
         "//src/master/common:build_version",
+        ":service_request_executor",
         ":grpc_wrapper",
         "//src/master/common",
-        "//src/master/common:crash_handler",
         "//src/master/common:loop_thread",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
@@ -70,6 +81,25 @@ cc_library(
         "//src/master/service/util:manager_message_proto_util",
         "//src/master/service/util:report_event_body_budget",
         "//src/master/service/util:service_call_guard",
+    ],
+)
+
+cc_library(
+    name = "command_line_api",
+    hdrs = ["command_line.h"],
+)
+
+cc_library(
+    name = "service",
+    srcs = ["command_line.cc"],
+    deps = [
+        ":command_line_api",
+        ":process_extension",
+        ":process_extension_impl",
+        ":server",
+        ":worker_factory_impl",
+        "//src/master/common:build_version",
+        "//src/master/common:crash_handler",
     ],
 )
 

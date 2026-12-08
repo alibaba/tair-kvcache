@@ -28,9 +28,9 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
 
 LeaderElector::~LeaderElector() { Stop(); }
 
-void LeaderElector::ConfigurePartitionElection(std::function<bool()> promote,
-                                               std::function<void(uint64_t, bool)> publish) {
-    partition_promote_ = std::move(promote);
+void LeaderElector::ConfigureFencedElection(std::function<bool()> promote,
+                                            std::function<void(uint64_t, bool)> publish) {
+    fenced_promote_ = std::move(promote);
     publish_epoch_ = std::move(publish);
 }
 
@@ -53,7 +53,7 @@ bool LeaderElector::Start() {
                   lease_timeout_us_ / 1000,
                   loop_interval_us_ / 1000);
 
-    if ((!become_leader_handler_ && !partition_promote_) || !no_longer_leader_handler_) {
+    if ((!become_leader_handler_ && !fenced_promote_) || !no_longer_leader_handler_) {
         KVCM_LOG_ERROR("you should set become_leader_handler and no_longer_leader_handler.");
         return false;
     }
@@ -193,7 +193,7 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         }
     }
 
-    if (partition_promote_) {
+    if (fenced_promote_) {
         if (!current_value.empty() && current_value != lock_value_)
             return;
         uint64_t granted_epoch = 0;
@@ -241,13 +241,12 @@ void LeaderElector::HoldLeader(int64_t current_time) {
         granted_epoch = granted_epoch_;
     }
 
-    ErrorCode ec = partition_promote_
-                       ? coordination_backend_->UpdateEpochLease(lock_key_,
-                                                                 lock_value_,
-                                                                 CoordinationBackend::LeaseAction::Renew,
-                                                                 lease_timeout_us_ / 1000,
-                                                                 granted_epoch)
-                       : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
+    ErrorCode ec = fenced_promote_ ? coordination_backend_->UpdateEpochLease(lock_key_,
+                                                                             lock_value_,
+                                                                             CoordinationBackend::LeaseAction::Renew,
+                                                                             lease_timeout_us_ / 1000,
+                                                                             granted_epoch)
+                                   : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
     std::unique_lock<std::mutex> lock(transition_mutex_);
     int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
@@ -411,14 +410,14 @@ bool LeaderElector::ReconcileState() {
     if (recover) {
         KVCM_LOG_INFO("begin recover, epoch=%lu", epoch);
         bool promoted = true;
-        if (partition_promote_) {
+        if (fenced_promote_) {
             try {
-                promoted = partition_promote_();
+                promoted = fenced_promote_();
             } catch (const std::exception &e) {
-                KVCM_LOG_ERROR("partition promotion failed: %s", e.what());
+                KVCM_LOG_ERROR("fenced promotion failed: %s", e.what());
                 promoted = false;
             } catch (...) {
-                KVCM_LOG_ERROR("unknown partition promotion failure");
+                KVCM_LOG_ERROR("unknown fenced promotion failure");
                 promoted = false;
             }
         } else {
@@ -437,8 +436,6 @@ bool LeaderElector::ReconcileState() {
         if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(TimestampUtil::GetCurrentTimeUs())) {
             TransitionToState(RoleState::LEADER);
             if (publish_epoch_) {
-                KVCM_LOG_INFO(
-                    "partition lease ready epoch=%lu at_us=%ld", granted_epoch_, TimestampUtil::GetCurrentTimeUs());
                 publish_epoch_(granted_epoch_, true);
             }
             KVCM_LOG_INFO("recovery callback completed, role=LEADER, epoch=%lu", epoch);
@@ -494,12 +491,10 @@ bool LeaderElector::AcceptLease(int64_t current_time,
         std::lock_guard guard(transition_mutex_);
         int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
         if (request_epoch == lock_epoch_ && CanCampaignLocked(now) &&
-            (!partition_promote_ || granted_epoch > granted_epoch_) && now <= expiration - loop_interval_us_) {
+            (!fenced_promote_ || granted_epoch > granted_epoch_) && now <= expiration - loop_interval_us_) {
             ++lock_epoch_;
             granted_epoch_ = granted_epoch;
             if (publish_epoch_) {
-                KVCM_LOG_INFO(
-                    "partition lease acquired epoch=%lu at_us=%ld", granted_epoch_, TimestampUtil::GetCurrentTimeUs());
                 publish_epoch_(granted_epoch_, false);
             }
             lock_acquired_.store(true);
@@ -540,8 +535,6 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
         // on the worker, so lease checks never wait for a slow lifecycle callback.
         InvokeHandler(leadership_lost_handler_);
         if (publish_epoch_) {
-            KVCM_LOG_INFO(
-                "partition lease revoked epoch=%lu at_us=%ld", granted_epoch_, TimestampUtil::GetCurrentTimeUs());
             publish_epoch_(0, false);
         }
         KVCM_LOG_INFO("leadership revoked, role=%s, epoch=%lu", RoleStateToString(role_state_.load()), lock_epoch_);
@@ -550,9 +543,9 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
 }
 
 void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
-    if (partition_promote_ && !granted_epoch)
+    if (fenced_promote_ && !granted_epoch)
         return;
-    ErrorCode ec = partition_promote_
+    ErrorCode ec = fenced_promote_
                        ? coordination_backend_->UpdateEpochLease(
                              lock_key_, lock_value_, CoordinationBackend::LeaseAction::Release, 0, granted_epoch)
                        : coordination_backend_->Unlock(lock_key_, lock_value_);

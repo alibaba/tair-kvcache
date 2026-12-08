@@ -11,10 +11,11 @@
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
+#include "src/master/common/logger.h"
 #include "src/master/service/process_extension.h"
-#include "src/master/service/proxy_worker.h"
-#include "src/master/service/server.h"
+#include "src/master/service/worker_factory.h"
 #include "src/master/service/server_config.h"
+
 namespace kv_cache_manager {
 
 // A termination signal may arrive on a business worker or a network thread.
@@ -116,6 +117,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
     args.ParseCmdLine(argc, const_cast<char **>(argv));
 
     ServerConfig config;
+    RegisterWorkerSettings(config);
     bool ret = config.Parse(args.GetConfigFile(), args.GetEnviron());
     if (!ret) {
         fprintf(stderr, "Parse config failed.\n");
@@ -134,18 +136,16 @@ int CommandLine::Run(int argc, const char *argv[]) {
     RegisterSignal();
 
     int result = -1;
-    const bool run_proxy = config.WorkerType() == "proxy";
+    bool start_extension = false;
     try {
-        if (run_proxy) {
-            server_ = std::make_shared<ProxyWorker>();
-        } else {
-            if (!extension_) {
+        server_ = CreateWorker(config);
+        start_extension = server_->UsesProcessExtension();
+        if (start_extension) {
+            if (!extension_)
                 extension_ = CreateProcessExtension();
-            }
-            if (extension_ && extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
-                server_ = std::make_shared<Server>();
-            } else {
+            if (!extension_ || !extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
                 fprintf(stderr, "Process extension start failed.\n");
+                server_.reset();
             }
         }
         if (server_) {
@@ -192,7 +192,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
         }
         server_.reset();
     }
-    if (!run_proxy && extension_) {
+    if (start_extension && extension_) {
         extension_->Stop();
     }
     extension_.reset();

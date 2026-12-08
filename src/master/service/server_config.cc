@@ -69,11 +69,7 @@ const std::vector<double> &ServerConfig::GetDefaultRevisitIntervalBuckets() {
 std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSettingsMap = {
     {"kvcm.service.worker_type", [](const std::string &value, ServerConfig *config) {
          config->worker_type_ = value;
-         return value == "kvcm" || value == "proxy";
-     }},
-    {"kvcm.proxy.discovery_uri", [](const std::string &value, ServerConfig *config) {
-         config->proxy_discovery_uri_ = value;
-         return !value.empty();
+         return value == "kvcm" || config->worker_ports_.count(value);
      }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
@@ -432,6 +428,12 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         fprintf(stderr, "Parse config from environ failed\n");
         return false;
     }
+    if (const auto ports = worker_ports_.find(worker_type_); ports != worker_ports_.end()) {
+        if (!service_rpc_port_configured_)
+            service_rpc_port_ = ports->second.first;
+        if (!service_http_port_configured_)
+            service_http_port_ = ports->second.second;
+    }
     return ResolveMetricsEnvTags();
 }
 
@@ -487,7 +489,8 @@ void ServerConfig::UpdateDefaultConfig() {
     worker_type_ = "kvcm";
     service_rpc_port_configured_ = false;
     service_http_port_configured_ = false;
-    proxy_discovery_uri_.clear();
+    for (auto &entry : worker_settings_)
+        entry.second.clear();
     advertised_host_.clear();
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
@@ -536,6 +539,34 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_event_report_action_batch_size_ = 256;
 }
 
+bool ServerConfig::ApplySetting(const std::string &key, const std::string &value, int line) {
+    auto setting = kSettingsMap.find(key);
+    if (setting != kSettingsMap.end()) {
+        try {
+            if (setting->second(value, this))
+                return true;
+        } catch (const std::exception &) {}
+    } else {
+        auto extra = worker_settings_.find(key);
+        if (extra == worker_settings_.end()) {
+            if (line)
+                fprintf(stderr, "Unknown config key at line %d: %s\n", line, key.c_str());
+            else
+                fprintf(stderr, "Unknown config key %s\n", key.c_str());
+            return true;
+        }
+        if (!value.empty()) {
+            extra->second = value;
+            return true;
+        }
+    }
+    if (line)
+        fprintf(stderr, "Parse value failed at line %d: %s = %s\n", line, key.c_str(), value.c_str());
+    else
+        fprintf(stderr, "Invalid value for config: %s = %s\n", key.c_str(), value.c_str());
+    return false;
+}
+
 bool ServerConfig::ParseFromFile(const std::string &config_file) {
     if (config_file.empty()) {
         fprintf(stdout, "Config file is empty, ignored.\n");
@@ -570,20 +601,8 @@ bool ServerConfig::ParseFromFile(const std::string &config_file) {
         std::string val = line.substr(eq_pos + 1);
         StringUtil::Trim(key);
         StringUtil::Trim(val);
-        auto setting_it = kSettingsMap.find(key);
-        if (setting_it == kSettingsMap.end()) {
-            fprintf(stderr, "Unknown config key at line %d: %s\n", line_no, key.c_str());
-            continue;
-        }
-        try {
-            if (!setting_it->second(val, this)) {
-                fprintf(stderr, "Parse value failed at line %d: %s = %s\n", line_no, key.c_str(), val.c_str());
-                success = false;
-            }
-        } catch (...) {
-            fprintf(stderr, "Invalid value for config: %s = %s\n", key.c_str(), val.c_str());
+        if (!ApplySetting(key, val, line_no))
             success = false;
-        }
     }
     return success;
 }
@@ -599,20 +618,8 @@ bool ServerConfig::ParseFromEnviron(const EnvironMap &environ) {
         std::string key = k, val = v;
         StringUtil::Trim(key);
         StringUtil::Trim(val);
-        auto setting_it = kSettingsMap.find(key);
-        if (setting_it == kSettingsMap.end()) {
-            fprintf(stderr, "Unknown config key %s\n", key.c_str());
-            continue;
-        }
-        try {
-            if (!setting_it->second(val, this)) {
-                fprintf(stderr, "Invalid value for config: %s = %s\n", key.c_str(), val.c_str());
-                success = false;
-            }
-        } catch (...) {
-            fprintf(stderr, "Invalid value for config: %s = %s\n", key.c_str(), val.c_str());
+        if (!ApplySetting(key, val))
             success = false;
-        }
     }
     return success;
 }
@@ -623,8 +630,7 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
     // 优先查带 `.` 的 key（如 kvcm.registry_storage.uri），查不到再尝试将 `.`
     // 替换为 `_` 后查（如 kvcm_registry_storage_uri），兼容 bash 等不支持
     // 变量名包含 `.` 的场景。
-    for (const auto &[key, _] : kSettingsMap) {
-        const bool keep_empty = key == "kvcm.proxy.discovery_uri";
+    auto collect = [&](const std::string &key, bool keep_empty) {
         const char *value = std::getenv(key.c_str());
         if (!value || (!*value && !keep_empty)) {
             std::string underscore_key = key;
@@ -636,7 +642,11 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
         if (value && (*value || keep_empty)) {
             environ[key] = value;
         }
-    }
+    };
+    for (const auto &entry : kSettingsMap)
+        collect(entry.first, false);
+    for (const auto &entry : worker_settings_)
+        collect(entry.first, true);
 }
 
 bool ServerConfig::Check() {
