@@ -9,13 +9,15 @@
 #include <stdio.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
 #include "src/master/common/logger.h"
 #include "src/master/service/process_extension.h"
-#include "src/master/service/worker_factory.h"
+#include "src/master/service/server.h"
 #include "src/master/service/server_config.h"
+#include "src/master/service/worker_factory.h"
 
 namespace kv_cache_manager {
 
@@ -139,24 +141,20 @@ int CommandLine::Run(int argc, const char *argv[]) {
     int result = -1;
     bool start_extension = false;
     try {
-        server_ = CreateWorker(config);
-        start_extension = server_->UsesProcessExtension();
-        if (start_extension) {
-            if (!extension_)
-                extension_ = CreateProcessExtension();
-            if (!extension_ || !extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
-                fprintf(stderr, "Process extension start failed.\n");
-                server_.reset();
-            }
-        }
-        if (server_) {
+        auto worker = CreateWorker(config);
+        start_extension = worker->UsesProcessExtension();
+        if (start_extension && !extension_)
+            extension_ = CreateProcessExtension();
+        if (start_extension && (!extension_ || !extension_->Start({args.GetConfigFile(), args.GetEnviron()}))) {
+            fprintf(stderr, "Process extension start failed.\n");
+        } else {
+            server_ = std::move(worker);
             if (!server_->Init(config)) {
                 fprintf(stderr, "Server init failed.\n");
             } else {
                 // Server::Init has built the metrics_registry; inject it into
                 // process-scoped extensions (metrics bridge) before Start.
-                // Proxy workers own no metrics registry: skip injection there.
-                if (!run_proxy && extension_) {
+                if (start_extension) {
                     if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
                         extension_->OnServerReady(server->GetMetricsRegistry());
                     }
@@ -182,7 +180,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
         // references and stop writing before the registry goes away. A throwing
         // hook must not skip the remaining teardown (server destruction,
         // extension Stop, logger destruction).
-        if (!run_proxy && extension_) {
+        if (start_extension) {
             try {
                 extension_->OnServerShutdown();
             } catch (const std::exception &e) {

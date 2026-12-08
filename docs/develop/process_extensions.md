@@ -24,7 +24,7 @@ guaranteed to be paired: `OnServerShutdown()` runs whenever a Server object
 was created, including when `Server::Init` fails and `OnServerReady()` was
 never called, so implementations must tolerate a never-acquired registry
 there (release nothing / stop writing unconditionally).
-Proxy workers (`kvcm.service.worker_type=proxy`) bypass process extensions:
+Workers that return `false` from `UsesProcessExtension()` bypass process extensions:
 `Start`, `OnServerReady`, `OnServerShutdown`, and `Stop` are all skipped.
 An extension supplied to the constructor is only destroyed during cleanup.
 
