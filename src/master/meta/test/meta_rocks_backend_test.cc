@@ -307,6 +307,9 @@ TEST_F(MetaRocksBackendTest, ExplicitSyncTimeoutDoesNotAbortPendingReadsOrPoison
     EXPECT_EQ((PropertyMapVector{{{"BP#value", "pending"}}}), result.second);
     EXPECT_TRUE(backend.SyncAll());
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Upsert(nullptr, {1}, {{}}, {{{"BP#value", "next"}}}));
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#value"}, properties));
+    EXPECT_EQ((PropertyMapVector{{{"BP#value", "next"}}}), properties);
     EXPECT_TRUE(backend.SyncAll());
 }
 
