@@ -172,8 +172,8 @@ ErrorCode DataStorageManager::DoCleanup() {
 }
 
 bool DataStorageManager::PublishMetricsIfCurrent(const std::string &name,
-                                                const std::shared_ptr<DataStorageBackend> &backend,
-                                                const std::function<void()> &publish) const {
+                                                 const std::shared_ptr<DataStorageBackend> &backend,
+                                                 const std::function<void()> &publish) const {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
     const auto it = storage_map_.find(name);
     if (!backend || it == storage_map_.end() || it->second != backend) {
@@ -395,16 +395,10 @@ AsyncCopySubmitResult DataStorageManager::CopyAsync(RequestContext *request_cont
     // local shared_ptr above only protects the submit call itself; without the
     // capture an unregister could destroy the coordinator while PACE is still
     // executing the operation.
-    auto completion_with_backend_lease =
-        [storage_backend, completion = std::move(completion)](AsyncCopyBatchResult result) mutable {
-            completion(std::move(result));
-        };
-    return storage_backend->CopyAsync(src_uris,
-                                      dst_uris,
-                                      operation_id,
-                                      trace_id,
-                                      options,
-                                      std::move(completion_with_backend_lease));
+    auto completion_with_backend_lease = [storage_backend, completion = std::move(completion)](
+                                             AsyncCopyBatchResult result) mutable { completion(std::move(result)); };
+    return storage_backend->CopyAsync(
+        src_uris, dst_uris, operation_id, trace_id, options, std::move(completion_with_backend_lease));
 }
 
 ErrorCode DataStorageManager::RequestCancelAsyncCopy(const std::string &unique_name, const std::string &operation_id) {
@@ -424,16 +418,25 @@ ErrorCode DataStorageManager::RequestCancelAsyncCopy(const std::string &unique_n
 }
 
 std::vector<bool> DataStorageManager::Exist(const std::string &unique_name,
-                                            const std::vector<DataStorageUri> &storage_uris,
-                                            bool fastpath) {
+                                            const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
-    auto iter = storage_map_.find(unique_name);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
     if (iter == storage_map_.end()) {
         KVCM_LOG_WARN("Storage name: %s not exist", unique_name.c_str());
         return {};
     }
-    auto storage_backend = iter->second;
-    return fastpath ? storage_backend->MightExist(storage_uris) : storage_backend->Exist(storage_uris);
+    return iter->second->Exist(storage_uris);
+}
+
+std::vector<bool> DataStorageManager::MightExist(const std::string &unique_name,
+                                                 const std::vector<std::string_view> &storage_uris) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        KVCM_LOG_WARN("Storage name: %s not exist", unique_name.c_str());
+        return {};
+    }
+    return iter->second->MightExist(storage_uris);
 }
 
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
@@ -468,7 +471,8 @@ void DataStorageManager::RecordWriteBytes(const std::string &unique_name, std::u
     auto iter = storage_map_.find(unique_name); // iter->second 指向 DataStorageBackend 对象
     if (iter == storage_map_.end() || iter->second == nullptr) {
         KVCM_LOG_WARN("RecordWriteBytes: storage [%s] not found, drop %llu bytes",
-                      unique_name.c_str(), static_cast<unsigned long long>(bytes));
+                      unique_name.c_str(),
+                      static_cast<unsigned long long>(bytes));
         return;
     }
     const auto collector = iter->second->GetMetricsCollector(); // 指向 DataStorageMetricsCollector 对象

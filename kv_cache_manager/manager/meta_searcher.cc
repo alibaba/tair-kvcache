@@ -303,47 +303,85 @@ void MergeLocationSpecsByName(std::vector<LocationSpec> &merged_specs,
     });
 }
 
-CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy, CacheLocationMap &valid_map) {
-    // Use the policy to select one winning location, which determines the
-    // target storage backend instance.
-    std::vector<std::string> unused_prune_ids;
-    CacheLocationConstPtr winner = policy->SelectForMatch(valid_map, nullptr, unused_prune_ids);
+bool CanReuseWinner(const CacheLocation &winner) {
+    const std::vector<LocationSpec> &specs = winner.location_specs();
+    if (winner.id().empty() || winner.status() != CacheLocationStatus::CLS_SERVING ||
+        winner.spec_size() != specs.size()) {
+        return false;
+    }
+    for (size_t i = 1; i < specs.size(); ++i) {
+        if (specs[i - 1].name() >= specs[i].name()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppendLocationSpecs(const CacheLocation &location, std::vector<const LocationSpec *> &specs) {
+    for (const LocationSpec &spec : location.location_specs()) {
+        specs.push_back(&spec);
+    }
+}
+
+CacheLocationConstPtr MergeSameStorageLocations(const CacheLocationMap &valid_map,
+                                                const CacheLocationConstPtr &winner,
+                                                const SelectLocationPolicy &policy) {
     if (!winner || winner->location_specs().empty()) {
-        return std::make_shared<CacheLocation>();
+        return nullptr;
     }
 
-    // Collect all specs from every valid location that belongs to the same
-    // storage backend as the winner, dedup by spec name.
-    std::map<std::string, LocationSpec> merged_specs;
-    for (const auto &[id, loc_ptr] : valid_map) {
-        if (!loc_ptr || !policy->IsSameDataStorage(*loc_ptr, *winner)) {
+    // Defer collecting the last match so a sole winner needs no spec vector.
+    const CacheLocation *pending_location = nullptr;
+    std::vector<const LocationSpec *> unique_specs;
+    for (CacheLocationMap::const_reference entry : valid_map) {
+        const CacheLocation *location = entry.second.get();
+        if (!location || !policy.IsSameDataStorage(*location, *winner)) {
             continue;
         }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            merged_specs.try_emplace(spec.name(), spec);
+        if (pending_location) {
+            AppendLocationSpecs(*pending_location, unique_specs);
         }
+        pending_location = location;
     }
-
-    if (merged_specs.empty()) {
-        return std::make_shared<CacheLocation>();
+    if (!pending_location) {
+        return nullptr;
     }
+    if (unique_specs.empty() && pending_location == winner.get() && CanReuseWinner(*winner)) {
+        return winner;
+    }
+    AppendLocationSpecs(*pending_location, unique_specs);
+    // Stable sort + unique keeps the first seen spec for each name in O(N log N).
+    std::stable_sort(unique_specs.begin(), unique_specs.end(), [](const LocationSpec *lhs, const LocationSpec *rhs) {
+        return lhs->name() < rhs->name();
+    });
+    unique_specs.erase(
+        std::unique(unique_specs.begin(),
+                    unique_specs.end(),
+                    [](const LocationSpec *lhs, const LocationSpec *rhs) { return lhs->name() == rhs->name(); }),
+        unique_specs.end());
 
-    // NOTE: this is an aggregated view merging
-    // specs from multiple locations, not a real stored entity. Downstream
-    // CacheLocationView / proto serialization never accesses id either.
-    std::string representative_id = winner->id() + "_merged";
+    std::vector<LocationSpec> specs;
+    specs.reserve(unique_specs.size());
+    for (const LocationSpec *spec : unique_specs) {
+        specs.push_back(*spec);
+    }
     auto result = std::make_shared<CacheLocation>();
-    result->set_id(std::move(representative_id));
+    result->set_id(winner->id() + "_merged");
     result->set_status(CacheLocationStatus::CLS_SERVING);
     result->set_type(winner->type());
-    std::vector<LocationSpec> specs;
-    specs.reserve(merged_specs.size());
-    for (auto &[name, spec] : merged_specs) {
-        specs.push_back(std::move(spec));
-    }
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));
     return result;
+}
+
+CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy, CacheLocationMap &valid_map) {
+    std::vector<std::string> unused_prune_ids;
+    const CacheLocationConstPtr winner = policy->SelectForMatch(valid_map, nullptr, unused_prune_ids);
+    CacheLocationConstPtr merged = MergeSameStorageLocations(valid_map, winner, *policy);
+    if (!merged) {
+        return std::make_shared<CacheLocation>();
+    }
+    return merged;
 }
 
 const LocationSpec *FindRequestedSpec(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -376,37 +414,11 @@ CacheLocationConstPtr SelectBackendLocation(const CacheLocationMap &vmap,
     }
 
     std::vector<std::string> unused_prune_ids;
-    auto winner = policy->SelectForMatch(filtered, nullptr, unused_prune_ids);
-    if (!winner || winner->id().empty() || winner->location_specs().empty()) {
+    const CacheLocationConstPtr winner = policy->SelectForMatch(filtered, nullptr, unused_prune_ids);
+    if (!winner || winner->id().empty()) {
         return nullptr;
     }
-
-    // Merge specs from same data storage (same logic as SelectAndMergeForMatch)
-    std::map<std::string, LocationSpec> merged_specs;
-    for (const auto &[id, loc] : filtered) {
-        if (!policy->IsSameDataStorage(*loc, *winner)) {
-            continue;
-        }
-        for (const auto &spec : loc->location_specs()) {
-            merged_specs.try_emplace(spec.name(), spec);
-        }
-    }
-    if (merged_specs.empty()) {
-        return nullptr;
-    }
-
-    auto merged = std::make_shared<CacheLocation>();
-    merged->set_id(winner->id() + "_merged");
-    merged->set_status(CacheLocationStatus::CLS_SERVING);
-    merged->set_type(winner->type());
-    std::vector<LocationSpec> specs;
-    specs.reserve(merged_specs.size());
-    for (auto &[name, spec] : merged_specs) {
-        specs.push_back(std::move(spec));
-    }
-    merged->set_spec_size(specs.size());
-    merged->set_location_specs(std::move(specs));
-    return merged;
+    return MergeSameStorageLocations(filtered, winner, *policy);
 }
 
 std::string ExtractPeerAddrFromLocation(const CacheLocation &loc, std::string_view requested_spec_name) {

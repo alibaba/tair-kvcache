@@ -1,9 +1,11 @@
 #pragma once
 
 #include <charconv>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace kv_cache_manager {
 
@@ -44,15 +46,9 @@ public:
     std::string GetParam(const std::string &key) const;
     template <typename T>
     void GetParamAs(const std::string &key, T &t) const {
-        const auto it = params_.find(key);
-        if (it == params_.end() || it->second.empty()) {
-            return;
-        }
-        const std::string &val = it->second;
-        T result;
-        auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), result);
-        if (ec == std::errc{} && ptr == val.data() + val.size()) {
-            t = result;
+        const std::map<std::string, std::string>::const_iterator it = params_.find(key);
+        if (it != params_.end()) {
+            ParseParamValue(it->second, t);
         }
     }
 
@@ -67,8 +63,31 @@ public:
     static StandardUri FromUri(const std::string &source);
     static std::string ToUri(const StandardUri &source);
 
+    // Host extraction requires a valid URI. The returned hostname borrows from uri.
+    static bool ExtractHostName(std::string_view uri, std::string_view &hostname);
+    // Matches GetHostPort() without a Valid() check: accepts an empty protocol and returns {"", 0} on parse failure.
+    static std::pair<std::string_view, int64_t> ExtractHostPortOrEmpty(std::string_view uri);
+
+    // Matches Parse followed by GetParamAs, including when the protocol is empty.
+    template <typename T>
+    static void ExtractParamAs(std::string_view uri, std::string_view key, T &out) {
+        ParseParamValue(ExtractParam(uri, key), out);
+    }
+
 private:
-    bool ParseParams(std::string_view Uri_params);
+    static std::string_view ExtractParam(std::string_view uri, std::string_view key);
+    template <typename T>
+    static void ParseParamValue(std::string_view value, T &out) {
+        if (value.empty()) {
+            return;
+        }
+        T result;
+        const char *end = value.data() + value.size();
+        const std::from_chars_result parsed = std::from_chars(value.data(), end, result);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) {
+            out = result;
+        }
+    }
 
 private:
     std::string protocol_;

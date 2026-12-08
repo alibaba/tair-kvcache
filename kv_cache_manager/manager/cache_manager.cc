@@ -96,22 +96,22 @@ namespace {
 MetaSearcher::MissingStorageLocations FindMissingStorageLocations(DataStorageManager &storage_manager,
                                                                   const std::vector<const CacheLocation *> &locations) {
     struct StorageBatch {
-        std::vector<DataStorageUri> uris;
+        std::vector<std::string_view> uris;
         std::vector<std::pair<const CacheLocation *, size_t>> location_ends;
     };
     std::unordered_map<std::string, StorageBatch> batches;
     for (const auto *location : locations) {
         StorageBatch *batch = nullptr;
         for (const auto &spec : location->location_specs()) {
-            DataStorageUri uri{spec.uri()};
-            if (!uri.Valid()) {
+            std::string_view host;
+            if (!StandardUri::ExtractHostName(spec.uri(), host)) {
                 continue;
             }
             // The first valid URI selects the backend, as in the single-location check.
             if (!batch) {
-                batch = &batches[uri.GetHostName()];
+                batch = &batches[std::string(host)];
             }
-            batch->uris.push_back(std::move(uri));
+            batch->uris.push_back(spec.uri());
         }
         if (batch) {
             batch->location_ends.emplace_back(location, batch->uris.size());
@@ -120,7 +120,7 @@ MetaSearcher::MissingStorageLocations FindMissingStorageLocations(DataStorageMan
 
     MetaSearcher::MissingStorageLocations missing;
     for (const auto &[name, batch] : batches) {
-        const auto result = storage_manager.Exist(name, batch.uris, true);
+        const auto result = storage_manager.MightExist(name, batch.uris);
         size_t begin = 0;
         for (const auto &[location, end] : batch.location_ends) {
             if (result.size() != batch.uris.size() ||
@@ -5538,18 +5538,25 @@ CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &
             return IsEventReportLocationReadable(loc, strict_query_visibility, committed_version);
         }
 
-        std::vector<DataStorageUri> storage_uris;
-        for (const auto &spec : loc.location_specs()) {
-            if (const DataStorageUri uri{spec.uri()}; uri.Valid()) {
-                storage_uris.emplace_back(uri);
+        std::vector<std::string_view> storage_uris;
+        storage_uris.reserve(loc.location_specs().size());
+        std::string_view storage_name;
+        for (const LocationSpec &spec : loc.location_specs()) {
+            std::string_view host;
+            if (!StandardUri::ExtractHostName(spec.uri(), host)) {
+                continue;
             }
+            if (storage_uris.empty()) {
+                storage_name = host;
+            }
+            storage_uris.push_back(spec.uri());
         }
         if (storage_uris.empty()) {
             return true;
         }
 
-        const std::string storage_unique_name = storage_uris.front().GetHostName();
-        const auto result = registry_manager_->data_storage_manager()->Exist(storage_unique_name, storage_uris, true);
+        const std::vector<bool> result =
+            registry_manager_->data_storage_manager()->MightExist(std::string(storage_name), storage_uris);
         return result.size() == storage_uris.size() &&
                std::all_of(result.cbegin(), result.cend(), [](bool value) { return value; });
     };

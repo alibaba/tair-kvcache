@@ -1,3 +1,6 @@
+#include <cstdint>
+#include <string_view>
+
 #include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/unittest.h"
 
@@ -403,6 +406,108 @@ TEST_F(StandardUriTest, TestQueryDelimitersDoNotChangeAuthorityOrPath) {
     EXPECT_EQ(raw_uri, uri.ToUriString());
     EXPECT_EQ("event_report://cache-host?callback=http://peer/path&owner=user@example.com&s_version=token",
               uri.ToUriStringWithExtraParam("s_version", "token"));
+}
+
+TEST_F(StandardUriTest, TestExtractHostMatchesParsedUri) {
+    struct Case {
+        std::string_view uri;
+        std::string_view hostname;
+        int64_t port; // -1 when host extraction fails.
+    };
+    const Case cases[] = {
+        {"", "", -1},
+        {"host?k=7", "", -1},
+        {"://h?k=7", "", -1},
+        {"file://", "", 0},
+        {"file:///?k=7", "", 0},
+        {"file://user@:0099/", "", 99},
+        {"file://@first@second:0007/path@ignored:bad", "first@second", 7},
+        {"file://host?callback=http://user@other:80/path", "host", 0},
+        {"file://host/path@ignored:bad?k=7", "host", 0},
+        {"file://host:0", "host", 0},
+        {"file://host:9223372036854775807", "host", 9223372036854775807},
+        {"file://host:9223372036854775808", "", -1},
+        {"file://host:", "", -1},
+        {"file://host:-0?k=7", "", -1},
+        {"file://host:-1", "", -1},
+        {"file://host:+1", "", -1},
+        {"file://host: 1", "", -1},
+        {"file://host:1x/path", "", -1},
+        {"file://host:1:2", "", -1},
+    };
+    for (const Case &test_case : cases) {
+        const std::string_view raw = test_case.uri;
+        SCOPED_TRACE(std::string(raw));
+        StandardUri parsed;
+        const bool parse_ok = parsed.Parse(raw);
+        const bool valid = test_case.port >= 0;
+        EXPECT_EQ(valid || raw == "://h?k=7", parse_ok);
+        EXPECT_EQ(valid, parsed.Valid());
+        std::string_view hostname;
+        ASSERT_EQ(valid, StandardUri::ExtractHostName(raw, hostname));
+        const std::pair<std::string_view, int64_t> host_port_pair = StandardUri::ExtractHostPortOrEmpty(raw);
+        EXPECT_EQ(parsed.GetHostName(), host_port_pair.first);
+        EXPECT_EQ(parsed.GetPort(), host_port_pair.second);
+        const std::string host_port =
+            host_port_pair.second > 0 ? std::string(host_port_pair.first) + ":" + std::to_string(host_port_pair.second)
+                                      : std::string(host_port_pair.first);
+        EXPECT_EQ(parsed.GetHostPort(), host_port);
+        if (valid) {
+            EXPECT_EQ(test_case.hostname, hostname);
+            EXPECT_EQ(test_case.port, host_port_pair.second);
+            EXPECT_EQ(parsed.GetHostName(), hostname);
+            EXPECT_EQ(hostname.data(), host_port_pair.first.data());
+            EXPECT_GE(hostname.data(), raw.data());
+            EXPECT_LE(hostname.data() + hostname.size(), raw.data() + raw.size());
+        }
+    }
+}
+
+TEST_F(StandardUriTest, TestExtractParamAsMatchesFinalParsedValue) {
+    struct Case {
+        const char *uri;
+        const char *key;
+        uint16_t expected;
+    };
+    const uint16_t initial = 123;
+    const Case cases[] = {
+        {"h?k=7", "k", initial},
+        {"://h?k=7", "k", 7},
+        {"p://u:p@h@other:7/p?url=http://peer@host:9/&k=08", "k", 8},
+        {"p://h:+1?k=7", "k", initial},
+        {"p://h/path&k=7", "k", initial},
+        {"p://h?", "k", initial},
+        {"p://h?other=7", "k", initial},
+        {"p://h?k=1&k=&k=65535&", "k", 65535},
+        {"p://h?k=2&k", "k", initial},
+        {"p://h?k=2&k=", "k", initial},
+        {"p://h?k=2&k=3=4", "k", initial},
+        {"p://h?k=2&k=65536", "k", initial},
+        {"p://h?k=2&k=7x", "k", initial},
+        {"p://h?k=2&k=-1", "k", initial},
+        {"p://h?k=2&k=+1", "k", initial},
+        {"p://h?k=2&k= 1", "k", initial},
+        {"p://h?&=7&", "", 7},
+        {"p://h?=7&&ignored=1", "", initial},
+    };
+    for (const Case &test_case : cases) {
+        SCOPED_TRACE(test_case.uri);
+        const StandardUri parsed(test_case.uri);
+        uint16_t expected = initial;
+        parsed.GetParamAs(test_case.key, expected);
+        EXPECT_EQ(test_case.expected, expected);
+        uint16_t result = initial;
+        StandardUri::ExtractParamAs(test_case.uri, test_case.key, result);
+        EXPECT_EQ(expected, result);
+    }
+    const std::string_view signed_uri = "p://h?k=-7";
+    const StandardUri parsed(signed_uri);
+    int64_t expected = 0;
+    parsed.GetParamAs("k", expected);
+    int64_t result = 0;
+    StandardUri::ExtractParamAs(signed_uri, "k", result);
+    EXPECT_EQ(-7, result);
+    EXPECT_EQ(expected, result);
 }
 
 TEST_F(StandardUriTest, TestInvalidPort) {
