@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
+#include <thread>
 #include <unistd.h>
 
 #include "src/master/common/build_version.h"
