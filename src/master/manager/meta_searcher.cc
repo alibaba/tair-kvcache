@@ -855,20 +855,64 @@ int64_t ComputePrefixMatchBlocks(const std::vector<std::set<std::string>> &specs
     return prefix_len;
 }
 
+using PhysicalSpecGroups = std::vector<const LocationSpecGroup *>;
+
+struct LogicalSpecGroup {
+    PhysicalSpecGroups primary; // Bare group, or one independently registered shard.
+    PhysicalSpecGroups shards;  // Equivalent layout when all registered shards are available.
+
+    bool HasAlternatives() const { return !shards.empty(); }
+
+    template <typename Visit>
+    void ForEachSpecName(Visit visit) const {
+        for (const auto *layout : {&primary, &shards}) {
+            for (const auto *physical : *layout) {
+                for (const auto &name : physical->spec_names()) {
+                    visit(name);
+                }
+            }
+        }
+    }
+};
+
+using SpecRequirements = std::vector<LogicalSpecGroup>;
+
+std::string SpecGroupBase(const std::string &name) {
+    const auto suffix = name.rfind("_N");
+    if (suffix == std::string::npos || suffix + 2 == name.size() ||
+        name.find_first_not_of("0123456789", suffix + 2) != std::string::npos) {
+        return name;
+    }
+    return name.substr(0, suffix);
+}
+
 ErrorCode ClassifySpecGroups(RequestContext *request_context,
                              const std::vector<LocationSpecGroup> &location_spec_groups,
                              char state_category,
-                             std::vector<const LocationSpecGroup *> &full_groups,
-                             std::vector<const LocationSpecGroup *> &state_groups) {
+                             SpecRequirements &full_groups,
+                             SpecRequirements &state_groups) {
     full_groups.clear();
     state_groups.clear();
+    std::set<std::string> registered;
+    for (const auto &group : location_spec_groups) {
+        registered.insert(group.name());
+    }
+    std::map<std::string, size_t> indices;
     for (const auto &group : location_spec_groups) {
         const auto &group_name = group.name();
         const char category = group_name.empty() ? '?' : group_name.front();
-        if (category == 'F') {
-            full_groups.push_back(&group);
-        } else if (category == state_category) {
-            state_groups.push_back(&group);
+        if (category == 'F' || category == state_category) {
+            auto &requirements = category == 'F' ? full_groups : state_groups;
+            const auto base = SpecGroupBase(group_name);
+            // Shard-only registrations keep their existing per-shard peer selection.
+            const bool shard = base != group_name && registered.count(base);
+            const auto [it, inserted] = indices.emplace(shard ? base : group_name, requirements.size());
+            if (inserted) {
+                requirements.emplace_back();
+            }
+            auto &logical = requirements[it->second];
+            auto &layout = shard ? logical.shards : logical.primary;
+            layout.push_back(&group);
         } else if (state_category == 'L') {
             // Mamba evaluates only F/L groups. Other categories do not
             // constrain its prefix or checkpoint, even when registered.
@@ -891,16 +935,21 @@ ErrorCode ClassifySpecGroups(RequestContext *request_context,
     return EC_OK;
 }
 
-bool HasAllLocationSpecGroups(const std::set<std::string> &spec_names,
-                              const std::vector<const LocationSpecGroup *> &groups) {
-    for (const auto *group : groups) {
-        for (const auto &spec_name : group->spec_names()) {
-            if (spec_names.find(spec_name) == spec_names.end()) {
-                return false;
-            }
-        }
-    }
-    return true;
+template <typename Contains>
+bool MeetsRequirement(const LogicalSpecGroup &group, Contains contains) {
+    const auto complete = [&](const PhysicalSpecGroups &layout) {
+        return std::all_of(layout.begin(), layout.end(), [&](const auto *physical) {
+            const auto &names = physical->spec_names();
+            return std::all_of(names.begin(), names.end(), contains);
+        });
+    };
+    return complete(group.primary) || (group.HasAlternatives() && complete(group.shards));
+}
+
+bool HasAllLocationSpecGroups(const std::set<std::string> &spec_names, const SpecRequirements &groups) {
+    return std::all_of(groups.begin(), groups.end(), [&](const auto &requirement) {
+        return MeetsRequirement(requirement, [&](const auto &name) { return spec_names.count(name); });
+    });
 }
 
 // Mamba requires one complete state at the resume point; SWA requires a
@@ -923,8 +972,8 @@ int64_t FindLastCompleteWindow(size_t prefix_len, size_t window_blocks, HasState
 
 int64_t ComputeGroupedPrefixMatchBlocks(const std::vector<std::set<std::string>> &specs_by_key,
                                         bool use_eagle_pop,
-                                        const std::vector<const LocationSpecGroup *> &full_groups,
-                                        const std::vector<const LocationSpecGroup *> &state_groups,
+                                        const SpecRequirements &full_groups,
+                                        const SpecRequirements &state_groups,
                                         size_t window_blocks) {
     size_t full_prefix_len = 0;
     for (; full_prefix_len < specs_by_key.size(); ++full_prefix_len) {
@@ -987,13 +1036,13 @@ SpecsByKey BuildBaseSpecs(const LocationsPerKey &locations,
                           size_t key_count,
                           const CheckLocDataExistFunc &check_location,
                           const MetaSearcher::HostCacheQueryCallbacks *callbacks,
-                          const std::vector<const LocationSpecGroup *> &full_groups,
-                          const std::vector<const LocationSpecGroup *> &state_groups,
+                          const SpecRequirements &full_groups,
+                          const SpecRequirements &state_groups,
                           SelectLocationPolicy *policy) {
     std::set<std::string> requested_specs;
-    for (const auto &groups : {full_groups, state_groups}) {
-        for (const auto *group : groups) {
-            requested_specs.insert(group->spec_names().begin(), group->spec_names().end());
+    for (const auto *groups : {&full_groups, &state_groups}) {
+        for (const auto &group : *groups) {
+            group.ForEachSpecName([&](const auto &name) { requested_specs.insert(name); });
         }
     }
     if (requested_specs.empty()) {
@@ -1033,19 +1082,30 @@ SpecsByKey BuildBaseSpecs(const LocationsPerKey &locations,
     return base_specs;
 }
 
+void InsertGroupSpecsFromPeer(const LogicalSpecGroup &group,
+                              const std::set<std::string> &peer_specs,
+                              std::set<std::string> &combined) {
+    group.ForEachSpecName([&](const auto &name) {
+        if (peer_specs.count(name)) {
+            combined.insert(name);
+        }
+    });
+}
+
 // Keep the block/spec mapping explicit, just as requested_spec_names does in
 // GetCacheLocationsByBackend. Full groups each use one PREFIX selection;
 // all missing Linear/SWA spec positions share one COVERAGE selection.
 void AddPeerSpecs(const std::string &host,
                   const std::vector<HostCacheProjection> &projection,
                   const std::set<std::string> &local_peers,
-                  const std::vector<const LocationSpecGroup *> &groups,
+                  const SpecRequirements &groups,
                   size_t block_count,
                   LocationSelectStrategy strategy,
                   SpecsByKey &combined) {
     struct QueryPosition {
         size_t block;
         std::string_view spec;
+        const LogicalSpecGroup *requirement = nullptr;
     };
     std::vector<QueryPosition> positions;
     std::vector<bool> base_hits;
@@ -1067,14 +1127,34 @@ void AddPeerSpecs(const std::string &host,
             }
         }
     };
-    for (const auto *group : groups) {
+    if (groups.empty()) { // Ordinary prefix queries accept any spec for the block.
         for (size_t block = 0; block < block_count; ++block) {
-            if (!group) {
-                add_position(block, {});
+            add_position(block, {});
+        }
+    }
+    for (const auto &group : groups) {
+        for (size_t block = 0; block < block_count; ++block) {
+            if (!group.HasAlternatives()) {
+                for (const auto *physical : group.primary) {
+                    for (const auto &name : physical->spec_names()) {
+                        add_position(block, name);
+                    }
+                }
                 continue;
             }
-            for (const auto &name : group->spec_names()) {
-                add_position(block, name);
+            const auto &base = combined[block];
+            if (MeetsRequirement(group, [&](const auto &name) { return base.count(name); })) {
+                continue;
+            }
+            // Count a missing logical position once, regardless of representation.
+            const size_t index = positions.size();
+            positions.push_back({block, {}, &group});
+            base_hits.push_back(false);
+            for (const auto &[peer, specs] : projection[block].peers) {
+                if (!local_peers.count(peer) &&
+                    MeetsRequirement(group, [&](const auto &name) { return base.count(name) || specs.count(name); })) {
+                    candidates[index].push_back(peer);
+                }
             }
         }
     }
@@ -1085,17 +1165,108 @@ void AddPeerSpecs(const std::string &host,
         const auto &position = positions[index];
         if (position.spec.empty()) {
             const auto &specs = projection[position.block].peers.at(selection.peer_addr);
-            combined[position.block].insert(specs.begin(), specs.end());
+            if (position.requirement) {
+                InsertGroupSpecsFromPeer(*position.requirement, specs, combined[position.block]);
+            } else {
+                combined[position.block].insert(specs.begin(), specs.end());
+            }
         } else {
             combined[position.block].emplace(position.spec);
         }
     }
 }
 
+bool CanCompletePhysicalGroup(const LocationSpecGroup &physical,
+                              const std::set<std::string> &base,
+                              const HostCacheProjection &projection,
+                              const std::set<std::string> &local_peers) {
+    const auto &names = physical.spec_names();
+    if (std::all_of(names.begin(), names.end(), [&](const auto &name) { return base.count(name); })) {
+        return true;
+    }
+    for (const auto &[peer, specs] : projection.peers) {
+        if (!local_peers.count(peer) && std::all_of(names.begin(), names.end(), [&](const auto &name) {
+                return base.count(name) || specs.count(name);
+            })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SelectPrefixPeerForPhysicalGroup(const LocationSpecGroup &physical,
+                                      const std::vector<size_t> &blocks,
+                                      const std::vector<HostCacheProjection> &projection,
+                                      const std::set<std::string> &local_peers,
+                                      SpecsByKey &combined) {
+    std::vector<std::pair<size_t, std::string_view>> positions;
+    std::vector<bool> base_hits;
+    std::unordered_map<size_t, std::vector<std::string>> candidates;
+    for (size_t block : blocks) {
+        for (const auto &name : physical.spec_names()) {
+            const size_t index = positions.size();
+            positions.emplace_back(block, name);
+            base_hits.push_back(combined[block].count(name));
+            for (const auto &[peer, specs] : projection[block].peers) {
+                if (!local_peers.count(peer) && specs.count(name)) {
+                    candidates[index].push_back(peer);
+                }
+            }
+        }
+    }
+    for (size_t index : SelectV6DByCombinedPrefix(base_hits, candidates).covered_indices) {
+        const auto &[block, name] = positions[index];
+        combined[block].emplace(name);
+    }
+}
+
+// Each physical group uses one PREFIX peer for all its missing specs.
+void AddFullPeerAlternatives(const std::vector<HostCacheProjection> &projection,
+                             const std::set<std::string> &local_peers,
+                             const LogicalSpecGroup &group,
+                             SpecsByKey &combined) {
+    const auto complete = [&](size_t block) {
+        return MeetsRequirement(group, [&](const auto &name) { return combined[block].count(name); });
+    };
+    const auto reachable = [&](const PhysicalSpecGroups &layout, size_t block) {
+        return std::all_of(layout.begin(), layout.end(), [&](const auto *physical) {
+            return CanCompletePhysicalGroup(*physical, combined[block], projection[block], local_peers);
+        });
+    };
+
+    // Stop at the first unreachable block, collecting shard requests along the way.
+    std::vector<size_t> shard_blocks;
+    size_t prefix_limit = 0;
+    for (; prefix_limit < combined.size(); ++prefix_limit) {
+        if (complete(prefix_limit)) {
+            continue;
+        }
+        if (reachable(group.shards, prefix_limit)) {
+            shard_blocks.push_back(prefix_limit);
+        } else if (!reachable(group.primary, prefix_limit)) {
+            break;
+        }
+    }
+    for (const auto *physical : group.shards) {
+        SelectPrefixPeerForPhysicalGroup(*physical, shard_blocks, projection, local_peers, combined);
+    }
+
+    // Try the primary layout only for blocks still incomplete after shard selection.
+    std::vector<size_t> primary_blocks;
+    for (size_t block = 0; block < prefix_limit; ++block) {
+        if (!complete(block) && reachable(group.primary, block)) {
+            primary_blocks.push_back(block);
+        }
+    }
+    for (const auto *physical : group.primary) {
+        SelectPrefixPeerForPhysicalGroup(*physical, primary_blocks, projection, local_peers, combined);
+    }
+}
+
 int64_t ComputeHostMatch(const SpecsByKey &specs,
                          bool use_eagle_pop,
-                         const std::vector<const LocationSpecGroup *> &full_groups,
-                         const std::vector<const LocationSpecGroup *> &state_groups,
+                         const SpecRequirements &full_groups,
+                         const SpecRequirements &state_groups,
                          size_t window_blocks) {
     return full_groups.empty()
                ? ComputePrefixMatchBlocks(specs, use_eagle_pop)
@@ -1107,8 +1278,8 @@ int64_t ComputeRemoteHostMatch(const std::string &host,
                                const SpecsByKey &base_specs,
                                bool enable_p2p,
                                bool use_eagle_pop,
-                               const std::vector<const LocationSpecGroup *> &full_groups,
-                               const std::vector<const LocationSpecGroup *> &state_groups,
+                               const SpecRequirements &full_groups,
+                               const SpecRequirements &state_groups,
                                size_t window_blocks) {
     auto combined = CollectHostSpecs(host, projection);
     std::set<std::string> local_peers;
@@ -1121,15 +1292,14 @@ int64_t ComputeRemoteHostMatch(const std::string &host,
     }
     if (enable_p2p) {
         if (full_groups.empty()) {
-            AddPeerSpecs(host,
-                         projection,
-                         local_peers,
-                         {nullptr},
-                         combined.size(),
-                         LocationSelectStrategy::LSS_V6D_PREFIX,
-                         combined);
+            AddPeerSpecs(
+                host, projection, local_peers, {}, combined.size(), LocationSelectStrategy::LSS_V6D_PREFIX, combined);
         } else {
-            for (const auto *group : full_groups) {
+            for (const auto &group : full_groups) {
+                if (group.HasAlternatives()) {
+                    AddFullPeerAlternatives(projection, local_peers, group, combined);
+                    continue;
+                }
                 AddPeerSpecs(host,
                              projection,
                              local_peers,
@@ -1163,8 +1333,8 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
                                       const MetaSearcher::KeyVector &keys,
                                       bool use_eagle_pop,
                                       const std::vector<std::string> &medium_filter,
-                                      const std::vector<const LocationSpecGroup *> &full_groups,
-                                      const std::vector<const LocationSpecGroup *> &state_groups,
+                                      const SpecRequirements &full_groups,
+                                      const SpecRequirements &state_groups,
                                       std::vector<MetaSearcher::HostCacheMatch> &out_matches,
                                       const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                       size_t top_k_host_count,
@@ -1447,14 +1617,37 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
     return EC_OK;
 }
 
+using Mask = std::vector<std::uint64_t>;
+
+struct RequiredSpecMasks {
+    Mask mandatory;
+    std::vector<std::pair<Mask, Mask>> alternatives; // One (primary, shards) pair per logical group.
+};
+
+bool MatchesSpecMasks(const RequiredSpecMasks &required, const Mask &seen, size_t offset) {
+    const auto covers = [&](const Mask &mask) {
+        for (size_t word = 0; word < mask.size(); ++word) {
+            if ((seen[offset + word] & mask[word]) != mask[word]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return covers(required.mandatory) &&
+           std::all_of(required.alternatives.begin(), required.alternatives.end(), [&](const auto &layouts) {
+               const auto &[primary, shards] = layouts;
+               return covers(primary) || covers(shards);
+           });
+}
+
 ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                                                const CheckLocDataExistFunc &check_loc_data_exist,
                                                RequestContext *request_context,
                                                const MetaSearcher::KeyVector &keys,
                                                bool use_eagle_pop,
                                                const std::vector<std::string> &medium_filter,
-                                               const std::vector<const LocationSpecGroup *> &full_groups,
-                                               const std::vector<const LocationSpecGroup *> &state_groups,
+                                               const SpecRequirements &full_groups,
+                                               const SpecRequirements &state_groups,
                                                std::vector<MetaSearcher::HostCacheMatch> &out_matches,
                                                const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                                size_t window_blocks) {
@@ -1462,10 +1655,9 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
     const MediumViewSet medium_set = BuildMediumViewSet(medium_filter);
 
     std::vector<std::string> required_spec_names;
-    auto append_required_names = [&required_spec_names](const std::vector<const LocationSpecGroup *> &groups) {
-        for (const auto *group : groups) {
-            required_spec_names.insert(
-                required_spec_names.end(), group->spec_names().begin(), group->spec_names().end());
+    auto append_required_names = [&required_spec_names](const SpecRequirements &groups) {
+        for (const auto &group : groups) {
+            group.ForEachSpecName([&](const auto &name) { required_spec_names.push_back(name); });
         }
     };
     append_required_names(full_groups);
@@ -1474,21 +1666,31 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
     required_spec_names.erase(std::unique(required_spec_names.begin(), required_spec_names.end()),
                               required_spec_names.end());
     const size_t spec_word_count = WordCountForBits(required_spec_names.size());
-    std::vector<std::uint64_t> full_required(spec_word_count, 0);
-    std::vector<std::uint64_t> state_required(spec_word_count, 0);
-    auto build_required_mask = [&required_spec_names](const std::vector<const LocationSpecGroup *> &groups,
-                                                      std::vector<std::uint64_t> &mask) {
-        for (const auto *group : groups) {
-            for (const auto &spec_name : group->spec_names()) {
-                const auto it = std::lower_bound(required_spec_names.begin(), required_spec_names.end(), spec_name);
-                assert(it != required_spec_names.end() && *it == spec_name);
+    const auto add_layout = [&](const PhysicalSpecGroups &layout, Mask &mask) {
+        for (const auto *physical : layout) {
+            for (const auto &name : physical->spec_names()) {
+                const auto it = std::lower_bound(required_spec_names.begin(), required_spec_names.end(), name);
+                assert(it != required_spec_names.end() && *it == name);
                 const size_t index = static_cast<size_t>(it - required_spec_names.begin());
                 mask[index / 64] |= std::uint64_t{1} << (index % 64);
             }
         }
     };
-    build_required_mask(full_groups, full_required);
-    build_required_mask(state_groups, state_required);
+    const auto build_masks = [&](const SpecRequirements &groups) {
+        RequiredSpecMasks masks{Mask(spec_word_count), {}};
+        for (const auto &group : groups) {
+            if (!group.HasAlternatives()) {
+                add_layout(group.primary, masks.mandatory);
+                continue;
+            }
+            auto &[primary, shards] = masks.alternatives.emplace_back(Mask(spec_word_count), Mask(spec_word_count));
+            add_layout(group.primary, primary);
+            add_layout(group.shards, shards);
+        }
+        return masks;
+    };
+    const auto full_required = build_masks(full_groups);
+    const auto state_required = build_masks(state_groups);
 
     std::vector<std::string> candidate_hosts;
     std::unique_ptr<std::atomic<std::size_t>[]> full_prefix_stops;
@@ -1584,14 +1786,9 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                 });
 
             for (size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
-                bool has_full = host_present[host_index] != 0;
-                bool has_state = has_full;
-                for (size_t word = 0; word < spec_word_count && (has_full || has_state); ++word) {
-                    const auto seen = seen_words[host_index * spec_word_count + word];
-                    has_full = has_full && (seen & full_required[word]) == full_required[word];
-                    has_state = has_state && (seen & state_required[word]) == state_required[word];
-                }
-                if (has_state) {
+                const size_t offset = host_index * spec_word_count;
+                const bool has_full = host_present[host_index] && MatchesSpecMasks(full_required, seen_words, offset);
+                if (host_present[host_index] && MatchesSpecMasks(state_required, seen_words, offset)) {
                     state_present_words[host_index * state_key_word_count + key_index / 64] |= std::uint64_t{1}
                                                                                                << (key_index % 64);
                 }
@@ -2281,8 +2478,8 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
         return EC_OK;
     }
 
-    std::vector<const LocationSpecGroup *> full_groups;
-    std::vector<const LocationSpecGroup *> state_groups;
+    SpecRequirements full_groups;
+    SpecRequirements state_groups;
     auto ec = ClassifySpecGroups(request_context, location_spec_groups, state_category, full_groups, state_groups);
     if (ec != EC_OK) {
         return ec;

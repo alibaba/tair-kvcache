@@ -11890,6 +11890,21 @@ TEST_F(HostCacheStateWithoutP2PTest, PrefixMatchUsesTairWithoutP2P) {
     Verify(CacheManager::QueryType::QT_PREFIX_MATCH);
 }
 
+TEST_F(HostCacheStateWithoutP2PTest, MambaPrefixAcrossFullLayouts) {
+    const auto query_type = CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA;
+    Prepare(query_type,
+            {{"F0", 1024}, {"F0_N0", 512}, {"F0_N1", 512}, {"L0", 512}},
+            {{"F0", {"F0"}}, {"F0_N0", {"F0_N0"}}, {"F0_N1", {"F0_N1"}}, {"L0", {"L0"}}});
+    Report(101, {"F0"});
+    Report(102, {"F0_N0", "F0_N1", "L0"});
+    Report(103, {"F0_N0", "L0"});
+    auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(), instance_id_, query_type,
+                                                           {101, 102, 103});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ(2, matches.front().local);
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, MambaPrefixMatchUsesTairWithoutP2P) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA,
             {LocationSpecInfo("full", 512), LocationSpecInfo("linear0", 512), LocationSpecInfo("linear1", 512)},

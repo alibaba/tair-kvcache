@@ -6914,6 +6914,84 @@ TEST_F(HostCacheRemoteTest, MambaFullAndLinearSpecsCombineWithoutInventingComple
     EXPECT_EQ(std::make_pair(1L, 5L), Query(1, true, groups, true).at("worker:80"));
 }
 
+TEST_F(HostCacheRemoteTest, SwaWindowMixesCompleteRepresentationsAcrossBlocks) {
+    std::vector<LocationSpecGroup> groups;
+    for (const auto *name : {"F0", "F0_N0", "F0_N1", "W0", "W0_N0", "W0_N1"}) {
+        groups.emplace_back(name, std::vector<std::string>{name});
+    }
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+    Add(0, local, "worker:80", {"F0", "W0_N0", "W0_N1"});
+    Add(1, local, "worker:80", {"F0_N0", "F0_N1", "W0"});
+    Add(2, local, "worker:80", {"F0", "W0_N1"});
+    Store();
+    for (size_t count : {0u, 1u}) {
+        const auto result = Query(count, {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL}, groups, false, 2);
+        EXPECT_EQ(std::make_pair(2L, 2L), result.at("worker:80"));
+    }
+}
+
+TEST_F(HostCacheRemoteTest, FullLayoutRequiresOnePeerPerPhysicalGroup) {
+    const std::vector<LocationSpecGroup> groups = {
+        {"F0", {"a", "b"}}, {"F0_N0", {"x", "y"}}, {"F0_N1", {"z"}}, {"L0", {"state"}}};
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+    const auto peer = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    for (size_t i = 0; i < 4; ++i) {
+        Add(i, local, "worker:80", {"state"});
+    }
+    Add(0, peer, "first:80", {"x", "y"});
+    Add(0, peer, "second:80", {"z"});
+    Add(1, peer, "first:80", {"a", "b"});
+    Add(2, peer, "first:80", {"a", "x", "z"});
+    Add(2, peer, "second:80", {"b", "y"});
+    Add(3, peer, "first:80", {"a", "b"});
+    Store();
+    EXPECT_EQ(std::make_pair(0L, 2L), Query(20, true, groups).at("worker:80"));
+}
+
+TEST_F(HostCacheRemoteTest, FullShardsUseIndependentPrefixPeers) {
+    std::vector<LocationSpecGroup> groups;
+    for (const auto *name : {"F0", "F0_N0", "F0_N1", "L0", "L0_N0", "L0_N1"}) {
+        groups.emplace_back(name, std::vector<std::string>{name});
+    }
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+    const auto peer = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    for (size_t i = 0; i < 4; ++i) {
+        Add(i, local, "worker:80", {"L0"});
+    }
+    Add(0, peer, "decode:80", {"F0"});
+    Add(1, peer, "node0:80", {"F0_N0"});
+    Add(1, peer, "node1:80", {"F0_N1"});
+    Add(2, peer, "node0:80", {"F0_N0"});
+    Add(2, peer, "node1:80", {"F0_N1"});
+    Add(3, peer, "other_node0:80", {"F0_N0"});
+    Add(3, peer, "node1:80", {"F0_N1"});
+    Store();
+    // The last shard would require switching peers for the same physical spec.
+    EXPECT_EQ(std::make_pair(0L, 3L), Query(20, true, groups).at("worker:80"));
+}
+
+TEST_F(HostCacheRemoteTest, MixedRepresentationsAndPeerCoverage) {
+    std::vector<LocationSpecGroup> groups;
+    for (const auto *name : {"F0_N1", "F0", "F0_N0", "L0", "L0_N0", "L0_N1"}) {
+        groups.emplace_back(name, std::vector<std::string>{name});
+    }
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5;
+    const auto peer = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    Add(0, local, "worker:80", {"F0", "L0"});
+    Add(1, local, "worker:80", {"F0_N0", "F0_N1", "L0_N0", "L0_N1"});
+    Add(2, local, "worker:80", {"F0_N0", "F0_N1", "L0"});
+    Add(3, local, "worker:80", {"F0", "L0_N0"});
+    Add(4, local, "worker:80", {"F0"});
+    Add(4, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90", {"L0"});
+    Add(5, local, "worker:80", {"F0_N0", "L0_N0"});
+    Add(5, peer, "z_wanted:80", {"F0_N1", "L0_N1"});
+    Add(4, peer, "a_redundant:80", {"L0_N0", "L0_N1"});
+    Store();
+    EXPECT_EQ(std::make_pair(3L, 3L), Query(0, false, groups).at("worker:80"));
+    EXPECT_EQ(std::make_pair(3L, 5L), Query(1, false, groups).at("worker:80"));
+    EXPECT_EQ(std::make_pair(3L, 6L), Query(1, true, groups).at("worker:80"));
+}
+
 TEST_F(HostCacheRemoteTest, NonServingBaseLocationsCannotExtendPrefix) {
     Add(0, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker:80");
     Add(1, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "writing:90", {"tp0"}, CLS_WRITING);

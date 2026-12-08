@@ -42,6 +42,8 @@ For `QT_PREFIX_MATCH_WITH_MAMBA`, register both F and L location spec groups (cl
 
 For `QT_PREFIX_MATCH_WITH_SWA`, register F/W location spec groups and a positive `model_deployment.sliding_window_tokens` (token count). `GetHostCacheState` rounds the window up to blocks using the instance `block_size`. It returns the longest Full prefix whose trailing SWA window is complete; near the prompt start, the available shorter history is sufficient. This query type applies to `GetHostCacheState`.
 
+Both grouped query types recognize a final `_N<digits>` suffix on a physical group name. If the bare group is registered too, each block can satisfy the logical group with either all specs of the bare group or all specs of every registered shard. For example, `F0` is interchangeable with the complete set `F0_N0` and `F0_N1`. Different blocks can use different layouts. Without the bare group, the registered shards remain independently required. When filling Full misses via P2P, each physical group selects one prefix peer for all of its specs.
+
 ## Get Instance Info
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/getInstanceInfo \
