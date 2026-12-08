@@ -312,7 +312,7 @@ ErrorCode MetaIndexer::ValidateSimpleLocation(const CacheLocationReadView &locat
         location.SpecName(0) != instance_info_->location_spec_infos().front().name()) {
         return EC_BADARGS;
     }
-    if (!location.SpecChecksum(0).empty()) {
+    if (!location.SpecChecksum(0).empty() || !location.cache_key_meta().empty()) {
         return EC_UNIMPLEMENTED;
     }
     if (location.SpecUri(0).size() > std::numeric_limits<uint32_t>::max()) {
@@ -776,6 +776,51 @@ void MetaIndexer::EmitRmwMetrics(MetricsCollector *metrics_collector,
 MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_context,
                                                       const KeyVector &keys,
                                                       const BlockIdsOnlyModifierFunc &modifier) noexcept {
+    return ReadModifyWriteBlockImpl(request_context, keys, modifier, {});
+}
+
+MetaIndexer::Result MetaIndexer::ReadModifyWriteAllLocations(RequestContext *request_context,
+                                                             const KeyVector &keys,
+                                                             const AllLocationsModifierFunc &modifier) noexcept {
+    return ReadModifyWriteBlockImpl(request_context, keys, {}, modifier);
+}
+
+MetaIndexer::Result MetaIndexer::UpdateCacheKeyMeta(RequestContext *request_context,
+                                                    const KeyVector &keys,
+                                                    std::string_view cache_key_meta) noexcept {
+    if (cache_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes) {
+        return Result(EC_BADARGS);
+    }
+    return ReadModifyWriteAllLocations(
+        request_context, keys,
+        [cache_key_meta](const CacheLocationMap &existing, ErrorCode ec, size_t,
+                         PropertyMap &, CacheLocationMap &replacements) -> ModifierResult {
+            if (ec == EC_NOENT) {
+                return {MA_SKIP, EC_OK};
+            }
+            if (ec != EC_OK) {
+                return {MA_FAIL, ec};
+            }
+            for (const auto &[id, location] : existing) {
+                if (!location) {
+                    return {MA_FAIL, EC_MISMATCH};
+                }
+                if ((location->status() != CLS_SERVING && location->status() != CLS_WRITING) ||
+                    location->cache_key_meta() == cache_key_meta) {
+                    continue;
+                }
+                auto replacement = std::make_shared<CacheLocation>(*location);
+                replacement->set_cache_key_meta(cache_key_meta);
+                replacements.emplace(id, std::move(replacement));
+            }
+            return {replacements.empty() ? MA_SKIP : MA_OK, EC_OK};
+        });
+}
+
+MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *request_context,
+                                                          const KeyVector &keys,
+                                                          const BlockIdsOnlyModifierFunc &ids_modifier,
+                                                          const AllLocationsModifierFunc &all_modifier) noexcept {
     if (!SupportsWriteSession()) {
         return Result(EC_UNIMPLEMENTED);
     }
@@ -803,13 +848,25 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
         FillBatchKeys(batch.global_indices, keys, batch_keys);
         ScopedBatchLock lock(*this, batch.shard_indices, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
 
-        // 1. Read each key's existing location id list (no value deserialization)
+        // Complete-map consumers must observe accepted writes even when the
+        // only persistent backend applies them asynchronously.
+        if (all_modifier && !backend_manager_->SyncBeforeMaintenanceRead(batch_keys)) {
+            for (const auto index : batch.global_indices) {
+                result.error_codes[index] = EC_TIMEOUT;
+            }
+            error_count += batch.global_indices.size();
+            continue;
+        }
+        // Keep the id-only fast path for ordinary write admission.
         LocationIdsPerKey batch_location_ids;
+        CacheLocationMapVector batch_locations;
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
-        std::vector<ErrorCode> get_ecs =
-            backend_manager_->GetLocationIds(ephemeral_request_context.get(), batch_keys, batch_location_ids);
+        std::vector<ErrorCode> get_ecs = all_modifier
+            ? backend_manager_->GetLocations(ephemeral_request_context.get(), batch_keys, batch_locations)
+            : backend_manager_->GetLocationIds(ephemeral_request_context.get(), batch_keys, batch_location_ids);
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
-        if (get_ecs.size() != batch_keys.size() || batch_location_ids.size() != batch_keys.size()) {
+        if (get_ecs.size() != batch_keys.size() ||
+            (all_modifier ? batch_locations.size() : batch_location_ids.size()) != batch_keys.size()) {
             PREFIX_INDEXER_LOG(ERROR,
                                "ReadModifyWrite GetLocationIds result size mismatch, keys[%lu], ecs[%lu], ids[%lu]",
                                batch_keys.size(),
@@ -832,13 +889,15 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
         for (size_t i = 0; i < batch_keys.size(); ++i) {
             const KeyType key = batch_keys[i];
 
-            const LocationIdVector &existing_location_ids = batch_location_ids[i];
             const ErrorCode get_ec = get_ecs[i];
             const int32_t global_idx = batch.global_indices[i];
             PropertyMap upsert_property_map;
             CacheLocationMap out_new_locations;
-            const auto [action, modifier_ec] = modifier(
-                existing_location_ids, get_ec, static_cast<size_t>(global_idx), upsert_property_map, out_new_locations);
+            const auto [action, modifier_ec] = all_modifier
+                ? all_modifier(batch_locations[i], get_ec, static_cast<size_t>(global_idx),
+                               upsert_property_map, out_new_locations)
+                : ids_modifier(batch_location_ids[i], get_ec, static_cast<size_t>(global_idx),
+                               upsert_property_map, out_new_locations);
             if (action == MA_OK) {
                 if (get_ec != EC_OK && get_ec != EC_NOENT) {
                     result.error_codes[global_idx] = get_ec;
@@ -848,8 +907,14 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
                 upsert_batch.batch_keys.emplace_back(key);
                 upsert_batch.batch_indexs.emplace_back(global_idx);
                 int64_t added_locations = static_cast<int64_t>(out_new_locations.size());
-                for (const LocationId &id : existing_location_ids) {
-                    added_locations -= static_cast<int64_t>(out_new_locations.count(id));
+                if (all_modifier) {
+                    for (const auto &[id, location] : batch_locations[i]) {
+                        added_locations -= static_cast<int64_t>(out_new_locations.count(id));
+                    }
+                } else {
+                    for (const LocationId &id : batch_location_ids[i]) {
+                        added_locations -= static_cast<int64_t>(out_new_locations.count(id));
+                    }
                 }
                 stats.upsert_location_deltas.push_back(added_locations);
                 upsert_batch.batch_locations.emplace_back(std::move(out_new_locations));
@@ -860,7 +925,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
             } else if (action == MA_DELETE && modifier_ec == EC_OK) {
                 delete_batch.batch_keys.emplace_back(key);
                 delete_batch.batch_indexs.emplace_back(global_idx);
-                stats.delete_location_counts.push_back(static_cast<int64_t>(existing_location_ids.size()));
+                stats.delete_location_counts.push_back(static_cast<int64_t>(
+                    all_modifier ? batch_locations[i].size() : batch_location_ids[i].size()));
             } else {
                 // MA_FAIL / MA_SKIP / unknown: surface modifier_ec if any.
                 if (modifier_ec != EC_OK) {
@@ -877,6 +943,17 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
             trace_id, ephemeral_request_context.get(), delete_batch, keys, stats, result, false, false);
         error_count += upsert_result.first + delete_result.first;
         AdjustKeyCountMeta(upsert_result.second - delete_result.second);
+        if (all_modifier && !upsert_batch.batch_keys.empty() &&
+            !backend_manager_->SyncBeforeMaintenanceRead(upsert_batch.batch_keys)) {
+            // Without a synchronous hot view, an ordinary subsequent RMW
+            // could otherwise replay the pre-update value over this write.
+            for (const auto index : upsert_batch.batch_indexs) {
+                if (result.error_codes[index] == EC_OK) {
+                    result.error_codes[index] = EC_TIMEOUT;
+                    ++error_count;
+                }
+            }
+        }
     }
 
     EmitRmwMetrics(request_context->metrics_collector(), stats, keys.size());

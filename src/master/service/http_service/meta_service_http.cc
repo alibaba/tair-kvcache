@@ -249,6 +249,7 @@ void MetaServiceHttp::RegisterHandler() {
         co_await handler(req, res);
     });
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, finishWriteCache, FinishWriteCache, Common, FinishWriteCache);
+    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, updateCacheKeyMeta, UpdateCacheKeyMeta, Common, UpdateCacheKeyMeta);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, removeCache, RemoveCache, Common, RemoveCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, trimCache, TrimCache, Common, TrimCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, getClusterInfo, GetClusterInfo, GetClusterInfo, GetClusterInfo);
@@ -409,6 +410,22 @@ MetaServiceHttp::FinishWriteCache(coro_http::coro_http_connection *http_conn,
                            request->trace_id().c_str(),
                            request->ShortDebugString().c_str());
             meta_service_impl_->FinishWriteCache(request_context, request, response);
+            return request_context->TakeReusableResponseJson();
+        });
+}
+
+async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
+MetaServiceHttp::UpdateCacheKeyMeta(coro_http::coro_http_connection *http_conn,
+                                  proto::meta::UpdateCacheKeyMetaRequest *request,
+                                  proto::meta::CommonResponse *response) {
+    return DispatchRequest(
+        http_conn, request, response, [this, request, response](RequestContext *request_context) -> CachedJsonResponse {
+            API_CONTEXT_GET_AND_INIT_COLLECTOR(UpdateCacheKeyMeta, std::nullopt);
+            request_context->InitMetricsCollector(std::move(metrics_collector));
+            KVCM_LOG_DEBUG("[traceId: %s] UpdateCacheKeyMeta request details: %s",
+                           request->trace_id().c_str(),
+                           request->ShortDebugString().c_str());
+            meta_service_impl_->UpdateCacheKeyMeta(request_context, request, response);
             return request_context->TakeReusableResponseJson();
         });
 }
