@@ -159,9 +159,13 @@ void LogTimeoutAbort(const char *op,
     for (int dev = 0; dev < count; ++dev) {
         int value = 0;
 #if defined(USING_CUDA)
-        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrHostRegisterSupported, dev), false, "get cudaDevAttrHostRegisterSupported failed");
+        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrHostRegisterSupported, dev),
+                                false,
+                                "get cudaDevAttrHostRegisterSupported failed");
 #elif defined(USING_MUSA)
-        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrHostRegisterSupported, dev), false, "get musaDevAttrHostRegisterSupported failed");
+        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrHostRegisterSupported, dev),
+                                false,
+                                "get musaDevAttrHostRegisterSupported failed");
 #endif
         if (value != 1) {
             return false;
@@ -179,9 +183,13 @@ void LogTimeoutAbort(const char *op,
     for (int dev = 0; dev < count; ++dev) {
         int value = 0;
 #if defined(USING_CUDA)
-        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrHostRegisterReadOnlySupported, dev), false, "get cudaDevAttrHostRegisterReadOnlySupported failed");
+        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrHostRegisterReadOnlySupported, dev),
+                                false,
+                                "get cudaDevAttrHostRegisterReadOnlySupported failed");
 #elif defined(USING_MUSA)
-        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrHostRegisterReadOnlySupported, dev), false, "get musaDevAttrHostRegisterReadOnlySupported failed");
+        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrHostRegisterReadOnlySupported, dev),
+                                false,
+                                "get musaDevAttrHostRegisterReadOnlySupported failed");
 #endif
         if (value != 1) {
             return false;
@@ -201,10 +209,14 @@ void LogTimeoutAbort(const char *op,
     for (int dev = 0; dev < count; ++dev) {
         int value = 0;
 #if defined(USING_CUDA)
-        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrPageableMemoryAccess, dev), false, "get cudaDevAttrPageableMemoryAccess failed");
+        CHECK_CUDA_ERROR_RETURN(cudaDeviceGetAttribute(&value, cudaDevAttrPageableMemoryAccess, dev),
+                                false,
+                                "get cudaDevAttrPageableMemoryAccess failed");
 #elif defined(USING_MUSA)
         // MUSA equivalent - adjust if needed
-        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrPageableMemoryAccess, dev), false, "get musaDevAttrPageableMemoryAccess failed");
+        CHECK_MUSA_ERROR_RETURN(musaDeviceGetAttribute(&value, musaDevAttrPageableMemoryAccess, dev),
+                                false,
+                                "get musaDevAttrPageableMemoryAccess failed");
 #endif
         if (value != 1) {
             return false;
@@ -259,7 +271,7 @@ ClientErrorCode LocalFileSdk::Init(const std::shared_ptr<SdkBackendConfig> &sdk_
 
     support_register_readonly_ = allGpusSupportHostRegisterReadOnly();
     KVCM_LOG_INFO("gpu support register readonly [%d]", static_cast<int>(support_register_readonly_));
-    
+
     // Check if GPUs support direct pageable memory access
     // If true, we can skip cudaHostRegister for mmap'd memory
     support_pageable_memory_access_ = allGpusSupportPageableMemoryAccess();
@@ -275,7 +287,7 @@ ClientErrorCode LocalFileSdk::Init(const std::shared_ptr<SdkBackendConfig> &sdk_
 
     support_register_readonly_ = allGpusSupportHostRegisterReadOnly();
     KVCM_LOG_INFO("gpu support register readonly [%d]", static_cast<int>(support_register_readonly_));
-    
+
     // Check if GPUs support direct pageable memory access
     support_pageable_memory_access_ = allGpusSupportPageableMemoryAccess();
     KVCM_LOG_INFO("gpu support pageable memory access [%d]", static_cast<int>(support_pageable_memory_access_));
@@ -286,12 +298,17 @@ ClientErrorCode LocalFileSdk::Init(const std::shared_ptr<SdkBackendConfig> &sdk_
 SdkType LocalFileSdk::Type() { return SdkType::LOCAL_FILE; }
 
 ClientErrorCode LocalFileSdk::Get(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
+    return GetWithDeadline(remote_uris, local_buffers, 0);
+}
+
+ClientErrorCode LocalFileSdk::GetWithDeadline(const std::vector<DataStorageUri> &remote_uris,
+                                              const BlockBuffers &local_buffers,
+                                              int64_t deadline_ms) {
     if (remote_uris.size() != local_buffers.size()) {
         KVCM_LOG_ERROR("Get failed, remote_uris size not equal to local_buffers size");
         return ER_INVALID_PARAMS;
     }
-    // 静态预算：Init 时由 wrapper 注入，从自身任务起点起算 deadline。
-    const int64_t deadline_ms = SteadyClockMs() + timeout_config_.get_timeout_ms();
+    deadline_ms = ClampDeadline(timeout_config_.get_timeout_ms(), deadline_ms);
     auto group_map = SplitByPath(remote_uris, local_buffers);
     size_t done_blocks = 0;
     for (const auto &group : group_map) {
@@ -319,12 +336,18 @@ ClientErrorCode LocalFileSdk::Get(const std::vector<DataStorageUri> &remote_uris
 ClientErrorCode LocalFileSdk::Put(const std::vector<DataStorageUri> &remote_uris,
                                   const BlockBuffers &local_buffers,
                                   std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris) {
+    return PutWithDeadline(remote_uris, local_buffers, std::move(actual_remote_uris), 0);
+}
+
+ClientErrorCode LocalFileSdk::PutWithDeadline(const std::vector<DataStorageUri> &remote_uris,
+                                              const BlockBuffers &local_buffers,
+                                              std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
+                                              int64_t deadline_ms) {
     if (remote_uris.size() != local_buffers.size()) {
         KVCM_LOG_ERROR("Put failed, remote_uris size not equal to local_buffers size");
         return ER_INVALID_PARAMS;
     }
-    // 静态预算：Init 时由 wrapper 注入，从自身任务起点起算 deadline。
-    const int64_t deadline_ms = SteadyClockMs() + timeout_config_.put_timeout_ms();
+    deadline_ms = ClampDeadline(timeout_config_.put_timeout_ms(), deadline_ms);
     // 预分配并按原始下标回填，保证同序契约：actual_remote_uris[i] 对应 remote_uris[i]。
     // SplitByPath 按 path 分组后迭代顺序是不确定的（unordered_map），不能按分组
     // 顺序 append 结果，否则交错输入（同 backend 多 path）会乱序。
@@ -450,7 +473,8 @@ ClientErrorCode LocalFileSdk::DoGet(const std::vector<DataStorageUri> &remote_ur
     // If GPU supports direct pageable memory access, skip cudaHostRegister
     // This allows direct DMA transfer between GPU and mmap'd memory without pinning
     if (!support_pageable_memory_access_) {
-        auto register_ec = helper.RegisterGpu(support_register_readonly_ ? cudaHostRegisterReadOnly : cudaHostRegisterDefault);
+        auto register_ec =
+            helper.RegisterGpu(support_register_readonly_ ? cudaHostRegisterReadOnly : cudaHostRegisterDefault);
         if (register_ec != ER_OK) {
             // 此时尚无 async copy 入队，guard 为空操作；helper 析构 unregister/munmap 安全。
             return register_ec;
@@ -462,7 +486,8 @@ ClientErrorCode LocalFileSdk::DoGet(const std::vector<DataStorageUri> &remote_ur
 #elif defined(USING_MUSA)
     GpuStreamDrainGuard gpu_drain(musa_stream_, &gpu_copy_enqueued);
     if (!support_pageable_memory_access_) {
-        auto register_ec = helper.RegisterGpu(support_register_readonly_ ? musaHostRegisterReadOnly : musaHostRegisterDefault);
+        auto register_ec =
+            helper.RegisterGpu(support_register_readonly_ ? musaHostRegisterReadOnly : musaHostRegisterDefault);
         if (register_ec != ER_OK) {
             // 此时尚无 async copy 入队，guard 为空操作；helper 析构 unregister/munmap 安全。
             return register_ec;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -10,7 +11,7 @@
 
 namespace kv_cache_manager {
 
-enum [[nodiscard]] ClientErrorCode : int32_t{
+enum [[nodiscard]] ClientErrorCode : int32_t {
     // client & sdkwrapper
     ER_OK = 0,
     ER_INVALID_STUB = 1,
@@ -268,6 +269,9 @@ struct ForwardContext {
 struct TransferTraceInfo {
     bool need_print = false;
     std::vector<std::string> block_ids; // block_ids.size() must be equal to block_buffer.size()
+    std::string read_execution_id;      // Unique to one LoadKvCaches invocation on this client.
+    // Set by the caller before discarding recovery for a released READ.
+    std::shared_ptr<const std::atomic<bool>> read_recovery_cancelled;
 };
 
 } // namespace kv_cache_manager

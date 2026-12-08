@@ -17,11 +17,17 @@ public:
     SdkType Type() override { return SdkType::HF3FS; }
     ClientErrorCode Init(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
                          const std::shared_ptr<StorageConfig> &storage_config) override;
-    ClientErrorCode Get(const std::vector<DataStorageUri> &remote_uris,
-                        const BlockBuffers &local_buffers) override;
+    ClientErrorCode Get(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) override;
     ClientErrorCode Put(const std::vector<DataStorageUri> &remote_uris,
                         const BlockBuffers &local_buffers,
                         std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris) override;
+    ClientErrorCode GetWithDeadline(const std::vector<DataStorageUri> &remote_uris,
+                                    const BlockBuffers &local_buffers,
+                                    int64_t deadline_ms) override;
+    ClientErrorCode PutWithDeadline(const std::vector<DataStorageUri> &remote_uris,
+                                    const BlockBuffers &local_buffers,
+                                    std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
+                                    int64_t deadline_ms) override;
 
 protected:
     ClientErrorCode Alloc(const std::vector<DataStorageUri> &remote_uris,

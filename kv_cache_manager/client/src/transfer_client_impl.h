@@ -27,6 +27,17 @@ public:
     SaveKvCaches(const UriStrVec &uri_str_vec,
                  const BlockBuffers &block_buffers,
                  std::shared_ptr<TransferTraceInfo> trace_info = nullptr) override;
+    ClientErrorCode LoadKvCachesWithDeadline(const UriStrVec &uri_str_vec,
+                                             const BlockBuffers &block_buffers,
+                                             int64_t deadline_ms,
+                                             std::shared_ptr<TransferTraceInfo> trace_info = nullptr) override;
+    std::pair<ClientErrorCode, UriStrVec>
+    SaveKvCachesWithDeadline(const UriStrVec &uri_str_vec,
+                             const BlockBuffers &block_buffers,
+                             int64_t deadline_ms,
+                             std::shared_ptr<TransferTraceInfo> trace_info = nullptr) override;
+    bool QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) override;
+    void DiscardReadRecovery(const std::string &read_execution_id) override;
 
 protected:
     ClientErrorCode Init(const std::string &client_config, const InitParams &init_params) override;
@@ -41,9 +52,9 @@ private:
     UriStrVec ConstructLocations(const std::vector<DataStorageUri> &uris);
 #if defined(USING_CUDA) || defined(USING_MUSA)
     ClientErrorCode PrintBlockHashAndUri(const std::string &prefix,
-                                        const UriStrVec &uri_str_vec,
-                                        const BlockBuffers &block_buffers,
-                                        const std::shared_ptr<TransferTraceInfo> &trace_info) const;
+                                         const UriStrVec &uri_str_vec,
+                                         const BlockBuffers &block_buffers,
+                                         const std::shared_ptr<TransferTraceInfo> &trace_info) const;
 #endif
 
 private:

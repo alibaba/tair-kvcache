@@ -1,18 +1,36 @@
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 
+#include <atomic>
+#include <chrono>
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 
-#include "kv_cache_manager/common/lock_free_thread_pool.h"
+#include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
+#include "kv_cache_manager/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
+
+namespace {
+
+bool IsGroupBufferSafe(ClientErrorCode ec) {
+    return ec == ER_OK || ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || ec == ER_SDK_ERROR_BUFFER_SAFE;
+}
+
+} // namespace
+
+struct SdkWrapper::ReadRecovery {
+    std::mutex mu;
+    GroupFutures futures;
+    std::shared_ptr<std::vector<SdkInterface::ReadSafetyQuery>> queries;
+    std::atomic<bool> unrecoverable{false};
+};
 
 SdkWrapper::SdkWrapper() : sdk_factory_(SdkFactory::GetInstance()) {}
 
@@ -21,6 +39,7 @@ SdkWrapper::~SdkWrapper() {
         wait_task_thread_pool_->stop();
         wait_task_thread_pool_.reset();
     }
+    read_recovery_.clear();
     sdk_map_.clear();
     for (int fd : owned_shm_fds_) {
         if (fd >= 0) {
@@ -109,8 +128,7 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
 
         // 将完整的 spec → byte_size_per_block 映射传给 SDK
         sdk_backend_config->set_spec_byte_sizes_per_block(location_spec_infos);
-        // 注入静态超时预算：后端用它从自身任务起点起算 deadline 并自律（内部取消）。
-        // 不读取该字段的后端（tair_mempool 等）行为不受影响。
+        // 保留后端的静态阶段上限；调用方传入期限时，再透传绝对 deadline。
         sdk_backend_config->set_timeout_config(wrapper_config_->timeout_config());
 
         auto sdk = sdk_factory_->CreateSdk(type, sdk_backend_config, storage_config);
@@ -151,7 +169,14 @@ ClientErrorCode SdkWrapper::GroupBySdk(const std::vector<DataStorageUri> &remote
     return ER_OK;
 }
 
-ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
+ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
+                                const BlockBuffers &local_buffers,
+                                int64_t parent_deadline_ms,
+                                const TransferTraceInfo *trace_info) {
+    const auto read_recovery_cancelled = trace_info ? trace_info->read_recovery_cancelled : nullptr;
+    if (read_recovery_cancelled && read_recovery_cancelled->load()) {
+        return ER_SDK_TIMEOUT_BUFFER_SAFE;
+    }
     auto ec = Valid(remote_uris, local_buffers);
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
@@ -161,24 +186,130 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris, 
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
+    const int64_t deadline_ms =
+        parent_deadline_ms > 0 ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
+                               : 0;
 
+    std::shared_ptr<ReadRecovery> recovery;
+    if (trace_info && !trace_info->read_execution_id.empty()) {
+        recovery = std::make_shared<ReadRecovery>();
+        recovery->queries = std::make_shared<std::vector<SdkInterface::ReadSafetyQuery>>(groups.size());
+    }
     // Build task vector for parallel dispatch
     std::vector<std::function<ClientErrorCode()>> tasks;
     tasks.reserve(groups.size());
     for (const auto &group : groups) {
         // Capture group by value to prevent use-after-free on timeout
-        tasks.push_back([group]() { return group.sdk->Get(group.uris, group.buffers); });
+        tasks.push_back([group,
+                         deadline_ms,
+                         read_recovery_cancelled,
+                         queries = recovery ? recovery->queries : nullptr,
+                         index = tasks.size()]() {
+            if (read_recovery_cancelled && read_recovery_cancelled->load()) {
+                return ER_TASK_CANCELLED;
+            }
+            if (queries) {
+                return group.sdk->GetWithReadSafety(group.uris, group.buffers, deadline_ms, (*queries)[index]);
+            }
+            return deadline_ms > 0 ? group.sdk->GetWithDeadline(group.uris, group.buffers, deadline_ms)
+                                   : group.sdk->Get(group.uris, group.buffers);
+        });
     }
 
-    // 静态预算：同一份已在 Init 时注入各后端（SdkBackendConfig::timeout_config），
-    // 后端从自身任务起点起算 deadline 并自律。
     int timeout_ms = wrapper_config_->timeout_config().get_timeout_ms();
-    return RunWithTimeoutParallel(OpType::GET, std::move(tasks), timeout_ms);
+    ec = RunWithTimeoutParallel(
+        OpType::GET, std::move(tasks), timeout_ms, deadline_ms, recovery ? &recovery->futures : nullptr);
+    if (recovery && !IsGroupBufferSafe(ec)) {
+        const auto &read_execution_id = trace_info->read_execution_id;
+        try {
+            std::lock_guard<std::mutex> lock(read_recovery_mu_);
+            // Check under the same lock that removes the entry. Discard either
+            // erases this publication or makes it skip insertion.
+            if (read_recovery_cancelled && read_recovery_cancelled->load()) {
+                return ec;
+            }
+            const auto [entry, inserted] = read_recovery_.try_emplace(read_execution_id, std::move(recovery));
+            if (!inserted) {
+                entry->second->unrecoverable.store(true);
+                KVCM_LOG_WARN("duplicate read safety trace %s", read_execution_id.c_str());
+            }
+        } catch (...) {
+            KVCM_LOG_WARN("failed to retain read safety evidence for trace %s", read_execution_id.c_str());
+        }
+    }
+    return ec;
+}
+
+bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
+    std::shared_ptr<ReadRecovery> recovery;
+    {
+        std::lock_guard<std::mutex> lock(read_recovery_mu_);
+        const auto it = read_recovery_.find(read_execution_id);
+        if (it == read_recovery_.end()) {
+            return false;
+        }
+        recovery = it->second;
+    }
+    std::unique_lock<std::mutex> lock(recovery->mu, std::try_to_lock);
+    if (!lock.owns_lock() || deadline_ms <= 0) {
+        return false;
+    }
+
+    auto &queries = *recovery->queries;
+    if (!recovery->unrecoverable && !recovery->futures.empty()) {
+        for (const auto &future : recovery->futures) {
+            if (!future.valid()) {
+                recovery->unrecoverable = true;
+                break;
+            }
+            if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                return false;
+            }
+        }
+        for (size_t index = 0; !recovery->unrecoverable && index < recovery->futures.size(); ++index) {
+            try {
+                if (IsGroupBufferSafe(recovery->futures[index].get())) {
+                    queries[index] = {};
+                } else if (!queries[index]) {
+                    recovery->unrecoverable = true;
+                }
+            } catch (...) {
+                recovery->unrecoverable = true;
+            }
+        }
+        recovery->futures.clear();
+    }
+    if (!recovery->unrecoverable) {
+        for (auto &query : queries) {
+            if (query && !query(deadline_ms)) {
+                return false;
+            }
+            query = {};
+        }
+    }
+    std::lock_guard<std::mutex> map_lock(read_recovery_mu_);
+    const auto it = read_recovery_.find(read_execution_id);
+    if (it == read_recovery_.end() || it->second != recovery) {
+        return false;
+    }
+    const bool safe = !recovery->unrecoverable.load();
+    read_recovery_.erase(it);
+    return safe;
+}
+
+void SdkWrapper::DiscardReadRecovery(const std::string &read_execution_id) {
+    // Release the old context outside the map lock.
+    decltype(read_recovery_)::node_type discarded;
+    {
+        std::lock_guard<std::mutex> lock(read_recovery_mu_);
+        discarded = read_recovery_.extract(read_execution_id);
+    }
 }
 
 ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
                                 const BlockBuffers &local_buffers,
-                                std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris) {
+                                std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
+                                int64_t parent_deadline_ms) {
     auto ec = Valid(remote_uris, local_buffers);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, remote_uris or local_buffers invalid.");
@@ -189,6 +320,9 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
+    const int64_t deadline_ms =
+        parent_deadline_ms > 0 ? ClampDeadline(wrapper_config_->timeout_config().put_timeout_ms(), parent_deadline_ms)
+                               : 0;
     actual_remote_uris->resize(remote_uris.size());
 
     // Build task vector and result containers for parallel dispatch
@@ -201,14 +335,15 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
         auto group_actual_uris = std::make_shared<std::vector<DataStorageUri>>();
         group_results.push_back(group_actual_uris);
         // Capture group by value to prevent use-after-free on timeout
-        tasks.push_back([group, group_actual_uris]() {
-            return group.sdk->Put(group.uris, group.buffers, group_actual_uris);
+        tasks.push_back([group, group_actual_uris, deadline_ms]() {
+            return deadline_ms > 0
+                       ? group.sdk->PutWithDeadline(group.uris, group.buffers, group_actual_uris, deadline_ms)
+                       : group.sdk->Put(group.uris, group.buffers, group_actual_uris);
         });
     }
 
-    // 与 Get 同理：静态预算已在 Init 时注入后端。
     int timeout_ms = wrapper_config_->timeout_config().put_timeout_ms();
-    ec = RunWithTimeoutParallel(OpType::PUT, std::move(tasks), timeout_ms);
+    ec = RunWithTimeoutParallel(OpType::PUT, std::move(tasks), timeout_ms, deadline_ms);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, sdk error: %d", static_cast<int>(ec));
         return ec;
@@ -277,27 +412,30 @@ std::string SdkWrapper::getOpTypeString(OpType op_type) const {
 
 ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                                                    std::vector<std::function<ClientErrorCode()>> &&tasks,
-                                                   int timeout_ms) const {
+                                                   int timeout_ms,
+                                                   int64_t deadline_ms,
+                                                   GroupFutures *pending) const {
     if (tasks.empty()) {
         return ER_OK;
     }
 
     // Check capacity before submitting any tasks
     if (wait_task_thread_pool_->isFull()) {
-        KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full",
-                      getOpTypeString(op_type).c_str());
+        KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full", getOpTypeString(op_type).c_str());
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
 
     // Submit all tasks with shared stop flag
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto deadline = deadline_ms > 0 ? std::chrono::steady_clock::time_point(std::chrono::milliseconds(deadline_ms))
+                                    : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
     // stop：错误/超时路径置位后，排队中尚未被拾起的任务直接短路，不再发起新的 I/O。
     // 时间准入（now >= deadline）只覆盖"已到 deadline"的情形；普通错误往往发生在
     // deadline 之前，若不显式拦截，排在后面的 group 会在 caller 拿到错误返回后
     // 依旧发起 I/O、写 caller buffer（多后端混布时放大暴露面）。
     auto stop = std::make_shared<std::atomic<bool>>(false);
-    std::vector<std::future<ClientErrorCode>> futures;
+    GroupFutures local_futures;
+    auto &futures = pending ? *pending : local_futures;
     futures.reserve(tasks.size());
 
     for (auto &task : tasks) {
@@ -316,7 +454,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
             }
             return task();
         };
-        futures.push_back(wait_task_thread_pool_->async(wrapped));
+        futures.emplace_back(wait_task_thread_pool_->async(wrapped));
     }
 
     // Drain only until the existing deadline. SAFE survives only when every
@@ -332,9 +470,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                 continue;
             }
             const auto ec = futures[j].get();
-            all_buffer_safe = all_buffer_safe &&
-                              (ec == ER_OK || ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
-                               ec == ER_SDK_ERROR_BUFFER_SAFE);
+            all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
             timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
         }
         return timed_out;
@@ -361,8 +497,8 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
             KVCM_LOG_WARN("run %s parallel failed, error: %d, drain in-flight peers until deadline",
                           getOpTypeString(op_type).c_str(),
                           static_cast<int>(ec));
-            all_buffer_safe = ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
-                              ec == ER_SDK_ERROR_BUFFER_SAFE;
+            all_buffer_safe =
+                ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || ec == ER_SDK_ERROR_BUFFER_SAFE;
             const bool peer_timed_out = drain(i + 1);
             if (ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || peer_timed_out) {
                 return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
@@ -426,7 +562,7 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
         return ER_INVALID_PARAMS;
     }
 
-    struct stat file_stat{};
+    struct stat file_stat {};
     if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0 ||
         static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
         KVCM_LOG_WARN("shared memory fd is invalid or smaller than the registered range");
@@ -445,8 +581,8 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
 }
 
 ClientErrorCode SdkWrapper::UpdateTairMempoolSdkConfig(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
-                                                      const std::vector<SharedMemoryRegistration> &host_registrations,
-                                                      const std::vector<GpuMemorySpan> &gpu_registrations) {
+                                                       const std::vector<SharedMemoryRegistration> &host_registrations,
+                                                       const std::vector<GpuMemorySpan> &gpu_registrations) {
     if (!IsTairMempoolStorageType(sdk_backend_config->type())) {
         return ER_OK;
     }

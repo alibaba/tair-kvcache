@@ -4,6 +4,7 @@
 #if defined(USING_CUDA) || defined(USING_MUSA)
 #include <algorithm>
 #include <limits>
+
 #include "kv_cache_manager/client/src/internal/sdk/sdk_buffer_check_util.h"
 #include "kv_cache_manager/common/env_util.h"
 #endif
@@ -107,9 +108,9 @@ ClientErrorCode TransferClientImpl::InitInternal(const std::string &client_confi
 
 #if defined(USING_CUDA) || defined(USING_MUSA)
 ClientErrorCode TransferClientImpl::PrintBlockHashAndUri(const std::string &prefix,
-                                                        const UriStrVec &uri_str_vec,
-                                                        const BlockBuffers &block_buffers,
-                                                        const std::shared_ptr<TransferTraceInfo> &trace_info) const {
+                                                         const UriStrVec &uri_str_vec,
+                                                         const BlockBuffers &block_buffers,
+                                                         const std::shared_ptr<TransferTraceInfo> &trace_info) const {
     if (!is_check_buffer_ || block_buffers.empty() || uri_str_vec.size() != block_buffers.size()) {
         return ER_OK;
     }
@@ -133,14 +134,21 @@ ClientErrorCode TransferClientImpl::PrintBlockHashAndUri(const std::string &pref
         }
         auto handle = sdk_buffer_check_pool_->GetCell();
         bool caller_read_pending = false;
-        block_hashs = SdkBufferCheckUtil::GetBlocksHash(block_buffers, handle->d_iovs, handle->d_crcs, handle->h_iovs,
-                                                        max_check_iov_num_, handle->gpu_stream, &caller_read_pending);
+        block_hashs = SdkBufferCheckUtil::GetBlocksHash(block_buffers,
+                                                        handle->d_iovs,
+                                                        handle->d_crcs,
+                                                        handle->h_iovs,
+                                                        max_check_iov_num_,
+                                                        handle->gpu_stream,
+                                                        &caller_read_pending);
         if (caller_read_pending) {
 #if defined(USING_CUDA)
-            CHECK_CUDA_ERROR_RETURN(cudaStreamSynchronize(handle->gpu_stream), ER_CUDA_STREAM_SYNCHRONIZE_ERROR,
+            CHECK_CUDA_ERROR_RETURN(cudaStreamSynchronize(handle->gpu_stream),
+                                    ER_CUDA_STREAM_SYNCHRONIZE_ERROR,
                                     "waiting for the SDK buffer check failed");
 #else
-            CHECK_MUSA_ERROR_RETURN(musaStreamSynchronize(handle->gpu_stream), ER_CUDA_STREAM_SYNCHRONIZE_ERROR,
+            CHECK_MUSA_ERROR_RETURN(musaStreamSynchronize(handle->gpu_stream),
+                                    ER_CUDA_STREAM_SYNCHRONIZE_ERROR,
                                     "waiting for the SDK buffer check failed");
 #endif
         }
@@ -169,14 +177,24 @@ ClientErrorCode TransferClientImpl::PrintBlockHashAndUri(const std::string &pref
 ClientErrorCode TransferClientImpl::LoadKvCaches(const UriStrVec &uri_str_vec,
                                                  const BlockBuffers &block_buffers,
                                                  std::shared_ptr<TransferTraceInfo> trace_info) {
+    return LoadKvCachesWithDeadline(uri_str_vec, block_buffers, 0, std::move(trace_info));
+}
+
+ClientErrorCode TransferClientImpl::LoadKvCachesWithDeadline(const UriStrVec &uri_str_vec,
+                                                             const BlockBuffers &block_buffers,
+                                                             int64_t deadline_ms,
+                                                             std::shared_ptr<TransferTraceInfo> trace_info) {
     KVCM_LOG_DEBUG("load kv caches with uri_str_vec %s, block_buffers %s",
                    DebugStringUtil::ToString(uri_str_vec).c_str(),
                    DebugStringUtil::ToString(block_buffers).c_str());
     CHECK_SDK();
     auto remote_uris = ParseLocations(uri_str_vec);
-    auto ec = sdk_wrapper_->Get(remote_uris, block_buffers);
+    auto ec = sdk_wrapper_->Get(remote_uris, block_buffers, deadline_ms, trace_info.get());
     if (ec != ER_OK) {
         return ec;
+    }
+    if (trace_info && trace_info->read_recovery_cancelled && trace_info->read_recovery_cancelled->load()) {
+        return ER_SDK_TIMEOUT_BUFFER_SAFE;
     }
 #if defined(USING_CUDA) || defined(USING_MUSA)
     return PrintBlockHashAndUri("get_", uri_str_vec, block_buffers, trace_info);
@@ -185,9 +203,26 @@ ClientErrorCode TransferClientImpl::LoadKvCaches(const UriStrVec &uri_str_vec,
 #endif
 }
 
+bool TransferClientImpl::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
+    return sdk_wrapper_ && sdk_wrapper_->QueryReadBufferSafety(read_execution_id, deadline_ms);
+}
+
+void TransferClientImpl::DiscardReadRecovery(const std::string &read_execution_id) {
+    if (sdk_wrapper_)
+        sdk_wrapper_->DiscardReadRecovery(read_execution_id);
+}
+
 std::pair<ClientErrorCode, UriStrVec> TransferClientImpl::SaveKvCaches(const UriStrVec &uri_str_vec,
                                                                        const BlockBuffers &block_buffers,
                                                                        std::shared_ptr<TransferTraceInfo> trace_info) {
+    return SaveKvCachesWithDeadline(uri_str_vec, block_buffers, 0, std::move(trace_info));
+}
+
+std::pair<ClientErrorCode, UriStrVec>
+TransferClientImpl::SaveKvCachesWithDeadline(const UriStrVec &uri_str_vec,
+                                             const BlockBuffers &block_buffers,
+                                             int64_t deadline_ms,
+                                             std::shared_ptr<TransferTraceInfo> trace_info) {
     KVCM_LOG_DEBUG("save kv caches with uri_str_vec %s, block_buffers %s",
                    DebugStringUtil::ToString(uri_str_vec).c_str(),
                    DebugStringUtil::ToString(block_buffers).c_str());
@@ -200,7 +235,7 @@ std::pair<ClientErrorCode, UriStrVec> TransferClientImpl::SaveKvCaches(const Uri
 #endif
     auto remote_uris = ParseLocations(uri_str_vec);
     auto actual_remote_uris = std::make_shared<std::vector<DataStorageUri>>();
-    auto ec = sdk_wrapper_->Put(remote_uris, block_buffers, actual_remote_uris);
+    auto ec = sdk_wrapper_->Put(remote_uris, block_buffers, actual_remote_uris, deadline_ms);
     if (ec != ER_OK) {
         KVCM_LOG_ERROR("save kv cache failed");
         return {ec, {}};
@@ -252,10 +287,9 @@ std::unique_ptr<TransferClient> TransferClient::Create(const std::string &client
     return nullptr;
 }
 
-std::unique_ptr<TransferClient>
-TransferClient::Create(const std::string &client_config,
-                       const InitParams &init_params,
-                       const SharedMemoryRegistration &shared_memory_registration) {
+std::unique_ptr<TransferClient> TransferClient::Create(const std::string &client_config,
+                                                       const InitParams &init_params,
+                                                       const SharedMemoryRegistration &shared_memory_registration) {
     LoggerBroker::InitLoggerForClientOnce();
     auto client = std::make_unique<TransferClientImpl>();
     // A default-constructed registration is the "register nothing" sentinel and
@@ -268,10 +302,9 @@ TransferClient::Create(const std::string &client_config,
     return nullptr;
 }
 
-std::unique_ptr<TransferClient>
-TransferClient::Create(const std::string &client_config,
-                       const InitParams &init_params,
-                       const ClientMemoryRegistrations &memory_registrations) {
+std::unique_ptr<TransferClient> TransferClient::Create(const std::string &client_config,
+                                                       const InitParams &init_params,
+                                                       const ClientMemoryRegistrations &memory_registrations) {
     LoggerBroker::InitLoggerForClientOnce();
     auto client = std::make_unique<TransferClientImpl>();
     auto ec = client->InitInternal(client_config, init_params, {memory_registrations.host}, memory_registrations.gpu);
@@ -282,11 +315,10 @@ TransferClient::Create(const std::string &client_config,
     return nullptr;
 }
 
-std::unique_ptr<TransferClient>
-TransferClient::Create(const std::string &client_config,
-                       const InitParams &init_params,
-                       const std::vector<SharedMemoryRegistration> &host_registrations,
-                       const std::vector<GpuMemorySpan> &gpu_registrations) {
+std::unique_ptr<TransferClient> TransferClient::Create(const std::string &client_config,
+                                                       const InitParams &init_params,
+                                                       const std::vector<SharedMemoryRegistration> &host_registrations,
+                                                       const std::vector<GpuMemorySpan> &gpu_registrations) {
     LoggerBroker::InitLoggerForClientOnce();
     auto client = std::make_unique<TransferClientImpl>();
     auto ec = client->InitInternal(client_config, init_params, host_registrations, gpu_registrations);
