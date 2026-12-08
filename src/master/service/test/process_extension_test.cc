@@ -17,7 +17,8 @@ enum class Failure {
     SERVER_INIT,
     SERVER_START,
     TERMINATE_DURING_START,
-    SHUTDOWN_EXCEPTION
+    SHUTDOWN_EXCEPTION,
+    ON_READY_EXCEPTION
 };
 
 class RecordingExtension final : public ProcessExtension {
@@ -41,6 +42,9 @@ public:
     void Stop() noexcept override { events_.push_back("stop"); }
     void OnServerReady(std::shared_ptr<MetricsRegistry> metrics_registry) override {
         events_.push_back(metrics_registry ? "server_ready" : "server_ready_null");
+        if (failure_ == Failure::ON_READY_EXCEPTION) {
+            throw std::runtime_error("ready hook failure");
+        }
     }
     void OnServerShutdown() override {
         events_.push_back("server_shutdown");
@@ -98,7 +102,8 @@ void RunFailure(Failure failure) {
     // Server::Init; OnServerShutdown runs whenever a Server object exists,
     // before extension Stop. Start failures never create the Server.
     std::vector<std::string> expected{"start", "context"};
-    if (failure == Failure::SERVER_START || failure == Failure::TERMINATE_DURING_START) {
+    if (failure == Failure::SERVER_START || failure == Failure::TERMINATE_DURING_START ||
+        failure == Failure::ON_READY_EXCEPTION) {
         expected.push_back("server_ready");
     }
     if (failure != Failure::START && failure != Failure::EXCEPTION) {
@@ -142,6 +147,13 @@ TEST(ProcessExtensionTest, ThrowingServerShutdownStillCompletesTeardown) {
     // A throwing OnServerShutdown must be contained: extension Stop/destroy
     // and logger teardown still run, and Run returns the startup-failure code.
     EXPECT_EXIT(RunFailure(Failure::SHUTDOWN_EXCEPTION), testing::ExitedWithCode(0), "");
+}
+
+TEST(ProcessExtensionTest, ThrowingServerReadyFollowsStartupFailureCleanup) {
+    // Server Init succeeds, OnServerReady throws: the outer catch treats it as
+    // startup failure; teardown still stops/joins the Server, calls
+    // OnServerShutdown, then stops/destroys the extension; Run returns -1.
+    EXPECT_EXIT(RunFailure(Failure::ON_READY_EXCEPTION), testing::ExitedWithCode(0), "");
 }
 } // namespace
 } // namespace kv_cache_manager

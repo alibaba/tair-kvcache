@@ -25,6 +25,7 @@ flowchart TD
     event --> protocol["protocol（proto/grpc）"]
     manager --> metrics["metrics"]
     service --> metrics
+    process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
     service --> config
     service --> data_storage
     manager --> protocol

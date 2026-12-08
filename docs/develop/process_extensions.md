@@ -19,7 +19,11 @@ its own metrics into the same registry the Server exports; `OnServerShutdown()`
 is called after the Server has been stopped and joined but before it is
 destroyed, so the extension must release registry references and stop writing
 there. Both default to no-op. The registry is owned by the Server; the
-extension only borrows it between the two callbacks.
+extension only borrows it while the Server is alive. The callbacks are not
+guaranteed to be paired: `OnServerShutdown()` runs whenever a Server object
+was created, including when `Server::Init` fails and `OnServerReady()` was
+never called, so implementations must tolerate a never-acquired registry
+there (release nothing / stop writing unconditionally).
 
 Lifecycle order:
 
