@@ -7,9 +7,6 @@ from unittest import mock
 import rocksdb_client_restart_test as restart_test
 
 
-HEALTH_MESSAGE = "metadata backend is recovering or unavailable"
-
-
 def response(code, message=""):
     return {"header": {"status": {"code": code, "message": message}}}
 
@@ -46,7 +43,7 @@ class RestartReadinessTest(unittest.TestCase):
         self.assertEqual(2, sleep.call_count)
         self.assertEqual({"restart-instance-a", "restart-instance-b"}, queried_instances)
 
-    def test_waits_for_each_instances_recovery_after_global_gate_opens(self):
+    def test_waits_for_each_instances_query_endpoint(self):
         calls = {"restart-instance-a": 0, "restart-instance-b": 0}
 
         def request(path, payload):
@@ -54,7 +51,7 @@ class RestartReadinessTest(unittest.TestCase):
             instance = payload["instance_id"]
             calls[instance] += 1
             if instance == "restart-instance-b" and calls[instance] < 3:
-                return response("INTERNAL_ERROR", "Failed to get cache locations: " + HEALTH_MESSAGE)
+                return response("SERVICE_NOT_READY")
             return response("OK")
 
         self.case.request.side_effect = request
@@ -72,8 +69,8 @@ class RestartReadinessTest(unittest.TestCase):
                 self.case.wait_ready(allow_missing=False)
         sleep.assert_not_called()
 
-    def test_non_recovery_errors_fail_immediately(self):
-        for code, message in (("INTERNAL_ERROR", "unexpected metadata failure"), ("IO_ERROR", HEALTH_MESSAGE)):
+    def test_backend_errors_fail_immediately(self):
+        for code, message in (("INTERNAL_ERROR", "unexpected metadata failure"), ("IO_ERROR", "storage failure")):
             with self.subTest(code=code):
                 self.case.request.return_value = response(code, message)
                 with mock.patch.object(restart_test.time, "sleep") as sleep:
@@ -81,9 +78,9 @@ class RestartReadinessTest(unittest.TestCase):
                         self.case.wait_ready()
                 sleep.assert_not_called()
 
-    def test_timeout_preserves_last_recovery_response(self):
+    def test_timeout_preserves_last_gate_response(self):
         now = [0.0]
-        self.case.request.return_value = response("INTERNAL_ERROR", HEALTH_MESSAGE)
+        self.case.request.return_value = response("SERVICE_NOT_READY", "request gate is closed")
 
         def advance_clock(_seconds):
             now[0] += 1.0
@@ -95,8 +92,8 @@ class RestartReadinessTest(unittest.TestCase):
 
         diagnostic = str(raised.exception)
         self.assertIn("Master readiness timed out", diagnostic)
-        self.assertIn("INTERNAL_ERROR", diagnostic)
-        self.assertIn(HEALTH_MESSAGE, diagnostic)
+        self.assertIn("SERVICE_NOT_READY", diagnostic)
+        self.assertIn("request gate is closed", diagnostic)
 
     def test_process_exit_is_not_retried_as_readiness(self):
         self.case.process.poll.return_value = 7

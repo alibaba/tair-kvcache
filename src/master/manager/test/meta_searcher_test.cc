@@ -29,7 +29,6 @@
 #include "src/master/meta/simple/simple_kv_cache_backend.h"
 #include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
-#include "stub.h"
 
 using namespace kv_cache_manager;
 
@@ -267,7 +266,7 @@ TEST(CacheLocationMoveTest, RedisIdInterningAndCompactLayout) {
     size_t inserted = 0;
     for (int i = 0; inserted < 4096 && i < 1000000; ++i) {
         const std::string candidate = "key" + std::to_string(i);
-        if ((std::hash<std::string>{}(candidate) & 15) == overflow_shard) {
+        if ((std::hash<std::string>{}(candidate)&15) == overflow_shard) {
             bounded.Intern(candidate);
             ++inserted;
         }
@@ -639,30 +638,6 @@ ErrorCode BatchAddLocationForTest(MetaSearcher *meta_searcher,
 }
 } // namespace
 
-class FailingPersistentReadBackend : public MetaLocalBackend {
-public:
-    bool SupportsReservedWrite() const noexcept override { return true; }
-    ErrorCode GetHealth() const noexcept override { return health_.load(); }
-    void SetHealth(ErrorCode health) { health_.store(health); }
-    std::vector<ErrorCode> Get(RequestContext *context,
-                               const KeyTypeVec &keys,
-                               CacheLocationMapVector &locations,
-                               PropertyMapVector &properties) noexcept override {
-        auto result = MetaLocalBackend::Get(context, keys, locations, properties);
-        health_.store(EC_IO_ERROR);
-        return result;
-    }
-    std::vector<ErrorCode>
-    GetLocations(RequestContext *context, const KeyTypeVec &keys, CacheLocationMapVector &locations) noexcept override {
-        auto result = MetaLocalBackend::GetLocations(context, keys, locations);
-        health_.store(EC_IO_ERROR);
-        return result;
-    }
-
-private:
-    std::atomic<ErrorCode> health_{EC_OK};
-};
-
 class MetaSearcherTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -700,19 +675,6 @@ public:
             return nullptr;
         }
         return indexer;
-    }
-
-    FailingPersistentReadBackend *ReplaceWithFailingPersistentReadBackend() {
-        auto backend = std::make_unique<FailingPersistentReadBackend>();
-        EXPECT_EQ(EC_OK, backend->Init("test", ConstructMetaStorageBackendConfig()));
-        EXPECT_EQ(EC_OK, backend->Open());
-        auto *raw = backend.get();
-        auto &manager = *meta_indexer_->backend_manager_;
-        EXPECT_EQ(EC_OK, manager.persistent_backend_->Close());
-        manager.persistent_backend_ = std::move(backend);
-        manager.cache_backend_.reset();
-        manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
-        return raw;
     }
 
     FaultyTargetedLocationBackend *ReplaceWithFaultyBackend() {
@@ -804,185 +766,6 @@ public:
     std::shared_ptr<RequestContext> request_context_;
     StaticWeightSLPolicy policy_;
 };
-
-class MetaSearcherAppliedUsageTest : public MetaSearcherTest {
-public:
-    using TargetRmw = MetaIndexer::LocationResult (MetaIndexer::*)(RequestContext *,
-                                                                   const KeyVector &,
-                                                                   const LocationIdsPerKey &,
-                                                                   const LocationModifierFunc &) noexcept;
-
-    struct Outcome {
-        ErrorCode returned;
-        std::optional<ErrorCode> applied;
-    };
-
-    static std::vector<Outcome> Outcomes() {
-        return {{EC_TIMEOUT, EC_OK},
-                {EC_TIMEOUT, std::nullopt},
-                {EC_TIMEOUT, EC_NOENT},
-                {EC_NOENT, std::nullopt},
-                {EC_OK, std::nullopt}};
-    }
-
-    void SetUp() override {
-        MetaSearcherTest::SetUp();
-        ReplaceWithFaultyBackend(); // Keep Merge on its general location-result path.
-        active_ = this;
-        stubs_.set(ADDR(MetaIndexer, ReadModifyWriteBlock), BlockRmw);
-        stubs_.set(static_cast<TargetRmw>(ADDR(MetaIndexer, ReadModifyWriteTargetLocations)), TargetedRmw);
-        stubs_.set(ADDR(MetaIndexer, ReadModifyWriteLocation), LocationRmw);
-    }
-
-    void TearDown() override {
-        stubs_.reset(ADDR(MetaIndexer, ReadModifyWriteBlock));
-        stubs_.reset(static_cast<TargetRmw>(ADDR(MetaIndexer, ReadModifyWriteTargetLocations)));
-        stubs_.reset(ADDR(MetaIndexer, ReadModifyWriteLocation));
-        active_ = nullptr;
-        MetaSearcherTest::TearDown();
-    }
-
-    static LocationSpec Spec(uint64_t size) {
-        return LocationSpec("tp0", "event_report://127.0.0.1:8080/mem?s_v=11111111&size=" + std::to_string(size));
-    }
-
-    static CacheLocationConstPtr Location(uint64_t size) {
-        auto location =
-            std::make_shared<CacheLocation>("loc", CLS_SERVING, kType, 1, std::vector<LocationSpec>{Spec(size)});
-        location->set_create_time(1);
-        return location;
-    }
-
-    static MetaIndexer::Result
-    BlockRmw(void *, RequestContext *, const KeyVector &keys, const BlockIdsOnlyModifierFunc &modifier) {
-        MetaIndexer::Result result(keys.size());
-        result.ec = active_->outcome_.returned;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            PropertyMap properties;
-            CacheLocationMap locations;
-            const auto [action, ec] = modifier({}, EC_NOENT, i, properties, locations);
-            EXPECT_EQ(MA_OK, action);
-            EXPECT_EQ(EC_OK, ec);
-            result.error_codes[i] = active_->outcome_.returned;
-            if (active_->outcome_.applied) {
-                result.SetAppliedErrorCode(i, *active_->outcome_.applied);
-            }
-        }
-        return result;
-    }
-
-    static MetaIndexer::LocationResult TargetedRmw(void *,
-                                                   RequestContext *,
-                                                   const KeyVector &keys,
-                                                   const LocationIdsPerKey &ids,
-                                                   const LocationModifierFunc &modifier) {
-        MetaIndexer::LocationResult result(ids);
-        result.ec = active_->outcome_.returned;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            CacheLocationVector locations(ids[i].size(), Location(20));
-            PropertyMap properties;
-            const auto [action, errors] =
-                modifier(std::vector<ErrorCode>(ids[i].size(), EC_OK), ids[i], i, locations, properties);
-            EXPECT_NE(MA_SKIP, action);
-            EXPECT_EQ(std::vector<ErrorCode>(ids[i].size(), EC_OK), errors);
-            for (size_t j = 0; j < ids[i].size(); ++j) {
-                result.per_location_error_codes[i][j] = active_->outcome_.returned;
-                if (active_->outcome_.applied) {
-                    result.SetAppliedErrorCode(i, j, *active_->outcome_.applied);
-                }
-            }
-        }
-        return result;
-    }
-
-    static MetaIndexer::LocationResult LocationRmw(void *obj,
-                                                   RequestContext *context,
-                                                   const KeyVector &keys,
-                                                   const LocationIdsPerKey &ids,
-                                                   const LocationModifierFunc &modifier,
-                                                   bool,
-                                                   bool) {
-        return TargetedRmw(obj, context, keys, ids, modifier);
-    }
-
-    bool WasApplied() const { return outcome_.applied.value_or(outcome_.returned) == EC_OK; }
-
-    static constexpr DataStorageType kType = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
-    Outcome outcome_{EC_TIMEOUT, EC_OK};
-
-private:
-    inline static MetaSearcherAppliedUsageTest *active_ = nullptr;
-    Stub stubs_;
-};
-
-TEST_F(MetaSearcherAppliedUsageTest, AddAccountsForAppliedWritesWithoutChangingTimeoutResults) {
-    for (const auto outcome : Outcomes()) {
-        SCOPED_TRACE(static_cast<int>(outcome.returned));
-        outcome_ = outcome;
-        meta_indexer_->SetStorageUsageByType(kType, 100);
-        std::vector<MetaSearcher::AddLocationResult> results;
-
-        EXPECT_EQ(outcome.returned,
-                  meta_searcher_->BatchAddLocation(request_context_.get(), {1}, {Location(30)}, results));
-
-        ASSERT_EQ(1u, results.size());
-        EXPECT_EQ(outcome.returned, results.front().ec);
-        EXPECT_FALSE(results.front().location_id.empty());
-        EXPECT_EQ(WasApplied() ? 130u : 100u, meta_indexer_->GetStorageUsageByType(kType));
-    }
-}
-
-TEST_F(MetaSearcherAppliedUsageTest, ReplaceAndMergeAccountForAppliedSizesWithoutChangingResponses) {
-    for (const bool replace : {true, false}) {
-        SCOPED_TRACE(replace);
-        for (const auto outcome : Outcomes()) {
-            SCOPED_TRACE(static_cast<int>(outcome.returned));
-            outcome_ = outcome;
-            meta_indexer_->SetStorageUsageByType(kType, 100);
-            std::vector<ErrorCode> errors;
-            ErrorCode ec;
-            if (replace) {
-                ec = meta_searcher_->BatchReplaceLocationSpecs(
-                    request_context_.get(), {1}, {{{"loc", kType, CLS_SERVING, {Spec(10)}}}}, errors);
-            } else {
-                ec = meta_searcher_->BatchMergeLocationSpecs(
-                    request_context_.get(), {1}, {{{"loc", kType, CLS_SERVING, {Spec(50)}}}}, errors);
-            }
-
-            EXPECT_EQ(outcome.returned, ec);
-            EXPECT_EQ(std::vector<ErrorCode>{outcome.returned}, errors);
-            EXPECT_EQ(WasApplied() ? (replace ? 90u : 130u) : 100u, meta_indexer_->GetStorageUsageByType(kType));
-        }
-    }
-}
-
-TEST_F(MetaSearcherAppliedUsageTest, DeletesUseAppliedUsageAndKeepReturnedResultsAndAgeStatistics) {
-    for (int operation = 0; operation < 3; ++operation) {
-        SCOPED_TRACE(operation);
-        for (const auto outcome : Outcomes()) {
-            SCOPED_TRACE(static_cast<int>(outcome.returned));
-            outcome_ = outcome;
-            meta_indexer_->SetStorageUsageByType(kType, 100);
-            std::vector<std::vector<ErrorCode>> errors;
-            MetaSearcher::DeletedLocationAgeStats ages;
-            ErrorCode ec;
-            if (operation == 0) {
-                ec = meta_searcher_->BatchDeleteLocationSpecs(
-                    request_context_.get(), {1}, {{{"loc", {"tp0"}}}}, errors, nullptr, nullptr, &ages);
-                EXPECT_EQ(outcome.returned == EC_OK ? 1u : 0u, ages.count);
-            } else if (operation == 1) {
-                ec = meta_searcher_->BatchCADLocationStatus(
-                    request_context_.get(), {1}, {{{"loc", CLS_SERVING}}}, errors);
-            } else {
-                ec = meta_searcher_->BatchDeleteLocations(request_context_.get(), {1}, {{"loc"}}, errors);
-            }
-
-            EXPECT_EQ(outcome.returned, ec);
-            EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{outcome.returned}}), errors);
-            EXPECT_EQ(WasApplied() ? 80u : 100u, meta_indexer_->GetStorageUsageByType(kType));
-        }
-    }
-}
 
 TEST_F(MetaSearcherTest, TestBatchAddLocation) {
     // 准备测试数据
@@ -1495,10 +1278,10 @@ TEST_F(MetaSearcherTest, TestMambaIgnoresOtherGroupsAndPreservesFullAndStateRequ
     const MetaSearcher::KeyVector keys = {120100, 120101, 120102, 120103, 120104, 120105};
     const std::string host = "mamba-extra-groups:80";
     const std::vector<std::vector<std::string>> specs_by_key = {
-        {"fa", "fb", "la", "lb"},      // Complete checkpoint, no W/X data.
-        {"fa", "fb", "w", "x"},        // W/X cannot replace the L state.
-        {"fa", "fb", "la", "w"},       // One L group is still missing.
-        {"fa", "fb", "la", "lb"},      // Last complete checkpoint before the F gap.
+        {"fa", "fb", "la", "lb"},        // Complete checkpoint, no W/X data.
+        {"fa", "fb", "w", "x"},          // W/X cannot replace the L state.
+        {"fa", "fb", "la", "w"},         // One L group is still missing.
+        {"fa", "fb", "la", "lb"},        // Last complete checkpoint before the F gap.
         {"fa", "la", "lb", "w", "x"},  // W/X cannot replace a missing F spec.
         {"fa", "fb", "la", "lb", "w"}, // Complete data after the F gap cannot extend the prefix.
     };
@@ -1546,17 +1329,17 @@ TEST_F(MetaSearcherTest, TestMambaIgnoresOtherGroupsAndPreservesFullAndStateRequ
             for (size_t top_k : {0u, 1u}) {
                 SCOPED_TRACE(top_k);
                 std::vector<MetaSearcher::HostCacheMatch> matches;
-                ASSERT_EQ(
-                    EC_OK,
-                    meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
-                                                               test.keys,
-                                                               test.eagle,
-                                                               {"mem"},
-                                                               groups,
-                                                               matches,
-                                                               nullptr,
-                                                               top_k,
-                                                               {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
+                ASSERT_EQ(EC_OK,
+                          meta_searcher_->PrefixMatchWithMambaByHost(
+                              request_context_.get(),
+                              test.keys,
+                              test.eagle,
+                              {"mem"},
+                              groups,
+                              matches,
+                              nullptr,
+                              top_k,
+                              {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
                 if (test.expected == 0) {
                     EXPECT_TRUE(matches.empty());
                 } else {
@@ -1583,15 +1366,16 @@ TEST_F(MetaSearcherTest, TestMambaStillRequiresFullAndLinearGroupsWithOtherGroup
         for (size_t top_k : {0u, 1u}) {
             std::vector<MetaSearcher::HostCacheMatch> matches;
             EXPECT_EQ(EC_BADARGS,
-                      meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
-                                                                 {1},
-                                                                 false,
-                                                                 {},
-                                                                 groups,
-                                                                 matches,
-                                                                 nullptr,
-                                                                 top_k,
-                                                                 {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
+                      meta_searcher_->PrefixMatchWithMambaByHost(
+                          request_context_.get(),
+                          {1},
+                          false,
+                          {},
+                          groups,
+                          matches,
+                          nullptr,
+                          top_k,
+                          {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
             EXPECT_TRUE(matches.empty());
         }
     }
@@ -7449,84 +7233,4 @@ TEST_F(LocationLifetimeTest, ConcurrentDeletesObserveOneLifetime) {
     auto first = std::async(std::launch::async, remove);
     auto second = std::async(std::launch::async, remove);
     EXPECT_EQ(1u, first.get() + second.get());
-}
-
-TEST_F(MetaSearcherTest, PersistenceFailureDuringPrefixReadDoesNotBecomeMiss) {
-    ReplaceWithFailingPersistentReadBackend();
-    ASSERT_EQ(EC_OK, meta_searcher_->GetHealth());
-    CacheLocationVector locations;
-    const BlockMask mask = static_cast<size_t>(0);
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatch(request_context_.get(), {123}, mask, locations, &policy_));
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->GetHealth());
-}
-
-TEST_F(MetaSearcherTest, PersistenceFailureClearsReusedQueryOutputs) {
-    auto *backend = ReplaceWithFailingPersistentReadBackend();
-    backend->SetHealth(EC_IO_ERROR);
-    const KeyVector keys{123, 456};
-    const BlockMask mask = static_cast<size_t>(0);
-    const auto stale = MetaSearcherTestHelper::CreateCacheLocation(
-        DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {LocationSpec("spec", "nfs:///old")});
-    CacheLocationVector locations{stale};
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatch(request_context_.get(), keys, mask, locations, &policy_));
-    EXPECT_TRUE(locations.empty());
-    locations = {stale};
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, locations, &policy_));
-    EXPECT_TRUE(locations.empty());
-    locations = {stale};
-    EXPECT_EQ(EC_IO_ERROR,
-              meta_searcher_->ReverseRollSlideWindowMatch(request_context_.get(), keys, 1, locations, &policy_));
-    EXPECT_TRUE(locations.empty());
-
-    LocationsPerKey backend_locations{{stale}};
-    EXPECT_EQ(
-        EC_IO_ERROR,
-        meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(), keys, backend_locations, &policy_, {}));
-    ASSERT_EQ(keys.size(), backend_locations.size());
-    for (const auto &row : backend_locations) {
-        EXPECT_TRUE(row.empty());
-    }
-    CacheLocationMapVector maps{{{"old", stale}}};
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, maps));
-    EXPECT_TRUE(maps.empty());
-    maps = {{{"old", stale}}};
-    PropertyMapVector properties{{{"BP#old", "value"}}};
-    std::vector<ErrorCode> errors{EC_OK};
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetRawMeta(request_context_.get(), keys, maps, properties, errors));
-    EXPECT_TRUE(maps.empty());
-    EXPECT_TRUE(properties.empty());
-    EXPECT_TRUE(errors.empty());
-
-    std::vector<MetaSearcher::HostCacheMatch> matches{{"old-host", 1, 1}};
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->PrefixMatchByHost(request_context_.get(), keys, false, {}, matches));
-    EXPECT_TRUE(matches.empty());
-    matches = {{"old-host", 1, 1}};
-    EXPECT_EQ(EC_IO_ERROR,
-              meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(), keys, false, {}, {}, matches));
-    EXPECT_TRUE(matches.empty());
-    matches = {{"old-host", 1, 1}};
-    EXPECT_EQ(EC_IO_ERROR,
-              meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(), keys, 1, false, {}, {}, matches));
-    EXPECT_TRUE(matches.empty());
-}
-
-TEST_F(MetaSearcherTest, PersistenceFailureDuringRawReadClearsReadValues) {
-    auto *backend = ReplaceWithFailingPersistentReadBackend();
-    const auto location =
-        std::make_shared<CacheLocation>("location",
-                                        CLS_SERVING,
-                                        DataStorageType::DATA_STORAGE_TYPE_NFS,
-                                        1,
-                                        std::vector<LocationSpec>{LocationSpec("spec", "nfs:///current")});
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
-              backend->Put(nullptr, {123}, {{{"location", location}}}, {{{"BP#owner", "current"}}}));
-    ASSERT_EQ(EC_OK, meta_searcher_->GetHealth());
-    CacheLocationMapVector maps;
-    PropertyMapVector properties;
-    std::vector<ErrorCode> errors;
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->BatchGetRawMeta(request_context_.get(), {123}, maps, properties, errors));
-    EXPECT_TRUE(maps.empty());
-    EXPECT_TRUE(properties.empty());
-    EXPECT_TRUE(errors.empty());
-    EXPECT_EQ(EC_IO_ERROR, meta_searcher_->GetHealth());
 }

@@ -188,10 +188,6 @@ class RestartCase:
                     pending.remove(instance)
                 elif code in ("SERVICE_NOT_READY", "SERVER_NOT_LEADER"):
                     continue
-                elif (code == "INTERNAL_ERROR" and
-                      "metadata backend is recovering or unavailable" in status.get("message", "")):
-                    # Recovery and unavailable storage share this wire status; both remain bounded by the deadline.
-                    continue
                 else:
                     raise AssertionError(f"Master readiness rejected for {instance}: {response}")
             if not pending:
@@ -214,7 +210,7 @@ class RestartCase:
             [str(self.master), "-c", str(self.config)], cwd=self.root,
             env=environment, stdout=self.log, stderr=subprocess.STDOUT
         )
-        # Election precedes the request gate, and each Instance recovers independently after that gate opens.
+        # Election precedes the request gate; cached reads retain persistent fallback during recovery.
         self.wait_ready(allow_missing=self.term == 1)
 
     def stop(self):

@@ -12,7 +12,6 @@ class MergeOperator;
 }
 namespace kv_cache_manager::rocks_meta_detail {
 // Values are opaque RedisLocationCodec fields, including compact binary values.
-// The codec never interprets a Location, property, or JSON document.
 // KFM1 values and KFD1 operands use little-endian lengths and a CRC32 trailer.
 // Failed encoding/decoding leaves the caller's output unchanged.
 bool EncodeFields(const FieldMap &fields, std::string *encoded) noexcept;

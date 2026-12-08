@@ -15,23 +15,12 @@ py_library(
         "//integration_test:kv_cache_manager_install",
     ],
     imports = [".."],
-    deps = [
-        "//src/master/protocol/protobuf:admin_service_py_proto",
-        "//src/master/protocol/protobuf:meta_service_py_proto",
-        "@pip_cpu//grpcio",
-        "@pip_cpu//protobuf",
-    ],
+    deps = [],
 )
 
 py_test(
     name = "TestBaseTest",
     srcs = ["test_base_test.py"],
     main = "test_base_test.py",
-    deps = [
-        ":test_base",
-        "//src/master/protocol/protobuf:admin_service_py_proto",
-        "//src/master/protocol/protobuf:meta_service_py_proto",
-        "@pip_cpu//grpcio",
-        "@pip_cpu//protobuf",
-    ],
+    deps = [":test_base"],
 )

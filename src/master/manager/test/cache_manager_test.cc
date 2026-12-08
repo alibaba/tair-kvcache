@@ -672,13 +672,6 @@ private:
     bool released_ = false;
 };
 
-class PersistenceHealthBackend : public MetaLocalBackend {
-public:
-    bool SupportsReservedWrite() const noexcept override { return true; }
-    ErrorCode GetHealth() const noexcept override { return health.load(); }
-    std::atomic<ErrorCode> health{EC_OK};
-};
-
 class CacheManagerTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -1477,31 +1470,6 @@ TEST_F(CacheManagerTest, TestRemoveInstanceRetriesAfterMetadataDeleteFailure) {
     EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry_ctx, "default", "test_instance"));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
-}
-
-TEST_F(CacheManagerTest, TestRemoveInstancePreparedRetirementSkipsTrimAndDrainsIndexerOwners) {
-    ASSERT_EQ(EC_OK,
-              cache_manager_->TrimCache(
-                  request_context_.get(), "test_instance", proto::meta::TrimStrategy::TS_REMOVE_ALL_CACHE));
-    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
-    ASSERT_NE(nullptr, indexer);
-    ASSERT_EQ(EC_OK, indexer->backend_manager_->Retire());
-    ASSERT_TRUE(indexer->IsRetiring());
-
-    Stub stub;
-    stub.set(ADDR(MetaIndexer, TrimResidues), remove_instance_trim_stub::Fail);
-    auto remove = std::async(std::launch::async, [this] {
-        RequestContext context("retry_prepared_retirement");
-        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
-    });
-    for (int i = 0; i < 3000 && cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
-    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
-    indexer.reset();
-    EXPECT_EQ(EC_OK, remove.get());
-    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
 TEST_F(CacheManagerTest, TestRemoveInstanceRetainsIndexerAfterTrimFailure) {
@@ -14374,16 +14342,15 @@ TEST_F(SnapshotBatchTest, CommitsOnlyAfterLastBatchAndKeepsAllMediaOfAKeyTogethe
     const std::pair<ErrorCode, proto::meta::ReportEventResponse> baseline =
         CallReportEvent(MakeSnapshotRequest(host_, {}), "batch_commit_baseline");
     ASSERT_EQ(EC_OK, baseline.first);
-    KeyVector keys{101};
-    std::set<int32_t> shards{indexer_->GetMutexShardIndex(keys.front())};
-    // Distinct shards guarantee a split regardless of the host-specific hash seed.
-    for (int64_t candidate = 102; candidate < 4096 && keys.size() < 3; ++candidate) {
-        if (shards.insert(indexer_->GetMutexShardIndex(candidate)).second) {
-            keys.push_back(candidate);
+    KeyVector keys{101, 103, 105};
+    std::vector<std::vector<int32_t>> batches;
+    for (int64_t candidate = 105; candidate < 4096; ++candidate) {
+        keys[2] = candidate;
+        batches = indexer_->GetWriteBatches(keys);
+        if (batches.size() > 1u) {
+            break;
         }
     }
-    ASSERT_EQ(3u, keys.size());
-    const std::vector<std::vector<int32_t>> batches = indexer_->GetWriteBatches(keys);
     ASSERT_GT(batches.size(), 1u);
     proto::meta::ReportEventRequest request =
         MakeSnapshotRequest(host_, {{keys[2], "e"}, {keys[0], "a"}, {keys[1], "c"}});
@@ -14783,31 +14750,6 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     }
     EXPECT_EQ(1u, final[1].size());
     EXPECT_EQ(1u, final[2].size());
-}
-
-TEST_F(CacheManagerTest, RecoveringAndFailedMetadataReturnErrorsInsteadOfCacheMiss) {
-    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
-    ASSERT_NE(nullptr, indexer);
-    auto config = std::make_shared<MetaStorageBackendConfig>();
-    auto persistent = std::make_unique<PersistenceHealthBackend>();
-    ASSERT_EQ(EC_OK, persistent->Init("test_instance", config));
-    ASSERT_EQ(EC_OK, persistent->Open());
-    auto *health = persistent.get();
-    auto cache = std::make_unique<MetaLocalBackend>();
-    ASSERT_EQ(EC_OK, cache->Init("test_instance", config));
-    ASSERT_EQ(EC_OK, cache->Open());
-    auto &manager = *indexer->backend_manager_;
-    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
-    manager.persistent_backend_ = std::move(persistent);
-    manager.cache_backend_ = std::move(cache);
-    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
-    const BlockMask mask = static_cast<size_t>(0);
-    EXPECT_EQ(EC_TIMEOUT,
-              cache_manager_->GetCacheMeta(request_context_.get(), "test_instance", {123}, {}, mask, 0).first);
-    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
-    health->health.store(EC_IO_ERROR);
-    EXPECT_EQ(EC_IO_ERROR,
-              cache_manager_->GetCacheMeta(request_context_.get(), "test_instance", {123}, {}, mask, 0).first);
 }
 
 } // namespace kv_cache_manager

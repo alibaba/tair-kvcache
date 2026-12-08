@@ -10,7 +10,6 @@
 
 namespace kv_cache_manager {
 
-// Persistent secondary for the existing Local serving index.
 class MetaRocksBackend : public MetaStorageBackend {
 public:
     MetaRocksBackend();
@@ -20,28 +19,11 @@ public:
     std::string GetStorageType() noexcept override;
     size_t GetMemUsage() const noexcept override;
     int64_t GetOldestAccessTime() const noexcept override { return INT64_MAX; }
-    ErrorCode GetHealth() const noexcept override;
-    bool SupportsReservedWrite() const noexcept override { return true; }
 
     ErrorCode Init(const std::string &instance_id,
                    const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept override;
     ErrorCode Open() noexcept override;
     ErrorCode Close() noexcept override;
-    ErrorCode Retire() noexcept override;
-    ErrorCode ReserveWrite(MetaWriteKind kind,
-                           RequestContext *request_context,
-                           const KeyVector &keys,
-                           const CacheLocationMapVector *locations,
-                           const PropertyMapVector *properties,
-                           const LocationIdsPerKey *location_ids,
-                           std::unique_ptr<MetaWriteReservation> *reservation) noexcept override;
-    ErrorCode ReserveStrictWrite(MetaWriteKind kind,
-                                 RequestContext *request_context,
-                                 const KeyVector &keys,
-                                 const CacheLocationMapVector *locations,
-                                 const PropertyMapVector *properties,
-                                 const LocationIdsPerKey *location_ids,
-                                 std::unique_ptr<MetaWriteReservation> *reservation) noexcept override;
 
     std::vector<ErrorCode> Put(RequestContext *request_context,
                                const KeyVector &keys,
@@ -129,24 +111,23 @@ public:
     void SetBeforeWriteHookForTesting(size_t queue_index, std::function<ErrorCode()> hook);
 
 private:
+    enum class WriteKind {
+        kPut,
+        kUpsert,
+        kDelete,
+        kDeleteLocations
+    };
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
-    ErrorCode ReserveWriteImpl(MetaWriteKind kind,
-                               const KeyVector &keys,
-                               const CacheLocationMapVector *locations,
-                               const PropertyMapVector *properties,
-                               const LocationIdsPerKey *location_ids,
-                               std::unique_ptr<MetaWriteReservation> *reservation,
-                               bool allow_drop,
-                               uint64_t extra_bytes = 0) noexcept;
     ErrorCode SubmitMetadata(const FieldMap *fields) noexcept;
-    std::vector<ErrorCode> Submit(MetaWriteKind kind,
+    std::vector<ErrorCode> Submit(WriteKind kind,
                                   RequestContext *request_context,
                                   const KeyVector &keys,
                                   const CacheLocationMapVector *locations,
                                   const PropertyMapVector *properties,
                                   const LocationIdsPerKey *location_ids,
-                                  const std::vector<ErrorCode> *previous_error_codes) noexcept;
+                                  const std::vector<ErrorCode> *previous_error_codes,
+                                  bool force_enqueue = false) noexcept;
 };
 } // namespace kv_cache_manager

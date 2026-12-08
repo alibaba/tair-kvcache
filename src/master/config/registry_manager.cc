@@ -147,8 +147,7 @@ bool RegistryManager::ValidateAutomaticQuota(const InstanceGroup &group, std::st
         for (const auto &name : associated) {
             const auto backend = manager->GetDataStorageBackend(name);
             if (backend && ToBaseType(backend->GetType()) == type && !backend->SupportsStorageCapacity()) {
-                invalid_fields +=
-                    "{quota: storage '" + name + "' does not support automatic capacity; use fixed quota}";
+                invalid_fields += "{quota: storage '" + name + "' does not support automatic capacity; use fixed quota}";
                 return false;
             }
         }

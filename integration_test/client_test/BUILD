@@ -11,9 +11,9 @@ cc_library(
         "service_process_controller.h",
     ],
     deps = [
+        "//kv_cache_manager/client",
         "//src/master/common:logger",
         "//src/master/common:unittest",
-        "//kv_cache_manager/client",
     ],
 )
 
@@ -51,7 +51,7 @@ cc_binary(
     name = "rocksdb_client_probe",
     testonly = True,
     srcs = ["rocksdb_client_probe.cc"],
-    deps = ["//kv_cache_manager/client:client"],
+    deps = ["//kv_cache_manager/client"],
 )
 
 py_test(

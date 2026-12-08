@@ -6318,55 +6318,14 @@ TEST_F(CacheReclaimerTest, TestReclaimCronBacksOffWhenExecutorRejects) {
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetSamplingSize(request_context_.get(), 1));
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetBatchingSize(request_context_.get(), 1));
 
-    struct Observation {
-        std::mutex mutex;
-        std::condition_variable changed;
-        std::optional<std::chrono::steady_clock::time_point> rejected_at;
-        std::optional<std::chrono::steady_clock::time_point> next_round_at;
-    };
-    static Observation observation;
-    {
-        std::lock_guard<std::mutex> lock(observation.mutex);
-        observation.rejected_at.reset();
-        observation.next_round_at.reset();
-    }
-    stub_.set(
-        static_cast<spe_submit_async_loc>(ADDR(SchedulePlanExecutor, SubmitAsync)),
-        +[](void *obj, const CacheLocationDelRequest &request) {
-            auto result = SchedulePlanExecutor_SubmitAsync_stub(obj, request);
-            if (!result.accepted) {
-                std::lock_guard<std::mutex> lock(observation.mutex);
-                if (!observation.rejected_at) {
-                    observation.rejected_at = std::chrono::steady_clock::now();
-                }
-            }
-            return result;
-        });
-    stub_.set(
-        ADDR(RegistryManager, ListInstanceGroup), +[](void *obj, RequestContext *context) {
-            const auto now = std::chrono::steady_clock::now();
-            {
-                std::lock_guard<std::mutex> lock(observation.mutex);
-                if (observation.rejected_at && !observation.next_round_at) {
-                    observation.next_round_at = now;
-                    observation.changed.notify_all();
-                }
-            }
-            return RegistryManager_ListInstanceGroup_stub(obj, context);
-        });
-
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
-    bool observed = false;
-    {
-        std::unique_lock<std::mutex> lock(observation.mutex);
-        observed = observation.changed.wait_for(
-            lock, std::chrono::seconds(5), [] { return observation.next_round_at.has_value(); });
-    }
+    ASSERT_TRUE(WaitUntilSubmittedDelRequests(std::chrono::seconds(1)));
+    const auto submit_count_after_first_round = SubmittedDelRequestCount();
+    const auto list_count_after_first_round = ListInstanceGroupCallCount();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(submit_count_after_first_round, SubmittedDelRequestCount());
+    EXPECT_EQ(list_count_after_first_round, ListInstanceGroupCallCount());
     cache_reclaimer_->Stop();
-
-    ASSERT_TRUE(observed);
-    // Observe the worker's actual delay, rather than assuming the test thread wakes within one polling interval.
-    EXPECT_GE(*observation.next_round_at - *observation.rejected_at, polling_interval);
     EXPECT_GT(cache_reclaimer_->get_cache_reclaimer_reclaim_no_progress_backoff_count_metrics(), 0);
 }
 
@@ -7448,12 +7407,12 @@ std::vector<ErrorCode> limited_copy_results;
 // This dispatch fixture stubs metadata and does not exercise actual backend
 // submission. Model the BatchSubmit group gate separately from its candidate
 // input; the real gate/byte-credit path is covered in MigrationManagerTest.
-std::vector<ErrorCode>
-MigrationManager_BatchSubmitWithGroupLimit_stub(void *obj,
-                                                const std::string &trace_id,
-                                                std::vector<MigrationManager::MigrationRequest> requests,
-                                                MigrationManager::CopyConcurrencyLimit copy_limit,
-                                                bool lifecycle_lock_held) {
+std::vector<ErrorCode> MigrationManager_BatchSubmitWithGroupLimit_stub(
+    void *obj,
+    const std::string &trace_id,
+    std::vector<MigrationManager::MigrationRequest> requests,
+    MigrationManager::CopyConcurrencyLimit copy_limit,
+    bool lifecycle_lock_held) {
     MigrationManager_BatchSubmit_stub(obj, trace_id, requests, copy_limit, lifecycle_lock_held);
     auto *manager = static_cast<MigrationManager *>(obj);
     const auto active = manager->ActiveTaskCountForGroup(copy_limit.instance_group_name);

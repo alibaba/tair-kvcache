@@ -32,7 +32,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ---
 
-元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引，通过预留队列和字段 Merge 写入每个 Instance 的本地数据库。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。
+元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引和读写、恢复流程，由 RocksDB 保存每个 Instance 的元数据。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。
 
 ## 2. 模块职责
 

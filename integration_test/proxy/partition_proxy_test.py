@@ -5,7 +5,6 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 import re
-import shutil
 import signal
 from pathlib import Path
 import socket
@@ -21,34 +20,6 @@ from src.master.protocol.protobuf import meta_service_pb2_grpc as rpc
 
 from src.master.protocol.protobuf import proxy_control_service_pb2 as control
 from src.master.protocol.protobuf import proxy_control_service_pb2_grpc as control_rpc
-
-
-_started_services = {}
-
-
-def save_failure_diagnostics(root):
-    outputs = os.getenv("TEST_UNDECLARED_OUTPUTS_DIR")
-    if not outputs:
-        return
-    processes = [{"service": str(directory.relative_to(root)), "pid": process.pid,
-                  "returncode": process.poll()} for directory, process in _started_services.items()]
-    files = [path for path in root.rglob("*") if path.is_file() and
-             ("logs" in path.relative_to(root).parts or path.name in ("output", "stdout", "stderr", "redis.log"))]
-    Path(outputs).mkdir(parents=True, exist_ok=True)
-    destination = Path(tempfile.mkdtemp(prefix="partition-proxy-failure-", dir=outputs))
-    (destination / "processes.json").write_text(json.dumps(processes, indent=2))
-    errors = []
-    for source in files:
-        relative = source.relative_to(root)
-        try:
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-        except OSError as error:
-            errors.append({"file": str(relative), "error": str(error)})
-    if errors:
-        (destination / "copy-errors.json").write_text(json.dumps(errors, indent=2))
-    print("Saved failure diagnostics to", destination, file=sys.stderr)
 
 
 def http(port, method, data, expected_status=200):
@@ -86,7 +57,6 @@ def start(binary, directory, options, stack, *, allow_kill=False):
     for key, value in options.items():
         args.extend(["-e", f"{key}={value}"])
     process = subprocess.Popen(args, cwd=directory, stdout=logfile, stderr=subprocess.STDOUT)
-    _started_services[directory] = process
 
     def stop():
         if process.poll() is None:
@@ -154,7 +124,6 @@ def start_coordination(root, port, stack):
     server = subprocess.Popen([redis_binary, "--bind", "127.0.0.1", "--port", str(port),
                                "--dir", str(data), "--save", "", "--appendonly", "no"],
                               stdout=logfile, stderr=subprocess.STDOUT)
-    _started_services[data] = server
     def stop_redis():
         if server.poll() is None:
             server.terminate()
@@ -627,10 +596,6 @@ if __name__ == "__main__":
         try:
             run(str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).resolve()), root, stack)
         except BaseException:
-            try:
-                save_failure_diagnostics(root)
-            except Exception as error:
-                print("Could not save failure diagnostics:", error, file=sys.stderr)
             for logfile in root.glob("*/output"):
                 print(logfile.parent.name, logfile.read_text(errors="replace")[-1500:], file=sys.stderr)
             raise

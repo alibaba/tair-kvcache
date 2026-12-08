@@ -23,9 +23,9 @@ struct SingleLocationRmwScratch;
 //   * Dual-backend: persistent (source-of-truth) + cache (hot cache).
 //     Writes go persistent-first then cache; reads are cache-first,
 //     falling back to persistent during Recover.
-//     memory_primary makes Local the write primary after recovery. Reserved
-//     persistent backends also use Local-first in Running so a WAL timeout
-//     cannot leave the serving cache behind a write that completes later.
+//     memory_primary keeps that write order during Recover, then makes local
+//     the ordinary-write primary after recovery; Redis remains the recovery
+//     source and backup.
 //   * Single-backend: persistent only (cache is null, no Recover).
 //
 // Callers must partition requests via MetaIndexer::MakeBatches and hold
@@ -49,27 +49,13 @@ public:
 
     ErrorCode Open() noexcept;
     ErrorCode Close() noexcept;
-    ErrorCode Retire() noexcept;
-    // Metadata deletion is durable; retries must only release resources.
-    bool IsRetiring() const noexcept { return retire_prepared_.load(std::memory_order_acquire); }
 
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
-    // Reserved local-first persistence requires a complete recovered index.
-    // Other backends retain their existing recovery and error semantics.
-    ErrorCode GetHealth() const noexcept;
 
     // ----- Write APIs -----
-    // Internal accounting follows the actual Local mutation independently of
-    // WAL completion. Empty results retain the legacy returned-result contract.
-    struct WriteOutcome {
-        std::vector<ErrorCode> local_results;
-        int32_t local_reclaimed_count = 0;
-    };
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
-    std::vector<ErrorCode>
-    Put(RequestContext *request_context, BatchMetaData &batch, WriteOutcome *outcome = nullptr) noexcept;
-    std::vector<ErrorCode>
-    Upsert(RequestContext *request_context, BatchMetaData &batch, WriteOutcome *outcome = nullptr) noexcept;
+    std::vector<ErrorCode> Put(RequestContext *request_context, BatchMetaData &batch) noexcept;
+    std::vector<ErrorCode> Upsert(RequestContext *request_context, BatchMetaData &batch) noexcept;
     std::vector<ErrorCode> UpsertSingleLocations(RequestContext *request_context,
                                                  const KeyVector &keys,
                                                  const LocationIdRefVector &location_ids,
@@ -88,19 +74,16 @@ public:
                                                        const std::vector<size_t> &read_indices,
                                                        std::vector<ErrorCode> &out_results,
                                                        SingleLocationRmwScratch &scratch) noexcept;
-    std::vector<ErrorCode>
-    Delete(RequestContext *request_context, const KeyVector &keys, WriteOutcome *outcome = nullptr) noexcept;
+    std::vector<ErrorCode> Delete(RequestContext *request_context, const KeyVector &keys) noexcept;
     std::vector<ErrorCode> Delete(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const LocationIdsPerKey &location_ids,
-                                  int32_t &out_reclaimed_count,
-                                  WriteOutcome *outcome = nullptr) noexcept;
+                                  int32_t &out_reclaimed_count) noexcept;
     std::vector<ErrorCode> DeleteLocationsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
                                                          const LocationIdsPerKey &location_ids,
                                                          int32_t &out_reclaimed_count,
-                                                         bool local_primary,
-                                                         WriteOutcome *outcome = nullptr) noexcept;
+                                                         bool local_primary) noexcept;
     ErrorCode
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 
@@ -215,9 +198,11 @@ public:
     // Capture once under the RMW shard fence for the deletion write order.
     // Cached maintenance reads always use hot, independently of this route.
     bool UseLocalPrimaryForMaintenance() const noexcept {
-        return GetRecoverState() == RecoverState::kRunning && (memory_primary_ || UsesReservedLocalWrites());
+        return memory_primary_ && GetRecoverState() == RecoverState::kRunning;
     }
-    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
+    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept {
+        return cache_backend_ || Sync(keys);
+    }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
 
@@ -249,34 +234,15 @@ private:
     struct WriteRoute {
         MetaStorageBackend &primary;
         MetaStorageBackend *secondary;
-        // When true, mutate the cache before publishing the persistent backup.
+        // When true, the local primary result is authoritative; the persistent
+        // secondary is a best-effort backup whose result does not fail the operation.
         bool local_primary;
     };
     WriteRoute GetWriteRoute(bool local_primary) noexcept {
-        local_primary = local_primary || UsesReservedLocalWrites();
         return {local_primary ? *cache_backend_ : *persistent_backend_,
                 local_primary ? persistent_backend_.get() : cache_backend_.get(),
                 local_primary};
     }
-    bool UsesReservedLocalWrites() const noexcept {
-        return cache_backend_ && persistent_backend_ && persistent_backend_->SupportsReservedWrite() &&
-               GetRecoverState() == RecoverState::kRunning;
-    }
-    ErrorCode StorageHealth() const noexcept;
-    ErrorCode ReserveLocalWrite(const WriteRoute &,
-                                MetaWriteKind,
-                                RequestContext *,
-                                const KeyVector &,
-                                const CacheLocationMapVector *,
-                                const PropertyMapVector *,
-                                const LocationIdsPerKey *,
-                                std::unique_ptr<MetaWriteReservation> &,
-                                bool require_persistence = false) noexcept;
-    std::vector<ErrorCode> PublishLocalWrite(std::unique_ptr<MetaWriteReservation> &,
-                                             MetaWriteKind,
-                                             const KeyVector &,
-                                             const std::vector<ErrorCode> &) noexcept;
-    std::atomic<ErrorCode> persistence_error_{EC_OK};
     std::vector<ErrorCode>
     WritePrimary(RequestContext *request_context, BatchMetaData &batch, const WriteRoute &route, bool replace) noexcept;
     void AsyncRecoverTask() noexcept;
@@ -300,9 +266,7 @@ private:
     // Delete keys that have no remaining location fields. Returns reclaimed count.
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
-                                  const std::vector<ErrorCode> &delete_results,
-                                  int32_t *out_local_reclaimed_count = nullptr,
-                                  const std::vector<ErrorCode> *completion_results = nullptr) noexcept;
+                                  const std::vector<ErrorCode> &delete_results) noexcept;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;
@@ -317,7 +281,6 @@ private:
     // std::terminate even though Open() is noexcept).
     mutable std::mutex lifecycle_mutex_;
     bool opened_ = false;
-    std::atomic<bool> retire_prepared_{false};
 
     mutable std::mutex deleted_keys_mutex_;
     std::unordered_set<KeyType> deleted_keys_;
