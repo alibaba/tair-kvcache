@@ -9,6 +9,8 @@
 #include "src/master/common/build_version.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
 #include "src/master/config/leader_elector.h"
@@ -39,6 +41,7 @@
 #include "src/master/service/http_service/debug_service_http.h"
 #include "src/master/service/http_service/meta_service_http.h"
 #include "src/master/service/meta_service_impl.h"
+#include "src/master/service/proxy/partition_reporter.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/report_event_body_budget.h"
 
@@ -70,6 +73,19 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
 
+    if (!config.ProxyDiscoveryUri().empty()) {
+        const StandardUri uri(config.GetCoordinationUri());
+        partition_cluster_ = uri.GetParam("cluster_name");
+        if (partition_cluster_.empty() || (uri.GetProtocol() != "file" && uri.GetProtocol() != "redis")) {
+            KVCM_LOG_ERROR("partition mode requires shared file or redis coordination and a cluster_name");
+            return false;
+        }
+        partition_reporter_ = std::make_shared<PartitionReporter>();
+        if (!partition_reporter_->Init(config.ProxyDiscoveryUri())) {
+            KVCM_LOG_ERROR("invalid proxy discovery URI");
+            return false;
+        }
+    }
     if (!CreateLeaderElector()) {
         return false;
     }
@@ -156,12 +172,12 @@ bool Server::Init(const ServerConfig &config) {
     return true;
 }
 
-void Server::OnBecomeLeader() {
+bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
     ErrorCode ec = registry_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
-        return;
+        return false;
     }
 
     if (!is_startup_loaded_) {
@@ -176,12 +192,12 @@ void Server::OnBecomeLeader() {
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager recover failed");
-        return;
+        return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache garbage collector start failed, ec[%d]", static_cast<int>(ec));
-        return;
+        return false;
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
@@ -194,9 +210,11 @@ void Server::OnBecomeLeader() {
             }
         })) {
         KVCM_LOG_INFO("recover end");
+        return true;
     } else {
         KVCM_LOG_INFO("recover finished after leadership was revoked, cleanup required");
     }
+    return false;
 }
 
 void Server::OnNoLongerLeader() {
@@ -278,24 +296,7 @@ bool Server::Start() {
         return false;
     }
 
-    // wire up instance-removal callback: invalidate per-instance
-    // collector caches on both gRPC and HTTP meta services
-    // registered before leader election so no RemoveInstance can arrive
-    // before the callback is in place (API_CALL_GUARD rejects requests
-    // when not leader)
-    std::weak_ptr<MetaServiceGRpc> grpc_weak = meta_service_;
-    std::weak_ptr<MetaServiceHttp> http_weak = meta_http_service_;
-    cache_manager_->SetOnInstanceRemoved(
-        [grpc_weak = std::move(grpc_weak), http_weak = std::move(http_weak)](const std::string &instance_id) {
-            if (const auto grpc = grpc_weak.lock()) {
-                grpc->InvalidateCollectorCache(instance_id);
-            }
-            if (const auto http = http_weak.lock()) {
-                http->InvalidateCollectorCache(instance_id);
-            }
-        });
-
-    if (!leader_elector_->Start()) {
+    if (!partition_reporter_ && !leader_elector_->Start()) {
         KVCM_LOG_ERROR("leader_elector start failed");
         return false;
     }
@@ -333,6 +334,21 @@ bool Server::StartRpcServer() {
 
     meta_service_ = std::make_shared<MetaServiceGRpc>(
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
+    if (partition_reporter_) {
+        meta_service_->SetRouteGuard(
+            [this, reporter = partition_reporter_](const grpc::ServerContext &context, const RouteKey &route) {
+                const auto &metadata = context.client_metadata();
+                auto matches = [&](const char *name, uint64_t value) {
+                    const auto it = metadata.find(name);
+                    return it != metadata.end() &&
+                           std::string_view(it->second.data(), it->second.size()) == std::to_string(value);
+                };
+                const auto epoch = leader_elector_->ReadyEpoch();
+                return epoch && matches("kvcm-leader-epoch", epoch) && reporter->Accepts(route) &&
+                       matches("kvcm-route-version", kRouteProtocolVersion) &&
+                       matches("kvcm-partition", reporter->partition());
+            });
+    }
     admin_service_.reset(new AdminServiceGRpc(metrics_registry_, admin_impl_));
     debug_service_.reset(new DebugServiceGRpc(metrics_registry_, debug_impl_));
 
@@ -341,6 +357,7 @@ bool Server::StartRpcServer() {
     debug_service_->Init();
 
     grpc::ServerBuilder builder;
+    builder.SetMaxReceiveMessageSize(kMetaGrpcMaxReceiveMessageBytes);
     const int max_threads =
         ConfigureGrpcServer(builder,
                             config_.GetServiceGrpcMaxThreads(),
@@ -419,10 +436,8 @@ bool Server::StartHttpServer() {
     int32_t http_port = config_.GetServiceHttpPort();
     int32_t admin_http_port = config_.GetServiceAdminHttpPort();
 
-    const int32_t configured_io_thread_num = config_.GetServiceIoThreadNum();
-    const size_t io_thread_num = configured_io_thread_num > 0 ? static_cast<size_t>(configured_io_thread_num)
-                                                              : std::thread::hardware_concurrency();
-    KVCM_LOG_INFO("HTTP server io_thread_num=%zu (configured=%d)", io_thread_num, configured_io_thread_num);
+    const auto io_thread_num = config_.ResolveServiceIoThreadNum(std::thread::hardware_concurrency());
+    KVCM_LOG_INFO("HTTP server io_thread_num=%u (configured=%d)", io_thread_num, config_.GetServiceIoThreadNum());
 
     meta_http_service_ = std::make_shared<MetaServiceHttp>(
         metrics_registry_,
@@ -439,6 +454,12 @@ bool Server::StartHttpServer() {
                                                              config_.prometheus_common_tags());
     debug_http_service_ = std::make_shared<DebugServiceHttp>(metrics_registry_, debug_impl_);
 
+    if (partition_reporter_) {
+        admin_http_service_->RegisterPartitionTargetHandler(
+            [this](uint32_t partition, uint32_t count) { return SetPartitionTarget(partition, count); });
+        meta_http_service_->SetPartitionChecker(
+            [reporter = partition_reporter_](const RouteKey &route) { return reporter->Accepts(route); });
+    }
     meta_http_service_->Init();
     admin_http_service_->Init();
     debug_http_service_->Init();
@@ -450,6 +471,23 @@ bool Server::StartHttpServer() {
     if (config_.IsEnableDebugService()) {
         debug_http_service_->RegisterHandler();
     }
+
+    // wire up instance-removal callback: invalidate per-instance
+    // collector caches on both gRPC and HTTP meta services
+    // registered before leader election so no RemoveInstance can arrive
+    // before the callback is in place (API_CALL_GUARD rejects requests
+    // when not leader)
+    std::weak_ptr<MetaServiceGRpc> grpc_weak = meta_service_;
+    std::weak_ptr<MetaServiceHttp> http_weak = meta_http_service_;
+    cache_manager_->SetOnInstanceRemoved(
+        [grpc_weak = std::move(grpc_weak), http_weak = std::move(http_weak)](const std::string &instance_id) {
+            if (const auto grpc = grpc_weak.lock()) {
+                grpc->InvalidateCollectorCache(instance_id);
+            }
+            if (const auto http = http_weak.lock()) {
+                http->InvalidateCollectorCache(instance_id);
+            }
+        });
 
     // 在单独的线程中启动HTTP服务
     meta_http_thread_ = std::thread([this, http_port, io_thread_num]() {
@@ -560,10 +598,7 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
 bool Server::CreateLeaderElector() {
     auto coordination_uri = config_.GetCoordinationUri();
     std::string node_id = config_.GetLeaderElectorNodeId();
-    std::string host = config_.GetAdvertisedHost();
-    if (host.empty()) {
-        host = NetUtil::GetLocalIp();
-    }
+    const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
@@ -574,12 +609,22 @@ bool Server::CreateLeaderElector() {
         return false;
     }
 
+    if (partition_reporter_) {
+        report_endpoint_ = host + ":" + std::to_string(config_.GetServiceRpcPort());
+        node_id = partition_cluster_ + "/" + node_id + "/" + report_endpoint_ + "/" + partition_reporter_->process_id();
+    }
     leader_elector_ = std::make_shared<LeaderElector>(coordination_backend_,
                                                       kLeaderLockKey,
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
-    leader_elector_->SetBecomeLeaderHandler([this]() { OnBecomeLeader(); });
+    if (partition_reporter_) {
+        leader_elector_->ConfigurePartitionElection(
+            [this] { return OnBecomeLeader(); },
+            [reporter = partition_reporter_](uint64_t epoch, bool ready) { reporter->Publish(epoch, ready); });
+    } else {
+        leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
+    }
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
@@ -607,6 +652,50 @@ bool Server::CreateLeaderElector() {
     return true;
 }
 
+ErrorCode Server::SetPartitionTarget(uint32_t partition, uint32_t count) {
+    std::lock_guard lock(partition_mutex_);
+    if (stop_) {
+        return EC_ERROR;
+    }
+    if (partition_reporter_->columns()) {
+        if (partition_reporter_->partition() == partition && partition_reporter_->columns() == count) {
+            return EC_OK;
+        }
+        KVCM_LOG_WARN("conflicting reassignment for %s: active=%u/%u requested=%u/%u",
+                      partition_cluster_.c_str(),
+                      partition_reporter_->partition(),
+                      partition_reporter_->columns(),
+                      partition,
+                      count);
+        return EC_MISMATCH;
+    }
+    const auto key = "_TAIR_KVCM_PARTITION_COUNT/" + partition_cluster_;
+    const auto expected = std::to_string(count);
+    auto ec = coordination_backend_->CreateValue(key, expected);
+    if (ec == EC_EXIST) {
+        std::string registered;
+        ec = coordination_backend_->GetValue(key, registered);
+        if (ec == EC_OK && registered != expected) {
+            KVCM_LOG_WARN("partition count conflict for %s: registered=%s requested=%u",
+                          partition_cluster_.c_str(),
+                          registered.c_str(),
+                          count);
+            return EC_MISMATCH;
+        }
+    }
+    if (ec != EC_OK) {
+        return ec;
+    }
+    try {
+        if (leader_elector_->Start(kLeaderLockKey + "/" + partition_cluster_ + "/" + std::to_string(partition))) {
+            partition_reporter_->Start(partition, count, report_endpoint_);
+            return EC_OK;
+        }
+    } catch (const std::system_error &error) { KVCM_LOG_ERROR("could not start partition worker: %s", error.what()); }
+    leader_elector_->Stop();
+    return EC_ERROR;
+}
+
 bool Server::StartMetricsReportThread() {
     if (!metrics_reporter_) {
         KVCM_LOG_ERROR("do not have metrics reporter, start report thread failed.");
@@ -631,16 +720,18 @@ bool Server::StartMetricsReportThread() {
             return elector && elector->IsLeader();
         });
     }
-    metrics_report_thread_ = LoopThread::CreateLoopThread(
-        [this]() { ReportMetrics(); }, config_.metrics_report_interval_ms() * 1000);
+    metrics_report_thread_ =
+        LoopThread::CreateLoopThread([this]() { ReportMetrics(); }, config_.metrics_report_interval_ms() * 1000);
     if (config_.redis_health_probe_enabled()) {
         std::weak_ptr<LeaderElector> weak_elector = leader_elector_;
-        redis_health_metrics_ = std::make_shared<RedisHealthMetrics>(
-            metrics_registry_, metrics_lifecycle_, registry_manager_, cache_manager_->meta_indexer_manager(),
-            [weak_elector]() {
-                const auto elector = weak_elector.lock();
-                return elector && elector->IsLeader();
-            });
+        redis_health_metrics_ = std::make_shared<RedisHealthMetrics>(metrics_registry_,
+                                                                     metrics_lifecycle_,
+                                                                     registry_manager_,
+                                                                     cache_manager_->meta_indexer_manager(),
+                                                                     [weak_elector]() {
+                                                                         const auto elector = weak_elector.lock();
+                                                                         return elector && elector->IsLeader();
+                                                                     });
         redis_health_thread_ = LoopThread::CreateLoopThread([metrics = redis_health_metrics_]() { metrics->Report(); },
                                                             config_.metrics_report_interval_ms() * 1000,
                                                             "redis_health",
@@ -651,11 +742,11 @@ bool Server::StartMetricsReportThread() {
             // Neither slow metadata probes nor loss of leadership may suppress this
             // observation. A minimum interval also bounds load for fast metrics configurations.
             try {
-                coordination_redis_health_thread_ =
-                    LoopThread::CreateLoopThread([metrics = coordination_redis_health_metrics_]() { metrics->Report(); },
-                                                 std::max<int64_t>(config_.metrics_report_interval_ms(), 1000) * 1000,
-                                                 "coord_redis_health",
-                                                 true);
+                coordination_redis_health_thread_ = LoopThread::CreateLoopThread(
+                    [metrics = coordination_redis_health_metrics_]() { metrics->Report(); },
+                    std::max<int64_t>(config_.metrics_report_interval_ms(), 1000) * 1000,
+                    "coord_redis_health",
+                    true);
             } catch (const std::system_error &error) {
                 // Observability must not prevent the existing service from starting.
                 KVCM_LOG_WARN("cannot start coordination Redis health probe thread: %s", error.what());
@@ -739,6 +830,13 @@ void Server::Stop() {
     if (stop_.exchange(true)) {
         return;
     }
+    if (partition_reporter_) {
+        std::lock_guard lock(partition_mutex_);
+        // Serialize with the assignment handler before stopping the election.
+        if (leader_elector_)
+            leader_elector_->Stop();
+        partition_reporter_->Stop();
+    }
     KVCM_LOG_INFO("server stopping...");
     if (redis_health_thread_) {
         redis_health_metrics_->RequestStop();
@@ -749,7 +847,7 @@ void Server::Stop() {
     // Revoke Leader readiness before closing the business queue. During the
     // potentially slow cleanup, requests must still reach the original
     // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
-    if (leader_elector_) {
+    if (leader_elector_ && !partition_reporter_) {
         leader_elector_->Stop();
     }
     if (request_executor_) {

@@ -12,6 +12,7 @@
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
 #include "src/master/service/process_extension.h"
+#include "src/master/service/proxy_worker.h"
 #include "src/master/service/server.h"
 #include "src/master/service/server_config.h"
 namespace kv_cache_manager {
@@ -133,14 +134,21 @@ int CommandLine::Run(int argc, const char *argv[]) {
     RegisterSignal();
 
     int result = -1;
+    const bool run_proxy = config.WorkerType() == "proxy";
     try {
-        if (!extension_) {
-            extension_ = CreateProcessExtension();
-        }
-        if (!extension_ || !extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
-            fprintf(stderr, "Process extension start failed.\n");
+        if (run_proxy) {
+            server_ = std::make_shared<ProxyWorker>();
         } else {
-            server_.reset(new Server);
+            if (!extension_) {
+                extension_ = CreateProcessExtension();
+            }
+            if (extension_ && extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
+                server_ = std::make_shared<Server>();
+            } else {
+                fprintf(stderr, "Process extension start failed.\n");
+            }
+        }
+        if (server_) {
             if (!server_->Init(config)) {
                 fprintf(stderr, "Server init failed.\n");
             } else {
@@ -181,10 +189,10 @@ int CommandLine::Run(int argc, const char *argv[]) {
         }
         server_.reset();
     }
-    if (extension_) {
+    if (!run_proxy && extension_) {
         extension_->Stop();
-        extension_.reset();
     }
+    extension_.reset();
     LoggerBroker::DestroyLogger();
     return result;
 }

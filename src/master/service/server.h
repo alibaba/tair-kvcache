@@ -3,12 +3,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 
+#include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "src/master/service/server_config.h"
 #include "src/master/service/service_request_executor.h"
+#include "src/master/service/worker.h"
 
 namespace grpc {
 class Server;
@@ -40,13 +43,16 @@ struct MetricsLifecycle;
 class LoopThread;
 class ReportEventBodyBudget;
 
-class Server {
+class PartitionReporter;
+
+// The existing KVCM worker owns the metadata and storage services.
+class Server : public Worker {
 public:
-    ~Server();
-    bool Init(const ServerConfig &config);
-    bool Start();
-    bool Wait();
-    void Stop();
+    ~Server() override;
+    bool Init(const ServerConfig &config) override;
+    bool Start() override;
+    bool Wait() override;
+    void Stop() override;
 
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
@@ -62,8 +68,9 @@ private:
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
+    ErrorCode SetPartitionTarget(uint32_t partition, uint32_t count);
 
-    void OnBecomeLeader();
+    bool OnBecomeLeader();
     void OnNoLongerLeader();
 
 private:
@@ -96,6 +103,10 @@ private:
     std::shared_ptr<LeaderElector> leader_elector_;
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
+    std::shared_ptr<PartitionReporter> partition_reporter_;
+    std::mutex partition_mutex_;
+    std::string partition_cluster_;
+    std::string report_endpoint_;
 
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<MetricsLifecycle> metrics_lifecycle_;

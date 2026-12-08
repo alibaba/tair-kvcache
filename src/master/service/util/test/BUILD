@@ -68,6 +68,7 @@ cc_test(
     srcs = ["fast_proto_json_codec_conformance_test.cc"],
     deps = [
         "//src/master/common:unittest",
+        "//src/master/protocol/protobuf:proxy_control_grpc",
         "//src/master/protocol/protobuf:service_cc_proto",
         "//src/master/service/util:proto_message_json_util",
         "@com_google_protobuf//:protobuf",
