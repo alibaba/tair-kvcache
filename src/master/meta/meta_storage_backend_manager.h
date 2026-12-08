@@ -59,9 +59,17 @@ public:
     ErrorCode GetHealth() const noexcept;
 
     // ----- Write APIs -----
+    // Internal accounting follows the actual Local mutation independently of
+    // WAL completion. Empty results retain the legacy returned-result contract.
+    struct WriteOutcome {
+        std::vector<ErrorCode> local_results;
+        int32_t local_reclaimed_count = 0;
+    };
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
-    std::vector<ErrorCode> Put(RequestContext *request_context, BatchMetaData &batch) noexcept;
-    std::vector<ErrorCode> Upsert(RequestContext *request_context, BatchMetaData &batch) noexcept;
+    std::vector<ErrorCode>
+    Put(RequestContext *request_context, BatchMetaData &batch, WriteOutcome *outcome = nullptr) noexcept;
+    std::vector<ErrorCode>
+    Upsert(RequestContext *request_context, BatchMetaData &batch, WriteOutcome *outcome = nullptr) noexcept;
     std::vector<ErrorCode> UpsertSingleLocations(RequestContext *request_context,
                                                  const KeyVector &keys,
                                                  const LocationIdRefVector &location_ids,
@@ -80,16 +88,19 @@ public:
                                                        const std::vector<size_t> &read_indices,
                                                        std::vector<ErrorCode> &out_results,
                                                        SingleLocationRmwScratch &scratch) noexcept;
-    std::vector<ErrorCode> Delete(RequestContext *request_context, const KeyVector &keys) noexcept;
+    std::vector<ErrorCode>
+    Delete(RequestContext *request_context, const KeyVector &keys, WriteOutcome *outcome = nullptr) noexcept;
     std::vector<ErrorCode> Delete(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const LocationIdsPerKey &location_ids,
-                                  int32_t &out_reclaimed_count) noexcept;
+                                  int32_t &out_reclaimed_count,
+                                  WriteOutcome *outcome = nullptr) noexcept;
     std::vector<ErrorCode> DeleteLocationsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
                                                          const LocationIdsPerKey &location_ids,
                                                          int32_t &out_reclaimed_count,
-                                                         bool local_primary) noexcept;
+                                                         bool local_primary,
+                                                         WriteOutcome *outcome = nullptr) noexcept;
     ErrorCode
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 
@@ -289,7 +300,9 @@ private:
     // Delete keys that have no remaining location fields. Returns reclaimed count.
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
-                                  const std::vector<ErrorCode> &delete_results) noexcept;
+                                  const std::vector<ErrorCode> &delete_results,
+                                  int32_t *out_local_reclaimed_count = nullptr,
+                                  const std::vector<ErrorCode> *completion_results = nullptr) noexcept;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;

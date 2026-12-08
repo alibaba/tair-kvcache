@@ -2522,7 +2522,8 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
 
     // update the usage of each storage type
     for (std::size_t i = 0; i < keys.size(); i++) {
-        if (out_results[i].ec == ErrorCode::EC_OK) {
+        if (result.error_codes.size() == keys.size() && result.AppliedErrorCode(i) == ErrorCode::EC_OK &&
+            !out_results[i].location_id.empty()) {
             meta_indexer_->AddStorageUsageByType(loc_sz[i].first, loc_sz[i].second);
         }
     }
@@ -2940,10 +2941,10 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
             const auto &location_ecs = result.per_location_error_codes[key_index];
             for (size_t location_index = 0; location_index < expected_location_count; ++location_index) {
                 const ErrorCode location_ec = location_ecs[location_index];
-                if (location_ec != ErrorCode::EC_OK) {
-                    if (key_ec == ErrorCode::EC_OK) {
-                        key_ec = location_ec;
-                    }
+                if (location_ec != ErrorCode::EC_OK && key_ec == ErrorCode::EC_OK) {
+                    key_ec = location_ec;
+                }
+                if (result.AppliedErrorCode(key_index, location_index) != ErrorCode::EC_OK) {
                     continue;
                 }
                 const auto &usage = usage_changes[usage_offsets[key_index] + location_index];
@@ -3350,10 +3351,10 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
         } else {
             for (size_t location_index = 0; location_index < expected_location_count; ++location_index) {
                 const ErrorCode location_ec = result.per_location_error_codes[key_index][location_index];
-                if (location_ec != EC_OK) {
-                    if (key_ec == EC_OK) {
-                        key_ec = location_ec;
-                    }
+                if (location_ec != EC_OK && key_ec == EC_OK) {
+                    key_ec = location_ec;
+                }
+                if (result.AppliedErrorCode(key_index, location_index) != EC_OK) {
                     continue;
                 }
                 const auto &usage = usage_changes[usage_offsets[key_index] + location_index];
@@ -3589,14 +3590,17 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         }
     }
 
-    // 只有实际删除了 specs 且 RMW 成功时，才扣减 storage usage。
+    // Storage usage follows applied metadata; completion metrics retain the returned status.
     __int128 create_age_sum = 0;
     for (size_t i = 0; i < flat_to_original_task_indices.size(); ++i) {
         const auto [original_key_index, original_task_index] = flat_to_original_task_indices[i];
-        if (out_batch_results[original_key_index][original_task_index] == ErrorCode::EC_OK &&
-            flat_deleted_specs_size[i].first != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
-            meta_indexer_->SubStorageUsageByType(flat_deleted_specs_size[i].first, flat_deleted_specs_size[i].second);
-            if (out_create_age_stats && deleted_location_ages[i] >= 0) {
+        if (flat_deleted_specs_size[i].first != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
+            if (result.AppliedErrorCode(i, 0) == ErrorCode::EC_OK) {
+                meta_indexer_->SubStorageUsageByType(flat_deleted_specs_size[i].first,
+                                                     flat_deleted_specs_size[i].second);
+            }
+            if (out_batch_results[original_key_index][original_task_index] == ErrorCode::EC_OK &&
+                out_create_age_stats && deleted_location_ages[i] >= 0) {
                 const int64_t age_us = deleted_location_ages[i];
                 auto &stats = *out_create_age_stats;
                 stats.min_us = stats.count == 0 ? age_us : std::min(stats.min_us, age_us);
@@ -3862,16 +3866,16 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
     auto result =
         meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier, true, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    out_batch_results = std::move(result.per_location_error_codes);
 
     // update the usage of each storage type
     for (std::size_t i = 0; i < keys.size(); ++i) {
         for (std::size_t j = 0; j < batch_tasks[i].size(); ++j) {
-            if (j < out_batch_results[i].size() && out_batch_results[i][j] == ErrorCode::EC_OK) {
+            if (result.AppliedErrorCode(i, j) == ErrorCode::EC_OK) {
                 meta_indexer_->SubStorageUsageByType(locs_sz[i][j].first, locs_sz[i][j].second);
             }
         }
     }
+    out_batch_results = std::move(result.per_location_error_codes);
 
     if (result.ec != ErrorCode::EC_OK) {
         KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteLocation failed, ec: %d", result.ec);
@@ -3996,23 +4000,17 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                       : meta_indexer_->ReadModifyWriteLocation(
                             request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    out_per_location_ec = std::move(result.per_location_error_codes);
 
     if (adjust_storage_usage) {
         for (size_t i = 0; i < keys.size(); ++i) {
-            if (i >= out_per_location_ec.size()) {
-                continue;
-            }
             for (size_t k = 0; k < location_ids_per_key[i].size(); ++k) {
-                if (k >= out_per_location_ec[i].size()) {
-                    continue;
-                }
-                if (out_per_location_ec[i][k] == ErrorCode::EC_OK && !location_ids_per_key[i][k].empty()) {
+                if (result.AppliedErrorCode(i, k) == ErrorCode::EC_OK && !location_ids_per_key[i][k].empty()) {
                     meta_indexer_->SubStorageUsageByType(locs_sz[i][k].first, locs_sz[i][k].second);
                 }
             }
         }
     }
+    out_per_location_ec = std::move(result.per_location_error_codes);
 
     if (result.ec != ErrorCode::EC_OK) {
         KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteLocation failed, ec: %d", result.ec);

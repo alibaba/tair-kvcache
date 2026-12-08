@@ -107,6 +107,7 @@ cc_test(
         "//src/master/meta:cache_location",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta/simple:simple_kv_cache_backend",
+        "@cpp_stub",
     ],
 )
 

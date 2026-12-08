@@ -44,6 +44,12 @@ public:
         std::vector<ErrorCode> error_codes; // per_key_ec
         explicit Result(ErrorCode error_code) : ec(error_code) {}
         explicit Result(size_t count) : ec(EC_OK), error_codes(count, EC_OK) {}
+        ErrorCode AppliedErrorCode(size_t index) const noexcept;
+        void SetAppliedErrorCode(size_t index, ErrorCode error_code);
+
+    private:
+        // Accounting can differ from the final persistence result.
+        std::map<size_t, ErrorCode> applied_overrides_;
     };
 
     // Per-(key, location_id) result for location-granularity APIs.
@@ -58,6 +64,11 @@ public:
                 per_location_error_codes[i].assign(location_ids[i].size(), EC_OK);
             }
         }
+        ErrorCode AppliedErrorCode(size_t key_index, size_t location_index) const noexcept;
+        void SetAppliedErrorCode(size_t key_index, size_t location_index, ErrorCode error_code);
+
+    private:
+        std::map<std::pair<size_t, size_t>, ErrorCode> applied_overrides_;
     };
 
     struct SingleLocationResult {
@@ -283,6 +294,9 @@ private:
                             const int32_t error_count,
                             const int32_t key_count,
                             Result &result) const noexcept;
+    void RecordAppliedResults(const MetaStorageBackendManager::WriteOutcome &outcome,
+                              const std::vector<int32_t> &indices,
+                              Result &result) const noexcept;
 
     // ----- ReadModifyWrite helpers -----
     struct RmwStats {

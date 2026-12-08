@@ -39,15 +39,15 @@ std::shared_ptr<MetaIndexerConfig> RocksConfig(const std::string &root, const st
     config->SetPersistMetaDataIntervalTimeMs(0);
     return config;
 }
-std::shared_ptr<MetaIndexerConfig> PersistentPrimarySyncConfig(const std::string &root, size_t queues) {
+std::shared_ptr<MetaIndexerConfig>
+PersistentPrimarySyncConfig(const std::string &root, size_t queues, size_t timeout_ms = 1000) {
     auto config = RocksConfig(root);
     auto storage = config->GetMetaStorageBackendConfig();
     storage->SetMemoryPrimary(false);
     storage->SetStorageUri("rocksdb://" + root +
                            "?persistent_type=rocksdb&cache_type=local&capacity=128&num_shard_bits=2&"
-                           "num_item_mutex_shard_bits=2&rocksdb_async=false&async_sync_timeout_ms=1000&"
-                           "async_queue_count=" +
-                           std::to_string(queues));
+                           "num_item_mutex_shard_bits=2&rocksdb_async=false&async_sync_timeout_ms=" +
+                           std::to_string(timeout_ms) + "&async_queue_count=" + std::to_string(queues));
     return config;
 }
 KeyVector OneKeyPerQueue(size_t queues) {
@@ -162,6 +162,16 @@ struct WriteGate {
 struct ReleaseWriteOnExit {
     std::shared_ptr<WriteGate> gate;
     ~ReleaseWriteOnExit() { gate->Release(); }
+};
+struct ReleaseWriteAndJoinOnExit {
+    std::shared_ptr<WriteGate> gate;
+    std::thread &worker;
+    ~ReleaseWriteAndJoinOnExit() {
+        gate->Release();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
 };
 class MetaIndexerRocksRecoveryTest : public testing::Test {
 protected:
@@ -422,6 +432,319 @@ TEST_F(MetaIndexerRocksRecoveryTest, CapturedPersistentMaintenanceRouteStillKeep
                 ASSERT_NO_FATAL_FAILURE(ExpectLocations(actual, CacheLocationMapVector(keys.size(), expected)));
             }
         }
+    }
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, TimedOutIndexerWritesKeepCapacityAlignedWithLocal) {
+    RequestContext context("indexer-timeout-capacity");
+    const KeyVector keys{0, 1, 2, 3};
+    for (const size_t queues : {1u, 4u}) {
+        SCOPED_TRACE(queues);
+        auto config = PersistentPrimarySyncConfig(root + "/capacity-" + std::to_string(queues), queues);
+        config->SetMaxKeyCount(keys.size());
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK, indexer.Init("timeout-capacity", config));
+        ASSERT_TRUE(Ready(indexer));
+        auto *manager = indexer.backend_manager_.get();
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        CacheLocationMapVector seed(keys.size(), {{"seed", Location("seed", "before")}});
+        PropertyMapVector properties(keys.size());
+        ASSERT_TRUE(WriteSucceededOrTimedOut(indexer.Put(&context, keys, seed, properties).error_codes, keys.size()));
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        EXPECT_EQ(4u, indexer.GetKeyCount());
+        EXPECT_EQ(4u, indexer.GetLocationCount());
+
+        {
+            const auto gate = std::make_shared<WriteGate>();
+            ReleaseWriteOnExit release{gate};
+            rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+            ASSERT_NO_FATAL_FAILURE(ExpectResult(indexer.Delete(&context, {keys[0]}), {EC_TIMEOUT}, EC_ERROR));
+            ASSERT_TRUE(gate->Entered());
+            CacheLocationMapVector hot;
+            PropertyMapVector fields;
+            EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager->cache_backend_->Get(nullptr, {keys[0]}, hot, fields));
+            EXPECT_EQ(3u, indexer.GetKeyCount());
+            EXPECT_EQ(3u, indexer.GetLocationCount());
+            rocks->SetBeforeWriteHookForTesting({});
+            gate->Release();
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
+            EXPECT_EQ(3u, indexer.GetKeyCount());
+            EXPECT_EQ(3u, indexer.GetLocationCount());
+        }
+
+        int modifier_calls = 0;
+        const auto added = Location("replacement", "after");
+        const LocationModifierFunc add = [&](const std::vector<ErrorCode> &errors,
+                                             const LocationIdVector &,
+                                             size_t,
+                                             CacheLocationVector &locations,
+                                             PropertyMap &) {
+            ++modifier_calls;
+            EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, errors);
+            locations[0] = added;
+            return LocationModifierResult{MA_OK, {EC_OK}};
+        };
+        {
+            const auto gate = std::make_shared<WriteGate>();
+            ReleaseWriteOnExit release{gate};
+            rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+            const auto result = indexer.ReadModifyWriteTargetLocations(&context, {100}, {{"replacement"}}, add);
+            ASSERT_EQ(EC_ERROR, result.ec);
+            ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_TIMEOUT}}), result.per_location_error_codes);
+            ASSERT_TRUE(gate->Entered());
+            EXPECT_EQ(1, modifier_calls);
+            CacheLocationMapVector hot;
+            PropertyMapVector fields;
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager->cache_backend_->Get(nullptr, {100}, hot, fields));
+            ASSERT_NO_FATAL_FAILURE(ExpectLocations(hot, {{{"replacement", added}}}));
+            EXPECT_EQ(4u, indexer.GetKeyCount());
+            EXPECT_EQ(4u, indexer.GetLocationCount());
+            rocks->SetBeforeWriteHookForTesting({});
+            gate->Release();
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
+            EXPECT_EQ(4u, indexer.GetKeyCount());
+            EXPECT_EQ(4u, indexer.GetLocationCount());
+        }
+        const auto full = indexer.ReadModifyWriteTargetLocations(&context, {101}, {{"replacement"}}, add);
+        EXPECT_EQ(EC_ERROR, full.ec);
+        EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOSPC}}), full.per_location_error_codes);
+        EXPECT_EQ(2, modifier_calls);
+        EXPECT_EQ(4u, indexer.GetKeyCount());
+        EXPECT_EQ(4u, indexer.GetLocationCount());
+    }
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, TimedOutLocationChangesCountTheAppliedLocalViewOnce) {
+    RequestContext context("indexer-timeout-locations");
+    const LocationModifierFunc erase = [](const std::vector<ErrorCode> &errors,
+                                          const LocationIdVector &,
+                                          size_t,
+                                          CacheLocationVector &,
+                                          PropertyMap &) { return LocationModifierResult{MA_DELETE, errors}; };
+    for (const size_t queues : {1u, 4u}) {
+        SCOPED_TRACE(queues);
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK,
+                  indexer.Init("timeout-locations",
+                               PersistentPrimarySyncConfig(root + "/locations-" + std::to_string(queues), queues)));
+        ASSERT_TRUE(Ready(indexer));
+        auto *manager = indexer.backend_manager_.get();
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        const KeyVector key{OneKeyPerQueue(queues).back()};
+        for (const std::string operation : {"upsert", "partial", "last", "maintenance"}) {
+            SCOPED_TRACE(operation);
+            if (operation == "upsert" || operation == "maintenance") {
+                CacheLocationMapVector seed{{{"victim", Location("victim", "before")}}};
+                PropertyMapVector properties(1);
+                ASSERT_TRUE(WriteSucceededOrTimedOut(indexer.Put(&context, key, seed, properties).error_codes, 1));
+                ASSERT_TRUE(SyncWithinDeadline(*manager));
+                EXPECT_EQ(1u, indexer.GetKeyCount());
+                EXPECT_EQ(1u, indexer.GetLocationCount());
+            }
+            const auto gate = std::make_shared<WriteGate>();
+            ReleaseWriteOnExit release{gate};
+            rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+            size_t expected_keys = 0, expected_locations = 0;
+            if (operation == "upsert") {
+                const auto result = indexer.ReadModifyWriteBlock(
+                    &context,
+                    key,
+                    [](const LocationIdVector &, ErrorCode error, size_t, PropertyMap &, CacheLocationMap &locations) {
+                        if (error != EC_OK) {
+                            return ModifierResult{MA_FAIL, error};
+                        }
+                        locations.emplace("extra", Location("extra", "added"));
+                        return ModifierResult{MA_OK, EC_OK};
+                    });
+                ASSERT_NO_FATAL_FAILURE(ExpectResult(result, {EC_TIMEOUT}, EC_ERROR));
+                expected_keys = 1;
+                expected_locations = 2;
+            } else {
+                const LocationIdsPerKey selected{{operation == "last" ? "extra" : "victim"}};
+                const auto result =
+                    operation == "maintenance"
+                        ? indexer.ReadModifyWriteLocationsForMaintenance(&context, key, selected, erase, true)
+                        : indexer.ReadModifyWriteLocation(&context, key, selected, erase, true, false);
+                ASSERT_EQ(EC_ERROR, result.ec);
+                ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_TIMEOUT}}), result.per_location_error_codes);
+                if (operation == "partial") {
+                    expected_keys = 1;
+                    expected_locations = 1;
+                }
+            }
+            ASSERT_TRUE(gate->Entered());
+            CacheLocationMapVector hot;
+            PropertyMapVector fields;
+            ASSERT_EQ(std::vector<ErrorCode>{expected_keys ? EC_OK : EC_NOENT},
+                      manager->cache_backend_->Get(nullptr, key, hot, fields));
+            ASSERT_EQ(1u, hot.size());
+            EXPECT_EQ(expected_locations, hot[0].size());
+            EXPECT_EQ(expected_keys, indexer.GetKeyCount());
+            EXPECT_EQ(expected_locations, indexer.GetLocationCount());
+            rocks->SetBeforeWriteHookForTesting({});
+            gate->Release();
+            ASSERT_TRUE(SyncWithinDeadline(*manager));
+            EXPECT_EQ(expected_keys, indexer.GetKeyCount());
+            EXPECT_EQ(expected_locations, indexer.GetLocationCount());
+        }
+    }
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, RejectedReservationsDoNotChangeIndexerCounters) {
+    RequestContext context("indexer-rejected-capacity");
+    for (const size_t queues : {1u, 4u}) {
+        SCOPED_TRACE(queues);
+        auto config =
+            RocksConfig(root + "/rejected-" + std::to_string(queues),
+                        "&async_queue_count=" + std::to_string(queues) + "&async_max_size=" + std::to_string(queues) +
+                            "&rocksdb_drop_on_queue_full=false");
+        config->SetMaxKeyCount(4);
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK, indexer.Init("rejected-capacity", config));
+        ASSERT_TRUE(Ready(indexer));
+        auto *manager = indexer.backend_manager_.get();
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        const KeyType first = 0;
+        KeyType rejected = 1;
+        while (HashKey(rejected) % queues != HashKey(first) % queues) {
+            ++rejected;
+        }
+        const auto gate = std::make_shared<WriteGate>();
+        ReleaseWriteOnExit release{gate};
+        rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+        CacheLocationMapVector seed{{{"first", Location("first", "accepted")}}};
+        PropertyMapVector properties(1);
+        ASSERT_NO_FATAL_FAILURE(ExpectResult(indexer.Put(&context, {first}, seed, properties), {EC_OK}));
+        ASSERT_TRUE(gate->Entered());
+        CacheLocationMapVector candidate{{{"rejected", Location("rejected", "not-applied")}}};
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectResult(indexer.Put(&context, {rejected}, candidate, properties), {EC_OUT_OF_LIMIT}, EC_ERROR));
+        CacheLocationMapVector hot;
+        PropertyMapVector fields;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager->cache_backend_->Get(nullptr, {rejected}, hot, fields));
+        EXPECT_EQ(1u, indexer.GetKeyCount());
+        EXPECT_EQ(1u, indexer.GetLocationCount());
+        rocks->SetBeforeWriteHookForTesting({});
+        gate->Release();
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        EXPECT_EQ(1u, indexer.GetKeyCount());
+        EXPECT_EQ(1u, indexer.GetLocationCount());
+    }
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, RecoverRouteTimeoutDoesNotCountAnUnchangedLocalView) {
+    RequestContext context("indexer-recover-timeout-counters");
+    for (const size_t queues : {1u, 4u}) {
+        SCOPED_TRACE(queues);
+        MetaIndexer indexer;
+        ASSERT_EQ(
+            EC_OK,
+            indexer.Init("recover-timeout-counters",
+                         PersistentPrimarySyncConfig(root + "/recover-counter-" + std::to_string(queues), queues)));
+        ASSERT_TRUE(Ready(indexer));
+        auto *manager = indexer.backend_manager_.get();
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        const auto write_calls = std::make_shared<std::atomic<size_t>>(0);
+        rocks->SetBeforeWriteHookForTesting([write_calls] {
+            write_calls->fetch_add(1);
+            return EC_OK;
+        });
+        // Recover rejects before writing; a timeout must not imply a Local mutation.
+        manager->recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+        CacheLocationMapVector candidate{{{"candidate", Location("candidate", "persistent-only")}}};
+        PropertyMapVector properties(1);
+        const auto result = indexer.Put(&context, {42}, candidate, properties);
+        manager->recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+        ASSERT_NO_FATAL_FAILURE(ExpectResult(result, {EC_TIMEOUT}, EC_ERROR));
+        EXPECT_EQ(0u, write_calls->load());
+        EXPECT_NE(EC_IO_ERROR, manager->GetHealth());
+        EXPECT_NE(EC_CORRUPTION, manager->GetHealth());
+        CacheLocationMapVector hot;
+        PropertyMapVector fields;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, manager->cache_backend_->Get(nullptr, {42}, hot, fields));
+        EXPECT_EQ(0u, indexer.GetKeyCount());
+        EXPECT_EQ(0u, indexer.GetLocationCount());
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        EXPECT_EQ(0u, write_calls->load());
+        EXPECT_EQ(0u, indexer.GetKeyCount());
+        EXPECT_EQ(0u, indexer.GetLocationCount());
+        rocks->SetBeforeWriteHookForTesting({});
+    }
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, MixedNoopCannotConfirmAnEarlierTimedOutPartialDelete) {
+    constexpr size_t sync_timeout_ms = 5000;
+    RequestContext context("mixed-noop-delete-completion");
+    for (const size_t queues : {1u, 4u}) {
+        SCOPED_TRACE(queues);
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK,
+                  indexer.Init("mixed-noop-delete",
+                               PersistentPrimarySyncConfig(
+                                   root + "/mixed-noop-" + std::to_string(queues), queues, sync_timeout_ms)));
+        ASSERT_TRUE(Ready(indexer));
+        auto *manager = indexer.backend_manager_.get();
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(manager->persistent_backend_.get());
+        ASSERT_NE(nullptr, rocks);
+        auto seed = MakeMetadataBatch({42}, {{"victim", Location("victim", "before")}}, {});
+        ASSERT_TRUE(WriteSucceededOrTimedOut(manager->Put(&context, seed), 1));
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        std::vector<bool> exists;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager->cache_backend_->Exists(nullptr, {42}, exists));
+        ASSERT_EQ(std::vector<bool>{true}, exists);
+
+        const auto gate = std::make_shared<WriteGate>();
+        rocks->SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+        std::vector<ErrorCode> results;
+        int32_t reclaimed = 99;
+        MetaStorageBackendManager::WriteOutcome outcome;
+        std::atomic<bool> finished{false};
+        std::thread worker;
+        ReleaseWriteAndJoinOnExit release{gate, worker};
+        const auto begin = Clock::now();
+        worker = std::thread([&] {
+            results = manager->Delete(&context, {42, 42}, {{"victim"}, {}}, reclaimed, &outcome);
+            finished.store(true, std::memory_order_release);
+        });
+        ASSERT_TRUE(gate->Entered());
+
+        bool whole_key_deleted = false;
+        const auto deletion_deadline = Clock::now() + std::chrono::seconds(15);
+        while (Clock::now() < deletion_deadline && !finished.load(std::memory_order_acquire)) {
+            const auto errors = manager->cache_backend_->Exists(nullptr, {42}, exists);
+            if (errors == std::vector<ErrorCode>{EC_OK} && exists.size() == 1 && !exists[0]) {
+                whole_key_deleted = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        // Reaching the recursive whole-key delete proves the partial WAL wait already timed out.
+        ASSERT_TRUE(whole_key_deleted);
+        rocks->SetBeforeWriteHookForTesting({});
+        gate->Release();
+        const auto completion_deadline = Clock::now() + std::chrono::seconds(15);
+        while (Clock::now() < completion_deadline && !finished.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_TRUE(finished.load(std::memory_order_acquire));
+        worker.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
+        // Two WAL timeouts would take at least twice this deadline; the recursive WAL must complete.
+        EXPECT_LT(elapsed_ms, static_cast<int64_t>(2 * sync_timeout_ms));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, EC_OK}), results);
+        EXPECT_EQ(0, reclaimed);
+        EXPECT_EQ(1, outcome.local_reclaimed_count);
+        ASSERT_TRUE(SyncWithinDeadline(*manager));
+        CacheLocationMapVector persisted;
+        PropertyMapVector properties;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT},
+                  manager->persistent_backend_->Get(nullptr, {42}, persisted, properties));
     }
 }
 

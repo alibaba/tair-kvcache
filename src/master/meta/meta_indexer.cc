@@ -144,6 +144,47 @@ MetaIndexer::MetaIndexer(std::shared_ptr<const InstanceInfo> instance_info) : in
     storage_usage_data_.Reset();
 }
 
+ErrorCode MetaIndexer::Result::AppliedErrorCode(size_t index) const noexcept {
+    const auto it = applied_overrides_.find(index);
+    if (it != applied_overrides_.end()) {
+        return it->second;
+    }
+    return index < error_codes.size() ? error_codes[index] : EC_MISMATCH;
+}
+
+void MetaIndexer::Result::SetAppliedErrorCode(size_t index, ErrorCode error_code) {
+    if (index >= error_codes.size()) {
+        return;
+    }
+    if (error_code == error_codes[index]) {
+        applied_overrides_.erase(index);
+    } else {
+        applied_overrides_[index] = error_code;
+    }
+}
+
+ErrorCode MetaIndexer::LocationResult::AppliedErrorCode(size_t key_index, size_t location_index) const noexcept {
+    const auto it = applied_overrides_.find({key_index, location_index});
+    if (it != applied_overrides_.end()) {
+        return it->second;
+    }
+    return key_index < per_location_error_codes.size() && location_index < per_location_error_codes[key_index].size()
+               ? per_location_error_codes[key_index][location_index]
+               : EC_MISMATCH;
+}
+
+void MetaIndexer::LocationResult::SetAppliedErrorCode(size_t key_index, size_t location_index, ErrorCode error_code) {
+    if (key_index >= per_location_error_codes.size() || location_index >= per_location_error_codes[key_index].size()) {
+        return;
+    }
+    const auto index = std::make_pair(key_index, location_index);
+    if (error_code == per_location_error_codes[key_index][location_index]) {
+        applied_overrides_.erase(index);
+    } else {
+        applied_overrides_[index] = error_code;
+    }
+}
+
 bool MetaIndexer::SupportsWriteSession() const noexcept {
     return !instance_info_ || !instance_info_->disable_write_session();
 }
@@ -432,6 +473,7 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
 
     Result result(keys.size());
     int32_t error_count = 0;
+    int32_t applied_key_count = 0;
     int64_t put_io_time_us = 0;
     int64_t lock_wait_time_us = 0;
     int64_t lock_hold_time_us = 0;
@@ -458,17 +500,20 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
         const std::vector<ErrorCode> read_ecs =
             backend_manager_->GetLocationIds(request_context, backend_batch.batch_keys, previous_ids);
         int64_t begin_put_io_time = TimestampUtil::GetCurrentTimeUs();
-        auto error_codes = backend_manager_->Put(request_context, backend_batch);
+        MetaStorageBackendManager::WriteOutcome outcome;
+        auto error_codes = backend_manager_->Put(request_context, backend_batch, &outcome);
         put_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_put_io_time;
         int64_t v = 0;
         KVCM_METRICS_COLLECTOR_GET_METRICS(service_metrics_collector, meta_indexer, cache_backend_put_time_us, v);
         cache_backend_put_time_us += v;
         error_count += ProcessErrorCodes(trace_id, error_codes, batch.global_indices, keys, kPutMetaOperation, result);
+        RecordAppliedResults(outcome, batch.global_indices, result);
         int64_t location_delta = 0;
         for (size_t i = 0; i < batch.global_indices.size(); ++i) {
-            if (result.error_codes[batch.global_indices[i]] != EC_OK) {
+            if (result.AppliedErrorCode(batch.global_indices[i]) != EC_OK) {
                 continue;
             }
+            ++applied_key_count;
             location_delta += static_cast<int64_t>(
                 backend_batch.batch_locations.empty() ? 0 : backend_batch.batch_locations[i].size());
             if (i < read_ecs.size() && i < previous_ids.size() && read_ecs[i] == EC_OK) {
@@ -477,7 +522,7 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
         }
         AdjustLocationCountMeta(location_delta);
     }
-    AdjustKeyCountMeta(keys.size() - error_count);
+    AdjustKeyCountMeta(applied_key_count);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, put_io_time_us, put_io_time_us);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, lock_wait_time_us, lock_wait_time_us);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, lock_hold_time_us, lock_hold_time_us);
@@ -499,6 +544,7 @@ MetaIndexer::Result MetaIndexer::Delete(RequestContext *request_context, const K
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
     Result result(keys.size());
     int32_t error_count = 0;
+    int32_t applied_key_count = 0;
     int64_t lock_wait_time_us = 0;
     int64_t lock_hold_time_us = 0;
     int64_t cache_backend_delete_time_us = 0;
@@ -509,22 +555,27 @@ MetaIndexer::Result MetaIndexer::Delete(RequestContext *request_context, const K
         LocationIdsPerKey previous_ids;
         const std::vector<ErrorCode> read_ecs =
             backend_manager_->GetLocationIds(request_context, batch_keys, previous_ids);
-        std::vector<ErrorCode> error_codes = backend_manager_->Delete(request_context, batch_keys);
+        MetaStorageBackendManager::WriteOutcome outcome;
+        std::vector<ErrorCode> error_codes = backend_manager_->Delete(request_context, batch_keys, &outcome);
         int64_t v = 0;
         KVCM_METRICS_COLLECTOR_GET_METRICS(service_metrics_collector, meta_indexer, cache_backend_delete_time_us, v);
         cache_backend_delete_time_us += v;
         error_count +=
             ProcessErrorCodes(trace_id, error_codes, batch.global_indices, keys, kDeleteMetaOperation, result);
+        RecordAppliedResults(outcome, batch.global_indices, result);
         int64_t location_delta = 0;
         for (size_t i = 0; i < batch.global_indices.size(); ++i) {
-            if (result.error_codes[batch.global_indices[i]] == EC_OK && i < read_ecs.size() &&
-                i < previous_ids.size() && read_ecs[i] == EC_OK) {
+            if (result.AppliedErrorCode(batch.global_indices[i]) != EC_OK) {
+                continue;
+            }
+            ++applied_key_count;
+            if (i < read_ecs.size() && i < previous_ids.size() && read_ecs[i] == EC_OK) {
                 location_delta -= static_cast<int64_t>(previous_ids[i].size());
             }
         }
         AdjustLocationCountMeta(location_delta);
     }
-    AdjustKeyCountMeta(error_count - keys.size());
+    AdjustKeyCountMeta(-applied_key_count);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, lock_wait_time_us, lock_wait_time_us);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, lock_hold_time_us, lock_hold_time_us);
     KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -557,6 +608,7 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
     stats.update_key_count += static_cast<int64_t>(upsert_batch.batch_keys.size() - unique_put_key_count);
 
     std::vector<ErrorCode> upsert_ecs;
+    MetaStorageBackendManager::WriteOutcome outcome;
     BatchMetaData existing_update_batch;
     std::vector<size_t> existing_update_positions;
     BatchMetaData *backend_batch = &upsert_batch;
@@ -606,7 +658,7 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
     }
     if (upsert_ecs.empty() || !existing_update_positions.empty()) {
         const int64_t begin = TimestampUtil::GetCurrentTimeUs();
-        std::vector<ErrorCode> backend_ecs = backend_manager_->Upsert(request_context, *backend_batch);
+        std::vector<ErrorCode> backend_ecs = backend_manager_->Upsert(request_context, *backend_batch, &outcome);
         stats.upsert_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin;
         if (existing_update_positions.empty()) {
             upsert_ecs = std::move(backend_ecs);
@@ -640,6 +692,7 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
 
     const int32_t error_count =
         ProcessErrorCodes(trace_id, upsert_ecs, upsert_batch.batch_indexs, all_keys, kRmwUpsertMetaOperation, result);
+    RecordAppliedResults(outcome, backend_batch->batch_indexs, result);
     int32_t put_success_count = static_cast<int32_t>(unique_put_key_count);
     if (error_count != 0) {
         // Reuse the existing buckets to avoid another allocation on the
@@ -647,7 +700,7 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
         unique_put_keys.clear();
         for (const int32_t global_index : put_global_indexs) {
             if (global_index >= 0 && static_cast<size_t>(global_index) < all_keys.size() &&
-                result.error_codes[global_index] == EC_OK) {
+                result.AppliedErrorCode(global_index) == EC_OK) {
                 unique_put_keys.insert(all_keys[global_index]);
             }
         }
@@ -656,7 +709,7 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
     assert(stats.upsert_location_deltas.size() == upsert_batch.batch_indexs.size());
     int64_t location_delta = 0;
     for (size_t i = 0; i < upsert_batch.batch_indexs.size(); ++i) {
-        if (result.error_codes[upsert_batch.batch_indexs[i]] == EC_OK) {
+        if (result.AppliedErrorCode(upsert_batch.batch_indexs[i]) == EC_OK) {
             location_delta += stats.upsert_location_deltas[i];
         }
     }
@@ -679,18 +732,20 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
 
     const int64_t begin = TimestampUtil::GetCurrentTimeUs();
     std::vector<ErrorCode> delete_ecs;
+    MetaStorageBackendManager::WriteOutcome outcome;
     int32_t reclaimed_count = 0;
     if (delete_batch.batch_location_ids.empty()) {
-        delete_ecs = backend_manager_->Delete(request_context, delete_batch.batch_keys);
+        delete_ecs = backend_manager_->Delete(request_context, delete_batch.batch_keys, &outcome);
     } else if (maintenance_no_touch) {
         delete_ecs = backend_manager_->DeleteLocationsForMaintenance(request_context,
                                                                      delete_batch.batch_keys,
                                                                      delete_batch.batch_location_ids,
                                                                      reclaimed_count,
-                                                                     maintenance_write_local_primary);
+                                                                     maintenance_write_local_primary,
+                                                                     &outcome);
     } else {
         delete_ecs = backend_manager_->Delete(
-            request_context, delete_batch.batch_keys, delete_batch.batch_location_ids, reclaimed_count);
+            request_context, delete_batch.batch_keys, delete_batch.batch_location_ids, reclaimed_count, &outcome);
     }
     stats.delete_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin;
     int64_t v = 0;
@@ -706,14 +761,22 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
 
     const int32_t error_count =
         ProcessErrorCodes(trace_id, delete_ecs, delete_batch.batch_indexs, all_keys, kRmwDeleteMetaOperation, result);
-    // For whole-key deletes, success count = keys - errors.
-    // For location deletes, reclaimed_count reflects empty blocks auto-removed.
-    const int32_t delete_success_count =
-        delete_batch.batch_location_ids.empty() ? delete_batch.batch_keys.size() - error_count : reclaimed_count;
+    RecordAppliedResults(outcome, delete_batch.batch_indexs, result);
+    int32_t delete_success_count = reclaimed_count;
+    if (!outcome.local_results.empty()) {
+        delete_success_count =
+            outcome.local_results.size() == delete_batch.batch_keys.size() ? outcome.local_reclaimed_count : 0;
+    }
+    if (delete_batch.batch_location_ids.empty()) {
+        delete_success_count = 0;
+        for (const int32_t index : delete_batch.batch_indexs) {
+            delete_success_count += result.AppliedErrorCode(index) == EC_OK;
+        }
+    }
     assert(stats.delete_location_counts.size() == delete_batch.batch_indexs.size());
     int64_t location_delta = 0;
     for (size_t i = 0; i < delete_batch.batch_indexs.size(); ++i) {
-        if (result.error_codes[delete_batch.batch_indexs[i]] == EC_OK) {
+        if (result.AppliedErrorCode(delete_batch.batch_indexs[i]) == EC_OK) {
             location_delta -= stats.delete_location_counts[i];
         }
     }
@@ -1412,6 +1475,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                         ErrorCode &ec = location_result.per_location_error_codes[global][j];
                         if (ec == EC_OK) {
                             ec = write_result.error_codes[source];
+                            location_result.SetAppliedErrorCode(global, j, write_result.AppliedErrorCode(source));
                         }
                     }
                 };
@@ -1473,7 +1537,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         propagate_errors(delete_batch, delete_positions, deletion_results);
         // Explicit deletes keep their caller's accounting contract.
         for (const ConvertedDelete &entry : converted_deletes) {
-            if (location_result.per_location_error_codes[entry.key_index][entry.location_index] != EC_OK) {
+            if (location_result.AppliedErrorCode(entry.key_index, entry.location_index) != EC_OK) {
                 continue;
             }
             uint64_t bytes = 0;
@@ -2934,6 +2998,26 @@ void MetaIndexer::AdjustKeyCountMeta(const int32_t delta) noexcept {
     do {
         desired = std::max(expected + delta, 0L);
     } while (!key_count_.compare_exchange_weak(expected, desired, std::memory_order_relaxed));
+}
+
+void MetaIndexer::RecordAppliedResults(const MetaStorageBackendManager::WriteOutcome &outcome,
+                                       const std::vector<int32_t> &indices,
+                                       Result &result) const noexcept {
+    if (outcome.local_results.empty()) {
+        return;
+    }
+    const bool valid = outcome.local_results.size() == indices.size();
+    if (!valid) {
+        KVCM_LOG_ERROR("instance[%s] Local write outcomes[%lu] mismatch indices[%lu]",
+                       instance_id_.c_str(),
+                       outcome.local_results.size(),
+                       indices.size());
+    }
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i] >= 0) {
+            result.SetAppliedErrorCode(indices[i], valid ? outcome.local_results[i] : EC_MISMATCH);
+        }
+    }
 }
 
 int32_t MetaIndexer::ProcessErrorCodes(const std::string &trace_id,
