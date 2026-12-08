@@ -155,7 +155,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
                 // Server::Init has built the metrics_registry; inject it into
                 // process-scoped extensions (metrics bridge) before Start.
                 // Proxy workers own no metrics registry: skip injection there.
-                if (extension_) {
+                if (!run_proxy && extension_) {
                     if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
                         extension_->OnServerReady(server->GetMetricsRegistry());
                     }
@@ -181,7 +181,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
         // references and stop writing before the registry goes away. A throwing
         // hook must not skip the remaining teardown (server destruction,
         // extension Stop, logger destruction).
-        if (extension_) {
+        if (!run_proxy && extension_) {
             try {
                 extension_->OnServerShutdown();
             } catch (const std::exception &e) {
