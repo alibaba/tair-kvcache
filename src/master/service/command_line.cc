@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
@@ -150,12 +151,22 @@ int CommandLine::Run(int argc, const char *argv[]) {
         if (server_) {
             if (!server_->Init(config)) {
                 fprintf(stderr, "Server init failed.\n");
-            } else if (!server_->Start()) {
-                fprintf(stderr, "Server start failed.\n");
             } else {
-                WaitForTerminationSignal();
-                KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
-                result = 0;
+                // Server::Init has built the metrics_registry; inject it into
+                // process-scoped extensions (metrics bridge) before Start.
+                // Proxy workers own no metrics registry: skip injection there.
+                if (!run_proxy && extension_) {
+                    if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
+                        extension_->OnServerReady(server->GetMetricsRegistry());
+                    }
+                }
+                if (!server_->Start()) {
+                    fprintf(stderr, "Server start failed.\n");
+                } else {
+                    WaitForTerminationSignal();
+                    KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
+                    result = 0;
+                }
             }
         }
     } catch (...) {
@@ -166,6 +177,19 @@ int CommandLine::Run(int argc, const char *argv[]) {
     if (server_) {
         server_->Stop();
         server_->Wait();
+        // The Server is about to be destroyed: let extensions release registry
+        // references and stop writing before the registry goes away. A throwing
+        // hook must not skip the remaining teardown (server destruction,
+        // extension Stop, logger destruction).
+        if (!run_proxy && extension_) {
+            try {
+                extension_->OnServerShutdown();
+            } catch (const std::exception &e) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: %s", e.what());
+            } catch (...) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: unknown exception");
+            }
+        }
         server_.reset();
     }
     if (!run_proxy && extension_) {
