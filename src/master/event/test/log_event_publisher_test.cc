@@ -11,7 +11,9 @@
 #include "src/master/event/binary_event_writer.h"
 #include "src/master/event/log_event_publisher.h"
 #include "src/master/event/spec_events/cache_reclaim_event.h"
+#include "src/master/event/spec_events/migration_event.h"
 #include "src/master/event/spec_events/optimizer_event.h"
+#include "src/master/event/spec_events/optimizer_query_hit_event.h"
 
 using namespace ::testing;
 
@@ -185,6 +187,115 @@ TEST_F(LogEventPublisherTest, TestInheritsAlogPublisherSettings) {
     LoggerBroker::DestroyLogger();
     ASSERT_TRUE(LoggerBroker::InitLogger("", false));
     std::filesystem::remove_all(dir);
+}
+
+TEST_F(LogEventPublisherTest, TestRecordPoolReuseEvictionAndOversizedRelease) {
+    const std::string out_file = GetPrivateTestRuntimeDataPath() + "/log_pub_pool/event_publisher.pb.zst";
+    std::filesystem::remove_all(std::filesystem::path(out_file).parent_path());
+
+    EventPublishersConfig configs;
+    ASSERT_TRUE(configs.FromJsonString(R"({"log":{"file_path":")" + out_file + R"("}})"));
+    publisher_ = std::make_unique<LogEventPublisher>(configs.log_event_publisher_config());
+    ASSERT_TRUE(publisher_->Init(""));
+
+    // 10 distinct event types (> 8-slot pool cap) to exercise LRU eviction, plus repeated events to check no stale
+    // data.
+    auto get1 = std::make_shared<CacheGetEvent>("inst_a");
+    get1->SetEventTriggerTimeUs(1);
+    get1->set_trace_id("trace_1");
+    get1->SetAddtionalArgs("prefix_match", {10, 20, 30}, {1, 2}, BlockMaskOffset(2), 4, {"tp0", "tp1"});
+
+    auto sw1 = std::make_shared<StartWriteCacheEvent>("inst_a");
+    sw1->SetEventTriggerTimeUs(2);
+    sw1->SetAddtionalArgs("ws_1", {10, 20}, {}, BlockMaskOffset(1), {"g1"}, 60);
+
+    auto fw1 = std::make_shared<FinishWriteCacheEvent>("inst_a");
+    fw1->SetEventTriggerTimeUs(3);
+    fw1->SetAddtionalArgs("ws_1", BlockMaskOffset(1));
+
+    auto rec1 = std::make_shared<CacheReclaimSubmitEvent>("inst_a");
+    rec1->SetEventTriggerTimeUs(4);
+    rec1->SetAdditionalArgs({10, 20}, {{"loc_a", "loc_b"}, {"loc_c"}}, 5);
+
+    auto ms = std::make_shared<MigrationSubmittedEvent>("inst_a");
+    ms->SetEventTriggerTimeUs(5);
+    ms->SetAdditionalArgs(10, "s0", "s1", "mig_t1");
+
+    auto mc = std::make_shared<MigrationCompletedEvent>("inst_a");
+    mc->SetEventTriggerTimeUs(6);
+    mc->SetAdditionalArgs(10, "s0", "s1", 12, 4096, true, "");
+
+    auto ma = std::make_shared<MigrationMarkAddEvent>("inst_a");
+    ma->SetEventTriggerTimeUs(7);
+    ma->SetAdditionalArgs(10, "s1");
+
+    auto mco = std::make_shared<MigrationMarkConsumedEvent>("inst_a");
+    mco->SetEventTriggerTimeUs(8);
+    mco->SetAdditionalArgs(10, "s1");
+
+    auto me = std::make_shared<MigrationMarkExpiredEvent>("inst_a");
+    me->SetEventTriggerTimeUs(9);
+    me->SetAdditionalArgs(10, "s1");
+
+    auto qh = std::make_shared<OptimizerQueryHitEvent>("inst_a");
+    qh->SetEventTriggerTimeUs(10);
+    qh->SetAdditionalArgs("qh_t1", 1000, 128, 2);
+
+    // Reuse reclaim with fewer items to confirm no stale trailing elements remain.
+    auto rec2 = std::make_shared<CacheReclaimSubmitEvent>("inst_b");
+    rec2->SetEventTriggerTimeUs(11);
+    rec2->SetAdditionalArgs({99}, {{"loc_only"}}, 0);
+
+    // Oversized CacheGetEvent (> 4 MB serialized payload) to exercise ReleaseIfOversized(),
+    // followed by a small CacheGetEvent reusing the same slot.
+    auto big_get = std::make_shared<CacheGetEvent>("inst_big");
+    big_get->SetEventTriggerTimeUs(12);
+    std::vector<int64_t> big_keys(600000);
+    for (size_t i = 0; i < big_keys.size(); ++i) {
+        big_keys[i] = static_cast<int64_t>(i);
+    }
+    big_get->SetAddtionalArgs("prefix_match", big_keys, {}, BlockMaskOffset(0), -1, {});
+
+    auto small_get = std::make_shared<CacheGetEvent>("inst_small");
+    small_get->SetEventTriggerTimeUs(13);
+    small_get->SetAddtionalArgs("prefix_match", {7, 8}, {}, BlockMaskOffset(1), -1, {});
+
+    for (const auto &ev : std::vector<std::shared_ptr<BaseEvent>>{
+             get1, sw1, fw1, rec1, ms, mc, ma, mco, me, qh, rec2, big_get, small_get}) {
+        ASSERT_TRUE(publisher_->Publish(ev));
+    }
+    ASSERT_TRUE(publisher_->Stop());
+
+    std::vector<proto::event::EventRecord> records;
+    bool truncated = false;
+    ASSERT_TRUE(RotatingBinaryEventWriter::ReadAllRecords(out_file, &records, &truncated));
+    EXPECT_FALSE(truncated);
+    ASSERT_EQ(records.size(), 13u);
+
+    // Verify reused reclaim event has no stale data from rec1.
+    ASSERT_TRUE(records[10].has_cache_reclaim_submit());
+    EXPECT_EQ(records[10].source(), "inst_b");
+    EXPECT_EQ(records[10].cache_reclaim_submit().block_keys_size(), 1);
+    EXPECT_EQ(records[10].cache_reclaim_submit().block_keys(0), 99);
+    ASSERT_EQ(records[10].cache_reclaim_submit().location_ids_size(), 1);
+    ASSERT_EQ(records[10].cache_reclaim_submit().location_ids(0).values_size(), 1);
+    EXPECT_EQ(records[10].cache_reclaim_submit().location_ids(0).values(0), "loc_only");
+
+    // Verify oversized event and subsequent small event both round-trip cleanly.
+    ASSERT_TRUE(records[11].has_cache_get());
+    EXPECT_EQ(records[11].cache_get().keys_size(), 600000);
+    EXPECT_EQ(records[11].cache_get().keys(599999), 599999);
+
+    ASSERT_TRUE(records[12].has_cache_get());
+    EXPECT_EQ(records[12].source(), "inst_small");
+    EXPECT_TRUE(records[12].cache_get().trace_id().empty());
+    ASSERT_EQ(records[12].cache_get().keys_size(), 2);
+    EXPECT_EQ(records[12].cache_get().keys(0), 7);
+    EXPECT_EQ(records[12].cache_get().keys(1), 8);
+    EXPECT_EQ(records[12].cache_get().tokens_size(), 0);
+    EXPECT_EQ(records[12].cache_get().location_spec_names_size(), 0);
+
+    std::filesystem::remove_all(std::filesystem::path(out_file).parent_path());
 }
 
 } // namespace kv_cache_manager

@@ -1,14 +1,113 @@
 #include "src/master/event/log_event_publisher.h"
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <queue>
+#include <typeindex>
 #include <utility>
 
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
+
+namespace {
+
+void ClearRecordKeepPayload(proto::event::EventRecord *record) {
+    record->clear_event_id();
+    record->clear_source();
+    record->clear_component();
+    record->clear_trigger_time_us();
+    record->clear_custom_component();
+    record->clear_custom_type();
+    switch (record->payload_case()) {
+    case proto::event::EventRecord::kCacheGet:
+        record->mutable_cache_get()->Clear();
+        break;
+    case proto::event::EventRecord::kStartWriteCache:
+        record->mutable_start_write_cache()->Clear();
+        break;
+    case proto::event::EventRecord::kFinishWriteCache:
+        record->mutable_finish_write_cache()->Clear();
+        break;
+    case proto::event::EventRecord::kCacheReclaimSubmit:
+        record->mutable_cache_reclaim_submit()->Clear();
+        break;
+    case proto::event::EventRecord::kMigrationSubmitted:
+        record->mutable_migration_submitted()->Clear();
+        break;
+    case proto::event::EventRecord::kMigrationCompleted:
+        record->mutable_migration_completed()->Clear();
+        break;
+    case proto::event::EventRecord::kMigrationMarkAdd:
+        record->mutable_migration_mark_add()->Clear();
+        break;
+    case proto::event::EventRecord::kMigrationMarkConsumed:
+        record->mutable_migration_mark_consumed()->Clear();
+        break;
+    case proto::event::EventRecord::kMigrationMarkExpired:
+        record->mutable_migration_mark_expired()->Clear();
+        break;
+    case proto::event::EventRecord::kOptimizerQueryHit:
+        record->mutable_optimizer_query_hit()->Clear();
+        break;
+    case proto::event::EventRecord::PAYLOAD_NOT_SET:
+    default:
+        record->clear_payload();
+        break;
+    }
+}
+
+} // namespace
+
+struct LogEventPublisher::ReusableEventRecordPool {
+    static constexpr size_t kMaxCachedRecords = 8;
+    static constexpr int kMaxRetainedRecordBytes = 4 * 1024 * 1024;
+
+    struct Slot {
+        std::type_index type_key{typeid(void)};
+        uint64_t last_used{0};
+        proto::event::EventRecord record;
+    };
+
+    proto::event::EventRecord *Acquire(const BaseEvent &event) {
+        const std::type_index key(typeid(event));
+        for (size_t i = 0; i < count_; ++i) {
+            if (slots_[i].type_key == key) {
+                slots_[i].last_used = ++tick_;
+                ClearRecordKeepPayload(&slots_[i].record);
+                return &slots_[i].record;
+            }
+        }
+        Slot *target = nullptr;
+        if (count_ < kMaxCachedRecords) {
+            target = &slots_[count_++];
+        } else {
+            size_t victim = 0;
+            for (size_t i = 1; i < kMaxCachedRecords; ++i) {
+                if (slots_[i].last_used < slots_[victim].last_used) {
+                    victim = i;
+                }
+            }
+            target = &slots_[victim];
+            target->record.Clear();
+        }
+        target->type_key = key;
+        target->last_used = ++tick_;
+        return &target->record;
+    }
+
+    static void ReleaseIfOversized(proto::event::EventRecord *record) {
+        if (record && record->GetCachedSize() > kMaxRetainedRecordBytes) {
+            record->Clear();
+        }
+    }
+
+    std::array<Slot, kMaxCachedRecords> slots_;
+    size_t count_{0};
+    uint64_t tick_{0};
+};
 
 LogEventPublisher::LogEventPublisher() : LogEventPublisher(LogEventPublisherConfig{}) {}
 
@@ -127,7 +226,7 @@ bool LogEventPublisher::Stop() {
 }
 
 void LogEventPublisher::WorkerThread() {
-    proto::event::EventRecord reusable_record;
+    ReusableEventRecordPool record_pool;
     const auto flush_interval = std::chrono::milliseconds(flush_interval_ms_);
     auto last_flush_time = std::chrono::steady_clock::now();
 
@@ -154,7 +253,7 @@ void LogEventPublisher::WorkerThread() {
         }
 
         while (!batch.empty()) {
-            WriteEventToFile(batch.front(), &reusable_record);
+            WriteEventToFile(batch.front(), &record_pool);
             batch.pop();
         }
 
@@ -173,18 +272,19 @@ void LogEventPublisher::WorkerThread() {
 }
 
 void LogEventPublisher::WriteEventToFile(const std::shared_ptr<BaseEvent> &event,
-                                         proto::event::EventRecord *reusable_record) {
+                                         ReusableEventRecordPool *record_pool) {
     if (!event) {
         return;
     }
 
     if (use_binary_format_) {
-        if (!binary_writer_ || !reusable_record) {
+        if (!binary_writer_ || !record_pool) {
             return;
         }
-        reusable_record->Clear();
-        event->FillProto(reusable_record, config_.include_event_id());
-        binary_writer_->Write(*reusable_record);
+        auto *record = record_pool->Acquire(*event);
+        event->FillProto(record, config_.include_event_id());
+        binary_writer_->Write(*record);
+        ReusableEventRecordPool::ReleaseIfOversized(record);
         return;
     }
 
