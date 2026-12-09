@@ -2,6 +2,7 @@ import argparse
 import subprocess
 import json
 import datetime
+from .event_reader import iter_events_from_files, list_event_files
 from .util import *
 
 def parse_args():
@@ -48,17 +49,7 @@ def parse_args():
     return args
 
 def enumerate_line(files):
-    for file_path in files:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                    yield data
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Skipping invalid JSON in {file_path} at line {line_num}: {e}")
+    yield from iter_events_from_files(files)
 
 def get_readable_time(timestamp_us):
     seconds = timestamp_us // 1_000_000
@@ -107,7 +98,7 @@ def get_access_uri(access_fils, write_session_id, key_idx, start_mask):
     return (src_ip, uri)
 
 def trace_key(path:str, instance:str, key:int, max_lines:int, need_uri:bool):
-    event_files = list_logs(path, "event_publisher.log")
+    event_files = list_event_files(path)
     access_fils = list_logs(path, "access.log")
     history = []
     write_session_infos = dict()

@@ -11,6 +11,28 @@ using KeyType = int64_t;
 using KeyVector = std::vector<KeyType>;
 using TokenIds = int64_t;
 using TokenIdsVector = std::vector<TokenIds>;
+
+inline void FillBlockMaskProto(const BlockMask &mask, proto::event::BlockMaskProto *out) {
+    if (!out) {
+        return;
+    }
+    if (std::holds_alternative<BlockMaskOffset>(mask)) {
+        out->set_offset(static_cast<uint64_t>(std::get<BlockMaskOffset>(mask)));
+    } else if (std::holds_alternative<BlockMaskVector>(mask)) {
+        const auto &vec = std::get<BlockMaskVector>(mask);
+        auto *bs = out->mutable_bitset();
+        bs->set_bit_count(static_cast<uint32_t>(vec.size()));
+        if (!vec.empty()) {
+            std::string bits((vec.size() + 7) / 8, '\0');
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i]) {
+                    bits[i >> 3] = static_cast<char>(static_cast<unsigned char>(bits[i >> 3]) | (1u << (i & 7)));
+                }
+            }
+            bs->set_packed_bits(std::move(bits));
+        }
+    }
+}
 } // namespace optimizer_event
 
 class CacheGetEvent : public BaseEvent {
@@ -69,6 +91,32 @@ public:
         Put(writer, "block_size", block_size_);
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_cache_get();
+        payload->set_trace_id(trace_id_);
+        payload->set_query_type(query_type_);
+        payload->mutable_keys()->Reserve(static_cast<int>(keys_.size()));
+        for (const auto k : keys_) {
+            payload->add_keys(k);
+        }
+        payload->mutable_tokens()->Reserve(static_cast<int>(tokens_.size()));
+        for (const auto t : tokens_) {
+            payload->add_tokens(t);
+        }
+        optimizer_event::FillBlockMaskProto(block_mask_, payload->mutable_block_mask());
+        payload->set_sw_size(sw_size_);
+        payload->mutable_location_spec_names()->Reserve(static_cast<int>(location_spec_names_.size()));
+        for (const auto &name : location_spec_names_) {
+            payload->add_location_spec_names(name);
+        }
+        payload->set_input_token_len(input_token_len());
+        payload->set_block_size(block_size_);
+    }
+
 private:
     uint64_t capture_epoch_ = 0;
     bool optimizer_observation_ = false;
@@ -120,6 +168,29 @@ public:
         Put(writer, "write_timeout_seconds", write_timeout_seconds_);
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_start_write_cache();
+        payload->set_write_session_id(write_session_id_);
+        payload->mutable_keys()->Reserve(static_cast<int>(keys_.size()));
+        for (const auto k : keys_) {
+            payload->add_keys(k);
+        }
+        payload->mutable_tokens()->Reserve(static_cast<int>(tokens_.size()));
+        for (const auto t : tokens_) {
+            payload->add_tokens(t);
+        }
+        optimizer_event::FillBlockMaskProto(block_mask_, payload->mutable_block_mask());
+        payload->mutable_location_spec_group_names()->Reserve(static_cast<int>(location_spec_group_names_.size()));
+        for (const auto &name : location_spec_group_names_) {
+            payload->add_location_spec_group_names(name);
+        }
+        payload->set_write_timeout_seconds(write_timeout_seconds_);
+    }
+
 private:
     std::string write_session_id_;
     optimizer_event::KeyVector keys_;
@@ -144,6 +215,16 @@ public:
         BaseEvent::ToRapidWriter(writer);
         Put(writer, "write_session_id", write_session_id_);
         PutBlockMask(writer, "success_block", success_block_);
+    }
+
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_finish_write_cache();
+        payload->set_write_session_id(write_session_id_);
+        optimizer_event::FillBlockMaskProto(success_block_, payload->mutable_success_block());
     }
 
 private:

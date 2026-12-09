@@ -34,6 +34,18 @@ public:
         Put(writer, "trace_id", trace_id_);
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_migration_submitted();
+        payload->set_block_key(block_key_);
+        payload->set_src_storage(src_storage_);
+        payload->set_dst_storage(dst_storage_);
+        payload->set_trace_id(trace_id_);
+    }
+
 private:
     std::int64_t block_key_{0};
     std::string src_storage_;
@@ -74,6 +86,21 @@ public:
         Put(writer, "fail_reason", fail_reason_);
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_migration_completed();
+        payload->set_block_key(block_key_);
+        payload->set_src_storage(src_storage_);
+        payload->set_dst_storage(dst_storage_);
+        payload->set_duration_ms(duration_ms_);
+        payload->set_bytes(bytes_);
+        payload->set_success(success_);
+        payload->set_fail_reason(fail_reason_);
+    }
+
 private:
     std::int64_t block_key_{0};
     std::string src_storage_;
@@ -100,6 +127,16 @@ public:
         Put(writer, "method", std::string("mark"));
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_migration_mark_add();
+        payload->set_block_key(block_key_);
+        payload->set_dst_storage(dst_storage_);
+    }
+
 private:
     std::int64_t block_key_{0};
     std::string dst_storage_;
@@ -120,6 +157,16 @@ public:
         Put(writer, "block_key", block_key_);
         Put(writer, "dst_storage", dst_storage_);
         Put(writer, "method", std::string("mark"));
+    }
+
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_migration_mark_consumed();
+        payload->set_block_key(block_key_);
+        payload->set_dst_storage(dst_storage_);
     }
 
 private:
@@ -144,6 +191,16 @@ public:
         Put(writer, "block_key", block_key_);
         Put(writer, "dst_storage", dst_storage_);
         Put(writer, "method", std::string("mark"));
+    }
+
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_migration_mark_expired();
+        payload->set_block_key(block_key_);
+        payload->set_dst_storage(dst_storage_);
     }
 
 private:

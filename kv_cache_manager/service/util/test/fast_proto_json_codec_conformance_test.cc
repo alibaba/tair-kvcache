@@ -12,6 +12,7 @@
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/protocol/protobuf/admin_service.pb.h"
 #include "kv_cache_manager/protocol/protobuf/debug_service.pb.h"
+#include "kv_cache_manager/protocol/protobuf/event_record.pb.h"
 #include "kv_cache_manager/protocol/protobuf/kv_meta_service.pb.h"
 #include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
 #include "kv_cache_manager/protocol/protobuf/optimizer_service.pb.h"
@@ -35,6 +36,7 @@ constexpr int kGeneratedMessageDepth = 3;
 const FileDescriptor *const kProtocolFiles[] = {
     proto::admin::Status::descriptor()->file(),
     proto::debug::Status::descriptor()->file(),
+    proto::event::EventRecord::descriptor()->file(),
     proto::kv_meta::Status::descriptor()->file(),
     proto::meta::Status::descriptor()->file(),
     proto::optimizer::Status::descriptor()->file(),

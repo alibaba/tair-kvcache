@@ -1,6 +1,7 @@
 #include "kv_cache_manager/common/logger.h"
 
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -75,6 +76,82 @@ std::unique_ptr<Logger> LoggerBroker::logger_;
 std::unique_ptr<Logger> LoggerBroker::access_logger_;
 std::unique_ptr<Logger> LoggerBroker::metrics_logger_;
 std::unique_ptr<Logger> LoggerBroker::publisher_logger_;
+LoggerBroker::PublisherLogSettings LoggerBroker::publisher_log_settings_;
+
+namespace {
+std::string TrimWhitespace(std::string value) {
+    while (!value.empty() &&
+           (value.back() == '\r' || value.back() == '\n' || value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+    }
+    size_t start = 0;
+    while (start < value.size() && (value[start] == ' ' || value[start] == '\t')) {
+        ++start;
+    }
+    return value.substr(start);
+}
+
+bool ParsePositiveUint64(const std::string &str, uint64_t *out) {
+    if (str.empty() || str[0] == '-' || !out) {
+        return false;
+    }
+    try {
+        size_t idx = 0;
+        const uint64_t val = std::stoull(str, &idx);
+        if (idx != str.size() || val == 0) {
+            return false;
+        }
+        *out = val;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+LoggerBroker::PublisherLogSettings ParsePublisherLogSettings(const std::string &config_content) {
+    LoggerBroker::PublisherLogSettings settings;
+    static const std::string kPrefix = "alog.appender.publisherAppender.";
+    std::istringstream iss(config_content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = TrimWhitespace(line);
+        if (line.compare(0, kPrefix.size(), kPrefix) != 0) {
+            continue;
+        }
+        const std::string::size_type eq_pos = line.find('=', kPrefix.size());
+        if (eq_pos == std::string::npos) {
+            continue;
+        }
+        const std::string key = TrimWhitespace(line.substr(kPrefix.size(), eq_pos - kPrefix.size()));
+        const std::string value = TrimWhitespace(line.substr(eq_pos + 1));
+        if (key == "fileName" && !value.empty()) {
+            settings.file_name = value;
+        } else if (key == "max_file_size") {
+            uint64_t parsed = 0;
+            if (ParsePositiveUint64(value, &parsed)) {
+                settings.max_file_size_mb = parsed;
+            }
+        } else if (key == "log_keep_count") {
+            uint64_t parsed = 0;
+            if (ParsePositiveUint64(value, &parsed)) {
+                settings.log_keep_count = static_cast<size_t>(parsed);
+            }
+        } else if (key == "flush_interval") {
+            uint64_t parsed = 0;
+            if (ParsePositiveUint64(value, &parsed)) {
+                settings.flush_interval_ms = parsed;
+            }
+        } else if (key == "flush_threshold") {
+            // alog FileAppender interprets flush_threshold in KiB (see alog Configurator.cpp).
+            uint64_t parsed_kb = 0;
+            if (ParsePositiveUint64(value, &parsed_kb)) {
+                settings.flush_threshold_bytes = parsed_kb * 1024ULL;
+            }
+        }
+    }
+    return settings;
+}
+} // namespace
 
 bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_from_env) {
     std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);
@@ -85,8 +162,17 @@ bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_fr
     try {
         if (log_config_file.empty()) {
             alog::Configurator::configureLoggerFromString(DEFAULT_ALOG_CONF.c_str());
+            publisher_log_settings_ = ParsePublisherLogSettings(DEFAULT_ALOG_CONF);
         } else {
             alog::Configurator::configureLogger(log_config_file.c_str());
+            std::ifstream ifs(log_config_file);
+            if (ifs.is_open()) {
+                std::ostringstream oss;
+                oss << ifs.rdbuf();
+                publisher_log_settings_ = ParsePublisherLogSettings(oss.str());
+            } else {
+                publisher_log_settings_ = PublisherLogSettings{};
+            }
         }
     } catch (std::exception &e) {
         std::cerr << "Failed to configure logger, log_config_file: " << log_config_file << std::endl;
@@ -175,6 +261,7 @@ void LoggerBroker::DestroyLogger() {
     access_logger_.reset();
     metrics_logger_.reset();
     publisher_logger_.reset();
+    publisher_log_settings_ = PublisherLogSettings{};
     base_log_level_ = 0;
     alog::Logger::shutdown();
 }
@@ -244,9 +331,15 @@ void LoggerBroker::MetricsLog(int level, const std::string &msg) {
     metrics_logger_->Log(level, msg);
 }
 
+// COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".
 void LoggerBroker::PublisherLog(int level, const std::string &msg) {
     CHECK_LOGGER_INITED_2();
     publisher_logger_->Log(level, msg);
+}
+
+LoggerBroker::PublisherLogSettings LoggerBroker::GetPublisherLogSettings() {
+    std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);
+    return publisher_log_settings_;
 }
 
 #undef CHECK_LOGGER_INITED

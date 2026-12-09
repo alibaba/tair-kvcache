@@ -1,6 +1,22 @@
 package(default_visibility = ["//visibility:private"])
 
 cc_test(
+    name = "BinaryEventWriterTest",
+    srcs = [
+        "binary_event_writer_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    data = [],
+    deps = [
+        "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/event:binary_event_writer",
+        "//kv_cache_manager/event/spec_events",
+        "@com_google_protobuf//:protobuf",
+        "@zstd_lib//:zstd",
+    ],
+)
+
+cc_test(
     name = "BaseEventTest",
     srcs = [
         "base_event_test.cc",

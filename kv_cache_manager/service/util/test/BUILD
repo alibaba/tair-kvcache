@@ -68,6 +68,7 @@ cc_test(
     srcs = ["fast_proto_json_codec_conformance_test.cc"],
     deps = [
         "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/protocol/protobuf:event_record_cc_proto",
         "//kv_cache_manager/protocol/protobuf:service_cc_proto",
         "//kv_cache_manager/service/util:proto_message_json_util",
         "@com_google_protobuf//:protobuf",

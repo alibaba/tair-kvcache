@@ -1,0 +1,130 @@
+syntax = "proto3";
+
+package kv_cache_manager.proto.event;
+
+option cc_generic_services = false;
+
+enum EventComponent {
+    EVENT_COMPONENT_UNSPECIFIED = 0;
+    EVENT_COMPONENT_CACHE_MANAGER = 1;
+    EVENT_COMPONENT_CACHE_RECLAIMER = 2;
+    EVENT_COMPONENT_MIGRATION = 3;
+    EVENT_COMPONENT_OPTIMIZER = 4;
+}
+
+message BitsetMask {
+    uint32 bit_count = 1;
+    bytes packed_bits = 2;
+}
+
+message BlockMaskProto {
+    oneof mask {
+        uint64 offset = 1;
+        BitsetMask bitset = 2;
+    }
+}
+
+message StringList {
+    repeated string values = 1;
+}
+
+message CacheGetPayload {
+    string trace_id = 1;
+    string query_type = 2;
+    repeated sfixed64 keys = 3;
+    repeated int64 tokens = 4;
+    BlockMaskProto block_mask = 5;
+    int32 sw_size = 6;
+    repeated string location_spec_names = 7;
+    int64 input_token_len = 8;
+    int32 block_size = 9;
+}
+
+message StartWriteCachePayload {
+    string write_session_id = 1;
+    repeated sfixed64 keys = 2;
+    repeated int64 tokens = 3;
+    BlockMaskProto block_mask = 4;
+    repeated string location_spec_group_names = 5;
+    int64 write_timeout_seconds = 6;
+}
+
+message FinishWriteCachePayload {
+    string write_session_id = 1;
+    BlockMaskProto success_block = 2;
+}
+
+message CacheReclaimSubmitPayload {
+    repeated sfixed64 block_keys = 1;
+    repeated StringList location_ids = 2;
+    uint64 delay_us = 3;
+}
+
+message MigrationSubmittedPayload {
+    sfixed64 block_key = 1;
+    string src_storage = 2;
+    string dst_storage = 3;
+    string trace_id = 4;
+}
+
+message MigrationCompletedPayload {
+    sfixed64 block_key = 1;
+    string src_storage = 2;
+    string dst_storage = 3;
+    int64 duration_ms = 4;
+    uint64 bytes = 5;
+    bool success = 6;
+    string fail_reason = 7;
+}
+
+message MigrationMarkPayload {
+    sfixed64 block_key = 1;
+    string dst_storage = 2;
+}
+
+message OptimizerCapacityResult {
+    double capacity_gb = 1;
+    int64 cache_hit_count = 2;
+    double hit_rate = 3;
+    int64 current_unique_keys = 4;
+}
+
+message OptimizerTheoreticalResult {
+    int64 max_hit_count = 1;
+    double hit_rate = 2;
+    int64 current_unique_keys = 3;
+}
+
+message OptimizerQueryHitPayload {
+    string trace_id = 1;
+    int64 request_timestamp_ns = 2;
+    int64 input_token_len = 3;
+    int64 total_blocks = 4;
+    repeated OptimizerCapacityResult capacity_results = 5;
+    OptimizerTheoreticalResult theoretical_result = 6;
+}
+
+message EventRecord {
+    // Optional: omitted by default (include_event_id=false) because random 32B
+    // IDs are uncompressible high-entropy noise with no known consumer.
+    string event_id = 1;
+    string source = 2;
+    EventComponent component = 3;
+    int64 trigger_time_us = 4;
+    // Fallback fields used only when component/type is outside known enums/payloads.
+    string custom_component = 5;
+    string custom_type = 6;
+
+    oneof payload {
+        CacheGetPayload cache_get = 10;
+        StartWriteCachePayload start_write_cache = 11;
+        FinishWriteCachePayload finish_write_cache = 12;
+        CacheReclaimSubmitPayload cache_reclaim_submit = 13;
+        MigrationSubmittedPayload migration_submitted = 14;
+        MigrationCompletedPayload migration_completed = 15;
+        MigrationMarkPayload migration_mark_add = 16;
+        MigrationMarkPayload migration_mark_consumed = 17;
+        MigrationMarkPayload migration_mark_expired = 18;
+        OptimizerQueryHitPayload optimizer_query_hit = 19;
+    }
+}

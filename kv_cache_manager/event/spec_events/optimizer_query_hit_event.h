@@ -96,6 +96,30 @@ public:
         Put(writer, "theoretical_result", theoretical_result_);
     }
 
+    void FillProto(proto::event::EventRecord *record, bool include_event_id) const override {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        auto *payload = record->mutable_optimizer_query_hit();
+        payload->set_trace_id(trace_id_);
+        payload->set_request_timestamp_ns(request_timestamp_ns_);
+        payload->set_input_token_len(input_token_len_);
+        payload->set_total_blocks(total_blocks_);
+        payload->mutable_capacity_results()->Reserve(static_cast<int>(capacity_results_.size()));
+        for (const auto &res : capacity_results_) {
+            auto *out = payload->add_capacity_results();
+            out->set_capacity_gb(res.capacity_gb());
+            out->set_cache_hit_count(res.cache_hit_count());
+            out->set_hit_rate(res.hit_rate());
+            out->set_current_unique_keys(res.current_unique_keys());
+        }
+        auto *th = payload->mutable_theoretical_result();
+        th->set_max_hit_count(theoretical_result_.max_hit_count());
+        th->set_hit_rate(theoretical_result_.hit_rate());
+        th->set_current_unique_keys(theoretical_result_.current_unique_keys());
+    }
+
     const std::string &trace_id() const { return trace_id_; }
     int64_t request_timestamp_ns() const { return request_timestamp_ns_; }
     int64_t input_token_len() const { return input_token_len_; }
