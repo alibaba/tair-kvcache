@@ -1,19 +1,21 @@
 #pragma once
 
 #include <charconv>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace kv_cache_manager {
 
 class StandardUri {
 public:
     StandardUri() = default;
-    explicit StandardUri(const std::string &Uri);
+    explicit StandardUri(std::string_view uri);
 
 public:
-    bool Parse(const std::string &Uri);
+    bool Parse(std::string_view uri);
     std::string ToUriString() const;
     // Serialize the URI as if one new query parameter had been inserted,
     // without cloning/mutating the parameter map. The output keeps the same
@@ -44,15 +46,9 @@ public:
     std::string GetParam(const std::string &key) const;
     template <typename T>
     void GetParamAs(const std::string &key, T &t) const {
-        const auto it = params_.find(key);
-        if (it == params_.end() || it->second.empty()) {
-            return;
-        }
-        const std::string &val = it->second;
-        T result;
-        auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), result);
-        if (ec == std::errc{} && ptr == val.data() + val.size()) {
-            t = result;
+        const std::map<std::string, std::string>::const_iterator it = params_.find(key);
+        if (it != params_.end()) {
+            ParseParamValue(it->second, t);
         }
     }
 
@@ -67,8 +63,40 @@ public:
     static StandardUri FromUri(const std::string &source);
     static std::string ToUri(const StandardUri &source);
 
+    // Host extraction requires a valid URI. The returned hostname borrows from uri and must not outlive it.
+    static bool ExtractHostName(std::string_view uri, std::string_view &hostname);
+    static bool ExtractHostName(const char *uri, std::string_view &hostname) {
+        return ExtractHostName(uri ? std::string_view(uri) : std::string_view{}, hostname);
+    }
+    static bool ExtractHostName(const std::string &&, std::string_view &) = delete;
+    // Matches GetHostPort() without a Valid() check: accepts an empty protocol and returns {"", 0} on parse failure.
+    // The returned hostname view borrows from uri and must not outlive it.
+    static std::pair<std::string_view, int64_t> ExtractHostPortOrEmpty(std::string_view uri);
+    static std::pair<std::string_view, int64_t> ExtractHostPortOrEmpty(const char *uri) {
+        return ExtractHostPortOrEmpty(uri ? std::string_view(uri) : std::string_view{});
+    }
+    static std::pair<std::string_view, int64_t> ExtractHostPortOrEmpty(const std::string &&) = delete;
+
+    // Matches Parse followed by GetParamAs, including when the protocol is empty.
+    template <typename T>
+    static void ExtractParamAs(std::string_view uri, std::string_view key, T &out) {
+        ParseParamValue(ExtractParam(uri, key), out);
+    }
+
 private:
-    bool ParseParams(std::string_view Uri_params);
+    static std::string_view ExtractParam(std::string_view uri, std::string_view key);
+    template <typename T>
+    static void ParseParamValue(std::string_view value, T &out) {
+        if (value.empty()) {
+            return;
+        }
+        T result;
+        const char *end = value.data() + value.size();
+        const std::from_chars_result parsed = std::from_chars(value.data(), end, result);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) {
+            out = result;
+        }
+    }
 
 private:
     std::string protocol_;

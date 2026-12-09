@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,8 +42,7 @@ namespace {
 using InstanceGroups = std::vector<std::shared_ptr<const InstanceGroup>>;
 using InstanceInfos = std::vector<std::shared_ptr<const InstanceInfo>>;
 using SubmitAsyncLocation = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &);
-using SubmitAsyncEventReport =
-    AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const EventReportMetadataDelRequest &);
+using SubmitAsyncEventReport = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const EventReportMetadataDelRequest &);
 
 struct ScanResponse {
     ErrorCode ec{EC_OK};
@@ -50,8 +51,7 @@ struct ScanResponse {
 
 struct MightExistCall {
     std::string storage_name;
-    std::vector<DataStorageUri> uris;
-    bool fastpath{false};
+    std::vector<std::string> uris;
 };
 
 std::atomic<size_t> gc_action_warn_count{0};
@@ -134,7 +134,7 @@ std::atomic<bool> block_scan{false};
 std::atomic<bool> scan_block_entered{false};
 std::atomic<bool> release_scan{true};
 std::vector<MightExistCall> might_exist_calls;
-std::map<std::string, bool> might_exist_by_uri;
+std::map<std::string, bool, std::less<>> might_exist_by_uri;
 std::map<std::string, std::vector<bool>> might_exist_result_overrides;
 std::set<std::string> might_exist_throw_storages;
 std::set<std::string> missing_probe_storages;
@@ -277,25 +277,27 @@ GetLocationsFromPrimaryErrorStub(void *, RequestContext *, const KeyVector &, Ca
 }
 
 std::vector<bool>
-DataStorageExistStub(void *, const std::string &storage_name, const std::vector<DataStorageUri> &uris, bool fastpath) {
-    might_exist_calls.push_back({storage_name, uris, fastpath});
+DataStorageMightExistStub(void *, std::string_view storage_name, const std::vector<std::string_view> &uris) {
+    const std::string storage_name_str(storage_name);
+    might_exist_calls.push_back({storage_name_str, std::vector<std::string>(uris.begin(), uris.end())});
     if (block_might_exist.load(std::memory_order_acquire)) {
         might_exist_block_entered.store(true, std::memory_order_release);
         while (!release_might_exist.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-    if (might_exist_throw_storages.count(storage_name) > 0) {
+    if (might_exist_throw_storages.count(storage_name_str) > 0) {
         throw std::runtime_error("injected MightExist exception");
     }
-    if (const auto override_it = might_exist_result_overrides.find(storage_name);
-        override_it != might_exist_result_overrides.end()) {
+    const decltype(might_exist_result_overrides)::const_iterator override_it =
+        might_exist_result_overrides.find(storage_name_str);
+    if (override_it != might_exist_result_overrides.end()) {
         return override_it->second;
     }
     std::vector<bool> result;
     result.reserve(uris.size());
-    for (const auto &uri : uris) {
-        const auto it = might_exist_by_uri.find(uri.ToUriString());
+    for (const std::string_view uri : uris) {
+        const decltype(might_exist_by_uri)::const_iterator it = might_exist_by_uri.find(uri);
         result.push_back(it == might_exist_by_uri.end() || it->second);
     }
     return result;
@@ -348,7 +350,7 @@ public:
         stub_.set(ADDR(MetaIndexer, ScanLocationsForMaintenance), ScanLocationsForMaintenanceStub);
         stub_.set(ADDR(MetaIndexer, IsRecovering), IsRecoveringStub);
         stub_.set(ADDR(DataStorageManager, GetDataStorageBackend), GetDataStorageBackendStub);
-        stub_.set(ADDR(DataStorageManager, Exist), DataStorageExistStub);
+        stub_.set(ADDR(DataStorageManager, MightExist), DataStorageMightExistStub);
         stub_.set(ADDR(RegistryManager, GetInstanceGroupConfig), GetInstanceGroupConfigStub);
         stub_.set(ADDR(RegistryManager, GetInstanceGroupName), GetInstanceGroupNameStub);
         stub_.set(static_cast<SubmitAsyncLocation>(ADDR(SchedulePlanExecutor, SubmitAsync)), SubmitAsyncStub);
@@ -823,7 +825,7 @@ TEST_F(CacheGarbageCollectorTest, BufferedScanSlicesLocationsAndDrainsBeforeAdva
     EXPECT_TRUE(submitted_requests.empty());
     ASSERT_EQ(1u, might_exist_calls.size());
     ASSERT_EQ(1u, might_exist_calls.front().uris.size());
-    EXPECT_EQ(live_uri, might_exist_calls.front().uris.front().ToUriString());
+    EXPECT_EQ(live_uri, might_exist_calls.front().uris.front());
 
     const KeyVector expected_keys{10, 10, 20};
     // Locations are held in an unordered map; only key order is preserved.
@@ -1158,8 +1160,7 @@ TEST_F(CacheGarbageCollectorTest, BackendRecoveryGraceDoesNotPauseOrdinaryGcCand
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"orphan"}}), submitted_requests.front().location_ids);
     EXPECT_TRUE(submitted_event_report_requests.empty());
     EXPECT_EQ(1,
-              metrics_registry_
-                  ->GetCounter("cache_gc.event_report_probe_unknown_count", {{"cause", "recovery_grace"}})
+              metrics_registry_->GetCounter("cache_gc.event_report_probe_unknown_count", {{"cause", "recovery_grace"}})
                   .Get());
     backend->Close();
 }
@@ -1402,7 +1403,7 @@ TEST_F(CacheGarbageCollectorTest, ServingMissingSpecIsBatchedAndSubmittedWithExa
     const std::string missing_a_uri = "dummy://storage_a/missing_a?size=1";
     const std::string existing_a_uri = "dummy://storage_a/existing_a?size=1";
     const std::string existing_b_uri = "dummy://storage_a/existing_b?size=1";
-    const std::string missing_b_uri = "dummy://storage_b/missing_b?size=1";
+    const std::string missing_b_uri = "dummy://storage_b:0/missing_b?size=2&bare&size=1";
     const std::string orphan_uri = "dummy://storage_a/orphan?size=1";
     might_exist_by_uri[missing_a_uri] = false;
     might_exist_by_uri[missing_b_uri] = false;
@@ -1440,7 +1441,8 @@ TEST_F(CacheGarbageCollectorTest, ServingMissingSpecIsBatchedAndSubmittedWithExa
                                                       first_locations.at("serving_missing")->ToJsonString()},
                                                      {second_locations.at("second_missing")->ToJsonString()}}),
               request.expected_location_values);
-    EXPECT_EQ((std::set<std::string>{missing_a_uri, missing_b_uri}), request.confirmed_missing_uris);
+    EXPECT_EQ((std::set<std::string>{missing_a_uri, "dummy://storage_b/missing_b?bare=&size=1"}),
+              request.confirmed_missing_uris);
     EXPECT_EQ(1u, actions.executor_reason_counts.at("orphan_writing"));
     EXPECT_EQ(2u, actions.executor_reason_counts.at("storage_missing"));
     EXPECT_EQ(SCAN_BASE_CURSOR, batch.next_cursor);
@@ -1459,10 +1461,8 @@ TEST_F(CacheGarbageCollectorTest, ServingMissingSpecIsBatchedAndSubmittedWithExa
         });
     ASSERT_NE(might_exist_calls.end(), storage_a_call);
     ASSERT_NE(might_exist_calls.end(), storage_b_call);
-    EXPECT_TRUE(storage_a_call->fastpath);
-    EXPECT_TRUE(storage_b_call->fastpath);
     EXPECT_EQ(3, storage_a_call->uris.size());
-    EXPECT_EQ(1, storage_b_call->uris.size());
+    EXPECT_EQ((std::vector<std::string>{missing_b_uri}), storage_b_call->uris);
 
     EXPECT_EQ(1, gc->get_cache_gc_candidate_count_metrics());
     EXPECT_EQ(
@@ -1625,10 +1625,8 @@ TEST_F(CacheGarbageCollectorTest, ReadOnlyStorageIsNotProbedAndNeverConfirmedMis
     might_exist_by_uri[healthy_missing_uri] = false;
 
     CacheLocationMap locations;
-    locations["on_read_only"] = MakeStoredLocation("on_read_only",
-                                                   CLS_SERVING,
-                                                   DataStorageType::DATA_STORAGE_TYPE_DUMMY,
-                                                   {"dummy://read_only_storage/ga?size=1"});
+    locations["on_read_only"] = MakeStoredLocation(
+        "on_read_only", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {"dummy://read_only_storage/ga?size=1"});
     locations["on_healthy"] =
         MakeStoredLocation("on_healthy", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {healthy_missing_uri});
 
@@ -1693,18 +1691,17 @@ TEST_F(CacheGarbageCollectorTest, AbandonedCopyTargetAndMissingSourceUseOrdinary
     const std::string source_uri = "dummy://pace_dram/source?size=1";
     might_exist_by_uri[source_uri] = false;
 
-    auto source = MakeStoredLocation(
-        "source_location", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {source_uri});
+    auto source =
+        MakeStoredLocation("source_location", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {source_uri});
     source->set_create_time(source_create_time);
-    auto target = MakeLocation(
-        "target_location", CLS_WRITING, now_us - config.orphan_writing_grace_period_ms * 1000 - 1);
+    auto target =
+        MakeLocation("target_location", CLS_WRITING, now_us - config.orphan_writing_grace_period_ms * 1000 - 1);
 
     CacheLocationMap locations;
     locations[source->id()] = source;
     locations[target->id()] = target;
     const auto request =
-        gc->BuildDeleteActions("instance_a", MakeBatch(SCAN_BASE_CURSOR, {10}, {locations}), now_us)
-            .executor_request;
+        gc->BuildDeleteActions("instance_a", MakeBatch(SCAN_BASE_CURSOR, {10}, {locations}), now_us).executor_request;
 
     ASSERT_EQ((KeyVector{10}), request.block_keys);
     ASSERT_EQ(1u, request.location_ids.size());
@@ -1851,8 +1848,7 @@ TEST_F(CacheGarbageCollectorTest, PersistentlyFailingInstanceIsSkippedAfterBound
     }
 
     ASSERT_GE(scan_calls.size(), 3u);
-    const std::vector<std::pair<std::string, std::string>> second_round_calls(
-        scan_calls.end() - 3, scan_calls.end());
+    const std::vector<std::pair<std::string, std::string>> second_round_calls(scan_calls.end() - 3, scan_calls.end());
     EXPECT_EQ((std::vector<std::pair<std::string, std::string>>{
                   {"instance_a", SCAN_BASE_CURSOR},
                   {"instance_b", SCAN_BASE_CURSOR},

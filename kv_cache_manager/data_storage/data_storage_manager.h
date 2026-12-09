@@ -1,13 +1,14 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
-#include <cstdint>
 
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/data_storage/data_storage_backend.h"
@@ -77,8 +78,8 @@ public:
                                     const AsyncCopyOptions &options,
                                     AsyncCopyCompletion completion);
     ErrorCode RequestCancelAsyncCopy(const std::string &unique_name, const std::string &operation_id);
-    std::vector<bool>
-    Exist(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris, bool fastpath = false);
+    std::vector<bool> Exist(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
+    std::vector<bool> MightExist(std::string_view unique_name, const std::vector<std::string_view> &storage_uris);
     std::vector<ErrorCode> Lock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<ErrorCode> UnLock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
 
@@ -98,7 +99,7 @@ private:
     mutable std::shared_mutex rw_lock_;
     std::thread heartbeat_thread_;
     // stroage unique name -> storage_backend
-    std::map<std::string, std::shared_ptr<DataStorageBackend>> storage_map_;
+    std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 };
 

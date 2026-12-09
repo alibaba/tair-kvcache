@@ -906,15 +906,16 @@ std::vector<bool> EventReportBackend::Exist(const std::vector<DataStorageUri> &s
     return std::vector<bool>(storage_uris.size(), false);
 }
 
-std::vector<bool> EventReportBackend::MightExist(const std::vector<DataStorageUri> &storage_uris) {
+std::vector<bool> EventReportBackend::MightExist(const std::vector<std::string_view> &storage_uris) {
     if (!AcceptingReports()) {
         return std::vector<bool>(storage_uris.size(), false);
     }
     std::vector<bool> result;
     result.reserve(storage_uris.size());
-    for (const auto &uri : storage_uris) {
+    for (const std::string_view raw_uri : storage_uris) {
         SnapshotUriInfo info;
-        if (!SnapshotUriUtils::ParseSnapshotUriInfo(uri, info)) {
+        // The parsed overload uses the last value of each repeated query key.
+        if (!SnapshotUriUtils::ParseSnapshotUriInfo(DataStorageUri(raw_uri), info)) {
             result.push_back(false);
             continue;
         }

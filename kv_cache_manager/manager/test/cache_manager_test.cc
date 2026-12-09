@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -175,7 +176,7 @@ public:
                 (const std::vector<DataStorageUri> &, const std::string &, std::function<void()>),
                 (override));
     MOCK_METHOD(std::vector<bool>, Exist, (const std::vector<DataStorageUri> &), (override));
-    MOCK_METHOD(std::vector<bool>, MightExist, (const std::vector<DataStorageUri> &), (override));
+    MOCK_METHOD(std::vector<bool>, MightExist, (const std::vector<std::string_view> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, Lock, (const std::vector<DataStorageUri> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, UnLock, (const std::vector<DataStorageUri> &), (override));
 };
@@ -185,7 +186,7 @@ public:
 // backend
 class MightExistInterceptor : public DataStorageBackend {
 public:
-    using MightExistFunc = std::function<std::vector<bool>(const std::vector<DataStorageUri> &)>;
+    using MightExistFunc = std::function<std::vector<bool>(const std::vector<std::string_view> &)>;
 
     MightExistInterceptor(std::shared_ptr<DataStorageBackend> delegate, MightExistFunc fn)
         : DataStorageBackend(delegate->metrics_registry_), delegate_(std::move(delegate)), fn_(std::move(fn)) {
@@ -208,7 +209,7 @@ public:
         return delegate_->Delete(u, t, std::move(cb));
     }
     std::vector<bool> Exist(const std::vector<DataStorageUri> &u) override { return delegate_->Exist(u); }
-    std::vector<bool> MightExist(const std::vector<DataStorageUri> &u) override { return fn_(u); }
+    std::vector<bool> MightExist(const std::vector<std::string_view> &u) override { return fn_(u); }
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &u) override { return delegate_->Lock(u); }
     std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &u) override { return delegate_->UnLock(u); }
 
@@ -461,7 +462,7 @@ public:
         return delegate_->Delete(uris, trace_id, std::move(cb));
     }
     std::vector<bool> Exist(const std::vector<DataStorageUri> &uris) override { return delegate_->Exist(uris); }
-    std::vector<bool> MightExist(const std::vector<DataStorageUri> &uris) override {
+    std::vector<bool> MightExist(const std::vector<std::string_view> &uris) override {
         return delegate_->MightExist(uris);
     }
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override { return delegate_->Lock(uris); }
@@ -509,7 +510,7 @@ public:
         return std::vector<ErrorCode>(uris.size(), EC_OK);
     }
     std::vector<bool> Exist(const std::vector<DataStorageUri> &uris) override { return delegate_->Exist(uris); }
-    std::vector<bool> MightExist(const std::vector<DataStorageUri> &uris) override {
+    std::vector<bool> MightExist(const std::vector<std::string_view> &uris) override {
         return delegate_->MightExist(uris);
     }
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override { return delegate_->Lock(uris); }
@@ -609,7 +610,7 @@ public:
         // 需要模拟"数据已丢"的用例可在测试内覆盖为返回 false 的 interceptor。
         auto original = dsm->storage_map_[name];
         dsm->storage_map_[name] = std::make_shared<MightExistInterceptor>(
-            original, [](const std::vector<DataStorageUri> &uris) { return std::vector<bool>(uris.size(), true); });
+            original, [](const std::vector<std::string_view> &uris) { return std::vector<bool>(uris.size(), true); });
         return true;
     }
 
@@ -4157,7 +4158,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_AllExist) {
     // the functor should return true
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto mock_backend = std::make_shared<MockDataStorageBackend>(metrics_registry);
-    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<DataStorageUri> &uris) {
+    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
 
@@ -4181,7 +4182,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_NoneExist) {
     // the functor should return false
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto mock_backend = std::make_shared<MockDataStorageBackend>(metrics_registry);
-    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<DataStorageUri> &uris) {
+    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), false);
     });
 
@@ -4205,7 +4206,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_PartialExist) {
     // std::all_of requires all true, so the functor should return false
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto mock_backend = std::make_shared<MockDataStorageBackend>(metrics_registry);
-    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<DataStorageUri> &uris) {
+    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &uris) {
         std::vector<bool> result(uris.size(), true);
         // mark the last URI as non-existent
         result.back() = false;
@@ -4228,17 +4229,10 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_PartialExist) {
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
-    // verify that the functor passes the correct parsed URIs to
-    // MightExist and uses the hostname from the first URI for backend
-    // lookup
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto mock_backend = std::make_shared<MockDataStorageBackend>(metrics_registry);
-    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<DataStorageUri> &uris) {
-        // should receive exactly 2 valid URIs (invalid ones
-        // filtered out)
-        EXPECT_EQ(2u, uris.size());
-        EXPECT_EQ("mock_store", uris[0].GetHostName());
-        EXPECT_EQ("mock_store", uris[1].GetHostName());
+    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &uris) {
+        EXPECT_THAT(uris, testing::ElementsAre("file://user@mock_store:0/path_a?b=2&a=1", "file://other/path_b"));
         return std::vector<bool>{true, true};
     });
 
@@ -4250,11 +4244,9 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
     CacheLocation loc;
     loc.set_status(CLS_SERVING);
     loc.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
-    // mix of invalid and valid URIs; only valid ones should reach
-    // MightExist
     loc.set_location_specs({LocationSpec("tp0", "no_protocol"),
-                            LocationSpec("tp1", "file://mock_store/path_a"),
-                            LocationSpec("tp2", "file://mock_store/path_b")});
+                            LocationSpec("tp1", "file://user@mock_store:0/path_a?b=2&a=1"),
+                            LocationSpec("tp2", "file://other/path_b")});
     ASSERT_EQ(func(loc), true);
 
     dsm->storage_map_.erase("mock_store");
@@ -4273,7 +4265,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_UnregisteredBackend) {
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_ShortBackendResultFailsClosed) {
     auto mock_backend = std::make_shared<MockDataStorageBackend>(cache_manager_->metrics_registry_);
-    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<DataStorageUri> &) {
+    EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &) {
         return std::vector<bool>{true};
     });
     auto dsm = registry_manager_->data_storage_manager_;
@@ -4543,7 +4535,7 @@ TEST_F(CacheManagerTest, TestHostDownCancelsSnapshotAlreadyWritingMetadata) {
     std::string baseline_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(
         "event_report://physical-cache:9600/mem", baseline_token, baseline_uri));
-    EXPECT_EQ((std::vector<bool>{false}), event_backend->MightExist({DataStorageUri(baseline_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), event_backend->MightExist({baseline_uri}));
 }
 
 TEST_F(CacheManagerTest, TestHostDownMakesAlreadyAdmittedDeltaInvisibleWithoutDeadlock) {
@@ -7934,7 +7926,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_NoStaleLocations) {
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> might_exist_calls{0};
     dsm->storage_map_["nfs_01"] = std::make_shared<MightExistInterceptor>(
-        original, [&might_exist_calls](const std::vector<DataStorageUri> &uris) {
+        original, [&might_exist_calls](const std::vector<std::string_view> &uris) {
             might_exist_calls.fetch_add(1);
             return std::vector<bool>(uris.size(), true);
         });
@@ -8010,7 +8002,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleBreaksPrefix) {
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> call_idx{0};
     dsm->storage_map_["nfs_01"] =
-        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<DataStorageUri> &uris) {
+        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<std::string_view> &uris) {
             int idx = call_idx.fetch_add(1);
             if (idx == 1) {
                 // second CLS_SERVING location (key 2): stale
@@ -8105,7 +8097,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_AllStale) {
     auto dsm = registry_manager_->data_storage_manager_;
     auto original = dsm->storage_map_["nfs_01"];
     dsm->storage_map_["nfs_01"] = std::make_shared<MightExistInterceptor>(
-        original, [](const std::vector<DataStorageUri> &uris) { return std::vector<bool>(uris.size(), false); });
+        original, [](const std::vector<std::string_view> &uris) { return std::vector<bool>(uris.size(), false); });
 
     // StartWriteCache with {1, 2, 3}
     std::vector<std::int64_t> keys{1, 2, 3};
@@ -8188,7 +8180,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleSuffix) {
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> call_idx{0};
     dsm->storage_map_["nfs_01"] =
-        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<DataStorageUri> &uris) {
+        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<std::string_view> &uris) {
             int idx = call_idx.fetch_add(1);
             if (idx == 0) {
                 // first CLS_SERVING location (key 1): valid
@@ -8256,7 +8248,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleVsNonEmptyBlockMask) {
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> call_idx{0};
     dsm->storage_map_["nfs_01"] =
-        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<DataStorageUri> &uris) {
+        std::make_shared<MightExistInterceptor>(original, [&call_idx](const std::vector<std::string_view> &uris) {
             int idx = call_idx.fetch_add(1);
             if (idx == 0 || idx == 2) {
                 // keys 1 and 3: valid
@@ -11044,11 +11036,8 @@ protected:
         ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(tair_.get()));
 
         for (bool readable : {true, false}) {
-            EXPECT_CALL(*tair_, MightExist(_)).Times(4).WillRepeatedly([&](const std::vector<DataStorageUri> &uris) {
-                std::set<std::string> checked_uris;
-                for (const auto &uri : uris) {
-                    checked_uris.insert(uri.ToUriString());
-                }
+            EXPECT_CALL(*tair_, MightExist(_)).Times(4).WillRepeatedly([&](const std::vector<std::string_view> &uris) {
+                const std::set<std::string> checked_uris(uris.begin(), uris.end());
                 EXPECT_EQ(tair_uris_, checked_uris);
                 EXPECT_EQ(tair_uris_.size(), uris.size());
                 return std::vector<bool>(uris.size(), readable);
@@ -11072,18 +11061,18 @@ TEST_F(HostCacheStateWithoutP2PTest, GetLocationsChecksTairOncePerStorage) {
     AddTairLocation(102, tair_name_, {"tp0", "tp1"});
     AddTairLocation(103, second_store, {"tp0"});
 
-    EXPECT_CALL(*tair_, MightExist(_)).WillOnce([&](const std::vector<DataStorageUri> &uris) {
+    EXPECT_CALL(*tair_, MightExist(_)).WillOnce([&](const std::vector<std::string_view> &uris) {
         EXPECT_EQ(3u, uris.size());
         std::vector<bool> result;
-        for (const auto &uri : uris) {
+        for (const std::string_view raw_uri : uris) {
+            const DataStorageUri uri(raw_uri);
             EXPECT_EQ(tair_name_, uri.GetHostName());
             result.push_back(uri.GetPath() != "/102/tp1");
         }
         return result;
     });
-    EXPECT_CALL(*second_backend, MightExist(_)).WillOnce([&](const std::vector<DataStorageUri> &uris) {
-        EXPECT_EQ(1u, uris.size());
-        EXPECT_EQ(second_store, uris.front().GetHostName());
+    EXPECT_CALL(*second_backend, MightExist(_)).WillOnce([&](const std::vector<std::string_view> &uris) {
+        EXPECT_THAT(uris, testing::ElementsAre("tair://" + second_store + "/103/tp0"));
         return std::vector<bool>{true};
     });
 
@@ -11154,7 +11143,7 @@ TEST_F(HostCacheStateWithoutP2PTest, PureTairUsesAvailableReporterHosts) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH, createLocationSpecInfos());
     AddTair(101, "tp0");
     AddTair(102, "tp0");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
 
@@ -11205,7 +11194,7 @@ TEST_F(HostCacheStateWithoutP2PTest, TairFillsOnlySpareTopKSlot) {
     Report(101, {"tp0"});
     AddTair(101, "tp0");
     AddTair(102, "tp0");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
 
@@ -11259,7 +11248,7 @@ TEST_F(HostCacheStateWithoutP2PTest, TairCandidateRespectsReporterMediumAndReada
     ASSERT_EQ(EC_OK, cache_manager_->ReportEvent(request_context_.get(), &register_request, &response));
 
     AddTair(101, "tp0");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
     const auto query = [&](const std::vector<std::string> &medium_filter) {
@@ -11284,7 +11273,7 @@ TEST_F(HostCacheStateWithoutP2PTest, TairCandidateRespectsReporterMediumAndReada
               (std::set<std::string>{
                   disk_matches[0].host_ip_port, disk_matches[1].host_ip_port, disk_matches[2].host_ip_port}));
 
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), false);
     });
     auto [unreadable_ec, unreadable_matches] = query({"mem"});
@@ -11301,7 +11290,7 @@ TEST_F(HostCacheStateWithoutP2PTest, TairProjectsSharedVineyardReporterToRankedH
     InitializeEventReporter(instance_id_, rank1, proto::meta::ST_EVENT_REPORT_L1P5);
     InitializeEventReporter(instance_id_, shared_reporter, proto::meta::ST_EVENT_REPORT_L2);
     AddTair(101, "tp0");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
 
@@ -11332,7 +11321,7 @@ TEST_F(HostCacheStateWithoutP2PTest, MambaPureTairUsesReporterHosts) {
         AddTair(key, "full");
         AddTair(key, "linear");
     }
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
 
@@ -11535,7 +11524,7 @@ TEST_F(HostCacheStateWithoutP2PTest, SwaSelectsPeersPerFullGroupAndOnePeerForWin
         SCOPED_TRACE(readable);
         EXPECT_CALL(*tair_, MightExist(_))
             .Times(testing::AtLeast(1))
-            .WillRepeatedly([readable](const std::vector<DataStorageUri> &uris) {
+            .WillRepeatedly([readable](const std::vector<std::string_view> &uris) {
                 return std::vector<bool>(uris.size(), readable);
             });
         // Tair alone completes B4-B6. With P2P, A supplies B7 so B6-B8 is complete.
@@ -11619,7 +11608,7 @@ TEST_F(HostCacheStateWithoutP2PTest, ZeroLocalMambaUsesTairAndP2P) {
 
     EXPECT_CALL(*tair_, MightExist(_))
         .Times(testing::AtLeast(1))
-        .WillRepeatedly([](const std::vector<DataStorageUri> &uris) { return std::vector<bool>(uris.size(), true); });
+        .WillRepeatedly([](const std::vector<std::string_view> &uris) { return std::vector<bool>(uris.size(), true); });
     query(1, {tair}, 3);
     query(1, {tair, p2p}, 4);
 }
@@ -11680,7 +11669,7 @@ TEST_F(HostCacheStateWithoutP2PTest, UnavailableBaseStoragePreservesLocalAndP2P)
     Report(103, {"tp0"});
     Report(102, {"tp0"}, true);
     AddTair(104, "tp0");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
     const auto query = [&](size_t count, bool p2p, int64_t expected_global) {
@@ -11721,7 +11710,7 @@ TEST_F(HostCacheStateWithoutP2PTest, UnavailableBaseStoragePreservesMambaLocalAn
     Report(102, {"linear"}, true);
     AddTair(103, "full");
     AddTair(103, "linear");
-    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<DataStorageUri> &uris) {
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
         return std::vector<bool>(uris.size(), true);
     });
     const auto query = [&](bool p2p, int64_t expected_global) {
@@ -12832,7 +12821,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredStaleTargetTriggersRewrite) {
     auto dsm = registry_manager_->data_storage_manager_;
     auto original = dsm->storage_map_["cold_01"];
     dsm->storage_map_["cold_01"] = std::make_shared<MightExistInterceptor>(
-        original, [](const std::vector<DataStorageUri> &uris) { return std::vector<bool>(uris.size(), false); });
+        original, [](const std::vector<std::string_view> &uris) { return std::vector<bool>(uris.size(), false); });
 
     CacheManager::KeyVector keys = {1};
     CacheManager::KeyVector new_keys;

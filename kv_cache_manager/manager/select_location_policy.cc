@@ -2,6 +2,8 @@
 
 #include <random>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "kv_cache_manager/common/standard_uri.h"
@@ -17,32 +19,46 @@ bool IsExcludedFromWriteCount(CacheLocationStatus status) {
 CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationMap &location_map,
                                                      CheckLocDataExistFunc check_loc_data_exist,
                                                      std::vector<std::string> &out_prune_loc_ids) const {
-    thread_local std::mt19937 rng(std::random_device{}());
+    CacheLocationConstPtr first_location;
+    int32_t first_weight = 0;
     std::vector<CacheLocationConstPtr> serving_locations;
     std::vector<uint32_t> weights;
-    serving_locations.reserve(location_map.size());
-    weights.reserve(location_map.size());
     out_prune_loc_ids.clear();
-    for (const auto &kv : location_map) {
-        if (!kv.second) {
+    for (CacheLocationMap::const_reference kv : location_map) {
+        if (!kv.second || kv.second->status() != CacheLocationStatus::CLS_SERVING) {
             continue;
         }
-        if (kv.second->status() == CacheLocationStatus::CLS_SERVING) {
-            if (check_loc_data_exist && !check_loc_data_exist(*kv.second)) {
-                if (!IsEventReportStorageType(kv.second->type())) {
-                    out_prune_loc_ids.emplace_back(kv.first);
-                }
-                continue;
+        if (check_loc_data_exist && !check_loc_data_exist(*kv.second)) {
+            if (!IsEventReportStorageType(kv.second->type())) {
+                out_prune_loc_ids.emplace_back(kv.first);
             }
-            if (int32_t weight = GetWeight(kv); weight > 0) {
-                serving_locations.push_back(kv.second);
-                weights.push_back(weight);
-            }
+            continue;
         }
+        const int32_t weight = GetWeight(kv);
+        if (weight <= 0) {
+            continue;
+        }
+        if (!first_location) {
+            first_location = kv.second;
+            first_weight = weight;
+            continue;
+        }
+        if (serving_locations.empty()) {
+            serving_locations.reserve(location_map.size());
+            weights.reserve(location_map.size());
+            serving_locations.push_back(first_location);
+            weights.push_back(first_weight);
+        }
+        serving_locations.push_back(kv.second);
+        weights.push_back(weight);
     }
-    if (serving_locations.empty() || weights.empty()) {
+    if (!first_location) {
         return std::make_shared<CacheLocation>();
     }
+    if (serving_locations.empty()) {
+        return first_location;
+    }
+    thread_local std::mt19937 rng(std::random_device{}());
     std::discrete_distribution<uint32_t> dist(weights.begin(), weights.end());
     return serving_locations[dist(rng)];
 }
@@ -167,23 +183,26 @@ uint32_t NamedStorageWeightedSLPolicy::GetWeight(CacheLocationMap::const_referen
     if (!kv.second || kv.second->location_specs().empty()) {
         return 0;
     }
-    // all location_specs in location have the same host name
-    std::string host_name = StandardUri(kv.second->location_specs().front().uri()).GetHostPort();
-    if (auto iter = weight_map_.find(host_name); iter != weight_map_.end()) {
-        return iter->second;
-    }
-    return 0;
+    const std::pair<std::string_view, int64_t> host_port =
+        StandardUri::ExtractHostPortOrEmpty(kv.second->location_specs().front().uri());
+    const WeightMap::const_iterator iter =
+        host_port.second == 0 ? weight_map_.find(host_port.first)
+                              : weight_map_.find(std::string(host_port.first) + ":" + std::to_string(host_port.second));
+    return iter == weight_map_.end() ? 0 : iter->second;
 }
 
 bool SelectLocationPolicy::IsSameDataStorage(const CacheLocation &candidate, const CacheLocation &reference) const {
+    if (&candidate == &reference) {
+        return true;
+    }
     if (candidate.type() != reference.type()) {
         return false;
     }
     if (candidate.location_specs().empty() || reference.location_specs().empty()) {
         return candidate.location_specs().empty() == reference.location_specs().empty();
     }
-    return StandardUri(candidate.location_specs().front().uri()).GetHostPort() ==
-           StandardUri(reference.location_specs().front().uri()).GetHostPort();
+    return StandardUri::ExtractHostPortOrEmpty(candidate.location_specs().front().uri()) ==
+           StandardUri::ExtractHostPortOrEmpty(reference.location_specs().front().uri());
 }
 
 } // namespace kv_cache_manager
