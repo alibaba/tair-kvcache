@@ -335,18 +335,15 @@ TEST_F(EventReportBackendTest, MightExistTracksRegisteredNodeAvailability) {
     ASSERT_EQ(EC_OK, BeginSnapshotForRegisteredReporter(backend, reporter_key, committed_token, retry_after_ms));
     ASSERT_TRUE(backend.CommitSnapshotVersion(reporter_key, committed_token));
 
-    std::string available_uri_string;
-    ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(
-        "event_report://10.0.0.2:8080/mem", committed_token, available_uri_string));
-    const DataStorageUri available_uri(available_uri_string);
+    std::string available_uri;
+    ASSERT_TRUE(
+        SnapshotUriUtils::AddSnapshotVersionToUri("event_report://10.0.0.2:8080/mem", committed_token, available_uri));
 
-    std::string unknown_token_uri_string;
-    ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(
-        "event_report://10.0.0.3:8080/mem", "ffffffff", unknown_token_uri_string));
-    const DataStorageUri unknown_token_uri(unknown_token_uri_string);
-    const DataStorageUri invalid_uri;
+    std::string unknown_token_uri;
+    ASSERT_TRUE(
+        SnapshotUriUtils::AddSnapshotVersionToUri("event_report://10.0.0.3:8080/mem", "ffffffff", unknown_token_uri));
 
-    auto result = backend.MightExist({available_uri, unknown_token_uri, invalid_uri});
+    std::vector<bool> result = backend.MightExist({available_uri, unknown_token_uri, ""});
     ASSERT_EQ(3u, result.size());
     EXPECT_TRUE(result[0]);
     EXPECT_FALSE(result[1]);
@@ -580,12 +577,12 @@ TEST_F(EventReportBackendTest, LivenessUnregistersBeforeCleanupAndHeartbeatCanno
     ASSERT_TRUE(backend.CommitSnapshotVersion(reporter_key, token));
     std::string uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri("event_report://physical-cache:9600/mem", token, uri));
-    ASSERT_EQ((std::vector<bool>{true}), backend.MightExist({DataStorageUri(uri)}));
+    ASSERT_EQ((std::vector<bool>{true}), backend.MightExist({uri}));
 
     auto cleanup_entered_future = cleanup_entered.get_future();
     ASSERT_EQ(std::future_status::ready, cleanup_entered_future.wait_for(2s));
     EXPECT_FALSE(backend.IsNodeAvailable(instance_id, host));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({uri}));
 
     // Expiry is linearized before the callback can delete metadata. A heartbeat
     // arriving while cleanup is running must observe the tombstone instead of
@@ -598,7 +595,7 @@ TEST_F(EventReportBackendTest, LivenessUnregistersBeforeCleanupAndHeartbeatCanno
     release_cleanup.set_value();
     ASSERT_EQ(std::future_status::ready, cleanup_returned.get_future().wait_for(1s));
     EXPECT_FALSE(backend.IsNodeRegistered(instance_id, host));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({uri}));
 
     ASSERT_EQ(EC_OK, backend.RegisterNode(instance_id, host, {"mem"}));
     EXPECT_GT(backend.GetNodeGeneration(instance_id, host), initial_generation);
@@ -1013,9 +1010,8 @@ TEST_F(EventReportBackendTest, UnavailableWaitsForHeartbeatPublicationBeforeClea
         std::this_thread::yield();
     }
     EXPECT_TRUE(publishing);
-    auto unavailable = std::async(std::launch::async, [&] {
-        backend.SetNodeUnavailable(reporter.instance_id, reporter.host_ip_port);
-    });
+    auto unavailable = std::async(std::launch::async,
+                                  [&] { backend.SetNodeUnavailable(reporter.instance_id, reporter.host_ip_port); });
     const auto unavailable_deadline = std::chrono::steady_clock::now() + 1s;
     while (info.available.load() && std::chrono::steady_clock::now() < unavailable_deadline) {
         std::this_thread::yield();
@@ -2242,33 +2238,36 @@ TEST(EventReportBackendSnapshotTest, MightExistRequiresCurrentTokenAndAvailableR
     const std::string raw_uri = "event_report://physical-cache:9600/hbm";
     std::string versioned_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, token, versioned_uri));
-    const DataStorageUri committed_uri(versioned_uri);
-    ASSERT_TRUE(committed_uri.Valid());
+    ASSERT_TRUE(DataStorageUri(versioned_uri).Valid());
 
-    EXPECT_EQ((std::vector<bool>{false, false}), backend.MightExist({DataStorageUri(raw_uri), committed_uri}));
+    EXPECT_EQ((std::vector<bool>{false, false}), backend.MightExist({raw_uri, versioned_uri}));
 
     ASSERT_TRUE(backend.CommitSnapshotVersion(reporter_key, token));
-    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({committed_uri}));
+    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({versioned_uri}));
+    const std::string current_last = raw_uri + "?s_v=bad&s_v=" + token;
+    const std::string invalid_last = versioned_uri + "&s_v=bad";
+    const std::string bare_last = versioned_uri + "&s_v";
+    EXPECT_EQ((std::vector<bool>{true, false, false}), backend.MightExist({current_last, invalid_last, bare_last}));
 
     std::string unknown_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, "ffffffff", unknown_uri));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(unknown_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({unknown_uri}));
 
     backend.SetNodeUnavailable(instance_id, reporter_host);
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({committed_uri}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({versioned_uri}));
 
     ASSERT_EQ(EC_OK, backend.OnHeartbeat(instance_id, reporter_host, {}));
-    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({committed_uri}));
+    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({versioned_uri}));
 
     std::string replacement_token;
     ASSERT_EQ(EC_OK, BeginSnapshotForRegisteredReporter(backend, reporter_key, replacement_token, retry_after_ms));
     ASSERT_TRUE(backend.CommitSnapshotVersion(reporter_key, replacement_token));
     std::string replacement_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, replacement_token, replacement_uri));
-    EXPECT_EQ((std::vector<bool>{false, true}), backend.MightExist({committed_uri, DataStorageUri(replacement_uri)}));
+    EXPECT_EQ((std::vector<bool>{false, true}), backend.MightExist({versioned_uri, replacement_uri}));
 
     ASSERT_EQ(EC_OK, backend.UnregisterNode(instance_id, reporter_host));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(replacement_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({replacement_uri}));
 }
 
 TEST(EventReportBackendSnapshotTest, VisibilityQueriesDoNotWaitForLifecycleMapLock) {
@@ -2293,15 +2292,14 @@ TEST(EventReportBackendSnapshotTest, VisibilityQueriesDoNotWaitForLifecycleMapLo
         EXPECT_TRUE(backend.GetQueryVisibilityState(reporter, strict, version));
         EXPECT_TRUE(strict);
         EXPECT_EQ(committed, version);
-        EXPECT_EQ((std::vector<bool>{true, false}),
-                  backend.MightExist({DataStorageUri(committed_uri), DataStorageUri(in_flight_uri)}));
+        EXPECT_EQ((std::vector<bool>{true, false}), backend.MightExist({committed_uri, in_flight_uri}));
         EventReportBackend::QueryVisibilitySnapshot snapshot;
         backend.GetQueryVisibilitySnapshot(reporter.instance_id, snapshot);
         ASSERT_EQ(1u, snapshot.size());
         EXPECT_EQ(committed, snapshot.at(reporter.host_ip_port).committed_version);
         backend.SetNodeUnavailable(reporter.instance_id, reporter.host_ip_port);
         EXPECT_FALSE(backend.GetQueryVisibilityState(reporter, strict, version));
-        EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(committed_uri)}));
+        EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({committed_uri}));
     });
     const auto status = queries.wait_for(1s);
     map_lock.unlock();
@@ -2328,7 +2326,7 @@ TEST_F(EventReportBackendTest, MightExistFollowsAutomaticLivenessAndFullReporter
     std::string first_uri;
     ASSERT_TRUE(
         SnapshotUriUtils::AddSnapshotVersionToUri("event_report://physical-cache:9600/mem", first_token, first_uri));
-    ASSERT_EQ((std::vector<bool>{true}), backend.MightExist({DataStorageUri(first_uri)}));
+    ASSERT_EQ((std::vector<bool>{true}), backend.MightExist({first_uri}));
 
     const auto wait_until = [](auto predicate, std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -2343,17 +2341,17 @@ TEST_F(EventReportBackendTest, MightExistFollowsAutomaticLivenessAndFullReporter
 
     ASSERT_TRUE(wait_until([&] { return !backend.IsNodeAvailable(instance_id, host); }, 1s));
     EXPECT_TRUE(backend.IsNodeRegistered(instance_id, host));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(first_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({first_uri}));
 
     ASSERT_EQ(EC_OK, backend.OnHeartbeat(instance_id, host, {}));
-    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({DataStorageUri(first_uri)}));
+    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({first_uri}));
 
     ASSERT_TRUE(wait_until([&] { return !backend.IsNodeRegistered(instance_id, host); }, 2s));
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(first_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({first_uri}));
 
     ASSERT_EQ(EC_OK, backend.RegisterNode(instance_id, host, {"mem"}));
     EXPECT_TRUE(backend.GetSnapshotVersion(reporter_key).empty());
-    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({DataStorageUri(first_uri)}));
+    EXPECT_EQ((std::vector<bool>{false}), backend.MightExist({first_uri}));
     std::string committed = "must-be-cleared";
     ASSERT_EQ(EC_OK, backend.BeginDeltaMutation(reporter_key, committed));
     ASSERT_TRUE(SnapshotUriUtils::IsValidSnapshotVersionToken(committed));
@@ -2367,8 +2365,7 @@ TEST_F(EventReportBackendTest, MightExistFollowsAutomaticLivenessAndFullReporter
     std::string second_uri;
     ASSERT_TRUE(
         SnapshotUriUtils::AddSnapshotVersionToUri("event_report://physical-cache:9600/mem", second_token, second_uri));
-    EXPECT_EQ((std::vector<bool>{false, true}),
-              backend.MightExist({DataStorageUri(first_uri), DataStorageUri(second_uri)}));
+    EXPECT_EQ((std::vector<bool>{false, true}), backend.MightExist({first_uri, second_uri}));
 
     ASSERT_EQ(EC_OK, backend.Close());
 }
@@ -2395,18 +2392,18 @@ TEST(EventReportBackendSnapshotTest, MightExistBatchPreservesOrderAcrossTokenAnd
     auto versioned = [](const std::string &token) {
         std::string uri;
         EXPECT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri("event_report://physical-cache:9600/mem", token, uri));
-        return DataStorageUri(uri);
+        return uri;
     };
-    const DataStorageUri current_a_uri = versioned(current_a);
-    const DataStorageUri old_a_uri = versioned(old_a);
-    const DataStorageUri unknown_uri = versioned("ffffffff");
-    const DataStorageUri current_b_uri = versioned(current_b);
-    const DataStorageUri malformed_uri("event_report://physical-cache:9600/mem");
-    ASSERT_TRUE(current_a_uri.Valid());
-    ASSERT_TRUE(old_a_uri.Valid());
-    ASSERT_TRUE(unknown_uri.Valid());
-    ASSERT_TRUE(current_b_uri.Valid());
-    ASSERT_TRUE(malformed_uri.Valid());
+    const std::string current_a_uri = versioned(current_a);
+    const std::string old_a_uri = versioned(old_a);
+    const std::string unknown_uri = versioned("ffffffff");
+    const std::string current_b_uri = versioned(current_b);
+    const std::string malformed_uri("event_report://physical-cache:9600/mem");
+    ASSERT_TRUE(DataStorageUri(current_a_uri).Valid());
+    ASSERT_TRUE(DataStorageUri(old_a_uri).Valid());
+    ASSERT_TRUE(DataStorageUri(unknown_uri).Valid());
+    ASSERT_TRUE(DataStorageUri(current_b_uri).Valid());
+    ASSERT_TRUE(DataStorageUri(malformed_uri).Valid());
 
     backend.SetNodeUnavailable(reporter_b.instance_id, reporter_b.host_ip_port);
     EXPECT_EQ((std::vector<bool>{true, false, false, false, false, true}),
@@ -2687,28 +2684,27 @@ TEST(EventReportBackendSnapshotTest, MightExistUsesTokenOwnerAcrossInstancesAndP
     std::string uri_b;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, token_a, uri_a));
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, token_b, uri_b));
-    EXPECT_EQ((std::vector<bool>{true, true}), backend.MightExist({DataStorageUri(uri_a), DataStorageUri(uri_b)}));
+    EXPECT_EQ((std::vector<bool>{true, true}), backend.MightExist({uri_a, uri_b}));
 
     std::string aborted_token;
     uint64_t retry_after_ms = 0;
     ASSERT_EQ(EC_OK, BeginSnapshotForRegisteredReporter(backend, reporter_a, aborted_token, retry_after_ms));
     std::string aborted_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, aborted_token, aborted_uri));
-    EXPECT_EQ((std::vector<bool>{true, false}),
-              backend.MightExist({DataStorageUri(uri_a), DataStorageUri(aborted_uri)}));
+    EXPECT_EQ((std::vector<bool>{true, false}), backend.MightExist({uri_a, aborted_uri}));
     backend.AbortSnapshotVersion(reporter_a, aborted_token);
-    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({DataStorageUri(uri_a)}));
+    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({uri_a}));
 
     backend.SetNodeUnavailable(reporter_a.instance_id, shared_reporter);
     EXPECT_TRUE(backend.IsNodeRegistered(reporter_a.instance_id, shared_reporter));
     EXPECT_FALSE(backend.IsNodeAvailable(reporter_a.instance_id, shared_reporter));
-    EXPECT_EQ((std::vector<bool>{false, true}), backend.MightExist({DataStorageUri(uri_a), DataStorageUri(uri_b)}));
+    EXPECT_EQ((std::vector<bool>{false, true}), backend.MightExist({uri_a, uri_b}));
     ASSERT_EQ(EC_OK, backend.OnHeartbeat(reporter_a.instance_id, shared_reporter, {}));
-    EXPECT_EQ((std::vector<bool>{true, true}), backend.MightExist({DataStorageUri(uri_a), DataStorageUri(uri_b)}));
+    EXPECT_EQ((std::vector<bool>{true, true}), backend.MightExist({uri_a, uri_b}));
 
     ASSERT_EQ(EC_OK, backend.Close());
     EXPECT_FALSE(backend.IsNodeRegistered(reporter_a.instance_id, shared_reporter));
-    EXPECT_EQ((std::vector<bool>{false, false}), backend.MightExist({DataStorageUri(uri_a), DataStorageUri(uri_b)}));
+    EXPECT_EQ((std::vector<bool>{false, false}), backend.MightExist({uri_a, uri_b}));
 }
 
 TEST(EventReportBackendSnapshotTest, CloseUnblocksSnapshotAndDeltaWaiters) {
@@ -2881,10 +2877,10 @@ TEST(EventReportBackendSnapshotTest, SnapshotUriUtilitiesHandleExactParameterBou
     info.version = "stale";
     EXPECT_FALSE(SnapshotUriUtils::ParseSnapshotUriInfo(raw_uri, info));
     EXPECT_TRUE(info.version.empty());
-    EXPECT_FALSE(SnapshotUriUtils::ParseSnapshotUriInfo(
-        "event_report://10.0.0.1:8080/mem?s_v=" + std::string(7, 'a'), info));
-    EXPECT_FALSE(SnapshotUriUtils::ParseSnapshotUriInfo(
-        "event_report://10.0.0.1:8080/mem?s_v=" + std::string(8, 'g'), info));
+    EXPECT_FALSE(
+        SnapshotUriUtils::ParseSnapshotUriInfo("event_report://10.0.0.1:8080/mem?s_v=" + std::string(7, 'a'), info));
+    EXPECT_FALSE(
+        SnapshotUriUtils::ParseSnapshotUriInfo("event_report://10.0.0.1:8080/mem?s_v=" + std::string(8, 'g'), info));
     EXPECT_FALSE(SnapshotUriUtils::ParseSnapshotUriInfo(versioned_uri + "&s_v=" + token, info));
     versioned_uri = "stale";
     EXPECT_FALSE(SnapshotUriUtils::AddSnapshotVersionToUri("", token, versioned_uri));

@@ -170,7 +170,7 @@ TEST_F(DummyBackendTest, TestExistAndMightExistOnNonExistentFiles) {
     EXPECT_FALSE(exist_res[1]);
 
     // MightExist delegates to Exist, so same results
-    auto might_res = backend.MightExist(uris);
+    const std::vector<bool> might_res = backend.MightExist({uri1.ToUriString(), uri2.ToUriString()});
     ASSERT_EQ(might_res.size(), 2u);
     EXPECT_FALSE(might_res[0]);
     EXPECT_FALSE(might_res[1]);
@@ -192,7 +192,7 @@ TEST_F(DummyBackendTest, TestMemoryOnlyModeSkipsFileSystemChecks) {
     missing_uri.SetProtocol("dummy");
     missing_uri.SetPath("/definitely/not/on/disk");
     EXPECT_TRUE(backend.Exist({missing_uri})[0]);
-    EXPECT_TRUE(backend.MightExist({missing_uri})[0]);
+    EXPECT_EQ((std::vector<bool>{true}), backend.MightExist({missing_uri.ToUriString()}));
 
     bool cb_called = false;
     auto delete_res = backend.Delete({missing_uri}, "trace_3", [&cb_called]() { cb_called = true; });
@@ -221,7 +221,7 @@ TEST_F(DummyBackendTest, TestExistAndMightExistOnExistingFiles) {
     ASSERT_EQ(exist_res.size(), 1u);
     EXPECT_TRUE(exist_res[0]);
 
-    auto might_res = backend.MightExist(uris);
+    const std::vector<bool> might_res = backend.MightExist({uri.ToUriString()});
     ASSERT_EQ(might_res.size(), 1u);
     EXPECT_TRUE(might_res[0]);
 }
@@ -245,7 +245,7 @@ TEST_F(DummyBackendTest, TestMightExistDelegatesToExist) {
     std::vector<DataStorageUri> uris = {uri_present, uri_absent};
 
     auto exist_res = backend.Exist(uris);
-    auto might_res = backend.MightExist(uris);
+    const std::vector<bool> might_res = backend.MightExist({uri_present.ToUriString(), uri_absent.ToUriString()});
 
     // MightExist must return exactly the same results as Exist
     ASSERT_EQ(exist_res.size(), might_res.size());
@@ -363,7 +363,7 @@ TEST_F(DummyBackendTest, TestCreateThenExistRoundTrip) {
     ASSERT_EQ(exist_res.size(), 1u);
     EXPECT_FALSE(exist_res[0]);
 
-    auto might_res = backend.MightExist(uris);
+    const std::vector<bool> might_res = backend.MightExist({create_res[0].second.ToUriString()});
     ASSERT_EQ(might_res.size(), 1u);
     EXPECT_FALSE(might_res[0]);
 }

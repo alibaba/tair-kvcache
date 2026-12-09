@@ -30,7 +30,7 @@ public:
                                 std::vector<std::string> &out_prune_loc_ids) const = 0;
 
     // Returns true if candidate belongs to the same data storage
-    // as reference (same type AND same hostname).
+    // as reference (same type and first spec's host and port).
     bool IsSameDataStorage(const CacheLocation &candidate, const CacheLocation &reference) const;
 
     virtual ~SelectLocationPolicy() = default;
