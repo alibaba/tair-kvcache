@@ -344,19 +344,19 @@ TEST_F(MetaRocksBackendTest, ConditionalQueueOverflowReportsOnlyAcceptedBackupDr
     EXPECT_EQ((std::vector<bool>{true, false, false, false, false}), exists);
 }
 
-TEST_F(MetaRocksBackendTest, ConditionalByteOverflowDoesNotPersistTheDroppedBackup) {
-    auto config = Config(root, "&rocksdb_queue_bytes=1024");
+TEST_F(MetaRocksBackendTest, LegacyQueueByteLimitDoesNotRejectLargeBackups) {
+    auto config = Config(root, "&rocksdb_queue_bytes=1&async_queue_count=2&async_max_size=2");
     config->SetMemoryPrimary(true);
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", config));
     ASSERT_EQ(EC_OK, backend.Open());
-    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}),
-              backend.Upsert(nullptr, {1}, {{}}, {{{"BP#value", std::string(4096, 'x')}}}, {EC_OK}));
-    EXPECT_EQ(1, backend.GetAsyncWriteStats().dropped_key_count);
-    EXPECT_TRUE(backend.SyncAll());
-    std::vector<bool> exists;
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Exists(nullptr, {1}, exists));
-    EXPECT_FALSE(exists[0]);
+    const std::string value(4096, 'x');
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Upsert(nullptr, {1}, {{}}, {{{"BP#value", value}}}, {EC_OK}));
+    ASSERT_TRUE(backend.SyncAll());
+    EXPECT_EQ(0, backend.GetAsyncWriteStats().dropped_key_count);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#value"}, properties));
+    EXPECT_EQ((PropertyMapVector{{{"BP#value", value}}}), properties);
 }
 
 TEST_F(MetaRocksBackendTest, ForcedWritesBypassQueueCapacityAndKeepTheirOrder) {
@@ -439,16 +439,14 @@ TEST_F(MetaRocksBackendTest, WriterIoFailuresRemainVisibleThroughExistingOperati
     EXPECT_EQ(EC_IO_ERROR, backend.Close());
 }
 
-TEST_F(MetaRocksBackendTest, QueueByteBudgetAndInstancePathsAreIndependent) {
+TEST_F(MetaRocksBackendTest, InstancePathsAreIndependent) {
     MetaRocksBackend a, b, locked;
-    ASSERT_EQ(EC_OK, a.Init("a/../b", Config(root, "&rocksdb_queue_bytes=4096")));
+    ASSERT_EQ(EC_OK, a.Init("a/../b", Config(root)));
     ASSERT_EQ(EC_OK, b.Init("other", Config(root)));
     ASSERT_EQ(EC_OK, a.Open());
     ASSERT_EQ(EC_OK, b.Open());
     ASSERT_EQ(EC_OK, locked.Init("other", Config(root)));
     EXPECT_NE(EC_OK, locked.Open());
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OUT_OF_LIMIT}),
-              a.Put(nullptr, {1}, {{}}, {{{"BP#f", std::string(8192, 'x')}}}));
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), b.Put(nullptr, {1}, {{}}, {{{"BP#f", "other"}}}));
     std::vector<bool> exists;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), a.Exists(nullptr, {1}, exists));
@@ -817,12 +815,11 @@ TEST_F(MetaRocksBackendTest, FailureInOneWriterWakesWaitersForEveryQueue) {
     EXPECT_EQ(EC_IO_ERROR, backend.Close());
 }
 
-TEST_F(MetaRocksBackendTest, QueueCountRequiresAPositiveKeyAndByteBudgetForEveryLane) {
+TEST_F(MetaRocksBackendTest, QueueCountRequiresAPositiveKeyBudgetForEveryLane) {
     for (const auto *parameters : {"&async_queue_count=0",
                                    "&async_queue_count=2049",
                                    "&async_queue_count=bad",
-                                   "&async_queue_count=4&async_max_size=3",
-                                   "&async_queue_count=4&rocksdb_queue_bytes=3"}) {
+                                   "&async_queue_count=4&async_max_size=3"}) {
         SCOPED_TRACE(parameters);
         MetaRocksBackend backend;
         EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, parameters)));

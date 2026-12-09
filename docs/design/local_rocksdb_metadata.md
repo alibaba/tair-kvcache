@@ -25,9 +25,8 @@ The URI path selects the database root. `capacity` is the existing Local capacit
 | `async_max_batch` | `204800` | Maximum Key entries grouped into one background write |
 | `async_sync_timeout_ms` | `30000` | Timeout for explicit Sync / SyncAll |
 | `rocksdb_async` | `true` | Return after enqueueing; `false` waits for the corresponding WAL write |
-| `rocksdb_queue_bytes` | `67108864` | Total pending-job byte budget, independent of Key capacity |
 
-One Key operation consumes one slot, including repeated updates to the same Key. Empty location-deletion lists consume no slots. Auxiliary metadata jobs consume a slot. Capacity is released after a writer finishes the job. Unlike async Redis's per-queue capacity, RocksDB divides its total Key and byte budgets among its queues.
+One Key operation consumes one slot, including repeated updates to the same Key. Empty location-deletion lists consume no slots. Auxiliary metadata jobs consume a slot. Capacity is released after a writer finishes the job. RocksDB divides its total Key budget among its queues. Async Redis configures the Key budget per queue. The legacy `rocksdb_queue_bytes` option is ignored when reading existing URIs.
 
 Writers drain available work without intentionally waiting for a batch. Internal limits of 64 jobs and 16 MiB bound each write group; an admitted first job larger than a group limit runs alone. Same-Key operations use `HashKey(key) % async_queue_count`. Different queues can progress independently; there is no cross-Key transaction or global write order. Keep the default queue count unless workload measurements justify more writers.
 

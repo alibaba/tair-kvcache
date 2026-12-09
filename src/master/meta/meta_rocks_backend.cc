@@ -38,7 +38,6 @@ constexpr char kMultiQueueFormatVersion[] = "kvcm-fieldmap-v2";
 constexpr char kQueueCountKey[] = "Q";
 constexpr uint64_t kMaxQueueCount = 2048;
 constexpr uint64_t kDefaultQueueKeys = 102400;
-constexpr uint64_t kDefaultQueueBytes = 64u << 20;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
 constexpr uint64_t kMaxBatchJobs = 64;
 constexpr uint64_t kDefaultMaxBatchKeys = 204800;
@@ -204,7 +203,6 @@ struct MetaRocksBackend::Impl {
         uint64_t queued_bytes = 0;
         uint64_t queued_keys = 0;
         uint64_t queue_keys = kDefaultQueueKeys;
-        uint64_t queue_bytes = kDefaultQueueBytes;
         AsyncWriteStats stats;
         uint64_t flush_count = 0;
         uint64_t flush_time_us = 0;
@@ -470,8 +468,7 @@ struct MetaRocksBackend::Impl {
         if (const auto health = state->Health(); health != EC_OK) {
             return health;
         }
-        if (!force && (job->KeyCount() > lane->queue_keys || lane->queued_keys > lane->queue_keys - job->KeyCount() ||
-                       job->bytes > lane->queue_bytes || lane->queued_bytes > lane->queue_bytes - job->bytes)) {
+        if (!force && (job->KeyCount() > lane->queue_keys || lane->queued_keys > lane->queue_keys - job->KeyCount())) {
             return EC_OUT_OF_LIMIT;
         }
         if (lane->accepted == std::numeric_limits<uint64_t>::max()) {
@@ -513,7 +510,7 @@ struct MetaRocksBackend::Impl {
                                                              : "delete_locations";
         KVCM_LOG_WARN("rocksdb persistence backup dropped, instance[%s] op[%s] dropped_keys[%zu] "
                       "dropped_keys_total[%llu] queue_index[%zu] queue_jobs[%zu] queue_keys[%llu/%llu] "
-                      "queue_bytes[%llu/%llu] incoming_bytes[%llu] warn_interval_s[30]",
+                      "queue_bytes[%llu] incoming_bytes[%llu] warn_interval_s[30]",
                       state->instance.c_str(),
                       operation,
                       count,
@@ -523,7 +520,6 @@ struct MetaRocksBackend::Impl {
                       static_cast<unsigned long long>(queued_keys),
                       static_cast<unsigned long long>(lane->queue_keys),
                       static_cast<unsigned long long>(queued_bytes),
-                      static_cast<unsigned long long>(lane->queue_bytes),
                       static_cast<unsigned long long>(incoming_bytes));
     }
     ErrorCode WaitForPendingWrites(bool timed = false) {
@@ -643,15 +639,12 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
         auto &runtime = *impl_->state;
         uint64_t queue_count = 1;
         uint64_t queue_keys = kDefaultQueueKeys;
-        uint64_t queue_bytes = kDefaultQueueBytes;
         if (!PositiveParameter(uri, "async_queue_count", 1, queue_count) ||
             !PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, queue_keys) ||
-            !PositiveParameter(uri, "rocksdb_queue_bytes", kDefaultQueueBytes, queue_bytes) ||
             !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, runtime.timeout_ms) ||
             !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, runtime.max_batch_keys) ||
-            queue_count > kMaxQueueCount || queue_count > queue_keys || queue_count > queue_bytes ||
-            runtime.timeout_ms > 3600000 || queue_keys > (uint64_t{1} << 32) || queue_bytes > (uint64_t{1} << 40) ||
-            runtime.max_batch_keys > (uint64_t{1} << 32)) {
+            queue_count > kMaxQueueCount || queue_count > queue_keys || runtime.timeout_ms > 3600000 ||
+            queue_keys > (uint64_t{1} << 32) || runtime.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
         }
         if (!BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
@@ -666,7 +659,6 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             auto lane = std::make_shared<Impl::State>(impl_->state);
             lane->queue_index = i;
             lane->queue_keys = queue_keys / queue_count + (i < queue_keys % queue_count);
-            lane->queue_bytes = queue_bytes / queue_count + (i < queue_bytes % queue_count);
             weak_lanes.emplace_back(lane);
             lanes.push_back(std::move(lane));
         }
