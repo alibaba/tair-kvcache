@@ -169,11 +169,11 @@ std::vector<bool> DummyBackend::Exist(const std::vector<DataStorageUri> &storage
     return results;
 }
 
-std::vector<bool> DummyBackend::MightExist(const std::vector<DataStorageUri> &storage_uris) {
+std::vector<bool> DummyBackend::MightExist(const std::vector<std::string_view> &storage_uris) {
     if (memory_only_) {
         return std::vector<bool>(storage_uris.size(), true);
     }
-    return Exist(storage_uris);
+    return Exist(std::vector<DataStorageUri>(storage_uris.begin(), storage_uris.end()));
 }
 
 std::vector<ErrorCode> DummyBackend::Lock(const std::vector<DataStorageUri> &storage_uris) {
@@ -191,7 +191,8 @@ std::vector<ErrorCode> DummyBackend::Copy(const std::vector<DataStorageUri> &src
                                           const std::string &trace_id) {
     if (memory_only_) {
         if (src_uris.size() != dst_uris.size()) {
-            KVCM_LOG_ERROR("dummy copy: src/dst size mismatch, src: [%zu], dst: [%zu]", src_uris.size(), dst_uris.size());
+            KVCM_LOG_ERROR(
+                "dummy copy: src/dst size mismatch, src: [%zu], dst: [%zu]", src_uris.size(), dst_uris.size());
             return std::vector<ErrorCode>(src_uris.size(), ErrorCode::EC_BADARGS);
         }
         return std::vector<ErrorCode>(src_uris.size(), ErrorCode::EC_OK);

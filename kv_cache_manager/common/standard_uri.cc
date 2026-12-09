@@ -4,6 +4,56 @@
 
 namespace kv_cache_manager {
 
+namespace {
+
+// Consume the authority and leave the path and query in uri.
+bool ParseAuthority(std::string_view &uri,
+                    std::string_view &protocol,
+                    std::string_view &user_info,
+                    std::string_view &hostname,
+                    int64_t &port) {
+    protocol = {};
+    user_info = {};
+    hostname = {};
+    port = 0;
+    const size_t scheme_end = uri.find("://");
+    if (scheme_end == std::string_view::npos) {
+        return false;
+    }
+    protocol = uri.substr(0, scheme_end);
+    uri.remove_prefix(scheme_end + 3);
+    std::string_view host_port = uri.substr(0, uri.find_first_of("/?"));
+    uri.remove_prefix(host_port.size());
+    const size_t at = host_port.find('@');
+    if (at != std::string_view::npos) {
+        user_info = host_port.substr(0, at);
+        host_port.remove_prefix(at + 1);
+    }
+
+    const size_t colon = host_port.find(':');
+    hostname = host_port.substr(0, colon);
+    if (colon == std::string_view::npos) {
+        return true;
+    }
+    const std::string_view port_str = host_port.substr(colon + 1);
+    if (port_str.empty() || port_str.front() == '-') {
+        return false;
+    }
+    const char *end = port_str.data() + port_str.size();
+    const std::from_chars_result parsed = std::from_chars(port_str.data(), end, port);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// Return the first field and consume it along with its delimiter, if present.
+std::string_view ConsumeField(std::string_view &text, char delimiter) {
+    const size_t end = text.find(delimiter);
+    const std::string_view field = text.substr(0, end);
+    text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+    return field;
+}
+
+} // namespace
+
 StandardUri::StandardUri(std::string_view uri) { Parse(uri); }
 std::string StandardUri::GetParam(const std::string &key) const {
     auto it = params_.find(key);
@@ -13,97 +63,76 @@ std::string StandardUri::GetParam(const std::string &key) const {
 void StandardUri::SetParam(const std::string &key, const std::string &value) { params_[key] = value; }
 
 bool StandardUri::Parse(std::string_view uri) {
-    protocol_.clear();
-    user_info_.clear();
-    hostname_.clear();
-    port_ = 0;
-    path_.clear();
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
     params_.clear();
-
-    // 找协议分隔符 "://"
-    auto pos_protocol_end = uri.find("://");
-    if (pos_protocol_end == std::string::npos) {
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
+        protocol_.clear();
+        user_info_.clear();
+        hostname_.clear();
+        port_ = 0;
+        path_.clear();
         return false;
     }
-    protocol_ = uri.substr(0, pos_protocol_end);
-
-    size_t authority_start = pos_protocol_end + 3; // skip ://
-    // Locate the end of authority before interpreting '@' or ':'. Delimiter
-    // characters in the path/query belong to their values, not user-info or
-    // host/port (for example callback URLs and email addresses).
-    size_t pos_path_start = uri.find('/', authority_start);
-    size_t pos_query_start = uri.find('?', authority_start);
-    size_t host_end = std::min((pos_path_start != std::string::npos ? pos_path_start : uri.size()),
-                               (pos_query_start != std::string::npos ? pos_query_start : uri.size()));
-    size_t host_start = authority_start;
-    size_t pos_at = uri.find('@', authority_start);
-    if (pos_at != std::string::npos && pos_at < host_end) {
-        user_info_ = uri.substr(authority_start, pos_at - authority_start);
-        host_start = pos_at + 1; // hostname 开始位置
-    }
-
-    // 分离 hostname 和 port。直接在输入中定位，避免为每个 URI 先复制
-    // 一份 host:port 临时字符串。
-    size_t colon_pos = uri.find(':', host_start);
-    if (colon_pos == std::string::npos || colon_pos >= host_end) {
-        hostname_ = uri.substr(host_start, host_end - host_start);
-    } else {
-        hostname_ = uri.substr(host_start, colon_pos - host_start);
-        int64_t tmp_port = 0;
-        const char *port_begin = uri.data() + colon_pos + 1;
-        const char *port_end = uri.data() + host_end;
-        const auto [parsed_end, parse_ec] = std::from_chars(port_begin, port_end, tmp_port);
-        if (port_begin == port_end || *port_begin == '-' || parse_ec != std::errc{} || parsed_end != port_end) {
-            // Parse() is also used through the direct string constructor,
-            // whose caller observes validity rather than the return value.
-            // Do not leave a partially parsed object looking valid.
-            protocol_.clear();
-            user_info_.clear();
-            hostname_.clear();
-            port_ = 0;
-            path_.clear();
-            params_.clear();
-            return false;
-        } else {
-            port_ = tmp_port;
-        }
-    }
-
-    // 提取 path 和 query
-    if (pos_path_start != std::string::npos &&
-        (pos_query_start == std::string::npos || pos_path_start < pos_query_start)) {
-        if (pos_query_start != std::string::npos && pos_path_start < pos_query_start) {
-            path_ = uri.substr(pos_path_start, pos_query_start - pos_path_start);
-            ParseParams(uri.substr(pos_query_start + 1));
-        } else {
-            path_ = uri.substr(pos_path_start);
-        }
-    } else if (pos_query_start != std::string::npos && pos_query_start < uri.size()) {
-        ParseParams(uri.substr(pos_query_start + 1));
+    protocol_ = protocol;
+    user_info_ = user_info;
+    hostname_ = hostname;
+    port_ = port;
+    path_ = ConsumeField(uri, '?');
+    while (!uri.empty()) {
+        std::string_view value = ConsumeField(uri, '&');
+        const std::string_view key = ConsumeField(value, '=');
+        params_[std::string(key)] = value;
     }
     return true;
 }
 
-bool StandardUri::ParseParams(std::string_view uri_params) {
-    size_t start = 0;
-    while (start < uri_params.size()) {
-        auto end = uri_params.find('&', start);
-        if (end == std::string::npos) {
-            end = uri_params.size();
-        }
-        auto eq_pos = uri_params.find('=', start);
-        if (eq_pos != std::string::npos && eq_pos < end) {
-            std::string key(uri_params.substr(start, eq_pos - start));
-            std::string value(uri_params.substr(eq_pos + 1, end - eq_pos - 1));
-            params_[key] = value;
-        } else {
-            // key但无value，value空字符串
-            std::string key(uri_params.substr(start, end - start));
-            params_[key] = "";
-        }
-        start = end + 1;
+bool StandardUri::ExtractHostName(std::string_view uri, std::string_view &hostname) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view parsed_hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, parsed_hostname, port) || protocol.empty()) {
+        return false;
     }
+    hostname = parsed_hostname;
     return true;
+}
+
+std::pair<std::string_view, int64_t> StandardUri::ExtractHostPortOrEmpty(std::string_view uri) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
+        return {};
+    }
+    return {hostname, port};
+}
+
+std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_view key) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
+        return {};
+    }
+    const size_t query_start = uri.find('?');
+    if (query_start == std::string_view::npos) {
+        return {};
+    }
+    uri.remove_prefix(query_start + 1);
+    std::string_view last_value;
+    while (!uri.empty()) {
+        std::string_view value = ConsumeField(uri, '&');
+        if (ConsumeField(value, '=') == key) {
+            last_value = value;
+        }
+    }
+    return last_value;
 }
 
 std::string StandardUri::ToUriString() const {
