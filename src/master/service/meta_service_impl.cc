@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "google/protobuf/message.h"
+#include "rapidjson/stringbuffer.h"
+#include "rapidjson/writer.h"
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
@@ -22,8 +24,6 @@
 #include "src/master/service/util/manager_message_proto_util.h"
 #include "src/master/service/util/proto_message_json_util.h"
 #include "src/master/service/util/service_call_guard.h"
-#include "rapidjson/stringbuffer.h"
-#include "rapidjson/writer.h"
 
 // TODO(rui): move into common.h
 #define API_CALL_GUARD_WITH_DEBUG(                                                                                     \
@@ -501,8 +501,7 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         request->sw_size(),
         location_spec_names);
     ErrorCode ec_info = get_cache_meta.first;
-    CacheLocationViewVecWrapper cache_location_view_vec_wrapper(std::move(get_cache_meta.second));
-    CacheLocationViewVec cache_locations_res = cache_location_view_vec_wrapper.cache_locations_view();
+    const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
         request_context->set_status_code(status->code());
