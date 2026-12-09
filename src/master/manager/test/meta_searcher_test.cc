@@ -963,18 +963,20 @@ TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
     for (const bool replace : {false, true}) {
         const KeyType key = replace ? 10021 : 10020;
         const std::string id = "kvs#event_report_l2#mem#refresh:8080";
-        std::vector<std::vector<MetaSearcher::MergeLocationSpecsTask>> merge{{
-            {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
-             {LocationSpec("tp0", "event_report://refresh:8080/mem?size=7")}}
-        }};
+        std::vector<std::vector<MetaSearcher::MergeLocationSpecsTask>> merge{
+            {{id,
+              DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+              CLS_SERVING,
+              {LocationSpec("tp0", "event_report://refresh:8080/mem?size=7")}}}};
         std::vector<ErrorCode> results;
         ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
         ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {key}, "P").ec);
         if (replace) {
-            std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks{{
-                {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
-                 {LocationSpec("tp0", "event_report://refresh:8080/mem?size=9")}}
-            }};
+            std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks{
+                {{id,
+                  DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+                  CLS_SERVING,
+                  {LocationSpec("tp0", "event_report://refresh:8080/mem?size=9")}}}};
             ASSERT_EQ(EC_OK, meta_searcher_->BatchReplaceLocationSpecs(request_context_.get(), {key}, tasks, results));
         } else {
             ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
@@ -7357,4 +7359,110 @@ TEST_F(LocationLifetimeTest, ConcurrentDeletesObserveOneLifetime) {
     auto first = std::async(std::launch::async, remove);
     auto second = std::async(std::launch::async, remove);
     EXPECT_EQ(1u, first.get() + second.get());
+}
+
+TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault) {
+    int default_calls = 0;
+    auto searcher = std::make_shared<MetaSearcher>(
+        meta_indexer_,
+        [&default_calls](const CacheLocation &) {
+            ++default_calls;
+            return false;
+        },
+        nullptr);
+
+    const std::string loc_id = "kvs#event_report_l2#mem#10.0.0.1:8001";
+    auto loc = std::make_shared<CacheLocation>(
+        loc_id,
+        CacheLocationStatus::CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "event_report://10.0.0.1:8001/mem")});
+    const std::string l1p5_loc_id = "kvs#event_report_l1p5#mem#10.0.0.2:8001";
+    auto l1p5_loc = std::make_shared<CacheLocation>(
+        l1p5_loc_id,
+        CacheLocationStatus::CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "event_report://10.0.0.2:8001/mem")});
+    CacheLocationMapVector maps(2);
+    maps[0].emplace(loc_id, loc);
+    maps[0].emplace(l1p5_loc_id, l1p5_loc);
+    maps[1].emplace(loc_id, loc);
+    PropertyMapVector props;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {501, 502}, maps, props).ec);
+
+    int override_calls = 0;
+    CheckLocDataExistFunc override_check = [&override_calls](const CacheLocation &) {
+        ++override_calls;
+        return true;
+    };
+
+    // 1. BatchGetBestLocationByBackend (also skips unselected EventReport tier L1P5 on key 501)
+    {
+        LocationsPerKey out;
+        std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_V6D_PREFIX}};
+        ASSERT_EQ(EC_OK,
+                  searcher->BatchGetBestLocationByBackend(
+                      request_context_.get(), {501, 502}, out, &policy_, selectors, {}, BlockMask{}, override_check));
+        EXPECT_EQ(0, default_calls);
+        EXPECT_EQ(2, override_calls);
+        ASSERT_EQ(2u, out.size());
+        EXPECT_EQ(1u, out[0].size());
+        EXPECT_EQ(1u, out[1].size());
+    }
+
+    // 2. BatchGetBestLocation (checks all 3 locations across keys 501 and 502)
+    {
+        override_calls = 0;
+        CacheLocationVector out;
+        ASSERT_EQ(
+            EC_OK,
+            searcher->BatchGetBestLocation(request_context_.get(), {501, 502}, out, &policy_, {}, override_check));
+        EXPECT_EQ(0, default_calls);
+        EXPECT_EQ(3, override_calls);
+        ASSERT_EQ(2u, out.size());
+        EXPECT_FALSE(out[0]->location_specs().empty());
+        EXPECT_FALSE(out[1]->location_specs().empty());
+    }
+
+    // 3. PrefixMatch
+    {
+        override_calls = 0;
+        CacheLocationVector out;
+        ASSERT_EQ(
+            EC_OK,
+            searcher->PrefixMatch(request_context_.get(), {501, 502}, BlockMask{}, out, &policy_, {}, override_check));
+        EXPECT_EQ(0, default_calls);
+        EXPECT_EQ(3, override_calls);
+        ASSERT_EQ(2u, out.size());
+    }
+
+    // 4. ReverseRollSlideWindowMatch
+    {
+        override_calls = 0;
+        CacheLocationVector out;
+        ASSERT_EQ(EC_OK,
+                  searcher->ReverseRollSlideWindowMatch(
+                      request_context_.get(), {501, 502}, 2, out, &policy_, {}, override_check));
+        EXPECT_EQ(0, default_calls);
+        EXPECT_EQ(3, override_calls);
+        ASSERT_EQ(2u, out.size());
+        EXPECT_FALSE(out[0]->location_specs().empty());
+    }
+
+    // 5. Fallback to searcher's default when override is omitted
+    {
+        LocationsPerKey out;
+        std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_V6D_PREFIX}};
+        ASSERT_EQ(
+            EC_OK,
+            searcher->BatchGetBestLocationByBackend(request_context_.get(), {501, 502}, out, &policy_, selectors));
+        EXPECT_EQ(2, default_calls);
+        ASSERT_EQ(2u, out.size());
+        EXPECT_TRUE(out[0].empty());
+        EXPECT_TRUE(out[1].empty());
+    }
 }

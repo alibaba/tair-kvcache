@@ -97,12 +97,14 @@ public:
                           const BlockMask &input_mask,
                           CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy,
-                          const std::vector<std::string> &requested_specs = {}) const;
+                          const std::vector<std::string> &requested_specs = {},
+                          const CheckLocDataExistFunc &check_loc_data_exist = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
-                                   const std::vector<std::string> &requested_specs = {}) const;
+                                   const std::vector<std::string> &requested_specs = {},
+                                   const CheckLocDataExistFunc &check_loc_data_exist = {}) const;
     ErrorCode
     BatchGetBestLocationByBackend(RequestContext *request_context,
                                   const KeyVector &keys,
@@ -111,13 +113,15 @@ public:
                                   const std::vector<BackendSelector> &selectors,
                                   const std::vector<std::string> &requested_spec_names = {},
                                   const BlockMask &input_mask = BlockMask{},
+                                  const CheckLocDataExistFunc &check_loc_data_exist = {},
                                   const FindMissingStorageLocationsFunc &find_missing_storage_locations = {}) const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs = {},
+                                          const CheckLocDataExistFunc &check_loc_data_exist = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -491,7 +495,8 @@ private:
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs,
+                                          const CheckLocDataExistFunc &check_loc_data_exist) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
