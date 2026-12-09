@@ -1,5 +1,6 @@
 """Unified reader for KVCM event publisher logs (.pb.zst binary & legacy .log JSONL)."""
 
+import importlib.util
 import io
 import json
 import subprocess
@@ -26,11 +27,26 @@ def _load_event_record_pb2():
     try:
         from src.master.protocol.protobuf import event_record_pb2
         return event_record_pb2
-    except ImportError as exc:
-        raise RuntimeError(
-            "Unable to import event_record_pb2. Ensure protobuf is installed and "
-            "event_record_pb2.py is built or packaged with kvcm_ops."
-        ) from exc
+    except ImportError:
+        pass
+    # Fallback for standalone repo scripts (e.g. trace_converter.py) after a local bazel build.
+    resolved_parents = Path(__file__).resolve().parents
+    if len(resolved_parents) > 3:
+        repo_root = resolved_parents[3]
+        for candidate in (
+            repo_root / "bazel-bin" / "package" / "kvcm_ops" / "trace" / "event_record_pb2.py",
+            repo_root / "bazel-bin" / "src" / "master" / "protocol" / "protobuf" / "event_record_pb2.py",
+        ):
+            if candidate.is_file():
+                spec = importlib.util.spec_from_file_location("event_record_pb2", str(candidate))
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+    raise RuntimeError(
+        "Unable to import event_record_pb2. Ensure protobuf is installed and either install "
+        "kvcm_ops_wheel or run 'bazel build //package/kvcm_ops:event_record_pb2_gen'."
+    )
 
 
 # COMPAT(legacy-json-event-log): Auto-detection is only needed while legacy JSONL .log files coexist.
@@ -255,14 +271,27 @@ def _iter_pb_zst_events(file_path: str) -> Iterator[Dict[str, Any]]:
             "Install via 'pip install zstandard' or install the 'zstd' command-line tool."
         ) from exc
     assert proc.stdout is not None
+    exhausted = False
+    stream_state: List[bool] = [False]
     try:
-        yield from _decode_delimited_stream(proc.stdout, file_path, pb2)
+        yield from _decode_delimited_stream(proc.stdout, file_path, pb2, truncated_out=stream_state)
+        exhausted = True
     finally:
         proc.stdout.close()
-        proc.wait()
+        if not exhausted and proc.poll() is None:
+            proc.terminate()
+        rc = proc.wait()
+        if exhausted and rc != 0 and not stream_state[0]:
+            print(
+                f"Warning: zstd decompression exited with code {rc} for {file_path} "
+                "(file may be truncated or corrupted)",
+                file=sys.stderr,
+            )
 
 
-def _decode_delimited_stream(reader, file_path: str, pb2) -> Iterator[Dict[str, Any]]:
+def _decode_delimited_stream(
+    reader, file_path: str, pb2, truncated_out: Optional[List[bool]] = None
+) -> Iterator[Dict[str, Any]]:
     stream = _BufferedByteStream(reader, file_path)
     while True:
         msg_len = stream.read_varint32()
@@ -278,6 +307,8 @@ def _decode_delimited_stream(reader, file_path: str, pb2) -> Iterator[Dict[str, 
         rec = pb2.EventRecord()
         rec.ParseFromString(payload)
         yield record_to_dict(rec)
+    if truncated_out is not None:
+        truncated_out[0] = stream.truncated
 
 
 # COMPAT(legacy-json-event-log): Remove _iter_jsonl_events() when retiring legacy JSON .log files.

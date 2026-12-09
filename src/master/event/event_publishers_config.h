@@ -24,6 +24,8 @@ public:
     int32_t zstd_level() const { return zstd_level_; }
     bool include_event_id() const { return include_event_id_; }
 
+    void set_format(const std::string &format) { format_ = format; }
+
 private:
     bool enable_ = true;
     std::size_t queue_size_ = 10000;

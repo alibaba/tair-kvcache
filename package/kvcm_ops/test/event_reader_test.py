@@ -179,6 +179,55 @@ class EventReaderTest(unittest.TestCase):
             self.assertIn("zstandard", str(ctx.exception))
             self.assertIn("zstd", str(ctx.exception))
 
+    def test_zstd_cli_fallback_warns_on_nonzero_exit_and_terminates_on_early_stop(self):
+        from unittest import mock
+
+        records = self._sample_records()
+        raw = _write_delimited(records)
+
+        class _FakeProc:
+            def __init__(self, data: bytes, rc: int):
+                self.stdout = io.BytesIO(data)
+                self._rc = rc
+                self.terminated = False
+
+            def poll(self):
+                return None if not self.terminated else -15
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self):
+                return -15 if self.terminated else self._rc
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zst_path = Path(tmpdir) / "event_publisher.pb.zst"
+            zst_path.write_bytes(b"\x28\xb5\x2f\xfd\x00\x00")
+
+            # 1) Non-zero exit on corrupted/truncated zstd stream emits a warning to stderr.
+            proc_err = _FakeProc(raw, rc=39)
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(sys.modules, {"zstandard": None}):
+                with mock.patch("subprocess.Popen", return_value=proc_err):
+                    with contextlib.redirect_stderr(stderr_buf):
+                        decoded = list(iter_events(str(zst_path)))
+            self.assertEqual(len(decoded), 4)
+            self.assertFalse(proc_err.terminated)
+            self.assertIn("exited with code 39", stderr_buf.getvalue())
+
+            # 2) Early caller stop (e.g. --limit 1) terminates subprocess without warning.
+            proc_early = _FakeProc(raw, rc=0)
+            stderr_buf2 = io.StringIO()
+            with mock.patch.dict(sys.modules, {"zstandard": None}):
+                with mock.patch("subprocess.Popen", return_value=proc_early):
+                    with contextlib.redirect_stderr(stderr_buf2):
+                        gen = iter_events(str(zst_path))
+                        first = next(gen)
+                        gen.close()
+            self.assertEqual(first["type"], "GetCacheLocation")
+            self.assertTrue(proc_early.terminated)
+            self.assertEqual(stderr_buf2.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
