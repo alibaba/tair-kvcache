@@ -1,12 +1,12 @@
 #pragma once
 
 #include <cstddef>
-#include <fstream>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
+#include "kv_cache_manager/event/binary_event_writer.h"
 #include "kv_cache_manager/event/event_publisher.h"
 #include "kv_cache_manager/event/event_publishers_config.h"
 
@@ -29,13 +29,24 @@ public:
     bool Publish(const std::shared_ptr<BaseEvent> &event) override;
     bool Stop() override;
 
+    const std::string &resolved_binary_file_path() const { return resolved_binary_file_path_; }
+
 private:
+    struct ReusableEventRecordPool;
+
+    std::string ResolveBinaryFilePath(const std::string &init_config, const std::string &alog_file_name) const;
     void WorkerThread();
-    void WriteEventToFile(const std::shared_ptr<BaseEvent> &event);
+    bool WriteEventToFile(const std::shared_ptr<BaseEvent> &event, ReusableEventRecordPool *record_pool);
+    // COMPAT(legacy-json-event-log): Remove FormatEvent() when retiring legacy JSON format.
     std::string FormatEvent(const std::shared_ptr<BaseEvent> &event) const;
 
 private:
     LogEventPublisherConfig config_;
+    // COMPAT(legacy-json-event-log): Only false when format="json"; remove when retiring legacy JSON format.
+    bool use_binary_format_ = true;
+    std::string resolved_binary_file_path_;
+    uint64_t flush_interval_ms_ = 100;
+    std::unique_ptr<RotatingBinaryEventWriter> binary_writer_;
     std::thread worker_;
 };
 

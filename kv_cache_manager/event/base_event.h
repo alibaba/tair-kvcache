@@ -8,6 +8,7 @@
 
 #include "kv_cache_manager/common/jsonizable.h"
 #include "kv_cache_manager/common/string_util.h"
+#include "kv_cache_manager/protocol/protobuf/event_record.pb.h"
 
 namespace kv_cache_manager {
 class BaseEvent : public Jsonizable {
@@ -35,6 +36,14 @@ public:
         Put(writer, "trigger_time_us", trigger_time_us_);
     }
 
+    virtual void FillProto(proto::event::EventRecord *record, bool include_event_id = false) const {
+        if (!record) {
+            return;
+        }
+        FillCommonProto(record, include_event_id);
+        record->set_custom_type(type_);
+    }
+
     void SetEventTriggerTime() {
         trigger_time_us_ =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -44,6 +53,26 @@ public:
     void SetEventTriggerTimeUs(int64_t trigger_time_us) { trigger_time_us_ = trigger_time_us; }
 
 protected:
+    void FillCommonProto(proto::event::EventRecord *record, bool include_event_id) const {
+        if (include_event_id) {
+            record->set_event_id(id_);
+        }
+        record->set_source(source_);
+        if (component_ == "cache_manager") {
+            record->set_component(proto::event::EVENT_COMPONENT_CACHE_MANAGER);
+        } else if (component_ == "cache_reclaimer") {
+            record->set_component(proto::event::EVENT_COMPONENT_CACHE_RECLAIMER);
+        } else if (component_ == "migration") {
+            record->set_component(proto::event::EVENT_COMPONENT_MIGRATION);
+        } else if (component_ == "optimizer") {
+            record->set_component(proto::event::EVENT_COMPONENT_OPTIMIZER);
+        } else {
+            record->set_component(proto::event::EVENT_COMPONENT_UNSPECIFIED);
+            record->set_custom_component(component_);
+        }
+        record->set_trigger_time_us(trigger_time_us_);
+    }
+
     std::string id_;             // 事件唯一ID
     std::string source_;         // 事件来源实例
     std::string component_;      // 事件所属组件

@@ -72,7 +72,11 @@ bool OnlineOptimizerServer::Init(const std::string &config_file, const EnvironMa
         KVCM_LOG_ERROR("Failed to init optimizer event manager");
         return false;
     }
-    auto log_event_publisher = std::make_shared<LogEventPublisher>();
+    // Keep OnlineOptimizerServer on plaintext JSON: its OptimizerQueryHitEvent
+    // volume is small and operators commonly grep event_publisher.log directly on the pod.
+    LogEventPublisherConfig publisher_config;
+    publisher_config.set_format(LogEventPublisherConfig::kFormatJson);
+    auto log_event_publisher = std::make_shared<LogEventPublisher>(publisher_config);
     if (!log_event_publisher->Init("")) {
         KVCM_LOG_ERROR("Failed to init optimizer log event publisher; event log disabled");
     } else if (!event_manager_->RegisterPublisher("log_event_publisher", log_event_publisher)) {
