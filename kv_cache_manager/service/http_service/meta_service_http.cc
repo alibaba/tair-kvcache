@@ -87,16 +87,21 @@ void MetaServiceHttp::RegisterHandler() {
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(
         Post, registerInstance, RegisterInstance, RegisterInstance, RegisterInstance);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, getInstanceInfo, GetInstanceInfo, GetInstanceInfo, GetInstanceInfo);
-    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, getCacheMeta, GetCacheMeta, GetCacheMeta, GetCacheMeta);
-    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(
-        Post, getCacheLocation, GetCacheLocation, GetCacheLocation, GetCacheLocation);
+    RegisterPostHandler(
+        "/api/getCacheMeta",
+        GetArenaHandler<MetaServiceHttp, proto::meta::GetCacheMetaRequest, proto::meta::GetCacheMetaResponse>(
+            &MetaServiceHttp::GetCacheMeta, nullptr));
+    RegisterPostHandler(
+        "/api/getCacheLocation",
+        GetArenaHandler<MetaServiceHttp, proto::meta::GetCacheLocationRequest, proto::meta::GetCacheLocationResponse>(
+            &MetaServiceHttp::GetCacheLocation, nullptr));
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(
         Post, getCacheLocationLen, GetCacheLocationLen, GetCacheLocationLen, GetCacheLocationLen);
-    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post,
-                                           getCacheLocationsByBackend,
-                                           GetCacheLocationsByBackend,
-                                           GetCacheLocationsByBackend,
-                                           GetCacheLocationsByBackend);
+    RegisterPostHandler("/api/getCacheLocationsByBackend",
+                        GetArenaHandler<MetaServiceHttp,
+                                        proto::meta::GetCacheLocationsByBackendRequest,
+                                        proto::meta::GetCacheLocationsByBackendResponse>(
+                            &MetaServiceHttp::GetCacheLocationsByBackend, nullptr));
     RegisterPostHandler("/api/startWriteCache", [this](auto &req, auto &res) -> async_simple::coro::Lazy<void> {
         auto handler =
             GetHandler<MetaServiceHttp, proto::meta::StartWriteCacheRequest, proto::meta::StartWriteCacheResponse>(

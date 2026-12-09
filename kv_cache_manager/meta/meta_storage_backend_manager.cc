@@ -1412,10 +1412,10 @@ MetaStorageBackendManager::GetLocationValuesCompact(RequestContext *request_cont
         return persistent_backend_->GetLocationValuesCompact(request_context, keys, key_count, out_locations);
     }
 
-    // Cached mode must retain its recovery/fallback behavior. The large-query
-    // compact fast path is deliberately restricted to the single local backend,
-    // so use the existing manager API when this method is reached in another
-    // configuration.
+    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
+        return cache_backend_->GetLocationValuesCompact(request_context, keys, key_count, out_locations);
+    }
+    // Recovering reads retain the existing Redis fallback and tombstone filtering.
     KeyVector key_vector;
     if (key_count != 0) {
         if (keys == nullptr) {

@@ -75,6 +75,7 @@ cc_test(
         "//kv_cache_manager/metrics:metrics_registry",
         "//kv_cache_manager/metrics:metrics_reporter",
         "//kv_cache_manager/service:meta_service_impl",
+        "@com_google_protobuf//:protobuf",
         "@cpp_stub",
     ],
 )

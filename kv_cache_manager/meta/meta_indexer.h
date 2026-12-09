@@ -165,6 +165,9 @@ public:
     // executor. Other backend modes remain one batched call.
     Result
     GetLocationValues(RequestContext *request_context, const KeyVector &keys, LocationsPerKey &out_locations) noexcept;
+    Result GetLocationValues(RequestContext *request_context,
+                             const KeyVector &keys,
+                             CompactLocationsPerKey &out_locations) noexcept;
     PrefixLocationResult VisitLocationValuesForPrefix(RequestContext *request_context,
                                                       const KeyVector &keys,
                                                       const PrefixLocationVisitor &visitor) noexcept;

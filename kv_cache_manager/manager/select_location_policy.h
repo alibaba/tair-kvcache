@@ -15,7 +15,7 @@ using CheckLocDataExistFunc = std::function<bool(const CacheLocation &loc)>;
 class SelectLocationPolicy {
 public:
     // for match : select best location
-    virtual CacheLocationConstPtr SelectForMatch(CacheLocationMap &location_map,
+    virtual CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
                                                  CheckLocDataExistFunc check_loc_data_exist,
                                                  std::vector<std::string> &out_prune_loc_ids) const = 0;
 
@@ -38,7 +38,7 @@ public:
 
 class WeightSLPolicy : public SelectLocationPolicy {
 public:
-    CacheLocationConstPtr SelectForMatch(CacheLocationMap &location_map,
+    CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
                                          CheckLocDataExistFunc check_loc_data_exist,
                                          std::vector<std::string> &out_prune_loc_ids) const override;
     bool ExistsForWrite(const CacheLocationMap &location_map,
@@ -55,7 +55,7 @@ public:
                                     std::vector<std::string> &out_prune_loc_ids) const;
 
 protected:
-    virtual uint32_t GetWeight(CacheLocationMap::const_reference kv) const = 0;
+    virtual uint32_t GetWeight(const CacheLocation &location) const = 0;
 };
 
 /*
@@ -70,7 +70,7 @@ public:
     using WeightArray = std::array<uint32_t, static_cast<std::size_t>(DataStorageType::COUNT)>;
 
 protected:
-    uint32_t GetWeight(CacheLocationMap::const_reference kv) const override;
+    uint32_t GetWeight(const CacheLocation &location) const override;
     struct StorageTypeWeights {
         static constexpr uint32_t NFS = 5;
         static constexpr uint32_t MOONCAKE = 3;
@@ -118,7 +118,7 @@ public:
     explicit NamedStorageWeightedSLPolicy(WeightMap &&weight_map) : weight_map_(std::move(weight_map)) {}
 
 private:
-    uint32_t GetWeight(CacheLocationMap::const_reference kv) const override;
+    uint32_t GetWeight(const CacheLocation &location) const override;
 
 private:
     WeightMap weight_map_;

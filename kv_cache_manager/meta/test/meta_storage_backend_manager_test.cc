@@ -1530,6 +1530,27 @@ TEST_F(MetaStorageBackendManagerTest, TestPureLocalHashSeedIsNotExposedForCached
     EXPECT_FALSE(mgr.GetPureLocalCacheHashSeed(hash_seed));
 }
 
+TEST_F(MetaStorageBackendManagerTest, RunningCacheUsesCompactReads) {
+    MetaStorageBackendManager mgr;
+    const auto config = MakeDualConfig(GetPrivateTestRuntimeDataPath() + "compact");
+    ASSERT_EQ(EC_OK, mgr.Init("compact", config));
+    auto malformed_cache = std::make_unique<MalformedMetaCacheBackend>();
+    ASSERT_EQ(EC_OK, malformed_cache->Init("compact", config));
+    mgr.cache_backend_ = std::move(malformed_cache);
+    ASSERT_EQ(EC_OK, mgr.Open());
+    ASSERT_NO_FATAL_FAILURE(WaitRunning(mgr));
+
+    const KeyVector keys{1};
+    auto batch = MakeBatch(keys);
+    // The cache's legacy read returns malformed rows. Only its compact read returns the admitted key.
+    ASSERT_THAT(mgr.cache_backend_->PutIfAbsent(nullptr, keys, batch.batch_locations, batch.batch_properties),
+                ElementsAre(EC_OK));
+    CompactLocationsPerKey cached;
+    EXPECT_THAT(mgr.GetLocationValuesCompact(nullptr, keys.data(), keys.size(), cached), ElementsAre(EC_OK));
+    EXPECT_THAT(cached.offsets, ElementsAre(0, 1));
+    EXPECT_THAT(cached.values, ElementsAre(batch.batch_locations[0].at("loc_1")));
+}
+
 TEST_F(MetaStorageBackendManagerTest, TestMalformedCacheReadShapesFailClosed) {
     MetaStorageBackendManager mgr;
     mgr.persistent_backend_ = std::make_unique<MetaLocalBackend>();

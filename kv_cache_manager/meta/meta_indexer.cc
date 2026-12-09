@@ -1628,6 +1628,74 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
     return result;
 }
 
+MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_context,
+                                                   const KeyVector &keys,
+                                                   CompactLocationsPerKey &out_locations) noexcept {
+    out_locations.Clear(keys.size(), keys.size());
+    if (keys.empty()) {
+        return Result(EC_OK);
+    }
+    auto *collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    const std::string &trace_id = request_context->trace_id();
+    KVCM_METRICS_COLLECTOR_SET_METRICS(collector, meta_indexer, query_key_count, keys.size());
+    const int64_t started = TimestampUtil::GetCurrentTimeUs();
+    std::vector<ErrorCode> errors;
+    const bool parallel = query_executor_ && query_executor_->worker_count() > 1 &&
+                          keys.size() >= query_executor_->parallel_threshold() &&
+                          backend_manager_->SupportsConcurrentLocationValueReads();
+    if (parallel) {
+        const size_t chunk_size = query_executor_->chunk_size();
+        std::vector<CompactLocationsPerKey> chunks(1 + (keys.size() - 1) / chunk_size);
+        errors.assign(keys.size(), EC_ERROR);
+        const bool completed =
+            query_executor_->ParallelForWithChunkSize(keys.size(), chunk_size, [&](size_t begin, size_t end) {
+                CompactLocationsPerKey &chunk = chunks[begin / chunk_size];
+                const std::vector<ErrorCode> chunk_errors =
+                    backend_manager_->GetLocationValuesCompact(nullptr, keys.data() + begin, end - begin, chunk);
+                if (chunk_errors.size() != end - begin || !chunk.IsValid(end - begin)) {
+                    std::fill(errors.begin() + begin, errors.begin() + end, EC_MISMATCH);
+                    return;
+                }
+                for (size_t i = begin; i < end; ++i) {
+                    errors[i] = chunk_errors[i - begin];
+                }
+            });
+        if (!completed) {
+            PREFIX_INDEXER_LOG(ERROR, "parallel compact location read callback failed");
+        }
+        if (chunks.front().size() == keys.size() && chunks.front().IsValid(keys.size())) {
+            out_locations = std::move(chunks.front());
+        } else {
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const size_t expected = std::min(chunk_size, keys.size() - i * chunk_size);
+                if (!chunks[i].IsValid(expected)) {
+                    chunks[i].Clear(expected);
+                    for (size_t j = 0; j < expected; ++j) {
+                        chunks[i].FinishKey();
+                    }
+                }
+                out_locations.AppendBatch(std::move(chunks[i]));
+            }
+        }
+    } else {
+        errors = backend_manager_->GetLocationValuesCompact(request_context, keys.data(), keys.size(), out_locations);
+    }
+    if (errors.size() != keys.size() || !out_locations.IsValid(keys.size())) {
+        PREFIX_INDEXER_LOG(ERROR, "compact location read size mismatch, keys[%zu]", keys.size());
+        errors.assign(keys.size(), EC_MISMATCH);
+        out_locations.Clear(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out_locations.FinishKey();
+        }
+    }
+    KVCM_METRICS_COLLECTOR_SET_METRICS(
+        collector, meta_indexer, get_io_time_us, TimestampUtil::GetCurrentTimeUs() - started);
+    Result result(keys.size());
+    const int32_t error_count = ProcessErrorCodes(trace_id, errors, {}, keys, kGetMetaOperation, result);
+    ProcessErrorResult(trace_id, kGetMetaOperation, error_count, keys.size(), result);
+    return result;
+}
+
 MetaIndexer::PrefixLocationResult MetaIndexer::VisitLocationValuesForPrefix(
     RequestContext *request_context, const KeyVector &keys, const PrefixLocationVisitor &visitor) noexcept {
     PrefixLocationResult prefix_result;

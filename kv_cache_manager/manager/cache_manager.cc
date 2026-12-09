@@ -101,18 +101,31 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
         std::vector<std::pair<const CacheLocation *, size_t>> location_ends;
     };
     std::unordered_map<std::string_view, StorageBatch> batches;
+    // Fast path for consecutive URIs targeting the same storage host.
+    std::string_view last_authority_prefix;
+    StorageBatch *last_batch = nullptr;
     for (const CacheLocation *location : locations) {
         StorageBatch *batch = nullptr;
         for (const LocationSpec &spec : location->location_specs()) {
-            std::string_view host;
-            if (!StandardUri::ExtractHostName(spec.uri(), host)) {
-                continue;
+            const std::string_view uri = spec.uri();
+            if (last_authority_prefix.empty() ||
+                uri.compare(0, last_authority_prefix.size(), last_authority_prefix) != 0) {
+                std::string_view host;
+                if (!StandardUri::ExtractHostName(uri, host)) {
+                    continue;
+                }
+                if (!batch) {
+                    last_batch = &batches[host];
+                    // Include the path or query delimiter so a longer hostname or malformed port cannot match.
+                    const size_t host_end = host.data() + host.size() - uri.data();
+                    const size_t delimiter = uri.find_first_of("/?", host_end);
+                    last_authority_prefix =
+                        delimiter == std::string_view::npos ? std::string_view{} : uri.substr(0, delimiter + 1);
+                }
             }
             // The first valid URI selects the backend, as in the single-location check.
-            if (!batch) {
-                batch = &batches[host];
-            }
-            batch->uris.push_back(spec.uri());
+            batch = last_batch;
+            batch->uris.push_back(uri);
         }
         if (batch) {
             batch->location_ends.emplace_back(location, batch->uris.size());

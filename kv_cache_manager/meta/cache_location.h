@@ -468,6 +468,20 @@ struct CompactLocationsPerKey {
     }
 
     void FinishKey() { offsets.push_back(values.size()); }
+
+    void AppendBatch(CompactLocationsPerKey &&other) {
+        if (other.offsets.size() <= 1) {
+            return;
+        }
+        const size_t base = values.size();
+        values.insert(values.end(),
+                      std::make_move_iterator(other.values.begin()),
+                      std::make_move_iterator(other.values.end()));
+        offsets.reserve(offsets.size() + other.offsets.size() - 1);
+        for (size_t i = 1; i < other.offsets.size(); ++i) {
+            offsets.push_back(base + other.offsets[i]);
+        }
+    }
 };
 
 } // namespace kv_cache_manager
