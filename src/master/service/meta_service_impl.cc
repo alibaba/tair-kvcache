@@ -508,9 +508,11 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         status->set_message("Failed to get cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocation failed, ec: %d", request->trace_id().c_str(), ec_info);
     } else {
-        for (const auto &cache_location : cache_locations_res) {
-            auto *location_meta = response->add_locations();
-            ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, request->include_checksums());
+        response->mutable_locations()->Reserve(
+            static_cast<int>(response->locations_size() + cache_locations_res.size()));
+        for (const CacheLocationView &cache_location : cache_locations_res) {
+            ProtoConvert::CacheLocationViewToProto(
+                cache_location, response->add_locations(), request->include_checksums());
         }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
@@ -577,9 +579,13 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         status->set_message("Failed to get batch cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocationsByBackend failed, ec: %d", request->trace_id().c_str(), ec_info);
     } else {
-        for (const auto &wrapper : batch_result) {
-            auto *key_locs_proto = response->add_key_locations();
-            for (const auto &view : wrapper.cache_locations_view()) {
+        response->mutable_key_locations()->Reserve(
+            static_cast<int>(response->key_locations_size() + batch_result.size()));
+        for (const CacheLocationViewVecWrapper &wrapper : batch_result) {
+            proto::meta::CacheLocationVector *key_locs_proto = response->add_key_locations();
+            const CacheLocationViewVec &locations = wrapper.cache_locations_view();
+            key_locs_proto->mutable_locations()->Reserve(static_cast<int>(locations.size()));
+            for (const CacheLocationView &view : locations) {
                 ProtoConvert::CacheLocationViewToProto(
                     view, key_locs_proto->add_locations(), request->include_checksums());
             }
@@ -668,9 +674,8 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
                                      block_mask_req,
                                      request->detail_level());
     ErrorCode ec_info = get_cache_meta.first;
-    CacheMetaVecWrapper cache_meta_vec_wrapper(std::move(get_cache_meta.second));
-    CacheLocationViewVec cache_locations_res = cache_meta_vec_wrapper.cache_locations_view();
-    std::vector<std::string> metas_res = cache_meta_vec_wrapper.metas();
+    const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
+    const std::vector<std::string> &metas_res = get_cache_meta.second.metas();
 
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
@@ -678,11 +683,14 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
         status->set_message("Failed to get cache metadata : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheMeta failed", request->trace_id().c_str());
     } else {
-        for (const auto &cache_location : cache_locations_res) {
-            auto *location_meta = response->add_locations();
-            ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, request->include_checksums());
+        response->mutable_locations()->Reserve(
+            static_cast<int>(response->locations_size() + cache_locations_res.size()));
+        response->mutable_metas()->Reserve(static_cast<int>(response->metas_size() + metas_res.size()));
+        for (const CacheLocationView &cache_location : cache_locations_res) {
+            ProtoConvert::CacheLocationViewToProto(
+                cache_location, response->add_locations(), request->include_checksums());
         }
-        for (const auto &meta : metas_res) {
+        for (const std::string &meta : metas_res) {
             response->add_metas(meta);
         }
         status->set_code(proto::meta::OK);
@@ -1078,8 +1086,9 @@ void MetaServiceImpl::GetHostCacheState(RequestContext *request_context,
         status->set_message("Failed to get host cache state: " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetHostCacheState failed, ec: %d", request->trace_id().c_str(), ec);
     } else {
-        for (const auto &match : host_matches) {
-            auto *host_match = response->add_hosts();
+        response->mutable_hosts()->Reserve(static_cast<int>(response->hosts_size() + host_matches.size()));
+        for (const CacheManager::HostCacheMatch &match : host_matches) {
+            proto::meta::HostCacheMatch *host_match = response->add_hosts();
             host_match->set_host_ip_port(match.host_ip_port);
             host_match->set_local(match.local);
             host_match->set_global(match.global);

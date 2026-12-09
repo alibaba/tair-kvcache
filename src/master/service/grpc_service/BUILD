@@ -38,6 +38,7 @@ cc_library(
         "//src/master/service/proxy:meta_route",
         "//src/master/service:meta_service_metrics_base",
         "//src/master/service:service_request_executor",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 
