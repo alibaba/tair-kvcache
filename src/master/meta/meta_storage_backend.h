@@ -159,7 +159,9 @@ public:
     }
 
     // 删除指定 key 下的指定 location。幂等语义：删除不存在的 location 视为成功。
-    // 不影响 key 中的 properties 和其他 location。
+    // 本接口只删除指定 location，不影响 properties 和其他 location。
+    // 上层 MetaStorageBackendManager 会在删除成功后回收已无 location 的整个 key，
+    // 回收时会一并删除该 key 的 properties。
     // @param request_context  请求上下文；可为 nullptr
     // @param keys             待操作的 key 列表
     // @param location_ids     每个 key 要删除的 location id 列表，大小必须等于 keys.size()；
