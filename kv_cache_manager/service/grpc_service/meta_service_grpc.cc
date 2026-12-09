@@ -5,11 +5,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <google/protobuf/arena.h>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #ifdef __linux__
@@ -26,6 +28,25 @@
 #include "kv_cache_manager/service/util/common.h"
 
 namespace kv_cache_manager {
+
+namespace {
+template <typename Response,
+          bool UseArena = std::is_same_v<Response, proto::meta::GetCacheLocationResponse> ||
+                          std::is_same_v<Response, proto::meta::GetCacheLocationsByBackendResponse> ||
+                          std::is_same_v<Response, proto::meta::GetCacheMetaResponse>>
+struct CallResponse {
+    Response value;
+};
+
+template <typename Response>
+struct CallResponse<Response, true> {
+private:
+    google::protobuf::Arena arena_;
+
+public:
+    Response &value = *google::protobuf::Arena::CreateMessage<Response>(&arena_);
+};
+} // namespace
 
 // Next/AsyncNext also deserialize typed protobuf requests and drive network IO;
 // the last Call reference may release request/response storage on this thread.
@@ -184,7 +205,7 @@ private:
             CallLease lease;
             grpc::ServerContext context;
             Request request;
-            Response response;
+            CallResponse<Response> response;
             grpc::ServerAsyncResponseWriter<Response> writer;
             std::shared_ptr<RequestContext> request_context;
             std::atomic<bool> cancelled{false};
@@ -220,12 +241,12 @@ private:
 
         void Finish(const std::shared_ptr<Call> &call, const grpc::Status &status = grpc::Status::OK) noexcept {
             auto tag = std::make_unique<CallTag>(this, call, false);
-            call->writer.Finish(call->response, status, tag.get());
+            call->writer.Finish(call->response.value, status, tag.get());
             tag.release();
         }
 
         void Reject(const std::shared_ptr<Call> &call, ServiceRequestExecutor::SubmitResult reason) noexcept {
-            auto *header = call->response.mutable_header();
+            proto::meta::CommonResponseHeader *header = call->response.value.mutable_header();
             if (call->request_context) {
                 header->set_request_id(call->request_context->request_id());
             } else {
@@ -289,10 +310,11 @@ private:
                 auto *context = call->request_context.get();
                 const grpc::Status *reason = nullptr;
                 try {
-                    const bool prepared = prepare_(context, &call->request, &call->response);
+                    Response &response = call->response.value;
+                    const bool prepared = prepare_(context, &call->request, &response);
                     reason = StopReason(*call);
                     if (prepared && !reason) {
-                        run_(context, &call->request, &call->response);
+                        run_(context, &call->request, &response);
                     }
                 } catch (...) {
                     FinishUnexpected(call, "worker");

@@ -112,6 +112,7 @@ cc_test(
         "//kv_cache_manager/metrics:metrics_registry",
         "//kv_cache_manager/metrics:metrics_reporter",
         "//kv_cache_manager/service:meta_service_impl",
+        "@com_google_protobuf//:protobuf",
         "@cpp_stub",
     ],
 )
@@ -299,6 +300,8 @@ cc_test(
         "-fcoroutines",
         "-fno-access-control",
     ],
+    # The registered HTTP handlers and cpp_stub must use the same ToJson entry.
+    linkstatic = True,
     deps = [
         "//kv_cache_manager/common:unittest",
         "//kv_cache_manager/config",
@@ -309,6 +312,8 @@ cc_test(
         "//kv_cache_manager/service/http_service",
         "//kv_cache_manager/service/util:proto_message_json_util",
         "//kv_cache_manager/service/util:report_event_body_budget",
+        "@com_google_protobuf//:protobuf",
+        "@cpp_stub",
         "@yalantinglibs//:ylt",
     ],
 )

@@ -36,6 +36,7 @@ cc_library(
         "//kv_cache_manager/service:meta_service_impl",
         "//kv_cache_manager/service:meta_service_metrics_base",
         "//kv_cache_manager/service:service_request_executor",
+        "@com_google_protobuf//:protobuf",
     ],
 )
 

@@ -4372,17 +4372,16 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_PartialExist) {
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
-    auto metrics_registry = cache_manager_->metrics_registry_;
-    auto mock_backend = std::make_shared<MockDataStorageBackend>(metrics_registry);
+    auto mock_backend = std::make_shared<MockDataStorageBackend>(cache_manager_->metrics_registry_);
     EXPECT_CALL(*mock_backend, MightExist(_)).WillOnce([](const std::vector<std::string_view> &uris) {
         EXPECT_THAT(uris, testing::ElementsAre("file://user@mock_store:0/path_a?b=2&a=1", "file://other/path_b"));
         return std::vector<bool>{true, true};
     });
 
-    auto dsm = registry_manager_->data_storage_manager_;
+    const std::shared_ptr<DataStorageManager> dsm = registry_manager_->data_storage_manager_;
     dsm->storage_map_["mock_store"] = mock_backend;
 
-    auto func = cache_manager_->GetCheckLocDataExistFunc("test_instance");
+    const CheckLocDataExistFunc func = cache_manager_->GetCheckLocDataExistFunc("test_instance");
 
     CacheLocation loc;
     loc.set_status(CLS_SERVING);
@@ -4392,7 +4391,35 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
                             LocationSpec("tp2", "file://other/path_b")});
     ASSERT_EQ(func(loc), true);
 
-    dsm->storage_map_.erase("mock_store");
+    CacheLocation same_store;
+    same_store.set_location_specs({LocationSpec("tp0", "file://user@mock_store:0/path_c")});
+    CacheLocation malformed;
+    malformed.set_location_specs({LocationSpec("tp0", "file://user@mock_store:0bad/path")});
+    CacheLocation second_store;
+    second_store.set_location_specs({LocationSpec("tp0", "file://user@mock_store2:0/path_d"),
+                                     LocationSpec("tp1", "file://user@mock_store2:0/path_e")});
+
+    auto second_backend = std::make_shared<MockDataStorageBackend>(cache_manager_->metrics_registry_);
+    dsm->storage_map_["mock_store2"] = second_backend;
+    EXPECT_CALL(*mock_backend,
+                MightExist(testing::ElementsAre("file://user@mock_store:0/path_a?b=2&a=1",
+                                                "file://other/path_b",
+                                                "file://user@mock_store:0/path_c")))
+        .WillOnce(testing::Return(std::vector<bool>{true, false, true}));
+    EXPECT_CALL(
+        *second_backend,
+        MightExist(testing::ElementsAre("file://user@mock_store2:0/path_d", "file://user@mock_store2:0/path_e")))
+        .WillOnce(testing::Return(std::vector<bool>{true, true}));
+    const MetaSearcher::StorageLocationExistResult result =
+        cache_manager_->GetCheckStorageLocationsExistFunc()({&loc, &same_store, &malformed, &second_store});
+    EXPECT_TRUE(result.IsMissing(&loc));
+    EXPECT_TRUE(result.IsPresent(&same_store));
+    EXPECT_TRUE(result.IsPresent(&malformed));
+    EXPECT_TRUE(result.IsPresent(&second_store));
+    EXPECT_FALSE(result.HasUnknown());
+
+    EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store"));
+    EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_UnregisteredBackend) {

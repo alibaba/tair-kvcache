@@ -224,13 +224,22 @@ public:
         auto results = GetLocations(request_context, keys, location_maps);
         out_locations.clear();
         out_locations.resize(keys.size());
-        const std::size_t count = std::min(keys.size(), location_maps.size());
-        for (std::size_t i = 0; i < count; ++i) {
+        if (!CheckLocationReadSizes(keys.size(), location_maps.size(), results)) {
+            return results;
+        }
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] != EC_OK) {
+                continue;
+            }
             auto &values = out_locations[i];
             values.reserve(location_maps[i].size());
-            for (const auto &[location_id, location] : location_maps[i]) {
-                (void)location_id;
-                values.push_back(location);
+            for (CacheLocationMap::const_reference entry : location_maps[i]) {
+                if (!HasMatchingLocationId(entry)) {
+                    results[i] = EC_MISMATCH;
+                    values.clear();
+                    break;
+                }
+                values.push_back(entry.second);
             }
         }
         return results;
@@ -258,9 +267,11 @@ public:
         LocationsPerKey locations;
         auto results = GetLocationValues(request_context, key_vector, locations);
         out_locations.Clear(key_count);
-        const size_t value_count = std::min(key_count, locations.size());
+        if (!CheckLocationReadSizes(key_count, locations.size(), results)) {
+            locations.clear();
+        }
         for (size_t i = 0; i < key_count; ++i) {
-            if (i < value_count) {
+            if (i < locations.size()) {
                 out_locations.values.insert(out_locations.values.end(), locations[i].begin(), locations[i].end());
             }
             out_locations.FinishKey();
@@ -591,5 +602,24 @@ public:
     // 默认实现为空操作（no-op），只有需要统计重访间隔的后端才需要重写。
     // @param histogram 直方图对象，用于记录重访间隔数据
     virtual void SetRevisitHistogram(std::shared_ptr<RevisitIntervalHistogram> /*histogram*/) {}
+
+protected:
+    static bool HasMatchingLocationId(CacheLocationMap::const_reference entry) {
+        return entry.second && entry.first == entry.second->id();
+    }
+
+private:
+    static bool CheckLocationReadSizes(size_t key_count, size_t row_count, std::vector<ErrorCode> &results) {
+        if (results.size() != key_count) {
+            results.assign(key_count, EC_MISMATCH);
+            return false;
+        }
+        if (row_count != key_count) {
+            // A failed backend read may return its error codes before allocating any rows.
+            std::replace(results.begin(), results.end(), EC_OK, EC_MISMATCH);
+            return false;
+        }
+        return true;
+    }
 };
 } // namespace kv_cache_manager
