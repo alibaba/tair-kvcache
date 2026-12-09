@@ -643,8 +643,8 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             !PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, queue_keys) ||
             !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, runtime.timeout_ms) ||
             !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, runtime.max_batch_keys) ||
-            queue_count > kMaxQueueCount || queue_count > queue_keys || runtime.timeout_ms > 3600000 ||
-            queue_keys > (uint64_t{1} << 32) || runtime.max_batch_keys > (uint64_t{1} << 32)) {
+            queue_count > kMaxQueueCount || runtime.timeout_ms > 3600000 || queue_keys > (uint64_t{1} << 32) ||
+            runtime.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
         }
         if (!BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
@@ -658,7 +658,7 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
         for (size_t i = 0; i < queue_count; ++i) {
             auto lane = std::make_shared<Impl::State>(impl_->state);
             lane->queue_index = i;
-            lane->queue_keys = queue_keys / queue_count + (i < queue_keys % queue_count);
+            lane->queue_keys = queue_keys;
             weak_lanes.emplace_back(lane);
             lanes.push_back(std::move(lane));
         }

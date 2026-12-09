@@ -727,8 +727,52 @@ TEST_F(MetaRocksBackendTest, MultipleQueuesKeepDuplicateKeyFieldOrderAndOriginal
     }
 }
 
+TEST_F(MetaRocksBackendTest, EachQueueUsesTheFullConfiguredKeyCapacity) {
+    for (const size_t lanes : {1u, 2u, 4u}) {
+        SCOPED_TRACE(lanes);
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK,
+                  backend.Init("instance",
+                               Config(root + "/" + std::to_string(lanes),
+                                      "&async_queue_count=" + std::to_string(lanes) + "&async_max_size=3")));
+        ASSERT_EQ(EC_OK, backend.Open());
+        const auto gate = std::make_shared<Gate>();
+        ReleaseOnExit release{gate};
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            backend.SetBeforeWriteHookForTesting(lane, [gate] { return gate->Wait(); });
+        }
+        KeyVector accepted, rejected;
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            const auto keys = KeysInLane(lane, 4, lanes);
+            const KeyVector batch(keys.begin(), keys.begin() + 3);
+            ASSERT_EQ(
+                std::vector<ErrorCode>(3, EC_OK),
+                backend.Put(nullptr, batch, CacheLocationMapVector(3), PropertyMapVector(3, {{"BP#value", "kept"}})));
+            ASSERT_TRUE(gate->Entered());
+            EXPECT_EQ((std::vector<ErrorCode>{EC_OUT_OF_LIMIT}),
+                      backend.Put(nullptr, {keys.back()}, {{}}, {{{"BP#value", "rejected"}}}));
+            accepted.insert(accepted.end(), batch.begin(), batch.end());
+            rejected.push_back(keys.back());
+        }
+        const auto stats = backend.GetAsyncWriteStats();
+        EXPECT_EQ(3, stats.max_async_queue_size);
+        EXPECT_EQ(3, stats.avg_async_queue_size);
+        gate->Release();
+        ASSERT_TRUE(backend.SyncAll());
+        ASSERT_EQ(EC_OK, backend.Close());
+        ASSERT_EQ(EC_OK, backend.Open());
+        PropertyMapVector properties;
+        ASSERT_EQ(std::vector<ErrorCode>(accepted.size(), EC_OK),
+                  backend.GetProperties(nullptr, accepted, {"BP#value"}, properties));
+        EXPECT_EQ(PropertyMapVector(accepted.size(), {{"BP#value", "kept"}}), properties);
+        std::vector<bool> exists;
+        ASSERT_EQ(std::vector<ErrorCode>(rejected.size(), EC_OK), backend.Exists(nullptr, rejected, exists));
+        EXPECT_EQ(std::vector<bool>(rejected.size(), false), exists);
+    }
+}
+
 TEST_F(MetaRocksBackendTest, FullQueueDropsItsBackupWhileAnotherQueueKeepsMakingProgress) {
-    auto config = Config(root, "&async_queue_count=2&async_max_size=2");
+    auto config = Config(root, "&async_queue_count=2&async_max_size=1");
     config->SetMemoryPrimary(true);
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", config));
@@ -815,11 +859,11 @@ TEST_F(MetaRocksBackendTest, FailureInOneWriterWakesWaitersForEveryQueue) {
     EXPECT_EQ(EC_IO_ERROR, backend.Close());
 }
 
-TEST_F(MetaRocksBackendTest, QueueCountRequiresAPositiveKeyBudgetForEveryLane) {
+TEST_F(MetaRocksBackendTest, QueueCountAndCapacityParametersMustBeValid) {
     for (const auto *parameters : {"&async_queue_count=0",
                                    "&async_queue_count=2049",
                                    "&async_queue_count=bad",
-                                   "&async_queue_count=4&async_max_size=3"}) {
+                                   "&async_queue_count=4&async_max_size=0"}) {
         SCOPED_TRACE(parameters);
         MetaRocksBackend backend;
         EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, parameters)));
