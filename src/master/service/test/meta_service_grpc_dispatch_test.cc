@@ -75,6 +75,12 @@ void ThrowingGetClusterInfo(MetaServiceImpl *,
 
 std::string ThrowingExtractIp(const std::string &) { throw std::bad_alloc(); }
 
+template <typename Request, typename Response>
+bool ReportResponseArena(MetaServiceGRpc *, RequestContext *, const Request *, Response *response) {
+    response->mutable_header()->set_request_id(response->GetArena() ? "arena" : "heap");
+    return false;
+}
+
 std::atomic<bool> migration_wait_entered{false};
 std::atomic<int> executed_cluster_calls{0};
 std::atomic<bool> block_next_decode{false};
@@ -360,6 +366,20 @@ protected:
         return std::make_pair(status, response);
     }
 
+    template <typename Request, typename Response>
+    void CheckResponseArena(grpc::Status (proto::meta::MetaService::Stub::*method)(grpc::ClientContext *,
+                                                                                   const Request &,
+                                                                                   Response *),
+                            const char *expected_storage) {
+        std::unique_ptr<proto::meta::MetaService::Stub> client = proto::meta::MetaService::NewStub(channel_);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 5s);
+        Request request;
+        Response response;
+        ASSERT_TRUE((client.get()->*method)(&context, request, &response).ok());
+        EXPECT_EQ(expected_storage, response.header().request_id());
+    }
+
     void CheckAdmin(const std::shared_ptr<grpc::Channel> &channel) {
         auto stub = proto::admin::AdminService::NewStub(channel);
         grpc::ClientContext context;
@@ -407,6 +427,24 @@ protected:
     std::shared_ptr<std::promise<void>> release_worker_;
     int port_ = 0;
 };
+
+TEST_P(MetaServiceGrpcDispatchTest, ReadCallsUseExpectedArenaThroughFinish) {
+    ASSERT_NO_FATAL_FAILURE(Start());
+    using namespace proto::meta;
+    Stub stub;
+    stub.set(ADDR(MetaServiceGRpc, PrepareGetCacheLocation),
+             ReportResponseArena<GetCacheLocationRequest, GetCacheLocationResponse>);
+    stub.set(ADDR(MetaServiceGRpc, PrepareGetCacheLocationsByBackend),
+             ReportResponseArena<GetCacheLocationsByBackendRequest, GetCacheLocationsByBackendResponse>);
+    stub.set(ADDR(MetaServiceGRpc, PrepareGetCacheMeta),
+             ReportResponseArena<GetCacheMetaRequest, GetCacheMetaResponse>);
+    stub.set(ADDR(MetaServiceGRpc, PrepareGetHostCacheState),
+             ReportResponseArena<GetHostCacheStateRequest, GetHostCacheStateResponse>);
+    ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetCacheLocation, "arena"));
+    ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetCacheLocationsByBackend, "arena"));
+    ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetCacheMeta, "arena"));
+    ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetHostCacheState, "heap"));
+}
 
 TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdmin) {
     Start();
