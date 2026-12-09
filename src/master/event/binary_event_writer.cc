@@ -167,7 +167,7 @@ bool ZstdZeroCopyInputStream::Next(const void **data, int *size) {
     }
 
     while (true) {
-        if (in_pos_ == in_size_) {
+        if (!pending_output_ && in_pos_ == in_size_) {
             if (eof_) {
                 if (in_frame_) {
                     truncated_ = true;
@@ -198,6 +198,7 @@ bool ZstdZeroCopyInputStream::Next(const void **data, int *size) {
         }
         in_pos_ = input.pos;
         in_frame_ = (ret != 0);
+        pending_output_ = (output.pos == output.size);
 
         if (output.pos > 0) {
             out_size_ = output.pos;

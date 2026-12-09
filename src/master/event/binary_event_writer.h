@@ -87,6 +87,7 @@ private:
     int64_t byte_count_ = 0;
     bool eof_ = false;
     bool in_frame_ = false;
+    bool pending_output_ = false;
     bool truncated_ = false;
     bool has_error_ = false;
 };

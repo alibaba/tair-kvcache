@@ -351,6 +351,44 @@ TEST_F(BinaryEventWriterTest, TestCrashRecoveryAfterFlush) {
     EXPECT_EQ(out[19].finish_write_cache().write_session_id(), "session_19");
 }
 
+TEST_F(BinaryEventWriterTest, TestCrashTruncatedFileDrainsLargeFlushedOutput) {
+    // Write > 300 KiB of highly compressible records (exceeding ZSTD_DStreamOutSize() == 128 KiB)
+    // and flush without Finish() to verify ZstdZeroCopyInputStream drains all pending decoded
+    // bytes before treating compressed EOF as end-of-stream.
+    const std::string path = test_dir_ + "/crash_large_flushed.pb.zst";
+    FILE *fp = std::fopen(path.c_str(), "wb");
+    ASSERT_NE(fp, nullptr);
+    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+    ASSERT_NE(cctx, nullptr);
+    ASSERT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1)));
+
+    constexpr int kRecordCount = 500;
+    const std::string repeated_payload(700, 'A');
+    {
+        ZstdZeroCopyOutputStream out_stream(fp, cctx);
+        for (int i = 0; i < kRecordCount; ++i) {
+            FinishWriteCacheEvent ev("inst_large_crash");
+            ev.SetEventTriggerTimeUs(9000 + i);
+            ev.SetAddtionalArgs(repeated_payload + "_" + std::to_string(i), BlockMaskOffset(i));
+            proto::event::EventRecord rec;
+            ev.FillProto(&rec, false);
+            ASSERT_TRUE(google::protobuf::util::SerializeDelimitedToZeroCopyStream(rec, &out_stream));
+        }
+        ASSERT_TRUE(out_stream.Flush());
+        // Intentionally omit Finish() to simulate sudden crash.
+    }
+    std::fclose(fp);
+    ZSTD_freeCCtx(cctx);
+
+    std::vector<proto::event::EventRecord> out;
+    bool truncated = false;
+    ASSERT_TRUE(RotatingBinaryEventWriter::ReadAllRecords(path, &out, &truncated));
+    EXPECT_TRUE(truncated);
+    ASSERT_EQ(out.size(), static_cast<size_t>(kRecordCount));
+    EXPECT_EQ(out.front().trigger_time_us(), 9000);
+    EXPECT_EQ(out.back().trigger_time_us(), 9000 + kRecordCount - 1);
+}
+
 TEST_F(BinaryEventWriterTest, TestStartupRotatesPreExistingNonEmptyFile) {
     const std::string path = test_dir_ + "/event_publisher.pb.zst";
     {

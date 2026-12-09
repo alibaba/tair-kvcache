@@ -100,7 +100,7 @@ struct LogEventPublisher::ReusableEventRecordPool {
 
     static void ReleaseIfOversized(proto::event::EventRecord *record) {
         if (record && record->GetCachedSize() > kMaxRetainedRecordBytes) {
-            record->Clear();
+            *record = proto::event::EventRecord();
         }
     }
 
