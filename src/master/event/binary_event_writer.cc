@@ -293,13 +293,13 @@ bool RotatingBinaryEventWriter::RotateExistingFileOnStartup() {
             const std::string rotated = BuildRotatedPath();
             fs::rename(active, rotated, ec);
             if (ec) {
-                KVCM_LOG_WARN("Failed to rotate pre-existing binary event file %s -> %s: %s",
-                              options_.file_path.c_str(),
-                              rotated.c_str(),
-                              ec.message().c_str());
-            } else {
-                CleanupOldFiles();
+                KVCM_LOG_ERROR("Failed to rotate pre-existing binary event file %s -> %s: %s",
+                               options_.file_path.c_str(),
+                               rotated.c_str(),
+                               ec.message().c_str());
+                return false;
             }
+            CleanupOldFiles();
         }
     }
     return true;
@@ -352,7 +352,9 @@ bool RotatingBinaryEventWriter::TryRecover() {
         return false;
     }
     last_reopen_attempt_ = now;
-    RotateExistingFileOnStartup();
+    if (!RotateExistingFileOnStartup()) {
+        return false;
+    }
     if (!OpenActiveFile()) {
         return false;
     }
@@ -365,7 +367,7 @@ bool RotatingBinaryEventWriter::Write(const proto::event::EventRecord &record) {
     if (!initialized_) {
         return false;
     }
-    if (needs_reopen_ && !TryRecover()) {
+    if ((needs_reopen_ || !stream_) && !TryRecover()) {
         return false;
     }
     if (!stream_) {
@@ -426,15 +428,22 @@ bool RotatingBinaryEventWriter::RotateActiveFile() {
     const std::string rotated = BuildRotatedPath();
     fs::rename(options_.file_path, rotated, ec);
     if (ec) {
-        KVCM_LOG_ERROR("Failed to rename rotated binary event file %s -> %s: %s",
+        KVCM_LOG_ERROR("Failed to rename rotated binary event file %s -> %s: %s; entering delayed reopen recovery",
                        options_.file_path.c_str(),
                        rotated.c_str(),
                        ec.message().c_str());
-    } else {
-        ++rotation_count_;
-        CleanupOldFiles();
+        AbortCurrentFile();
+        return false;
     }
-    return OpenActiveFile();
+    ++rotation_count_;
+    CleanupOldFiles();
+    if (!OpenActiveFile()) {
+        KVCM_LOG_ERROR("Failed to open new binary event file %s after rotation; entering delayed reopen recovery",
+                       options_.file_path.c_str());
+        AbortCurrentFile();
+        return false;
+    }
+    return true;
 }
 
 std::string RotatingBinaryEventWriter::BuildRotatedPath() const {

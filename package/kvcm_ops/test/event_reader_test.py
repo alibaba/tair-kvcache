@@ -165,6 +165,20 @@ class EventReaderTest(unittest.TestCase):
             self.assertIn("[FinishWriteCache][ws_1][success]", history[1])
             self.assertIn("[CacheReclaimSubmit][delay:100us]", history[2])
 
+    def test_missing_zstd_decoder_raises_clear_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zst_path = Path(tmpdir) / "event_publisher.pb.zst"
+            # Write Zstd magic header so iter_events routes into _iter_pb_zst_events.
+            zst_path.write_bytes(b"\x28\xb5\x2f\xfd\x00\x00")
+            with mock.patch.dict(sys.modules, {"zstandard": None}):
+                with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("zstd")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        list(iter_events(str(zst_path)))
+            self.assertIn("zstandard", str(ctx.exception))
+            self.assertIn("zstd", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

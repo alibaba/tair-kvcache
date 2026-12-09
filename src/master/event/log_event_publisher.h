@@ -36,7 +36,7 @@ private:
 
     std::string ResolveBinaryFilePath(const std::string &init_config, const std::string &alog_file_name) const;
     void WorkerThread();
-    void WriteEventToFile(const std::shared_ptr<BaseEvent> &event, ReusableEventRecordPool *record_pool);
+    bool WriteEventToFile(const std::shared_ptr<BaseEvent> &event, ReusableEventRecordPool *record_pool);
     // COMPAT(legacy-json-event-log): Remove FormatEvent() when retiring legacy JSON format.
     std::string FormatEvent(const std::shared_ptr<BaseEvent> &event) const;
 

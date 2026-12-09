@@ -243,11 +243,17 @@ def _iter_pb_zst_events(file_path: str) -> Iterator[Dict[str, Any]]:
                 yield from _decode_delimited_stream(reader, file_path, pb2)
         return
 
-    proc = subprocess.Popen(
-        ["zstd", "-dc", "--", file_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", file_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Cannot decompress {file_path}: neither Python 'zstandard' nor the 'zstd' CLI is available. "
+            "Install via 'pip install zstandard' or install the 'zstd' command-line tool."
+        ) from exc
     assert proc.stdout is not None
     try:
         yield from _decode_delimited_stream(proc.stdout, file_path, pb2)

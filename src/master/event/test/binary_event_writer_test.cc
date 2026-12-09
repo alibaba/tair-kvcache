@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <random>
 #include <string>
@@ -435,6 +436,65 @@ TEST_F(BinaryEventWriterTest, TestWriteFailureAutoReopenRecovery) {
     EXPECT_FALSE(truncated);
     ASSERT_EQ(active_records.size(), 1u);
     EXPECT_EQ(active_records[0].source(), "inst_recovered");
+}
+
+TEST_F(BinaryEventWriterTest, TestRotationFailureEntersRecoveryMode) {
+    namespace fs = std::filesystem;
+    const std::string sub_dir = test_dir_ + "/rot_recover_dir";
+    const std::string path = sub_dir + "/event_publisher.pb.zst";
+    RotatingBinaryEventWriter writer;
+    RotatingBinaryEventWriter::Options opts;
+    opts.file_path = path;
+    opts.max_file_size_bytes = 64;
+    opts.flush_threshold_bytes = 1;
+    opts.reopen_cooldown_ms = 20;
+    ASSERT_TRUE(writer.Init(opts));
+
+    // Write enough bytes to stay below rotation or trigger first write cleanly, then replace parent dir
+    // with a regular file so the next size-triggered rotation fails both rename and OpenActiveFile.
+    CacheGetEvent ev("inst_rot");
+    ev.SetAddtionalArgs("prefix_match", {1, 2, 3, 4, 5, 6, 7, 8}, {}, BlockMaskOffset(0), -1, {"tp0"});
+    proto::event::EventRecord rec;
+    ev.FillProto(&rec, false);
+
+    // Block directory before triggering rotation.
+    fs::remove_all(sub_dir);
+    {
+        std::ofstream blocker(sub_dir);
+        blocker << "block";
+    }
+
+    // Write flushes > 64 compressed bytes and triggers RotateActiveFile(), which must fail
+    // and enter delayed recovery mode rather than leaving stream_ permanently null.
+    bool saw_failure = false;
+    for (int i = 0; i < 16; ++i) {
+        if (!writer.Write(rec)) {
+            saw_failure = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(saw_failure);
+    EXPECT_TRUE(writer.needs_reopen_);
+    EXPECT_EQ(writer.stream_, nullptr);
+
+    // Remove the blocker and wait past cooldown; subsequent Write() must recover cleanly.
+    fs::remove(sub_dir);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    FinishWriteCacheEvent ev_ok("inst_after_rot_recover");
+    ev_ok.SetAddtionalArgs("s_recovered", BlockMaskOffset(5));
+    rec.Clear();
+    ev_ok.FillProto(&rec, false);
+    ASSERT_TRUE(writer.Write(rec));
+    EXPECT_FALSE(writer.needs_reopen_);
+    ASSERT_TRUE(writer.Close());
+
+    std::vector<proto::event::EventRecord> recovered;
+    bool truncated = false;
+    ASSERT_TRUE(RotatingBinaryEventWriter::ReadAllRecords(path, &recovered, &truncated));
+    EXPECT_FALSE(truncated);
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered[0].source(), "inst_after_rot_recover");
 }
 
 TEST_F(BinaryEventWriterTest, TestCompressionRatioAndThroughputSmoke) {

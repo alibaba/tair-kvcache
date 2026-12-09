@@ -25,7 +25,10 @@ py_library(
         "config_server/**/*.py",
         "*.py",
     ]) + [":event_record_pb2_gen"],
-    deps = ["@pip_cpu//requests"],
+    deps = [
+        "@pip_cpu//protobuf",
+        "@pip_cpu//requests",
+    ],
 )
 
 py_wheel(

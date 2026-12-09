@@ -228,7 +228,11 @@ bool LogEventPublisher::Stop() {
 void LogEventPublisher::WorkerThread() {
     ReusableEventRecordPool record_pool;
     const auto flush_interval = std::chrono::milliseconds(flush_interval_ms_);
+    constexpr auto kWriteFailureWarnInterval = std::chrono::seconds(5);
     auto last_flush_time = std::chrono::steady_clock::now();
+    auto last_failure_warn_time = std::chrono::steady_clock::time_point{};
+    uint64_t total_write_failures = 0;
+    uint64_t interval_write_failures = 0;
 
     while (true) {
         std::queue<std::shared_ptr<BaseEvent>> batch;
@@ -253,8 +257,30 @@ void LogEventPublisher::WorkerThread() {
         }
 
         while (!batch.empty()) {
-            WriteEventToFile(batch.front(), &record_pool);
+            const bool ok = WriteEventToFile(batch.front(), &record_pool);
             batch.pop();
+            if (!ok) {
+                ++total_write_failures;
+                ++interval_write_failures;
+                const auto now = std::chrono::steady_clock::now();
+                if (last_failure_warn_time == std::chrono::steady_clock::time_point{} ||
+                    now - last_failure_warn_time >= kWriteFailureWarnInterval) {
+                    KVCM_LOG_WARN("Failed to write %llu binary events to %s (total_failed=%llu)",
+                                  static_cast<unsigned long long>(interval_write_failures),
+                                  resolved_binary_file_path_.c_str(),
+                                  static_cast<unsigned long long>(total_write_failures));
+                    interval_write_failures = 0;
+                    last_failure_warn_time = now;
+                }
+            } else if (interval_write_failures > 0) {
+                KVCM_LOG_WARN("Recovered binary event writing to %s after %llu additional dropped events "
+                              "(total_failed=%llu)",
+                              resolved_binary_file_path_.c_str(),
+                              static_cast<unsigned long long>(interval_write_failures),
+                              static_cast<unsigned long long>(total_write_failures));
+                interval_write_failures = 0;
+                last_failure_warn_time = std::chrono::steady_clock::now();
+            }
         }
 
         if (use_binary_format_ && binary_writer_) {
@@ -266,30 +292,38 @@ void LogEventPublisher::WorkerThread() {
         }
     }
 
+    if (interval_write_failures > 0) {
+        KVCM_LOG_WARN("Dropped %llu binary events to %s before stop (total_failed=%llu)",
+                      static_cast<unsigned long long>(interval_write_failures),
+                      resolved_binary_file_path_.c_str(),
+                      static_cast<unsigned long long>(total_write_failures));
+    }
+
     if (use_binary_format_ && binary_writer_) {
         binary_writer_->Flush();
     }
 }
 
-void LogEventPublisher::WriteEventToFile(const std::shared_ptr<BaseEvent> &event,
+bool LogEventPublisher::WriteEventToFile(const std::shared_ptr<BaseEvent> &event,
                                          ReusableEventRecordPool *record_pool) {
     if (!event) {
-        return;
+        return true;
     }
 
     if (use_binary_format_) {
         if (!binary_writer_ || !record_pool) {
-            return;
+            return false;
         }
         auto *record = record_pool->Acquire(*event);
         event->FillProto(record, config_.include_event_id());
-        binary_writer_->Write(*record);
+        const bool ok = binary_writer_->Write(*record);
         ReusableEventRecordPool::ReleaseIfOversized(record);
-        return;
+        return ok;
     }
 
     // COMPAT(legacy-json-event-log): Legacy JSON write via alog.
     KVCM_PUBLISHER_LOG(FormatEvent(event));
+    return true;
 }
 
 // COMPAT(legacy-json-event-log): Remove FormatEvent() when retiring legacy JSON format.
