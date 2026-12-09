@@ -7083,3 +7083,386 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         EXPECT_TRUE(out[1].empty());
     }
 }
+
+TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
+    int per_loc_ordinary_calls = 0;
+    int per_loc_event_calls = 0;
+    std::vector<int64_t> pruned_keys;
+    std::vector<std::vector<std::string>> pruned_loc_ids;
+    auto searcher = std::make_shared<MetaSearcher>(
+        meta_indexer_,
+        [&](const CacheLocation &loc) {
+            if (IsEventReportStorageType(loc.type())) {
+                ++per_loc_event_calls;
+            } else {
+                ++per_loc_ordinary_calls;
+            }
+            return true;
+        },
+        [&](const std::vector<int64_t> &keys,
+            const std::vector<std::vector<std::string>> &loc_ids,
+            const std::vector<std::vector<std::string>> &,
+            bool) {
+            pruned_keys.insert(pruned_keys.end(), keys.begin(), keys.end());
+            pruned_loc_ids.insert(pruned_loc_ids.end(), loc_ids.begin(), loc_ids.end());
+        });
+
+    auto make_tair = [](const std::string &id) {
+        return std::make_shared<CacheLocation>(id,
+                                               CacheLocationStatus::CLS_SERVING,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               1,
+                                               std::vector<LocationSpec>{LocationSpec("tp0", "tair://storage/" + id)});
+    };
+    auto make_event = [](const std::string &id) {
+        return std::make_shared<CacheLocation>(
+            id,
+            CacheLocationStatus::CLS_SERVING,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+            1,
+            std::vector<LocationSpec>{LocationSpec("tp0", "event_report://10.0.0.1:8001/mem")});
+    };
+
+    // Keys 601, 602, 604 have Tair locations (603 is absent -> prefix gap); 601 also has an EventReport location.
+    CacheLocationMapVector maps(3);
+    maps[0].emplace("tair_601", make_tair("tair_601"));
+    maps[0].emplace("kvs#event_report_l2#mem#10.0.0.1:8001", make_event("kvs#event_report_l2#mem#10.0.0.1:8001"));
+    maps[1].emplace("tair_602", make_tair("tair_602"));
+    maps[2].emplace("tair_604", make_tair("tair_604"));
+    PropertyMapVector props;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {601, 602, 604}, maps, props).ec);
+
+    // 1. BatchGetBestLocation: 1 batch call for all 3 Tair locations; EventReport still uses per-loc callback.
+    {
+        int batch_calls = 0;
+        size_t batch_loc_count = 0;
+        per_loc_ordinary_calls = 0;
+        per_loc_event_calls = 0;
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        CacheLocationVector out;
+        auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+            ++batch_calls;
+            batch_loc_count += locs.size();
+            MetaSearcher::StorageLocationExistResult res;
+            for (const auto *loc : locs) {
+                if (loc->id() == "tair_602") {
+                    res.missing.insert(loc);
+                }
+            }
+            return res;
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->BatchGetBestLocation(
+                      request_context_.get(), {601, 602, 603, 604}, out, &policy_, {}, {}, batch_check));
+        EXPECT_EQ(1, batch_calls);
+        EXPECT_EQ(3u, batch_loc_count);
+        EXPECT_EQ(0, per_loc_ordinary_calls);
+        EXPECT_EQ(1, per_loc_event_calls);
+        ASSERT_EQ(4u, out.size());
+        EXPECT_FALSE(out[0]->location_specs().empty());
+        EXPECT_TRUE(out[1]->location_specs().empty()); // tair_602 marked missing
+        EXPECT_TRUE(out[2]->location_specs().empty()); // 603 EC_NOENT
+        EXPECT_FALSE(out[3]->location_specs().empty());
+        EXPECT_EQ((std::vector<int64_t>{602}), pruned_keys);
+    }
+
+    // 2. PrefixMatch (no prune): only checks prefix [601, 602] before gap 603; does NOT query 604.
+    {
+        int batch_calls = 0;
+        std::set<std::string> checked_ids;
+        per_loc_ordinary_calls = 0;
+        per_loc_event_calls = 0;
+        CacheLocationVector out;
+        auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+            ++batch_calls;
+            for (const auto *loc : locs) {
+                checked_ids.insert(loc->id());
+            }
+            return MetaSearcher::StorageLocationExistResult{};
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->PrefixMatch(
+                      request_context_.get(), {601, 602, 603, 604}, BlockMask{}, out, &policy_, {}, {}, batch_check));
+        EXPECT_EQ(1, batch_calls);
+        EXPECT_EQ((std::set<std::string>{"tair_601", "tair_602"}), checked_ids);
+        EXPECT_EQ(0, per_loc_ordinary_calls);
+        EXPECT_EQ(1, per_loc_event_calls);
+        EXPECT_EQ(2u, out.size());
+    }
+
+    // 3. PrefixMatch (with prune): prefix batch detects missing tair_601, tail batch checks 604, 0 per-loc ordinary
+    // calls.
+    {
+        int batch_calls = 0;
+        per_loc_ordinary_calls = 0;
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        CacheLocationVector out;
+        auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+            ++batch_calls;
+            MetaSearcher::StorageLocationExistResult res;
+            for (const auto *loc : locs) {
+                if (loc->id() == "tair_601" || loc->id() == "tair_604") {
+                    res.missing.insert(loc);
+                }
+            }
+            return res;
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->PrefixMatch(
+                      request_context_.get(), {601, 602, 603, 604}, BlockMask{}, out, &policy_, {}, {}, batch_check));
+        EXPECT_EQ(2, batch_calls); // 1 for prefix [601, 602] + 1 for tail [604]
+        EXPECT_EQ(0, per_loc_ordinary_calls);
+        EXPECT_EQ((std::vector<int64_t>{601, 604}), pruned_keys);
+    }
+
+    // 4. ReverseRollSlideWindowMatch (sw_size=2): skips isolated 604 and checks only [601, 602] once.
+    {
+        int batch_calls = 0;
+        std::set<std::string> checked_ids;
+        per_loc_ordinary_calls = 0;
+        CacheLocationVector out;
+        auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+            ++batch_calls;
+            for (const auto *loc : locs) {
+                checked_ids.insert(loc->id());
+            }
+            return MetaSearcher::StorageLocationExistResult{};
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->ReverseRollSlideWindowMatch(
+                      request_context_.get(), {601, 602, 603, 604}, 2, out, &policy_, {}, {}, batch_check));
+        EXPECT_EQ(1, batch_calls);
+        EXPECT_EQ((std::set<std::string>{"tair_601", "tair_602"}), checked_ids);
+        EXPECT_EQ(0, per_loc_ordinary_calls);
+        ASSERT_EQ(4u, out.size());
+        EXPECT_FALSE(out[0]->location_specs().empty());
+        EXPECT_FALSE(out[1]->location_specs().empty());
+        EXPECT_TRUE(out[2]->location_specs().empty());
+        EXPECT_TRUE(out[3]->location_specs().empty());
+    }
+
+    // 5. ReverseRollSlideWindowMatch tail-window hit only checks the tail window and avoids probing prefix keys.
+    {
+        CacheLocationMapVector tail_maps(1);
+        tail_maps[0].emplace("tair_605", make_tair("tair_605"));
+        PropertyMapVector tail_props;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {605}, tail_maps, tail_props).ec);
+
+        int batch_calls = 0;
+        std::set<std::string> checked_ids;
+        per_loc_ordinary_calls = 0;
+        CacheLocationVector out;
+        auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+            ++batch_calls;
+            for (const auto *loc : locs) {
+                checked_ids.insert(loc->id());
+            }
+            return MetaSearcher::StorageLocationExistResult{};
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->ReverseRollSlideWindowMatch(
+                      request_context_.get(), {601, 602, 604, 605}, 2, out, &policy_, {}, {}, batch_check));
+        EXPECT_EQ(1, batch_calls);
+        EXPECT_EQ((std::set<std::string>{"tair_604", "tair_605"}), checked_ids);
+        EXPECT_EQ(0, per_loc_ordinary_calls);
+        ASSERT_EQ(4u, out.size());
+        EXPECT_TRUE(out[0]->location_specs().empty());
+        EXPECT_TRUE(out[1]->location_specs().empty());
+        EXPECT_FALSE(out[2]->location_specs().empty());
+        EXPECT_FALSE(out[3]->location_specs().empty());
+    }
+
+    // 6. Writing-only key stops PrefixMatch pre-batching and is skipped by ReverseRollSW without calling Exist;
+    // when a candidate window fails Exist, ReverseRollSW shifts left and never re-checks overlapping keys.
+    {
+        auto writing_tair = std::make_shared<CacheLocation>(
+            "tair_606_writing",
+            CacheLocationStatus::CLS_WRITING,
+            DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+            1,
+            std::vector<LocationSpec>{LocationSpec("tp0", "tair://storage/tair_606_writing")});
+        CacheLocationMapVector extra_maps(1);
+        extra_maps[0].emplace("tair_606_writing", writing_tair);
+        PropertyMapVector extra_props;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {606}, extra_maps, extra_props).ec);
+
+        // PrefixMatch on {601, 606(WRITING), 602}: stops pre-batch at 606, does NOT probe 602.
+        {
+            int batch_calls = 0;
+            std::set<std::string> checked_ids;
+            CacheLocationVector out;
+            auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+                ++batch_calls;
+                for (const auto *loc : locs) {
+                    checked_ids.insert(loc->id());
+                }
+                return MetaSearcher::StorageLocationExistResult{};
+            };
+            ASSERT_EQ(EC_OK,
+                      searcher->PrefixMatch(
+                          request_context_.get(), {601, 606, 602}, BlockMask{}, out, &policy_, {}, {}, batch_check));
+            EXPECT_EQ(1, batch_calls);
+            EXPECT_EQ((std::set<std::string>{"tair_601"}), checked_ids);
+            EXPECT_EQ(1u, out.size());
+        }
+
+        // ReverseRollSW (sw_size=2) on {601, 602, 604, 605, 606(WRITING)}:
+        // - Skips [605, 606] purely in memory (0 Exist calls for 606).
+        // - Probes [604, 605] -> tair_605 missing -> shifts left to [602, 604] -> only probes tair_602 (not 604!).
+        {
+            int batch_calls = 0;
+            std::vector<std::string> checked_sequence;
+            pruned_keys.clear();
+            CacheLocationVector out;
+            auto batch_check = [&](const std::vector<const CacheLocation *> &locs) {
+                ++batch_calls;
+                MetaSearcher::StorageLocationExistResult res;
+                for (const auto *loc : locs) {
+                    checked_sequence.push_back(loc->id());
+                    if (loc->id() == "tair_605") {
+                        res.missing.insert(loc);
+                    }
+                }
+                return res;
+            };
+            ASSERT_EQ(EC_OK,
+                      searcher->ReverseRollSlideWindowMatch(
+                          request_context_.get(), {601, 602, 604, 605, 606}, 2, out, &policy_, {}, {}, batch_check));
+            EXPECT_EQ(2, batch_calls);
+            // 604 must be checked only once despite overlapping between [604, 605] and [602, 604].
+            EXPECT_EQ((std::vector<std::string>{"tair_604", "tair_605", "tair_602"}), checked_sequence);
+            EXPECT_EQ((std::vector<int64_t>{605}), pruned_keys);
+            ASSERT_EQ(5u, out.size());
+            EXPECT_TRUE(out[0]->location_specs().empty());
+            EXPECT_FALSE(out[1]->location_specs().empty());
+            EXPECT_FALSE(out[2]->location_specs().empty());
+            EXPECT_TRUE(out[3]->location_specs().empty());
+            EXPECT_TRUE(out[4]->location_specs().empty());
+        }
+    }
+}
+
+TEST_F(MetaSearcherTest, UnknownStorageExistenceSkipsHitAndPrune) {
+    std::vector<int64_t> pruned_keys;
+    std::vector<std::vector<std::string>> pruned_loc_ids;
+    auto searcher = std::make_shared<MetaSearcher>(
+        meta_indexer_,
+        [](const CacheLocation &) { return true; },
+        [&](const std::vector<int64_t> &keys,
+            const std::vector<std::vector<std::string>> &loc_ids,
+            const std::vector<std::vector<std::string>> &,
+            bool) {
+            pruned_keys.insert(pruned_keys.end(), keys.begin(), keys.end());
+            pruned_loc_ids.insert(pruned_loc_ids.end(), loc_ids.begin(), loc_ids.end());
+        });
+
+    auto make_loc = [](const std::string &id, DataStorageType type, const std::string &uri) {
+        return std::make_shared<CacheLocation>(
+            id, CacheLocationStatus::CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", uri)});
+    };
+
+    CacheLocationMapVector maps(3);
+    maps[0].emplace("tair_701", make_loc("tair_701", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "tair://s/701"));
+    maps[1].emplace("tair_702", make_loc("tair_702", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "tair://s/702"));
+    maps[1].emplace("hf3fs_702", make_loc("hf3fs_702", DataStorageType::DATA_STORAGE_TYPE_HF3FS, "hf3fs://f/702"));
+    maps[2].emplace("tair_703", make_loc("tair_703", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "tair://s/703"));
+    PropertyMapVector props;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {701, 702, 703}, maps, props).ec);
+
+    auto mark_all_tair_unknown = [](const std::vector<const CacheLocation *> &locs) {
+        MetaSearcher::StorageLocationExistResult res;
+        for (const auto *loc : locs) {
+            if (loc->type() == DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
+                res.unknown.insert(loc);
+            }
+        }
+        return res;
+    };
+
+    // 1. BatchGetBestLocation: unknown Tair replicas neither hit nor prune; key 702 falls back to hf3fs_702.
+    {
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        CacheLocationVector out;
+        ASSERT_EQ(EC_OK,
+                  searcher->BatchGetBestLocation(
+                      request_context_.get(), {701, 702, 703}, out, &policy_, {}, {}, mark_all_tair_unknown));
+        ASSERT_EQ(3u, out.size());
+        EXPECT_TRUE(out[0]->location_specs().empty());
+        ASSERT_FALSE(out[1]->location_specs().empty());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, out[1]->type());
+        EXPECT_TRUE(out[2]->location_specs().empty());
+        EXPECT_TRUE(pruned_keys.empty());
+    }
+
+    // 2. PrefixMatch (including tail prune triggered by a confirmed missing replica):
+    // key 702 has confirmed missing tair_702 (pruned) + present hf3fs_702 (hit); keys 701 & 703 are unknown (not
+    // pruned).
+    {
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        CacheLocationVector out;
+        auto check_fn = [](const std::vector<const CacheLocation *> &locs) {
+            MetaSearcher::StorageLocationExistResult res;
+            for (const auto *loc : locs) {
+                if (loc->id() == "tair_702") {
+                    res.missing.insert(loc);
+                } else if (loc->type() == DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
+                    res.unknown.insert(loc);
+                }
+            }
+            return res;
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->PrefixMatch(
+                      request_context_.get(), {702, 701, 703}, BlockMask{}, out, &policy_, {}, {}, check_fn));
+        ASSERT_EQ(1u, out.size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, out[0]->type());
+        EXPECT_EQ((std::vector<int64_t>{702}), pruned_keys);
+        EXPECT_EQ((std::vector<std::vector<std::string>>{{"tair_702"}}), pruned_loc_ids);
+    }
+
+    // 3. ReverseRollSlideWindowMatch: unknown Tair replicas prevent a false hit and never prune.
+    {
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        CacheLocationVector out;
+        ASSERT_EQ(EC_OK,
+                  searcher->ReverseRollSlideWindowMatch(
+                      request_context_.get(), {701, 702, 703}, 2, out, &policy_, {}, {}, mark_all_tair_unknown));
+        ASSERT_EQ(3u, out.size());
+        EXPECT_TRUE(out[0]->location_specs().empty());
+        EXPECT_TRUE(out[1]->location_specs().empty());
+        EXPECT_TRUE(out[2]->location_specs().empty());
+        EXPECT_TRUE(pruned_keys.empty());
+    }
+
+    // 4. BatchGetBestLocationByBackend: unknown Tair replicas neither hit nor prune; hf3fs_702 still hits.
+    {
+        pruned_keys.clear();
+        pruned_loc_ids.clear();
+        LocationsPerKey out;
+        std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+            {DataStorageType::DATA_STORAGE_TYPE_HF3FS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+        };
+        ASSERT_EQ(EC_OK,
+                  searcher->BatchGetBestLocationByBackend(request_context_.get(),
+                                                          {701, 702, 703},
+                                                          out,
+                                                          &policy_,
+                                                          selectors,
+                                                          {},
+                                                          BlockMask{},
+                                                          {},
+                                                          mark_all_tair_unknown));
+        ASSERT_EQ(3u, out.size());
+        EXPECT_TRUE(out[0].empty());
+        ASSERT_EQ(1u, out[1].size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, out[1][0]->type());
+        EXPECT_TRUE(out[2].empty());
+        EXPECT_TRUE(pruned_keys.empty());
+    }
+}
