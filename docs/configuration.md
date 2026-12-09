@@ -247,11 +247,19 @@ kvcm.metrics.enable_prometheus=true
 kvcm.metrics.prometheus_prefix=kvcm
 
 # Event publisher 配置。log 和 optimizer 默认开启；optimizer.enable=false 可禁用。
+# log 默认使用 protobuf_zstd 二进制流式压缩落盘（event_publisher.pb.zst），
+# 目录、单文件轮转上限（max_file_size）、保留个数（log_keep_count）、刷盘间隔（flush_interval）
+# 与刷盘阈值（flush_threshold）直接复用 logger 配置中 alog.appender.publisherAppender.* 的通用参数；
+# 如需临时回退旧的 alog 明文 JSON 模式（COMPAT(legacy-json-event-log)），可将 log.format 设为 "json"。
+# - format: "protobuf_zstd"（默认）或 "json"（兼容回退）
+# - file_path: 二进制文件路径，为空时自动与 alog.appender.publisherAppender.fileName 同目录并命名为 event_publisher.pb.zst
+# - zstd_level: Zstd 压缩等级 1..19（默认 1，极低 CPU 开销）
+# - include_event_id: 二进制格式是否写入 32B 随机 event_id（默认 false）
 # optimizer.enable=true 时仍需活跃订阅者才采集查询事件，会在现有
 # kvcm.service.rpc_port 上注册 OptimizerEventStreamService，不新增监听端口。
 # 每个 publisher 的 queue_size 是它自己的发布队列上限；max_subscribers 是并发订阅数上限，
 # subscriber_queue_size 是每个订阅者的独立缓冲上限；字段省略时使用下列默认值。
-kvcm.event.event_publishers_configs={"log":{"enable":true,"queue_size":10000},"optimizer":{"enable":true,"queue_size":100000,"max_subscribers":4,"subscriber_queue_size":10000}}
+kvcm.event.event_publishers_configs={"log":{"enable":true,"queue_size":10000,"format":"protobuf_zstd","file_path":"","zstd_level":1,"include_event_id":false},"optimizer":{"enable":true,"queue_size":100000,"max_subscribers":4,"subscriber_queue_size":10000}}
 ```
 
 ### Metrics 公共环境变量 tag

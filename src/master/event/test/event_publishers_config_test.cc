@@ -14,11 +14,28 @@ TEST_F(EventPublishersConfigTest, TestLogPublisherDefaultsAndOverrides) {
     EventPublishersConfig config;
     ASSERT_TRUE(config.FromJsonString(R"({})"));
     ASSERT_TRUE(config.enable_log_event_publisher());
-    EXPECT_EQ(10000u, config.log_event_publisher_config().queue_size());
+    const auto &defaults = config.log_event_publisher_config();
+    EXPECT_EQ(10000u, defaults.queue_size());
+    EXPECT_EQ("protobuf_zstd", defaults.format());
+    EXPECT_TRUE(defaults.file_path().empty());
+    EXPECT_EQ(1, defaults.zstd_level());
+    EXPECT_FALSE(defaults.include_event_id());
 
-    ASSERT_TRUE(config.FromJsonString(R"({"log":{"enable":false,"queue_size":123}})"));
+    ASSERT_TRUE(config.FromJsonString(
+        R"({"log":{"enable":false,"queue_size":123,"file_path":"/tmp/e.pb.zst","zstd_level":3,"include_event_id":true}})"));
     EXPECT_FALSE(config.enable_log_event_publisher());
-    EXPECT_EQ(123u, config.log_event_publisher_config().queue_size());
+    const auto &ov = config.log_event_publisher_config();
+    EXPECT_EQ(123u, ov.queue_size());
+    EXPECT_EQ("protobuf_zstd", ov.format());
+    EXPECT_EQ("/tmp/e.pb.zst", ov.file_path());
+    EXPECT_EQ(3, ov.zstd_level());
+    EXPECT_TRUE(ov.include_event_id());
+
+    EventPublishersConfig restored;
+    ASSERT_TRUE(restored.FromJsonString(config.ToJsonString()));
+    EXPECT_EQ("protobuf_zstd", restored.log_event_publisher_config().format());
+    EXPECT_EQ(3, restored.log_event_publisher_config().zstd_level());
+    EXPECT_TRUE(restored.log_event_publisher_config().include_event_id());
 }
 
 TEST_F(EventPublishersConfigTest, TestOptimizerPublisherDefaults) {
@@ -63,6 +80,9 @@ TEST_F(EventPublishersConfigTest, TestRejectsInvalidConfig) {
              std::string(R"({"log":[]})"),
              std::string(R"({"log":{"enable":"true"}})"),
              std::string(R"({"log":{"queue_size":0}})"),
+             std::string(R"({"log":{"format":"xml"}})"),
+             std::string(R"({"log":{"zstd_level":0}})"),
+             std::string(R"({"log":{"zstd_level":25}})"),
              std::string(R"({"optimizer":[]})"),
              std::string(R"({"optimizer":{"queue_size":0}})"),
              std::string(R"({"optimizer":{"max_subscribers":0}})"),
