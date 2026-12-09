@@ -1069,16 +1069,30 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
     ErrorCode ec = EC_ERROR;
     if (!keys.empty()) {
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
-        ec = GetCacheLocationByQueryType(
-            meta_searcher, request_context, instance_id, query_type, keys, block_mask, sw_size, cache_locations, requested_specs);
+        ec = GetCacheLocationByQueryType(meta_searcher,
+                                         request_context,
+                                         instance_id,
+                                         query_type,
+                                         keys,
+                                         block_mask,
+                                         sw_size,
+                                         cache_locations,
+                                         requested_specs);
     } else {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
         auto gen_keys = GenKeyVector(tokens, block_size);
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
         query_keys = gen_keys;
-        ec = GetCacheLocationByQueryType(
-            meta_searcher, request_context, instance_id, query_type, gen_keys, block_mask, sw_size, cache_locations, requested_specs);
+        ec = GetCacheLocationByQueryType(meta_searcher,
+                                         request_context,
+                                         instance_id,
+                                         query_type,
+                                         gen_keys,
+                                         block_mask,
+                                         sw_size,
+                                         cache_locations,
+                                         requested_specs);
     }
     return ec;
 }
@@ -1346,6 +1360,7 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                                       backend_selectors,
                                                       location_spec_names,
                                                       block_mask,
+                                                      GetRequestCheckLocDataExistFunc(instance_id),
                                                       GetFindMissingStorageLocationsFunc());
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
@@ -2290,7 +2305,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
         return EC_ERROR;
     }
 
-    const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
+    const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
@@ -2444,7 +2459,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     }
 
     auto *weight_policy = dynamic_cast<WeightSLPolicy *>(policy.get());
-    const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
+    const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
@@ -4970,14 +4985,17 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
     if (policy == nullptr) {
         return EC_ERROR;
     }
+    const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
-        ec = meta_searcher->BatchGetBestLocation(request_context, keys, cache_locations, policy.get(), requested_specs);
+        ec = meta_searcher->BatchGetBestLocation(
+            request_context, keys, cache_locations, policy.get(), requested_specs, check_loc_data_exist);
         break;
     }
     case QueryType::QT_PREFIX_MATCH: {
-        ec = meta_searcher->PrefixMatch(request_context, keys, block_mask, cache_locations, policy.get(), requested_specs);
+        ec = meta_searcher->PrefixMatch(
+            request_context, keys, block_mask, cache_locations, policy.get(), requested_specs, check_loc_data_exist);
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
@@ -4985,7 +5003,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
             request_context->error_tracer()->AddErrorMsg("QT_REVERSE_ROLL_SW_MATCH bad args");
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "bad keys size: %zu, %d", keys.size(), sw_size);
         }
-        ec = meta_searcher->ReverseRollSlideWindowMatch(request_context, keys, sw_size, cache_locations, policy.get(), requested_specs);
+        ec = meta_searcher->ReverseRollSlideWindowMatch(
+            request_context, keys, sw_size, cache_locations, policy.get(), requested_specs, check_loc_data_exist);
         break;
     }
     default:
@@ -5269,6 +5288,31 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
     return std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map));
 }
 
+namespace {
+bool CheckOrdinaryStorageLocationExist(DataStorageManager &storage_manager, const CacheLocation &loc) {
+    std::vector<std::string_view> storage_uris;
+    storage_uris.reserve(loc.location_specs().size());
+    std::string_view storage_name;
+    for (const LocationSpec &spec : loc.location_specs()) {
+        std::string_view host;
+        if (!StandardUri::ExtractHostName(spec.uri(), host)) {
+            continue;
+        }
+        if (storage_uris.empty()) {
+            storage_name = host;
+        }
+        storage_uris.push_back(spec.uri());
+    }
+    if (storage_uris.empty()) {
+        return true;
+    }
+
+    const std::vector<bool> result = storage_manager.MightExist(storage_name, storage_uris);
+    return result.size() == storage_uris.size() &&
+           std::all_of(result.cbegin(), result.cend(), [](bool value) { return value; });
+}
+} // namespace
+
 CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &instance_id) const {
     return [this, instance_id](const CacheLocation &loc) -> bool {
         if (!registry_manager_ || !registry_manager_->data_storage_manager()) {
@@ -5295,27 +5339,69 @@ CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &
             return IsEventReportLocationReadable(loc, strict_query_visibility, committed_version);
         }
 
-        std::vector<std::string_view> storage_uris;
-        storage_uris.reserve(loc.location_specs().size());
-        std::string_view storage_name;
-        for (const LocationSpec &spec : loc.location_specs()) {
-            std::string_view host;
-            if (!StandardUri::ExtractHostName(spec.uri(), host)) {
-                continue;
-            }
-            if (storage_uris.empty()) {
-                storage_name = host;
-            }
-            storage_uris.push_back(spec.uri());
-        }
-        if (storage_uris.empty()) {
+        return CheckOrdinaryStorageLocationExist(*registry_manager_->data_storage_manager(), loc);
+    };
+}
+
+CheckLocDataExistFunc CacheManager::GetRequestCheckLocDataExistFunc(const std::string &instance_id) const {
+    struct EventVisibilitySnapshot {
+        std::once_flag initialize_once;
+        std::shared_ptr<EventReportBackend> backend;
+        EventReportBackend::QueryVisibilitySnapshot reporters;
+    };
+    struct RequestEventVisibilityState {
+        std::shared_ptr<RegistryManager> registry_manager;
+        std::string instance_id;
+        // Indexed by ToIndex(DataStorageType) so each EventReport storage tier lazily
+        // captures its snapshot on first encounter without hardcoding enum values.
+        std::array<EventVisibilitySnapshot, static_cast<size_t>(DataStorageType::COUNT)> snapshots_by_type;
+    };
+    auto state = std::make_shared<RequestEventVisibilityState>();
+    state->registry_manager = registry_manager_;
+    state->instance_id = instance_id;
+
+    // Capture only a single shared_ptr to keep the closure small and avoid copying
+    // instance_id strings when CheckLocDataExistFunc is passed by value per key in write filters.
+    return [state = std::move(state)](const CacheLocation &loc) -> bool {
+        if (!state->registry_manager || !state->registry_manager->data_storage_manager()) {
             return true;
         }
 
-        const std::vector<bool> result =
-            registry_manager_->data_storage_manager()->MightExist(storage_name, storage_uris);
-        return result.size() == storage_uris.size() &&
-               std::all_of(result.cbegin(), result.cend(), [](bool value) { return value; });
+        if (IsEventReportStorageType(loc.type())) {
+            const size_t type_index = ToIndex(loc.type());
+            if (type_index >= state->snapshots_by_type.size()) {
+                return false;
+            }
+            auto &snapshot = state->snapshots_by_type[type_index];
+            // Lazily capture the visibility snapshot once per EventReport storage tier after
+            // metadata I/O, avoiding snapshots for tiers never encountered by this request.
+            std::call_once(snapshot.initialize_once, [&state, &snapshot, storage_type = loc.type()] {
+                auto backend_holder =
+                    LookupEventReportBackend(state->registry_manager, state->instance_id, storage_type, true);
+                auto event_backend = std::dynamic_pointer_cast<EventReportBackend>(std::move(backend_holder));
+                if (!event_backend || event_backend->GetStorageType() != storage_type) {
+                    return;
+                }
+                event_backend->GetQueryVisibilitySnapshot(state->instance_id, snapshot.reporters);
+                snapshot.backend = std::move(event_backend);
+            });
+            if (!snapshot.backend) {
+                return false;
+            }
+            std::string_view reporter_medium;
+            std::string_view reporter_host;
+            if (!snapshot.backend->ParseLocationIdView(loc.id(), reporter_medium, reporter_host)) {
+                return false;
+            }
+            const auto reporter_it = snapshot.reporters.find(reporter_host);
+            if (reporter_it == snapshot.reporters.end()) {
+                return false;
+            }
+            return IsEventReportLocationReadable(
+                loc, reporter_it->second.strict, reporter_it->second.committed_version);
+        }
+
+        return CheckOrdinaryStorageLocationExist(*state->registry_manager->data_storage_manager(), loc);
     };
 }
 

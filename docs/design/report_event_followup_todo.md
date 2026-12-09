@@ -34,6 +34,15 @@
 - 发布前记录实际执行的 commit SHA、命令、target、模式（内源/外源、debug/release、
   ASAN/UBSAN）和结果。
 
+### 4. 百级在线节点 × 极短查询下的 `GetQueryVisibilitySnapshot` 固定开销与心跳写锁边界
+
+- **现状**：`EventReportBackend::GetQueryVisibilitySnapshot` 在 `nodes_mutex_` 读锁下遍历当前
+  `instance_id` 的全部在线 reporter（数量 $N$），逐个加 `lifecycle_fence.state_mutex`、拷贝
+  `node->mediums`（`std::vector<std::string>`）并构建 `std::map`；稳态 `OnHeartbeat` 仍需获取
+  `nodes_mutex_` 的 `std::unique_lock`。
+- **边界**：对长上下文多副本查询（$K \times R \gg N$），请求级快照收益极大；但对百级在线节点下的极短高频查询（$K \times R \ll N$），单请求会承担固定 $O(N)$ 扫描与堆分配，且拉长 `nodes_mutex_` 读锁持有时间。
+- **后续方向**：若高 QPS 短查询压测暴露该边界，可在 `EventReportBackend` 引入不拷贝 `mediums` 的轻量快照重载，或采用 COW/RCU 周期发布不可变可见性快照以彻底消除读路径 `nodes_mutex_` 争用。
+
 ## 当前分支已解决的历史项
 
 - Snapshot candidate 绑定 reporter lifecycle generation，并通过

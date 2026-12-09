@@ -118,6 +118,54 @@ namespace remove_instance_retire_stub {
 ErrorCode Fail(void * /*obj*/) { return EC_ERROR; }
 } // namespace remove_instance_retire_stub
 
+namespace event_report_visibility_snapshot_stub {
+std::atomic<size_t> snapshot_calls{0};
+std::atomic<size_t> per_loc_state_calls{0};
+
+void Reset() {
+    snapshot_calls.store(0, std::memory_order_relaxed);
+    per_loc_state_calls.store(0, std::memory_order_relaxed);
+}
+
+void CountSnapshot(void *obj,
+                   const std::string &instance_id,
+                   EventReportBackend::QueryVisibilitySnapshot &out_snapshot) {
+    snapshot_calls.fetch_add(1, std::memory_order_relaxed);
+    out_snapshot.clear();
+    const auto *backend = static_cast<const EventReportBackend *>(obj);
+    if (!backend->AcceptingReports()) {
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(backend->nodes_mutex_);
+    const auto instance_it = backend->instance_nodes_.find(instance_id);
+    if (instance_it == backend->instance_nodes_.end()) {
+        return;
+    }
+    for (const auto &[host_ip_port, node] : instance_it->second) {
+        if (!node || !node->available.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        const auto &lifecycle_fence = *node->lifecycle_fence;
+        EventReportBackend::QueryVisibilityState state;
+        state.mediums = node->mediums;
+        {
+            std::lock_guard<std::mutex> state_lock(lifecycle_fence.state_mutex);
+            state.strict = lifecycle_fence.snapshot_state.strict_query_visibility;
+            state.committed_version = lifecycle_fence.snapshot_state.committed;
+        }
+        out_snapshot.emplace(host_ip_port, std::move(state));
+    }
+}
+
+bool CountPerLocState(void * /*obj*/,
+                      const ReporterSnapshotKey & /*reporter_key*/,
+                      bool & /*out_strict*/,
+                      std::string & /*out_committed*/) {
+    per_loc_state_calls.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+} // namespace event_report_visibility_snapshot_stub
+
 namespace remove_instance_trim_stub {
 ErrorCode Fail(void * /*obj*/,
                RequestContext * /*request_context*/,
@@ -11092,6 +11140,331 @@ TEST_F(HostCacheStateWithoutP2PTest, GetLocationsChecksTairOncePerStorage) {
     EXPECT_EQ(1u, locations[0].cache_locations_view().size());
     EXPECT_TRUE(locations[1].cache_locations_view().empty());
     EXPECT_EQ(1u, locations[2].cache_locations_view().size());
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, GetCacheLocationsByBackendUsesRequestScopedEventVisibilitySnapshot) {
+    Prepare(CacheManager::QueryType::QT_UNSPECIFIED, createLocationSpecInfos());
+    const std::string peer2 = "192.168.10.22:8080";
+    const std::string peer3 = "192.168.10.23:8080";
+    InitializeEventReporter(instance_id_, peer2, proto::meta::ST_EVENT_REPORT_L2);
+    InitializeEventReporter(instance_id_, peer3, proto::meta::ST_EVENT_REPORT_L2);
+
+    // Report BOTH L1P5 and L2 on the same keys to verify selecting only L2 skips L1P5 snapshotting.
+    for (int64_t key : {101, 102, 103}) {
+        ReportFrom(worker_, proto::meta::ST_EVENT_REPORT_L1P5, key, {"tp0"});
+        ReportFrom(peer_, proto::meta::ST_EVENT_REPORT_L2, key, {"tp0"});
+        ReportFrom(peer2, proto::meta::ST_EVENT_REPORT_L2, key, {"tp0"});
+        ReportFrom(peer3, proto::meta::ST_EVENT_REPORT_L2, key, {"tp0"});
+    }
+    AddTair(201, "tp0");
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_V6D_PREFIX},
+    };
+
+    {
+        Stub stub;
+        event_report_visibility_snapshot_stub::Reset();
+        stub.set(ADDR(EventReportBackend, GetQueryVisibilitySnapshot),
+                 event_report_visibility_snapshot_stub::CountSnapshot);
+        stub.set(ADDR(EventReportBackend, GetQueryVisibilityState),
+                 event_report_visibility_snapshot_stub::CountPerLocState);
+
+        // 3 keys x (1 L1P5 + 3 L2) locations; selecting L2 must take only 1 L2 snapshot (skipping L1P5)
+        // and never call per-location GetQueryVisibilityState.
+        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                                          instance_id_,
+                                                                          CacheManager::QueryType::QT_BATCH_GET,
+                                                                          {101, 102, 103},
+                                                                          {},
+                                                                          size_t{0},
+                                                                          0,
+                                                                          {},
+                                                                          selectors);
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(3u, locations.size());
+        for (const auto &entry : locations) {
+            ASSERT_EQ(1u, entry.cache_locations_view().size());
+            EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, entry.cache_locations_view()[0].type());
+        }
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+
+        // Lazy initialization: a request touching no EventReport locations takes zero snapshots.
+        event_report_visibility_snapshot_stub::Reset();
+        auto [tair_ec, tair_locations] =
+            cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                       instance_id_,
+                                                       CacheManager::QueryType::QT_BATCH_GET,
+                                                       {201},
+                                                       {},
+                                                       size_t{0},
+                                                       0,
+                                                       {},
+                                                       selectors);
+        ASSERT_EQ(EC_OK, tair_ec);
+        ASSERT_EQ(1u, tair_locations.size());
+        ASSERT_EQ(1u, tair_locations[0].cache_locations_view().size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, tair_locations[0].cache_locations_view()[0].type());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+
+        // Negative visibility checks: offline reporters and stale strict-snapshot versions must be filtered out.
+        auto l2_backend = std::dynamic_pointer_cast<EventReportBackend>(
+            registry_manager_->data_storage_manager_->GetDataStorageBackend("host_state_vineyard"));
+        ASSERT_NE(nullptr, l2_backend);
+        {
+            std::shared_lock<std::shared_mutex> lock(l2_backend->nodes_mutex_);
+            auto &nodes = l2_backend->instance_nodes_.at(instance_id_);
+            nodes.at(peer2)->available.store(false, std::memory_order_relaxed);
+            nodes.at(peer3)->available.store(false, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> state_lock(nodes.at(peer_)->lifecycle_fence->state_mutex);
+            nodes.at(peer_)->lifecycle_fence->snapshot_state.strict_query_visibility = true;
+            nodes.at(peer_)->lifecycle_fence->snapshot_state.committed = "a1b2c3d4";
+        }
+        event_report_visibility_snapshot_stub::Reset();
+        auto [stale_ec, stale_locations] =
+            cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                       instance_id_,
+                                                       CacheManager::QueryType::QT_BATCH_GET,
+                                                       {101, 102, 103},
+                                                       {},
+                                                       size_t{0},
+                                                       0,
+                                                       {},
+                                                       selectors);
+        ASSERT_EQ(EC_OK, stale_ec);
+        ASSERT_EQ(3u, stale_locations.size());
+        for (const auto &entry : stale_locations) {
+            EXPECT_TRUE(entry.cache_locations_view().empty());
+        }
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+
+        // Reporting key 101 under committed version "a1b2c3d4" makes only key 101 visible again.
+        // ReportEvent automatically stamps s_v=<committed> onto delta additions.
+        ReportFrom(peer_, proto::meta::ST_EVENT_REPORT_L2, 101, {"tp0"});
+        event_report_visibility_snapshot_stub::Reset();
+        auto [partial_ec, partial_locations] =
+            cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                       instance_id_,
+                                                       CacheManager::QueryType::QT_BATCH_GET,
+                                                       {101, 102, 103},
+                                                       {},
+                                                       size_t{0},
+                                                       0,
+                                                       {},
+                                                       selectors);
+        ASSERT_EQ(EC_OK, partial_ec);
+        ASSERT_EQ(3u, partial_locations.size());
+        ASSERT_EQ(1u, partial_locations[0].cache_locations_view().size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+                  partial_locations[0].cache_locations_view()[0].type());
+        EXPECT_TRUE(partial_locations[1].cache_locations_view().empty());
+        EXPECT_TRUE(partial_locations[2].cache_locations_view().empty());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+
+        // Restore peer visibility for the fallback check below.
+        {
+            std::shared_lock<std::shared_mutex> lock(l2_backend->nodes_mutex_);
+            auto &nodes = l2_backend->instance_nodes_.at(instance_id_);
+            nodes.at(peer2)->available.store(true, std::memory_order_relaxed);
+            nodes.at(peer3)->available.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> state_lock(nodes.at(peer_)->lifecycle_fence->state_mutex);
+            nodes.at(peer_)->lifecycle_fence->snapshot_state.strict_query_visibility = false;
+            nodes.at(peer_)->lifecycle_fence->snapshot_state.committed.clear();
+        }
+    }
+
+    auto disabled_backend = std::make_shared<EventReportBackend>(metrics_registry_);
+    StorageConfig disabled_cfg;
+    disabled_cfg.set_global_unique_name("disabled_vineyard");
+    disabled_cfg.set_type(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2);
+    disabled_cfg.set_storage_spec(std::make_shared<EventReportStorageSpec>());
+    ASSERT_EQ(EC_OK, disabled_backend->Open(disabled_cfg, "disabled_vineyard_test"));
+    disabled_backend->SetAvailable(false);
+    registry_manager_->data_storage_manager_->storage_map_["disabled_vineyard"] = disabled_backend;
+
+    // All candidates for L2 unavailable: tier is cached as unavailable for the request and all L2 locations
+    // fail closed without taking any visibility snapshot.
+    {
+        registry_manager_->instance_group_configs_["default"]->set_event_report_storage_candidates(
+            {"host_state_subscriber", "disabled_vineyard"});
+        Stub stub;
+        event_report_visibility_snapshot_stub::Reset();
+        stub.set(ADDR(EventReportBackend, GetQueryVisibilitySnapshot),
+                 event_report_visibility_snapshot_stub::CountSnapshot);
+        stub.set(ADDR(EventReportBackend, GetQueryVisibilityState),
+                 event_report_visibility_snapshot_stub::CountPerLocState);
+
+        auto [unavailable_ec, unavailable_locations] =
+            cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                       instance_id_,
+                                                       CacheManager::QueryType::QT_BATCH_GET,
+                                                       {101, 102, 103},
+                                                       {},
+                                                       size_t{0},
+                                                       0,
+                                                       {},
+                                                       selectors);
+        ASSERT_EQ(EC_OK, unavailable_ec);
+        ASSERT_EQ(3u, unavailable_locations.size());
+        for (const auto &entry : unavailable_locations) {
+            EXPECT_TRUE(entry.cache_locations_view().empty());
+        }
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+
+    // Fallback to the first available EventReport candidate when an earlier candidate is disabled.
+    registry_manager_->instance_group_configs_["default"]->set_event_report_storage_candidates(
+        {"host_state_subscriber", "disabled_vineyard", "host_state_vineyard"});
+
+    auto [fallback_ec, fallback_locations] =
+        cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                   instance_id_,
+                                                   CacheManager::QueryType::QT_BATCH_GET,
+                                                   {101, 102, 103},
+                                                   {},
+                                                   size_t{0},
+                                                   0,
+                                                   {},
+                                                   selectors);
+    ASSERT_EQ(EC_OK, fallback_ec);
+    ASSERT_EQ(3u, fallback_locations.size());
+    for (const auto &entry : fallback_locations) {
+        ASSERT_EQ(1u, entry.cache_locations_view().size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, entry.cache_locations_view()[0].type());
+    }
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, WriteFilterAndCacheLocationUseRequestScopedEventVisibilitySnapshot) {
+    Prepare(CacheManager::QueryType::QT_UNSPECIFIED, createLocationSpecInfos());
+    const std::string peer2 = "192.168.10.32:8080";
+    InitializeEventReporter(instance_id_, peer2, proto::meta::ST_EVENT_REPORT_L2);
+    for (int64_t key : {101, 102, 103}) {
+        ReportFrom(peer_, proto::meta::ST_EVENT_REPORT_L2, key, {"tp0"});
+        ReportFrom(peer2, proto::meta::ST_EVENT_REPORT_L2, key, {"tp0"});
+        AddTair(key, "tp0");
+    }
+    // Key 104 only has an offline L2 reporter so StartWriteCache must treat it as missing and schedule a write.
+    ReportFrom(peer2, proto::meta::ST_EVENT_REPORT_L2, 104, {"tp0"});
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+
+    Stub stub;
+    stub.set(ADDR(EventReportBackend, GetQueryVisibilitySnapshot),
+             event_report_visibility_snapshot_stub::CountSnapshot);
+    stub.set(ADDR(EventReportBackend, GetQueryVisibilityState),
+             event_report_visibility_snapshot_stub::CountPerLocState);
+
+    // 1. StartWriteCache (FilterWriteCache) — only L2 locations exist, so only 1 L2 snapshot is taken.
+    event_report_visibility_snapshot_stub::Reset();
+    {
+        auto [ec, swci] =
+            cache_manager_->StartWriteCache(request_context_.get(), instance_id_, {101, 102, 103}, {}, {}, 100000000);
+        ASSERT_EQ(EC_OK, ec);
+        EXPECT_TRUE(swci.locations().cache_locations_view().empty());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+
+    // 2. StartWriteCache with min_replica_count > 1 (FilterWriteCacheWithMinReplica)
+    event_report_visibility_snapshot_stub::Reset();
+    {
+        auto [ec, swci] = cache_manager_->StartWriteCache(
+            request_context_.get(), instance_id_, {101, 102, 103}, {}, {}, 100000000, 2);
+        ASSERT_EQ(EC_OK, ec);
+        EXPECT_TRUE(swci.locations().cache_locations_view().empty());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+
+    // 3. FilterWriteCache treats offline EventReport locations as missing via the request snapshot.
+    auto l2_backend = std::dynamic_pointer_cast<EventReportBackend>(
+        registry_manager_->data_storage_manager_->GetDataStorageBackend("host_state_vineyard"));
+    ASSERT_NE(nullptr, l2_backend);
+    {
+        std::shared_lock<std::shared_mutex> lock(l2_backend->nodes_mutex_);
+        l2_backend->instance_nodes_.at(instance_id_).at(peer2)->available.store(false, std::memory_order_relaxed);
+    }
+    event_report_visibility_snapshot_stub::Reset();
+    {
+        auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id_);
+        ASSERT_NE(nullptr, meta_searcher);
+        CacheManager::KeyVector new_keys;
+        std::vector<std::string_view> new_group_names;
+        BlockMask block_mask;
+        std::vector<std::string> tiered_targets;
+        ASSERT_EQ(EC_OK,
+                  cache_manager_->FilterWriteCache(request_context_.get(),
+                                                   instance_id_,
+                                                   meta_searcher.get(),
+                                                   {101, 104},
+                                                   new_keys,
+                                                   {},
+                                                   new_group_names,
+                                                   block_mask,
+                                                   0,
+                                                   tiered_targets));
+        EXPECT_EQ((CacheManager::KeyVector{104}), new_keys);
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(l2_backend->nodes_mutex_);
+        l2_backend->instance_nodes_.at(instance_id_).at(peer2)->available.store(true, std::memory_order_relaxed);
+    }
+
+    // 4. GetCacheLocation (QT_BATCH_GET, QT_PREFIX_MATCH, QT_REVERSE_ROLL_SW_MATCH) & GetCacheLocationLen
+    for (auto qt : {CacheManager::QueryType::QT_BATCH_GET,
+                    CacheManager::QueryType::QT_PREFIX_MATCH,
+                    CacheManager::QueryType::QT_REVERSE_ROLL_SW_MATCH}) {
+        event_report_visibility_snapshot_stub::Reset();
+        const int32_t sw_size = qt == CacheManager::QueryType::QT_REVERSE_ROLL_SW_MATCH ? 2 : 0;
+        auto [ec, locs] = cache_manager_->GetCacheLocation(
+            request_context_.get(), instance_id_, qt, {101, 102, 103}, {}, size_t{0}, sw_size, {});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(3u, locs.cache_locations_view().size());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+
+    event_report_visibility_snapshot_stub::Reset();
+    {
+        auto [ec, len] = cache_manager_->GetCacheLocationLen(
+            request_context_.get(), instance_id_, CacheManager::QueryType::QT_PREFIX_MATCH, {101, 102, 103}, {}, 0);
+        ASSERT_EQ(EC_OK, ec);
+        EXPECT_EQ(3, len);
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
+
+    // 5. Encountering BOTH L1P5 and L2 within the same request snapshots each tier independently once (2 total).
+    for (int64_t key : {101, 102, 103}) {
+        ReportFrom(worker_, proto::meta::ST_EVENT_REPORT_L1P5, key, {"tp0"});
+    }
+    event_report_visibility_snapshot_stub::Reset();
+    {
+        auto [ec, locs] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                           instance_id_,
+                                                           CacheManager::QueryType::QT_BATCH_GET,
+                                                           {101, 102, 103},
+                                                           {},
+                                                           size_t{0},
+                                                           0,
+                                                           {});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(3u, locs.cache_locations_view().size());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
+        EXPECT_EQ(2u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+    }
 }
 
 TEST_F(HostCacheStateWithoutP2PTest, SharedStorageDoesNotBecomeALocalHost) {
