@@ -5673,18 +5673,25 @@ CheckLocDataExistFunc CacheManager::GetCheckLocDataExistFunc(const std::string &
             return IsEventReportLocationReadable(loc, strict_query_visibility, committed_version);
         }
 
-        std::vector<DataStorageUri> storage_uris;
-        for (const auto &spec : loc.location_specs()) {
-            if (const DataStorageUri uri{spec.uri()}; uri.Valid()) {
-                storage_uris.emplace_back(uri);
+        std::vector<std::string_view> storage_uris;
+        storage_uris.reserve(loc.location_specs().size());
+        std::string_view storage_name;
+        for (const LocationSpec &spec : loc.location_specs()) {
+            std::string_view host;
+            if (!StandardUri::ExtractHostName(spec.uri(), host)) {
+                continue;
             }
+            if (storage_uris.empty()) {
+                storage_name = host;
+            }
+            storage_uris.push_back(spec.uri());
         }
         if (storage_uris.empty()) {
             return true;
         }
 
-        const std::string storage_unique_name = storage_uris.front().GetHostName();
-        const auto result = registry_manager_->data_storage_manager()->Exist(storage_unique_name, storage_uris, true);
+        const std::vector<bool> result =
+            registry_manager_->data_storage_manager()->MightExist(storage_name, storage_uris);
         return result.size() == storage_uris.size() &&
                std::all_of(result.cbegin(), result.cend(), [](bool value) { return value; });
     };

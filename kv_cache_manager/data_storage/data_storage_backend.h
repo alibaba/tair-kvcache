@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -190,11 +191,11 @@ public:
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
     virtual std::vector<bool> Exist(const std::vector<DataStorageUri> &storage_uris) = 0;
-    virtual std::vector<bool> MightExist(const std::vector<DataStorageUri> &storage_uris) {
-        // a low-latency version of Exist()
-        // implementation is required to return ASAP;
-        // or it should rather return false-positive result, e.g.,
-        // all true if low-latency can not be guaranteed
+    // A low-latency version of Exist(). Implementations must return ASAP, or conservatively
+    // return false-positive results (e.g., all true) when low latency cannot be guaranteed.
+    // Views in storage_uris are only valid for the duration of this synchronous call and must
+    // not be retained after returning or captured by asynchronous callbacks.
+    virtual std::vector<bool> MightExist(const std::vector<std::string_view> &storage_uris) {
         return std::vector<bool>(storage_uris.size(), true);
     }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
