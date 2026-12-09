@@ -67,10 +67,6 @@ const std::vector<double> &ServerConfig::GetDefaultRevisitIntervalBuckets() {
 
 // clang-format off
 std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSettingsMap = {
-    {"kvcm.service.worker_type", [](const std::string &value, ServerConfig *config) {
-         config->worker_type_ = value;
-         return value == "kvcm" || config->worker_ports_.count(value);
-     }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
          config->registry_storage_uri_ = value;
@@ -166,13 +162,11 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.service.rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_rpc_port_ = std::stoi(value);
-         config->service_rpc_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.http_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_http_port_ = std::stoi(value);
-         config->service_http_port_configured_ = true;
          return true;
      }},
     {"kvcm.service.admin_rpc_port",
@@ -428,12 +422,6 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         fprintf(stderr, "Parse config from environ failed\n");
         return false;
     }
-    if (const auto ports = worker_ports_.find(worker_type_); ports != worker_ports_.end()) {
-        if (!service_rpc_port_configured_)
-            service_rpc_port_ = ports->second.first;
-        if (!service_http_port_configured_)
-            service_http_port_ = ports->second.second;
-    }
     return ResolveMetricsEnvTags();
 }
 
@@ -486,9 +474,8 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 }
 
 void ServerConfig::UpdateDefaultConfig() {
-    worker_type_ = "kvcm";
-    service_rpc_port_configured_ = false;
-    service_http_port_configured_ = false;
+    service_rpc_port_ = default_service_ports_.first;
+    service_http_port_ = default_service_ports_.second;
     for (auto &entry : worker_settings_)
         entry.second.clear();
     advertised_host_.clear();

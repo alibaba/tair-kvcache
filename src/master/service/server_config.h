@@ -18,12 +18,10 @@ private:
     using EnvironMap = std::unordered_map<std::string, std::string>;
 
 public:
+    ServerConfig() = default;
+    ServerConfig(int rpc_port, int http_port) : default_service_ports_(rpc_port, http_port) {}
     bool Parse(const std::string &config_file, const EnvironMap &environ);
     bool Check();
-    const std::string &WorkerType() const { return worker_type_; }
-    void AddWorkerType(const std::string &type, int rpc_port, int http_port) {
-        worker_ports_.emplace(type, std::make_pair(rpc_port, http_port));
-    }
     void AddWorkerSetting(const std::string &key) { worker_settings_.emplace(key, ""); }
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
 
@@ -122,8 +120,7 @@ private:
 
 private:
     std::string registry_storage_uri_;
-    std::string worker_type_ = "kvcm";
-    std::unordered_map<std::string, std::pair<int, int>> worker_ports_;
+    std::pair<int, int> default_service_ports_{0, 0};
     EnvironMap worker_settings_;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
@@ -139,8 +136,6 @@ private:
     std::string service_worker_shutdown_mode_ = "discard_pending";
     int32_t service_rpc_port_ = 0;
     int32_t service_http_port_ = 0;
-    bool service_rpc_port_configured_ = false;
-    bool service_http_port_configured_ = false;
     int32_t service_admin_rpc_port_ = 0;
     int32_t service_admin_http_port_ = 0;
     bool enable_debug_service_ = false;

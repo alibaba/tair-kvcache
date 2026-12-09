@@ -90,16 +90,28 @@ cc_library(
 )
 
 cc_library(
-    name = "service",
+    name = "worker_runner",
     srcs = ["command_line.cc"],
+    deps = [
+        ":command_line_api",
+        ":server_config",
+        ":worker_api",
+        "//src/master/common:build_version",
+        "//src/master/common:crash_handler",
+        "//src/master/common:logger",
+    ],
+)
+
+cc_library(
+    name = "service",
+    srcs = ["master_command_line.cc"],
     deps = [
         ":command_line_api",
         ":process_extension",
         ":process_extension_impl",
         ":server",
         ":worker_factory_impl",
-        "//src/master/common:build_version",
-        "//src/master/common:crash_handler",
+        ":worker_runner",
     ],
 )
 
