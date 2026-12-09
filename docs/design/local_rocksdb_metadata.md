@@ -62,7 +62,7 @@ L#location-id -> RedisLocationCodec-encoded location value
 BP#property  -> original property value
 ```
 
-`Put` replaces the field map, `Upsert` merges supplied fields, `DeleteLocations` erases selected location fields, and `Delete` removes the Key. The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; it treats values as opaque bytes. Empty location-ID lists are no-ops, including for Keys containing only properties.
+`Put` replaces the field map, `Upsert` merges supplied fields, `DeleteLocations` erases selected location fields, and `Delete` removes the Key. The fixed merge operator is `kv_cache_manager.FieldMapMerge.v1`; it treats values as opaque bytes.
 
 Single-queue databases retain `kvcm-fieldmap-v1`. Opening one with multiple queues upgrades it atomically to v2 with per-queue progress markers. Updated binaries can change the queue count, including returning to one queue, but the database remains v2. Older v1-only binaries cannot open that format. Key records are not repartitioned or reconstructed from progress markers.
 

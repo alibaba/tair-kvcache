@@ -919,13 +919,6 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
     }
 
-    const bool has_noop =
-        std::any_of(location_ids.begin(), location_ids.end(), [](const auto &ids) { return ids.empty(); });
-    if (has_noop &&
-        std::all_of(location_ids.begin(), location_ids.end(), [](const auto &ids) { return ids.empty(); })) {
-        return std::vector<ErrorCode>(keys.size(), EC_OK);
-    }
-
     const WriteRoute route =
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
     // Partial-delete during Recover: fill cache from persistent first so
@@ -965,17 +958,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
     }
 
-    if (has_noop) {
-        auto changed_results = results;
-        for (size_t i = 0; i < changed_results.size(); ++i) {
-            if (location_ids[i].empty()) {
-                changed_results[i] = EC_NOENT;
-            }
-        }
-        out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, changed_results);
-    } else {
-        out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, results);
-    }
+    out_reclaimed_count = MaybeReclaimEmptyKeys(request_context, keys, results);
     return route.local_primary || !route.secondary ? std::move(primary_results) : std::move(secondary_results);
 }
 

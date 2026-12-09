@@ -3107,38 +3107,6 @@ TEST_F(MetaStorageBackendManagerTest, TestDeleteEmptyLocationIdsIsNoOp) {
     ASSERT_EQ(EC_OK, mgr.Close());
 }
 
-TEST_F(MetaStorageBackendManagerTest, TestNoopLocationDeletesPreservePropertyOnlyKeys) {
-    const std::string path = GetPrivateTestRuntimeDataPath() + "mgr_del_noop_property";
-    std::filesystem::remove(path);
-    MetaStorageBackendManager mgr;
-    ASSERT_EQ(EC_OK, mgr.Init("inst_del_noop_property", MakeDualConfig(path)));
-    ASSERT_EQ(EC_OK, mgr.Open());
-    WaitRunning(mgr);
-
-    auto property_only = MakeBatch({41});
-    property_only.batch_locations[0].clear();
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.Put(nullptr, property_only));
-    int32_t reclaimed = -1;
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), mgr.Delete(nullptr, {41, 999}, {{}, {}}, reclaimed));
-    EXPECT_EQ(0, reclaimed);
-
-    auto active = MakeBatch({42});
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.Put(nullptr, active));
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
-              mgr.Delete(nullptr, {41, 42, 999}, {{}, {"loc_42"}, {}}, reclaimed));
-    EXPECT_EQ(1, reclaimed);
-    std::vector<bool> exists;
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.Exists(nullptr, {41, 42, 999}, exists));
-    EXPECT_EQ((std::vector<bool>{true, false, false}), exists);
-    PropertyMapVector properties;
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.GetProperties(nullptr, {41}, {"p0"}, properties));
-    EXPECT_EQ("p0_41", properties[0].at("p0"));
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
-              mgr.persistent_backend_->GetProperties(nullptr, {41}, {"p0"}, properties));
-    EXPECT_EQ("p0_41", properties[0].at("p0"));
-    ASSERT_EQ(EC_OK, mgr.Close());
-}
-
 // --- MaybeReclaimEmptyKeys after deleting last location ----------------------
 
 TEST_F(MetaStorageBackendManagerTest, TestMaybeReclaimEmptyKeysAfterLastLocationDeleted) {
