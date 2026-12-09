@@ -6,6 +6,10 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -13,10 +17,10 @@
 
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
-#include "src/master/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
+#include "src/master/common/lock_free_thread_pool.h"
 #include "src/master/common/unittest.h"
 #include "src/master/data_storage/data_storage_uri.h"
 
@@ -226,7 +230,103 @@ TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationRejectsInvalidValues) 
     registration.size = init_params_.regist_span->size;
     registration.fd = fileno(file);
     EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+    ASSERT_EQ(ftruncate(fileno(file), static_cast<off_t>(init_params_.regist_span->size - 1)), 0);
+    EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
     ASSERT_EQ(fclose(file), 0);
+}
+
+TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsAnonInodeAndCharDeviceFds) {
+    SdkWrapper sdk_wrapper;
+
+#ifdef __linux__
+    {
+        const int anon_fd = eventfd(0, EFD_CLOEXEC);
+        ASSERT_GE(anon_fd, 0);
+        struct stat anon_stat {};
+        ASSERT_EQ(fstat(anon_fd, &anon_stat), 0);
+        ASSERT_EQ(anon_stat.st_mode & S_IFMT, static_cast<mode_t>(0));
+        ASSERT_EQ(anon_stat.st_size, 0);
+
+        SharedMemoryRegistration registration{init_params_.regist_span->base, init_params_.regist_span->size, anon_fd};
+        SharedMemoryRegistration prepared_registration;
+        ASSERT_EQ(ER_OK, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+        EXPECT_NE(prepared_registration.fd, anon_fd);
+        EXPECT_EQ(prepared_registration.base, registration.base);
+        EXPECT_EQ(prepared_registration.size, registration.size);
+        const int fd_flags = fcntl(prepared_registration.fd, F_GETFD);
+        ASSERT_GE(fd_flags, 0);
+        EXPECT_NE(fd_flags & FD_CLOEXEC, 0);
+
+        ASSERT_EQ(close(anon_fd), 0);
+        struct stat dup_stat {};
+        EXPECT_EQ(fstat(prepared_registration.fd, &dup_stat), 0);
+    }
+#endif
+
+    {
+        const int chr_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(chr_fd, 0);
+        struct stat chr_stat {};
+        ASSERT_EQ(fstat(chr_fd, &chr_stat), 0);
+        ASSERT_TRUE(S_ISCHR(chr_stat.st_mode));
+        ASSERT_EQ(chr_stat.st_size, 0);
+
+        SharedMemoryRegistration registration{init_params_.regist_span->base, init_params_.regist_span->size, chr_fd};
+        SharedMemoryRegistration prepared_registration;
+        ASSERT_EQ(ER_OK, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+        EXPECT_NE(prepared_registration.fd, chr_fd);
+        EXPECT_EQ(prepared_registration.base, registration.base);
+        EXPECT_EQ(prepared_registration.size, registration.size);
+        const int fd_flags = fcntl(prepared_registration.fd, F_GETFD);
+        ASSERT_GE(fd_flags, 0);
+        EXPECT_NE(fd_flags & FD_CLOEXEC, 0);
+
+        ASSERT_EQ(close(chr_fd), 0);
+        struct stat dup_stat {};
+        EXPECT_EQ(fstat(prepared_registration.fd, &dup_stat), 0);
+    }
+}
+
+TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationRejectsUnsupportedFdTypes) {
+    SdkWrapper sdk_wrapper;
+    SharedMemoryRegistration prepared_registration;
+
+    {
+        int pipe_fds[2] = {-1, -1};
+        ASSERT_EQ(pipe(pipe_fds), 0);
+        SharedMemoryRegistration registration{
+            init_params_.regist_span->base, init_params_.regist_span->size, pipe_fds[0]};
+        EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+        ASSERT_EQ(close(pipe_fds[0]), 0);
+        ASSERT_EQ(close(pipe_fds[1]), 0);
+    }
+
+    {
+        const int dir_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ASSERT_GE(dir_fd, 0);
+        SharedMemoryRegistration registration{init_params_.regist_span->base, init_params_.regist_span->size, dir_fd};
+        EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+        ASSERT_EQ(close(dir_fd), 0);
+    }
+
+    {
+        const int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        ASSERT_GE(sock_fd, 0);
+        SharedMemoryRegistration registration{init_params_.regist_span->base, init_params_.regist_span->size, sock_fd};
+        EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+        ASSERT_EQ(close(sock_fd), 0);
+    }
+
+    {
+        int pipe_fds[2] = {-1, -1};
+        ASSERT_EQ(pipe(pipe_fds), 0);
+        const int closed_fd = pipe_fds[0];
+        ASSERT_EQ(close(pipe_fds[0]), 0);
+        ASSERT_EQ(close(pipe_fds[1]), 0);
+        SharedMemoryRegistration registration{
+            init_params_.regist_span->base, init_params_.regist_span->size, closed_fd};
+        EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
+    }
 }
 
 TEST_F(SdkWrapperTest, TestUpdateTairMempoolSdkConfigWithSharedMemory) {

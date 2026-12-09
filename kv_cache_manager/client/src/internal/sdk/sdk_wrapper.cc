@@ -561,10 +561,28 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
         return ER_INVALID_PARAMS;
     }
 
-    struct stat file_stat{};
-    if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0 ||
-        static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
-        KVCM_LOG_WARN("shared memory fd is invalid or smaller than the registered range");
+    struct stat file_stat {};
+    if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0) {
+        KVCM_LOG_WARN("stat shared memory fd failed");
+        return ER_INVALID_PARAMS;
+    }
+
+    const mode_t file_type = file_stat.st_mode & S_IFMT;
+    if (S_ISREG(file_stat.st_mode)) {
+        if (static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
+            KVCM_LOG_WARN("shared memory fd is smaller than the registered range");
+            return ER_INVALID_PARAMS;
+        }
+    } else if (file_type == 0 || S_ISCHR(file_stat.st_mode)) {
+        // Anonymous-inode FDs (S_IFMT == 0, e.g. kernel driver buffer FDs) and character
+        // devices typically report st_size == 0 while validating the mapped length in mmap().
+        // Still enforce st_size when a positive size is reported.
+        if (file_stat.st_size > 0 && static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
+            KVCM_LOG_WARN("shared memory fd is smaller than the registered range");
+            return ER_INVALID_PARAMS;
+        }
+    } else {
+        KVCM_LOG_WARN("shared memory fd has unsupported file type: 0%o", static_cast<unsigned int>(file_type));
         return ER_INVALID_PARAMS;
     }
 
