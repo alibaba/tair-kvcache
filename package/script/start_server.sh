@@ -103,6 +103,7 @@ function use_home_admin_logger_config_if_writable() {
         "$KVCM_LOG_TARGET_DIR/access.log"
         "$KVCM_LOG_TARGET_DIR/metrics.log"
         "$KVCM_LOG_TARGET_DIR/event_publisher.log"
+        "$KVCM_LOG_TARGET_DIR/event_publisher.pb.zst"
     )
 
     if [ ! -r "$HOME_ADMIN_LOGGER_CONFIG" ]; then

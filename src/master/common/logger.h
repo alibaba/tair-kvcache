@@ -67,6 +67,7 @@
 
 #define KVCM_METRICS_LOG(msg) kv_cache_manager::LoggerBroker::MetricsLog(kv_cache_manager::Logger::LEVEL_INFO, msg)
 
+// COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".
 #define KVCM_PUBLISHER_LOG(msg) kv_cache_manager::LoggerBroker::PublisherLog(kv_cache_manager::Logger::LEVEL_INFO, msg)
 
 namespace kv_cache_manager {
@@ -97,6 +98,14 @@ private:
 
 class LoggerBroker {
 public:
+    struct PublisherLogSettings {
+        std::string file_name = "logs/event_publisher.log";
+        uint64_t max_file_size_mb = 256;
+        size_t log_keep_count = 20;
+        uint64_t flush_interval_ms = 100;
+        uint64_t flush_threshold_bytes = 10240ULL * 1024ULL;
+    };
+
     LoggerBroker() = delete;
     static bool InitLogger(const std::string &log_config_file, bool is_set_from_env = true);
     static bool InitLoggerForClient();
@@ -107,7 +116,9 @@ public:
         __attribute__((format(printf, 5, 6)));
     static void AccessLog(int level, const std::string &msg);
     static void MetricsLog(int level, const std::string &msg);
+    // COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".
     static void PublisherLog(int level, const std::string &msg);
+    static PublisherLogSettings GetPublisherLogSettings();
     inline static bool IsLevelEnable(uint32_t level) { return (level <= base_log_level_) ? true : false; }
     static void InitLogLevelFromEnv();
 
@@ -117,7 +128,9 @@ private:
     static std::unique_ptr<Logger> logger_;
     static std::unique_ptr<Logger> access_logger_;
     static std::unique_ptr<Logger> metrics_logger_;
+    // COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".
     static std::unique_ptr<Logger> publisher_logger_;
+    static PublisherLogSettings publisher_log_settings_;
 };
 
 } // namespace kv_cache_manager
