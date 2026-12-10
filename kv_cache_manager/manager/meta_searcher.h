@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "kv_cache_manager/common/error_code.h"
@@ -69,10 +70,19 @@ public:
         // duplicating the stored CacheLocation or its physical Vineyard URI.
         const std::vector<std::string> *logical_hosts = nullptr;
     };
-    using CheckHostCacheLocationFunc =
+    using CheckEventReportLocationFunc =
         std::function<bool(const CacheLocationReadView &location, HostCacheLocationInfo &out_info)>;
     using ListHostCacheCandidateHostsFunc =
         std::function<std::vector<std::string>(const std::vector<std::string> &medium_filter)>;
+    using MissingStorageLocations = std::unordered_set<const CacheLocation *>;
+    // The caller supplies ordinary storage candidates. Returned pointers identify missing candidates.
+    using FindMissingStorageLocationsFunc =
+        std::function<MissingStorageLocations(const std::vector<const CacheLocation *> &locations)>;
+    struct HostCacheQueryCallbacks {
+        CheckEventReportLocationFunc check_event_report_location;
+        ListHostCacheCandidateHostsFunc list_candidate_hosts;
+        FindMissingStorageLocationsFunc find_missing_storage_locations;
+    };
 
     explicit MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_manager);
     MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_indexer,
@@ -97,7 +107,19 @@ public:
                                             SelectLocationPolicy *policy,
                                             const std::vector<BackendSelector> &selectors,
                                             const std::vector<std::string> &requested_spec_names = {},
-                                            const BlockMask &input_mask = BlockMask{}) const;
+                                            const BlockMask &input_mask = BlockMask{}) const {
+        return BatchGetBestLocationByBackend(
+            request_context, keys, out_locations, policy, selectors, requested_spec_names, input_mask, {});
+    }
+    ErrorCode
+    BatchGetBestLocationByBackend(RequestContext *request_context,
+                                  const KeyVector &keys,
+                                  LocationsPerKey &out_locations,
+                                  SelectLocationPolicy *policy,
+                                  const std::vector<BackendSelector> &selectors,
+                                  const std::vector<std::string> &requested_spec_names,
+                                  const BlockMask &input_mask,
+                                  const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,
@@ -107,23 +129,47 @@ public:
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
                                 const std::vector<std::string> &medium_filter,
+                                std::vector<HostCacheMatch> &out_matches) const {
+        return PrefixMatchByHost(request_context, keys, use_eagle_pop, medium_filter, out_matches, nullptr);
+    }
+    ErrorCode PrefixMatchByHost(RequestContext *request_context,
+                                const KeyVector &keys,
+                                bool use_eagle_pop,
+                                const std::vector<std::string> &medium_filter,
                                 std::vector<HostCacheMatch> &out_matches,
-                                const CheckHostCacheLocationFunc *request_check_location = nullptr,
+                                const HostCacheQueryCallbacks *callbacks,
                                 size_t top_k_host_count = 0,
                                 const std::vector<DataStorageType> &backend_types = {},
-                                SelectLocationPolicy *policy = nullptr,
-                                const ListHostCacheCandidateHostsFunc *list_candidate_hosts = nullptr) const;
+                                SelectLocationPolicy *policy = nullptr) const;
+    ErrorCode PrefixMatchWithMambaByHost(RequestContext *request_context,
+                                         const KeyVector &keys,
+                                         bool use_eagle_pop,
+                                         const std::vector<std::string> &medium_filter,
+                                         const std::vector<LocationSpecGroup> &location_spec_groups,
+                                         std::vector<HostCacheMatch> &out_matches) const {
+        return PrefixMatchWithMambaByHost(
+            request_context, keys, use_eagle_pop, medium_filter, location_spec_groups, out_matches, nullptr);
+    }
     ErrorCode PrefixMatchWithMambaByHost(RequestContext *request_context,
                                          const KeyVector &keys,
                                          bool use_eagle_pop,
                                          const std::vector<std::string> &medium_filter,
                                          const std::vector<LocationSpecGroup> &location_spec_groups,
                                          std::vector<HostCacheMatch> &out_matches,
-                                         const CheckHostCacheLocationFunc *request_check_location = nullptr,
+                                         const HostCacheQueryCallbacks *callbacks,
                                          size_t top_k_host_count = 0,
                                          const std::vector<DataStorageType> &backend_types = {},
-                                         SelectLocationPolicy *policy = nullptr,
-                                         const ListHostCacheCandidateHostsFunc *list_candidate_hosts = nullptr) const;
+                                         SelectLocationPolicy *policy = nullptr) const;
+    ErrorCode PrefixMatchWithSwaByHost(RequestContext *request_context,
+                                       const KeyVector &keys,
+                                       size_t window_blocks,
+                                       bool use_eagle_pop,
+                                       const std::vector<std::string> &medium_filter,
+                                       const std::vector<LocationSpecGroup> &location_spec_groups,
+                                       std::vector<HostCacheMatch> &out_matches) const {
+        return PrefixMatchWithSwaByHost(
+            request_context, keys, window_blocks, use_eagle_pop, medium_filter, location_spec_groups, out_matches, nullptr);
+    }
     ErrorCode PrefixMatchWithSwaByHost(RequestContext *request_context,
                                        const KeyVector &keys,
                                        size_t window_blocks,
@@ -131,11 +177,10 @@ public:
                                        const std::vector<std::string> &medium_filter,
                                        const std::vector<LocationSpecGroup> &location_spec_groups,
                                        std::vector<HostCacheMatch> &out_matches,
-                                       const CheckHostCacheLocationFunc *request_check_location = nullptr,
+                                       const HostCacheQueryCallbacks *callbacks,
                                        size_t top_k_host_count = 0,
                                        const std::vector<DataStorageType> &backend_types = {},
-                                       SelectLocationPolicy *policy = nullptr,
-                                       const ListHostCacheCandidateHostsFunc *list_candidate_hosts = nullptr) const;
+                                       SelectLocationPolicy *policy = nullptr) const;
     ErrorCode BatchGetLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const BlockMask &input_mask,
@@ -438,11 +483,10 @@ private:
                                           const std::vector<std::string> &medium_filter,
                                           const std::vector<LocationSpecGroup> &location_spec_groups,
                                           std::vector<HostCacheMatch> &out_matches,
-                                          const CheckHostCacheLocationFunc *request_check_location,
+                                          const HostCacheQueryCallbacks *callbacks,
                                           size_t top_k_host_count,
                                           const std::vector<DataStorageType> &backend_types,
                                           SelectLocationPolicy *policy,
-                                          const ListHostCacheCandidateHostsFunc *list_candidate_hosts,
                                           char state_category,
                                           size_t window_blocks) const;
     template <typename Task>

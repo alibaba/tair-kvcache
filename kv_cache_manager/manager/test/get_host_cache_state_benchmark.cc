@@ -92,8 +92,9 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
 
     MetaSearcher searcher(indexer, [](const CacheLocation &) { return true; }, {});
     size_t active_worker_count = 4;
-    const MetaSearcher::CheckHostCacheLocationFunc visibility_check = [](const CacheLocationReadView &candidate,
-                                                                         MetaSearcher::HostCacheLocationInfo &out) {
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.check_event_report_location = [](const CacheLocationReadView &candidate,
+                                               MetaSearcher::HostCacheLocationInfo &out) {
         out = {};
         std::string_view storage_type;
         std::string_view reporter_medium;
@@ -124,7 +125,7 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
             const auto begin = std::chrono::steady_clock::now();
             ASSERT_EQ(EC_OK,
                       searcher.PrefixMatchByHost(
-                          request_context.get(), query_keys, false, {"mem"}, matches, &visibility_check));
+                          request_context.get(), query_keys, false, {"mem"}, matches, &callbacks));
             const auto elapsed =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             const auto match = std::find_if(
