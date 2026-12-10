@@ -17,9 +17,6 @@ DEFAULT_SERVER_CONFIG=$CONFIG_PATH/default_server_config.conf
 DEFAULT_LOGGER_CONFIG=$CONFIG_PATH/default_logger_config.conf
 HOME_ADMIN_LOGGER_CONFIG=$CONFIG_PATH/home_admin_logger_config.conf
 KVCM_LOG_TARGET_DIR=/home/admin/logs/kvcm
-PROXY_SERVER_CONFIG=${KVCM_PROXY_CONFIG_FILE:-$CONFIG_PATH/default_proxy_config.conf}
-PROXY_LOGGER_CONFIG=$CONFIG_PATH/proxy_logger_config.conf
-PROXY_LOG_TARGET_DIR=/home/admin/logs/kvcm-proxy
 LOGGER_CONFIG=$DEFAULT_LOGGER_CONFIG
 BINARY=$BINARY_PATH/kv_cache_manager_bin
 BOOTSTRAP_RETRY_INTERVAL_SECONDS=5
@@ -27,9 +24,7 @@ BOOTSTRAP_MAX_RETRIES=2
 BOOTSTRAP_FOLLOWER_EXIT_CODE=2
 ADMIN_URL=""
 server_pid=""
-proxy_pid=""
 bootstrap_pid=""
-LAUNCH_WORKER_TYPE=""
 shutdown_requested=0
 shutdown_signal=""
 
@@ -154,13 +149,9 @@ function start_server() {
     exec "$BINARY" -c "$DEFAULT_SERVER_CONFIG" -l "$LOGGER_CONFIG" "$@"
 }
 
-function resolve_server_setting() {
-    local setting_key=$1
-    local default_value=$2
-    shift 2
+function resolve_admin_url() {
     local config_file=$DEFAULT_SERVER_CONFIG
-    local arg_setting=""
-    local has_arg_setting=0
+    local arg_port=""
     local arg_value
     local arg
     local key
@@ -188,9 +179,8 @@ function resolve_server_setting() {
             key=${arg_value%%=*}
             value=${arg_value#*=}
             # CommandArgs::ParseCmdLine keeps the first value for a repeated -e key.
-            if [ "$key" = "$setting_key" ] && [ "$has_arg_setting" -eq 0 ]; then
-                arg_setting=$value
-                has_arg_setting=1
+            if [ "$key" = "kvcm.service.admin_http_port" ] && [ -z "$arg_port" ]; then
+                arg_port=$value
             fi
         fi
     done
@@ -199,34 +189,26 @@ function resolve_server_setting() {
         echo "ERROR: cannot read KVCM config file: $config_file" >&2
         return 1
     fi
-    local setting
-    setting=$(awk -v selected_key="$setting_key" -v default_value="$default_value" '
+    local port
+    port=$(awk '
         { sub(/#.*/, ""); split($0, setting, "=");
           key = setting[1]; value = setting[2];
           gsub(/^[[:space:]]+|[[:space:]]+$/, "", key);
           gsub(/^[[:space:]]+|[[:space:]]+$/, "", value);
-          if (key == selected_key) { result = value; found = 1 } }
-        END { print found ? result : default_value }
+          if (key == "kvcm.service.admin_http_port") port = value }
+        END { print port }
     ' "$config_file")
-    if [ "$has_arg_setting" -eq 1 ]; then
-        setting=$arg_setting
+    if [ -n "$arg_port" ]; then
+        port=$arg_port
     fi
-    local env_setting
-    env_setting=$(printenv "$setting_key" 2>/dev/null || true)
-    if [ -z "$env_setting" ]; then
-        env_setting=$(printenv "${setting_key//./_}" 2>/dev/null || true)
+    local env_port
+    env_port=$(printenv 'kvcm.service.admin_http_port' 2>/dev/null || true)
+    if [ -z "$env_port" ]; then
+        env_port=${kvcm_service_admin_http_port:-}
     fi
-    if [ -n "$env_setting" ]; then
-        setting=$env_setting
+    if [ -n "$env_port" ]; then
+        port=$env_port
     fi
-    setting="${setting#"${setting%%[![:space:]]*}"}"
-    setting="${setting%"${setting##*[![:space:]]}"}"
-    printf '%s\n' "$setting"
-}
-
-function resolve_admin_url() {
-    local port
-    port=$(resolve_server_setting kvcm.service.admin_http_port 0 "$@") || return 1
     port=${port//[[:space:]]/}
     if [[ ! "$port" =~ ^[0-9]+$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
         echo "ERROR: invalid kvcm.service.admin_http_port: $port" >&2
@@ -237,12 +219,9 @@ function resolve_admin_url() {
 
 function forward_signal() {
     local signal=$1
-    local pid
-    for pid in "$server_pid" "$proxy_pid"; do
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            kill "-$signal" "$pid" 2>/dev/null || true
-        fi
-    done
+    if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then
+        kill "-$signal" "$server_pid" 2>/dev/null || true
+    fi
 }
 
 function forward_bootstrap_signal() {
@@ -355,112 +334,8 @@ function launch_server() {
     server_pid=$!
 }
 
-function prepare_proxy() {
-    PROXY_SERVER_CONFIG=$(readlink -f "$PROXY_SERVER_CONFIG") || return 1
-    PROXY_LOGGER_CONFIG=$(readlink -f "$PROXY_LOGGER_CONFIG") || return 1
-    if [ ! -r "$PROXY_SERVER_CONFIG" ] || [ ! -r "$PROXY_LOGGER_CONFIG" ]; then
-        echo "ERROR: Proxy config or logger config is not readable" >&2
-        return 1
-    fi
-    mkdir -p "$PROXY_LOG_TARGET_DIR" || return 1
-    PROXY_LOG_TARGET_DIR=$(readlink -f "$PROXY_LOG_TARGET_DIR") || return 1
-    local port
-    for port in "${KVCM_PROXY_RPC_PORT:-}" "${KVCM_PROXY_HTTP_PORT:-}"; do
-        if [ -n "$port" ] && { [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); }; then
-            echo "ERROR: invalid Proxy port override: $port" >&2
-            return 1
-        fi
-    done
-}
-
-function start_proxy() {
-    local args=("$@")
-    local index arg path
-    # Resolve caller-supplied config paths before changing the Proxy work directory.
-    for ((index = 0; index < ${#args[@]}; index++)); do
-        arg=${args[index]}
-        case "$arg" in
-            -c|--config_file|-l|--log_config_file)
-                index=$((index + 1))
-                args[index]=$(readlink -f "${args[index]}") || return 1
-                ;;
-            --config_file=*|--log_config_file=*)
-                path=$(readlink -f "${arg#*=}") || return 1
-                args[index]="${arg%%=*}=$path"
-                ;;
-            -c?*|-l?*)
-                path=$(readlink -f "${arg:2}") || return 1
-                args[index]="${arg:0:2}$path"
-                ;;
-        esac
-    done
-    local environment=(-u kvcm.service.worker_type -u kvcm_service_worker_type)
-    # A colocated Proxy has its own config; container ports belong to KVCM.
-    if [ "$LAUNCH_WORKER_TYPE" = "kvcm" ] || [ -n "${KVCM_PROXY_RPC_PORT:-}" ]; then
-        environment+=(-u kvcm.service.rpc_port -u kvcm_service_rpc_port)
-    fi
-    if [ "$LAUNCH_WORKER_TYPE" = "kvcm" ] || [ -n "${KVCM_PROXY_HTTP_PORT:-}" ]; then
-        environment+=(-u kvcm.service.http_port -u kvcm_service_http_port)
-    fi
-    environment+=(kvcm_service_worker_type=proxy)
-    if [ -n "${KVCM_PROXY_RPC_PORT:-}" ]; then
-        environment+=("kvcm_service_rpc_port=$KVCM_PROXY_RPC_PORT")
-    fi
-    if [ -n "${KVCM_PROXY_HTTP_PORT:-}" ]; then
-        environment+=("kvcm_service_http_port=$KVCM_PROXY_HTTP_PORT")
-    fi
-    cd "$PROXY_LOG_TARGET_DIR" || return 1
-    exec env "${environment[@]}" "$BINARY" -c "$PROXY_SERVER_CONFIG" -l "$PROXY_LOGGER_CONFIG" "${args[@]}"
-}
-
-function launch_proxy() {
-    start_proxy "$@" &
-    proxy_pid=$!
-}
-
-function wait_for_services() {
-    # Bootstrap retains its existing synchronous flow. Supervise both services
-    # once that flow returns; do not add a background bootstrap monitor.
-    while kill -0 "$server_pid" 2>/dev/null && kill -0 "$proxy_pid" 2>/dev/null; do
-        [ "$shutdown_requested" -eq 0 ] || break
-        sleep 1
-    done
-    local status=1
-    if [ "$shutdown_requested" -eq 1 ]; then
-        status=0
-    fi
-    forward_signal "${shutdown_signal:-TERM}"
-    forward_bootstrap_signal "${shutdown_signal:-TERM}"
-    wait_for_pid "$server_pid" || true
-    wait_for_pid "$proxy_pid" || true
-    return "$status"
-}
-
 function main() {
     configure_jemalloc
-    LAUNCH_WORKER_TYPE=$(resolve_server_setting kvcm.service.worker_type kvcm "$@") || return 1
-    case "$LAUNCH_WORKER_TYPE" in
-        kvcm|proxy) ;;
-        *) echo "ERROR: invalid kvcm.service.worker_type: $LAUNCH_WORKER_TYPE" >&2; return 1 ;;
-    esac
-    if [ "$LAUNCH_WORKER_TYPE" = "proxy" ]; then
-        prepare_proxy || return 1
-        trap 'handle_shutdown_signal TERM' TERM
-        trap 'handle_shutdown_signal INT' INT
-        launch_proxy "$@"
-        if [ "$shutdown_requested" -eq 1 ]; then
-            forward_signal "$shutdown_signal"
-        fi
-        wait_for_pid "$proxy_pid"
-        return $?
-    fi
-
-    local enable_proxy=0
-    case "${KVCM_ENABLE_PROXY:-0}" in
-        0|false) ;;
-        1|true) enable_proxy=1; prepare_proxy || return 1 ;;
-        *) echo "ERROR: KVCM_ENABLE_PROXY must be 0/1 or false/true" >&2; return 1 ;;
-    esac
     install_kvcm_ops
     use_home_admin_logger_config_if_writable || true
     ADMIN_URL=$(resolve_admin_url "$@") || return 1
@@ -476,15 +351,8 @@ function main() {
         return "$shutdown_status"
     fi
 
-    if [ "$enable_proxy" -eq 1 ]; then
-        launch_proxy
-    fi
     run_bootstrap_monitor
 
-    if [ "$enable_proxy" -eq 1 ]; then
-        wait_for_services
-        return $?
-    fi
     local server_status=0
     wait_for_server || server_status=$?
     return "$server_status"

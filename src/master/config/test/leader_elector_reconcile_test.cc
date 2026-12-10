@@ -364,9 +364,9 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
     ExpectBackendUnlocked();
 }
 
-TEST_F(LeaderReconcileTest, PartitionPromotionExceptionReleasesEpochAndBacksOff) {
+TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     std::vector<std::pair<uint64_t, bool>> reports;
-    elector->ConfigurePartitionElection([]() -> bool { throw std::runtime_error("recover failed"); },
+    elector->ConfigureFencedElection([]() -> bool { throw std::runtime_error("recover failed"); },
                                         [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
     Acquire();
     Reconcile();

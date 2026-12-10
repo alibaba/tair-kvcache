@@ -378,19 +378,6 @@ cc_test(
 )
 
 cc_test(
-    name = "MetaForwarderTest",
-    srcs = ["meta_forwarder_test.cc"],
-    copts = ["-fno-access-control"],
-    deps = [
-        "//src/master/common:unittest",
-        "//src/master/protocol/protobuf:service_cc_grpc",
-        "//src/master/routing",
-        "//src/master/service:grpc_wrapper",
-        "//src/master/service/proxy:meta_forwarder",
-    ],
-)
-
-cc_test(
     name = "KvMetaServiceImplTest",
     srcs = [
         "kv_meta_service_impl_test.cc",
