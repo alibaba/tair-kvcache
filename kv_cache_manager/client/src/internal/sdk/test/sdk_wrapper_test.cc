@@ -626,6 +626,8 @@ TEST_F(SdkWrapperMultiStorageTest, TestGroupBySdk) {
 
 // 可控 fake SDK：记录 Get/Put 调用，可注入延迟；Init 观测 wrapper 注入的静态预算。
 struct FakeSdkControl {
+    bool synchronous = false;
+    std::function<void(const SdkInterface::ReadFailureObserver &, int64_t)> on_submit;
     std::atomic<int> get_call_count{0};
     std::atomic<int> put_call_count{0};
     std::atomic<int> get_delay_ms{0}; // Get 内的睡眠时长（模拟慢 I/O）
@@ -653,6 +655,13 @@ public:
         return ER_OK;
     }
     SdkType Type() override { return SdkType::LOCAL_FILE; }
+    bool UsesSynchronousHostRead(const BlockBuffers &) const override { return ctrl_->synchronous; }
+    ClientErrorCode GetSynchronousHost(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                                       int64_t deadline, const ReadFailureObserver &observer) override {
+        ctrl_->observed_get_deadline_ms.store(deadline);
+        if (ctrl_->on_submit) ctrl_->on_submit(observer, deadline);
+        return Get(uris, buffers);
+    }
     ClientErrorCode Get(const std::vector<DataStorageUri> &, const BlockBuffers &) override {
         ctrl_->get_call_count.fetch_add(1);
         if (ctrl_->allow_get_return.valid()) {
@@ -762,6 +771,77 @@ bool WaitForTrue(const std::function<bool()> &cond, int max_retry = 300) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return false;
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetSharesDeadlineAndJoinsLastWriter) {
+    auto first = std::make_shared<FakeSdkControl>();
+    auto second = std::make_shared<FakeSdkControl>();
+    first->synchronous = second->synchronous = true;
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    SdkWrapper wrapper;
+    ClientErrorCode init_ec;
+    auto factory = InitWrapperWithFake(wrapper, first, config, init_params_, init_ec);
+    ASSERT_EQ(ER_OK, init_ec);
+    wrapper.sdk_map_.emplace("nfs_peer", std::make_shared<FakeSdk>(second));
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://nfs_test/a"), DataStorageUri("file://nfs_peer/b")};
+    const BlockBuffers buffers(2);
+    const auto deadline = SteadyClockMs() + 5000;
+    ASSERT_EQ(ER_OK, wrapper.Get(uris, buffers, deadline));
+    EXPECT_EQ(deadline, first->observed_get_deadline_ms.load());
+    EXPECT_EQ(deadline, second->observed_get_deadline_ms.load());
+
+    for (bool collateral : {false, true}) {
+        SCOPED_TRACE(collateral);
+        std::promise<void> writer_started, release_writer;
+        auto started = writer_started.get_future().share();
+        first->on_submit = [&](const SdkInterface::ReadFailureObserver &report, int64_t end) {
+            if (started.wait_for(std::chrono::seconds(3)) == std::future_status::ready) {
+                // Model the original PACE failure timestamp, independent of when the
+                // last writer releases the destination. A sibling can still be in flight.
+                if (!collateral) {
+                    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::milliseconds(end)));
+                }
+                report(!collateral, SteadyClockMs());
+            }
+        };
+        second->on_submit = [&](const auto &, int64_t) { writer_started.set_value(); };
+        second->allow_get_return = release_writer.get_future().share();
+        const auto end = SteadyClockMs() + 300;
+        auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers, end); });
+        EXPECT_EQ(started.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::milliseconds(end + 10)));
+        EXPECT_EQ(result.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+        release_writer.set_value();
+        EXPECT_EQ(collateral ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDK_TIMEOUT_BUFFER_SAFE, result.get());
+        EXPECT_EQ(end, first->observed_get_deadline_ms.load());
+        EXPECT_EQ(end, second->observed_get_deadline_ms.load());
+    }
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetSkipsGroupWhoseDeadlinePassedInQueue) {
+    auto ctrl = std::make_shared<FakeSdkControl>();
+    ctrl->synchronous = true;
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    config->sdk_wrapper_config()->set_thread_num(1);
+    SdkWrapper wrapper;
+    ClientErrorCode init_ec;
+    auto factory = InitWrapperWithFake(wrapper, ctrl, config, init_params_, init_ec);
+    ASSERT_EQ(ER_OK, init_ec);
+    auto queued = std::make_shared<FakeSdkControl>();
+    queued->synchronous = true;
+    wrapper.sdk_map_.emplace("nfs_peer", std::make_shared<FakeSdk>(queued));
+    std::promise<void> release;
+    ctrl->allow_get_return = release.get_future().share();
+    const auto end = SteadyClockMs() + 300;
+    auto result = std::async(std::launch::async, [&] {
+        return wrapper.Get({DataStorageUri("file://nfs_test/a"), DataStorageUri("file://nfs_peer/b")},
+                           BlockBuffers(2), end);
+    });
+    EXPECT_TRUE(WaitForTrue([&] { return ctrl->get_call_count.load() == 1; }));
+    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::milliseconds(end + 10)));
+    release.set_value();
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, result.get());
+    EXPECT_EQ(0, queued->get_call_count.load());
 }
 
 TEST_F(SdkWrapperTest, DiscardedReadCannotPublishRecoveryAfterGetReturns) {

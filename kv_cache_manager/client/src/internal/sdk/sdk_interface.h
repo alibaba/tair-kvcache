@@ -73,6 +73,16 @@ protected:
     using GroupMap = std::unordered_map<std::string, BlockGroup>;
     // 按 path 分组，并记录每个元素在原始入参中的下标到 BlockGroup::indices。
     GroupMap SplitByPath(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers);
+
+public:
+    using ReadFailureObserver = std::function<void(bool timeout, int64_t event_ms)>;
+    virtual bool UsesSynchronousHostRead(const BlockBuffers &) const { return false; }
+    // On return every destination is reusable, including on submission error.
+    // on_failure reports the business outcome while sibling groups can still be draining.
+    virtual ClientErrorCode GetSynchronousHost(const std::vector<DataStorageUri> &, const BlockBuffers &,
+                                                int64_t, const ReadFailureObserver &) {
+        return ER_SDK_ERROR_BUFFER_SAFE;
+    }
 };
 
 } // namespace kv_cache_manager

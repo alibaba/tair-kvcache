@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -65,6 +66,8 @@ private:
                                const BlockBuffers &local_buffers,
                                std::vector<SdkGroup> &groups);
 
+    ClientErrorCode RunSynchronousHostGet(const std::vector<SdkGroup> &groups, int64_t deadline_ms,
+                                          const std::shared_ptr<const std::atomic<bool>> &cancelled) const;
     std::string getOpTypeString(OpType op_type) const;
     ClientErrorCode RunWithTimeoutParallel(OpType op_type,
                                            std::vector<std::function<ClientErrorCode()>> &&tasks,
