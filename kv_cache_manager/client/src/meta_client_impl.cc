@@ -349,18 +349,6 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
                                  refresh_skipped_key_meta);
 }
 
-ClientErrorCode MetaClient::UpdateCacheKeyMeta(const std::string &trace_id,
-                                               const std::vector<int64_t> &keys,
-                                               const std::string &cache_key_meta) {
-    if (cache_key_meta.size() > 256) {
-        return ER_INVALID_PARAMS;
-    }
-    Stub *stub = nullptr;
-    std::string instance_id;
-    const auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
-    return ec == ER_OK ? stub->UpdateCacheKeyMeta(trace_id, instance_id, keys, cache_key_meta) : ec;
-}
-
 std::pair<ClientErrorCode, Locations>
 MetaClient::MatchLocationWithMeta(const std::string &trace_id,
                                   QueryType query_type,

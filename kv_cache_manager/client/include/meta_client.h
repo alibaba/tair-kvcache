@@ -11,7 +11,6 @@
 
 // The matching client library exports the cache-key metadata methods.
 #define KVCM_HAS_CACHE_KEY_META 1
-#define KVCM_HAS_CACHE_KEY_META_UPDATE 1
 #define KVCM_HAS_START_WRITE_SKIPPED_KEY_META 1
 
 namespace kv_cache_manager {
@@ -83,13 +82,6 @@ public:
                                        StorageType backend_type,
                                        BackendSelectStrategy strategy,
                                        std::vector<std::vector<std::string>> &cache_key_metas);
-
-    // Replace metadata on all live replicas of existing keys in this instance.
-    // Missing keys are no-ops; opaque metadata is limited to 256 bytes. Custom
-    // legacy MetaClient implementations return ER_SERVICE_UNSUPPORTED.
-    ClientErrorCode UpdateCacheKeyMeta(const std::string &trace_id,
-                                       const std::vector<int64_t> &keys,
-                                       const std::string &cache_key_meta);
 
     virtual ClientErrorCode FinishWrite(const std::string &trace_id,
                                         const std::string &write_session_id,

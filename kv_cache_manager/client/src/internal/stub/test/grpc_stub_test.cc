@@ -425,38 +425,26 @@ TEST_F(GrpcStubTest, StartWriteRefreshesAnAlreadyWritingReplicaWhenEveryKeyIsSki
     ExpectLocationsEq(seed.locations, locations);
 }
 
-TEST_F(GrpcStubTest, UpdateCacheKeyMetaRoundTripsWithoutChangingPayloadLocations) {
+TEST_F(GrpcStubTest, StartWriteRejectsInvalidRefreshMetadata) {
+    const std::string instance = "invalid_refresh";
     ASSERT_EQ(ER_OK, stub_->RegisterInstance(
-        "register", "default", "meta_update", 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
-    auto [write_ec, write] = stub_->StartWriteCache("write", "meta_update", {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
-    ASSERT_EQ(ER_OK, write_ec);
-    // Update also consumes an allocated WRITING replica. Finish must retain it.
-    const std::string metadata("P\0", 2);
-    ASSERT_EQ(ER_OK, stub_->UpdateCacheKeyMeta("consume", "meta_update", {1, 9}, metadata));
-    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("finish", "meta_update", write.write_session_id, BlockMaskOffset{1}, {}));
+        "register", "default", instance, 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
+    auto [seed_ec, seed] = stub_->StartWriteCache("seed", instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
+    ASSERT_EQ(ER_OK, seed_ec);
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("seed_finish", instance, seed.write_session_id, BlockMaskOffset{1}, {}));
+
+    EXPECT_EQ(ER_SERVICE_INVALID_ARGUMENT,
+              stub_->StartWriteCache("missing_metas", instance, {1}, {}, {}, 1000, 1, std::nullopt, {}, "P").first);
+    EXPECT_EQ(ER_SERVICE_INVALID_ARGUMENT,
+              stub_->StartWriteCache("oversized", instance, {1}, {}, {}, 1000, 1, std::nullopt, {"P"},
+                                     std::string(257, 'x')).first);
+
     std::vector<std::string> metas;
-    auto [match_ec, locations] = stub_->GetCacheLocation(
-        "read", "meta_update", QueryType::QT_BATCH_GET, {1, 9}, {}, BlockMaskOffset{0}, 0, {}, &metas);
-    ASSERT_EQ(ER_OK, match_ec);
-    ASSERT_EQ(2u, locations.size());
-    EXPECT_EQ((std::vector<std::string>{metadata, ""}), metas);
-    ExpectLocationsEq({write.locations[0]}, {locations[0]});
-    // Batch misses retain registered spec slots with empty URIs.
-    ExpectLocationsEq(Locations({{{"tp0", ""}, {"tp1", ""}}}), {locations[1]});
-    EXPECT_EQ(ER_OK, stub_->UpdateCacheKeyMeta("empty", "meta_update", {}, "P"));
-    EXPECT_EQ(ER_INVALID_PARAMS, stub_->UpdateCacheKeyMeta("oversized", "meta_update", {1}, std::string(257, 'x')));
-    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, stub_->UpdateCacheKeyMeta("missing", "missing_instance", {1}, "P"));
-    // Bypass SDK validation to prove the server rejects oversized values too.
-    auto wire = proto::meta::MetaService::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(port_), grpc::InsecureChannelCredentials()));
-    proto::meta::UpdateCacheKeyMetaRequest bad_request;
-    bad_request.set_instance_id("meta_update");
-    bad_request.add_block_keys(1);
-    bad_request.set_cache_key_meta(std::string(257, 'x'));
-    proto::meta::CommonResponse bad_response;
-    grpc::ClientContext bad_context;
-    ASSERT_TRUE(wire->UpdateCacheKeyMeta(&bad_context, bad_request, &bad_response).ok());
-    EXPECT_EQ(proto::meta::INVALID_ARGUMENT, bad_response.header().status().code());
+    auto [read_ec, locations] = stub_->GetCacheLocation(
+        "read", instance, QueryType::QT_BATCH_GET, {1}, {}, BlockMaskOffset{0}, 0, {}, &metas);
+    ASSERT_EQ(ER_OK, read_ec);
+    EXPECT_EQ((std::vector<std::string>{"D"}), metas);
+    ExpectLocationsEq(seed.locations, locations);
 }
 
 TEST_F(GrpcStubTest, TestStartWriteCacheWithLocationSpecGroup) {
@@ -1126,8 +1114,6 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     ASSERT_NE(nullptr, server);
     GrpcStub stub(0, 1000);
     ASSERT_EQ(ER_OK, stub.AddConnection("127.0.0.1:" + std::to_string(port), 1000));
-    // A service without the new method must not report a successful mutation.
-    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, stub.UpdateCacheKeyMeta("old_server", "instance", {1}, "P"));
     const std::vector<int64_t> keys{1, 2, 3};
     EXPECT_EQ(ER_OK, stub.StartWriteCache("write", "instance", keys, {}, {}, 600, 3).first);
     EXPECT_EQ(service.write.min_replica_count(), 3);

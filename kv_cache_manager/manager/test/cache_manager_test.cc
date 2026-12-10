@@ -1824,7 +1824,7 @@ TEST_F(CacheManagerTest, RefreshSkippedMetadataRespectsTheReplicaThreshold) {
     EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, skip.write_session_id(), BlockMaskOffset{0}));
 }
 
-TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewritingPayload) {
+TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnapshots) {
     auto *ctx = request_context_.get();
     for (const auto &instance : {"consume_meta", "other_meta"}) {
         ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
@@ -1839,7 +1839,11 @@ TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewriting
     };
     auto [old_ec, snapshot] = query("consume_meta");
     ASSERT_EQ(EC_OK, old_ec);
-    ASSERT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1, 99}, "P"));
+    auto [skip_ec, skip] =
+        cache_manager_->StartWriteCache(ctx, "consume_meta", {1}, {}, {}, 1000, 1, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, skip_ec);
+    EXPECT_TRUE(skip.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "consume_meta", skip.write_session_id(), BlockMaskOffset{0}));
     auto [ec, current] = query("consume_meta");
     ASSERT_EQ(EC_OK, ec);
     EXPECT_EQ("D", snapshot.cache_locations_view()[0].cache_key_meta());
@@ -1847,8 +1851,6 @@ TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewriting
     auto [other_ec, other] = query("other_meta");
     ASSERT_EQ(EC_OK, other_ec);
     EXPECT_EQ("D", other.cache_locations_view()[0].cache_key_meta());
-    EXPECT_EQ(EC_BADARGS, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1}, std::string(257, 'x')));
-    EXPECT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {}, "P"));
 }
 
 // A token-only StartWriteCache (block_keys empty, keys derived from token_ids)

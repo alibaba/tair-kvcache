@@ -73,7 +73,7 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 非空的可选字段 `refresh_skipped_key_meta` 指定一个引擎标签（最多 256 字节，HTTP JSON 使用 Base64）。
 当 KVCM 判定某个输入块跳写，且该块的 `cache_key_metas` 与此值相同时，KVCM 尝试将它在当前实例的
-`SERVING` 和 `WRITING` 副本更新为该值。例如 Prefill 可传 `P`（Base64 为 `UA==`）。
+`SERVING` 和 `WRITING` 副本更新为该值。例如 Prefill 可传 `P`（Base64 为 `UA==`）。Protobuf 声明中的 `10` 是字段编号，HTTP 请求应填写标签的 Base64 字符串。
 需要补写的块只给新副本设置标签。客户端已过滤的 key 不在此次请求范围内。更新失败记录日志，正常写入继续。
 C++ SDK 提供能力宏 `KVCM_HAS_START_WRITE_SKIPPED_KEY_META` 和带末尾刷新值的 `StartWriteWithMeta` 重载。
 
@@ -123,45 +123,6 @@ curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
 在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；Group 总配额已满或分配失败返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
 
 `cache_key_metas` 可与 `storage_replica_requirement` 同时使用：服务端按原始 key 顺序对齐 metadata，为本次实际补写的副本设置对应值。跳写块的可选刷新遵循上面的规则。C++ `StartWriteWithMeta` 在 metadata 之后接受可选的 `StorageReplicaRequirement`。协议保留已发布的 `storage_replica_requirement = 8`，使用 `cache_key_metas = 9`；此前开发分支使用字段 8 的实验版 SDK 与服务端须一起重新构建，不能与此版本混用。
-
-## Update Cache Key Metadata
-
-`UpdateCacheKeyMeta` / `POST /api/updateCacheKeyMeta` updates the opaque metadata of
-all current `SERVING` and `WRITING` replicas for the supplied block keys in one
-instance, without transferring KV payload. It does not change location IDs,
-URIs, checksums, creation times, or status. Missing keys and an empty key list are
-successful no-ops; retired replicas are unchanged. Empty metadata clears the
-value, and values exceeding 256 bytes are rejected before any updates.
-
-```bash
-curl -X POST http://localhost:6382/api/updateCacheKeyMeta \
-  -H "Content-Type: application/json" \
-  -d '{"trace_id":"consume_1","instance_id":"shared_instance","block_keys":[1234,5678],"cache_key_meta":"UA=="}'
-```
-
-`UA==` encodes the single byte `P`; KVCM does not interpret that value. The C++ SDK
-exposes the non-virtual `MetaClient::UpdateCacheKeyMeta(trace_id, keys, metadata)`
-and `KVCM_HAS_CACHE_KEY_META_UPDATE`. Python HTTP clients use
-`update_cache_key_meta(data)`, with Base64 metadata as in the request above.
-Custom legacy C++ clients and servers without this RPC return
-`ER_SERVICE_UNSUPPORTED`.
-
-The response is `CommonResponse`. Updates are serialized per key with write
-admission, deletion, and migration under the metadata shard lock; a multi-key
-request is not a transaction and can partially succeed on backend errors.
-Retries with the same value are idempotent. Persistence follows the configured
-metadata backend's existing write contract. With an asynchronous backend and no
-synchronous hot cache, this operation waits for accepted writes before
-returning success so that a subsequent ordinary location update sees its result.
-Already-returned read snapshots retain their original metadata. Migration
-copies the source's current metadata when admitting its destination; updates
-to an existing `WRITING` destination survive copy completion. A fresh replica
-written after this update can carry its new writer's metadata; the operation
-does not retain tombstones for missing keys or impose ordering on future writes.
-
-For instance-wide consumption accounting, a caller can retain metadata from
-its read snapshot for statistics, then update all complete prompt block keys
-after successful Prefill. The caller owns these lifecycle semantics.
 
 ## Finish Write Cache
 ```bash
