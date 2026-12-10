@@ -447,6 +447,7 @@ private:
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;
     CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id) const;
+    CheckLocDataExistFunc GetRequestCheckLocDataExistFunc(const std::string &instance_id) const;
     MetaSearcher::FindMissingStorageLocationsFunc GetFindMissingStorageLocationsFunc() const;
     MetaSearcher::HostCacheQueryCallbacks GetHostCacheStateQueryCallbacks(const std::string &instance_id) const;
     SubmitDelReqFunc GetSubmitDelReqFunc(const std::string &instance_id) const;

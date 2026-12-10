@@ -97,10 +97,21 @@ public:
                           const BlockMask &input_mask,
                           CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy) const;
+    ErrorCode PrefixMatch(RequestContext *request_context,
+                          const KeyVector &keys,
+                          const BlockMask &input_mask,
+                          CacheLocationVector &out_locations,
+                          SelectLocationPolicy *policy,
+                          const CheckLocDataExistFunc &check_loc_data_exist) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy) const;
+    ErrorCode BatchGetBestLocation(RequestContext *request_context,
+                                   const KeyVector &keys,
+                                   CacheLocationVector &out_locations,
+                                   SelectLocationPolicy *policy,
+                                   const CheckLocDataExistFunc &check_loc_data_exist) const;
     ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const KeyVector &keys,
                                             LocationsPerKey &out_locations,
@@ -120,11 +131,26 @@ public:
                                   const std::vector<std::string> &requested_spec_names,
                                   const BlockMask &input_mask,
                                   const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
+    ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
+                                            const KeyVector &keys,
+                                            LocationsPerKey &out_locations,
+                                            SelectLocationPolicy *policy,
+                                            const std::vector<BackendSelector> &selectors,
+                                            const std::vector<std::string> &requested_spec_names,
+                                            const BlockMask &input_mask,
+                                            const CheckLocDataExistFunc &check_loc_data_exist,
+                                            const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy) const;
+    ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
+                                          const KeyVector &keys,
+                                          int32_t sw_size,
+                                          CacheLocationVector &out_locations,
+                                          SelectLocationPolicy *policy,
+                                          const CheckLocDataExistFunc &check_loc_data_exist) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -519,7 +545,8 @@ private:
     ErrorCode PrefixMatchBestLocationImpl(RequestContext *request_context,
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
+                                          SelectLocationPolicy *policy,
+                                          const CheckLocDataExistFunc &check_loc_data_exist) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
