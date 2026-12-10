@@ -291,19 +291,38 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
         self.assertEqual("INVALID_ARGUMENT", invalid_exclusion["header"]["status"]["code"])
 
     def test_start_write_refresh_http_field_names(self):
-        for name in (
+        self._client.register_instance({
+            "instance_group": "default",
+            "instance_id": self._instance_id,
+            "block_size": 128,
+            "model_deployment": self._get_test_model_deployment(),
+            "location_spec_infos": [{"name": "tp0", "size": 1024}],
+        })
+        decode_meta, prefill_meta = "RA==", "UA=="
+        field_names = (
             "refresh_existing_key_meta", "refreshExistingKeyMeta",
             "refresh_skipped_key_meta", "refreshSkippedKeyMeta",
-        ):
+        )
+        for key, name in enumerate(field_names, start=83015):
             with self.subTest(name=name):
-                # A recognized refresh target requires per-key metadata. An ignored
-                # JSON property would proceed to lookup of the unregistered instance.
-                response = self._client.start_write_cache({
-                    "instance_id": "missing_refresh_instance",
-                    "block_keys": [83019],
-                    name: "UAA=",
-                }, check_response=False)
-                self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"], response)
+                block = {"instance_id": self._instance_id, "block_keys": [key]}
+                write = {**block, "write_timeout_seconds": 30}
+                query = {**block, "query_type": "QT_PREFIX_MATCH", "block_mask": {"offset": 0}}
+                seed = self._client.start_write_cache({**write, "cache_key_metas": [decode_meta]})
+                self._client.finish_write_cache({
+                    "instance_id": self._instance_id,
+                    "write_session_id": seed["write_session_id"],
+                    "success_blocks": {"bool_masks": {"values": [True]}},
+                })
+                before = self._client.get_cache_location(query)["locations"][0]
+                self.assertEqual(decode_meta, before["cache_key_meta"])
+                skipped = self._client.start_write_cache({
+                    **write, "cache_key_metas": [prefill_meta], name: prefill_meta,
+                })
+                self.assertEqual([], skipped["locations"])
+                after = self._client.get_cache_location(query)["locations"][0]
+                self.assertEqual(prefill_meta, after["cache_key_meta"])
+                self.assertEqual(before["location_specs"], after["location_specs"])
 
     def test_storage_replica_requirement_http_enum_validation(self):
         self._client.register_instance({
