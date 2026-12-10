@@ -3,7 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -43,8 +43,6 @@ struct MetricsLifecycle;
 class LoopThread;
 class ReportEventBodyBudget;
 
-class PartitionReporter;
-
 // The existing KVCM worker owns the metadata and storage services.
 class Server : public Worker {
 public:
@@ -68,14 +66,25 @@ private:
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
-    ErrorCode SetPartitionTarget(uint32_t partition, uint32_t count);
 
-    bool OnBecomeLeader();
     void OnNoLongerLeader();
 
-private:
+protected:
+    virtual std::shared_ptr<CoordinationBackend>
+    CreateCoordination(const ServerConfig &, const std::string &host, std::string &node_id);
+    virtual void ConfigurePromotion();
+    virtual bool StartElection();
+    virtual void StopElection();
+    virtual void ConfigureIngress(MetaServiceGRpc &) {}
+    virtual void ConfigureIngress(MetaServiceHttp &, AdminServiceHttp &) {}
+    bool OnBecomeLeader();
+    bool Stopping() const { return stop_.load(); }
     const std::string kLeaderLockKey = "_TAIR_KVCM_LEADER_KEY";
 
+    std::shared_ptr<CoordinationBackend> coordination_backend_;
+    std::shared_ptr<LeaderElector> leader_elector_;
+
+private:
     std::atomic<bool> stop_{false};
     bool is_startup_loaded_ = false;
     ServerConfig config_;
@@ -99,14 +108,8 @@ private:
     std::thread admin_http_thread_;
     std::thread debug_http_thread_;
 
-    std::shared_ptr<CoordinationBackend> coordination_backend_;
-    std::shared_ptr<LeaderElector> leader_elector_;
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
-    std::shared_ptr<PartitionReporter> partition_reporter_;
-    std::mutex partition_mutex_;
-    std::string partition_cluster_;
-    std::string report_endpoint_;
 
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<MetricsLifecycle> metrics_lifecycle_;

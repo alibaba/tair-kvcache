@@ -9,7 +9,6 @@
 #include "src/master/common/build_version.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
-#include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
@@ -41,7 +40,6 @@
 #include "src/master/service/http_service/debug_service_http.h"
 #include "src/master/service/http_service/meta_service_http.h"
 #include "src/master/service/meta_service_impl.h"
-#include "src/master/service/proxy/partition_reporter.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/report_event_body_budget.h"
 
@@ -73,19 +71,6 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
 
-    if (!config.ProxyDiscoveryUri().empty()) {
-        const StandardUri uri(config.GetCoordinationUri());
-        partition_cluster_ = uri.GetParam("cluster_name");
-        if (partition_cluster_.empty() || (uri.GetProtocol() != "file" && uri.GetProtocol() != "redis")) {
-            KVCM_LOG_ERROR("partition mode requires shared file or redis coordination and a cluster_name");
-            return false;
-        }
-        partition_reporter_ = std::make_shared<PartitionReporter>();
-        if (!partition_reporter_->Init(config.ProxyDiscoveryUri())) {
-            KVCM_LOG_ERROR("invalid proxy discovery URI");
-            return false;
-        }
-    }
     if (!CreateLeaderElector()) {
         return false;
     }
@@ -296,7 +281,7 @@ bool Server::Start() {
         return false;
     }
 
-    if (!partition_reporter_ && !leader_elector_->Start()) {
+    if (!StartElection()) {
         KVCM_LOG_ERROR("leader_elector start failed");
         return false;
     }
@@ -334,21 +319,7 @@ bool Server::StartRpcServer() {
 
     meta_service_ = std::make_shared<MetaServiceGRpc>(
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
-    if (partition_reporter_) {
-        meta_service_->SetRouteGuard(
-            [this, reporter = partition_reporter_](const grpc::ServerContext &context, const RouteKey &route) {
-                const auto &metadata = context.client_metadata();
-                auto matches = [&](const char *name, uint64_t value) {
-                    const auto it = metadata.find(name);
-                    return it != metadata.end() &&
-                           std::string_view(it->second.data(), it->second.size()) == std::to_string(value);
-                };
-                const auto epoch = leader_elector_->ReadyEpoch();
-                return epoch && matches("kvcm-leader-epoch", epoch) && reporter->Accepts(route) &&
-                       matches("kvcm-route-version", kRouteProtocolVersion) &&
-                       matches("kvcm-partition", reporter->partition());
-            });
-    }
+    ConfigureIngress(*meta_service_);
     admin_service_.reset(new AdminServiceGRpc(metrics_registry_, admin_impl_));
     debug_service_.reset(new DebugServiceGRpc(metrics_registry_, debug_impl_));
 
@@ -454,12 +425,7 @@ bool Server::StartHttpServer() {
                                                              config_.prometheus_common_tags());
     debug_http_service_ = std::make_shared<DebugServiceHttp>(metrics_registry_, debug_impl_);
 
-    if (partition_reporter_) {
-        admin_http_service_->RegisterPartitionTargetHandler(
-            [this](uint32_t partition, uint32_t count) { return SetPartitionTarget(partition, count); });
-        meta_http_service_->SetPartitionChecker(
-            [reporter = partition_reporter_](const RouteKey &route) { return reporter->Accepts(route); });
-    }
+    ConfigureIngress(*meta_http_service_, *admin_http_service_);
     meta_http_service_->Init();
     admin_http_service_->Init();
     debug_http_service_->Init();
@@ -603,28 +569,18 @@ bool Server::CreateLeaderElector() {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
     }
-    coordination_backend_ = CoordinationBackendFactory::CreateAndInitCoordinationBackend(coordination_uri);
+    coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
         KVCM_LOG_ERROR("coordination_backend[%s] init failed", coordination_uri.c_str());
         return false;
     }
 
-    if (partition_reporter_) {
-        report_endpoint_ = host + ":" + std::to_string(config_.GetServiceRpcPort());
-        node_id = partition_cluster_ + "/" + node_id + "/" + report_endpoint_ + "/" + partition_reporter_->process_id();
-    }
     leader_elector_ = std::make_shared<LeaderElector>(coordination_backend_,
                                                       kLeaderLockKey,
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
-    if (partition_reporter_) {
-        leader_elector_->ConfigurePartitionElection(
-            [this] { return OnBecomeLeader(); },
-            [reporter = partition_reporter_](uint64_t epoch, bool ready) { reporter->Publish(epoch, ready); });
-    } else {
-        leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
-    }
+    ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
@@ -652,48 +608,19 @@ bool Server::CreateLeaderElector() {
     return true;
 }
 
-ErrorCode Server::SetPartitionTarget(uint32_t partition, uint32_t count) {
-    std::lock_guard lock(partition_mutex_);
-    if (stop_) {
-        return EC_ERROR;
-    }
-    if (partition_reporter_->columns()) {
-        if (partition_reporter_->partition() == partition && partition_reporter_->columns() == count) {
-            return EC_OK;
-        }
-        KVCM_LOG_WARN("conflicting reassignment for %s: active=%u/%u requested=%u/%u",
-                      partition_cluster_.c_str(),
-                      partition_reporter_->partition(),
-                      partition_reporter_->columns(),
-                      partition,
-                      count);
-        return EC_MISMATCH;
-    }
-    const auto key = "_TAIR_KVCM_PARTITION_COUNT/" + partition_cluster_;
-    const auto expected = std::to_string(count);
-    auto ec = coordination_backend_->CreateValue(key, expected);
-    if (ec == EC_EXIST) {
-        std::string registered;
-        ec = coordination_backend_->GetValue(key, registered);
-        if (ec == EC_OK && registered != expected) {
-            KVCM_LOG_WARN("partition count conflict for %s: registered=%s requested=%u",
-                          partition_cluster_.c_str(),
-                          registered.c_str(),
-                          count);
-            return EC_MISMATCH;
-        }
-    }
-    if (ec != EC_OK) {
-        return ec;
-    }
-    try {
-        if (leader_elector_->Start(kLeaderLockKey + "/" + partition_cluster_ + "/" + std::to_string(partition))) {
-            partition_reporter_->Start(partition, count, report_endpoint_);
-            return EC_OK;
-        }
-    } catch (const std::system_error &error) { KVCM_LOG_ERROR("could not start partition worker: %s", error.what()); }
-    leader_elector_->Stop();
-    return EC_ERROR;
+std::shared_ptr<CoordinationBackend>
+Server::CreateCoordination(const ServerConfig &config, const std::string &, std::string &) {
+    return CoordinationBackendFactory::CreateAndInitCoordinationBackend(config.GetCoordinationUri());
+}
+
+void Server::ConfigurePromotion() {
+    leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
+}
+
+bool Server::StartElection() { return leader_elector_->Start(); }
+void Server::StopElection() {
+    if (leader_elector_)
+        leader_elector_->Stop();
 }
 
 bool Server::StartMetricsReportThread() {
@@ -830,13 +757,6 @@ void Server::Stop() {
     if (stop_.exchange(true)) {
         return;
     }
-    if (partition_reporter_) {
-        std::lock_guard lock(partition_mutex_);
-        // Serialize with the assignment handler before stopping the election.
-        if (leader_elector_)
-            leader_elector_->Stop();
-        partition_reporter_->Stop();
-    }
     KVCM_LOG_INFO("server stopping...");
     if (redis_health_thread_) {
         redis_health_metrics_->RequestStop();
@@ -847,9 +767,7 @@ void Server::Stop() {
     // Revoke Leader readiness before closing the business queue. During the
     // potentially slow cleanup, requests must still reach the original
     // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
-    if (leader_elector_ && !partition_reporter_) {
-        leader_elector_->Stop();
-    }
+    StopElection();
     if (request_executor_) {
         request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
                                               ? ServiceRequestExecutor::ShutdownMode::kDrain

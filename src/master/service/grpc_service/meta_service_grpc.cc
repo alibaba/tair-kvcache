@@ -24,7 +24,6 @@
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 #include "src/master/service/meta_service_impl.h"
-#include "src/master/service/proxy/meta_forwarder.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/common.h"
 
@@ -256,7 +255,7 @@ private:
             }
             const bool full = reason == ServiceRequestExecutor::SubmitResult::kFull;
             const auto stopping =
-                owner_->service_->forwarder_ ? proto::meta::SERVICE_NOT_READY : proto::meta::SERVER_NOT_LEADER;
+                owner_->service_->handler_ ? proto::meta::SERVICE_NOT_READY : proto::meta::SERVER_NOT_LEADER;
             header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : stopping);
             header->mutable_status()->set_message(full ? "service request queue is full" : "service is stopping");
             Finish(call);
@@ -313,21 +312,21 @@ private:
                 const grpc::Status *reason = nullptr;
                 try {
                     Response &response = call->response.value;
-                    const auto &guard = owner_->service_->route_guard_;
-                    if (guard && !guard(call->context, MetaRoute(call->request))) {
+                    const auto &filter = owner_->service_->filter_;
+                    if (const char *error = filter ? filter->Reject(&call->context, call->request) : nullptr) {
                         proto::meta::CommonResponseHeader *header = response.mutable_header();
                         header->set_request_id(context->request_id());
                         proto::meta::Status *status = header->mutable_status();
                         status->set_code(proto::meta::SERVICE_NOT_READY);
-                        status->set_message("partition target does not match forwarded request");
+                        status->set_message(error);
                         Finish(call);
                         return;
                     }
-                    if (const auto &forwarder = owner_->service_->forwarder_) {
-                        forwarder->Forward(call->request,
-                                           response,
-                                           call->context.deadline(),
-                                           [this, call, completion](grpc::Status status) { Finish(call, status); });
+                    if (const auto &handler = owner_->service_->handler_) {
+                        handler->Handle(call->request,
+                                        response,
+                                        call->context.deadline(),
+                                        [this, call, completion](grpc::Status status) { Finish(call, status); });
                         return;
                     }
                     const bool prepared = prepare_(context, &call->request, &response);
@@ -375,21 +374,8 @@ private:
         },                                                                                                             \
         [service](auto *context, const auto *req, auto *resp) {                                                        \
             service->meta_service_impl_->method(context, req, resp);                                                   \
-        })
-        ADD_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse);
-        ADD_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse);
-        ADD_METHOD(GetCacheMeta, GetCacheMetaRequest, GetCacheMetaResponse);
-        ADD_METHOD(GetCacheLocation, GetCacheLocationRequest, GetCacheLocationResponse);
-        ADD_METHOD(GetCacheLocationsByBackend, GetCacheLocationsByBackendRequest, GetCacheLocationsByBackendResponse);
-        ADD_METHOD(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse);
-        ADD_METHOD(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse);
-        ADD_METHOD(FinishWriteCache, FinishWriteCacheRequest, CommonResponse);
-        ADD_METHOD(UpdateCacheKeyMeta, UpdateCacheKeyMetaRequest, CommonResponse);
-        ADD_METHOD(RemoveCache, RemoveCacheRequest, CommonResponse);
-        ADD_METHOD(TrimCache, TrimCacheRequest, CommonResponse);
-        ADD_METHOD(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse);
-        ADD_METHOD(ReportEvent, ReportEventRequest, ReportEventResponse);
-        ADD_METHOD(GetHostCacheState, GetHostCacheStateRequest, GetHostCacheStateResponse);
+        });
+        KVCM_META_METHODS(ADD_METHOD)
 #undef ADD_METHOD
     }
 
@@ -422,7 +408,7 @@ MetaServiceGRpc::MetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_regist
 MetaServiceGRpc::~MetaServiceGRpc() = default;
 
 void MetaServiceGRpc::Init() {
-    if (!forwarder_) {
+    if (!handler_) {
         MetaServiceMetricsBase::InitMetrics();
     }
 }

@@ -21,8 +21,6 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
-    ErrorCode UpdateEpochLease(
-        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
@@ -32,7 +30,7 @@ public:
     ErrorCode SetValue(const std::string &key, const std::string &value) override;
     ErrorCode GetValue(const std::string &key, std::string &out_value) override;
 
-private:
+protected:
     // RAII 类，用于管理文件锁和文件描述符
     class FileLockGuard {
     public:
@@ -180,7 +178,7 @@ private:
         bool locked_{false};
     };
 
-private:
+protected:
     // 将 key 中的路径分隔符替换为下划线，生成安全的文件名
     static std::string SanitizeKey(const std::string &key);
 
@@ -215,7 +213,7 @@ private:
     // 获取KV存储文件的完整路径
     std::string GetKVFilePath(const std::string &key) const;
 
-private:
+protected:
     std::string lock_dir_path_;
 };
 

@@ -26,8 +26,6 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
-    ErrorCode UpdateEpochLease(
-        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
@@ -40,7 +38,6 @@ public:
 protected:
     virtual std::shared_ptr<RedisClientExt> CreateRedisClient(const StandardUri &storage_uri) const;
 
-private:
     using RedisClientPool = DynamicClientPool<RedisClientExt>;
     using RedisClientHandle = RedisClientPool::ClientHandle;
 
@@ -50,13 +47,11 @@ private:
     // 生成Redis KV键名
     std::string GetRedisKVKey(const std::string &key) const;
 
-    // The epoch counter must share the existing lock's Redis Cluster slot.
-    std::string GetRedisEpochKey(const std::string &key) const;
-
     RedisClientHandle AcquireClient();
     std::string GetCachedScriptSha1(const std::string &cached_sha1) const;
     void UpdateCachedScriptSha1(std::string &cached_sha1, const std::string &new_sha1);
 
+private:
     // Lua 首行的用途标识供 Redis 流量识别，修改脚本实现时保持稳定。
     // Lua脚本：尝试获取锁（原子操作）
     static constexpr const char *LUA_TRY_LOCK = R"(
@@ -145,7 +140,6 @@ private:
 
     // Lua脚本的SHA1缓存
     mutable std::mutex script_sha_mutex_;
-    std::string epoch_lease_sha1_;
     std::string try_lock_sha1_;
     std::string renew_lock_sha1_;
     std::string unlock_sha1_;
