@@ -60,6 +60,8 @@ public:
                           const proto::meta::FinishWriteCacheRequest *request,
                           proto::meta::CommonResponse *response);
 
+    void ReportCorruptPart(RequestContext *context, const proto::meta::ReportCorruptPartRequest *request,
+                           proto::meta::CommonResponse *response);
     void RemoveCache(RequestContext *request_context,
                      const proto::meta::RemoveCacheRequest *request,
                      proto::meta::CommonResponse *response);

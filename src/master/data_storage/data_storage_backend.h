@@ -29,6 +29,24 @@ struct StorageCapacitySnapshot {
 struct DataStorageCreateRequest {
     std::vector<std::string> keys;
     size_t size_per_key;
+    uint32_t crc_slot_count = 0;
+    uint64_t crc_id_bytes = 0;
+
+    // The provider accepts a signed 64-bit object size. Leave room for both tail fields.
+    bool PhysicalSize(size_t &bytes) const {
+        if (crc_slot_count == 0 && crc_id_bytes == 0) {
+            bytes = size_per_key;
+            return true;
+        }
+        const uint64_t slots = uint64_t{4} * crc_slot_count;
+        const uint64_t limit = std::min<uint64_t>(SIZE_MAX, INT64_MAX);
+        if (!crc_slot_count || crc_id_bytes < 11 || !size_per_key || size_per_key % crc_slot_count != 0 ||
+            slots > limit || size_per_key > limit - slots || crc_id_bytes > limit - slots - size_per_key) {
+            return false;
+        }
+        bytes = size_per_key + slots + crc_id_bytes;
+        return true;
+    }
 };
 
 using DataStorageCreateResult = std::vector<std::pair<ErrorCode, DataStorageUri>>;
@@ -176,6 +194,10 @@ public:
                 continue;
             }
             auto &result = results[i];
+            if (request.crc_slot_count || request.crc_id_bytes) {
+                result.assign(request.keys.size(), {EC_UNIMPLEMENTED, DataStorageUri{}});
+                break;
+            }
             result = Create(request.keys, request.size_per_key, trace_id, nullptr);
             if (result.size() != request.keys.size() ||
                 std::any_of(result.begin(), result.end(), [](const auto &item) { return item.first != EC_OK; })) {

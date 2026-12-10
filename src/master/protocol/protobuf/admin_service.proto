@@ -455,6 +455,10 @@ message CacheLocation {
 message LocationSpecInfo {
     string name = 1; // 由外部确定，用于描述单个block内的多个分块。举例比如2TP部署，可以是有TP0、TP1。
     int64 size = 2;
+    // Keep historical registration JSON unchanged when no slots are declared.
+    oneof crc_layout_registration {
+        uint32 crc_slot_count = 3;
+    }
 }
 
 message LocationSpecGroup {

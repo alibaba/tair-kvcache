@@ -595,6 +595,28 @@ TEST_F(RegistryManagerLocalBackendTest, TestInstanceRegistration) {
     ASSERT_EQ(1, instance_infos_after_remove.size());
 }
 
+TEST_F(RegistryManagerLocalBackendTest, LegacyPartCanDeclareSlotsOnceAndKeepThemAcrossRestart) {
+    const auto uri = "local://" + GetPrivateTestRuntimeDataPath() + "_registry_crc_slots?cluster_name=test";
+    ASSERT_TRUE(InitRegistryManager(uri));
+    AddNfsStorage("storage1", 1);
+    CreateInstanceGroup("g");
+    auto register_slots = [&](uint32_t n) {
+        return registry_manager_->RegisterInstance(request_context_.get(), "g", "crc", 64, {{"part", 64, n}},
+                                                   ModelDeployment{}, {}, 0, false);
+    };
+    ASSERT_EQ(EC_OK, register_slots(0));
+    const auto before = registry_manager_->GetInstanceInfo(request_context_.get(), "crc");
+    ASSERT_EQ(EC_OK, register_slots(4));
+    EXPECT_EQ(0u, before->location_spec_infos().front().crc_slot_count());
+    ASSERT_EQ(EC_OK, register_slots(0));
+    EXPECT_EQ(EC_DUPLICATE_ENTITY, register_slots(8));
+    ASSERT_TRUE(InitRegistryManager(uri));
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    const auto recovered = registry_manager_->GetInstanceInfo(request_context_.get(), "crc");
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(4u, recovered->location_spec_infos().front().crc_slot_count());
+}
+
 TEST_F(RegistryManagerLocalBackendTest, DuplicateInstanceCannotMoveToAnotherGroup) {
     std::string local_path = GetPrivateTestRuntimeDataPath() + "_registry_local_backend_group_mismatch";
     ASSERT_TRUE(InitRegistryManager("local://" + local_path + "?cluster_name=test"));

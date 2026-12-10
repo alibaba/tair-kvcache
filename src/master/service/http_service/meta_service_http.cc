@@ -191,6 +191,7 @@ void MetaServiceHttp::RegisterHandler() {
         co_await handler(req, res);
     });
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, finishWriteCache, FinishWriteCache, Common, FinishWriteCache);
+    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, reportCorruptPart, ReportCorruptPart, Common, ReportCorruptPart);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, removeCache, RemoveCache, Common, RemoveCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, trimCache, TrimCache, Common, TrimCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, getClusterInfo, GetClusterInfo, GetClusterInfo, GetClusterInfo);
@@ -347,6 +348,15 @@ MetaServiceHttp::FinishWriteCache(coro_http::coro_http_connection *http_conn,
             meta_service_impl_->FinishWriteCache(request_context, request, response);
             return request_context->TakeReusableResponseJson();
         });
+}
+
+async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
+MetaServiceHttp::ReportCorruptPart(coro_http::coro_http_connection *http_conn, proto::meta::ReportCorruptPartRequest *request,
+                                   proto::meta::CommonResponse *response) {
+    return DispatchRequest(http_conn, request, response, [this, request, response](RequestContext *context) {
+        meta_service_impl_->ReportCorruptPart(context, request, response);
+        return context->TakeReusableResponseJson();
+    });
 }
 
 async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>

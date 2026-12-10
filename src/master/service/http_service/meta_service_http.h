@@ -59,6 +59,8 @@ public:
     async_simple::coro::Lazy<HttpDispatchResult> FinishWriteCache(coro_http::coro_http_connection *http_conn,
                                                                   proto::meta::FinishWriteCacheRequest *request,
                                                                   proto::meta::CommonResponse *response);
+    async_simple::coro::Lazy<HttpDispatchResult> ReportCorruptPart(coro_http::coro_http_connection *http_conn,
+        proto::meta::ReportCorruptPartRequest *request, proto::meta::CommonResponse *response);
     async_simple::coro::Lazy<HttpDispatchResult> RemoveCache(coro_http::coro_http_connection *http_conn,
                                                              proto::meta::RemoveCacheRequest *request,
                                                              proto::meta::CommonResponse *response);

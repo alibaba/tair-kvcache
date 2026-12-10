@@ -13630,6 +13630,94 @@ protected:
     }
 };
 
+TEST_F(BatchAllocationTest, RankTailAllocationUsesEachSelectedSpecAndOriginalKeyLength) {
+    const std::vector<LocationSpecInfo> specs{{"k", 64, 2}, {"v", 64, 4}};
+    Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, {{"both", {"k", "v"}}, {"v_only", {"v"}}});
+    const CacheManager::KeyVector keys{90, 10, 20, 40};
+    const std::vector<uint64_t> lengths{17, 31, 17, 0};
+    EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _)).WillOnce([&](const auto &batch, const auto &, auto) {
+        CheckRequests(batch, {specs[0], specs[0], specs[1], specs[1], specs[1]},
+                      {{90, 20}, {40}, {90, 20}, {10}, {40}});
+        if (batch.size() == 5) {
+            const std::vector<uint32_t> slots{2, 0, 4, 4, 0};
+            const std::vector<uint64_t> ids{17, 0, 17, 31, 0};
+            for (size_t i = 0; i < batch.size(); ++i) {
+                EXPECT_EQ(slots[i], batch[i].crc_slot_count);
+                EXPECT_EQ(ids[i], batch[i].crc_id_bytes);
+            }
+        }
+        return SucceedBatch(batch);
+    });
+    CacheLocationVector locations;
+    ASSERT_EQ(EC_OK, cache_manager_->GenWriteLocationOnStorage(request_context_.get(), instance_id_, keys,
+              {"both", "v_only", "both", "both"}, instance_info_, registry_manager_->data_storage_manager_,
+              storage_name_, storage_type_, locations, lengths));
+    CheckLocations(keys, locations, {specs, {specs[1]}, specs, specs});
+}
+
+TEST_F(BatchAllocationTest, FinishPublishesReportedCompletionsWhenStorageIsUnavailable) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const std::vector<LocationSpecInfo> specs{{"k", 64, 4}};
+    Prepare(specs, type);
+    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(request_context_.get(), "default", instance_id_, 64, specs,
+              createModelDeployment(), {}, CacheManager::QueryType::QT_UNSPECIFIED, std::nullopt).first);
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id_);
+    ASSERT_TRUE(searcher);
+    const std::string attrs = "?size=64&node_id=1&crc_format=rank_tail_v1&crc_slots=4&crc_id_bytes=16"
+                              "&crc_generation=8&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
+    const CacheManager::KeyVector keys{6701, 6702};
+    CacheLocationVector allocated;
+    WriteLocationManager::RankTailParts parts;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> part{{"k", "pace://" + storage_name_ + "/" + std::to_string(keys[i]) + attrs}};
+        parts.emplace(i, part);
+        allocated.push_back(std::make_shared<CacheLocation>(type, 1, part));
+    }
+    std::vector<std::string> ids;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), keys, allocated, ids));
+    const std::string session = "completed-writes";
+    cache_manager_->write_location_manager_->Put(session, instance_id_, CacheManager::KeyVector(keys),
+        std::vector<std::string>(ids), {"k"}, 60, [](auto) {}, std::move(parts));
+
+    // The writer has the final statuses for both keys before storage becomes unreachable.
+    registry_manager_->data_storage_manager_->storage_map_.erase(storage_name_);
+    const BlockMaskVector completed{true, false};
+    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed));
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed));
+    CacheLocationMapVector locations;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), keys, BlockMaskOffset{0}, locations));
+    ASSERT_EQ(keys.size(), locations.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto it = locations[i].find(ids[i]);
+        EXPECT_EQ(completed[i], it != locations[i].end() && it->second->status() == CLS_SERVING);
+    }
+}
+
+TEST_F(BatchAllocationTest, RankTailInvalidLengthsFailBeforeAllocation) {
+    std::vector<LocationSpecInfo> specs{{"k", 64, 2}};
+    Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    CacheLocationVector locations;
+    EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _)).Times(0);
+    for (const auto &lengths : std::vector<std::vector<uint64_t>>{{17, 12}, {UINT64_MAX}, {10}}) {
+        EXPECT_EQ(EC_BADARGS, cache_manager_->GenWriteLocationOnStorage(request_context_.get(), instance_id_,
+                  {11}, {}, instance_info_, registry_manager_->data_storage_manager_,
+                  storage_name_, storage_type_, locations, lengths));
+    }
+    specs[0].set_crc_slot_count(3);
+    std::string invalid;
+    EXPECT_FALSE(specs[0].ValidateRequiredFields(invalid));
+    Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _)).Times(0);
+    EXPECT_EQ(EC_BADARGS, cache_manager_->GenWriteLocationOnStorage(request_context_.get(), instance_id_, {11},
+              {}, instance_info_, registry_manager_->data_storage_manager_, storage_name_, storage_type_, locations, {17}));
+    specs[0].set_crc_slot_count(2);
+    const auto stored = specs[0].ToJsonString();
+    LocationSpecInfo restored;
+    ASSERT_TRUE(restored.FromJsonString(stored));
+    EXPECT_EQ(specs[0], restored);
+    EXPECT_NE(LocationSpecInfo("k", 64), restored);
+}
+
 TEST_F(BatchAllocationTest, MixedSizesForwardTwentySpecRequestsInOneBatchForEveryStorageType) {
     std::vector<LocationSpecInfo> specs;
     for (int i = 0; i < 20; ++i) {

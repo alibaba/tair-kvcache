@@ -236,7 +236,7 @@ void WriteLocationManager::Put(const std::string &write_session_id,
                                std::vector<std::string> &&location_ids,
                                std::unordered_set<std::string> &&location_spec_names,
                                int64_t write_timeout_seconds,
-                               CallBack callback) {
+                               CallBack callback, RankTailParts rank_tail_parts) {
     KVCM_LOG_DEBUG("Putting session %s with %zu keys and %zu location_ids, timeout: %ld seconds",
                    write_session_id.c_str(),
                    keys.size(),
@@ -247,6 +247,7 @@ void WriteLocationManager::Put(const std::string &write_session_id,
     unit_ptr->write_session_id = write_session_id;
     unit_ptr->expire_point = TimestampUtil::GetSteadyTimeUs() + write_timeout_seconds * 1000 * 1000;
     unit_ptr->callback = std::move(callback);
+    unit_ptr->write_location_info.rank_tail_parts = std::move(rank_tail_parts);
     unit_ptr->write_location_info.instance_id = std::move(instance_id);
     unit_ptr->write_location_info.keys = std::move(keys);
     unit_ptr->write_location_info.location_ids = std::move(location_ids);

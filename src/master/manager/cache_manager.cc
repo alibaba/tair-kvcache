@@ -702,10 +702,12 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                 WARN, "register instance failed: duplicate instance, mismatched fields: [%s]", mismatched_str.c_str());
             return {EC_DUPLICATE_ENTITY, {}};
         }
-        auto ec = TryCreateMetaSearcher(request_context, instance_id);
-        RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
-        PREFIX_LOG(INFO, "register instance OK");
-        return {ec, GetStorageConfigStr(request_context, instance_id)};
+        if (!instance_info->NeedsCrcSlotUpgrade(location_spec_infos)) {
+            auto ec = TryCreateMetaSearcher(request_context, instance_id);
+            RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
+            PREFIX_LOG(INFO, "register instance OK");
+            return {ec, GetStorageConfigStr(request_context, instance_id)};
+        }
     }
     auto ec = registry_manager_->RegisterInstance(request_context,
                                                   instance_group,
@@ -1144,7 +1146,7 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   const BlockMask &block_mask,
                                                   int32_t sw_size,
                                                   KeyVector &query_keys,
-                                                  CacheLocationVector &cache_locations) const {
+                                                  CacheLocationVector &cache_locations, bool require_rank_tail) const {
     const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
     if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
         return EC_UNIMPLEMENTED;
@@ -1156,7 +1158,7 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
     if (!keys.empty()) {
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
         ec = GetCacheLocationByQueryType(
-            meta_searcher, request_context, instance_id, query_type, keys, block_mask, sw_size, cache_locations);
+            meta_searcher, request_context, instance_id, query_type, keys, block_mask, sw_size, cache_locations, require_rank_tail);
     } else {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
@@ -1164,7 +1166,7 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
         query_keys = gen_keys;
         ec = GetCacheLocationByQueryType(
-            meta_searcher, request_context, instance_id, query_type, gen_keys, block_mask, sw_size, cache_locations);
+            meta_searcher, request_context, instance_id, query_type, gen_keys, block_mask, sw_size, cache_locations, require_rank_tail);
     }
     return ec;
 }
@@ -1177,7 +1179,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                                const TokenIdsVector &tokens,
                                const BlockMask &block_mask,
                                int32_t sw_size,
-                               const std::vector<std::string> &location_spec_names) {
+                               const std::vector<std::string> &location_spec_names, bool require_rank_tail) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -1201,7 +1203,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                                    block_mask,
                                    sw_size,
                                    query_keys,
-                                   cache_locations);
+                                   cache_locations, require_rank_tail);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count actual hits (non-empty id), not total returned entries.
     // BatchGet/ReverseRollSW pad misses with empty CacheLocation objects.
@@ -1566,7 +1568,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               const std::vector<std::string> &location_spec_group_names,
                               int64_t write_timeout_seconds,
                               int32_t min_replica_count,
-                              std::optional<StorageReplicaRequirement> storage_replica_requirement) {
+                              std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                              const std::vector<uint64_t> &crc_id_lengths) {
     SPAN_TRACER(request_context);
     const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
     if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
@@ -1619,7 +1622,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         min_replica_count = requirement.min_location_count;
     }
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    if (!location_spec_group_names.empty()) {
+    if (!location_spec_group_names.empty() || !crc_id_lengths.empty()) {
         // The group names are per *block*. A token-only request carries no
         // block keys (they are generated from the tokens below), so the block
         // count must come from the tokens in that case -- otherwise a valid
@@ -1631,7 +1634,12 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec_bs, StartWriteCacheInfo, "start write cache failed");
             block_count = tokens.size() / block_size;
         }
+        if (!crc_id_lengths.empty() && crc_id_lengths.size() != block_count) {
+            request_context->error_tracer()->AddErrorMsg("crc_id_lengths must match the original block count");
+            return {EC_BADARGS, StartWriteCacheInfo{}};
+        }
         auto check_ec =
+            location_spec_group_names.empty() ? EC_OK :
             CheckLocationSpecGroupNames(request_context, instance_id, block_count, location_spec_group_names);
         RETURN_IF_EC_NOT_OK_WITH_TYPE(check_ec, StartWriteCacheInfo);
     }
@@ -1659,7 +1667,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                      min_replica_count,
                                      new_keys_tiered_targets,
                                      target_storage_type,
-                                     excluded_storage_types);
+                                     excluded_storage_types, crc_id_lengths);
     } else {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec_temp, StartWriteCacheInfo, "start write cache failed");
@@ -1677,12 +1685,13 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                      min_replica_count,
                                      new_keys_tiered_targets,
                                      target_storage_type,
-                                     excluded_storage_types);
+                                     excluded_storage_types, crc_id_lengths);
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerFilterWriteCache);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
     std::vector<std::string> location_ids;
+    std::vector<uint64_t> write_id_lengths;
     std::string write_session_id = StringUtil::GenerateRandomString(32);
     if (new_keys.empty()) {
         // if no new keys, delete this write_session_id as soon as possible
@@ -1690,6 +1699,17 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     } else {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, GenWriteLocation);
+        if (!crc_id_lengths.empty()) {
+            write_id_lengths.reserve(new_keys.size());
+            for (size_t i = 0; i < crc_id_lengths.size(); ++i) {
+                if (!IsIndexInMaskRange(block_mask, i)) {
+                    write_id_lengths.push_back(crc_id_lengths[i]);
+                }
+            }
+            if (std::all_of(write_id_lengths.begin(), write_id_lengths.end(), [](uint64_t length) { return !length; })) {
+                write_id_lengths.clear();
+            }
+        }
         ec = GenWriteLocation(request_context,
                               instance_id,
                               new_keys,
@@ -1697,7 +1717,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               new_keys_tiered_targets,
                               new_locations,
                               target_storage_type,
-                              excluded_storage_types);
+                              excluded_storage_types,
+                              write_id_lengths);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
@@ -1718,9 +1739,14 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, PutWriteLocationManager);
     constexpr int64_t kMaxWriteTimeoutSeconds = 1800;
     std::unordered_set<std::string> write_location_spec_names;
-    for (const auto &location : new_locations) {
+    WriteLocationManager::RankTailParts rank_tail_parts;
+    for (size_t i = 0; i < new_locations.size(); ++i) {
+        const auto &location = new_locations[i];
         if (location == nullptr) {
             continue;
+        }
+        if (!write_id_lengths.empty() && write_id_lengths[i]) {
+            rank_tail_parts.emplace(i, location->location_specs());
         }
         for (const auto &spec : location->location_specs()) {
             write_location_spec_names.insert(spec.name());
@@ -1744,7 +1770,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 succeed_block,
                 CacheManager::FinishWriteCacheOptions::WithWriteLocationInfo(std::move(write_location_info)));
             static_cast<void>(ec);
-        });
+        }, std::move(rank_tail_parts));
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, PutWriteLocationManager);
     auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
     start_write_event->SetEventTriggerTime();
@@ -1964,6 +1990,10 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                 .location_id = location_info.location_ids[block_key_idx],
                 .new_status = CacheLocationStatus::CLS_SERVING,
             };
+            const auto protected_parts = location_info.rank_tail_parts.find(block_key_idx);
+            if (protected_parts != location_info.rank_tail_parts.end()) {
+                task.expected_rank_tail_parts = &protected_parts->second;
+            }
             task.spec_checksums.reserve(options.checksum_batches.size());
             for (auto &batch : options.checksum_batches) {
                 task.spec_checksums.push_back({batch.location_spec_name, std::move(batch.checksums[block_key_idx])});
@@ -2060,10 +2090,46 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     auto finish_write_event = std::make_shared<FinishWriteCacheEvent>(instance_id);
     finish_write_event->SetEventTriggerTime();
     finish_write_event->SetAddtionalArgs(write_session_id, success_block_mask);
+    for (size_t i = 0; ec == EC_OK && !location_info.rank_tail_parts.empty() && i < out_batch_results.size(); ++i) {
+        if (out_batch_results[i].size() != 1 || out_batch_results[i].front() != EC_OK) ec = EC_PARTIAL_OK;
+    }
     if (event_manager_) {
         event_manager_->Publish(finish_write_event);
     }
     return ec;
+}
+
+ErrorCode CacheManager::ReportCorruptPart(RequestContext *context, const std::string &instance_id, int64_t key,
+                                          const std::string &spec_name, const std::string &raw_uri) {
+    const DataStorageUri uri(raw_uri);
+    uint64_t generation = 0;
+    uri.GetParamAs("crc_generation", generation);
+    if (instance_id.empty() || spec_name.empty() || !uri.Valid() || uri.GetProtocol() != "pace" ||
+        uri.GetParam("crc_format") != "rank_tail_v1" || !generation || uri.GetParam("crc_incarnation").empty()) {
+        return EC_BADARGS;
+    }
+    const auto [ec, searcher] = CheckInputAndGetMetaSearcher(context, instance_id, {key}, {});
+    if (ec != EC_OK) return ec;
+    std::vector<CacheLocationMap> locations;
+    const auto lookup_ec = searcher->BatchGetLocation(context, {key}, BlockMaskOffset{0}, locations);
+    if (lookup_ec != EC_OK) return lookup_ec == EC_NOENT ? EC_OK : lookup_ec;
+    if (locations.size() != 1) return EC_MISMATCH;
+    for (const auto &[id, location] : locations.front()) {
+        if (!location || location->status() != CLS_SERVING ||
+            location->type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) continue;
+        const auto &specs = location->location_specs();
+        if (std::none_of(specs.begin(), specs.end(), [&](const auto &spec) {
+                return spec.name() == spec_name && spec.uri() == raw_uri;
+            })) continue;
+        MetaSearcher::DeleteLocationSpecsTask task{id, {spec_name}};
+        task.quarantine_uri = raw_uri;
+        std::vector<std::vector<ErrorCode>> results;
+        const auto write_ec = searcher->BatchDeleteLocationSpecs(context, {key}, {{std::move(task)}}, results);
+        if (write_ec != EC_OK) return write_ec;
+        if (results.size() != 1 || results.front().size() != 1) return EC_MISMATCH;
+        if (results.front().front() != EC_OK) return results.front().front();
+    }
+    return EC_OK;
 }
 
 ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
@@ -2357,7 +2423,8 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                          int32_t min_replica_count,
                                          std::vector<std::string> &new_keys_tiered_targets,
                                          std::optional<DataStorageType> target_storage_type,
-                                         const std::vector<DataStorageType> &excluded_storage_types) {
+                                         const std::vector<DataStorageType> &excluded_storage_types,
+                                         const std::vector<uint64_t> &crc_id_lengths) {
     if (target_storage_type || !excluded_storage_types.empty() || min_replica_count > 1) {
         return FilterWriteCacheWithMinReplica(request_context,
                                               instance_id,
@@ -2370,7 +2437,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                               min_replica_count,
                                               new_keys_tiered_targets,
                                               target_storage_type,
-                                              excluded_storage_types);
+                                              excluded_storage_types, crc_id_lengths);
     }
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
@@ -2379,6 +2446,12 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
+    if (!crc_id_lengths.empty()) {
+        if (crc_id_lengths.size() != location_maps.size()) return EC_BADARGS;
+        for (size_t i = 0; i < location_maps.size(); ++i) {
+            if (crc_id_lengths[i]) MetaSearcher::KeepRankTailLocations(location_maps[i], crc_id_lengths[i]);
+        }
+    }
     auto policy = genSelectLocationPolicy(request_context, instance_id);
     if (!policy) {
         return EC_ERROR;
@@ -2418,6 +2491,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     auto existsForWrite =
         [&](size_t i, const CacheLocationMap &m, std::vector<std::string> &out_prune_loc_ids) -> bool {
         const auto *spec_names = requestedSpecNames(i);
+        if (!spec_names && !crc_id_lengths.empty() && crc_id_lengths[i]) spec_names = &all_spec_names;
         if (spec_names == nullptr) {
             return policy->ExistsForWrite(m, check_loc_data_exist, out_prune_loc_ids);
         }
@@ -2524,7 +2598,8 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                                                        int32_t min_replica_count,
                                                        std::vector<std::string> &new_keys_tiered_targets,
                                                        std::optional<DataStorageType> target_storage_type,
-                                                       const std::vector<DataStorageType> &excluded_storage_types) {
+                                                       const std::vector<DataStorageType> &excluded_storage_types,
+                                         const std::vector<uint64_t> &crc_id_lengths) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     static const BlockMask empty_block_mask = static_cast<size_t>(0);
@@ -2532,6 +2607,12 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
+    if (!crc_id_lengths.empty()) {
+        if (crc_id_lengths.size() != location_maps.size()) return EC_BADARGS;
+        for (size_t i = 0; i < location_maps.size(); ++i) {
+            if (crc_id_lengths[i]) MetaSearcher::KeepRankTailLocations(location_maps[i], crc_id_lengths[i]);
+        }
+    }
     auto policy = genSelectLocationPolicy(request_context, instance_id);
     if (!policy) {
         return EC_ERROR;
@@ -2562,7 +2643,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     static const std::vector<std::string> empty_spec_names;
     auto existsForWrite =
         [&](size_t i, const CacheLocationMap &m, std::vector<std::string> &out_prune_loc_ids) -> bool {
-        const std::vector<std::string> *spec_names = &empty_spec_names;
+        const auto *spec_names = !crc_id_lengths.empty() && crc_id_lengths[i] ? &all_spec_names : &empty_spec_names;
         if (instance_info && i < location_spec_group_names.size() && !location_spec_group_names[i].empty()) {
             const auto &groups = instance_info->location_spec_groups();
             auto it = std::lower_bound(
@@ -2796,7 +2877,8 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
                                      const std::string &unique_name,
                                      std::vector<DataStorageUri> &allocated_uris,
                                      std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                                     bool &is_create_success) {
+                                     bool &is_create_success,
+                                     const std::vector<uint64_t> &crc_id_lengths) {
     // avoid use file across tp ranks
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
@@ -2834,9 +2916,33 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
         if (block_keys.empty()) {
             continue;
         }
-        requests.push_back({std::move(block_keys), static_cast<size_t>(spec_info.size())});
-        request_keys_idx.push_back(std::move(keys_idx));
-        request_specs.push_back(&spec_info);
+        if (crc_id_lengths.empty()) {
+            requests.push_back({std::move(block_keys), static_cast<size_t>(spec_info.size())});
+            request_keys_idx.push_back(std::move(keys_idx));
+            request_specs.push_back(&spec_info);
+            continue;
+        }
+        // Map each spec's selected keys back to their original lengths. Group equal
+        // layouts for batch allocation while keeping the result index of each key.
+        std::unordered_map<uint64_t, size_t> by_length;
+        for (size_t j = 0; j < keys_idx.size(); ++j) {
+            const size_t i = keys_idx[j];
+            const uint64_t length = crc_id_lengths[i];
+            const auto [it, inserted] = by_length.emplace(length, requests.size());
+            if (inserted) {
+                DataStorageCreateRequest request{{}, static_cast<size_t>(spec_info.size()),
+                                                 length ? spec_info.crc_slot_count() : 0, length};
+                size_t bytes = 0;
+                if (!request.PhysicalSize(bytes)) {
+                    return EC_BADARGS;
+                }
+                requests.push_back(std::move(request));
+                request_keys_idx.emplace_back();
+                request_specs.push_back(&spec_info);
+            }
+            requests[it->second].keys.push_back(std::move(block_keys[j]));
+            request_keys_idx[it->second].push_back(i);
+        }
     }
     if (requests.empty()) {
         return EC_OK;
@@ -2889,7 +2995,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                                                   const std::shared_ptr<DataStorageManager> &data_storage_manager,
                                                   const std::string &storage_name,
                                                   DataStorageType storage_type,
-                                                  CacheLocationVector &out_locations) {
+                                                  CacheLocationVector &out_locations,
+                                                  const std::vector<uint64_t> &crc_id_lengths) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
 
@@ -2897,6 +3004,12 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         return EC_BADARGS;
     }
 
+    if (!crc_id_lengths.empty() && crc_id_lengths.size() != keys.size()) {
+        return EC_BADARGS;
+    }
+    if (!crc_id_lengths.empty() && storage_type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
+        return EC_UNIMPLEMENTED;
+    }
     if (keys.empty()) {
         return EC_OK;
     }
@@ -2916,7 +3029,7 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                               ? instance_info->location_spec_infos().front().size()
                               : 0;
 
-    if (merge) {
+    if (merge && crc_id_lengths.empty()) {
         auto ec = CreateInSingleBatch(request_context,
                                       instance_id,
                                       keys,
@@ -2939,7 +3052,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                                storage_name,
                                allocated_uris,
                                key_to_uris,
-                               is_create_success);
+                               is_create_success,
+                               crc_id_lengths);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "CreateBySpec failed");
     }
 
@@ -2988,7 +3102,8 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
                                          const std::vector<std::string> &tiered_targets,
                                          CacheLocationVector &new_locations,
                                          std::optional<DataStorageType> target_storage_type,
-                                         const std::vector<DataStorageType> &excluded_storage_types) {
+                                         const std::vector<DataStorageType> &excluded_storage_types,
+                                         const std::vector<uint64_t> &crc_id_lengths) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
 
@@ -3085,9 +3200,13 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
         }
         new_locations.clear();
     };
+    if (!crc_id_lengths.empty() && crc_id_lengths.size() != keys.size()) {
+        return EC_BADARGS;
+    }
     const bool has_sgn = !location_spec_group_names.empty();
     for (const auto &[storage_name, indices] : indices_by_storage) {
         KeyVector sub_keys;
+        std::vector<uint64_t> sub_lengths;
         std::vector<std::string_view> sub_sgn;
         sub_keys.reserve(indices.size());
         if (has_sgn) {
@@ -3095,9 +3214,15 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
         }
         for (size_t idx : indices) {
             sub_keys.push_back(keys[idx]);
+            if (!crc_id_lengths.empty()) {
+                sub_lengths.push_back(crc_id_lengths[idx]);
+            }
             if (has_sgn) {
                 sub_sgn.push_back(location_spec_group_names[idx]);
             }
+        }
+        if (std::none_of(sub_lengths.begin(), sub_lengths.end(), [](uint64_t length) { return length != 0; })) {
+            sub_lengths.clear();
         }
         CacheLocationVector sub_locations;
         auto ec = GenWriteLocationOnStorage(request_context,
@@ -3108,7 +3233,8 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
                                             data_storage_manager,
                                             storage_name,
                                             type_by_storage[storage_name],
-                                            sub_locations);
+                                            sub_locations,
+                                            sub_lengths);
         if (ec != EC_OK) {
             rollback_generated_locations(&sub_locations);
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "GenWriteLocationOnStorage failed");
@@ -5300,7 +5426,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                     const KeyVector &keys,
                                                     const BlockMask &block_mask,
                                                     int32_t sw_size,
-                                                    CacheLocationVector &cache_locations) const {
+                                                    CacheLocationVector &cache_locations, bool require_rank_tail) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto policy = genSelectLocationPolicy(request_context, instance_id);
@@ -5310,11 +5436,11 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
-        ec = meta_searcher->BatchGetBestLocation(request_context, keys, cache_locations, policy.get());
+        ec = meta_searcher->BatchGetBestLocation(request_context, keys, cache_locations, policy.get(), require_rank_tail);
         break;
     }
     case QueryType::QT_PREFIX_MATCH: {
-        ec = meta_searcher->PrefixMatch(request_context, keys, block_mask, cache_locations, policy.get());
+        ec = meta_searcher->PrefixMatch(request_context, keys, block_mask, cache_locations, policy.get(), require_rank_tail);
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
@@ -5322,7 +5448,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
             request_context->error_tracer()->AddErrorMsg("QT_REVERSE_ROLL_SW_MATCH bad args");
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "bad keys size: %zu, %d", keys.size(), sw_size);
         }
-        ec = meta_searcher->ReverseRollSlideWindowMatch(request_context, keys, sw_size, cache_locations, policy.get());
+        ec = meta_searcher->ReverseRollSlideWindowMatch(request_context, keys, sw_size, cache_locations, policy.get(), require_rank_tail);
         break;
     }
     default:

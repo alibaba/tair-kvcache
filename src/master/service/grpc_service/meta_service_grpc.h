@@ -65,6 +65,8 @@ private:
     bool PrepareFinishWriteCache(RequestContext *request_context,
                                  const proto::meta::FinishWriteCacheRequest *request,
                                  proto::meta::CommonResponse *response);
+    bool PrepareReportCorruptPart(RequestContext *, const proto::meta::ReportCorruptPartRequest *,
+                                  proto::meta::CommonResponse *) { return true; }
     bool PrepareRemoveCache(RequestContext *request_context,
                             const proto::meta::RemoveCacheRequest *request,
                             proto::meta::CommonResponse *response);

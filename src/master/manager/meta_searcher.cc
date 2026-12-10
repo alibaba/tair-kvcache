@@ -1687,6 +1687,41 @@ MetaSearcher::MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_indexer,
 
 MetaSearcher::~MetaSearcher() = default;
 
+void MetaSearcher::KeepRankTailLocations(CacheLocationMap &locations, uint64_t write_id_bytes) {
+    auto eligible = [write_id_bytes](const LocationSpec &spec) {
+        DataStorageUri uri(spec.uri());
+        if (uri.GetProtocol() != kTairMempoolUriScheme || !uri.HasParamWithPrefix("crc_")) return false;
+        if (!write_id_bytes) return true; // Let the reader diagnose malformed marked records.
+        uint64_t id_bytes = 0, slots = 0, generation = 0;
+        uri.GetParamAs("crc_id_bytes", id_bytes);
+        uri.GetParamAs("crc_slots", slots);
+        uri.GetParamAs("crc_generation", generation);
+        return uri.GetParam("crc_format") == "rank_tail_v1" && id_bytes == write_id_bytes && slots && generation &&
+               !uri.GetParam("crc_incarnation").empty() && !uri.GetParam("crc_provider").empty();
+    };
+    for (auto it = locations.begin(); it != locations.end();) {
+        auto &loc = it->second;
+        if (!loc || loc->type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
+            it = locations.erase(it);
+            continue;
+        }
+        const auto &specs = loc->location_specs();
+        std::vector<LocationSpec> protected_specs;
+        std::copy_if(specs.begin(), specs.end(), std::back_inserter(protected_specs), eligible);
+        if (protected_specs.empty()) {
+            it = locations.erase(it);
+            continue;
+        }
+        if (protected_specs.size() != specs.size()) {
+            auto filtered = std::make_shared<CacheLocation>(*loc);
+            filtered->set_spec_size(protected_specs.size());
+            filtered->set_location_specs(std::move(protected_specs));
+            loc = std::move(filtered);
+        }
+        ++it;
+    }
+}
+
 std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results) {
     std::stringstream result_stream;
 
@@ -1712,13 +1747,16 @@ std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<Erro
 ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
                                                     const KeyVector &keys,
                                                     CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy) const {
+                                                    SelectLocationPolicy *policy, bool require_rank_tail) const {
     out_locations.clear();
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CacheLocationMapVector location_maps;
     auto result = meta_indexer_->GetLocations(request_context, keys, location_maps);
+    if (require_rank_tail) {
+        for (auto &locations : location_maps) KeepRankTailLocations(locations);
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
 
     KeyVector prune_keys;
@@ -1778,7 +1816,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const BlockMask &input_mask,
                                     CacheLocationVector &out_locations,
-                                    SelectLocationPolicy *policy) const {
+                                    SelectLocationPolicy *policy, bool require_rank_tail) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     KeyVector query_keys;
@@ -1794,7 +1832,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
-    ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy);
+    ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy, require_rank_tail);
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
     }
@@ -1804,7 +1842,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
 ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
                                              const KeyVector &keys,
                                              CacheLocationVector &out_locations,
-                                             SelectLocationPolicy *policy) const {
+                                             SelectLocationPolicy *policy, bool require_rank_tail) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
@@ -1816,6 +1854,9 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CacheLocationMapVector location_maps;
     auto result = meta_indexer_->GetLocations(request_context, keys, location_maps);
+    if (require_rank_tail) {
+        for (auto &locations : location_maps) KeepRankTailLocations(locations);
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
@@ -2052,7 +2093,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                                     const KeyVector &keys,
                                                     int32_t sw_size,
                                                     CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy) const {
+                                                    SelectLocationPolicy *policy, bool require_rank_tail) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     assert(keys.size() >= sw_size);
@@ -2068,6 +2109,9 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CacheLocationMapVector location_maps;
     auto result = meta_indexer_->GetLocations(request_context, keys, location_maps);
+    if (require_rank_tail) {
+        for (auto &locations : location_maps) KeepRankTailLocations(locations);
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     bool is_match = false;
     CacheLocationVector temp_sw_locations;
@@ -3367,7 +3411,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
                                    size_t key_index,
                                    CacheLocationVector &locs,
                                    PropertyMap &upsert_property_map) -> LocationModifierResult {
-        (void)upsert_property_map;
+
         if (acquire_write_lease && !write_lease_attempted) {
             std::tie(write_lease_ec, write_lease) = acquire_write_lease();
             write_lease_attempted = true;
@@ -3413,6 +3457,10 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
             return {ModifierAction::MA_SKIP, std::move(modifier_ecs)};
         }
 
+        if (!task.quarantine_uri.empty() && (task.spec_names.size() != 1 || locs[0]->status() != CLS_SERVING ||
+            locs[0]->type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL)) {
+            return {ModifierAction::MA_SKIP, std::move(modifier_ecs)};
+        }
         std::uint64_t validated_total_size = 0;
         const bool old_specs_validated = locs[0]->GetValidatedTotalSize(validated_total_size);
         std::unordered_set<std::string> delete_spec_names(task.spec_names.begin(), task.spec_names.end());
@@ -3421,7 +3469,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         kept_specs.reserve(locs[0]->location_specs().size());
         deleted_specs.reserve(task.spec_names.size());
         for (const auto &spec : locs[0]->location_specs()) {
-            if (delete_spec_names.count(spec.name()) == 0) {
+            if (delete_spec_names.count(spec.name()) == 0 ||
+                (!task.quarantine_uri.empty() && task.quarantine_uri != spec.uri())) {
                 kept_specs.push_back(spec);
             } else {
                 deleted_specs.push_back(spec);
@@ -3433,7 +3482,15 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
 
         const std::uint64_t deleted_specs_size = GetLocationSpecsSize(deleted_specs);
         flat_deleted_specs_size[key_index] = std::make_pair(locs[0]->type(), deleted_specs_size);
-        if (kept_specs.empty()) {
+        if (!task.quarantine_uri.empty()) {
+            // Preserve evidence alongside the source key. A stale A->B mapping does not
+            // prove ownership of B and must never enter the physical delete queue.
+            const auto &spec = deleted_specs.front();
+            const std::string property = PROPERTY_BLOCK_PREFIX + "crc_quarantine#" +
+                                         std::to_string(loc_id.size()) + "#" + loc_id + spec.name();
+            upsert_property_map[property] = spec.ToJsonString();
+        }
+        if (kept_specs.empty() && task.quarantine_uri.empty()) {
             if (!deleted_location_ages.empty() && locs[0]->create_time() > 0) {
                 const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
                 if (now_us >= locs[0]->create_time()) {
@@ -3447,6 +3504,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
             new_loc->set_id(*interned_location_id);
         }
+        if (kept_specs.empty()) new_loc->set_status(CLS_NOT_FOUND);
         new_loc->set_location_specs(std::move(kept_specs));
         new_loc->set_spec_size(new_loc->location_specs().size());
         if (old_specs_validated && deleted_specs_size <= validated_total_size) {
@@ -3552,6 +3610,17 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                                   loc_id.c_str(),
                                   ec);
                 }
+                continue;
+            }
+            const auto *expected = batch_tasks[key_index][loc_index].expected_rank_tail_parts;
+            if (expected != nullptr &&
+                (locs[loc_index]->status() != CLS_WRITING ||
+                 !std::equal(expected->begin(), expected->end(),
+                             locs[loc_index]->location_specs().begin(), locs[loc_index]->location_specs().end(),
+                             [](const LocationSpec &a, const LocationSpec &b) {
+                                 return a.name() == b.name() && a.uri() == b.uri();
+                             }))) {
+                modifier_ecs[loc_index] = EC_MISMATCH;
                 continue;
             }
             updated = true;

@@ -3404,6 +3404,68 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsContinuesMergeAfterPartialBl
     ASSERT_EQ((std::set<std::string>{"linear_0", "full_3"}), spec_names);
 }
 
+TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLocation) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const std::string old_uri = "pace://pool/10?size=32";
+    const std::string tail_uri = "pace://pool/20?size=32&crc_format=rank_tail_v1&crc_slots=4&crc_id_bytes=16"
+                                 "&crc_generation=2&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
+    const MetaSearcher::KeyVector keys{10001};
+    auto store = [&](const std::string &id, const std::string &uri) {
+        std::vector<ErrorCode> per_key;
+        return meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), keys,
+            {{{id, type, CLS_SERVING, {LocationSpec("k", uri)}}}}, per_key);
+    };
+    auto maps = [&] {
+        CacheLocationMapVector result;
+        EXPECT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, BlockMask{}, result));
+        return result.front();
+    };
+    ASSERT_EQ(EC_OK, store("old", old_uri));
+    auto original = maps();
+    auto write_candidates = original;
+    MetaSearcher::KeepRankTailLocations(write_candidates, 16);
+    EXPECT_TRUE(write_candidates.empty());
+    ASSERT_EQ(EC_OK, store("new", tail_uri));
+    write_candidates = maps();
+    MetaSearcher::KeepRankTailLocations(write_candidates, 16);
+    ASSERT_EQ(1u, write_candidates.size());
+    EXPECT_TRUE(write_candidates.count("new"));
+    auto read_candidates = maps();
+    MetaSearcher::KeepRankTailLocations(read_candidates);
+    ASSERT_EQ(1u, read_candidates.size());
+    EXPECT_EQ(tail_uri, read_candidates.at("new")->location_specs()[0].uri());
+    EXPECT_EQ(old_uri, maps().at("old")->location_specs()[0].uri());
+}
+
+TEST_F(MetaSearcherTest, QuarantineRequiresMatchingServingSpecAndPreservesSiblings) {
+    const std::string id = "owner";
+    const std::string saved = "pace://pool/42?crc_format=rank_tail_v1&crc_generation=2&crc_incarnation=boot";
+    const std::vector<MetaSearcher::MergeLocationSpecsTask> parts{{id, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        CLS_SERVING, {LocationSpec("a", saved), LocationSpec("b", saved + "2")}}};
+    std::vector<ErrorCode> ecs;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {79}, {parts}, ecs));
+    MetaSearcher::DeleteLocationSpecsTask task{id, {"a"}};
+    std::vector<std::vector<ErrorCode>> result;
+    auto report = [&](const std::string &observed) {
+        task.quarantine_uri = observed;
+        return meta_searcher_->BatchDeleteLocationSpecs(request_context_.get(), {79}, {{task}}, result);
+    };
+    auto visible = [&] {
+        std::vector<CacheLocationMap> maps;
+        EXPECT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {79}, BlockMaskOffset{0}, maps));
+        return maps.at(0).at(id)->location_specs();
+    };
+    ASSERT_EQ(EC_OK, report(saved + "_stale"));
+    EXPECT_EQ(2u, visible().size());
+    ASSERT_EQ(EC_OK, report(saved));
+    auto remaining = visible();
+    ASSERT_EQ(1u, remaining.size());
+    EXPECT_EQ("b", remaining.front().name());
+    EXPECT_EQ(saved + "2", remaining.front().uri());
+    ASSERT_EQ(EC_OK, report(saved));
+    EXPECT_EQ(1u, visible().size());
+}
+
 TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
     MetaSearcher::KeyVector keys = {10003};
     const std::string location_id = "event_report#mem#127.0.0.1:8080";

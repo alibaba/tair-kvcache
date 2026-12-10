@@ -517,6 +517,11 @@ std::enable_if_t<std::is_same_v<T, proto::meta::LocationSpecInfo> || std::is_sam
 ProtoConvert::LocationSpecInfoToProto(const LocationSpecInfo &location_spec_info, T *proto_location_spec_info) {
     proto_location_spec_info->set_name(location_spec_info.name());
     proto_location_spec_info->set_size(location_spec_info.size());
+    if (location_spec_info.crc_slot_count()) {
+        proto_location_spec_info->set_crc_slot_count(location_spec_info.crc_slot_count());
+    } else {
+        proto_location_spec_info->clear_crc_slot_count();
+    }
 }
 
 template <typename T>
@@ -524,6 +529,7 @@ std::enable_if_t<std::is_same_v<T, proto::meta::LocationSpecInfo> || std::is_sam
 ProtoConvert::LocationSpecInfoFromProto(const T *proto_location_spec_info, LocationSpecInfo &location_spec_info) {
     location_spec_info.set_name(proto_location_spec_info->name());
     location_spec_info.set_size(proto_location_spec_info->size());
+    location_spec_info.set_crc_slot_count(proto_location_spec_info->crc_slot_count());
 }
 
 template <typename T>

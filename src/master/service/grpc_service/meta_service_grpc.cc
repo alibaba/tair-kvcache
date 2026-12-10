@@ -343,6 +343,7 @@ private:
         ADD_METHOD(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse);
         ADD_METHOD(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse);
         ADD_METHOD(FinishWriteCache, FinishWriteCacheRequest, CommonResponse);
+        ADD_METHOD(ReportCorruptPart, ReportCorruptPartRequest, CommonResponse);
         ADD_METHOD(RemoveCache, RemoveCacheRequest, CommonResponse);
         ADD_METHOD(TrimCache, TrimCacheRequest, CommonResponse);
         ADD_METHOD(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse);

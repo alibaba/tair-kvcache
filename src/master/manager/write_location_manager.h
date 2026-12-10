@@ -21,11 +21,13 @@ class WriteLocationManager {
 public:
     WriteLocationManager();
     ~WriteLocationManager();
+    using RankTailParts = std::map<size_t, std::vector<LocationSpec>>;
     struct WriteLocationInfo {
         std::string instance_id;
         std::vector<int64_t> keys;
         std::vector<std::string> location_ids;
         std::unordered_set<std::string> location_spec_names;
+        RankTailParts rank_tail_parts;
     };
     enum class TakeResult {
         SUCCESS,
@@ -50,7 +52,7 @@ public:
              std::vector<std::string> &&location_ids,
              std::unordered_set<std::string> &&location_spec_names,
              int64_t write_timeout_seconds,
-             CallBack callback);
+             CallBack callback, RankTailParts rank_tail_parts = {});
     void Put(const std::string &write_session_id,
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,

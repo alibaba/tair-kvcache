@@ -187,6 +187,10 @@ message CacheLocation {
 message LocationSpecInfo {
     string name = 1; // 由外部确定，用于描述单个block内的多个分块。举例比如2TP部署，可以是有TP0、TP1。
     int64 size = 2;
+    // Keep historical registration JSON unchanged when no slots are declared.
+    oneof crc_layout_registration {
+        uint32 crc_slot_count = 3;
+    }
 }
 
 message ModelDeployment {
@@ -348,6 +352,10 @@ message GetCacheLocationRequest {
     // Opt in to stored checksum values on returned locations. False avoids the
     // value copy and protobuf-binary encoding; JSON may still print defaults.
     bool include_checksums = 9;
+    // Select among protected replicas before composing a hit or matching a prefix.
+    oneof rank_tail_selection {
+        bool require_rank_tail = 10;
+    }
 }
 
 message CacheLocationVector {
@@ -447,6 +455,8 @@ message StartWriteCacheRequest {
     // 按指定或排除类型统计 Location 数量，与非 0 的 min_replica_count 互斥。
     // 每次每个待写 key 至多分配一份；排除模式允许 Mark 在数量已达标时触发补写。
     StorageReplicaRequirement storage_replica_requirement = 8;
+    // One identity length per original block. Missing or zero uses the ordinary layout.
+    repeated uint64 crc_id_lengths = 9;
 }
 
 message StartWriteCacheResponse {
@@ -485,6 +495,14 @@ message FinishWriteCacheRequest {
 }
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况
+message ReportCorruptPartRequest {
+    string trace_id = 1;
+    string instance_id = 2;
+    oneof observed_key { int64 block_key = 3; }
+    string spec_name = 4;
+    string uri = 5; // Exact stored URI returned by lookup, including allocation generation and incarnation.
+}
+
 message RemoveCacheRequest {
     string trace_id = 1;
     string instance_id = 2;
@@ -549,6 +567,7 @@ service MetaService {
     // 不论写Cache成功与否，都调用这个
     rpc FinishWriteCache(FinishWriteCacheRequest) returns (CommonResponse);
     // 删除指定key的cache，用于修复用户反馈的单query异常
+    rpc ReportCorruptPart(ReportCorruptPartRequest) returns (CommonResponse);
     rpc RemoveCache(RemoveCacheRequest) returns (CommonResponse);
     // 删除全部cache或者meta，允许指定时间
     rpc TrimCache(TrimCacheRequest) returns (CommonResponse);

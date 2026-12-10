@@ -448,6 +448,19 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                            "register instance failed: duplicate instance, mismatched fields: [%s]",
                                            mismatched_str.c_str());
         }
+        if (existing->NeedsCrcSlotUpgrade(location_spec_infos)) {
+            // Publish a new immutable snapshot only after persistence. The registry writer lock
+            // serializes concurrent upgrades and prevents a legacy registration from clearing slots.
+            auto specs = existing->location_spec_infos();
+            for (size_t i = 0; i < specs.size(); ++i) {
+                if (!specs[i].crc_slot_count()) specs[i].set_crc_slot_count(location_spec_infos[i].crc_slot_count());
+            }
+            auto upgraded = std::make_shared<InstanceInfo>(*existing);
+            upgraded->set_location_spec_infos(specs);
+            const auto ec = UpsertRegistryField(instance_id, instance_id, upgraded.get());
+            if (ec != EC_OK) return ec;
+            it->second = std::move(upgraded);
+        }
         return EC_OK;
     }
     auto instance_info = std::make_shared<InstanceInfo>(instance_group_iter->second->global_quota_group_name(),
