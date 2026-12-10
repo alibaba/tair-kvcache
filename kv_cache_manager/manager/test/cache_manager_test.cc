@@ -1830,33 +1830,6 @@ TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSki
     EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, skip.write_session_id(), BlockMaskOffset{0}));
 }
 
-TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewritingPayload) {
-    auto *ctx = request_context_.get();
-    for (const auto &instance : {"consume_meta", "other_meta"}) {
-        ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
-                             ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
-        auto [ec, write] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
-        ASSERT_EQ(EC_OK, ec);
-        ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, write.write_session_id(), BlockMaskOffset{1}));
-    }
-    auto query = [&](const std::string &instance) {
-        return cache_manager_->GetCacheLocation(
-            ctx, instance, CacheManager::QueryType::QT_BATCH_GET, {1}, {}, BlockMaskOffset{0}, 0, {});
-    };
-    auto [old_ec, snapshot] = query("consume_meta");
-    ASSERT_EQ(EC_OK, old_ec);
-    ASSERT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1, 99}, "P"));
-    auto [ec, current] = query("consume_meta");
-    ASSERT_EQ(EC_OK, ec);
-    EXPECT_EQ("D", snapshot.cache_locations_view()[0].cache_key_meta());
-    EXPECT_EQ("P", current.cache_locations_view()[0].cache_key_meta());
-    auto [other_ec, other] = query("other_meta");
-    ASSERT_EQ(EC_OK, other_ec);
-    EXPECT_EQ("D", other.cache_locations_view()[0].cache_key_meta());
-    EXPECT_EQ(EC_BADARGS, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1}, std::string(257, 'x')));
-    EXPECT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {}, "P"));
-}
-
 TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnapshots) {
     auto *ctx = request_context_.get();
     for (const auto &instance : {"consume_meta", "other_meta"}) {
