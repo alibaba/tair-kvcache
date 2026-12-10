@@ -821,6 +821,8 @@ public:
 
     void TearDown() override {
         cache_reclaimer_->Stop();
+        // The destructor joins sampling workers that can still be using the stubs after Stop().
+        cache_reclaimer_.reset();
         mm_->Stop();
 
         instance_groups.clear();
@@ -5232,7 +5234,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolPreservesLocationWaiter) {
 
 TEST_F(CacheReclaimerTest, TestGroupLruPauseDuringCollectionDoesNotSubmitPartialResults) {
     const auto group = SetUpGroupLruScenario();
-    group_lru_location_read_hook = [this] { cache_reclaimer_->Pause(); };
+    group_lru_location_read_hook = [reclaimer = cache_reclaimer_.get()] { reclaimer->Pause(); };
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ(0, cache_reclaimer_->pending_delete_handler_count_);
