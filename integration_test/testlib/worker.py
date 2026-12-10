@@ -1,4 +1,5 @@
 import os
+import json
 import logging
 import shutil
 import subprocess
@@ -6,6 +7,7 @@ import signal
 import sys
 import time
 import socket
+import urllib.request
 
 from typing import List, Optional
 from integration_test.testlib.ranged_port_util import RangedPortUtil
@@ -64,7 +66,10 @@ class WorkerEnv(ModuleBase):
         return cmd_head
 
     def allocate_free_ports(self):
-        return RangedPortUtil(self.port_range_from, self.port_range_to).get_unused_ports(4)
+        # The debug listener uses Meta HTTP + 3000, which is another five-port
+        # block's Meta HTTP slot. Reserve that block's guard for this worker too.
+        return RangedPortUtil(self.port_range_from, self.port_range_to).get_unused_ports(
+            4, extra_exclusive_offsets=(3000,), extra_port_offsets=(3002,))
 
     def update_ports(self):
         self.ports_holder = self.allocate_free_ports()
@@ -120,6 +125,82 @@ class Worker(ModuleBase):
         self.env = worker_env
         self.worker_name = 'kv_cache_manager_' + str(worker_id)
 
+    @staticmethod
+    def _is_running(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform.startswith('linux'):
+            try:
+                with open(f"/proc/{pid}/stat") as process_stat:
+                    state = process_stat.read().rsplit(")", 1)[1].split()[0]
+                return state not in ("Z", "X")
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+        return True
+
+    def _report_startup_failure(self, pid, reason):
+        logging.error("worker %s startup failed: pid=%s workdir=%s reason=%s",
+                      self.worker_name, pid, self.env.workdir, reason)
+        for name in ('stdout', 'stderr'):
+            path = os.path.join(self.env.workdir, name)
+            try:
+                with open(path, errors='replace') as stream:
+                    contents = stream.read()
+            except OSError as error:
+                logging.error("cannot read startup diagnostic %s: %s", path, error)
+            else:
+                logging.error("startup diagnostic %s (tail): %s", path, contents[-8192:])
+
+    def _wait_for_ready(self, pid, timeout=30, interval=0.05):
+        deadline = time.monotonic() + timeout
+        last_error = 'listeners or admin health endpoint not ready'
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{self.env.admin_http_port}/api/checkHealth',
+            data=b'{"trace_id":"fixture_startup"}',
+            headers={'Content-Type': 'application/json'}, method='POST')
+        meta_request = urllib.request.Request(
+            f'http://127.0.0.1:{self.env.http_port}/api/getInstanceInfo',
+            data=b'{"trace_id":"fixture_startup"}',
+            headers={'Content-Type': 'application/json'}, method='POST')
+
+        def remaining_timeout():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('startup deadline expired')
+            return min(0.2, remaining)
+
+        while time.monotonic() < deadline:
+            if not self._is_running(pid):
+                self._report_startup_failure(pid, 'process exited before services became ready')
+                return False
+            try:
+                for port in dict.fromkeys((self.env.rpc_port, self.env.http_port)):
+                    with socket.create_connection(('127.0.0.1', port), timeout=remaining_timeout()):
+                        pass
+                with urllib.request.urlopen(request, timeout=remaining_timeout()) as response:
+                    health = json.load(response)
+                if (isinstance(health, dict) and
+                        health.get('header', {}).get('status', {}).get('code') == 'OK' and
+                        health.get('is_health') is True):
+                    # A listening socket may belong to the wrong HTTP service.
+                    # Probe a read-only Meta route; follower/business errors are
+                    # valid responses and do not require this worker to lead.
+                    with urllib.request.urlopen(meta_request, timeout=remaining_timeout()) as response:
+                        meta = json.load(response)
+                    code = meta.get('header', {}).get('status', {}).get('code') if isinstance(meta, dict) else None
+                    if isinstance(code, str) and code and self._is_running(pid):
+                        return True
+                    last_error = 'Meta HTTP route did not return a structured status'
+                else:
+                    last_error = 'admin health endpoint did not report a healthy worker'
+            except (OSError, ValueError) as error:
+                last_error = str(error)
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        self._report_startup_failure(pid, f'not ready within {timeout}s: {last_error}')
+        return False
+
     def start_worker(self, **kwargs):
         self.env.update_ports()
         start_cmd = self.env.gen_start_cmd(**kwargs)
@@ -135,25 +216,34 @@ class Worker(ModuleBase):
             return False
         logging.info('finish start [%s] worker at:[%s] with cmd:[%s]', self.worker_name, self.env.workdir, start_cmd)
 
+        pid = self.get_pid()
+        if pid is None:
+            self._report_startup_failure(pid, 'daemon exited without a worker process')
+            return False
+        if not self._wait_for_ready(pid):
+            if self._is_running(pid):
+                try:
+                    self.stop_worker(pid)
+                except ProcessLookupError:
+                    pass  # The failed worker exited before the cleanup signal.
+            return False
+        # Preserve the existing election buffer after services can accept connections.
         time.sleep(2)
+        if not self._is_running(pid):
+            self._report_startup_failure(pid, 'process exited during the election buffer')
+            return False
         return True
 
     def start_worker_get_pid(self, **kwargs) -> Optional[int]:
         if not os.path.exists(self.env.workdir):
             os.makedirs(self.env.workdir)
 
-        retry = 5
-        while retry > 0:
-            if not self.start_worker(**kwargs):
-                return None
-            pid = self.get_pid()
-            if not pid:
-                logging.error("get pid failed")
-                retry -= 1
-                time.sleep(0.1)
-                continue
-            return pid
-        return None
+        if not self.start_worker(**kwargs):
+            return None
+        pid = self.get_pid()
+        if pid is None:
+            self._report_startup_failure(pid, 'worker process disappeared after startup')
+        return pid
 
     def get_work_id(self):
         return self.worker_id
