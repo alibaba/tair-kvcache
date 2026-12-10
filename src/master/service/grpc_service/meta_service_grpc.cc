@@ -25,7 +25,6 @@
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/meta_service_impl.h"
-#include "src/master/service/proxy/meta_forwarder.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/common.h"
 
@@ -403,32 +402,30 @@ private:
     };
 
     template <typename Request, typename Response>
-    bool CheckPartitionTarget(grpc::ServerContext &rpc_context,
-                              RequestContext *request_context,
-                              const Request &request,
-                              Response &response) const {
-        const auto &guard = service_->route_guard_;
-        if (!guard || guard(rpc_context, MetaRoute(request))) {
+    bool CheckFilter(grpc::ServerContext &rpc_context,
+                     RequestContext *request_context,
+                     const Request &request,
+                     Response &response) const {
+        const auto &filter = service_->filter_;
+        const char *error = filter ? filter->Reject(&rpc_context, request) : nullptr;
+        if (!error) {
             return true;
         }
         auto *header = response.mutable_header();
         header->set_request_id(request_context->request_id());
         auto *status = header->mutable_status();
         status->set_code(proto::meta::SERVICE_NOT_READY);
-        status->set_message("partition target does not match forwarded request");
+        status->set_message(error);
         return false;
     }
 
     template <typename Request, typename Response>
-    typename Method<Request, Response>::ForwardFn BindForwarder() const {
-        if (!service_->forwarder_) {
+    typename Method<Request, Response>::ForwardFn BindHandler() const {
+        if (!service_->handler_) {
             return {};
         }
-        return [forwarder = service_->forwarder_](const Request &request,
-                                                 Response &response,
-                                                 auto deadline,
-                                                 auto finish) {
-            forwarder->Forward(request, response, deadline, std::move(finish));
+        return [handler = service_->handler_](const Request &request, Response &response, auto deadline, auto finish) {
+            handler->Handle(request, response, deadline, std::move(finish));
         };
     }
 
@@ -444,26 +441,14 @@ private:
             service->Request##method(context, req, writer, cq, cq, tag);                                               \
         },                                                                                                             \
         [this, service](auto &rpc_context, auto *context, const auto *req, auto *resp) {                                \
-            return CheckPartitionTarget(rpc_context, context, *req, *resp) &&                                           \
-                   (service->forwarder_ || service->Prepare##method(context, req, resp));                             \
+            return CheckFilter(rpc_context, context, *req, *resp) &&                                                   \
+                   (service->handler_ || service->Prepare##method(context, req, resp));                                \
         },                                                                                                             \
         [service](auto *context, const auto *req, auto *resp) {                                                        \
             service->meta_service_impl_->method(context, req, resp);                                                   \
         },                                                                                                             \
-        BindForwarder<proto::meta::request, proto::meta::response>())
-        ADD_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse);
-        ADD_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse);
-        ADD_METHOD(GetCacheMeta, GetCacheMetaRequest, GetCacheMetaResponse);
-        ADD_METHOD(GetCacheLocation, GetCacheLocationRequest, GetCacheLocationResponse);
-        ADD_METHOD(GetCacheLocationsByBackend, GetCacheLocationsByBackendRequest, GetCacheLocationsByBackendResponse);
-        ADD_METHOD(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse);
-        ADD_METHOD(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse);
-        ADD_METHOD(FinishWriteCache, FinishWriteCacheRequest, CommonResponse);
-        ADD_METHOD(RemoveCache, RemoveCacheRequest, CommonResponse);
-        ADD_METHOD(TrimCache, TrimCacheRequest, CommonResponse);
-        ADD_METHOD(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse);
-        ADD_METHOD(ReportEvent, ReportEventRequest, ReportEventResponse);
-        ADD_METHOD(GetHostCacheState, GetHostCacheStateRequest, GetHostCacheStateResponse);
+        BindHandler<proto::meta::request, proto::meta::response>());
+        KVCM_META_METHODS(ADD_METHOD)
 #undef ADD_METHOD
     }
 
@@ -531,7 +516,7 @@ MetaServiceGRpc::MetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_regist
 MetaServiceGRpc::~MetaServiceGRpc() = default;
 
 void MetaServiceGRpc::Init() {
-    if (!forwarder_) {
+    if (!handler_) {
         MetaServiceMetricsBase::InitMetrics();
     }
 }

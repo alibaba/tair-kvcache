@@ -135,20 +135,6 @@ TEST(ProcessExtensionTest, ServerInitFailureStopsExtension) {
     EXPECT_EXIT(RunFailure(Failure::SERVER_INIT), testing::ExitedWithCode(0), "");
 }
 
-void RunProxyInitFailure() {
-    std::vector<std::string> events;
-    CommandLine command(std::make_unique<RecordingExtension>(events, Failure::START));
-    const char *argv[] = {"test", "-e", "kvcm.service.worker_type=proxy",
-                          "-e", "kvcm.service.rpc_port=5001", "-e", "kvcm.service.http_port=5001"};
-    optind = 0;
-    const int result = command.Run(sizeof(argv) / sizeof(*argv), argv);
-    _exit(result == -1 && events == std::vector<std::string>{"destroy"} ? 0 : 1);
-}
-
-TEST(ProcessExtensionTest, ProxyInitFailureSkipsExtensionAndCleansUp) {
-    EXPECT_EXIT(RunProxyInitFailure(), testing::ExitedWithCode(0), "");
-}
-
 TEST(ProcessExtensionTest, ServerStartFailureStopsExtension) {
     EXPECT_EXIT(RunFailure(Failure::SERVER_START), testing::ExitedWithCode(0), "");
 }

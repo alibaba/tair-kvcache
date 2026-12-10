@@ -73,10 +73,10 @@ TEST_P(CoordinationBackendTest, TestInit) {
 }
 
 TEST_P(CoordinationBackendTest, CreateValueDoesNotReplaceExistingKey) {
-    ASSERT_EQ(EC_OK, backend_->CreateValue("partition-count", "2"));
-    ASSERT_EQ(EC_EXIST, backend_->CreateValue("partition-count", "3"));
+    ASSERT_EQ(EC_OK, backend_->CreateValue("create-once", "2"));
+    ASSERT_EQ(EC_EXIST, backend_->CreateValue("create-once", "3"));
     std::string registered;
-    ASSERT_EQ(EC_OK, backend_->GetValue("partition-count", registered));
+    ASSERT_EQ(EC_OK, backend_->GetValue("create-once", registered));
     EXPECT_EQ("2", registered);
 }
 

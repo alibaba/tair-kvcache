@@ -6,7 +6,7 @@ py_test(
     args = ["$(location //src/master/config/test:coordination_redis_epoch_cluster_test)"],
     data = ["//src/master/config/test:coordination_redis_epoch_cluster_test"],
     tags = ["manual", "no-remote-exec", "redis"],
-    deps = ["//integration_test/testlib:test_base"],
+    deps = ["//integration_test/testlib:redis_server"],
 )
 
 cc_binary(

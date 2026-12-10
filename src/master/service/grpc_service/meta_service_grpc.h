@@ -6,14 +6,13 @@
 #include "grpc++/grpc++.h"
 #include "src/master/metrics/metrics_collector.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/service/meta_request_handler.h"
 #include "src/master/service/meta_service_metrics_base.h"
-#include "src/master/service/proxy/meta_route.h"
 
 namespace kv_cache_manager {
 
 class MetaServiceImpl;
 class KvMetaServiceGRpc;
-class MetaForwarder;
 class ServiceRequestExecutor;
 class MetricsRegistry;
 struct MetricsLifecycle;
@@ -31,9 +30,8 @@ public:
     ~MetaServiceGRpc() override;
 
     void Init();
-    void SetForwarder(std::shared_ptr<MetaForwarder> forwarder) { forwarder_ = std::move(forwarder); }
-    using RouteGuard = std::function<bool(const grpc::ServerContext &, const RouteKey &)>;
-    void SetRouteGuard(RouteGuard guard) { route_guard_ = std::move(guard); }
+    void SetHandler(std::shared_ptr<AsyncMetaHandler> handler) { handler_ = std::move(handler); }
+    void SetFilter(std::shared_ptr<MetaRequestFilter> filter) { filter_ = std::move(filter); }
     // Register the services and prepare one CQ per poller before BuildAndStart.
     // The optional KVMeta service must outlive the registered calls.
     bool RegisterAsyncServices(grpc::ServerBuilder &builder,
@@ -95,8 +93,8 @@ private:
 private:
     class AsyncCalls;
     std::shared_ptr<MetaServiceImpl> meta_service_impl_;
-    std::shared_ptr<MetaForwarder> forwarder_;
-    RouteGuard route_guard_;
+    std::shared_ptr<AsyncMetaHandler> handler_;
+    std::shared_ptr<MetaRequestFilter> filter_;
     std::unique_ptr<AsyncCalls> async_calls_;
 };
 

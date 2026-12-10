@@ -5,9 +5,6 @@ set -x
 SCRIPT_PATH=$(readlink -f "$0")
 SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
 
-# Reuse the same effective-role resolution as the common entry point.
-source "$SCRIPT_DIR/start_server.sh"
-
 # Spectrum 服务发现依赖本地 sidecar 容器暴露的 HTTP 接口：
 #   http://127.0.0.1:8880/api/v1/discovery/virtual-services/{id}/instances
 # 在 kvcm 启动前需要确保该接口已经联通（sidecar 已就绪），
@@ -47,11 +44,7 @@ function wait_for_spectrum_sidecar() {
 }
 
 function main() {
-    local worker_type
-    worker_type=$(resolve_server_setting kvcm.service.worker_type kvcm "$@") || return 1
-    if [ "$worker_type" != "proxy" ]; then
-        wait_for_spectrum_sidecar || return 1
-    fi
+    wait_for_spectrum_sidecar || exit 1
 
     # Temporary recovery-memory mitigation: jemalloc's CPU-scaled arena default
     # can spread cache capacity across more arenas than metadata IO workers use.

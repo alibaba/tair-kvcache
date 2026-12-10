@@ -37,8 +37,8 @@ public:
     LeaderElector(const LeaderElector &) = delete;
     LeaderElector &operator=(const LeaderElector &) = delete;
 
-    // Partition elections attach a durable epoch to each new lease.
-    void ConfigurePartitionElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
+    // Fenced elections attach a durable epoch to each new lease.
+    void ConfigureFencedElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
     uint64_t ReadyEpoch() const;
     bool Start();
     bool Start(const std::string &assigned_lock_key);
@@ -145,9 +145,9 @@ private:
     std::atomic<int64_t> last_loop_time_{-1};
 
     // === 回调函数 ===
-    std::function<bool()> partition_promote_;
+    std::function<bool()> fenced_promote_;
     std::function<void(uint64_t, bool)> publish_epoch_;
-    uint64_t granted_epoch_ = 0; // last accepted partition lease; guarded by transition_mutex_
+    uint64_t granted_epoch_ = 0; // last accepted fenced lease; guarded by transition_mutex_
     HandlerFuncType become_leader_handler_;
     HandlerFuncType no_longer_leader_handler_;
     HandlerFuncType leadership_lost_handler_;
