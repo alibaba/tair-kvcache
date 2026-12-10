@@ -16,7 +16,9 @@ enum class Failure {
     EXCEPTION,
     SERVER_INIT,
     SERVER_START,
-    TERMINATE_DURING_START
+    TERMINATE_DURING_START,
+    SHUTDOWN_EXCEPTION,
+    ON_READY_EXCEPTION
 };
 
 class RecordingExtension final : public ProcessExtension {
@@ -38,6 +40,18 @@ public:
         return failure_ != Failure::START;
     }
     void Stop() noexcept override { events_.push_back("stop"); }
+    void OnServerReady(std::shared_ptr<MetricsRegistry> metrics_registry) override {
+        events_.push_back(metrics_registry ? "server_ready" : "server_ready_null");
+        if (failure_ == Failure::ON_READY_EXCEPTION) {
+            throw std::runtime_error("ready hook failure");
+        }
+    }
+    void OnServerShutdown() override {
+        events_.push_back("server_shutdown");
+        if (failure_ == Failure::SHUTDOWN_EXCEPTION) {
+            throw std::runtime_error("shutdown hook failure");
+        }
+    }
 
 private:
     std::vector<std::string> &events_;
@@ -50,8 +64,9 @@ void RunFailure(Failure failure) {
     {
         CommandLine command(std::make_unique<RecordingExtension>(events, failure));
         // Invalid URI forces Server::Init failure, after extension startup.
-        const char *uri = failure == Failure::SERVER_INIT ? "kvcm.coordination.uri=unsupported://"
-                                                          : "kvcm.coordination.uri=memory://";
+        const char *uri = (failure == Failure::SERVER_INIT || failure == Failure::SHUTDOWN_EXCEPTION)
+                              ? "kvcm.coordination.uri=unsupported://"
+                              : "kvcm.coordination.uri=memory://";
         int reservation = -1;
         sockaddr_in address{};
         if (failure == Failure::SERVER_START) {
@@ -83,7 +98,19 @@ void RunFailure(Failure failure) {
             close(reservation);
         }
     }
-    const std::vector<std::string> expected{"start", "context", "stop", "destroy"};
+    // Hook ordering per failure mode: OnServerReady follows a successful
+    // Server::Init; OnServerShutdown runs whenever a Server object exists,
+    // before extension Stop. Start failures never create the Server.
+    std::vector<std::string> expected{"start", "context"};
+    if (failure == Failure::SERVER_START || failure == Failure::TERMINATE_DURING_START ||
+        failure == Failure::ON_READY_EXCEPTION) {
+        expected.push_back("server_ready");
+    }
+    if (failure != Failure::START && failure != Failure::EXCEPTION) {
+        expected.push_back("server_shutdown");
+    }
+    expected.push_back("stop");
+    expected.push_back("destroy");
     const int expected_result = failure == Failure::TERMINATE_DURING_START ? 0 : -1;
     _exit(result == expected_result && events == expected ? 0 : 1);
 }
@@ -128,6 +155,19 @@ TEST(ProcessExtensionTest, ServerStartFailureStopsExtension) {
 
 TEST(ProcessExtensionTest, TerminationDuringExtensionStartDrainsServerBeforeReturning) {
     EXPECT_EXIT(RunFailure(Failure::TERMINATE_DURING_START), testing::ExitedWithCode(0), "");
+}
+
+TEST(ProcessExtensionTest, ThrowingServerShutdownStillCompletesTeardown) {
+    // A throwing OnServerShutdown must be contained: extension Stop/destroy
+    // and logger teardown still run, and Run returns the startup-failure code.
+    EXPECT_EXIT(RunFailure(Failure::SHUTDOWN_EXCEPTION), testing::ExitedWithCode(0), "");
+}
+
+TEST(ProcessExtensionTest, ThrowingServerReadyFollowsStartupFailureCleanup) {
+    // Server Init succeeds, OnServerReady throws: the outer catch treats it as
+    // startup failure; teardown still stops/joins the Server, calls
+    // OnServerShutdown, then stops/destroys the extension; Run returns -1.
+    EXPECT_EXIT(RunFailure(Failure::ON_READY_EXCEPTION), testing::ExitedWithCode(0), "");
 }
 } // namespace
 } // namespace kv_cache_manager

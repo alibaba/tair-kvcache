@@ -217,6 +217,12 @@ void ProtoConvert::CacheLocationViewToProto(const CacheLocationView &cache_locat
     static_assert(std::is_same_v<T, proto::meta::CacheLocation> || std::is_same_v<T, proto::admin::CacheLocation>,
                   "T must be either proto::meta::CacheLocation or proto::admin::CacheLocation");
     proto_cache_location->set_spec_size(cache_location_info.spec_size());
+    const auto key_meta = cache_location_info.cache_key_meta();
+    if (key_meta.empty()) {
+        proto_cache_location->clear_cache_key_meta();
+    } else {
+        proto_cache_location->set_cache_key_meta(key_meta.data(), key_meta.size());
+    }
     if constexpr (std::is_same_v<T, proto::meta::CacheLocation>) {
         proto::meta::StorageType type;
         DataStorageTypeToProto(cache_location_info.type(), &type);
@@ -226,7 +232,9 @@ void ProtoConvert::CacheLocationViewToProto(const CacheLocationView &cache_locat
         DataStorageTypeToProto(cache_location_info.type(), &type);
         proto_cache_location->set_type(type);
     }
-    for (const auto &location_spec : cache_location_info.location_specs()) {
+    proto_cache_location->mutable_location_specs()->Reserve(
+        static_cast<int>(proto_cache_location->location_specs_size() + cache_location_info.location_specs().size()));
+    for (const LocationSpecView &location_spec : cache_location_info.location_specs()) {
         auto *proto_spec = proto_cache_location->add_location_specs();
         proto_spec->set_name(location_spec.name());
         proto_spec->set_uri(location_spec.uri());
@@ -635,6 +643,12 @@ template <typename T>
 std::enable_if_t<std::is_same_v<T, proto::meta::CacheLocation> || std::is_same_v<T, proto::admin::CacheLocation>>
 ProtoConvert::CacheLocationToProto(const CacheLocation &cache_location_info, T *proto_cache_location) {
     proto_cache_location->set_spec_size(cache_location_info.spec_size());
+    const auto key_meta = cache_location_info.cache_key_meta();
+    if (key_meta.empty()) {
+        proto_cache_location->clear_cache_key_meta();
+    } else {
+        proto_cache_location->set_cache_key_meta(key_meta.data(), key_meta.size());
+    }
     if constexpr (std::is_same_v<T, proto::meta::CacheLocation>) {
         proto::meta::StorageType type;
         DataStorageTypeToProto(cache_location_info.type(), &type);
@@ -650,6 +664,7 @@ template <typename T>
 std::enable_if_t<std::is_same_v<T, proto::meta::CacheLocation> || std::is_same_v<T, proto::admin::CacheLocation>>
 ProtoConvert::CacheLocationFromProto(const T *proto_cache_location, CacheLocation &cache_location_info) {
     cache_location_info.set_spec_size(proto_cache_location->spec_size());
+    cache_location_info.set_cache_key_meta(proto_cache_location->cache_key_meta());
     if constexpr (std::is_same_v<T, proto::meta::CacheLocation>) {
         DataStorageType data_storage_type;
         DataStorageTypeFromProto(proto_cache_location->type(), data_storage_type);

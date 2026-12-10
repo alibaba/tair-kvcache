@@ -35,22 +35,33 @@ class PublisherLogConverter(BaseConverter):
         self._warned_input_len_fallback_instances = set()
 
     def convert_to_traces(self, input_file: str) -> list:
-        """转换Publisher日志为traces列表"""
+        """转换Publisher日志为traces列表（自动支持 .log JSONL 和 .pb.zst 二进制流）"""
         traces = []
 
         # 第一遍: 解析所有事件
-        with open(input_file, 'r', encoding='utf-8') as f:
-            total_lines = sum(1 for _ in f)
-            f.seek(0)
-
-            for line in tqdm(f, total=total_lines, desc="Parsing Publisher Log"):
-                result = self._parse_log_line(line.strip())
+        if self._is_zstd_file(input_file):
+            event_iter = self._iter_binary_events(input_file)
+            for data in tqdm(event_iter, desc="Parsing Binary Publisher Log"):
+                result = self._parse_event_dict(data)
                 if result:
-                    # _parse_log_line可能返回单个trace(dict)或多个traces(list)
                     if isinstance(result, list):
                         traces.extend(result)
                     else:
                         traces.append(result)
+        else:
+            # COMPAT(legacy-json-event-log): Legacy JSONL publisher log reader; remove once JSON logs are retired.
+            with open(input_file, 'r', encoding='utf-8') as f:
+                total_lines = sum(1 for _ in f)
+                f.seek(0)
+
+                for line in tqdm(f, total=total_lines, desc="Parsing Publisher Log"):
+                    result = self._parse_log_line(line.strip())
+                    if result:
+                        # _parse_log_line可能返回单个trace(dict)或多个traces(list)
+                        if isinstance(result, list):
+                            traces.extend(result)
+                        else:
+                            traces.append(result)
 
         # 处理未匹配的pending事件
         self._check_and_convert_pending_write_event(traces)
@@ -68,6 +79,37 @@ class PublisherLogConverter(BaseConverter):
 
         return traces
 
+    # COMPAT(legacy-json-event-log): Format sniffing is only needed while legacy JSONL .log files coexist.
+    @staticmethod
+    def _is_zstd_file(input_file: str) -> bool:
+        with open(input_file, 'rb') as f:
+            return f.read(4) == b'\x28\xb5\x2f\xfd'
+
+    @staticmethod
+    def _iter_binary_events(input_file: str):
+        try:
+            from kvcm_ops.trace.event_reader import iter_events
+        except ImportError:
+            repo_pkg = Path(__file__).resolve().parents[6] / "package"
+            if repo_pkg.is_dir() and str(repo_pkg) not in sys.path:
+                sys.path.insert(0, str(repo_pkg))
+            from kvcm_ops.trace.event_reader import iter_events
+        return iter_events(input_file)
+
+    def _parse_event_dict(self, data: dict):
+        """解析已反序列化的事件字典"""
+        event_type = data.get('type', '')
+        if event_type == 'GetCacheLocation':
+            return self._convert_get_location_event(data)
+        elif event_type == 'StartWriteCache':
+            return self._convert_start_write_cache_event(data)
+        elif event_type == 'StartWriteCacheWithMinReplica':
+            return None
+        elif event_type == 'FinishWriteCache':
+            return self._convert_finish_write_cache_event(data)
+        return None
+
+    # COMPAT(legacy-json-event-log): Legacy JSONL line parser; remove once JSON logs are retired.
     def _parse_log_line(self, line: str):
         """解析单行日志"""
         if not line:
@@ -75,16 +117,7 @@ class PublisherLogConverter(BaseConverter):
 
         try:
             data = json.loads(line)
-            event_type = data.get('type', '')
-
-            if event_type == 'GetCacheLocation':
-                return self._convert_get_location_event(data)
-            elif event_type == 'StartWriteCache':
-                return self._convert_start_write_cache_event(data)
-            elif event_type == 'StartWriteCacheWithMinReplica':
-                return None
-            elif event_type == 'FinishWriteCache':
-                return self._convert_finish_write_cache_event(data)
+            return self._parse_event_dict(data)
 
         except json.JSONDecodeError as e:
             # 提供更详细的错误诊断

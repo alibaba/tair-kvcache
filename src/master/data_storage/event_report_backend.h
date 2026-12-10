@@ -64,7 +64,7 @@ public:
     // CacheManager's location-aware checker because this interface has no
     // instance id or stable location id with which to validate legacy and
     // mixed-generation metadata.
-    std::vector<bool> MightExist(const std::vector<DataStorageUri> &storage_uris) override;
+    std::vector<bool> MightExist(const std::vector<std::string_view> &storage_uris) override;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) override;
     std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) override;
 

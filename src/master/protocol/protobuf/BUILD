@@ -200,3 +200,33 @@ py_library(
     srcs = [":optimizer_service_py"],
     visibility = ["//visibility:public"],
 )
+
+tf_proto_library_cc(
+    name = "event_record",
+    srcs = [
+        "event_record.proto",
+    ],
+    cc_grpc_version = False,
+    default_header = True,
+)
+
+cc_library(
+    name = "event_record_cc_proto",
+    hdrs = [
+        "event_record.pb.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [":event_record_cc_impl"],
+)
+
+generate_grpc_proto(
+    name = "event_record_py",
+    create_grpc_proto = ":create_grpc_proto",
+    proto = "event_record.proto",
+)
+
+py_library(
+    name = "event_record_py_proto",
+    srcs = [":event_record_py"],
+    visibility = ["//visibility:public"],
+)

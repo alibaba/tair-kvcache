@@ -7,16 +7,19 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/migration_manager.h"
@@ -57,7 +60,7 @@ constexpr size_t kMightExistProbeBatchSize = 512;
 constexpr size_t kEventReportProbeBatchSize = 512;
 
 using CandidateKey = std::pair<KeyType, std::string>;
-using StorageProbeKey = std::tuple<std::string, DataStorageType>;
+using StorageProbeKey = std::tuple<std::string_view, DataStorageType>;
 
 enum class CandidateReason {
     kOrphanWriting,
@@ -150,7 +153,7 @@ struct ServingProbe {
 };
 
 struct StorageProbeBatch {
-    std::vector<DataStorageUri> uris;
+    std::vector<std::string_view> uris;
     // Parallel to uris; multiple specs can refer to the same Location.
     std::vector<size_t> serving_probe_indexes;
 };
@@ -350,8 +353,8 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
     out.Clear();
     auto &buffer = entry.buffered_scan;
     if (buffer.keys.empty()) {
-        const ErrorCode ec = indexer.ScanLocationsForMaintenance(
-            round_context_.get(), entry.cursor, config_.scan_batch_size, buffer);
+        const ErrorCode ec =
+            indexer.ScanLocationsForMaintenance(round_context_.get(), entry.cursor, config_.scan_batch_size, buffer);
         if (ec != EC_OK) {
             buffer = {};
             return ec;
@@ -543,9 +546,8 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                 return false;
             } catch (...) {
                 RecordOperationError("submit_exception");
-                KVCM_LOG_ERROR("cache gc %s SubmitAsync threw unknown exception, instance[%s]",
-                               action_name,
-                               instance_id.c_str());
+                KVCM_LOG_ERROR(
+                    "cache gc %s SubmitAsync threw unknown exception, instance[%s]", action_name, instance_id.c_str());
                 return false;
             }
             if (!submit_result.accepted) {
@@ -588,9 +590,8 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                     pending_locations_.erase(target);
                 }
                 RecordOperationError("track_accepted_action");
-                KVCM_LOG_ERROR("cache gc failed to track accepted %s action, instance[%s]",
-                               action_name,
-                               instance_id.c_str());
+                KVCM_LOG_ERROR(
+                    "cache gc failed to track accepted %s action, instance[%s]", action_name, instance_id.c_str());
                 return false;
             }
             METRICS_(cache_gc, delete_target_count) += request_targets.size();
@@ -619,9 +620,8 @@ void CacheGarbageCollector::RunOneTick() noexcept {
         if (!event_report_targets.empty() && inflight_deletes_.size() >= config_.max_inflight_delete_requests) {
             for (const auto &targets : actions.event_report_request.targets) {
                 for (const auto &target : targets) {
-                    RecordCandidateDropped(CandidateReasonName(EventReportTokenReason(target.cleanup_token)),
-                                           "inflight_limit",
-                                           1);
+                    RecordCandidateDropped(
+                        CandidateReasonName(EventReportTokenReason(target.cleanup_token)), "inflight_limit", 1);
                 }
             }
         } else {
@@ -680,7 +680,7 @@ CacheGarbageCollector::LookupEventReportBackend(const std::string &instance_id, 
         return route;
     }
     route.status = route.backend->Available() ? EventReportBackendRouteStatus::kResolved
-                                               : EventReportBackendRouteStatus::kUnavailable;
+                                              : EventReportBackendRouteStatus::kUnavailable;
     return route;
 }
 
@@ -873,9 +873,8 @@ void CacheGarbageCollector::AdvanceInstance(bool completed_current) noexcept {
         // Finish this backend batch across ticks before rotating Instances.
         return;
     }
-    if (std::all_of(instances_.begin(), instances_.end(), [](const InstanceScanEntry &entry) {
-            return entry.completed;
-        })) {
+    if (std::all_of(
+            instances_.begin(), instances_.end(), [](const InstanceScanEntry &entry) { return entry.completed; })) {
         CompleteRound();
         return;
     }
@@ -966,7 +965,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                             route.status == EventReportBackendRouteStatus::kAmbiguous
                                 ? "backend_ambiguous"
                                 : (route.status == EventReportBackendRouteStatus::kUnavailable ? "backend_unavailable"
-                                                                                              : "backend_missing");
+                                                                                               : "backend_missing");
                         if (route.status == EventReportBackendRouteStatus::kAmbiguous) {
                             KVCM_LOG_WARN("cache gc skips ambiguous EventReport owner, round[%lu] instance[%s] "
                                           "storage_type[%d]",
@@ -977,8 +976,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     }
                 }
                 if (!probe_batch.backend) {
-                    RecordEventReportProbe(
-                        "unknown", probe_batch.route_unknown_cause ? probe_batch.route_unknown_cause : "backend_missing");
+                    RecordEventReportProbe("unknown",
+                                           probe_batch.route_unknown_cause ? probe_batch.route_unknown_cause
+                                                                           : "backend_missing");
                     continue;
                 }
                 EventReportBackend::MaintenanceLocationProbe probe{
@@ -996,39 +996,32 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 continue;
             }
 
-            if (location->location_specs().empty()) {
-                continue;
-            }
-
-            std::vector<std::pair<std::string, DataStorageUri>> parsed_uris;
-            parsed_uris.reserve(location->location_specs().size());
-            for (const auto &spec : location->location_specs()) {
-                DataStorageUri uri(spec.uri());
-                if (uri.Valid() && !uri.GetHostName().empty()) {
-                    parsed_uris.emplace_back(uri.GetHostName(), std::move(uri));
-                }
-            }
-            if (parsed_uris.empty()) {
-                continue;
-            }
-
             const size_t serving_probe_index = serving_probes.size();
-            serving_probes.push_back({candidate_key, location});
-            for (auto &[storage_name, uri] : parsed_uris) {
-                auto &probe_batch = storage_probe_batches[{storage_name, storage_type}];
-                probe_batch.uris.emplace_back(std::move(uri));
+            for (const LocationSpec &spec : location->location_specs()) {
+                std::string_view host;
+                if (!StandardUri::ExtractHostName(spec.uri(), host) || host.empty()) {
+                    continue;
+                }
+                if (serving_probe_index == serving_probes.size()) {
+                    serving_probes.push_back({candidate_key, location});
+                }
+                StorageProbeBatch &probe_batch = storage_probe_batches[{host, storage_type}];
+                probe_batch.uris.push_back(spec.uri());
                 probe_batch.serving_probe_indexes.push_back(serving_probe_index);
             }
         }
     }
 
-    for (const auto &[storage_key, probe_batch] : storage_probe_batches) {
+    for (const decltype(storage_probe_batches)::value_type &entry : storage_probe_batches) {
         if (stop_requested_.load(std::memory_order_acquire)) {
             return actions;
         }
-        const auto &[storage_name, expected_storage_type] = storage_key;
+        const std::string storage_name(std::get<0>(entry.first));
+        const DataStorageType expected_storage_type = std::get<1>(entry.first);
+        const StorageProbeBatch &probe_batch = entry.second;
         try {
-            auto storage_backend = data_storage_manager_->GetDataStorageBackend(storage_name);
+            const std::shared_ptr<DataStorageBackend> storage_backend =
+                data_storage_manager_->GetDataStorageBackend(storage_name);
             if (!storage_backend) {
                 RecordOperationError("might_exist_storage_not_found");
                 continue;
@@ -1066,10 +1059,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     return actions;
                 }
                 const size_t end = std::min(offset + kMightExistProbeBatchSize, probe_batch.uris.size());
-                const std::vector<DataStorageUri> uris(probe_batch.uris.begin() + offset,
-                                                       probe_batch.uris.begin() + end);
-                const std::vector<bool> might_exist =
-                    data_storage_manager_->Exist(storage_name, uris, /*fastpath=*/true);
+                const std::vector<std::string_view> uris(probe_batch.uris.begin() + offset,
+                                                         probe_batch.uris.begin() + end);
+                const std::vector<bool> might_exist = data_storage_manager_->MightExist(storage_name, uris);
                 if (stop_requested_.load(std::memory_order_acquire)) {
                     return actions;
                 }
@@ -1088,7 +1080,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 for (size_t i = 0; i < might_exist.size(); ++i) {
                     if (!might_exist[i]) {
                         serving_probes[probe_batch.serving_probe_indexes[offset + i]].confirmed_missing_uris.insert(
-                            uris[i].ToUriString());
+                            DataStorageUri(uris[i]).ToUriString());
                     }
                 }
             }
@@ -1294,7 +1286,9 @@ void CacheGarbageCollector::RecordCandidateCount(const std::string &reason, cons
                                                          MetricsTags{{"reason", reason}});
             counter += count;
         }
-    } catch (...) { KVCM_LOG_ERROR("cache gc failed to record candidate metric"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("cache gc failed to record candidate metric");
+    }
 }
 
 void CacheGarbageCollector::RecordCandidateDropped(const std::string &reason,
@@ -1309,7 +1303,9 @@ void CacheGarbageCollector::RecordCandidateDropped(const std::string &reason,
                                                          MetricsTags{{"reason", reason}, {"cause", cause}});
             counter += count;
         }
-    } catch (...) { KVCM_LOG_ERROR("cache gc failed to record candidate drop metric"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("cache gc failed to record candidate drop metric");
+    }
 }
 
 void CacheGarbageCollector::RecordEventReportProbe(const std::string &result,
@@ -1322,7 +1318,9 @@ void CacheGarbageCollector::RecordEventReportProbe(const std::string &result,
         if (!unknown_cause.empty()) {
             ++metrics_registry_->GetCounter(kEventReportProbeUnknownMetricName, MetricsTags{{"cause", unknown_cause}});
         }
-    } catch (...) { KVCM_LOG_ERROR("cache gc failed to record EventReport probe metric"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("cache gc failed to record EventReport probe metric");
+    }
 }
 
 void CacheGarbageCollector::RecordOperationError(const std::string &stage) noexcept {
@@ -1331,7 +1329,9 @@ void CacheGarbageCollector::RecordOperationError(const std::string &stage) noexc
             auto counter = metrics_registry_->GetCounter(kOperationErrorMetricName, MetricsTags{{"stage", stage}});
             ++counter;
         }
-    } catch (...) { KVCM_LOG_ERROR("cache gc failed to record operation error metric"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("cache gc failed to record operation error metric");
+    }
 }
 
 void CacheGarbageCollector::RecordDeleteResult(const std::string &status) noexcept {
@@ -1340,7 +1340,9 @@ void CacheGarbageCollector::RecordDeleteResult(const std::string &status) noexce
             auto counter = metrics_registry_->GetCounter(kDeleteResultMetricName, MetricsTags{{"status", status}});
             ++counter;
         }
-    } catch (...) { KVCM_LOG_ERROR("cache gc failed to record delete result metric"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("cache gc failed to record delete result metric");
+    }
 }
 
 } // namespace kv_cache_manager

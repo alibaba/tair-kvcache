@@ -1490,8 +1490,7 @@ MetaStorageBackendManager::GetLocationValuesCompact(RequestContext *request_cont
         return persistent_backend_->GetLocationValuesCompact(request_context, keys, key_count, out_locations);
     }
 
-    if (out_locations.ReadViewsRequested() &&
-        recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
+    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         return cache_backend_->GetLocationValuesCompact(request_context, keys, key_count, out_locations);
     }
     // Recovering reads retain the existing Redis fallback and tombstone filtering.

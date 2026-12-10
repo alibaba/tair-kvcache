@@ -507,6 +507,12 @@ class KvCacheManagerClient:
         """Finish writing cache data"""
         return self._make_api_request("/api/finishWriteCache", data, check_response)
 
+    def update_cache_key_meta(
+        self, data: Mapping[str, Any], check_response: bool = True
+    ) -> Dict[str, Any]:
+        """Update live replicas' opaque metadata; cache_key_meta is Base64 JSON bytes."""
+        return self._make_api_request("/api/updateCacheKeyMeta", data, check_response)
+
     def remove_cache(
         self, data: Mapping[str, Any], check_response: bool = True
     ) -> Dict[str, Any]:

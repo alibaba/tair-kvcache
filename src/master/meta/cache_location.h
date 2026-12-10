@@ -167,6 +167,7 @@ PutBlockMask(rapidjson::Writer<rapidjson::StringBuffer> &writer, const std::stri
 }
 class CacheLocation : public Jsonizable {
 public:
+    static constexpr size_t kMaxCacheKeyMetaBytes = 256;
     CacheLocation();
     CacheLocation(const CacheLocation &other) = default;
     CacheLocation &operator=(const CacheLocation &) = default;
@@ -204,6 +205,7 @@ public:
         Put(writer, "spec_size", spec_size());
         Put(writer, "create_time", create_time_);
         Put(writer, "location_specs", location_specs_);
+        WriteCacheKeyMeta(writer);
     }
 
     bool FromRapidValue(const rapidjson::Value &rapid_value) override {
@@ -233,6 +235,13 @@ public:
         packed_sizes_ = (packed_sizes_ & kValidatedTotalSizeMask) | (stored << kSpecSizeShift);
     }
     void set_create_time(int64_t create_time) { create_time_ = create_time; }
+    void set_cache_key_meta(std::string_view value);
+    [[nodiscard]] std::string_view cache_key_meta() const {
+        if (inline_key_meta_ != '\0') {
+            return {&inline_key_meta_, 1};
+        }
+        return extended_key_meta_.value ? std::string_view(*extended_key_meta_.value) : std::string_view("");
+    }
     void push_location_spec(LocationSpec &&location_spec) {
         ClearValidatedTotalSize();
         location_specs_.push_back(std::move(location_spec));
@@ -290,6 +299,9 @@ public:
         // Shared ID/name ownership can change after insertion; charge their
         // text per item so LRU accounting stays stable.
         size_t usage = sizeof(CacheLocation);
+        if (extended_key_meta_.value) {
+            usage += sizeof(std::string) + EstimateStringPayloadCharge(*extended_key_meta_.value);
+        }
         if (id_) {
             usage += id_is_interned_ ? id_->size()
                                      : sizeof(std::string) + sizeof(void *) * 2 + EstimateStringPayloadCharge(*id_);
@@ -305,6 +317,27 @@ public:
     }
 
 private:
+    void WriteCacheKeyMeta(rapidjson::Writer<rapidjson::StringBuffer> &writer) const;
+    bool ParseCacheKeyMeta(const rapidjson::Value &value);
+
+    // One-byte nonzero producer tags fit in the existing tail padding. Other
+    // opaque values have independent ownership when a location is copied.
+    struct ExtendedKeyMeta {
+        std::unique_ptr<const std::string> value;
+        ExtendedKeyMeta() = default;
+        ExtendedKeyMeta(const ExtendedKeyMeta &other) {
+            if (other.value) {
+                value = std::make_unique<const std::string>(*other.value);
+            }
+        }
+        ExtendedKeyMeta &operator=(const ExtendedKeyMeta &other) {
+            value = other.value ? std::make_unique<const std::string>(*other.value) : nullptr;
+            return *this;
+        }
+        ExtendedKeyMeta(ExtendedKeyMeta &&) noexcept = default;
+        ExtendedKeyMeta &operator=(ExtendedKeyMeta &&) noexcept = default;
+    };
+
     static size_t EstimateStringPayloadCharge(const std::string &value) noexcept {
         static const size_t inline_capacity = std::string().capacity();
         // Preserve the existing small-string charge; count allocated capacity for heap-backed strings.
@@ -348,7 +381,7 @@ private:
             return false;
         }
         set_spec_size(spec_size);
-        return true;
+        return ParseCacheKeyMeta(rapid_value);
     }
 
     static constexpr uint64_t kSpecSizeShift = 48;
@@ -367,10 +400,12 @@ private:
     // retained specs are also proven valid. It is intentionally not
     // serialized, so recovered values fail closed and validate again.
     uint64_t packed_sizes_ = kUnknownValidatedTotalSize;
+    ExtendedKeyMeta extended_key_meta_;
     CacheLocationStatus status_ = CacheLocationStatus::CLS_NEW;
     DataStorageType type_ = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
     bool id_is_interned_ = false;
     bool spec_size_overflow_ = false;
+    char inline_key_meta_ = '\0';
 };
 
 using CacheLocationConstPtr = std::shared_ptr<const CacheLocation>;
@@ -404,6 +439,9 @@ public:
     }
     bool GetValidatedTotalSize(uint64_t &size) const {
         return !IsSimple() && OriginalLocation().GetValidatedTotalSize(size);
+    }
+    std::string_view cache_key_meta() const {
+        return IsSimple() ? std::string_view{} : OriginalLocation().cache_key_meta();
     }
     size_t SpecSize() const { return IsSimple() ? 1 : OriginalLocation().spec_size(); }
     size_t SpecCount() const { return IsSimple() ? 1 : OriginalLocation().location_specs().size(); }

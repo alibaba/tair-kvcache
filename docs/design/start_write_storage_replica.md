@@ -207,6 +207,9 @@ HTTP 请求示例：
 
 ### 4.4 Known Issue
 
-HF3FS、Mooncake 等后端按逻辑 key 生成固定的物理地址。旧 Location 处于 `DELETING` 且尚未物理删除时，在同一后端补写相同 key 和 spec 可能复用该地址，旧删除任务随后可能删掉新写入的数据。旧 `min_replica_count >= 2` 在副本数不足时也可能触发这个问题。排除 `DELETING` 后，门槛为 1 且只剩待删副本时也会尝试补写。
-
-V6D + TairMempool 补写时由后端重新申请 GA，旧 GA 仍被占用时，新分配使用其他可用 GA。后续考虑为 HF3FS 和 Mooncake 的每次分配生成独立的物理 key。
+1. **固定物理 key 后端的 `DELETING` 并发补写竞争**：HF3FS、Mooncake 等后端按逻辑 key 生成固定的物理地址。旧 Location 处于 `DELETING` 且尚未物理删除时，在同一后端补写相同 key 和 spec 可能复用该地址，旧删除任务随后可能删掉新写入的数据。旧 `min_replica_count >= 2` 在副本数不足时也可能触发这个问题。排除 `DELETING` 后，门槛为 1 且只剩待删副本时也会尝试补写。V6D + TairMempool 补写时由后端重新申请 GA，旧 GA 仍被占用时，新分配使用其他可用 GA。后续考虑为 HF3FS 和 Mooncake 的每次分配生成独立的物理 key。
+2. **特定分支仍存在与 key / location 数量呈线性（$O(N)$）的 `DataStorageManager::rw_lock_` 读锁获取**：
+   - `FilterWriteCacheWithMinReplica` 在 `distinguish_hf3fs_types == true`（请求需区分 `HF3FS` 与 `VCNS_HF3FS`）分支中，批量预检（`CheckOrdinaryServingLocationsExist`）与逐 key `existsForWrite` 会各自对每个 HF3FS/VCNS_HF3FS Location 调用一次 `GetReplicaStorageType`；该函数每次都会解析 URI 并调用 `DataStorageManager::GetDataStorageBackend`，产生总计 $2N$ 次 `rw_lock_` 读锁获取。
+   - 当请求同时携带 `excluded_storage_types` 且命中分层迁移 Mark 时，`FilterWriteCacheWithMinReplica` 过滤 `tiered_target_per_key` 也会逐 key 调用 `GetDataStorageBackend`（分层迁移 Mark 命中路径的其他线性锁开销详见 [分层存储文档](tiered_storage.md) 5.4 节）。
+   - 上述分支仅在对应特性命中时触发，不影响普通读写主路径；在大批量、高并发多核场景下存在 `std::shared_mutex` 读锁 cache-line 争用风险，后续可在请求内按 storage name 缓存后端类型以收口至 $O(\text{storage 数})$。
+3. **每次请求的固定后端快照查询开销（$O(1)$）**：`genSelectLocationPolicy` 在每次 `GetCacheLocation*` / `StartWriteCache` 时固定调用一次 `GetAllStorageNames()` 与 `GetAvailableStorages()`（共 2 次 `DataStorageManager::rw_lock_` 读锁）。该开销不随 key 数量增长，在极高 QPS 场景下可后续合并为单次读锁快照查询。

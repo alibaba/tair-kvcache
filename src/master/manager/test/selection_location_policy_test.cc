@@ -22,6 +22,16 @@ public:
         std::string unique_name;
     };
 
+    CacheLocationConstPtr SelectForMatchFromMap(const SelectLocationPolicy &policy, const CacheLocationMap &locations,
+                                                const CheckLocDataExistFunc &check, std::vector<std::string> &prune_ids) {
+        CacheLocationVector values;
+        values.reserve(locations.size());
+        for (const auto &entry : locations) {
+            values.push_back(entry.second);
+        }
+        return policy.SelectForMatch({values.begin(), values.end()}, check, prune_ids);
+    }
+
     CacheLocationMap GenLocationMap(const std::vector<FakeLocationMeta> &metas) {
         CacheLocationMap location_map;
         for (const auto &meta : metas) {
@@ -81,7 +91,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatch) {
             {{CLS_SERVING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_MEMPOOL, D_3FS, D_NFS));
         }
     }
@@ -90,7 +100,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatch) {
             {{CLS_WRITING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
         }
     }
@@ -101,7 +111,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatch) {
                                             {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
             ASSERT_THAT(location->location_specs().front().uri(),
                         AnyOf(HasSubstr("3fs_01"), HasSubstr("3fs_02"), HasSubstr("nfs_01")));
@@ -117,7 +127,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         auto location_map = GenLocationMap({{CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
         for (const auto &id : prune_loc_ids) {
@@ -135,7 +145,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         };
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
-            CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+            CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
             ASSERT_FALSE(location->location_specs().empty());
             ASSERT_THAT(location->type(), AnyOf(D_NFS, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -149,7 +159,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
             {{CLS_WRITING, D_3FS, "3fs_01"}, {CLS_NOT_FOUND, D_NFS, "nfs_01"}, {CLS_SERVING, D_MEMPOOL, "pace_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         // only the CLS_SERVING entry is checked; it is stale and pruned
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -161,7 +171,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         auto location_map = GenLocationMap({{CLS_SERVING, D_3FS, "3fs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 1u);
     }
@@ -278,7 +288,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatch) {
             {{CLS_SERVING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_MEMPOOL, D_3FS));
         }
     }
@@ -289,7 +299,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatch) {
                                             {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_MOONCAKE));
         }
     }
@@ -302,7 +312,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatch) {
                                             {CLS_SERVING, D_NFS, "nfs_02"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_MOONCAKE));
             ASSERT_THAT(location->location_specs().front().uri(),
                         AnyOf(HasSubstr("3fs_01"), HasSubstr("mooncake_01"), HasSubstr("mooncake_02")));
@@ -324,7 +334,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto location_map = GenLocationMap({{CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_MOONCAKE, "mooncake_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
@@ -340,7 +350,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         };
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
-            CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+            CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
             ASSERT_FALSE(location->location_specs().empty());
             ASSERT_THAT(location->type(), AnyOf(D_MOONCAKE, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -353,7 +363,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto location_map = GenLocationMap({{CLS_WRITING, D_3FS, "3fs_01"}, {CLS_SERVING, D_MOONCAKE, "mooncake_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         // only the CLS_SERVING mooncake entry is pruned
         ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -365,7 +375,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto location_map = GenLocationMap({{CLS_SERVING, D_NFS, "nfs_01"}, {CLS_SERVING, D_3FS, "3fs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         // both are CLS_SERVING and stale, both pruned (weight check
         // happens after the stale-data check)
@@ -483,7 +493,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
             {{CLS_SERVING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_MEMPOOL, D_3FS, D_NFS));
             ASSERT_THAT(location->location_specs().front().uri(),
                         AnyOf(HasSubstr("pace_01"), HasSubstr("3fs_01"), HasSubstr("nfs_01")));
@@ -494,7 +504,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
             {{CLS_WRITING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
             ASSERT_THAT(location->location_specs().front().uri(), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
         }
@@ -506,7 +516,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
                                             {CLS_SERVING, D_NFS, "nfs_01"}});
         for (int i = 0; i < 100; ++i) {
             CacheLocationConstPtr location =
-                policy.SelectForMatch(location_map, dummy_check_loc_data_exist, dummy_loc_ids);
+                SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
             ASSERT_THAT(location->location_specs().front().uri(), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
         }
@@ -515,13 +525,37 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
 
 TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchWithStaleCheck) {
     NamedStorageWeightedSLPolicy policy({{"pace_01", 1}, {"3fs_01", 1}, {"3fs_02", 0}, {"nfs_01", 1}});
+    {
+        CacheLocationMap locations{
+            {"first", GenFakeLocation("first", {CLS_SERVING, D_3FS, "3fs_01"})},
+            {"second", GenFakeLocation("second", {CLS_SERVING, D_NFS, "nfs_01"})},
+            {"zero", GenFakeLocation("zero", {CLS_SERVING, D_3FS, "3fs_02"})},
+            {"writing", GenFakeLocation("writing", {CLS_WRITING, D_3FS, "3fs_01"})},
+            {"null", nullptr},
+            {"event",
+             GenFakeLocation("event", {CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, "event"})}};
+        for (const std::string winner_id : {"first", "second"}) {
+            std::vector<std::string> checked;
+            auto check = [&](const CacheLocation &loc) {
+                checked.push_back(loc.id());
+                return loc.id() == winner_id || loc.id() == "zero";
+            };
+            std::vector<std::string> prune_loc_ids{"previous"};
+            EXPECT_EQ(locations.at(winner_id), SelectForMatchFromMap(policy, locations, check, prune_loc_ids));
+            EXPECT_THAT(checked, UnorderedElementsAre("first", "second", "zero", "event"));
+            EXPECT_THAT(prune_loc_ids, ElementsAre(winner_id == "first" ? "second" : "first"));
+        }
+        const CacheLocationVector values{locations.at("first"), locations.at("zero")};
+        EXPECT_THAT(policy.SelectForMatch({values.begin() + 1, values.end()}, nullptr, dummy_loc_ids),
+                    Pointee(Property(&CacheLocation::location_specs, IsEmpty())));
+    }
     // (a) all CLS_SERVING stale ->
     //     all pruned, returns nullptr
     {
         auto location_map = GenLocationMap({{CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
@@ -536,7 +570,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         };
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
-            CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+            CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
             ASSERT_FALSE(location->location_specs().empty());
             ASSERT_THAT(location->type(), AnyOf(D_NFS, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -549,7 +583,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         auto location_map = GenLocationMap({{CLS_WRITING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         // only the CLS_SERVING nfs entry is pruned
         ASSERT_EQ(prune_loc_ids.size(), 1u);
@@ -561,14 +595,31 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         auto location_map = GenLocationMap({{CLS_SERVING, D_3FS, "3fs_02"}, {CLS_SERVING, D_3FS, "3fs_01"}});
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
-        CacheLocationConstPtr location = policy.SelectForMatch(location_map, stale_check, prune_loc_ids);
+        CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         ASSERT_TRUE(location->location_specs().empty());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
 }
 
 TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicyExistsForWrite) {
-    NamedStorageWeightedSLPolicy policy({{"pace_01", 0}, {"3fs_01", 1}, {"3fs_02", 0}, {"nfs_01", 1}});
+    NamedStorageWeightedSLPolicy policy(
+        {{"pace_01", 0}, {"3fs_01", 1}, {"3fs_02", 0}, {"3fs_02:80", 1}, {"nfs_01", 1}});
+    {
+        auto matches = [](const NamedStorageWeightedSLPolicy &weights, const std::string &uri) {
+            auto location = std::make_shared<CacheLocation>(
+                "id", CLS_SERVING, D_NFS, 1, std::vector<LocationSpec>{LocationSpec("tp0", uri)});
+            CacheLocationMap locations{{"id", location}};
+            std::vector<std::string> prune_loc_ids;
+            return weights.ExistsForWrite(locations, nullptr, prune_loc_ids);
+        };
+        EXPECT_TRUE(matches(policy, "nfs://user@nfs_01:0/path?key=value"));
+        EXPECT_TRUE(matches(policy, "://3fs_02:00080/path"));
+        EXPECT_FALSE(matches(policy, "nfs://nfs_01:80/path"));
+        EXPECT_FALSE(matches(policy, "nfs://nfs_01:12x/path"));
+        NamedStorageWeightedSLPolicy empty_host({{"", 1}});
+        EXPECT_TRUE(matches(empty_host, "nfs://nfs_01:12x/path"));
+        EXPECT_FALSE(matches(empty_host, "://3fs_02:00080/path"));
+    }
     {
         auto location_map = GenLocationMap(
             {{CLS_SERVING, D_MEMPOOL, "pace_01"}, {CLS_SERVING, D_3FS, "3fs_01"}, {CLS_SERVING, D_NFS, "nfs_01"}});
@@ -743,6 +794,7 @@ TEST_F(SelectLocationPolicyTest, TestIsSameDataStorageRejectsCrossType) {
         CacheLocation nfs_b;
         nfs_b.set_type(D_NFS);
         nfs_b.set_location_specs({LocationSpec("tp1", "nfs://host01/b/tp1")});
+        EXPECT_TRUE(policy.IsSameDataStorage(nfs_a, nfs_a));
         EXPECT_TRUE(policy.IsSameDataStorage(nfs_a, nfs_b));
     }
     // Different type (NFS vs Mooncake), same host → false
@@ -782,4 +834,14 @@ TEST_F(SelectLocationPolicyTest, TestIsSameDataStorageRejectsCrossType) {
         nfs_loc.set_location_specs({LocationSpec("tp0", "nfs://host01/a/tp0")});
         EXPECT_FALSE(policy.IsSameDataStorage(empty_loc, nfs_loc));
     }
+    auto same_storage = [&policy](const std::string &candidate, const std::string &reference) {
+        return policy.IsSameDataStorage(CacheLocation(D_NFS, 1, {LocationSpec("tp0", candidate)}),
+                                        CacheLocation(D_NFS, 1, {LocationSpec("tp0", reference)}));
+    };
+    EXPECT_TRUE(same_storage("nfs://user@h:0/path?key=value", "nfs://h/other"));
+    EXPECT_TRUE(same_storage("://h:00080/path", "nfs://h:80/other"));
+    EXPECT_FALSE(same_storage("nfs://h:80", "nfs://h"));
+    EXPECT_TRUE(same_storage("bad-uri", "nfs://h:12x"));
+    EXPECT_TRUE(same_storage("nfs://h:12x", "nfs:///path"));
+    EXPECT_FALSE(same_storage("nfs://h:12x", "nfs://h:12"));
 }

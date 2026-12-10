@@ -204,7 +204,12 @@ public:
                     const std::vector<std::string> &location_spec_group_names,
                     int64_t write_timeout_seconds,
                     int32_t min_replica_count = 0,
-                    std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt);
+                    std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
+                    const std::vector<std::string> &cache_key_metas = {});
+    ErrorCode UpdateCacheKeyMeta(RequestContext *request_context,
+                                 const std::string &instance_id,
+                                 const KeyVector &keys,
+                                 const std::string &cache_key_meta);
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -355,7 +360,8 @@ private:
                                const std::vector<std::string> &tiered_targets,
                                CacheLocationVector &new_locations,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
-                               const std::vector<DataStorageType> &excluded_storage_types = {});
+                               const std::vector<DataStorageType> &excluded_storage_types = {},
+                               const std::vector<std::string_view> &cache_key_metas = {});
     // 按 LocationSpec URI 汇总各 storage 的预估写入字节并记录到 per-storage 指标。
     // URI 约定：hostname = storage unique_name（DataStorageManager::Create 设置），
     // size 参数 = 该 spec 的字节数（各 backend Create 时写入）。解析失败的 spec 跳过。
@@ -370,7 +376,8 @@ private:
                                         const std::shared_ptr<DataStorageManager> &data_storage_manager,
                                         const std::string &storage_name,
                                         DataStorageType storage_type,
-                                        CacheLocationVector &out_locations);
+                                        CacheLocationVector &out_locations,
+                                        const std::vector<std::string_view> &cache_key_metas = {});
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
                               const KeyVector &keys,
@@ -431,7 +438,8 @@ private:
                                           const KeyVector &keys,
                                           const BlockMask &block_mask,
                                           int32_t sw_size,
-                                          CacheLocationVector &cache_locations) const;
+                                          CacheLocationVector &cache_locations,
+                                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode PerformCacheLocationQuery(RequestContext *request_context,
                                         ServiceMetricsCollector *service_metrics_collector,
                                         MetaSearcher *meta_searcher,
@@ -442,12 +450,14 @@ private:
                                         const BlockMask &block_mask,
                                         int32_t sw_size,
                                         KeyVector &query_keys,
-                                        CacheLocationVector &cache_locations) const;
+                                        CacheLocationVector &cache_locations,
+                                        const std::vector<std::string> &requested_specs = {}) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;
     CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id) const;
-    MetaSearcher::FindMissingStorageLocationsFunc GetFindMissingStorageLocationsFunc() const;
+    CheckLocDataExistFunc GetRequestCheckLocDataExistFunc(const std::string &instance_id) const;
+    MetaSearcher::CheckStorageLocationsExistFunc GetCheckStorageLocationsExistFunc() const;
     MetaSearcher::HostCacheQueryCallbacks GetHostCacheStateQueryCallbacks(const std::string &instance_id) const;
     SubmitDelReqFunc GetSubmitDelReqFunc(const std::string &instance_id) const;
     void ClearEventCleanupCallbacks();
