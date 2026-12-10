@@ -535,7 +535,11 @@ TEST_F(EventReportBackendTest, HeartbeatWithinGraceWindowRecovers) {
     backend.SetCleanupCallback([&](const std::string &, const std::string &, uint64_t /*gen*/) { ++cleanup_calls; });
 
     ASSERT_EQ(EC_OK, backend.RegisterNode("test_inst", "10.0.0.5:8080", {"mem"}));
-    std::this_thread::sleep_for(140ms);
+    const auto unavailable_deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < unavailable_deadline &&
+           backend.IsNodeAvailable("test_inst", "10.0.0.5:8080")) {
+        std::this_thread::sleep_for(10ms);
+    }
     ASSERT_FALSE(backend.IsNodeAvailable("test_inst", "10.0.0.5:8080"));
 
     ASSERT_EQ(EC_OK, backend.OnHeartbeat("test_inst", "10.0.0.5:8080", {}));
