@@ -392,7 +392,8 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
                           int64_t write_timeout_seconds,
                           int32_t min_replica_count,
                           std::optional<StorageReplicaRequirement> storage_replica_requirement,
-                          const std::vector<std::string> &cache_key_metas) {
+                          const std::vector<std::string> &cache_key_metas,
+                          const std::string &refresh_skipped_key_meta) {
     if (min_replica_count < 0 || (!cache_key_metas.empty() && !keys.empty() && cache_key_metas.size() != keys.size())) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -420,6 +421,9 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
         request.add_location_spec_group_names(name);
     }
     request.set_write_timeout_seconds(write_timeout_seconds);
+    if (!refresh_skipped_key_meta.empty()) {
+        request.set_refresh_skipped_key_meta(refresh_skipped_key_meta);
+    }
     request.set_min_replica_count(min_replica_count);
     if (storage_replica_requirement) {
         auto *requirement = request.mutable_storage_replica_requirement();

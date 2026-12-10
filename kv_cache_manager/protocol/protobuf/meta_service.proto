@@ -448,6 +448,9 @@ message StartWriteCacheRequest {
     // Optional, one value per input block (including skipped writes), at most 256 bytes each.
     // Metadata is returned on the selected location and does not participate in key matching.
     repeated bytes cache_key_metas = 9;
+    // When nonempty, refresh live replicas of skipped inputs carrying this same metadata.
+    // Other inputs keep the normal write behavior. The value is opaque to the service.
+    bytes refresh_skipped_key_meta = 10;
 }
 
 message StartWriteCacheResponse {

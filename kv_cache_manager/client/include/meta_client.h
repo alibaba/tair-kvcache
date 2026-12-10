@@ -12,6 +12,7 @@
 // The matching client library exports the cache-key metadata methods.
 #define KVCM_HAS_CACHE_KEY_META 1
 #define KVCM_HAS_CACHE_KEY_META_UPDATE 1
+#define KVCM_HAS_START_WRITE_SKIPPED_KEY_META 1
 
 namespace kv_cache_manager {
 
@@ -49,6 +50,17 @@ public:
                        int32_t min_replica_count,
                        const std::vector<std::string> &cache_key_metas,
                        std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt);
+    // Refresh only skipped keys whose per-key metadata equals this nonempty value.
+    std::pair<ClientErrorCode, WriteLocation>
+    StartWriteWithMeta(const std::string &trace_id,
+                       const std::vector<int64_t> &keys,
+                       const std::vector<int64_t> &tokens,
+                       const std::vector<std::string> &location_spec_group_names,
+                       int64_t write_timeout_seconds,
+                       int32_t min_replica_count,
+                       const std::vector<std::string> &cache_key_metas,
+                       std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                       const std::string &refresh_skipped_key_meta);
 
     // Metadata follows the returned Locations (including empty slots).
     std::pair<ClientErrorCode, Locations>

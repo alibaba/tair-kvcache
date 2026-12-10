@@ -63,7 +63,8 @@ public:
                     int64_t write_timeout_seconds,
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
-                    const std::vector<std::string> &cache_key_metas = {}) override;
+                    const std::vector<std::string> &cache_key_metas = {},
+                    const std::string &refresh_skipped_key_meta = {}) override;
 
     ClientErrorCode FinishWriteCache(const std::string &trace_id,
                                      const std::string &instance_id,

@@ -378,6 +378,53 @@ TEST_F(GrpcStubTest, TestStartWriteCache) {
     }
 }
 
+TEST_F(GrpcStubTest, StartWriteRefreshesOnlySkippedKeysWithTheRequestedTag) {
+    const std::string instance = "skip_key_meta";
+    ASSERT_EQ(ER_OK, stub_->RegisterInstance(
+        "register", "default", instance, 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
+    auto [seed_ec, seed] =
+        stub_->StartWriteCache("seed", instance, {1, 3, 4}, {}, {}, 1000, 1, std::nullopt, {"D", "P", "D"});
+    ASSERT_EQ(ER_OK, seed_ec);
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("seed_finish", instance, seed.write_session_id, BlockMaskOffset{3}, {}));
+
+    auto [write_ec, write] = stub_->StartWriteCache(
+        "mixed", instance, {1, 2, 3}, {}, {}, 1000, 1, std::nullopt, {"P", "P", "D"}, "P");
+    ASSERT_EQ(ER_OK, write_ec);
+    EXPECT_EQ(BlockMask(BlockMaskVector{true, false, true}), write.block_mask);
+    ASSERT_EQ(1u, write.locations.size());
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("finish", instance, write.write_session_id, BlockMaskOffset{1}, {}));
+
+    std::vector<std::string> metas;
+    auto [read_ec, locations] = stub_->GetCacheLocation(
+        "read", instance, QueryType::QT_BATCH_GET, {1, 2, 3, 4}, {}, BlockMaskOffset{0}, 0, {}, &metas);
+    ASSERT_EQ(ER_OK, read_ec);
+    EXPECT_EQ((std::vector<std::string>{"P", "P", "P", "D"}), metas);
+    ASSERT_EQ(4u, locations.size());
+    ExpectLocationsEq({seed.locations[0], seed.locations[1], seed.locations[2]},
+                      {locations[0], locations[2], locations[3]});
+}
+
+TEST_F(GrpcStubTest, StartWriteRefreshesAnAlreadyWritingReplicaWhenEveryKeyIsSkipped) {
+    const std::string instance = "skip_writing_meta";
+    ASSERT_EQ(ER_OK, stub_->RegisterInstance(
+        "register", "default", instance, 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
+    auto [seed_ec, seed] = stub_->StartWriteCache("seed", instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
+    ASSERT_EQ(ER_OK, seed_ec);
+    const std::string tag("P\0", 2);
+    auto [skip_ec, skipped] = stub_->StartWriteCache("skip", instance, {1}, {}, {}, 1000, 1, std::nullopt, {tag}, tag);
+    ASSERT_EQ(ER_OK, skip_ec);
+    EXPECT_EQ(BlockMask(BlockMaskOffset{1}), skipped.block_mask);
+    EXPECT_TRUE(skipped.locations.empty());
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("skip_finish", instance, skipped.write_session_id, BlockMaskOffset{0}, {}));
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("seed_finish", instance, seed.write_session_id, BlockMaskOffset{1}, {}));
+    std::vector<std::string> metas;
+    auto [read_ec, locations] = stub_->GetCacheLocation(
+        "read", instance, QueryType::QT_BATCH_GET, {1}, {}, BlockMaskOffset{0}, 0, {}, &metas);
+    ASSERT_EQ(ER_OK, read_ec);
+    EXPECT_EQ((std::vector<std::string>{tag}), metas);
+    ExpectLocationsEq(seed.locations, locations);
+}
+
 TEST_F(GrpcStubTest, UpdateCacheKeyMetaRoundTripsWithoutChangingPayloadLocations) {
     ASSERT_EQ(ER_OK, stub_->RegisterInstance(
         "register", "default", "meta_update", 64, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
