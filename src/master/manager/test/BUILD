@@ -93,6 +93,26 @@ cc_test(
 )
 
 cc_test(
+    name = "ReplicaTopUpWorkerTest",
+    srcs = [
+        "replica_top_up_worker_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    data = [],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:meta_searcher",
+        "//src/master/manager:replica_top_up_worker",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "@cpp_stub",
+    ],
+)
+
+cc_test(
     name = "MetaSearcherTest",
     srcs = [
         "meta_searcher_test.cc",

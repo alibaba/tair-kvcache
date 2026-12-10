@@ -105,6 +105,14 @@ bool Server::Init(const ServerConfig &config) {
         config_.IsCacheGcEventReportCleanupDuringRecoverEnabled();
     cache_gc_config.event_report_action_batch_size =
         static_cast<size_t>(config_.GetCacheGcEventReportActionBatchSize());
+    ReplicaTopUpWorker::Config top_up_config;
+    top_up_config.enabled = config_.IsTopUpEnabled();
+    top_up_config.max_concurrency = config_.GetTopUpMaxConcurrency();
+    top_up_config.batch_size = config_.GetTopUpBatchSize();
+    top_up_config.min_remaining_ms = config_.GetTopUpMinRemainingMs();
+    top_up_config.fallback_grace_ms = config_.GetTopUpFallbackGraceMs();
+    top_up_config.mark_dedup_capacity = config_.GetTopUpMarkDedupCapacity();
+    top_up_config.queue_capacity = config_.GetTopUpQueueCapacity();
     if (!cache_manager_->Init(config_.GetSchedulePlanExecutorThreadCount(),
                               config_.GetCacheReclaimerKeySamplingSizeTotal(),
                               config_.GetCacheReclaimerKeySamplingSizePerTask(),
@@ -117,7 +125,8 @@ bool Server::Init(const ServerConfig &config) {
                               config_.GetMetaQueryParallelThreshold(),
                               config_.GetMetaQueryChunkSize(),
                               cache_gc_config,
-                              group_lru_config)) {
+                              group_lru_config,
+                              top_up_config)) {
         KVCM_LOG_ERROR("cache manager init failed");
         return false;
     }
@@ -185,6 +194,7 @@ void Server::OnBecomeLeader() {
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
+    cache_manager_->StartReplicaTopUpWorker();
 
     if (leader_elector_->RunIfCurrentPromotionValid([this]() {
             meta_impl_->EnableLeaderOnlyRequests();
@@ -217,6 +227,10 @@ void Server::OnNoLongerLeader() {
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
     cache_manager_->StopMigrationManager();
+    // 补齐 worker 同样在 leader-only 请求排空之后停止：GetCacheLocation 是 leader-only，
+    // 上面的 WaitForAllLeaderOnlyRequestsToComplete 已保证此后没有读线程会再投递任务。
+    // 必须早于 DoCleanup，后者会清空读路径的去重标记。
+    cache_manager_->StopReplicaTopUpWorker();
 
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {

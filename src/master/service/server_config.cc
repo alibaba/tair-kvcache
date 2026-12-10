@@ -345,6 +345,50 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_gc_event_report_cleanup_during_recover_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
+    {"kvcm.top_up.enabled",
+     [](const std::string &value, ServerConfig *config) {
+         config->top_up_enabled_ = value == "true";
+         return value == "true" || value == "false";
+     }},
+    {"kvcm.top_up.max_concurrency",
+     [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.front() != '-' &&
+                ParseUint32Setting(value, config->top_up_max_concurrency_) && config->top_up_max_concurrency_ > 0;
+     }},
+    {"kvcm.top_up.batch_size",
+     [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.front() != '-' && ParseUint32Setting(value, config->top_up_batch_size_) &&
+                config->top_up_batch_size_ > 0;
+     }},
+    {"kvcm.top_up.min_remaining_ms",
+     [](const std::string &value, ServerConfig *config) {
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+             return false;
+         }
+         config->top_up_min_remaining_ms_ = std::stoull(value);
+         return true;
+     }},
+    {"kvcm.top_up.fallback_grace_ms",
+     [](const std::string &value, ServerConfig *config) {
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+             return false;
+         }
+         config->top_up_fallback_grace_ms_ = std::stoull(value);
+         return true;
+     }},
+    {"kvcm.top_up.mark_dedup_capacity",
+     [](const std::string &value, ServerConfig *config) {
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+             return false;
+         }
+         config->top_up_mark_dedup_capacity_ = std::stoull(value);
+         return config->top_up_mark_dedup_capacity_ > 0;
+     }},
+    {"kvcm.top_up.queue_capacity",
+     [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.front() != '-' && ParseUint32Setting(value, config->top_up_queue_capacity_) &&
+                config->top_up_queue_capacity_ > 0;
+     }},
     {"kvcm.metrics.reporter_type",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_reporter_type_ = value;
@@ -511,6 +555,13 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_event_report_cleanup_enabled_ = true;
     cache_gc_event_report_cleanup_during_recover_enabled_ = true;
     cache_gc_event_report_action_batch_size_ = 256;
+    top_up_enabled_ = false;
+    top_up_max_concurrency_ = 1;
+    top_up_batch_size_ = 32;
+    top_up_min_remaining_ms_ = 90000;
+    top_up_fallback_grace_ms_ = 480000;
+    top_up_mark_dedup_capacity_ = 1000000;
+    top_up_queue_capacity_ = 100000;
 }
 
 bool ServerConfig::ParseFromFile(const std::string &config_file) {

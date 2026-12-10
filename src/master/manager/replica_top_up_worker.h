@@ -1,0 +1,210 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "src/master/common/error_code.h"
+#include "src/master/data_storage/data_storage_uri.h"
+#include "src/master/metrics/metrics_registry.h"
+
+namespace kv_cache_manager {
+
+class DataStorageManager;
+class MetaIndexer;
+class MetaIndexerManager;
+class MetaSearcher;
+class RequestContext;
+
+/**
+ * ReplicaTopUpWorker —— Provider 优雅下线窗口内的副本补齐执行器。
+ *
+ * 读路径命中 draining 节点上的 SERVING location 时，CacheManager 只做「去重 + 入队」，
+ * 真正的补齐由本 worker 在后台完成：
+ *   分配 dst GA -> BatchAddLocation(CLS_WRITING) -> Copy 搬字节 ->
+ *   CAS(CLS_WRITING -> CLS_SERVING)；任一步失败则 CAS 至 CLS_DELETING 并释放 dst GA。
+ *
+ * 与 MigrationManager 的区别：MigrationManager 服务于跨层（热->冷）迁移，其准入按
+ * storage hostname 匹配源与目标，同一 PACE storage 内的补齐会被 serving_covered
+ * 平凡覆盖而直接判为 kTargetServingExists。这里是同 storage 内的节点级补齐，
+ * 因此只复用其模式（生命周期、回滚契约、CAS 语义），不复用其实例。
+ *
+ * 任务只保留在当前 Leader 内存。切主或崩溃后队列丢失，遗留的 CLS_WRITING 目标
+ * 由既有的孤儿清理回收，与 MigrationManager 的契约一致。
+ */
+class ReplicaTopUpWorker {
+public:
+    struct Config {
+        bool enabled = false;
+        // worker 线程数即最大在途 copy 批数：backend->Copy 是同步的，不再另设字节限流。
+        uint32_t max_concurrency = 1;
+        // 单次出队上限。同一批内共享一次 BatchAddLocation 与一次 Copy。
+        uint32_t batch_size = 32;
+        // 剩余窗口不足此值则丢弃任务并停止接单，避免产生「dst 已分配但 copy 未完成」的悬挂态。
+        uint64_t min_remaining_ms = 90000;
+        // Meta 未上报 deadline 时的本地兜底窗口。
+        uint64_t fallback_grace_ms = 480000;
+        // 读路径去重集合的容量上限，由 CacheManager 持有并读取。
+        uint64_t mark_dedup_capacity = 1000000;
+        uint32_t queue_capacity = 100000;
+    };
+
+    // 一个 location 的全部 spec 一起补齐：保持 spec 集合完整，也避免破坏
+    // 选路策略「只看 location_specs().front().uri() 的 host」这一既有假设。
+    // 不携带 instance group：本 worker 没有 group 级字节额度（并发闸门就是线程数），
+    // 而补齐它需要在读路径上多查一次注册表。
+    struct TopUpTask {
+        std::string instance_id;
+        int64_t block_key = 0;
+        std::string src_location_id;
+        // 执行 Create/Copy/Delete 的 backend unique name，同时也是 dst 落点。
+        std::string storage_name;
+        struct Spec {
+            std::string name;
+            DataStorageUri src_uri;
+            // LocationSpec 没有独立的 size 字段，字节数取自 URI 的 size 参数。
+            uint64_t size = 0;
+            // checksum 是 per-spec 的，数据逐字节相同，故逐个继承。
+            std::string checksum;
+        };
+        std::vector<Spec> specs;
+        // 读路径去重键。任务终结后回报给 CacheManager，允许该 block 重新被标记。
+        std::string dedup_key;
+        // 绝对 epoch 毫秒。0 表示 Meta 未上报，由提交方或本 worker 退回兜底窗口。
+        uint64_t draining_deadline_ms = 0;
+        // 入队时刻（epoch 毫秒），仅用于 duration 指标。
+        int64_t enqueue_time_ms = 0;
+    };
+
+    using TerminalCallback = std::function<void(const std::string &dedup_key)>;
+
+    ReplicaTopUpWorker(Config config,
+                       std::shared_ptr<MetaIndexerManager> meta_indexer_manager,
+                       std::shared_ptr<DataStorageManager> data_storage_manager,
+                       std::shared_ptr<MetricsRegistry> metrics_registry = nullptr);
+    ~ReplicaTopUpWorker();
+
+    ReplicaTopUpWorker(const ReplicaTopUpWorker &) = delete;
+    ReplicaTopUpWorker &operator=(const ReplicaTopUpWorker &) = delete;
+
+    // 必须在 Start 之前设置：worker 线程只持有回调副本，不持有 CacheManager 引用。
+    void SetTerminalCallback(TerminalCallback callback);
+
+    void Start();
+    void Stop();
+
+    // 有界入队。返回 false 表示未接单（未运行或队列已满），调用方须自行撤销去重标记。
+    bool Submit(TopUpTask task);
+    // 去重集合已满导致标记被丢弃时的计数入口，与队列满共用同一个 drop 指标。
+    void RecordMarkDropped();
+
+    bool enabled() const { return config_.enabled; }
+    const Config &config() const { return config_; }
+    size_t QueueDepth() const;
+    uint64_t CompletedTotal() const { return stat_completed_total_.load(std::memory_order_relaxed); }
+    uint64_t WindowExpiredTotal() const { return stat_window_expired_total_.load(std::memory_order_relaxed); }
+    uint64_t DroppedTotal() const { return stat_dropped_total_.load(std::memory_order_relaxed); }
+    uint64_t CopiedBytesTotal() const { return stat_bytes_total_.load(std::memory_order_relaxed); }
+
+private:
+    // 失败阶段，用于 topup.tasks_completed_total{stage=...} 的标签选择。
+    enum class FailureStage { kNone, kCreate, kAddLocation, kCopy, kCas };
+
+    // 一次出队的任务集合。同批任务必须同 instance、同 storage，且 block_key 互不相同，
+    // 才能共享一次 BatchAddLocation / Copy / CAS。
+    struct PreparedTask {
+        const TopUpTask *task = nullptr;
+        std::vector<DataStorageUri> src_uris;
+        std::vector<DataStorageUri> dst_uris;
+        // BatchAddLocation 成功后是可用的 location id；失败时若非空，仅作为回滚定位符。
+        std::string dst_location_id;
+        bool added = false;
+        ErrorCode add_ec = EC_UNKNOWN;
+        // BatchAddLocation 之后回读的序列化值，作为 CAS 的 expected_location_value。
+        std::string expected_location_value;
+        uint64_t bytes = 0;
+    };
+
+    void WorkerLoop();
+    void ProcessBatch(std::vector<TopUpTask> tasks);
+    void ProcessGroup(const std::string &instance_id, const std::string &storage_name, std::vector<TopUpTask> tasks);
+    // 窗口检查置于最前：宁可丢弃，也不产生跨 SIGKILL 边界的悬挂分配。
+    bool WindowStillUsable(const TopUpTask &task, uint64_t now_ms) const;
+    uint64_t ResolveDeadline(const TopUpTask &task, uint64_t now_ms) const;
+    bool AllocateDestinations(RequestContext *request_context,
+                              const std::string &trace_id,
+                              const std::string &storage_name,
+                              const TopUpTask &task,
+                              std::vector<DataStorageUri> &out_dst_uris);
+    // BatchAddLocation 部分失败后的补偿，规则收口在 MetaSearcher::ReconcileAddLocationRollback：
+    // confirmed-success 项走 CAS->DELETING + 删 URI + 删元数据；direct_delete 项直接释放 URI；
+    // 元数据状态无法确认的项按接口契约保留 URI（宁漏勿错），由孤儿清理收敛。
+    void RollbackFailedAdds(RequestContext *request_context,
+                            const std::string &trace_id,
+                            const std::string &instance_id,
+                            const std::string &storage_name,
+                            MetaSearcher &meta_searcher,
+                            const std::vector<PreparedTask> &prepared,
+                            const std::vector<size_t> &failed_indices);
+    // CAS 至 CLS_DELETING -> 释放 dst GA -> 删除元数据。与删除流水线同序，只是内联执行：
+    // worker 本身已是后台线程，再排一次队只会把回收推迟到迁移预算之后。
+    void ReleaseDestination(RequestContext *request_context,
+                            const std::string &trace_id,
+                            const std::string &instance_id,
+                            const std::string &storage_name,
+                            int64_t block_key,
+                            const std::string &dst_location_id,
+                            const std::string &expected_location_value,
+                            const std::vector<DataStorageUri> &dst_uris);
+    void ReleaseUris(RequestContext *request_context,
+                     const std::string &trace_id,
+                     const std::string &storage_name,
+                     const std::vector<DataStorageUri> &uris);
+    void FinishTask(const TopUpTask &task, bool success, FailureStage stage);
+    void UpdateQueueDepthLocked();
+
+    Config config_;
+    std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
+    std::shared_ptr<DataStorageManager> data_storage_manager_;
+    std::shared_ptr<MetricsRegistry> metrics_registry_;
+    bool metrics_enabled_ = false;
+
+    TerminalCallback terminal_callback_;
+
+    mutable std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<TopUpTask> queue_;
+    // 已观察到的最早 draining 截止时间，用于「停止接单」。过期的值会被清零，
+    // 因此一次已经结束的 draining 不会永久挡住后续提交。
+    uint64_t earliest_deadline_ms_ = 0;
+
+    std::vector<std::thread> workers_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> accepting_submissions_{false};
+
+    std::atomic<uint64_t> stat_completed_total_{0};
+    std::atomic<uint64_t> stat_window_expired_total_{0};
+    std::atomic<uint64_t> stat_dropped_total_{0};
+    std::atomic<uint64_t> stat_bytes_total_{0};
+
+    Counter m_marked_total_;
+    Counter m_mark_dropped_total_;
+    Gauge m_queue_depth_;
+    Counter m_completed_total_;
+    Counter m_failed_create_;
+    Counter m_failed_addloc_;
+    Counter m_failed_copy_;
+    Counter m_failed_cas_;
+    Counter m_bytes_total_;
+    Counter m_window_expired_total_;
+    Gauge m_duration_ms_;
+};
+
+} // namespace kv_cache_manager

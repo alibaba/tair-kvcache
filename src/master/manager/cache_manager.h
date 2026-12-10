@@ -23,6 +23,7 @@
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/data_storage_selector.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/replica_top_up_worker.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
@@ -112,7 +113,8 @@ public:
               std::size_t meta_query_parallel_threshold = DEFAULT_META_QUERY_PARALLEL_THRESHOLD,
               std::size_t meta_query_chunk_size = DEFAULT_META_QUERY_CHUNK_SIZE,
               CacheGarbageCollector::Config cache_gc_config = {},
-              CacheReclaimerGroupLruConfig group_lru_config = {});
+              CacheReclaimerGroupLruConfig group_lru_config = {},
+              ReplicaTopUpWorker::Config top_up_config = {});
     ErrorCode DoRecover();
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
@@ -290,6 +292,11 @@ public:
     void StartMigrationManager();
     void StopMigrationManager();
 
+    // 副本补齐 worker 随 leader 生命周期启停。GetCacheLocation 是 leader-only，
+    // 因此只有 Leader 会向它投递任务，去重集合也只需一把互斥锁。
+    void StartReplicaTopUpWorker();
+    void StopReplicaTopUpWorker();
+
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager() { return meta_indexer_manager_; }
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor() { return schedule_plan_executor_; }
     std::shared_ptr<CacheReclaimer> cache_reclaimer() { return cache_reclaimer_; }
@@ -298,6 +305,7 @@ public:
 
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder() { return metrics_recorder_; }
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
+    std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker() { return replica_top_up_worker_; }
 
     // Set revisit interval histogram configuration for per-instance tracking.
     // Must be called before any MetaIndexer is created.
@@ -453,6 +461,19 @@ private:
     };
     HostCacheQueryCallbacks GetHostCacheStateQueryCallbacks(const std::string &instance_id) const;
     SubmitDelReqFunc GetSubmitDelReqFunc(const std::string &instance_id) const;
+
+    // 读路径命中 draining 节点上的 SERVING location 时，异步补齐副本的入口。
+    // 全程不阻塞、不做网络调用、不写 Redis：只有一次加锁查表、一次 IsOnDrainingNode
+    // 与一次可能的入队，因此可以放在 GetCacheLocation 的返回之前。
+    // cache_locations 中允许出现 BatchGet 用来填充未命中的空对象，逐项跳过。
+    // query_keys 用于取回 block key：CacheLocation 本身不携带它，而去重键与
+    // BatchAddLocation 都需要。三种查询的 out_locations 都与 keys 同序对齐。
+    void MarkDrainingHits(const std::string &instance_id,
+                          const KeyVector &query_keys,
+                          const CacheLocationVector &cache_locations);
+    // worker 回报任务终结后释放去重标记，允许同一 block 之后重新被标记。
+    void ReleaseTopUpMark(const std::string &dedup_key);
+
     void ClearEventCleanupCallbacks();
     void DeactivateEventCleanupCallbacks();
     void ActivateEventCleanupCallbacks();
@@ -490,6 +511,12 @@ private:
     std::shared_ptr<CacheReclaimer> cache_reclaimer_;
     // 无需清理 - 随 leader 生命周期 Start/Stop；活跃任务在切主时由 Reclaimer 孤儿检测兜底
     std::shared_ptr<MigrationManager> migration_manager_;
+    // 无需清理 - 随 leader 生命周期 Start/Stop；遗留 WRITING 走普通孤儿清理
+    std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker_;
+    // 需要清理 - 在 DoCleanup 中清空。去重集合只在 Leader 任期内有意义，
+    // 且 Stop 时被丢弃的任务不会再收到终结回报，只能整体清空。
+    std::mutex top_up_mark_mutex_;
+    std::unordered_set<std::string> top_up_marked_keys_;
     // 无需清理 - SchedulePlanExecutor遗留的Plan会继续跑完
     std::unique_ptr<ReclaimerTaskSupervisor> reclaimer_task_supervisor_;
     // 无需清理 - 不包含运行时状态

@@ -197,6 +197,20 @@ public:
         // all true if low-latency can not be guaranteed
         return std::vector<bool>(storage_uris.size(), true);
     }
+
+    // 逐 URI 回答「所在节点是否正在优雅下线」。node_id 是 PACE 后端的私有 URI 语义，
+    // manager 层不应知晓，因此该判定下沉到 backend 层，与 MightExist / Exist 同构。
+    // 没有下线概念的后端保持默认全 false，调用方据此跳过副本补齐。
+    virtual std::vector<bool> IsOnDrainingNode(const std::vector<DataStorageUri> &storage_uris) {
+        return std::vector<bool>(storage_uris.size(), false);
+    }
+    // 该 URI 所在节点的绝对下线截止时间（epoch 毫秒）。0 表示后端未知，调用方退回本地
+    // 兜底窗口。与 IsOnDrainingNode 分开提供，是为了让调用方能在一次窗口判定里复用
+    // 同一个值，而不必为每个节点重复查表。
+    virtual uint64_t GetDrainingDeadline(const DataStorageUri &uri) {
+        (void)uri;
+        return 0;
+    }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;
 

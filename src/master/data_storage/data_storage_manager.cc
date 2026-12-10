@@ -446,6 +446,30 @@ std::vector<bool> DataStorageManager::Exist(const std::string &unique_name,
     return fastpath ? storage_backend->MightExist(storage_uris) : storage_backend->Exist(storage_uris);
 }
 
+std::vector<bool> DataStorageManager::IsOnDrainingNode(const std::string &unique_name,
+                                                       const std::vector<DataStorageUri> &storage_uris) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    auto iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        KVCM_LOG_WARN("Storage name: %s not exist", unique_name.c_str());
+        return {};
+    }
+    auto storage_backend = iter->second;
+    return storage_backend->IsOnDrainingNode(storage_uris);
+}
+
+uint64_t DataStorageManager::GetDrainingDeadline(const std::string &unique_name,
+                                                 const DataStorageUri &storage_uri) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    auto iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        KVCM_LOG_WARN("Storage name: %s not exist", unique_name.c_str());
+        return 0;
+    }
+    auto storage_backend = iter->second;
+    return storage_backend->GetDrainingDeadline(storage_uri);
+}
+
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
                                                 const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);

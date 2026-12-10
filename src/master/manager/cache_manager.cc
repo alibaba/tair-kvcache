@@ -29,6 +29,7 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/registry_manager.h"
@@ -528,6 +529,10 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
           meta_indexer_manager_, write_location_manager_, registry_manager_, metrics_lifecycle_)) {}
 
 CacheManager::~CacheManager() {
+    // 补齐 worker 的终结回报捕获 this，必须先 join 它的线程，再让成员开始析构。
+    if (replica_top_up_worker_) {
+        replica_top_up_worker_->Stop();
+    }
     if (cache_garbage_collector_) {
         // Stop admitting new GC work before detaching legacy EventReport
         // callbacks and joining the shared maintenance loop.
@@ -566,7 +571,8 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                         std::size_t meta_query_parallel_threshold,
                         std::size_t meta_query_chunk_size,
                         CacheGarbageCollector::Config cache_gc_config,
-                        CacheReclaimerGroupLruConfig group_lru_config) {
+                        CacheReclaimerGroupLruConfig group_lru_config,
+                        ReplicaTopUpWorker::Config top_up_config) {
     if (schedule_plan_executor_thread_count <= 1 || schedule_plan_migration_worker_budget == 0 ||
         schedule_plan_migration_worker_budget >= static_cast<uint32_t>(schedule_plan_executor_thread_count)) {
         KVCM_LOG_ERROR("invalid schedule executor budget: worker_count=%d migration_worker_budget=%u",
@@ -607,6 +613,13 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // Invariant: migration_manager_ is always constructed here. Feature enablement is a per
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
+
+    // 与 migration_manager_ 同理：worker 总是被构造，开关由 Config::enabled 表达，
+    // 不用指针空值承载特性开关。终结回报只擦除读路径的去重标记，不回入 CacheManager。
+    replica_top_up_worker_ = std::make_shared<ReplicaTopUpWorker>(
+        top_up_config, meta_indexer_manager_, registry_manager_->data_storage_manager(), metrics_registry_);
+    replica_top_up_worker_->SetTerminalCallback(
+        [this](const std::string &dedup_key) { this->ReleaseTopUpMark(dedup_key); });
 
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
@@ -1236,6 +1249,10 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         query_counter += query_count;
         hit_counter += hit_count;
     }
+    // 必须在 FilterLocationSpecByName 之前标记：过滤会把 location 换成只含请求 spec 的
+    // 副本，而补齐需要整个 location 的完整 spec 集合，否则目标副本会缺 spec，也会破坏
+    // 选路策略「只看 location_specs().front().uri() 的 host」这一既有假设。
+    MarkDrainingHits(instance_id, query_keys, cache_locations);
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
     auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
@@ -1247,6 +1264,145 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         event_manager_->Publish(cache_get_event);
     }
     return {ec, CacheLocationViewVecWrapper(std::move(cache_locations))};
+}
+
+void CacheManager::MarkDrainingHits(const std::string &instance_id,
+                                    const KeyVector &query_keys,
+                                    const CacheLocationVector &cache_locations) {
+    if (!replica_top_up_worker_ || !replica_top_up_worker_->enabled() || cache_locations.empty()) {
+        return;
+    }
+    const auto data_storage_manager = registry_manager_ ? registry_manager_->data_storage_manager() : nullptr;
+    if (!data_storage_manager) {
+        return;
+    }
+    const auto &top_up_config = replica_top_up_worker_->config();
+    const uint64_t now_ms = static_cast<uint64_t>(TimestampUtil::GetCurrentTimeMs());
+
+    for (size_t index = 0; index < cache_locations.size(); ++index) {
+        const auto &loc = cache_locations[index];
+        // BatchGet / ReverseRollSW 用空 CacheLocation 填充未命中项。只有 SERVING 副本
+        // 值得补齐：其余状态的 location 数据面归属尚未确定，或者已经在回收途中。
+        if (!loc || loc->id().empty() || loc->status() != CLS_SERVING) {
+            continue;
+        }
+        // CacheLocation 不携带 block key，只能按位置从 query_keys 取回；三种查询的
+        // out_locations 都与 keys 同序对齐。无法归属的项跳过，宁漏勿错。
+        if (index >= query_keys.size()) {
+            continue;
+        }
+        const int64_t block_key = query_keys[index];
+        // 这里的 loc 是 SelectAndMergeValidLocations 合成的聚合视图，id 形如
+        // "<源 location id>_merged"，不是元数据里的真实实体。worker 只按 spec URI 搬字节，
+        // 从不回写源 location，因此该 id 仅用作稳定的去重判别式与日志线索。
+        const std::string dedup_key = instance_id + "/" + std::to_string(block_key) + "/" + loc->id();
+        // 先做一次只读去重查询：已标记的 block 直接跳过 URI 解析与 backend 查表。
+        // 热点 block 在窗口内会被反复读到，这一步把稳态开销压到一次加锁查哈希。
+        {
+            std::lock_guard<std::mutex> lock(top_up_mark_mutex_);
+            if (top_up_marked_keys_.count(dedup_key) > 0) {
+                continue;
+            }
+        }
+        const auto &specs = loc->location_specs();
+        if (specs.empty()) {
+            continue;
+        }
+        std::vector<DataStorageUri> uris;
+        std::vector<const LocationSpec *> valid_specs;
+        std::string storage_unique_name;
+        uris.reserve(specs.size());
+        valid_specs.reserve(specs.size());
+        for (const auto &spec : specs) {
+            DataStorageUri uri(spec.uri());
+            if (!uri.Valid()) {
+                continue;
+            }
+            if (storage_unique_name.empty()) {
+                storage_unique_name = uri.GetHostName();
+            }
+            valid_specs.push_back(&spec);
+            uris.push_back(std::move(uri));
+        }
+        if (uris.empty() || storage_unique_name.empty()) {
+            continue;
+        }
+        const auto draining_flags = data_storage_manager->IsOnDrainingNode(storage_unique_name, uris);
+        if (draining_flags.empty() ||
+            std::none_of(draining_flags.begin(), draining_flags.end(), [](bool flag) { return flag; })) {
+            continue;
+        }
+
+        bool should_submit = false;
+        {
+            // 复查后插入：并发的读线程可能已经标记了同一个 location，check-then-insert
+            // 必须在同一个临界区内，否则同一个 block 会补齐出多份副本。
+            std::lock_guard<std::mutex> lock(top_up_mark_mutex_);
+            if (top_up_marked_keys_.count(dedup_key) == 0) {
+                if (top_up_marked_keys_.size() < top_up_config.mark_dedup_capacity) {
+                    top_up_marked_keys_.insert(dedup_key);
+                    should_submit = true;
+                } else {
+                    // 集合满即停止接受新标记，只计数。读路径不能因为补齐而被拖慢，
+                    // 也不会为了让出一个槽位而去驱逐别的标记。
+                    replica_top_up_worker_->RecordMarkDropped();
+                }
+            }
+        }
+        if (!should_submit) {
+            continue;
+        }
+
+        // 整个 location 的全部 spec 一起补齐，即使只有部分 spec 落在 draining 节点上：
+        // 这样目标副本的 spec 集合与源一致，也不会破坏选路策略只看 front().uri() 的假设。
+        ReplicaTopUpWorker::TopUpTask task;
+        task.instance_id = instance_id;
+        task.block_key = block_key;
+        task.src_location_id = loc->id();
+        task.storage_name = storage_unique_name;
+        task.dedup_key = dedup_key;
+        // Submit 按值接收任务，失败分支需要一份未被 move 的键。
+        const std::string mark_key = std::move(dedup_key);
+        task.specs.reserve(valid_specs.size());
+        uint64_t draining_deadline_ms = 0;
+        for (size_t spec_index = 0; spec_index < valid_specs.size(); ++spec_index) {
+            const auto *spec = valid_specs[spec_index];
+            ReplicaTopUpWorker::TopUpTask::Spec task_spec;
+            task_spec.name = spec->name();
+            task_spec.src_uri = uris[spec_index];
+            // LocationSpec 没有独立的 size 字段，字节数按既有口径取 URI 的 size 参数。
+            uris[spec_index].GetParamAs<uint64_t>("size", task_spec.size);
+            const auto checksum = spec->checksum();
+            // checksum 是 per-spec 的，数据逐字节相同，因此逐个继承。
+            task_spec.checksum.assign(checksum.data(), checksum.size());
+            task.specs.push_back(std::move(task_spec));
+            // 截止时间只需取任一 draining spec 所在节点的值：同一 location 的 spec
+            // 由同一次下线事件触发，取到的都是同一批节点的窗口。
+            if (draining_deadline_ms == 0 && spec_index < draining_flags.size() && draining_flags[spec_index]) {
+                draining_deadline_ms = data_storage_manager->GetDrainingDeadline(storage_unique_name,
+                                                                                 uris[spec_index]);
+            }
+        }
+        // Meta 未上报截止时间时退回本地兜底窗口，起点即本次读到的时刻。
+        task.draining_deadline_ms = draining_deadline_ms != 0
+                                        ? draining_deadline_ms
+                                        : (top_up_config.fallback_grace_ms == 0
+                                               ? 0
+                                               : now_ms + top_up_config.fallback_grace_ms);
+        if (!replica_top_up_worker_->Submit(std::move(task))) {
+            // 未接单（队列满或窗口已关闭）：立刻释放标记，否则该 block 在本 Leader
+            // 任内再也不会被重新标记。键必须在 move 之前取好。
+            ReleaseTopUpMark(mark_key);
+        }
+    }
+}
+
+void CacheManager::ReleaseTopUpMark(const std::string &dedup_key) {
+    if (dedup_key.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(top_up_mark_mutex_);
+    top_up_marked_keys_.erase(dedup_key);
 }
 
 ErrorCode CacheManager::ReportOptimizerEvent(RequestContext *request_context,
@@ -2184,6 +2340,18 @@ void CacheManager::JoinCacheGarbageCollector() {
 
 void CacheManager::StartMigrationManager() { migration_manager_->Start(); }
 void CacheManager::StopMigrationManager() { migration_manager_->Stop(); }
+void CacheManager::StartReplicaTopUpWorker() {
+    if (replica_top_up_worker_) {
+        replica_top_up_worker_->Start();
+    }
+}
+void CacheManager::StopReplicaTopUpWorker() {
+    if (!replica_top_up_worker_) {
+        return;
+    }
+    // 先停 worker（join 线程），此后不会再有终结回报触碰 top_up_marked_keys_。
+    replica_top_up_worker_->Stop();
+}
 
 CacheManager::MigrateCacheResult CacheManager::MigrateCache(RequestContext *request_context,
                                                             const std::string &trace_id,
@@ -5513,6 +5681,12 @@ void CacheManager::ActivateEventCleanupCallbacks() {
 ErrorCode CacheManager::DoCleanup() {
     if (cache_garbage_collector_) {
         cache_garbage_collector_->Stop();
+    }
+    // worker 已由 Server::OnNoLongerLeader 在本函数之前停止，不会再有终结回报进来。
+    // Stop 时被丢弃的任务收不到回报，其标记只能在这里整体清空。
+    {
+        std::lock_guard<std::mutex> lock(top_up_mark_mutex_);
+        top_up_marked_keys_.clear();
     }
     StopRecoverRetryLoop();
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.

@@ -82,6 +82,13 @@ public:
         return cache_gc_event_report_cleanup_during_recover_enabled_;
     }
     uint64_t GetCacheGcEventReportActionBatchSize() const { return cache_gc_event_report_action_batch_size_; }
+    bool IsTopUpEnabled() const { return top_up_enabled_; }
+    uint32_t GetTopUpMaxConcurrency() const { return top_up_max_concurrency_; }
+    uint32_t GetTopUpBatchSize() const { return top_up_batch_size_; }
+    uint64_t GetTopUpMinRemainingMs() const { return top_up_min_remaining_ms_; }
+    uint64_t GetTopUpFallbackGraceMs() const { return top_up_fallback_grace_ms_; }
+    uint64_t GetTopUpMarkDedupCapacity() const { return top_up_mark_dedup_capacity_; }
+    uint32_t GetTopUpQueueCapacity() const { return top_up_queue_capacity_; }
     const std::string &metrics_reporter_type() { return metrics_reporter_type_; }
     const std::string &metrics_reporter_config() { return metrics_reporter_config_; }
     const MetricsTags &metrics_common_tags() const { return metrics_common_tags_; }
@@ -162,6 +169,13 @@ private:
     bool cache_gc_event_report_cleanup_enabled_ = true;
     bool cache_gc_event_report_cleanup_during_recover_enabled_ = true;
     uint64_t cache_gc_event_report_action_batch_size_ = 0;
+    bool top_up_enabled_ = false;
+    uint32_t top_up_max_concurrency_ = 1;
+    uint32_t top_up_batch_size_ = 32;
+    uint64_t top_up_min_remaining_ms_ = 90000;
+    uint64_t top_up_fallback_grace_ms_ = 480000;
+    uint64_t top_up_mark_dedup_capacity_ = 1000000;
+    uint32_t top_up_queue_capacity_ = 100000;
     std::string metrics_reporter_type_ = "local";
     std::string metrics_reporter_config_;
     std::string metrics_env_tag_mappings_;

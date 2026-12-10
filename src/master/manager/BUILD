@@ -26,6 +26,7 @@ cc_library(
         ":meta_searcher",
         ":migration_manager",
         ":reclaimer_task_supervisor",
+        ":replica_top_up_worker",
         ":startup_config_loader",
         ":write_location_manager",
         "//src/master/common",
@@ -175,6 +176,23 @@ cc_library(
         "//src/master/event/spec_events",
         "//src/master/meta",
         "//src/master/meta:cache_location",
+        "//src/master/metrics:metrics_registry",
+    ],
+)
+
+cc_library(
+    name = "replica_top_up_worker",
+    srcs = ["replica_top_up_worker.cc"],
+    hdrs = ["replica_top_up_worker.h"],
+    deps = [
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        ":meta_searcher",
+        "//src/master/common",
+        "//src/master/data_storage",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:types",
         "//src/master/metrics:metrics_registry",
     ],
 )

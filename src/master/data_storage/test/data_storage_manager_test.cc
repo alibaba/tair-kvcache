@@ -132,6 +132,32 @@ public:
 private:
     std::shared_ptr<AsyncCopyLifetimeState> state_;
 };
+
+// 节点归属是 backend 的私有 URI 语义，只有真正维护节点拓扑的后端才会 override 这两个
+// 接口。该 fake 记录 manager 转发了什么，并回放脚本化的判定结果。
+class DrainingViewBackend : public DummyBackend {
+public:
+    using DummyBackend::DummyBackend;
+
+    std::vector<bool> IsOnDrainingNode(const std::vector<DataStorageUri> &storage_uris) override {
+        ++is_on_draining_node_calls;
+        last_query_size = storage_uris.size();
+        return std::vector<bool>(storage_uris.size(), draining_verdict);
+    }
+
+    uint64_t GetDrainingDeadline(const DataStorageUri &uri) override {
+        ++get_draining_deadline_calls;
+        last_deadline_uri = uri.ToUriString();
+        return deadline;
+    }
+
+    bool draining_verdict = false;
+    uint64_t deadline = 0;
+    int is_on_draining_node_calls = 0;
+    int get_draining_deadline_calls = 0;
+    size_t last_query_size = 0;
+    std::string last_deadline_uri;
+};
 } // namespace
 
 class DataStorageManagerTest : public TESTBASE {
@@ -387,6 +413,64 @@ TEST_F(DataStorageManagerTest, TestConfirmedMissingDeletePolicies) {
         const auto backend = manager.CreateStorageBackend(type);
         ASSERT_NE(nullptr, backend);
         EXPECT_FALSE(backend->ShouldSkipConfirmedMissingBackendDelete());
+    }
+}
+
+// manager 只做路由，自己不解析 URI。storage 不存在时返回空判定与 0 截止时间，
+// 读路径据此当作「没有节点在下线」，而不是当作错误。
+TEST_F(DataStorageManagerTest, TestDrainingViewRoutesToBackend) {
+    DataStorageManager manager(metrics_registry_);
+    auto backend = std::make_shared<DrainingViewBackend>(metrics_registry_);
+    manager.storage_map_["pool"] = backend;
+
+    const std::vector<DataStorageUri> uris{DataStorageUri("pace:///1?node_id=7&size=4096"),
+                                           DataStorageUri("pace:///2?node_id=8&size=4096")};
+    EXPECT_EQ((std::vector<bool>{false, false}), manager.IsOnDrainingNode("pool", uris));
+    EXPECT_EQ(1, backend->is_on_draining_node_calls);
+    EXPECT_EQ(uris.size(), backend->last_query_size);
+
+    backend->draining_verdict = true;
+    EXPECT_EQ((std::vector<bool>{true, true}), manager.IsOnDrainingNode("pool", uris));
+
+    backend->deadline = 1893456000000ULL;
+    EXPECT_EQ(1893456000000ULL, manager.GetDrainingDeadline("pool", uris.front()));
+    EXPECT_EQ(1, backend->get_draining_deadline_calls);
+    EXPECT_EQ(uris.front().ToUriString(), backend->last_deadline_uri);
+
+    // storage 不存在：不触碰 backend，判定为空、截止时间为 0。
+    EXPECT_TRUE(manager.IsOnDrainingNode("missing", uris).empty());
+    EXPECT_EQ(0ULL, manager.GetDrainingDeadline("missing", uris.front()));
+    EXPECT_EQ(2, backend->is_on_draining_node_calls);
+    EXPECT_EQ(1, backend->get_draining_deadline_calls);
+}
+
+// 没有节点拓扑的后端保持基类默认实现。同时断言虚派发结果与显式限定基类调用，
+// 沿用上方 ShouldSkipConfirmedMissingBackendDelete 的先例，钉住「全部下游后端与
+// 测试 fake 都依赖默认值恒为全 false / 0」这一契约。
+TEST_F(DataStorageManagerTest, TestDrainingViewBaseClassDefaults) {
+    DataStorageManager manager(metrics_registry_);
+    std::vector<DataStorageType> types = {
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        DataStorageType::DATA_STORAGE_TYPE_HF3FS,
+        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+    };
+#ifdef ENABLE_MOONCAKE
+    types.push_back(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
+#endif
+#ifdef ENABLE_VCNS
+    types.push_back(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS);
+#endif
+    const std::vector<DataStorageUri> uris{DataStorageUri("pace:///1?node_id=7&size=4096"),
+                                           DataStorageUri("file:///a?size=16")};
+    for (const auto type : types) {
+        const auto backend = manager.CreateStorageBackend(type);
+        ASSERT_NE(nullptr, backend);
+        EXPECT_EQ((std::vector<bool>{false, false}), backend->IsOnDrainingNode(uris)) << static_cast<int>(type);
+        EXPECT_EQ((std::vector<bool>{false, false}), backend->DataStorageBackend::IsOnDrainingNode(uris));
+        EXPECT_EQ(0ULL, backend->GetDrainingDeadline(uris.front()));
+        EXPECT_EQ(0ULL, backend->DataStorageBackend::GetDrainingDeadline(uris.front()));
+        // 位置对应契约：空输入必须给出空判定。
+        EXPECT_TRUE(backend->IsOnDrainingNode({}).empty());
     }
 }
 
