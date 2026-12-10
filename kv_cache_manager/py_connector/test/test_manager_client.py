@@ -1066,7 +1066,28 @@ class TestGetClusterInfoPublicApi(unittest.TestCase):
 class TestMetaServiceApiWrappers(unittest.TestCase):
     """Tests for MetaService API wrappers not covered by integration-style tests."""
 
-    def test_start_write_sends_skipped_key_metadata_through_http(self):
+    def test_update_cache_key_meta_sends_opaque_base64_through_http(self):
+        client = KvCacheManagerClient("http://manager.test:8080", auto_discover_leader=False)
+        try:
+            client.session.post = MagicMock(
+                return_value=_make_mock_response(_ok_response_json())
+            )
+            request = {
+                "trace_id": "consume",
+                "instance_id": "shared",
+                "block_keys": [1, 2],
+                "cache_key_meta": "UAA=",
+            }
+            self.assertEqual(client.update_cache_key_meta(request)["header"]["status"]["code"], "OK")
+            self.assertEqual(
+                client.session.post.call_args[0][0],
+                "http://manager.test:8080/api/updateCacheKeyMeta",
+            )
+            self.assertEqual(client.session.post.call_args.kwargs["json"], request)
+        finally:
+            client.close()
+
+    def test_start_write_sends_existing_key_metadata_through_http(self):
         client = KvCacheManagerClient("http://manager.test:8080", auto_discover_leader=False)
         try:
             client.session.post = MagicMock(
@@ -1077,7 +1098,7 @@ class TestMetaServiceApiWrappers(unittest.TestCase):
                 "instance_id": "shared",
                 "block_keys": [1, 2],
                 "cache_key_metas": ["UAA=", "RA=="],
-                "refresh_skipped_key_meta": "UAA=",
+                "refresh_existing_key_meta": "UAA=",
             }
             self.assertEqual(client.start_write_cache(request)["header"]["status"]["code"], "OK")
             self.assertEqual(

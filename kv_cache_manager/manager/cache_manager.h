@@ -198,7 +198,11 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_skipped_key_meta = {});
+                    const std::string &refresh_existing_key_meta = {});
+    ErrorCode UpdateCacheKeyMeta(RequestContext *request_context,
+                                 const std::string &instance_id,
+                                 const KeyVector &keys,
+                                 const std::string &cache_key_meta);
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -311,7 +315,7 @@ private:
         uint64_t epoch = 1;
     };
 
-    struct SkippedKeyMetaRefresh;
+    struct ExistingKeyMetaRefresh;
     ErrorCode FilterWriteCache(RequestContext *request_context,
                                const std::string &instance_id,
                                MetaSearcher *meta_searcher,
@@ -324,7 +328,7 @@ private:
                                std::vector<std::string> &new_keys_tiered_targets,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               SkippedKeyMetaRefresh *refresh = nullptr);
+                               ExistingKeyMetaRefresh *refresh = nullptr);
     ErrorCode FilterWriteCacheWithMinReplica(RequestContext *request_context,
                                              const std::string &instance_id,
                                              MetaSearcher *meta_searcher,
@@ -337,7 +341,7 @@ private:
                                              std::vector<std::string> &new_keys_tiered_targets,
                                              std::optional<DataStorageType> target_storage_type = std::nullopt,
                                              const std::vector<DataStorageType> &excluded_storage_types = {},
-                                             SkippedKeyMetaRefresh *refresh = nullptr);
+                                             ExistingKeyMetaRefresh *refresh = nullptr);
     ErrorCode GenWriteLocation(RequestContext *request_context,
                                const std::string &instance_id,
                                const CacheManager::KeyVector &keys,

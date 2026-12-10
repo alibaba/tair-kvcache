@@ -294,45 +294,52 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(const CacheLocationMap &candida
                                                  const CacheLocation &winner,
                                                  SelectLocationPolicy *policy,
                                                  IncludesSpec includes_spec) {
-    // Collect all specs from every valid location that belongs to the same
-    // storage backend as the winner, dedup by spec name.
-    std::optional<std::string_view> contributor_meta;
-    std::map<std::string, LocationSpec> merged_specs;
-    for (const auto &[id, loc_ptr] : candidates) {
-        if (!loc_ptr || !policy->IsSameDataStorage(*loc_ptr, winner)) {
+    // Each returned spec comes from the policy winner when available. A missing
+    // spec comes from the lowest stable replica id on the same storage.
+    struct SpecSource {
+        const CacheLocation *location;
+        const LocationSpec *spec;
+    };
+    std::map<std::string_view, SpecSource> sources;
+    for (const auto &[id, location] : candidates) {
+        if (!location || !policy->IsSameDataStorage(*location, winner)) {
             continue;
         }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            const bool contributed = merged_specs.try_emplace(spec.name(), spec).second;
-            if (contributed && includes_spec(spec.name())) {
-                const auto meta = loc_ptr->cache_key_meta();
-                if (!contributor_meta) {
-                    contributor_meta = meta;
-                } else if (*contributor_meta != meta) {
-                    // Different producers supplied different returned specs for this block.
-                    contributor_meta = std::string_view("");
-                }
+        for (const auto &spec : location->location_specs()) {
+            const SpecSource source{location.get(), &spec};
+            auto [it, inserted] = sources.try_emplace(spec.name(), source);
+            if (!inserted && it->second.location != &winner &&
+                (location.get() == &winner || location->id() < it->second.location->id())) {
+                it->second = source;
+            }
+        }
+    }
+    if (sources.empty()) {
+        return nullptr;
+    }
+
+    std::vector<LocationSpec> specs;
+    specs.reserve(sources.size());
+    std::optional<std::string_view> contributor_meta;
+    bool mixed = false;
+    for (const auto &[name, source] : sources) {
+        specs.push_back(*source.spec);
+        if (includes_spec(source.spec->name())) {
+            const auto meta = source.location->cache_key_meta();
+            if (!contributor_meta) {
+                contributor_meta = meta;
+            } else if (*contributor_meta != meta) {
+                mixed = true;
             }
         }
     }
 
-    if (merged_specs.empty()) {
-        return nullptr;
-    }
-
-    // NOTE: this is an aggregated view merging
-    // specs from multiple locations, not a real stored entity. Downstream
-    // CacheLocationView / proto serialization never accesses id either.
-    std::string representative_id = winner.id() + "_merged";
     auto result = std::make_shared<CacheLocation>();
-    result->set_id(std::move(representative_id));
+    result->set_id(winner.id() + "_merged");
     result->set_status(CacheLocationStatus::CLS_SERVING);
     result->set_type(winner.type());
-    result->set_cache_key_meta(contributor_meta.value_or(""));
-    std::vector<LocationSpec> specs;
-    specs.reserve(merged_specs.size());
-    for (auto &[name, spec] : merged_specs) {
-        specs.push_back(std::move(spec));
+    if (contributor_meta && !mixed) {
+        result->set_cache_key_meta(*contributor_meta);
     }
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));

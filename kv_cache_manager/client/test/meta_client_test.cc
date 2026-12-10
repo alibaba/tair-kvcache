@@ -123,7 +123,7 @@ public:
                  int32_t min_replica_count,
                  std::optional<StorageReplicaRequirement> storage_replica_requirement,
                  const std::vector<std::string> &cache_key_metas,
-                 const std::string &refresh_skipped_key_meta),
+                 const std::string &refresh_existing_key_meta),
                 (override));
 
     MOCK_METHOD(ClientErrorCode,

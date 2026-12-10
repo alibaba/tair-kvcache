@@ -11,7 +11,9 @@
 
 // The matching client library exports the cache-key metadata methods.
 #define KVCM_HAS_CACHE_KEY_META 1
-#define KVCM_HAS_START_WRITE_SKIPPED_KEY_META 1
+#define KVCM_HAS_CACHE_KEY_META_UPDATE 1
+#define KVCM_HAS_START_WRITE_EXISTING_KEY_META 1
+#define KVCM_HAS_START_WRITE_SKIPPED_KEY_META KVCM_HAS_START_WRITE_EXISTING_KEY_META
 
 namespace kv_cache_manager {
 
@@ -49,7 +51,7 @@ public:
                        int32_t min_replica_count,
                        const std::vector<std::string> &cache_key_metas,
                        std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt);
-    // Refresh only skipped keys whose per-key metadata equals this nonempty value.
+    // Refresh live replicas of each input key whose metadata equals this nonempty value.
     std::pair<ClientErrorCode, WriteLocation>
     StartWriteWithMeta(const std::string &trace_id,
                        const std::vector<int64_t> &keys,
@@ -59,7 +61,7 @@ public:
                        int32_t min_replica_count,
                        const std::vector<std::string> &cache_key_metas,
                        std::optional<StorageReplicaRequirement> storage_replica_requirement,
-                       const std::string &refresh_skipped_key_meta);
+                       const std::string &refresh_existing_key_meta);
 
     // Metadata follows the returned Locations (including empty slots).
     std::pair<ClientErrorCode, Locations>
@@ -82,6 +84,13 @@ public:
                                        StorageType backend_type,
                                        BackendSelectStrategy strategy,
                                        std::vector<std::vector<std::string>> &cache_key_metas);
+
+    // Replace metadata on all live replicas of existing keys in this instance.
+    // Missing keys are no-ops; opaque metadata is limited to 256 bytes. Custom
+    // legacy MetaClient implementations return ER_SERVICE_UNSUPPORTED.
+    ClientErrorCode UpdateCacheKeyMeta(const std::string &trace_id,
+                                       const std::vector<int64_t> &keys,
+                                       const std::string &cache_key_meta);
 
     virtual ClientErrorCode FinishWrite(const std::string &trace_id,
                                         const std::string &write_session_id,

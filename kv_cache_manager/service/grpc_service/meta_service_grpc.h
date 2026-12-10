@@ -51,6 +51,9 @@ public:
     grpc::Status FinishWriteCache(grpc::ServerContext *context,
                                   const proto::meta::FinishWriteCacheRequest *request,
                                   proto::meta::CommonResponse *response) override;
+    grpc::Status UpdateCacheKeyMeta(grpc::ServerContext *context,
+                                    const proto::meta::UpdateCacheKeyMetaRequest *request,
+                                    proto::meta::CommonResponse *response) override;
     grpc::Status RemoveCache(grpc::ServerContext *context,
                              const proto::meta::RemoveCacheRequest *request,
                              proto::meta::CommonResponse *response) override;

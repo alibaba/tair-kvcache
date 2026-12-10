@@ -1162,6 +1162,22 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     return {ec, CacheLocationViewVecWrapper(std::move(cache_locations))};
 }
 
+ErrorCode CacheManager::UpdateCacheKeyMeta(RequestContext *request_context,
+                                           const std::string &instance_id,
+                                           const KeyVector &keys,
+                                           const std::string &cache_key_meta) {
+    SPAN_TRACER(request_context);
+    if (instance_id.empty() || cache_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes) {
+        request_context->error_tracer()->AddErrorMsg("invalid instance_id or cache_key_meta size");
+        return EC_BADARGS;
+    }
+    const auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
+    if (!indexer) {
+        return EC_INSTANCE_NOT_EXIST;
+    }
+    return indexer->UpdateCacheKeyMeta(request_context, keys, cache_key_meta).ec;
+}
+
 ErrorCode CacheManager::ReportOptimizerEvent(RequestContext *request_context,
                                              const std::string &instance_id,
                                              const KeyVector &keys,
@@ -1443,16 +1459,14 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
     return {ec, cache_location_len};
 }
 
-struct CacheManager::SkippedKeyMetaRefresh {
+struct CacheManager::ExistingKeyMetaRefresh {
     const std::vector<std::string> &input_metas;
     const std::string &target;
     KeyVector keys;
 
-    void Collect(const KeyVector &input_keys,
-                 const std::vector<bool> &skipped,
-                 const std::vector<CacheLocationMap> &locations) {
-        for (size_t i = 0; i < skipped.size(); ++i) {
-            if (!skipped[i] || input_metas[i] != target) {
+    void Collect(const KeyVector &input_keys, const std::vector<CacheLocationMap> &locations) {
+        for (size_t i = 0; i < locations.size(); ++i) {
+            if (input_metas[i] != target) {
                 continue;
             }
             for (const auto &[id, location] : locations[i]) {
@@ -1476,7 +1490,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               int32_t min_replica_count,
                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
                               const std::vector<std::string> &cache_key_metas,
-                              const std::string &refresh_skipped_key_meta) {
+                              const std::string &refresh_existing_key_meta) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     std::optional<DataStorageType> target_storage_type;
@@ -1549,9 +1563,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             return {EC_BADARGS, StartWriteCacheInfo()};
         }
     }
-    if (!refresh_skipped_key_meta.empty() &&
-        (cache_key_metas.empty() || refresh_skipped_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes)) {
-        request_context->error_tracer()->AddErrorMsg("invalid refresh_skipped_key_meta");
+    if (!refresh_existing_key_meta.empty() &&
+        (cache_key_metas.empty() || refresh_existing_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes)) {
+        request_context->error_tracer()->AddErrorMsg("invalid refresh_existing_key_meta");
         return {EC_BADARGS, StartWriteCacheInfo()};
     }
     auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
@@ -1564,7 +1578,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerFilterWriteCache);
     KeyVector query_keys = keys;
 
-    SkippedKeyMetaRefresh refresh{cache_key_metas, refresh_skipped_key_meta, {}};
+    ExistingKeyMetaRefresh refresh{cache_key_metas, refresh_existing_key_meta, {}};
     auto *refresh_if_requested = refresh.target.empty() ? nullptr : &refresh;
     ErrorCode filter_ec;
     if (!keys.empty()) {
@@ -1607,11 +1621,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
 
     if (!refresh.keys.empty()) {
         // Revalidate the live locations under the index lock before replacing their metadata.
-        const auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-        const auto refresh_ec = indexer ? indexer->UpdateCacheKeyMeta(request_context, refresh.keys, refresh.target).ec
-                                        : EC_INSTANCE_NOT_EXIST;
+        const auto refresh_ec = UpdateCacheKeyMeta(request_context, instance_id, refresh.keys, refresh.target);
         if (refresh_ec != EC_OK) {
-            PREFIX_LOG(WARN, "failed to refresh metadata on %zu skipped keys, ec [%d]", refresh.keys.size(), refresh_ec);
+            PREFIX_LOG(WARN, "failed to refresh metadata on live replicas of %zu keys, ec [%d]", refresh.keys.size(), refresh_ec);
         }
     }
 
@@ -2289,7 +2301,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                          std::vector<std::string> &new_keys_tiered_targets,
                                          std::optional<DataStorageType> target_storage_type,
                                          const std::vector<DataStorageType> &excluded_storage_types,
-                                         SkippedKeyMetaRefresh *refresh) {
+                                         ExistingKeyMetaRefresh *refresh) {
     if (target_storage_type || !excluded_storage_types.empty() || min_replica_count > 1) {
         return FilterWriteCacheWithMinReplica(request_context,
                                               instance_id,
@@ -2401,7 +2413,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
         }
     }
     if (refresh) {
-        refresh->Collect(keys, skip_write_flags, location_maps);
+        refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
         submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);
@@ -2461,7 +2473,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                                                        std::vector<std::string> &new_keys_tiered_targets,
                                                        std::optional<DataStorageType> target_storage_type,
                                                        const std::vector<DataStorageType> &excluded_storage_types,
-                                                       SkippedKeyMetaRefresh *refresh) {
+                                                       ExistingKeyMetaRefresh *refresh) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     static const BlockMask empty_block_mask = static_cast<size_t>(0);
@@ -2604,7 +2616,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
         }
     }
     if (refresh) {
-        refresh->Collect(keys, skip_write_flags, location_maps);
+        refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
         submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);

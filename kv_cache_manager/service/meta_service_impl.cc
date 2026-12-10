@@ -745,6 +745,10 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         }
     }
 
+    const auto &refresh_target =
+        request->existing_key_meta_refresh_case() == proto::meta::StartWriteCacheRequest::kRefreshSkippedKeyMeta
+            ? request->refresh_skipped_key_meta()
+            : request->refresh_existing_key_meta();
     std::pair<ErrorCode, StartWriteCacheInfo> start_write_cache = cache_manager_->StartWriteCache(
         request_context,
         request->instance_id(),
@@ -755,7 +759,7 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         request->min_replica_count(),
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
-        request->refresh_skipped_key_meta());
+        refresh_target);
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();
@@ -842,6 +846,22 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                       request->trace_id().c_str(),
                       request->write_session_id().c_str());
     }
+    SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+}
+
+void MetaServiceImpl::UpdateCacheKeyMeta(RequestContext *request_context,
+                                         const proto::meta::UpdateCacheKeyMetaRequest *request,
+                                         proto::meta::CommonResponse *response) {
+    SPAN_TRACER(request_context);
+    API_CALL_GUARD("UpdateCacheKeyMeta", true);
+    auto *header = response->mutable_header();
+    auto *status = header->mutable_status();
+    const auto ec = cache_manager_->UpdateCacheKeyMeta(
+        request_context, request->instance_id(),
+        {request->block_keys().begin(), request->block_keys().end()}, request->cache_key_meta());
+    status->set_code(ec == EC_OK ? proto::meta::OK : ToMetaPbError(ec));
+    request_context->set_status_code(status->code());
+    status->set_message(ec == EC_OK ? "Cache key metadata updated" : "Failed to update cache key metadata");
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 

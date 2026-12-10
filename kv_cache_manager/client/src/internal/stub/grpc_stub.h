@@ -64,7 +64,7 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_skipped_key_meta = {}) override;
+                    const std::string &refresh_existing_key_meta = {}) override;
 
     ClientErrorCode FinishWriteCache(const std::string &trace_id,
                                      const std::string &instance_id,
@@ -72,6 +72,10 @@ public:
                                      const BlockMask &success_block,
                                      const Locations &locations) override;
 
+    ClientErrorCode UpdateCacheKeyMeta(const std::string &trace_id,
+                                       const std::string &instance_id,
+                                       const KeyVector &keys,
+                                       const std::string &cache_key_meta) override;
     ClientErrorCode RemoveCache(const std::string &trace_id,
                                 const std::string &instance_id,
                                 const KeyVector &keys,

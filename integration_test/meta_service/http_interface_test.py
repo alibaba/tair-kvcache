@@ -290,6 +290,21 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
         }, check_response=False)
         self.assertEqual("INVALID_ARGUMENT", invalid_exclusion["header"]["status"]["code"])
 
+    def test_start_write_refresh_http_field_names(self):
+        for name in (
+            "refresh_existing_key_meta", "refreshExistingKeyMeta",
+            "refresh_skipped_key_meta", "refreshSkippedKeyMeta",
+        ):
+            with self.subTest(name=name):
+                # A recognized refresh target requires per-key metadata. An ignored
+                # JSON property would proceed to lookup of the unregistered instance.
+                response = self._client.start_write_cache({
+                    "instance_id": "missing_refresh_instance",
+                    "block_keys": [83019],
+                    name: "UAA=",
+                }, check_response=False)
+                self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"], response)
+
     def test_storage_replica_requirement_http_enum_validation(self):
         self._client.register_instance({
             "instance_group": "default",

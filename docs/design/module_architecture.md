@@ -74,10 +74,10 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 | 元数据面 | `MetaClient` → `internal/stub:grpc_stub` | `protocol`、`config`、`service/util:manager_message_proto_util` | MetaService：`GetCacheLocation` / `StartWriteCache` / `FinishWriteCache` / `GetCacheMeta` / `RemoveCache` 等 |
 | 数据面（数据搬运） | `TransferClient` → `internal/sdk` | `data_storage`（URI/common_define）、`common` | 不经过 KVCM，直接读写存储后端 |
 
-客户端通过 `StartWriteCache` 携带逐块标签和可选的跳写刷新值。`CacheManager` 复用本次写入的过滤结果，
-将整块跳写且标签匹配的 key 交给 `MetaIndexer`。索引在分片锁内读取当前副本集合，仅替换需要刷新的
-`SERVING` 和 `WRITING` 副本的标签。此前返回的读快照保留原值，迁移在目标副本创建时继承源副本的当前标签。
-[StartWriteCache 接口说明](../api/meta_service.md#start-write-cache)
+`UpdateCacheKeyMeta` 沿 `MetaClient` / Python HTTP → `MetaServiceImpl` → `CacheManager` →
+`MetaIndexer` 更新已有副本的 opaque metadata。Indexer 在分片锁内读取完整 location map，
+复制替换当前 SERVING/WRITING 值；Copy 迁移也在目标准入的同一锁内继承源的当前标记，
+因此不会把 admission 时的旧快照写回。该接口不经过数据面，详细契约见 [MetaService API](../api/meta_service.md#update-cache-key-metadata)。
 
 **客户端侧提供多种等价的元数据面入口**，最终都落到服务端同一套 `*ServiceImpl`（`grpc_service`/`http_service` 只是传输适配层）：
 
