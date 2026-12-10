@@ -78,10 +78,45 @@ public:
     // The caller supplies ordinary storage candidates. Returned pointers identify missing candidates.
     using FindMissingStorageLocationsFunc =
         std::function<MissingStorageLocations(const std::vector<const CacheLocation *> &locations)>;
+    enum class StorageLocationExistState : uint8_t {
+        PRESENT,
+        MISSING,
+        UNKNOWN,
+    };
+
+    struct StorageLocationExistResult {
+        std::unordered_set<const CacheLocation *> missing;
+        std::unordered_set<const CacheLocation *> unknown;
+
+        StorageLocationExistState GetState(const CacheLocation *loc) const {
+            if (missing.count(loc) != 0) {
+                return StorageLocationExistState::MISSING;
+            }
+            if (unknown.count(loc) != 0) {
+                return StorageLocationExistState::UNKNOWN;
+            }
+            return StorageLocationExistState::PRESENT;
+        }
+
+        bool IsPresent(const CacheLocation *loc) const { return GetState(loc) == StorageLocationExistState::PRESENT; }
+        bool IsMissing(const CacheLocation *loc) const { return missing.count(loc) != 0; }
+        bool IsUnknown(const CacheLocation *loc) const { return unknown.count(loc) != 0; }
+
+        void Merge(const StorageLocationExistResult &other) {
+            missing.insert(other.missing.begin(), other.missing.end());
+            unknown.insert(other.unknown.begin(), other.unknown.end());
+        }
+    };
+
+    // The caller supplies ordinary storage candidates. Returned sets identify confirmed missing
+    // candidates (eligible for pruning) and unknown candidates (excluded from hits, never pruned).
+    using CheckStorageLocationsExistFunc =
+        std::function<StorageLocationExistResult(const std::vector<const CacheLocation *> &locations)>;
     struct HostCacheQueryCallbacks {
         CheckEventReportLocationFunc check_event_report_location;
         ListHostCacheCandidateHostsFunc list_candidate_hosts;
         FindMissingStorageLocationsFunc find_missing_storage_locations;
+        CheckStorageLocationsExistFunc check_storage_locations_exist;
     };
 
     explicit MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_manager);
@@ -103,6 +138,13 @@ public:
                           CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy,
                           const CheckLocDataExistFunc &check_loc_data_exist) const;
+    ErrorCode PrefixMatch(RequestContext *request_context,
+                          const KeyVector &keys,
+                          const BlockMask &input_mask,
+                          CacheLocationVector &out_locations,
+                          SelectLocationPolicy *policy,
+                          const CheckLocDataExistFunc &check_loc_data_exist,
+                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
@@ -112,6 +154,12 @@ public:
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
                                    const CheckLocDataExistFunc &check_loc_data_exist) const;
+    ErrorCode BatchGetBestLocation(RequestContext *request_context,
+                                   const KeyVector &keys,
+                                   CacheLocationVector &out_locations,
+                                   SelectLocationPolicy *policy,
+                                   const CheckLocDataExistFunc &check_loc_data_exist,
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
     ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const KeyVector &keys,
                                             LocationsPerKey &out_locations,
@@ -140,6 +188,16 @@ public:
                                             const BlockMask &input_mask,
                                             const CheckLocDataExistFunc &check_loc_data_exist,
                                             const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
+    ErrorCode BatchGetBestLocationByBackendWithStorageCheck(
+        RequestContext *request_context,
+        const KeyVector &keys,
+        LocationsPerKey &out_locations,
+        SelectLocationPolicy *policy,
+        const std::vector<BackendSelector> &selectors,
+        const std::vector<std::string> &requested_spec_names,
+        const BlockMask &input_mask,
+        const CheckLocDataExistFunc &check_loc_data_exist,
+        const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,
@@ -151,6 +209,13 @@ public:
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist) const;
+    ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
+                                          const KeyVector &keys,
+                                          int32_t sw_size,
+                                          CacheLocationVector &out_locations,
+                                          SelectLocationPolicy *policy,
+                                          const CheckLocDataExistFunc &check_loc_data_exist,
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -546,7 +611,8 @@ private:
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
-                                          const CheckLocDataExistFunc &check_loc_data_exist) const;
+                                          const CheckLocDataExistFunc &check_loc_data_exist,
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;

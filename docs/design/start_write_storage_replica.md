@@ -204,3 +204,11 @@ HTTP 请求示例：
 过滤、分配、登记 Location 仍是现有的分步流程。两个请求同时查到 0 份时，即使目标为 1，也可能各自创建一份；已登记且可见的 `WRITING` 可以让后续请求跳过，但不能消除同时读取旧值的竞争。
 
 本次把数量定义为补写门槛，既不主动删除超过目标的副本，也不增加锁、原子名额预留或条件插入。后续若需要严格并发上限，应单独设计，不能把它作为本次功能已经提供的保证。
+
+### 4.4 Known Issue
+
+1. **特定分支仍存在与 key / location 数量呈线性（$O(N)$）的 `DataStorageManager::rw_lock_` 读锁获取**：
+   - `FilterWriteCacheWithMinReplica` 在 `distinguish_hf3fs_types == true`（请求需区分 `HF3FS` 与 `VCNS_HF3FS`）分支中，批量预检（`CheckOrdinaryServingLocationsExist`）与逐 key `existsForWrite` 会各自对每个 HF3FS/VCNS_HF3FS Location 调用一次 `GetReplicaStorageType`；该函数每次都会解析 URI 并调用 `DataStorageManager::GetDataStorageBackend`，产生总计 $2N$ 次 `rw_lock_` 读锁获取。
+   - 当请求同时携带 `excluded_storage_types` 且命中分层迁移 Mark 时，`FilterWriteCacheWithMinReplica` 过滤 `tiered_target_per_key` 也会逐 key 调用 `GetDataStorageBackend`（分层迁移 Mark 命中路径的其他线性锁开销详见 [分层存储文档](tiered_storage.md) 5.4 节）。
+   - 上述分支仅在对应特性命中时触发，不影响普通读写主路径；在大批量、高并发多核场景下存在 `std::shared_mutex` 读锁 cache-line 争用风险，后续可在请求内按 storage name 缓存后端类型以收口至 $O(\text{storage 数})$。
+2. **每次请求的固定后端快照查询开销（$O(1)$）**：`genSelectLocationPolicy` 在每次 `GetCacheLocation*` / `StartWriteCache` 时固定调用一次 `GetAllStorageNames()` 与 `GetAvailableStorages()`（共 2 次 `DataStorageManager::rw_lock_` 读锁）。该开销不随 key 数量增长，在极高 QPS 场景下可后续合并为单次读锁快照查询。
