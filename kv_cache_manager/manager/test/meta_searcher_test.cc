@@ -559,6 +559,17 @@ public:
         return MetaLocalBackend::GetLocations(request_context, keys, out_locations);
     }
 
+    std::vector<ErrorCode> GetLocationValuesCompact(RequestContext *context,
+                                                    const KeyType *keys,
+                                                    size_t count,
+                                                    CompactLocationsPerKey &out) noexcept override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requested_key_batches_.push_back(keys ? KeyTypeVec(keys, keys + count) : KeyTypeVec{});
+        }
+        return MetaLocalBackend::GetLocationValuesCompact(context, keys, count, out);
+    }
+
     void ResetReadLog() {
         std::lock_guard<std::mutex> lock(mutex_);
         requested_key_batches_.clear();
@@ -5771,6 +5782,34 @@ TEST_F(MetaSearcherTest, TestPrefixMatchMergesSpecsByStorageType) {
     }
 }
 
+TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
+    const KeyVector keys{71, 72, 73};
+    const auto serving = [](const std::string &id) {
+        auto loc = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, std::vector<LocationSpec>{{"tp0", id}});
+        return std::make_pair(id, loc);
+    };
+    CacheLocationMapVector rows{{serving("first")}, {serving("retry"), serving("fallback")}, {serving("missing")}};
+    const auto expected = ElementsAre(rows[0].at("first"), rows[1].at("retry"),
+                                      Pointee(Property(&CacheLocation::location_specs, IsEmpty())));
+    PropertyMapVector properties(keys.size());
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, rows, properties).ec);
+
+    // On the second visit to key 72, "retry" replaces "fallback" as its live location.
+    std::map<std::string, int> visits;
+    const auto check = [&](const CacheLocation &loc) {
+        const int visit = ++visits[loc.id()];
+        return loc.id() != "missing" && visit == (loc.id() == "retry" ? 2 : 1);
+    };
+    MockFunction<SubmitDelReqFunc> prune;
+    EXPECT_CALL(prune, Call(ElementsAre(72, 73, 72), LocationIdsPerKey{{"retry"}, {"missing"}, {"fallback"}},
+                            IsEmpty(), false));
+    MetaSearcher searcher(meta_indexer_, check, prune.AsStdFunction());
+    CacheLocationVector selected;
+    ASSERT_EQ(EC_OK, searcher.ReverseRollSlideWindowMatch(request_context_.get(), keys, 2, selected, &policy_));
+    EXPECT_THAT(selected, expected);
+}
+
 TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     MetaSearcher::KeyVector keys = {60000, 60001};
 
@@ -5913,6 +5952,11 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     EXPECT_EQ("z", single[1]->location_specs().front().name());
     EXPECT_EQ(3u, single[2]->location_specs().size());
     EXPECT_EQ(1u, single[3]->spec_size());
+
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchGetBestLocationByBackend(
+                  &query, {single_keys.front()}, by_backend, &store_policy, selectors, {"missing"}));
+    EXPECT_THAT(by_backend, ElementsAre(IsEmpty()));
 }
 
 // Specs merged from distinct locations keep their own independent checksum.
@@ -5945,15 +5989,11 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
     // Select the second candidate so the first copy of "shared" necessarily belongs to the other location.
     class SelectSecondPolicy : public StaticWeightSLPolicy {
     public:
-        CacheLocationConstPtr
-        SelectForMatch(CacheLocationMap &locations, CheckLocDataExistFunc, std::vector<std::string> &) const override {
+        CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
+                                             CheckLocDataExistFunc,
+                                             std::vector<std::string> &) const override {
             EXPECT_EQ(2u, locations.size());
-            if (locations.size() != 2) {
-                return nullptr;
-            }
-            CacheLocationMap::const_iterator second = locations.cbegin();
-            ++second;
-            return second->second;
+            return locations.size() == 2 ? locations.begin()[1] : nullptr;
         }
     } policy;
     CacheLocationVector out_locations;
@@ -7122,7 +7162,7 @@ TEST_F(HostCacheRemoteTest, BaseSelectionIsSharedAcrossHostsAndHonorsPolicy) {
     public:
         mutable size_t calls = 0;
         uint32_t weight = 1;
-        uint32_t GetWeight(CacheLocationMap::const_reference) const override {
+        uint32_t GetWeight(const CacheLocation &) const override {
             ++calls;
             return weight;
         }
@@ -7335,6 +7375,7 @@ TEST_F(LocationLifetimeTest, ConcurrentDeletesObserveOneLifetime) {
 }
 
 TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault) {
+    auto *backend = ReplaceWithPrefixReadBackend();
     int default_calls = 0;
     auto searcher = std::make_shared<MetaSearcher>(
         meta_indexer_,
@@ -7364,6 +7405,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
     ASSERT_TRUE(maps[1].emplace(loc_id, loc).second);
     PropertyMapVector props;
     ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {501, 502}, maps, props).ec);
+    backend->ResetReadCounts();
 
     int override_calls = 0;
     CheckLocDataExistFunc override_check = [&override_calls](const CacheLocation &) {
@@ -7419,6 +7461,8 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         ASSERT_EQ(EC_OK,
                   searcher->ReverseRollSlideWindowMatch(
                       request_context_.get(), {501, 502}, 2, out, &policy_, override_check));
+        EXPECT_EQ(8u, backend->CompactReadCount());
+        EXPECT_EQ(0u, backend->LocationValueReadCount());
         EXPECT_EQ(0, default_calls);
         EXPECT_EQ(3, override_calls);
         ASSERT_EQ(2u, out.size());

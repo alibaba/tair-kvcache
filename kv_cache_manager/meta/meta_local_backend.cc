@@ -596,6 +596,9 @@ ErrorCode MetaLocalBackend::CreateAndInsert(std::string_view key_sv,
 ErrorCode MetaLocalBackend::CreateAndInsertIfAbsent(std::string_view key_sv,
                                                     const CacheLocationMap &locations,
                                                     const PropertyMap &properties) {
+    if (!std::all_of(locations.begin(), locations.end(), HasMatchingLocationId)) {
+        return cache_->Exists(key_sv) ? EC_EXIST : EC_MISMATCH;
+    }
     MetaMemCacheItem *item = MetaMemCacheItem::Create(locations, properties);
     item->TouchAccessTime();
     size_t charge = item->Size();

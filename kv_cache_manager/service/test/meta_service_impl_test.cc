@@ -1,3 +1,4 @@
+#include <google/protobuf/arena.h>
 #include <memory>
 
 #include "kv_cache_manager/common/request_context.h"
@@ -14,6 +15,12 @@ namespace kv_cache_manager {
 
 namespace {
 ErrorCode RequestResult(RequestContext *context) { return context->trace_id() == "failure" ? EC_ERROR : EC_OK; }
+
+template <typename Result, typename... Args, typename Reply>
+void StubCacheRead(Stub &stub, Result (CacheManager::*method)(Args...), Reply reply) {
+    Result (*callback)(CacheManager *, Args...) = reply;
+    stub.set(method, callback);
+}
 
 std::pair<ErrorCode, CacheLocationViewVecWrapper> GetCacheLocationForMetrics(CacheManager *,
                                                                              RequestContext *context,
@@ -194,6 +201,77 @@ TEST_F(MetaServiceImplTest, FollowerRejectsReportEventQueryAndWrite) {
     service_->ReportEvent(&write_context, &write_request, &write_response);
 
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, write_response.header().status().code());
+}
+
+TEST_F(MetaServiceImplTest, FillsMultiRecordReadResponses) {
+    static const auto make_locations = [] {
+        CacheLocationVector locations;
+        std::vector<LocationSpec> specs;
+        for (const char *uri : {"nfs://a", "nfs://b"}) {
+            specs.emplace_back("tp" + std::to_string(specs.size()), uri).set_checksum("sum");
+            locations.push_back(
+                std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_NFS, specs.size(), specs));
+        }
+        return locations;
+    };
+    Stub stub;
+    StubCacheRead(stub, &CacheManager::GetCacheLocation,
+                  [](auto...) { return std::make_pair(EC_OK, CacheLocationViewVecWrapper(make_locations())); });
+    StubCacheRead(stub, &CacheManager::GetCacheLocationsByBackend, [](auto...) {
+        BatchLocationsView rows(1);
+        rows.emplace_back(make_locations());
+        return std::make_pair(EC_OK, std::move(rows));
+    });
+    StubCacheRead(stub, &CacheManager::GetCacheMeta, [](auto...) {
+        return std::make_pair(EC_OK, CacheMetaVecWrapper({"meta-a", "meta-b"}, make_locations()));
+    });
+    StubCacheRead(stub, &CacheManager::GetHostCacheState, [](auto...) {
+        return std::make_pair(EC_OK, std::vector<CacheManager::HostCacheMatch>{{"a:80", 1, 3}, {"b:80", 2, 4}});
+    });
+    using namespace proto::meta;
+    service_->EnableLeaderOnlyRequests();
+    const auto read = [&](auto method, auto &request, auto *keys, auto *response) {
+        request.set_instance_id("test-instance");
+        keys->Add(1);
+        keys->Add(2);
+        RequestContext context("multi-record");
+        (service_.get()->*method)(&context, &request, response);
+        EXPECT_EQ(OK, response->header().status().code());
+    };
+    const auto spec_count = &proto::meta::CacheLocation::location_specs_size;
+    const auto rows = ElementsAre(Property(spec_count, 1), Property(spec_count, 2));
+
+    GetCacheLocationRequest location_request;
+    location_request.set_include_checksums(true);
+    google::protobuf::Arena arena;
+    auto *locations = google::protobuf::Arena::CreateMessage<GetCacheLocationResponse>(&arena);
+    read(&MetaServiceImpl::GetCacheLocation, location_request, location_request.mutable_block_keys(), locations);
+    ASSERT_THAT(locations->locations(), rows);
+    const auto &spec = locations->locations(1).location_specs(1);
+    EXPECT_EQ(&arena, spec.GetArena());
+    EXPECT_EQ("nfs://b", spec.uri());
+    EXPECT_EQ("sum", spec.checksum());
+
+    GetCacheLocationsByBackendRequest backend_request;
+    GetCacheLocationsByBackendResponse backend;
+    read(&MetaServiceImpl::GetCacheLocationsByBackend, backend_request, backend_request.mutable_block_keys(), &backend);
+    ASSERT_EQ(2, backend.key_locations_size());
+    EXPECT_EQ(0, backend.key_locations(0).locations_size());
+    EXPECT_THAT(backend.key_locations(1).locations(), rows);
+
+    GetCacheMetaRequest meta_request;
+    GetCacheMetaResponse meta;
+    read(&MetaServiceImpl::GetCacheMeta, meta_request, meta_request.mutable_block_keys(), &meta);
+    EXPECT_THAT(meta.metas(), ElementsAre("meta-a", "meta-b"));
+    EXPECT_THAT(meta.locations(), rows);
+
+    GetHostCacheStateRequest host_request;
+    GetHostCacheStateResponse hosts;
+    read(&MetaServiceImpl::GetHostCacheState, host_request, host_request.mutable_block_cache_keys(), &hosts);
+    const auto host = &HostCacheMatch::host_ip_port;
+    ASSERT_THAT(hosts.hosts(), ElementsAre(Property(host, "a:80"), Property(host, "b:80")));
+    EXPECT_EQ(2, hosts.hosts(1).local());
+    EXPECT_EQ(4, hosts.hosts(1).global());
 }
 
 TEST_F(MetaServiceImplTest, GetCacheLocationErrorMetrics) {

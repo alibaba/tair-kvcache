@@ -226,7 +226,9 @@ void ProtoConvert::CacheLocationViewToProto(const CacheLocationView &cache_locat
         DataStorageTypeToProto(cache_location_info.type(), &type);
         proto_cache_location->set_type(type);
     }
-    for (const auto &location_spec : cache_location_info.location_specs()) {
+    proto_cache_location->mutable_location_specs()->Reserve(
+        static_cast<int>(proto_cache_location->location_specs_size() + cache_location_info.location_specs().size()));
+    for (const LocationSpecView &location_spec : cache_location_info.location_specs()) {
         auto *proto_spec = proto_cache_location->add_location_specs();
         proto_spec->set_name(location_spec.name());
         proto_spec->set_uri(location_spec.uri());

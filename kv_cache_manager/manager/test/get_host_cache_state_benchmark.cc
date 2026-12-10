@@ -128,8 +128,10 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
                           request_context.get(), query_keys, false, {"mem"}, matches, &callbacks));
             const auto elapsed =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-            const auto match = std::find_if(
-                matches.begin(), matches.end(), [](const auto &item) { return item.host_ip_port == kHost; });
+            const auto match =
+                std::find_if(matches.begin(), matches.end(), [kHost](const MetaSearcher::HostCacheMatch &item) {
+                    return item.host_ip_port == kHost;
+                });
             ASSERT_NE(matches.end(), match) << name;
             ASSERT_EQ(expected_prefix, match->local) << name;
             if (iteration >= 0) {

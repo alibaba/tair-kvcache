@@ -16,6 +16,7 @@
 #include "kv_cache_manager/service/service_request_executor.h"
 #include "kv_cache_manager/service/util/proto_message_json_util.h"
 #include "kv_cache_manager/service/util/report_event_body_budget.h"
+#include "stub.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 namespace kv_cache_manager {
@@ -149,7 +150,12 @@ protected:
                 metrics_registry, meta_impl, registry_manager, executor, nullptr, budget, nullptr);
             service->Init();
             service->RegisterHandler();
-            for (const std::string api : {"/api/getInstanceInfo", "/api/reportEvent"}) {
+            for (const std::string api : {"/api/getInstanceInfo",
+                                          "/api/reportEvent",
+                                          "/api/getCacheLocation",
+                                          "/api/getCacheLocationsByBackend",
+                                          "/api/getCacheMeta",
+                                          "/api/getHostCacheState"}) {
                 const std::string path = prefix + api;
                 server_.set_http_handler<coro_http::POST>(
                     path, service->WrapWithLogger(path, service->post_handlers_.at(api)));
@@ -204,6 +210,30 @@ private:
 TEST_F(AccessLogPayloadHttpTest, PreservesResponsesForFullJsonAndAccessLogSummaryHandlers) {
     ASSERT_NO_FATAL_FAILURE(CheckResponses<proto::meta::GetInstanceInfoResponse>("/api/getInstanceInfo"));
     ASSERT_NO_FATAL_FAILURE(CheckResponses<proto::meta::ReportEventResponse>("/api/reportEvent"));
+}
+
+TEST_F(AccessLogPayloadHttpTest, RegisteredReadHandlersSerializeWithExpectedArena) {
+    Stub stub;
+    const auto describe_response = [](const google::protobuf::Message *message, std::string &json) {
+        const bool expect_arena = message->GetDescriptor() != proto::meta::GetHostCacheStateResponse::descriptor();
+        EXPECT_EQ(expect_arena, message->GetArena() != nullptr);
+        json = "\"" + message->GetDescriptor()->name() + "\"";
+        return true;
+    };
+    stub.set(ProtoMessageJsonUtil::ToJson, +describe_response);
+    coro_http::coro_http_client client;
+    const std::string url = "http://127.0.0.1:" + std::to_string(server_.port()) + "/metadata/api/";
+    const auto check = [&](const std::string &api, const std::string &message_name) {
+        SCOPED_TRACE(api);
+        const coro_http::resp_data result = client.post(url + api, "{}", coro_http::req_content_type::none);
+        ASSERT_FALSE(result.net_err) << result.net_err.message();
+        ASSERT_EQ(200, result.status);
+        EXPECT_EQ("\"" + message_name + "\"", result.resp_body);
+    };
+    check("getCacheLocation", "GetCacheLocationResponse");
+    check("getCacheLocationsByBackend", "GetCacheLocationsByBackendResponse");
+    check("getCacheMeta", "GetCacheMetaResponse");
+    check("getHostCacheState", "GetHostCacheStateResponse");
 }
 
 } // namespace kv_cache_manager

@@ -1497,6 +1497,33 @@ TEST_F(MetaStorageBackendManagerTest, TestPureLocalHashSeedIsNotExposedForCached
     EXPECT_FALSE(mgr.GetPureLocalCacheHashSeed(hash_seed));
 }
 
+TEST_F(MetaStorageBackendManagerTest, RunningCacheUsesCompactReadsAndRejectsMismatchedLocationIds) {
+    MetaStorageBackendManager mgr;
+    const auto config = MakeDualConfig(GetPrivateTestRuntimeDataPath() + "compact");
+    ASSERT_EQ(EC_OK, mgr.Init("compact", config, std::make_unique<MalformedMetaCacheBackend>(), {}));
+    ASSERT_EQ(EC_OK, mgr.Open());
+    ASSERT_NO_FATAL_FAILURE(WaitRunning(mgr));
+
+    const KeyVector keys{1, 2};
+    auto batch = MakeBatch(keys);
+    batch.batch_locations[1].emplace("wrong-field", batch.batch_locations[1].at("loc_2"));
+    const auto valid = ElementsAre(batch.batch_locations[0].at("loc_1"));
+    ASSERT_THAT(mgr.persistent_backend_->Put(nullptr, keys, batch.batch_locations, batch.batch_properties),
+                ElementsAre(EC_OK, EC_OK));
+    CompactLocationsPerKey persisted;
+    EXPECT_THAT(mgr.persistent_backend_->GetLocationValuesCompact(nullptr, keys.data(), keys.size(), persisted),
+                ElementsAre(EC_OK, EC_MISMATCH));
+    EXPECT_THAT(persisted.values, valid);
+
+    // The cache's legacy read returns malformed rows. Only its compact read returns the admitted key.
+    ASSERT_THAT(mgr.cache_backend_->PutIfAbsent(nullptr, keys, batch.batch_locations, batch.batch_properties),
+                ElementsAre(EC_OK, EC_MISMATCH));
+    CompactLocationsPerKey cached;
+    EXPECT_THAT(mgr.GetLocationValuesCompact(nullptr, keys.data(), keys.size(), cached), ElementsAre(EC_OK, EC_NOENT));
+    EXPECT_THAT(cached.offsets, ElementsAre(0, 1, 1));
+    EXPECT_THAT(cached.values, valid);
+}
+
 TEST_F(MetaStorageBackendManagerTest, TestMalformedCacheReadShapesFailClosed) {
     MetaStorageBackendManager mgr;
     mgr.persistent_backend_ = std::make_unique<MetaLocalBackend>();
