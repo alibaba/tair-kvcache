@@ -28,6 +28,7 @@
 #include "kv_cache_manager/meta/meta_local_backend.h"
 #include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
 #include "kv_cache_manager/meta/utils.h"
+#include "kv_cache_manager/metrics/metrics_collector.h"
 
 using namespace kv_cache_manager;
 
@@ -5825,11 +5826,17 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
         ASSERT_EQ(ec, ErrorCode::EC_OK);
     }
 
-    // BatchGetBestLocation
+    auto metrics_registry = std::make_shared<MetricsRegistry>();
+    auto collector = std::make_shared<ServiceMetricsCollector>(metrics_registry);
+    ASSERT_TRUE(collector->Init());
+    SET_METRICS_(collector, meta_searcher, candidate_check_time_us, -1.0);
+    SET_METRICS_(collector, meta_searcher, select_merge_time_us, -1.0);
+    RequestContext query("batch_get", collector);
     CacheLocationVector out_locations;
-    ErrorCode ec = meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, out_locations, &policy_);
-    ASSERT_EQ(ec, ErrorCode::EC_OK);
-    ASSERT_EQ(out_locations.size(), 2);
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(&query, keys, out_locations, &policy_));
+    ASSERT_EQ(out_locations.size(), 2u);
+    EXPECT_GE(collector->get_meta_searcher_candidate_check_time_us_metrics(), 0.0);
+    EXPECT_GE(collector->get_meta_searcher_select_merge_time_us_metrics(), 0.0);
 
     // Key 60000: both locations are NFS, specs should be merged → 2 specs
     {
