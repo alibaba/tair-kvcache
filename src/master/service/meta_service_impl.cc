@@ -499,7 +499,7 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
         block_mask_req,
         request->sw_size(),
-        location_spec_names);
+        location_spec_names, request->require_rank_tail());
     ErrorCode ec_info = get_cache_meta.first;
     const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     if (ec_info != EC_OK) {
@@ -762,7 +762,8 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         request->min_replica_count(),
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
-        refresh_target);
+        refresh_target,
+        {request->crc_id_lengths().begin(), request->crc_id_lengths().end()});
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();
@@ -849,6 +850,21 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                       request->trace_id().c_str(),
                       request->write_session_id().c_str());
     }
+    SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+}
+
+void MetaServiceImpl::ReportCorruptPart(RequestContext *request_context, const proto::meta::ReportCorruptPartRequest *request,
+                                        proto::meta::CommonResponse *response) {
+    SPAN_TRACER(request_context);
+    API_CALL_GUARD("ReportCorruptPart", true);
+    const auto ec = request->observed_key_case() == proto::meta::ReportCorruptPartRequest::kBlockKey
+        ? cache_manager_->ReportCorruptPart(request_context, request->instance_id(), request->block_key(),
+                                            request->spec_name(), request->uri())
+        : EC_BADARGS;
+    auto *header = response->mutable_header();
+    auto *status = header->mutable_status();
+    status->set_code(ToMetaPbError(ec));
+    request_context->set_status_code(status->code());
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 

@@ -171,7 +171,7 @@ public:
                      const TokenIdsVector &tokens,
                      const BlockMask &block_mask,
                      int32_t sw_size,
-                     const std::vector<std::string> &location_spec_names);
+                     const std::vector<std::string> &location_spec_names, bool require_rank_tail = false);
 
     ErrorCode ReportOptimizerEvent(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -209,7 +209,8 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_existing_key_meta = {});
+                    const std::string &refresh_existing_key_meta = {},
+                    const std::vector<uint64_t> &crc_id_lengths = {});
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -242,6 +243,8 @@ public:
                                const BlockMask &success_block_mask,
                                FinishWriteCacheOptions options = FinishWriteCacheOptions{});
 
+    ErrorCode ReportCorruptPart(RequestContext *context, const std::string &instance_id, int64_t key,
+                                const std::string &spec_name, const std::string &uri);
     ErrorCode RemoveCache(RequestContext *request_context,
                           const std::string &instance_id,
                           const KeyVector &keys,
@@ -344,7 +347,8 @@ private:
                                std::vector<std::string> &new_keys_tiered_targets,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               ExistingKeyMetaRefresh *refresh = nullptr);
+                               ExistingKeyMetaRefresh *refresh = nullptr,
+                               const std::vector<uint64_t> &crc_id_lengths = {});
     ErrorCode FilterWriteCacheWithMinReplica(RequestContext *request_context,
                                              const std::string &instance_id,
                                              MetaSearcher *meta_searcher,
@@ -357,7 +361,8 @@ private:
                                              std::vector<std::string> &new_keys_tiered_targets,
                                              std::optional<DataStorageType> target_storage_type = std::nullopt,
                                              const std::vector<DataStorageType> &excluded_storage_types = {},
-                                             ExistingKeyMetaRefresh *refresh = nullptr);
+                                             ExistingKeyMetaRefresh *refresh = nullptr,
+                                             const std::vector<uint64_t> &crc_id_lengths = {});
     ErrorCode GenWriteLocation(RequestContext *request_context,
                                const std::string &instance_id,
                                const CacheManager::KeyVector &keys,
@@ -366,7 +371,8 @@ private:
                                CacheLocationVector &new_locations,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               const std::vector<std::string_view> &cache_key_metas = {});
+                               const std::vector<std::string_view> &cache_key_metas = {},
+                               const std::vector<uint64_t> &crc_id_lengths = {});
     // 按 LocationSpec URI 汇总各 storage 的预估写入字节并记录到 per-storage 指标。
     // URI 约定：hostname = storage unique_name（DataStorageManager::Create 设置），
     // size 参数 = 该 spec 的字节数（各 backend Create 时写入）。解析失败的 spec 跳过。
@@ -382,7 +388,8 @@ private:
                                         const std::string &storage_name,
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
-                                        const std::vector<std::string_view> &cache_key_metas = {});
+                                        const std::vector<std::string_view> &cache_key_metas = {},
+                                        const std::vector<uint64_t> &crc_id_lengths = {});
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
                               const KeyVector &keys,
@@ -408,7 +415,8 @@ private:
                            const std::string &unique_name,
                            std::vector<DataStorageUri> &allocated_uris,
                            std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                           bool &is_create_success);
+                           bool &is_create_success,
+                           const std::vector<uint64_t> &crc_id_lengths = {});
 
     ErrorCode TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id);
     std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>
@@ -444,7 +452,8 @@ private:
                                           const BlockMask &block_mask,
                                           int32_t sw_size,
                                           CacheLocationVector &cache_locations,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs = {},
+                                          bool require_rank_tail = false) const;
     ErrorCode PerformCacheLocationQuery(RequestContext *request_context,
                                         ServiceMetricsCollector *service_metrics_collector,
                                         MetaSearcher *meta_searcher,
@@ -456,7 +465,8 @@ private:
                                         int32_t sw_size,
                                         KeyVector &query_keys,
                                         CacheLocationVector &cache_locations,
-                                        const std::vector<std::string> &requested_specs = {}) const;
+                                        const std::vector<std::string> &requested_specs = {},
+                                        bool require_rank_tail = false) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;

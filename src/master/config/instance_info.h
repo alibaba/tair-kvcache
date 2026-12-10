@@ -13,11 +13,12 @@ namespace kv_cache_manager {
 class LocationSpecInfo : public Jsonizable {
 public:
     LocationSpecInfo() = default;
-    LocationSpecInfo(const std::string &name, int64_t size) : name_(name), size_(size) {}
+    LocationSpecInfo(const std::string &name, int64_t size, uint32_t crc_slot_count = 0)
+        : name_(name), size_(size), crc_slot_count_(crc_slot_count) {}
     ~LocationSpecInfo() override = default;
 
     friend bool operator==(const LocationSpecInfo &lhs, const LocationSpecInfo &rhs) {
-        return lhs.name_ == rhs.name_ && lhs.size_ == rhs.size_;
+        return lhs.name_ == rhs.name_ && lhs.size_ == rhs.size_ && lhs.crc_slot_count_ == rhs.crc_slot_count_;
     }
 
     friend bool operator!=(const LocationSpecInfo &lhs, const LocationSpecInfo &rhs) { return !(lhs == rhs); }
@@ -25,16 +26,27 @@ public:
     void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept override {
         Put(writer, "name", name_);
         Put(writer, "size", size_);
+        if (crc_slot_count_ != 0) {
+            Put(writer, "crc_slot_count", crc_slot_count_);
+        }
     }
 
     bool FromRapidValue(const rapidjson::Value &rapid_value) override {
         KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "name", name_, std::string(""));
         KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "size", size_, int64_t(0));
+        if (rapid_value.HasMember("crc_slot_count") && !rapid_value["crc_slot_count"].IsUint()) {
+            return false;
+        }
+        KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "crc_slot_count", crc_slot_count_, uint32_t(0));
         return true;
     }
     bool ValidateRequiredFields(std::string &invalid_fields) const {
         bool valid = true;
         std::string local_invalid_fields;
+        if (crc_slot_count_ && (size_ <= 0 || size_ % crc_slot_count_ != 0)) {
+            valid = false;
+            local_invalid_fields += "{crc_slot_count}";
+        }
         if (name_.empty()) {
             valid = false;
             local_invalid_fields += "{name}";
@@ -46,6 +58,8 @@ public:
     }
     const std::string &name() const { return name_; }
     int64_t size() const { return size_; }
+    uint32_t crc_slot_count() const { return crc_slot_count_; }
+    void set_crc_slot_count(uint32_t count) { crc_slot_count_ = count; }
 
     void set_name(const std::string &name) { name_ = name; }
     void set_size(int64_t size) { size_ = size; }
@@ -53,6 +67,7 @@ public:
 private:
     std::string name_;
     int64_t size_ = 0;
+    uint32_t crc_slot_count_ = 0;
 };
 
 class LocationSpecGroup : public Jsonizable {
@@ -150,6 +165,14 @@ public:
     const std::string &instance_group_name() const { return instance_group_name_; }
     const std::string &instance_id() const { return instance_id_; }
     int32_t block_size() const { return block_size_; }
+    // Called after checking the immutable spec names, sizes and all nonzero declarations.
+    bool NeedsCrcSlotUpgrade(const std::vector<LocationSpecInfo> &requested) const {
+        for (size_t i = 0; i < requested.size(); ++i) {
+            if (!location_spec_infos_[i].crc_slot_count() && requested[i].crc_slot_count()) return true;
+        }
+        return false;
+    }
+
     const std::vector<LocationSpecInfo> &location_spec_infos() const { return location_spec_infos_; }
     const ModelDeployment &model_deployment() const { return model_deployment_; }
     const std::vector<LocationSpecGroup> &location_spec_groups() const { return location_spec_groups_; }
@@ -182,7 +205,12 @@ public:
         if (block_size_ != block_size) {
             mismatched.emplace_back("block_size");
         }
-        if (location_spec_infos_ != location_spec_infos) {
+        if (!std::equal(location_spec_infos_.begin(), location_spec_infos_.end(),
+                        location_spec_infos.begin(), location_spec_infos.end(), [](const auto &stored, const auto &requested) {
+                            return stored.name() == requested.name() && stored.size() == requested.size() &&
+                                (!stored.crc_slot_count() || !requested.crc_slot_count() ||
+                                 stored.crc_slot_count() == requested.crc_slot_count());
+                        })) {
             mismatched.emplace_back("location_spec_infos");
         }
         if (model_deployment_ != model_deployment) {

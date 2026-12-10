@@ -188,6 +188,10 @@ message CacheLocation {
 message LocationSpecInfo {
     string name = 1; // 由外部确定，用于描述单个block内的多个分块。举例比如2TP部署，可以是有TP0、TP1。
     int64 size = 2;
+    // Keep historical registration JSON unchanged when no slots are declared.
+    oneof crc_layout_registration {
+        uint32 crc_slot_count = 3;
+    }
 }
 
 message ModelDeployment {
@@ -354,6 +358,10 @@ message GetCacheLocationRequest {
     // Opt in to stored checksum values on returned locations. False avoids the
     // value copy and protobuf-binary encoding; JSON may still print defaults.
     bool include_checksums = 9;
+    // Select among protected replicas before composing a hit or matching a prefix.
+    oneof rank_tail_selection {
+        bool require_rank_tail = 10;
+    }
 }
 
 message CacheLocationVector {
@@ -483,6 +491,8 @@ message StartWriteCacheRequest {
         // Accept the original snake_case and camelCase HTTP request field names.
         bytes refresh_skipped_key_meta = 11;
     }
+    // One identity length per original block. Missing or zero uses the ordinary layout.
+    repeated uint64 crc_id_lengths = 12;
 }
 
 message StartWriteCacheResponse {
@@ -523,6 +533,19 @@ message FinishWriteCacheRequest {
     // algorithm. Duplicate/empty spec names or malformed batch sizes are rejected
     // without consuming the write session.
     repeated LocationSpecChecksumBatch checksum_batches = 6;
+}
+
+message ReportCorruptPartRequest {
+    // Use the same placement key as the lookup that returned this location.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
+    string trace_id = 1;
+    string instance_id = 2;
+    oneof observed_key { int64 block_key = 3; }
+    string spec_name = 4;
+    string uri = 5; // Exact stored URI returned by lookup, including allocation generation and incarnation.
 }
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况
@@ -594,6 +617,7 @@ service MetaService {
     rpc StartWriteCache(StartWriteCacheRequest) returns (StartWriteCacheResponse);
     // 不论写Cache成功与否，都调用这个
     rpc FinishWriteCache(FinishWriteCacheRequest) returns (CommonResponse);
+    rpc ReportCorruptPart(ReportCorruptPartRequest) returns (CommonResponse);
     // 删除指定key的cache，用于修复用户反馈的单query异常
     rpc RemoveCache(RemoveCacheRequest) returns (CommonResponse);
     // 删除全部cache或者meta，允许指定时间

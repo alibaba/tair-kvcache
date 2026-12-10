@@ -123,6 +123,8 @@ public:
                  SubmitDelReqFunc submit_del_req);
     ~MetaSearcher();
 
+    // Filters the request's snapshot. Stored locations and their legacy siblings remain intact.
+    static void KeepRankTailLocations(CacheLocationMap &locations, uint64_t write_id_bytes = 0);
     static std::string BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results);
 
     ErrorCode PrefixMatch(RequestContext *request_context,
@@ -132,14 +134,16 @@ public:
                           SelectLocationPolicy *policy,
                           const std::vector<std::string> &requested_specs = {},
                           const CheckLocDataExistFunc &check_loc_data_exist = {},
-                          const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
+                          const CheckStorageLocationsExistFunc &check_storage_locations_exist = {},
+                          bool require_rank_tail = false) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
                                    const std::vector<std::string> &requested_specs = {},
                                    const CheckLocDataExistFunc &check_loc_data_exist = {},
-                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist = {},
+                                   bool require_rank_tail = false) const;
     ErrorCode
     BatchGetBestLocationByBackend(RequestContext *request_context,
                                   const KeyVector &keys,
@@ -158,7 +162,8 @@ public:
                                 SelectLocationPolicy *policy,
                                 const std::vector<std::string> &requested_specs = {},
                                 const CheckLocDataExistFunc &check_loc_data_exist = {},
-                                const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
+                                const CheckStorageLocationsExistFunc &check_storage_locations_exist = {},
+                                bool require_rank_tail = false) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -390,6 +395,9 @@ public:
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
 
+        // A confirmed corrupt read selects one exact stored spec under the metadata shard lock.
+        std::string quarantine_uri;
+
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
             return interned ? **interned : location_id;
@@ -427,6 +435,8 @@ public:
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;
+        // Borrowed from the consumed write session for the duration of this synchronous RMW.
+        const std::vector<LocationSpec> *expected_rank_tail_parts = nullptr;
     };
     ErrorCode BatchUpdateLocationStatus(RequestContext *request_context,
                                         const KeyVector &keys,
@@ -535,7 +545,8 @@ private:
                                           SelectLocationPolicy *policy,
                                           const std::vector<std::string> &requested_specs,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                          bool require_rank_tail) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;

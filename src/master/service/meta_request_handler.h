@@ -17,6 +17,7 @@
     M(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse)                                    \
     M(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse)                                                \
     M(FinishWriteCache, FinishWriteCacheRequest, CommonResponse)                                                       \
+    M(ReportCorruptPart, ReportCorruptPartRequest, CommonResponse)                                                     \
     M(RemoveCache, RemoveCacheRequest, CommonResponse)                                                                 \
     M(TrimCache, TrimCacheRequest, CommonResponse)                                                                     \
     M(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse)                                                   \
