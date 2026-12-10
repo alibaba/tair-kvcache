@@ -27,6 +27,7 @@ namespace kv_cache_manager {
 namespace {
 constexpr int64_t kRecoverScanBatchSize = 1000;
 constexpr int kRecoverMaxConsecutiveFailures = 3;
+constexpr int64_t kRecoverProgressLogIntervalUs = 10 * 1000 * 1000;
 constexpr std::string_view kCacheScanCursorPrefix = "c:";
 constexpr std::string_view kPersistentScanCursorPrefix = "p:";
 
@@ -306,7 +307,10 @@ void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
     // bound in-flight work, and drain tasks before publishing recovery complete
     // or closing the backend; retire rotation once this path is validated.
     ScopedJemallocArenaRotation arena_rotation(EnvUtil::GetEnv("KVCM_RECOVER_ARENA_ROTATION_ENABLED", true));
+    const int64_t recover_start_us = TimestampUtil::GetSteadyTimeUs();
+    int64_t last_progress_log_us = recover_start_us;
     std::string cursor = SCAN_BASE_CURSOR;
+    int64_t total_scanned_keys = 0;
     int64_t total_backfilled_keys = 0;
     int consecutive_failures = 0;
     std::string next_cursor;
@@ -314,9 +318,26 @@ void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
     FieldMapVec field_maps;
     bool has_pending_batch = false;
     bool recovery_complete = false;
+    auto maybe_log_progress = [&]() {
+        const int64_t now_us = TimestampUtil::GetSteadyTimeUs();
+        if (now_us - last_progress_log_us < kRecoverProgressLogIntervalUs) {
+            return;
+        }
+        KVCM_LOG_INFO("async recover progress, instance[%s] scanned_keys[%ld] backfilled_keys[%ld] "
+                      "cursor[%s] elapsed_ms[%ld]",
+                      instance_id_.c_str(),
+                      total_scanned_keys,
+                      total_backfilled_keys,
+                      cursor.c_str(),
+                      (now_us - recover_start_us) / 1000);
+        last_progress_log_us = now_us;
+    };
     while (!recovery_complete) {
         if (is_closed_.load(std::memory_order_acquire)) {
-            KVCM_LOG_INFO("async recover aborted due to close, instance[%s]", instance_id_.c_str());
+            KVCM_LOG_INFO("async recover aborted due to close, instance[%s] backfilled_keys[%ld] elapsed_ms[%ld]",
+                          instance_id_.c_str(),
+                          total_backfilled_keys,
+                          (TimestampUtil::GetSteadyTimeUs() - recover_start_us) / 1000);
             return;
         }
 
@@ -343,10 +364,12 @@ void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
                 continue;
             }
 
+            total_scanned_keys += static_cast<int64_t>(scanned_keys.size());
             if (scanned_keys.empty()) {
                 consecutive_failures = 0;
                 cursor = next_cursor;
                 recovery_complete = (cursor == SCAN_BASE_CURSOR);
+                maybe_log_progress();
                 continue;
             }
             // Redis SCAN is not a stable snapshot.  Once a cursor yields a
@@ -401,6 +424,7 @@ void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
         bool backfill_success = false;
         const int64_t backfilled_keys =
             BackfillKeysToCache(scanned_keys, locations, properties, get_error_codes, &backfill_success);
+        total_backfilled_keys += backfilled_keys;
         if (!backfill_success) {
             ++consecutive_failures;
             KVCM_LOG_ERROR("async recover backfill failed, instance[%s] cursor[%s] attempt[%d/%d]",
@@ -418,26 +442,30 @@ void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
             continue;
         }
 
-        total_backfilled_keys += backfilled_keys;
         consecutive_failures = 0;
         cursor = next_cursor;
         recovery_complete = (cursor == SCAN_BASE_CURSOR);
         has_pending_batch = false;
+        maybe_log_progress();
     }
 
+    const int64_t elapsed_ms = (TimestampUtil::GetSteadyTimeUs() - recover_start_us) / 1000;
     if (!recovery_complete) {
         // Recover mode is deliberately retained. Reads can still fall back to
         // persistent storage, and delete tombstones must remain live so a
         // partial cache cannot resurrect keys through a late backfill.
-        KVCM_LOG_ERROR("async recover incomplete, instance[%s] total_backfilled_keys[%ld], "
+        KVCM_LOG_ERROR("async recover incomplete, instance[%s] total_backfilled_keys[%ld] elapsed_ms[%ld], "
                        "backend remains in Recover",
                        instance_id_.c_str(),
-                       total_backfilled_keys);
+                       total_backfilled_keys,
+                       elapsed_ms);
         return;
     }
 
-    KVCM_LOG_INFO(
-        "async recover completed instance[%s] total_backfilled_keys[%ld]", instance_id_.c_str(), total_backfilled_keys);
+    KVCM_LOG_INFO("async recover completed instance[%s] total_backfilled_keys[%ld] elapsed_ms[%ld]",
+                  instance_id_.c_str(),
+                  total_backfilled_keys,
+                  elapsed_ms);
     recover_state_.store(RecoverState::kRunning, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(deleted_keys_mutex_);
