@@ -1746,6 +1746,119 @@ TEST_F(CacheManagerTest, TestStartWriteDuplicateCache) {
     }
 }
 
+TEST_F(CacheManagerTest, KeyMetaFollowsStoredBlocksThroughFilteredWritesAndQueries) {
+    const std::string instance = "key_meta";
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
+                         ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+    const std::vector<int64_t> keys{1, 2, 3};
+    EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P"}).first);
+    EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(
+                              ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P", std::string(257, 'X'), ""}).first);
+    // A legacy writer owns the middle key. The new session must preserve that
+    // location and align its two newly allocated locations to indices 0 and 2.
+    auto [first_ec, first] = cache_manager_->StartWriteCache(ctx, instance, {2}, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, first_ec);
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, first.write_session_id(), BlockMaskOffset{1}));
+    auto [write_ec, write] =
+        cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P", "ignored", "D"});
+    ASSERT_EQ(EC_OK, write_ec);
+    ASSERT_EQ(BlockMaskVector({false, true, false}), std::get<BlockMaskVector>(write.block_mask()));
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, write.write_session_id(), BlockMaskOffset{2}));
+
+    auto [match_ec, match] = cache_manager_->GetCacheLocation(
+        ctx, instance, CacheManager::QueryType::QT_PREFIX_MATCH, keys, {}, BlockMaskOffset{0}, 0, {});
+    ASSERT_EQ(EC_OK, match_ec);
+    const auto &locations = match.cache_locations_view();
+    ASSERT_EQ(3u, locations.size());
+    EXPECT_EQ("P", locations[0].cache_key_meta());
+    EXPECT_TRUE(locations[1].cache_key_meta().empty());
+    EXPECT_EQ("D", locations[2].cache_key_meta());
+
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+    auto [backend_ec, backend] = cache_manager_->GetCacheLocationsByBackend(
+        ctx, instance, CacheManager::QueryType::QT_BATCH_GET, keys, {}, BlockMaskOffset{0}, 0, {}, selectors);
+    ASSERT_EQ(EC_OK, backend_ec);
+    ASSERT_EQ(keys.size(), backend.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(1u, backend[i].cache_locations_view().size());
+        EXPECT_EQ(locations[i].cache_key_meta(), backend[i].cache_locations_view()[0].cache_key_meta());
+    }
+}
+
+TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSkip) {
+    const std::string instance = "refresh_replica_threshold";
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
+                         ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_NE(nullptr, searcher);
+    auto [seed_ec, seed] = cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 1, std::nullopt, {"D"});
+    ASSERT_EQ(EC_OK, seed_ec);
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, seed.write_session_id(), BlockMaskOffset{1}));
+
+    auto [pending_ec, pending] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 2, std::nullopt, {"W"});
+    ASSERT_EQ(EC_OK, pending_ec);
+    auto [add_ec, add] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 3, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, add_ec);
+    ASSERT_EQ(BlockMask(BlockMaskOffset{0}), add.block_mask());
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(ctx, {42}, BlockMaskOffset{0}, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(3u, maps[0].size());
+    for (const auto &[id, loc] : maps[0]) {
+        EXPECT_EQ("P", loc->cache_key_meta());
+    }
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, pending.write_session_id(), BlockMaskOffset{1}));
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, add.write_session_id(), BlockMaskOffset{1}));
+
+    auto [skip_ec, skip] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 3, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, skip_ec);
+    EXPECT_EQ(BlockMask(BlockMaskOffset{1}), skip.block_mask());
+    EXPECT_TRUE(skip.locations().cache_locations_view().empty());
+    maps.clear();
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(ctx, {42}, BlockMaskOffset{0}, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(3u, maps[0].size());
+    for (const auto &[id, loc] : maps[0]) {
+        EXPECT_EQ("P", loc->cache_key_meta());
+    }
+    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, skip.write_session_id(), BlockMaskOffset{0}));
+}
+
+TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnapshots) {
+    auto *ctx = request_context_.get();
+    for (const auto &instance : {"consume_meta", "other_meta"}) {
+        ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
+                             ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+        auto [ec, write] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, write.write_session_id(), BlockMaskOffset{1}));
+    }
+    auto query = [&](const std::string &instance) {
+        return cache_manager_->GetCacheLocation(
+            ctx, instance, CacheManager::QueryType::QT_BATCH_GET, {1}, {}, BlockMaskOffset{0}, 0, {});
+    };
+    auto [old_ec, snapshot] = query("consume_meta");
+    ASSERT_EQ(EC_OK, old_ec);
+    auto [skip_ec, skip] =
+        cache_manager_->StartWriteCache(ctx, "consume_meta", {1}, {}, {}, 1000, 1, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, skip_ec);
+    EXPECT_TRUE(skip.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "consume_meta", skip.write_session_id(), BlockMaskOffset{0}));
+    auto [ec, current] = query("consume_meta");
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_EQ("D", snapshot.cache_locations_view()[0].cache_key_meta());
+    EXPECT_EQ("P", current.cache_locations_view()[0].cache_key_meta());
+    auto [other_ec, other] = query("other_meta");
+    ASSERT_EQ(EC_OK, other_ec);
+    EXPECT_EQ("D", other.cache_locations_view()[0].cache_key_meta());
+}
+
 // A token-only StartWriteCache (block_keys empty, keys derived from token_ids)
 // must accept per-block location_spec_group_names: the size check has to count
 // blocks, not the empty block_keys vector. Regression for hybrid connectors,
@@ -8313,7 +8426,7 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
     // Write F0 group
     {
         auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"F0", "F0", "F0"}, 100000000);
+            request_context_.get(), "test_roundtrip", keys, {}, {"F0", "F0", "F0"}, 100000000, 1, std::nullopt, {"P", "P", "D"});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(
@@ -8324,7 +8437,7 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
     // Write L1 group
     {
         auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"L1", "L1", "L1"}, 100000000);
+            request_context_.get(), "test_roundtrip", keys, {}, {"L1", "L1", "L1"}, 100000000, 1, std::nullopt, {"P", "D", ""});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(
@@ -8346,6 +8459,9 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
         ASSERT_EQ(EC_OK, ec);
         const auto &views = cache_locations.cache_locations_view();
         ASSERT_EQ(3, views.size());
+        EXPECT_EQ("P", views[0].cache_key_meta());
+        EXPECT_TRUE(views[1].cache_key_meta().empty());
+        EXPECT_TRUE(views[2].cache_key_meta().empty());
         for (size_t i = 0; i < views.size(); ++i) {
             // Both F0 and L1 groups are on the same storage type (NFS),
             // so specs from both locations are merged → 4 specs total
@@ -8371,6 +8487,9 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
         ASSERT_EQ(EC_OK, ec);
         const auto &views = cache_locations.cache_locations_view();
         ASSERT_EQ(3, views.size());
+        EXPECT_EQ("P", views[0].cache_key_meta());
+        EXPECT_EQ("P", views[1].cache_key_meta());
+        EXPECT_EQ("D", views[2].cache_key_meta());
         for (size_t i = 0; i < views.size(); ++i) {
             // All specs come from NFS (same type), so filtering by F0 spec names
             // should always yield 2 specs

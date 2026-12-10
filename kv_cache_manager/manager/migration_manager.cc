@@ -527,6 +527,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
             return EC_ERROR;
         }
         request.src_specs = src_location.location_specs();
+        request.src_cache_key_meta = src_location.cache_key_meta();
         request.src_create_time = src_location.create_time();
         src_specs_ptr = &request.src_specs;
         src_create_time = request.src_create_time;
@@ -606,7 +607,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     dst_location->set_spec_size(dst_specs.size());
     dst_location->set_location_specs(std::move(dst_specs));
     std::vector<MetaSearcher::AddLocationResult> add_results;
-    ErrorCode ec = meta_searcher.BatchAddLocation(ctx.get(), {request.block_key}, {dst_location}, add_results);
+    ErrorCode ec = meta_searcher.BatchAddLocation(
+        ctx.get(), {request.block_key}, {dst_location}, add_results, {request.src_location_id});
     if (add_results.size() != 1) {
         KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for block_key %ld: expected 1, got %zu; "
                       "retaining allocated URIs",
@@ -1174,6 +1176,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     std::vector<BatchCopyItem *> add_items;
     std::vector<int64_t> add_block_keys;
     CacheLocationVector add_locations;
+    LocationIdVector metadata_source_ids;
     for (auto &item : items) {
         if (!item.eligible) {
             continue;
@@ -1193,6 +1196,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         dst_loc->set_location_specs(std::move(item.dst_specs));
         add_items.push_back(&item);
         add_block_keys.push_back(item.request.block_key);
+        metadata_source_ids.push_back(item.request.src_location_id);
         add_locations.push_back(std::move(dst_loc));
     }
 
@@ -1200,7 +1204,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     if (!add_block_keys.empty()) {
         MetaSearcher meta_searcher(indexer);
         std::vector<MetaSearcher::AddLocationResult> add_results;
-        ErrorCode add_ec = meta_searcher.BatchAddLocation(batch_ctx.get(), add_block_keys, add_locations, add_results);
+        ErrorCode add_ec = meta_searcher.BatchAddLocation(
+            batch_ctx.get(), add_block_keys, add_locations, add_results, metadata_source_ids);
         if (add_results.size() != add_items.size()) {
             KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for migration batch: expected %zu, "
                           "got %zu, aggregate ec %d; retaining allocated URIs",
@@ -2901,6 +2906,7 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
             req.copy_max_inflight_bytes = params.copy_max_inflight_bytes;
             req.async_copy_options = params.async_copy_options;
             req.src_specs = admission.src_location->location_specs();
+            req.src_cache_key_meta = admission.src_location->cache_key_meta();
             req.src_create_time = admission.src_location->create_time();
             copy_block_keys.push_back(block_key);
             copy_reqs.push_back(std::move(req));

@@ -181,6 +181,7 @@ message CacheLocation {
     StorageType type = 1;
     int32 spec_size = 2;
     repeated LocationSpec location_specs = 3;
+    bytes cache_key_meta = 4; // Opaque caller metadata for this replica; empty means unknown.
 }
 
 message LocationSpecInfo {
@@ -444,6 +445,16 @@ message StartWriteCacheRequest {
     // 按指定或排除类型统计 Location 数量，与非 0 的 min_replica_count 互斥。
     // 每次每个待写 key 至多分配一份；排除模式允许 Mark 在数量已达标时触发补写。
     StorageReplicaRequirement storage_replica_requirement = 8;
+    // Optional, one value per input block (including skipped writes), at most 256 bytes each.
+    // Metadata is returned on the selected location and does not participate in key matching.
+    repeated bytes cache_key_metas = 9;
+    // Refresh live replicas when the corresponding input metadata equals this nonempty target,
+    // including when adding a replica. Old and new SDKs send wire field 10.
+    oneof existing_key_meta_refresh {
+        bytes refresh_existing_key_meta = 10;
+        // Accept the original snake_case and camelCase HTTP request field names.
+        bytes refresh_skipped_key_meta = 11;
+    }
 }
 
 message StartWriteCacheResponse {

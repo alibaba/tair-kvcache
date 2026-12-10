@@ -93,7 +93,8 @@ ErrorCode BatchAddLocation_stub(void * /*obj*/,
                                 RequestContext * /*request_context*/,
                                 const KeyVector &keys,
                                 const CacheLocationVector &locations,
-                                std::vector<MetaSearcher::AddLocationResult> &out_results) {
+                                std::vector<MetaSearcher::AddLocationResult> &out_results,
+                                const LocationIdVector & /*metadata_source_ids*/) {
     g_sizes_and_capacities.reserve(g_sizes_and_capacities.size() + locations.size());
     for (const auto &location : locations) {
         g_sizes_and_capacities.emplace_back(location->location_specs().size(), location->location_specs().capacity());
@@ -272,6 +273,7 @@ int g_create_calls = 0;
 std::vector<std::size_t> g_create_key_counts;
 std::vector<DataStorageUri> g_deleted_uris;
 std::vector<std::shared_ptr<std::promise<PlanExecuteResult>>> g_pending_copy_promises;
+std::optional<int64_t> g_fail_admission_key;
 
 void Reset() {
     g_manager = nullptr;
@@ -284,6 +286,7 @@ void Reset() {
     g_create_key_counts.clear();
     g_deleted_uris.clear();
     g_pending_copy_promises.clear();
+    g_fail_admission_key.reset();
 }
 
 std::vector<std::pair<ErrorCode, DataStorageUri>> Create_stub(void * /*obj*/,
@@ -326,13 +329,30 @@ std::vector<ErrorCode> Delete_stub(void * /*obj*/,
     return std::vector<ErrorCode>(uris.size(), EC_OK);
 }
 
-MetaIndexer::Result ReadModifyWriteBlockFail_stub(void * /*obj*/,
+MetaIndexer::Result ReadModifyWriteAllLocationsFail_stub(void * /*obj*/,
                                                   RequestContext * /*rc*/,
                                                   const KeyVector &keys,
-                                                  const BlockIdsOnlyModifierFunc & /*modifier*/) noexcept {
+                                                  const AllLocationsModifierFunc & /*modifier*/) noexcept {
     MetaIndexer::Result result(EC_ERROR);
     result.error_codes.assign(keys.size(), EC_ERROR);
     return result;
+}
+
+MetaIndexer::Result ReadModifyWriteAllLocationsPartialFail_stub(void *obj,
+                                                               RequestContext *rc,
+                                                               const KeyVector &keys,
+                                                               const AllLocationsModifierFunc &modifier) noexcept {
+    // Exercise real shard locking and source validation. Inject a failure only
+    // after admission has produced a rollback-only destination location ID.
+    const auto fail_selected = [&](const CacheLocationMap &existing, ErrorCode ec, size_t index,
+                                    PropertyMap &properties, CacheLocationMap &locations) -> ModifierResult {
+        const auto result = modifier(existing, ec, index, properties, locations);
+        if (result.first == MA_OK && g_fail_admission_key == keys[index]) {
+            return {MA_FAIL, EC_NOSPC};
+        }
+        return result;
+    };
+    return static_cast<MetaIndexer *>(obj)->ReadModifyWriteBlockImpl(rc, keys, {}, fail_selected);
 }
 
 using CopySubmitLocation = std::future<PlanExecuteResult> (SchedulePlanExecutor::*)(const CacheLocationCopyRequest &);
@@ -550,7 +570,8 @@ public:
                                                 bool write_file,
                                                 const std::string &content,
                                                 int64_t create_time = 0,
-                                                std::optional<std::string> checksum = std::nullopt) {
+                                                std::optional<std::string> checksum = std::nullopt,
+                                                std::string_view key_meta = {}) {
         auto rc = std::make_shared<RequestContext>("create_source");
         std::string key = instance_id + "/TP0/" + StringUtil::Uint64ToHex(block_key);
         auto results = data_storage_manager_->Create(rc.get(), hot_storage, {key}, content.size(), nullptr);
@@ -577,6 +598,7 @@ public:
         if (checksum.has_value()) {
             EXPECT_TRUE(loc->set_location_spec_checksum("TP0", *checksum));
         }
+        loc->set_cache_key_meta(key_meta);
         std::vector<std::string> ids;
         EXPECT_EQ(ErrorCode::EC_OK, BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids));
         EXPECT_EQ(1u, ids.size());
@@ -1704,7 +1726,9 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
 
     for (const auto &checksum : {std::string("crc64:0000deadbeef"), std::string{}}) {
         const int64_t block_key = checksum.empty() ? 102 : 101;
-        const std::string src_loc = CreateSourceLocation(block_key, "hot_01", true, "checksum-data", 0, checksum);
+        const std::string key_meta = checksum.empty() ? "" : "P";
+        const std::string src_loc = CreateSourceLocationForInstance(
+            kInstance, block_key, "hot_01", true, "checksum-data", 0, checksum, key_meta);
         const auto source = GetLocation(block_key, src_loc);
         ASSERT_NE(nullptr, source);
         ASSERT_EQ(1u, source->location_specs().size());
@@ -1735,10 +1759,45 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
         const auto serving_destination = GetLocation(block_key, dst_loc);
         ASSERT_NE(nullptr, serving_destination);
         EXPECT_EQ(CLS_SERVING, serving_destination->status());
+        EXPECT_EQ(key_meta, serving_destination->cache_key_meta());
         ASSERT_EQ(1u, serving_destination->location_specs().size());
         EXPECT_EQ(!checksum.empty(), serving_destination->location_specs()[0].has_checksum());
         EXPECT_EQ(checksum, serving_destination->location_specs()[0].checksum());
     }
+}
+
+TEST_F(MigrationManagerTest, MigrationRefreshesMetadataAfterAdmissionAndKeepsUpdatesDuringCopy) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "meta_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "meta_cold/"));
+    const int64_t key = 103;
+    const auto src_id = CreateSourceLocationForInstance(kInstance, key, "hot_01", true, "data", 0, "", "D");
+    const auto source = GetLocation(key, src_id);
+    ASSERT_NE(nullptr, source);
+    MigrationManager::MigrationRequest req;
+    req.instance_id = kInstance;
+    req.block_key = key;
+    req.src_location_id = src_id;
+    req.src_storage_name = "hot_01";
+    req.dst_storage_name = "cold_01";
+    req.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
+    req.src_specs = source->location_specs();
+    req.src_create_time = source->create_time();
+    req.src_cache_key_meta = "D"; // Slow admission snapshot predates consumption.
+    RequestContext ctx("consume_during_migration");
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    ASSERT_EQ(EC_OK, indexer->UpdateCacheKeyMeta(&ctx, {key}, "P").ec);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    ASSERT_EQ(EC_OK, mgr.Submit("migration", req));
+    const auto dst_id = mgr.GetActiveTaskDstLocation(kInstance, key);
+    ASSERT_FALSE(dst_id.empty());
+    EXPECT_EQ("D", source->cache_key_meta());
+    EXPECT_EQ("P", GetLocation(key, dst_id)->cache_key_meta());
+    ASSERT_EQ(EC_OK, indexer->UpdateCacheKeyMeta(&ctx, {key}, "next").ec);
+    mgr.OnTaskSuccess(kInstance, key);
+    EXPECT_EQ("next", GetLocation(key, src_id)->cache_key_meta());
+    EXPECT_EQ("next", GetLocation(key, dst_id)->cache_key_meta());
 }
 
 // Copy 只允许消费与自身 destination 一致的 mark。写往 cold_02 的 Copy
@@ -2527,7 +2586,8 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationFailureReleasesPreparingReserva
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
     mgr.DebugEnableCopySubmissionsForTest();
     Stub stub;
-    stub.set(ADDR(MetaIndexer, ReadModifyWriteBlock), preparing_reservation_stub::ReadModifyWriteBlockFail_stub);
+    stub.set(ADDR(MetaIndexer, ReadModifyWriteAllLocations),
+             preparing_reservation_stub::ReadModifyWriteAllLocationsFail_stub);
 
     const auto results = mgr.BatchSubmit("batch_add_location_failure", {req});
     ASSERT_EQ(1u, results.size());
@@ -2547,42 +2607,49 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationPartialFailureKeepsSuccessfulCo
     auto indexer = meta_manager_->GetMetaIndexer(kInstance);
     ASSERT_NE(nullptr, indexer);
     indexer->batch_key_size_ = 1;
-    indexer->max_key_count_ = 1;
 
     std::vector<int64_t> block_keys{814, 815};
     // batch_key_size is a soft limit: every key in one mutex shard remains
     // in the same batch. Select two shards using this indexer's runtime hash
-    // seed so max_key_count=1 deterministically exercises one successful
-    // batch followed by one capacity failure.
+    // seed so the injected admission failure cannot hide a successful batch.
     while (indexer->GetMutexShardIndex(block_keys[0]) == indexer->GetMutexShardIndex(block_keys[1])) {
         ++block_keys[1];
     }
     auto make_request = [&](int64_t block_key) {
+        const auto src_id = CreateSourceLocation(block_key, "hot_01", true, "data");
+        const auto source = GetLocation(block_key, src_id);
+        EXPECT_NE(nullptr, source);
         MigrationManager::MigrationRequest req;
         req.instance_group_name = "group_a";
         req.instance_id = kInstance;
         req.block_key = block_key;
-        req.src_location_id = "src_" + std::to_string(block_key);
+        req.src_location_id = src_id;
         req.src_storage_name = "hot_01";
         req.dst_storage_name = "cold_01";
-        req.src_specs = {
-            LocationSpec("TP0", "dummy://hot_01/src_" + std::to_string(block_key) + "?size=4")};
+        if (source) {
+            req.src_create_time = source->create_time();
+            req.src_specs = source->location_specs();
+        }
         return req;
     };
+    const std::vector<MigrationManager::MigrationRequest> requests{
+        make_request(block_keys[0]), make_request(block_keys[1])};
 
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_, nullptr);
     mgr.DebugEnableCopySubmissionsForTest();
     preparing_reservation_stub::Reset();
     preparing_reservation_stub::g_manager = &mgr;
     preparing_reservation_stub::g_expected_reservations = {{kInstance, block_keys[0]}, {kInstance, block_keys[1]}};
+    preparing_reservation_stub::g_fail_admission_key = block_keys[1];
     Stub stub;
+    stub.set(ADDR(MetaIndexer, ReadModifyWriteAllLocations),
+             preparing_reservation_stub::ReadModifyWriteAllLocationsPartialFail_stub);
     stub.set(ADDR(DataStorageManager, Create), preparing_reservation_stub::Create_stub);
     stub.set(ADDR(DataStorageManager, Delete), preparing_reservation_stub::Delete_stub);
     stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
              preparing_reservation_stub::CopySubmitPending_stub);
 
-    const auto results =
-        mgr.BatchSubmit("batch_add_location_partial", {make_request(block_keys[0]), make_request(block_keys[1])});
+    const auto results = mgr.BatchSubmit("batch_add_location_partial", requests);
     ASSERT_EQ(2u, results.size());
     ASSERT_TRUE((results[0] == EC_OK && results[1] == EC_NOSPC) ||
                 (results[1] == EC_OK && results[0] == EC_NOSPC));
@@ -2593,8 +2660,10 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationPartialFailureKeepsSuccessfulCo
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_keys[failed_index]));
     EXPECT_EQ(1u, mgr.ActiveTaskCount());
     EXPECT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
-    EXPECT_EQ(1u, LocationCount(block_keys[success_index]));
-    EXPECT_EQ(0u, LocationCount(block_keys[failed_index]));
+    EXPECT_EQ(2u, LocationCount(block_keys[success_index])); // live source + successful destination
+    EXPECT_EQ(1u, LocationCount(block_keys[failed_index])); // only the live source survives rollback
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_keys[success_index], requests[success_index].src_location_id));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_keys[failed_index], requests[failed_index].src_location_id));
     ASSERT_EQ(1u, preparing_reservation_stub::g_deleted_uris.size());
     EXPECT_NE(std::string::npos,
               preparing_reservation_stub::g_deleted_uris.front().ToUriString().find(

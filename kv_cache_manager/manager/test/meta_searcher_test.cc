@@ -957,6 +957,32 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsAppendsAndOverwrites) {
     EXPECT_EQ("event_report://127.0.0.1:8080/mem", spec_uris["full_3"]);
 }
 
+TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
+    for (const bool replace : {false, true}) {
+        const KeyType key = replace ? 10021 : 10020;
+        const std::string id = "kvs#event_report_l2#mem#refresh:8080";
+        std::vector<std::vector<MetaSearcher::MergeLocationSpecsTask>> merge{{
+            {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
+             {LocationSpec("tp0", "event_report://refresh:8080/mem?size=7")}}
+        }};
+        std::vector<ErrorCode> results;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
+        ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {key}, "P").ec);
+        if (replace) {
+            std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks{{
+                {id, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, CLS_SERVING,
+                 {LocationSpec("tp0", "event_report://refresh:8080/mem?size=9")}}
+            }};
+            ASSERT_EQ(EC_OK, meta_searcher_->BatchReplaceLocationSpecs(request_context_.get(), {key}, tasks, results));
+        } else {
+            ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {key}, merge, results));
+        }
+        CacheLocationMapVector current;
+        ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), {key}, current).ec);
+        EXPECT_EQ("P", current[0].at(id)->cache_key_meta());
+    }
+}
+
 TEST_F(MetaSearcherTest, TestBatchMergeSingleSpecReplacementCachesValidatedTotalSize) {
     const KeyType key = 10009;
     const std::string location_id = "kvs#event_report_l2#mem#size-hint:8080";
@@ -5468,6 +5494,61 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
         EXPECT_EQ(loc->location_specs()[0].name(), "tp0");
         EXPECT_EQ(loc->type(), DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
     }
+}
+
+TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
+    class WinnerPolicy : public StaticWeightSLPolicy {
+        uint32_t GetWeight(CacheLocationMap::const_reference replica) const override {
+            return replica.first == "winner" ? 1 : 0;
+        }
+    } policy;
+
+    const auto replica = [](const std::string &id, std::string_view meta, const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            specs.emplace_back(name, "nfs://storage/" + id + "/" + name);
+        }
+        auto location = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, names.size(), specs);
+        location->set_cache_key_meta(meta);
+        return location;
+    };
+    const KeyVector keys{62000, 62001, 62002, 62003};
+    CacheLocationMapVector maps(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // Two insertion orders for each pair of matching/conflicting contributors.
+        CacheLocationVector replicas{replica("winner", "P", {"tp0"}),
+                                     replica("a", i < 2 ? "P" : "D", {"tp0", "tp1"}),
+                                     replica("b", "other", {"tp0", "tp1", "tp2"})};
+        if (i % 2 != 0) {
+            std::reverse(replicas.begin(), replicas.end());
+        }
+        for (const auto &location : replicas) {
+            maps[i].emplace(location->id(), location);
+        }
+    }
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+
+    const auto check = [&](const std::vector<std::string> &requested, const std::vector<std::string> &expected_metas) {
+        CacheLocationVector result;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, result, &policy, requested));
+        ASSERT_EQ(keys.size(), result.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            SCOPED_TRACE(keys[i]);
+            ASSERT_TRUE(result[i]);
+            const auto &specs = result[i]->location_specs();
+            ASSERT_EQ(3u, specs.size());
+            EXPECT_EQ("nfs://storage/winner/tp0", specs[0].uri());
+            EXPECT_EQ("nfs://storage/a/tp1", specs[1].uri());
+            EXPECT_EQ("nfs://storage/b/tp2", specs[2].uri());
+            EXPECT_EQ(expected_metas[i], result[i]->cache_key_meta());
+        }
+    };
+    check({"tp0"}, {"P", "P", "P", "P"});
+    check({"tp1"}, {"P", "P", "D", "D"});
+    check({"tp0", "tp1"}, {"P", "P", "", ""});
+    check({}, {"", "", "", ""});
 }
 
 // Specs merged from distinct locations keep their own independent checksum.

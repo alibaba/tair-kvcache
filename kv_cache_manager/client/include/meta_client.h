@@ -9,6 +9,11 @@
 
 #include "common.h"
 
+// The matching client library exports the cache-key metadata methods.
+#define KVCM_HAS_CACHE_KEY_META 1
+#define KVCM_HAS_START_WRITE_EXISTING_KEY_META 1
+#define KVCM_HAS_START_WRITE_SKIPPED_KEY_META KVCM_HAS_START_WRITE_EXISTING_KEY_META
+
 namespace kv_cache_manager {
 
 class MetaClient {
@@ -33,6 +38,52 @@ public:
                int64_t write_timeout_seconds,
                int32_t min_replica_count = 0,
                std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt) = 0;
+    // Empty metadata means legacy/unknown. Otherwise send one opaque byte string per key.
+    // Legacy user-defined clients delegate these methods to their existing write and match
+    // implementations and report empty metadata, as an older service does.
+    std::pair<ClientErrorCode, WriteLocation>
+    StartWriteWithMeta(const std::string &trace_id,
+                       const std::vector<int64_t> &keys,
+                       const std::vector<int64_t> &tokens,
+                       const std::vector<std::string> &location_spec_group_names,
+                       int64_t write_timeout_seconds,
+                       int32_t min_replica_count,
+                       const std::vector<std::string> &cache_key_metas,
+                       std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt);
+    // Refresh live replicas of each input key whose metadata equals this nonempty value.
+    std::pair<ClientErrorCode, WriteLocation>
+    StartWriteWithMeta(const std::string &trace_id,
+                       const std::vector<int64_t> &keys,
+                       const std::vector<int64_t> &tokens,
+                       const std::vector<std::string> &location_spec_group_names,
+                       int64_t write_timeout_seconds,
+                       int32_t min_replica_count,
+                       const std::vector<std::string> &cache_key_metas,
+                       std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                       const std::string &refresh_existing_key_meta);
+
+    // Metadata follows the returned Locations (including empty slots).
+    std::pair<ClientErrorCode, Locations>
+    MatchLocationWithMeta(const std::string &trace_id,
+                          QueryType query_type,
+                          const std::vector<int64_t> &keys,
+                          const std::vector<int64_t> &tokens,
+                          const BlockMask &block_mask,
+                          int32_t sw_size,
+                          const std::vector<std::string> &location_spec_names,
+                          std::vector<std::string> &cache_key_metas);
+
+    // Metadata has exactly the same [key][replica] indices as the returned BackendLocations.
+    std::pair<ClientErrorCode, BackendLocations>
+    GetCacheLocationsByBackendWithMeta(const std::string &trace_id,
+                                       const std::vector<int64_t> &keys,
+                                       const std::vector<int64_t> &tokens,
+                                       const BlockMask &block_mask,
+                                       const std::vector<std::string> &location_spec_names,
+                                       StorageType backend_type,
+                                       BackendSelectStrategy strategy,
+                                       std::vector<std::vector<std::string>> &cache_key_metas);
+
     virtual ClientErrorCode FinishWrite(const std::string &trace_id,
                                         const std::string &write_session_id,
                                         const BlockMask &success_block,

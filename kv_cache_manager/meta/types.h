@@ -103,10 +103,14 @@ using BlockIdsOnlyModifierFunc = std::function<ModifierResult(const LocationIdVe
                                                               PropertyMap & /*upsert_property_map*/,
                                                               CacheLocationMap & /*out_new_locations*/)>;
 
-// Note: an earlier `BlockModifierFunc` variant (sees the entire CacheLocationMap
-// of one block_key) was removed because nothing in the codebase ever used
-// it. If a future caller really needs the deserialized map, it should fetch
-// it via MetaIndexer::GetLocations and then drive ReadModifyWriteLocation.
+// Read the complete location map under the same shard lock as the mutation.
+// Required when the operation must include every currently live replica or
+// copy metadata from a source while atomically admitting a new replica.
+using AllLocationsModifierFunc = std::function<ModifierResult(const CacheLocationMap &,
+                                                             ErrorCode,
+                                                             size_t,
+                                                             PropertyMap &,
+                                                             CacheLocationMap &)>;
 
 // Location-level modifier: sees one (block_key, location_id, CacheLocation) at
 // a time. Backend only reads/writes the specified location field.

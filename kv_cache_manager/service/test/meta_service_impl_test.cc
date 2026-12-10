@@ -148,6 +148,19 @@ TEST_F(MetaServiceImplTest, FollowerRejectsReportEventQueryAndWrite) {
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, write_response.header().status().code());
 }
 
+TEST_F(MetaServiceImplTest, FollowerRejectsStartWriteMetadataRefresh) {
+    RequestContext context("follower-metadata-update");
+    proto::meta::StartWriteCacheRequest request;
+    request.set_trace_id(context.trace_id());
+    request.set_instance_id("shared-instance");
+    request.add_block_keys(1);
+    request.add_cache_key_metas("P");
+    request.set_refresh_existing_key_meta("P");
+    proto::meta::StartWriteCacheResponse response;
+    service_->StartWriteCache(&context, &request, &response);
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
+}
+
 TEST_F(MetaServiceImplTest, GetCacheLocationErrorMetrics) {
     Stub stub;
     stub.set(ADDR(CacheManager, GetCacheLocation), GetCacheLocationForMetrics);

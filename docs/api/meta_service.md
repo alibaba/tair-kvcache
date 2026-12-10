@@ -69,6 +69,14 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
+可选的 `cache_key_metas` 按输入 block 顺序携带引擎自定义字节，每项最多 256 字节，HTTP JSON 使用 Base64。省略数组或单项为空表示来源未知。新分配的副本使用该块提供的值，已有副本默认保留原值。
+
+`GetCacheLocation` 和 `GetCacheLocationsByBackend` 通过返回位置的 `cache_key_meta` 提供来源。查询合并同一存储的多个副本时，优先采用选中副本的 spec。缺少的 spec 取自位置 ID 字典序最小的可用副本。实际提供所请求 spec 的副本标签一致时返回该标签，标签冲突时返回空值。
+
+非空的 `refresh_existing_key_meta` 指定要刷新的标签（最多 256 字节）。输入块的 `cache_key_metas` 与标签相等时，KVCM 尝试将当前实例内该块已有的 `SERVING` 和 `WRITING` 副本都更新为该值，包含跳写和补写副本两种情况。例如 Prefill 的单字节 `P` 在 HTTP JSON 中写作 `"UA=="`。只有进入本次写回请求且逐块标签匹配的 key 才参与刷新。满足跳写条件的块会在 `block_mask` 中标出，调用方无需搬运这些块的 KV 数据。整批均跳写时返回的 `locations` 为空。刷新失败记录日志，写入继续。
+
+C++ SDK 提供 `KVCM_HAS_START_WRITE_EXISTING_KEY_META` 和带末尾刷新值的 `StartWriteWithMeta` 重载，保留原宏 `KVCM_HAS_START_WRITE_SKIPPED_KEY_META`。新旧 SDK 都使用 Protobuf 字段编号 10。HTTP 接受 `refresh_existing_key_meta` 和旧拼写 `refresh_skipped_key_meta`，也接受各自的 camelCase 形式。每次请求填写其中一种即可。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
   -H "Content-Type: application/json" \
@@ -113,6 +121,8 @@ curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
 排除模式只统计未被排除类型的 Location；普通补写从过滤后的候选执行原 Group 策略，不写入被排除类型。范围内可执行且尚未覆盖的 Mark 优先引导到具体后端，即使数量已达标也可补写；Mark 沿用迁移准入路径，可以指向普通候选名单外的后端。目标类型被排除时忽略本次 Mark 引导并保留 Mark，暂时不可用时沿用原退路。Finish 清标规则不变。已有 SSD 满足数量要求时，不会仅因 DRAM 副本被回收而补回 DRAM。
 
 在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；Group 总配额已满或分配失败返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
+
+`cache_key_metas` 可与 `storage_replica_requirement` 同时使用：服务端按原始 key 顺序对齐 metadata，为本次实际补写的副本设置对应值。已有副本的可选刷新遵循上面的规则。C++ `StartWriteWithMeta` 在 metadata 之后接受可选的 `StorageReplicaRequirement`。协议保留已发布的 `storage_replica_requirement = 8`，使用 `cache_key_metas = 9`；此前开发分支使用字段 8 的实验版 SDK 与服务端须一起重新构建，不能与此版本混用。
 
 ## Finish Write Cache
 ```bash
