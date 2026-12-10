@@ -468,6 +468,8 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 }
 ```
 
+`cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
+
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
 `local` 元数据后端可在 `storage_uri` 中单独设置 `num_item_mutex_shard_bits`（默认 16，最大 24）；

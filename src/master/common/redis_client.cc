@@ -91,6 +91,10 @@ RedisClient::RedisClient(const StandardUri &storage_uri, ConnectionType connecti
     , user_info_(storage_uri.GetUserInfo())
     , host_(storage_uri.GetHostName())
     , port_(storage_uri.GetPort()) {
+    if (connection_type == ConnectionType::kMetaStorage) {
+        timeout_ms_ = 1000;
+        retry_count_ = 3;
+    }
     int64_t tmp_db = 0;
     storage_uri.GetParamAs("db", tmp_db);
     if (tmp_db >= 0) {
