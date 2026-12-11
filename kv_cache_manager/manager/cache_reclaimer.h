@@ -661,6 +661,7 @@ private:
     };
     std::map<GroupStorageTypeKey, CachedGroupTypeGauges> cached_group_type_gauges_;
     std::map<std::string, Gauge> cached_group_predicted_key_gauges_;
+    std::map<std::pair<std::string, std::string>, Counter> cached_pending_limit_reject_counters_;
     std::map<std::string, BytesByStorageType> credited_delete_bytes_by_group_;
     std::map<std::string, std::uint64_t> predicted_deleted_keys_by_group_;
     std::map<GroupStorageTypeKey, PendingQuota> pending_quota_by_group_type_;

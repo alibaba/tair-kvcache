@@ -269,6 +269,8 @@ private:
         std::vector<int32_t> global_indices;
     };
     std::vector<IndexBatch> MakeBatches(const KeyVector &keys) const noexcept;
+    std::vector<IndexBatch> MakeBatches(const KeyVector &keys, size_t max_batch_key_size) const noexcept;
+    size_t EffectiveRmwBatchKeySize() const noexcept;
 
     ErrorCode RecoverMetaData() noexcept;
     ErrorCode SaveMetaData() noexcept;

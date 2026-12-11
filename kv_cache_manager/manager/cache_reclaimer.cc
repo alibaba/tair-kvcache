@@ -444,9 +444,18 @@ void CacheReclaimer::RecordPendingLimitReject(const std::string &instance_group,
         return;
     }
     try {
-        metrics_registry_->GetCounter(
-            METRICS_NAME_(cache_reclaimer, pending_limit_reject_count),
-            MetricsTags{{"instance_group", instance_group}, {"storage_type", storage_type_scope}}) += 1;
+        const auto key = std::make_pair(instance_group, storage_type_scope);
+        auto it = cached_pending_limit_reject_counters_.find(key);
+        if (it == cached_pending_limit_reject_counters_.end()) {
+            it = cached_pending_limit_reject_counters_
+                     .emplace(key,
+                              metrics_registry_->GetCounter(
+                                  METRICS_NAME_(cache_reclaimer, pending_limit_reject_count),
+                                  MetricsTags{{"instance_group", instance_group},
+                                              {"storage_type", storage_type_scope}}))
+                     .first;
+        }
+        it->second += 1;
     } catch (const std::exception &e) {
         KVCM_LOG_WARN("record tagged pending-limit metric failed: %s", e.what());
     } catch (...) {
@@ -1239,7 +1248,13 @@ void CacheReclaimer::ReclaimCron() noexcept {
         } else {
             sleep_interval_ms = sleep_interval_ms_.load();
             if (needs_no_progress_backoff) {
-                sleep_interval_ms = std::max<std::uint32_t>(sleep_interval_ms, 1);
+                if (pending_delete_handler_count_ > 0) {
+                    // In-flight async deletes are draining; use short pacing instead of
+                    // a full polling interval to prevent synchronized burst waves.
+                    sleep_interval_ms = std::max<std::uint32_t>(std::min<std::uint32_t>(sleep_interval_ms, 5), 1);
+                } else {
+                    sleep_interval_ms = std::max<std::uint32_t>(sleep_interval_ms, 1);
+                }
                 METRICS_(cache_reclaimer, reclaim_no_progress_backoff_count) += 1;
                 LOG_WITH_TRACE(DEBUG,
                                "reclaiming water level exceeded without accepted delete request; back off for [%u] ms",
@@ -1750,11 +1765,13 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     std::uint64_t selected_total_bytes = 0;
+    KeyVector maintenance_rejected_keys;
     for (std::size_t block_idx = 0; block_idx < result_block_count; ++block_idx) {
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
         bool block_eligible = false;
+        bool block_hit_pending_limit = false;
 
         // 总水位超限分支：若 block 同时有冷层与非冷层(热/源)副本，则只淘汰已被冷层覆盖的热副本、保留冷副本。
         bool keep_cold_evict_hot = false;
@@ -1892,6 +1909,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                         async_delete_config_.pending_bytes_limit -
                             std::min(current_and_selected_process_bytes, async_delete_config_.pending_bytes_limit);
                 if (location_limit_reached || type_bytes_limit_reached || process_bytes_limit_reached) {
+                    block_hit_pending_limit = true;
                     RecordPendingLimitReject(ins_gr, ToString(base_type));
                     INTERVAL_LOG_WITH_ID(WARN,
                                          10000,
@@ -1919,28 +1937,27 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         });
         if (eligible_bitmap_mode) {
             (*out_eligible)[block_idx] = block_eligible ? 1 : 0;
+            if (maintenance_read && !block_eligible) {
+                maintenance_rejected_keys.push_back(block_key);
+            }
         } else {
             if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
                 out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
             }
+            if (maintenance_read && loc_id_vec.empty() && !block_hit_pending_limit) {
+                maintenance_rejected_keys.push_back(block_key);
+            }
             out_loc_ids.emplace_back(std::move(loc_id_vec));
         }
     }
-    if (maintenance_read) {
-        KeyVector rejected_keys;
-        for (size_t i = 0; i < batch.size(); ++i) {
-            const bool rejected = eligible_bitmap_mode ? ((*out_eligible)[i] == 0) : out_loc_ids[i].empty();
-            if (rejected) {
-                rejected_keys.push_back(batch[i]);
-            }
-        }
+    if (maintenance_read && !maintenance_rejected_keys.empty()) {
         // Yield keys with no deletable locations so later samples can reach
         // other cold candidates, regardless of the rejected location types.
-        if (!rejected_keys.empty()) {
-            if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-                indexer && indexer->SupportsWriteSession()) {
-                METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(rejected_keys);
-            }
+        // Keys skipped solely due to pending-delete backpressure remain cold victims.
+        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
+            indexer && indexer->SupportsWriteSession()) {
+            METRICS_(cache_reclaimer, maintenance_touch_key_count) +=
+                indexer->TouchKeysForMaintenance(maintenance_rejected_keys);
         }
     }
     if (create_age_count == 0) {
