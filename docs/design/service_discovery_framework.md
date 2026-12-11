@@ -255,9 +255,9 @@ if (discovery) {
 
 ## 支持的协议类型
 
-### 1. VIPServer（阿里内部服务发现）
+### 1. VIPServer（服务发现）
 
-**适用场景**：阿里内部部署，使用 VIPServer 进行服务注册与发现
+**适用场景**：使用 VIPServer 进行服务注册与发现的部署
 
 **URL 格式**：
 ```
@@ -698,6 +698,6 @@ mytype://my-service?param1=value1
 ### Client 侧对 `service_discovery_url` 的支持
 
 新版客户端的 `TairMempoolSdk::Init` 会优先消费 `service_discovery_url`：
-- 非空时，直接把 URL 透传给 `pace_init`，由 `pace_mp` 自身识别 `vipserver://` / `spectrum://` / `static://` 等形式（pace_mp 是内部组件，已与 service_discovery_url 完全兼容）。
+- 非空时，直接把 URL 透传给 `pace_init`，由 `pace_mp` 自身识别 `vipserver://` / `spectrum://` / `static://` 等形式（pace_mp 已与 service_discovery_url 完全兼容）。
 - 为空时使用 `domain` 作为 `pace_init` 的目标。
 - 这样新 client 在面对老 server（`service_discovery_url` 为空）时，行为与历史版本一致。

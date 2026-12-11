@@ -5,7 +5,7 @@
 | 状态 | V1 已实现，包含 `CacheMetaDelRequest` 异步接口；未来扩展未纳入 |
 | 更新时间 | 2026-09-03 |
 | 涉及模块 | `manager`、`meta`、`metrics`、`service` |
-| 关联需求 | [CacheReclaimer 过度逐出优化](https://project.aone.alibaba-inc.com/v2/project/2137612/req/74289896)、[Reclaimer 删除请求提交异步化改造](https://project.aone.alibaba-inc.com/v2/project/2137612/req/80484236) |
+| 关联需求 | CacheReclaimer 过度逐出优化、Reclaimer 删除请求提交异步化改造 |
 | 历史参考 | [PR #161](https://github.com/alibaba/tair-kvcache/pull/161) |
 
 本文档描述当前 V1 的行为契约和设计边界。历史实现与 PR 仅作为背景，实际行为以本文档及主干代码为准。
