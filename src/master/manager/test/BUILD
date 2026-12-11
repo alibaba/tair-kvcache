@@ -11,6 +11,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/manager:cache_reclaimer",
+        "//src/master/config:instance_info",
         "//src/master/manager:migration_manager",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta:meta_storage_backend_manager",
@@ -29,6 +30,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/manager:cache_garbage_collector",
+        "//src/master/config:instance_info",
         "//src/master/manager:migration_manager",
         "@cpp_stub",
     ],
@@ -156,6 +158,40 @@ cc_test(
         "//src/master/metrics:prometheus_exporter",
         "//src/master/service:meta_service_metrics_base",
         "@cpp_stub",
+    ],
+)
+
+cc_test(
+    name = "KvMetaManagerTest",
+    srcs = ["kv_meta_manager_test.cc"],
+    copts = ["-fno-access-control"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_manager",
+        "//src/master/config:instance_info",
+        "//src/master/manager:kv_meta_manager",
+        "//src/master/manager:startup_config_loader",
+    ],
+)
+
+cc_test(
+    name = "KvMetaManagerRedisTest",
+    srcs = ["kv_meta_manager_test.cc"],
+    copts = ["-fno-access-control"],
+    local_defines = ["KVCM_REAL_REDIS_TEST"],
+    tags = ["manual", "redis"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common/test:redis_test_environment",
+        "//src/master/common:unittest",
+        "//src/master/meta",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_manager",
+        "//src/master/config:instance_info",
+        "//src/master/manager:kv_meta_manager",
+        "//src/master/manager:startup_config_loader",
     ],
 )
 

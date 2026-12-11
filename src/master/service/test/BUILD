@@ -362,6 +362,21 @@ cc_test(
 )
 
 cc_test(
+    name = "ServerLifecycleTest",
+    srcs = [
+        "server_lifecycle_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config:leader_elector_base",
+        "//src/master/service",
+        "//src/master/service:kv_meta_service_impl",
+        "//src/master/service:service_request_executor",
+    ],
+)
+
+cc_test(
     name = "MetaForwarderTest",
     srcs = ["meta_forwarder_test.cc"],
     copts = ["-fno-access-control"],
@@ -371,5 +386,24 @@ cc_test(
         "//src/master/routing",
         "//src/master/service:grpc_wrapper",
         "//src/master/service/proxy:meta_forwarder",
+    ],
+)
+
+cc_test(
+    name = "KvMetaServiceImplTest",
+    srcs = [
+        "kv_meta_service_impl_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:cache_manager",
+        "//src/master/manager:kv_meta_manager",
+        "//src/master/manager:startup_config_loader",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service:kv_meta_service_impl",
     ],
 )

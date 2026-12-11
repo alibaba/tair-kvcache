@@ -8,10 +8,10 @@
 #include <unistd.h>
 #include <unordered_map>
 
-#include "src/master/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
+#include "src/master/common/lock_free_thread_pool.h"
 #include "src/master/common/logger.h"
 #include "src/master/data_storage/storage_config.h"
 
@@ -52,8 +52,24 @@ SdkWrapper::~SdkWrapper() {
 
 ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_config,
                                  const InitParams &init_params,
+                                 const KvMetaMemoryRegistrations *registrations,
+                                 bool wait_for_completion,
+                                 bool exact_object_sizes) {
+    if (registrations && !registrations->gpu.empty() && !registrations->gpu_release_state) {
+        return ER_INVALID_PARAMS;
+    }
+    const std::vector<SharedMemoryRegistration> hosts = registrations && registrations->host.fd >= 0
+        ? std::vector<SharedMemoryRegistration>{registrations->host} : std::vector<SharedMemoryRegistration>{};
+    return Init(client_config, init_params, hosts, registrations ? registrations->gpu : std::vector<GpuMemorySpan>{},
+                wait_for_completion, exact_object_sizes, registrations ? registrations->gpu_release_state : nullptr);
+}
+
+ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_config,
+                                 const InitParams &init_params,
                                  const std::vector<SharedMemoryRegistration> &host_registrations,
-                                 const std::vector<GpuMemorySpan> &gpu_registrations) {
+                                 const std::vector<GpuMemorySpan> &gpu_registrations,
+                                 bool wait_for_completion, bool exact_object_sizes, const std::shared_ptr<GpuMemoryReleaseState> &release_state) {
+    wait_for_completion_ = wait_for_completion;
     if (!client_config) {
         KVCM_LOG_WARN("client config is null");
         return ER_INVALID_CLIENT_CONFIG;
@@ -121,7 +137,7 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
             KVCM_LOG_WARN("fill span failed, storage config: %s", storage_config->ToString().c_str());
             return ec;
         }
-        ec = UpdateTairMempoolSdkConfig(sdk_backend_config, prepared_host_registrations, gpu_registrations);
+        ec = UpdateTairMempoolSdkConfig(sdk_backend_config, prepared_host_registrations, gpu_registrations, release_state);
         if (ec != ER_OK) {
             KVCM_LOG_WARN("fill tair mempool span failed, storage config: %s", storage_config->ToString().c_str());
             return ec;
@@ -129,6 +145,10 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
 
         // 将完整的 spec → byte_size_per_block 映射传给 SDK
         sdk_backend_config->set_spec_byte_sizes_per_block(location_spec_infos);
+        sdk_backend_config->set_exact_object_sizes(exact_object_sizes);
+        const auto &timeouts = wrapper_config_->timeout_config();
+        sdk_backend_config->set_completion_wait_timeout_ms(
+            wait_for_completion_ ? std::max(timeouts.get_timeout_ms(), timeouts.put_timeout_ms()) : 0);
         // 保留后端的静态阶段上限；调用方传入期限时，再透传绝对 deadline。
         sdk_backend_config->set_timeout_config(wrapper_config_->timeout_config());
 
@@ -418,8 +438,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
 
     // Check capacity before submitting any tasks
     if (wait_task_thread_pool_->isFull()) {
-        KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full",
-                      getOpTypeString(op_type).c_str());
+        KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full", getOpTypeString(op_type).c_str());
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
 
@@ -437,82 +456,113 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
     auto &futures = pending ? *pending : local_futures;
     futures.reserve(tasks.size());
 
-    for (auto &task : tasks) {
-        auto wrapped = [stop, deadline, task]() -> ClientErrorCode {
-            if (stop->load()) {
-                // No backend I/O was started. drain treats this as a known
-                // terminal state and preserves the original peer error.
-                return ER_TASK_CANCELLED;
+    try {
+        for (auto &task : tasks) {
+            auto wrapped = [stop, deadline, task]() -> ClientErrorCode {
+                if (stop->load()) {
+                    // No backend I/O was started. drain treats this as a known
+                    // terminal state and preserves the original peer error.
+                    return ER_TASK_CANCELLED;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    auto overdue_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - deadline)
+                                          .count();
+                    KVCM_LOG_WARN("deadline passed (overdue_ms=%lld), skip I/O", static_cast<long long>(overdue_ms));
+                    return ER_SDK_TIMEOUT_BUFFER_SAFE;
+                }
+                return task();
+            };
+            futures.emplace_back(wait_task_thread_pool_->async(wrapped));
+        }
+
+        // Ordinary KVCache keeps its advisory deadline. KVMeta is already called
+        // from a deadline-bounded worker and retains buffers while this call runs:
+        // wait for the backend's actual result instead of turning a late success
+        // into client teardown and permanent GPU registration quarantine.
+        auto wait_ready = [&](std::shared_future<ClientErrorCode> &future) {
+            if (wait_for_completion_) {
+                future.wait();
+                return true;
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            return future.wait_until(deadline) == std::future_status::ready;
+        };
+
+        // SAFE survives only when every
+        // submitted host returned success, explicit SAFE, or cancellation before I/O.
+        bool all_buffer_safe = true;
+        auto drain = [&](size_t from) {
+            stop->store(true);
+            bool timed_out = false;
+            for (size_t j = from; j < futures.size(); ++j) {
+                if (!wait_ready(futures[j])) {
+                    all_buffer_safe = false;
+                    timed_out = true;
+                    continue;
+                }
+                const auto ec = futures[j].get();
+                all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
+                timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
+            }
+            return timed_out;
+        };
+
+        for (size_t i = 0; i < futures.size(); ++i) {
+            if (!wait_ready(futures[i])) {
                 auto overdue_ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - deadline)
                         .count();
-                KVCM_LOG_WARN("deadline passed (overdue_ms=%lld), skip I/O", static_cast<long long>(overdue_ms));
-                return ER_SDK_TIMEOUT_BUFFER_SAFE;
+                KVCM_LOG_WARN("run %s parallel but timeout: %d ms (group %zu/%zu), overdue_ms: %lld, "
+                              "return immediately (in-flight I/O is not cancelled and may still write caller buffer)",
+                              getOpTypeString(op_type).c_str(),
+                              timeout_ms,
+                              i + 1,
+                              futures.size(),
+                              static_cast<long long>(overdue_ms));
+                (void)drain(i + 1);
+                return ER_SDK_TIMEOUT;
             }
-            return task();
-        };
-        futures.emplace_back(wait_task_thread_pool_->async(wrapped));
+
+            auto ec = futures[i].get();
+            if (ec != ER_OK) {
+                KVCM_LOG_WARN("run %s parallel failed, error: %d, drain in-flight peers until deadline",
+                              getOpTypeString(op_type).c_str(),
+                              static_cast<int>(ec));
+                all_buffer_safe = IsGroupBufferSafe(ec);
+                const bool peer_timed_out = drain(i + 1);
+                if (ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || peer_timed_out) {
+                    return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
+                }
+                if (all_buffer_safe) {
+                    return ER_SDK_ERROR_BUFFER_SAFE;
+                }
+                // A SAFE first error cannot conceal an unknown peer failure.
+                return ec == ER_SDK_ERROR_BUFFER_SAFE || ec == ER_TASK_CANCELLED
+                           ? (op_type == OpType::GET ? ER_SDKREAD_ERROR : ER_SDKWRITE_ERROR)
+                           : ec;
+            }
+        }
+
+        return ER_OK;
+    } catch (...) {
+        // Only this operation's tasks are ours to stop/drain. In KVMeta mode
+        // keep the shared wrapper and registrations alive for unrelated I/O.
+        // A thrown task may still have submitted remote DMA, so preserve the
+        // exception; draining host workers alone does not prove BufferSafe.
+        if (wait_for_completion_) {
+            stop->store(true);
+            for (auto &future : futures) {
+                if (future.valid()) {
+                    try {
+                        (void)future.get();
+                    } catch (...) {
+                        // Continue draining every submitted peer before rethrow.
+                    }
+                }
+            }
+        }
+        throw;
     }
-
-    // Drain only until the existing deadline. SAFE survives only when every
-    // submitted host returned success, explicit SAFE, or cancellation before I/O.
-    bool all_buffer_safe = true;
-    auto drain = [&](size_t from) {
-        stop->store(true);
-        bool timed_out = false;
-        for (size_t j = from; j < futures.size(); ++j) {
-            if (futures[j].wait_until(deadline) != std::future_status::ready) {
-                all_buffer_safe = false;
-                timed_out = true;
-                continue;
-            }
-            const auto ec = futures[j].get();
-            all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
-            timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
-        }
-        return timed_out;
-    };
-
-    for (size_t i = 0; i < futures.size(); ++i) {
-        if (futures[i].wait_until(deadline) != std::future_status::ready) {
-            auto overdue_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - deadline)
-                    .count();
-            KVCM_LOG_WARN("run %s parallel but timeout: %d ms (group %zu/%zu), overdue_ms: %lld, "
-                          "return immediately (in-flight I/O is not cancelled and may still write caller buffer)",
-                          getOpTypeString(op_type).c_str(),
-                          timeout_ms,
-                          i + 1,
-                          futures.size(),
-                          static_cast<long long>(overdue_ms));
-            (void)drain(i + 1);
-            return ER_SDK_TIMEOUT;
-        }
-
-        auto ec = futures[i].get();
-        if (ec != ER_OK) {
-            KVCM_LOG_WARN("run %s parallel failed, error: %d, drain in-flight peers until deadline",
-                          getOpTypeString(op_type).c_str(),
-                          static_cast<int>(ec));
-            all_buffer_safe = ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
-                              ec == ER_SDK_ERROR_BUFFER_SAFE;
-            const bool peer_timed_out = drain(i + 1);
-            if (ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || peer_timed_out) {
-                return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
-            }
-            if (all_buffer_safe) {
-                return ER_SDK_ERROR_BUFFER_SAFE;
-            }
-            // A SAFE first error cannot conceal an unknown peer failure.
-            return ec == ER_SDK_ERROR_BUFFER_SAFE || ec == ER_TASK_CANCELLED
-                       ? (op_type == OpType::GET ? ER_SDKREAD_ERROR : ER_SDKWRITE_ERROR)
-                       : ec;
-        }
-    }
-
-    return ER_OK;
 }
 
 ClientErrorCode SdkWrapper::UpdateMooncakeSdkConfig(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
@@ -561,7 +611,7 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
         return ER_INVALID_PARAMS;
     }
 
-    struct stat file_stat{};
+    struct stat file_stat {};
     if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0 ||
         static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
         KVCM_LOG_WARN("shared memory fd is invalid or smaller than the registered range");
@@ -581,7 +631,8 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
 
 ClientErrorCode SdkWrapper::UpdateTairMempoolSdkConfig(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
                                                       const std::vector<SharedMemoryRegistration> &host_registrations,
-                                                      const std::vector<GpuMemorySpan> &gpu_registrations) {
+                                                      const std::vector<GpuMemorySpan> &gpu_registrations,
+                                                      const std::shared_ptr<GpuMemoryReleaseState> &release_state) {
     if (!IsTairMempoolStorageType(sdk_backend_config->type())) {
         return ER_OK;
     }
@@ -590,6 +641,11 @@ ClientErrorCode SdkWrapper::UpdateTairMempoolSdkConfig(const std::shared_ptr<Sdk
         KVCM_LOG_WARN("convert to tair mempool config failed");
         return ER_INVALID_SDKBACKEND_CONFIG;
     }
+    if (!gpu_registrations.empty() &&
+        GpuMemoryReleaseState::RegistrationBlocked().load(std::memory_order_acquire)) {
+        KVCM_LOG_ERROR("GPU registration unavailable after unsafe cleanup; restart process");
+        return ER_INVALID_PARAMS;
+    }
     // Legacy single-segment fields mirror the first span so old callers keep working.
     const SharedMemoryRegistration *first = host_registrations.empty() ? nullptr : &host_registrations.front();
     config->set_shm_fd(first == nullptr ? -1 : first->fd);
@@ -597,6 +653,7 @@ ClientErrorCode SdkWrapper::UpdateTairMempoolSdkConfig(const std::shared_ptr<Sdk
     config->set_client_base(first == nullptr ? nullptr : first->base);
     config->set_host_memory_spans(host_registrations);
     config->set_gpu_memory_spans(gpu_registrations);
+    config->set_gpu_release_state(release_state);
     return ER_OK;
 }
 
