@@ -143,7 +143,7 @@ private:
                           bool delete_physical,
                           bool maintenance_read,
                           std::vector<SessionItem> *deleted_items = nullptr,
-                          bool refresh_cache_from_persistent = false);
+                          bool recover_unpublished = false);
     bool LocationMightExist(const CacheLocation &location) const;
     bool DeletePhysicalBestEffort(RequestContext *request_context, const std::vector<SessionItem> &items) const;
     void

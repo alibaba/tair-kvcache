@@ -1613,7 +1613,7 @@ ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
                                      bool delete_physical,
                                      bool maintenance_read,
                                      std::vector<SessionItem> *deleted_items,
-                                     bool refresh_cache_from_persistent) {
+                                     bool recover_unpublished) {
     if (deleted_items) {
         deleted_items->clear();
     }
@@ -1644,11 +1644,12 @@ ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
         std::vector<bool> accepted(layer.size(), false);
         std::vector<bool> replaced(layer.size(), false);
         std::vector<CacheLocationConstPtr> removed_locations(layer.size());
-        auto modifier = [&expected, &accepted, &removed_locations, &replaced](const std::vector<ErrorCode> &get_ecs,
-                                                                              const LocationIdVector &,
-                                                                              std::size_t key_index,
-                                                                              CacheLocationVector &locations,
-                                                                              PropertyMap &) -> LocationModifierResult {
+        auto modifier = [&expected, &accepted, &removed_locations, &replaced, recover_unpublished](
+                            const std::vector<ErrorCode> &get_ecs,
+                            const LocationIdVector &,
+                            std::size_t key_index,
+                            CacheLocationVector &locations,
+                            PropertyMap &) -> LocationModifierResult {
             if (get_ecs.size() != 1 || locations.size() != 1 || key_index >= expected.size()) {
                 return {MA_FAIL, {EC_MISMATCH}};
             }
@@ -1662,7 +1663,11 @@ ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
                 replaced[key_index] = true;
                 return {MA_SKIP, {EC_EXIST}};
             }
-            if (locations[0]->status() == CLS_DELETING) {
+            if (recover_unpublished && locations[0]->status() != expected[key_index]->status()) {
+                // Re-read usage from a fresh scan if the state changed.
+                return {MA_FAIL, {EC_MISMATCH}};
+            }
+            if (!recover_unpublished && locations[0]->status() == CLS_DELETING) {
                 // The executor owns physical deletion after its atomic mark.
                 // Removing the metadata here could authorize a second release.
                 return {MA_SKIP, {EC_EXIST}};
@@ -1672,7 +1677,7 @@ ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
             return {MA_DELETE, {EC_OK}};
         };
         const auto result =
-            (refresh_cache_from_persistent || (maintenance_read && indexer->IsRecovering()))
+            (recover_unpublished || (maintenance_read && indexer->IsRecovering()))
                 ? indexer->ReadModifyWriteLocation(request_context, layer_keys, layer_ids, modifier, true, true)
             : maintenance_read
                 ? indexer->ReadModifyWriteLocationsForMaintenance(request_context, layer_keys, layer_ids, modifier, true)
@@ -2436,7 +2441,7 @@ ErrorCode KvMetaManager::DoRecover() {
                                 instance_ec = EC_CORRUPTION;
                                 break;
                             }
-                            if (location->status() == CLS_WRITING) {
+                            if (location->status() == CLS_WRITING || location->status() == CLS_DELETING) {
                                 stale.push_back({batch.keys[i], location_id, location, size});
                             } else {
                                 const auto base_type = ToBaseType(location->type());
@@ -2450,8 +2455,8 @@ ErrorCode KvMetaManager::DoRecover() {
                         }
                     }
                     if (instance_ec == EC_OK && !stale.empty()) {
-                        // The previous writer may still own these addresses.
-                        // Hide abandoned writes, but do not recycle them.
+                        // A previous writer or delete task may still own these
+                        // addresses. Retire the unpublished metadata only.
                         instance_ec = DeleteItems(&context, instance->instance_id(), stale, false, true, nullptr, true);
                     }
                 }
