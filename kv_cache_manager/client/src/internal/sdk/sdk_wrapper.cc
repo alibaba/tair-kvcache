@@ -271,12 +271,14 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(const std::vector<SdkGroup> &g
     using Result = SdkInterface::SynchronousReadResult;
     auto stopped = [&] { return (cancelled && cancelled->load()) || DeadlineExpired(deadline_ms); };
     Result first{ER_OK};
+    bool all_buffer_safe = true;
     auto collect = [&](Result result) {
         if (result.code == ER_OK) return;
+        all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(result.code);
         if (result.decision_ms >= deadline_ms) {
-            result = {ER_SDK_TIMEOUT_BUFFER_SAFE, deadline_ms};
-        } else if (result.code != ER_SDK_TIMEOUT_BUFFER_SAFE) {
-            result.code = ER_SDK_ERROR_BUFFER_SAFE;
+            result = {ER_SDK_TIMEOUT, deadline_ms};
+        } else if (result.code == ER_SDK_TIMEOUT_BUFFER_SAFE) {
+            result.code = ER_SDK_TIMEOUT;
         }
         if (first.code == ER_OK || result.decision_ms < first.decision_ms) first = result;
     };
@@ -297,7 +299,7 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(const std::vector<SdkGroup> &g
                     if (result.code != ER_OK && result.decision_ms == 0) result.decision_ms = SteadyClockMs();
                     return result;
                 } catch (...) {
-                    return {ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()};
+                    return {ER_SDKREAD_ERROR, SteadyClockMs()};
                 }
             }));
         }
@@ -310,10 +312,12 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(const std::vector<SdkGroup> &g
         try {
             collect(future.get());
         } catch (...) {
-            collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
+            collect({ER_SDKREAD_ERROR, SteadyClockMs()});
         }
     }
-    return first.code;
+    if (first.code == ER_OK) return ER_OK;
+    if (first.code == ER_SDK_TIMEOUT) return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
+    return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDKREAD_ERROR;
 }
 
 bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
