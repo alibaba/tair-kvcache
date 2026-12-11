@@ -557,8 +557,8 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
     cache_reclaimer_key_sampling_size_total_ = 100;
-    cache_reclaimer_key_sampling_size_per_task_ = 100;
-    cache_reclaimer_del_batch_size_ = 100;
+    cache_reclaimer_key_sampling_size_per_task_ = 1000;
+    cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
     cache_reclaimer_inflight_delete_timeout_ms_ = 60000;
@@ -567,7 +567,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_pending_delete_handler_limit_ = 1024;
     cache_reclaimer_pending_bytes_limit_ = 4ULL * 1024 * 1024 * 1024 * 1024;
     cache_reclaimer_group_lru_max_sampling_size_ = 65536;
-    cache_reclaimer_group_lru_min_sampling_ratio_ = 10;
+    cache_reclaimer_group_lru_min_sampling_ratio_ = 4;
     cache_reclaimer_group_lru_max_delete_requests_per_round_ = 128;
     cache_gc_enabled_ = true;
     cache_gc_scan_interval_ms_ = 100;

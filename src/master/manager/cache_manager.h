@@ -44,7 +44,7 @@ class CacheManagerMetricsRecorder;
 class EventReportBackend;
 struct MetricsLifecycle;
 class MigrationManager;
-constexpr unsigned int DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT = 2;
+constexpr unsigned int DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT = 64;
 constexpr unsigned int DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET = 1;
 constexpr unsigned int DEFAULT_META_QUERY_WORKER_COUNT = 4;
 constexpr std::size_t DEFAULT_META_QUERY_PARALLEL_THRESHOLD = 256;
@@ -103,8 +103,8 @@ public:
 
     bool Init(int32_t schedule_plan_executor_thread_count = DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT,
               uint64_t cache_reclaimer_key_sampling_size_total = 100,
-              uint64_t cache_reclaimer_key_sampling_size_per_task = 100,
-              uint64_t cache_reclaimer_del_batch_size = 100,
+              uint64_t cache_reclaimer_key_sampling_size_per_task = 1000,
+              uint64_t cache_reclaimer_del_batch_size = 1000,
               uint32_t cache_reclaimer_idle_interval_ms = 100,
               uint32_t cache_reclaimer_worker_size = 16,
               CacheReclaimerAsyncDeleteConfig cache_reclaimer_async_delete_config = {},

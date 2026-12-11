@@ -754,7 +754,8 @@ public:
         std::unique_ptr<CacheManager> cache_manager =
             std::make_unique<CacheManager>(metrics_registry, registry_manager_);
 
-        EXPECT_TRUE(cache_manager->Init());
+        // Two workers let the trim tests fill both the executor and its queue with eight pages.
+        EXPECT_TRUE(cache_manager->Init(/*schedule_plan_executor_thread_count=*/2));
 
         // load first because we need default group
         // in real usage, we load startup config after recover

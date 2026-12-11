@@ -153,14 +153,14 @@ EventReport Location 不进入通用逐出，Type 别名按现有 BaseType 口�
 `S_cfg` 和 `B_cfg` 仍是现有配置中的单 Instance 基准，不是 Group 总预算。删除理论总量沿用 `B_cfg*N`；采样先满足新模式的最小倍数，再乘以有效 Instance 数 `N`，并受独立的聚合采样上限约束：
 
 ```text
-R = group_lru_min_sampling_ratio  // 默认 10；仅影响 Group LRU
+R = group_lru_min_sampling_ratio  // 默认 4，仅影响 Group LRU
 S = max(S_cfg, checked_multiply(B_cfg, R))
 S_theory = checked_multiply(S, N)
 B_theory = checked_multiply(B_cfg, N)
 S_plan = min(S_theory, group_lru_max_sampling_size)
 ```
 
-`R` 是 Group LRU 专用的正整数参数，避免扩大共享采样基准时影响容量比例和固定策略。默认 `S_cfg=B_cfg=100`、两个有效 Instance 时，理论采样从 200 增加到 2000，删除上限仍为 200；已有更大的 `S_cfg` 继续生效。显式设 `R=1` 可作旧采样比例对照，不保证留出冷热筛选空间。默认 10 是可调整的起点，不代表吞吐最优或严格全局 LRU 保证。
+`R` 是 Group LRU 专用的正整数参数。默认 `S_cfg=100`、`B_cfg=1000`、`R=4` 时，每个有效 Instance 的理论采样量为 `max(100, 1000 × 4) = 4000`。两个有效 Instance 的 Group 理论采样量为 8000，删除上限为 2000。若显式设置更大的 `S_cfg`，计算时仍取两者中的较大值。显式设 `R=1` 可作低采样比例对照。
 
 `S_cfg`、`B_cfg` 任一为 0 时不生成计划，不能通过归一化意外开启逐出。乘法溢出时计划失败并记录原因。`group_lru_max_sampling_size` 是新增的独立 Group 总量限制，默认 65536；不是把现有单 Instance 的 `kSizeLimit` 当成 Group 上限。该限制只影响新模式，不能限制旧容量比例计划的 Group 总量。新增保护参数必须为正数；非法值在参数校验时拒绝，运行期若仍读到 0 则拒绝该计划并记录原因，不能当作无限制。
 

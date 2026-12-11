@@ -460,10 +460,10 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     ASSERT_TRUE(defaults.Parse("", {}));
     EXPECT_EQ(65536, defaults.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(128, defaults.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
-    EXPECT_EQ(10, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
-    // Group LRU's larger sample pool must not change the shared legacy defaults.
+    EXPECT_EQ(4, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
     EXPECT_EQ(100, defaults.GetCacheReclaimerKeySamplingSizeTotal());
-    EXPECT_EQ(100, defaults.GetCacheReclaimerDelBatchSize());
+    EXPECT_EQ(1000, defaults.GetCacheReclaimerKeySamplingSizePerTask());
+    EXPECT_EQ(1000, defaults.GetCacheReclaimerDelBatchSize());
     ServerConfig configured;
     ASSERT_TRUE(configured.Parse("",
                                  {{"kvcm.cache_reclaimer.group_lru_max_sampling_size", "131072"},
