@@ -49,6 +49,12 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    # Wrap the SDK's readlink call for the Linux eRDMA registration test.
+    linkopts = select({
+        "@platforms//os:linux": ["-Wl,--wrap=readlink"],
+        "//conditions:default": [],
+    }),
+    linkstatic = True,
     deps = [
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/sdk",
