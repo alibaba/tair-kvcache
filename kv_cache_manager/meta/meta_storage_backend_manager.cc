@@ -124,8 +124,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
             persistent_type = uri.GetParam("persistent_type");
             cache_type = uri.GetParam("cache_type");
         }
-        // default to redis / local
-        persistent_type = persistent_type.empty() ? META_REDIS_BACKEND_TYPE_STR : persistent_type;
+        persistent_type = persistent_type.empty() ? META_ASYNC_REDIS_BACKEND_TYPE_STR : persistent_type;
         cache_type = cache_type.empty() ? META_LOCAL_BACKEND_TYPE_STR : cache_type;
         if (config->GetMemoryPrimary() &&
             (persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR || cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
