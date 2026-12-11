@@ -364,28 +364,6 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
     ExpectBackendUnlocked();
 }
 
-TEST_F(LeaderReconcileTest, PartitionPromotionExceptionReleasesEpochAndBacksOff) {
-    std::vector<std::pair<uint64_t, bool>> reports;
-    elector->ConfigurePartitionElection([]() -> bool { throw std::runtime_error("recover failed"); },
-                                        [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
-    Acquire();
-    Reconcile();
-    ASSERT_EQ(2u, reports.size());
-    EXPECT_GT(reports.front().first, 0u);
-    EXPECT_FALSE(reports.front().second);
-    EXPECT_EQ(0u, reports.back().first);
-    EXPECT_FALSE(reports.back().second);
-    EXPECT_EQ(0u, elector->ReadyEpoch());
-    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
-    EXPECT_EQ(1, cleanups);
-    Acquire();
-    EXPECT_FALSE(elector->IsLeader());
-    uint64_t next = 0;
-    EXPECT_EQ(EC_OK,
-              backend->UpdateEpochLease("lock", "backup", CoordinationBackend::LeaseAction::Acquire, 60000, next));
-    EXPECT_GT(next, reports.front().first);
-}
-
 TEST_F(LeaderReconcileTest, CallbackExceptionsKeepExistingBehavior) {
     elector->SetBecomeLeaderHandler([] { throw std::runtime_error("recover failed"); });
     elector->SetNoLongerLeaderHandler([] { throw std::runtime_error("cleanup failed"); });

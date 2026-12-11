@@ -297,53 +297,6 @@ ErrorCode CoordinationFileBackend::Unlock(const std::string &lock_key, const std
     return ec;
 }
 
-ErrorCode CoordinationFileBackend::UpdateEpochLease(
-    const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
-    if (key.empty() || owner.empty() || (action != LeaseAction::Release && ttl_ms <= 0))
-        return EC_BADARGS;
-    const auto path = GetLockFilePath(key);
-    // Lock a stable inode. Rename the complete lease record, including its epoch, as one unit.
-    FileLockGuard guard(path + ".guard", action == LeaseAction::Acquire);
-    auto ec = guard.Lock();
-    if (ec != EC_OK)
-        return ec;
-    std::string content, holder;
-    int64_t expiration = 0;
-    uint64_t current = 0;
-    ec = ReadFile(path, content);
-    if (ec != EC_OK && ec != EC_NOENT)
-        return ec;
-    if (!content.empty() && !ParseLockContent(content, holder, expiration, &current))
-        return EC_ERROR;
-    const auto now =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count();
-    const bool live = !holder.empty() && now < expiration;
-    if (action == LeaseAction::Acquire) {
-        if (live) {
-            if (holder != owner || !current)
-                return EC_EXIST;
-            epoch = current;
-            return EC_OK;
-        }
-        if (current == std::numeric_limits<uint64_t>::max())
-            return EC_ERROR;
-        ++current;
-    } else {
-        if (!live)
-            return EC_NOENT;
-        if (holder != owner || !current || current != epoch)
-            return EC_MISMATCH;
-    }
-    // Release keeps the last epoch in an expired record. GetLockHolder reads the same file.
-    const bool release = action == LeaseAction::Release;
-    ec = WriteFileAtomic(
-        path, SerializeLockContent(release ? "" : owner, release ? 0 : now + ttl_ms, current), false, true);
-    if (ec == EC_OK)
-        epoch = current;
-    return ec;
-}
-
 ErrorCode CoordinationFileBackend::GetLockHolder(const std::string &lock_key,
                                                  std::string &out_current_value,
                                                  int64_t &out_expire_time_ms) {

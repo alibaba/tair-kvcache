@@ -26,7 +26,7 @@ public:
 
     void Init() override;
     void RegisterHandler() override;
-    void RegisterPartitionTargetHandler(std::function<ErrorCode(uint32_t, uint32_t)> assign);
+    using CoroHttpService::RegisterPostHandler;
 
     CachedJsonResponse AddStorage(coro_http::coro_http_connection *http_conn,
                                   proto::admin::AddStorageRequest *request,

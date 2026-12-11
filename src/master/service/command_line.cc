@@ -7,24 +7,21 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
+#include <thread>
 #include <unistd.h>
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
-#include "src/master/service/process_extension.h"
-#include "src/master/service/proxy_worker.h"
-#include "src/master/service/server.h"
+#include "src/master/common/logger.h"
 #include "src/master/service/server_config.h"
+#include "src/master/service/worker.h"
+
 namespace kv_cache_manager {
 
 // A termination signal may arrive on a business worker or a network thread.
 // Only notify here; the Run thread owns blocking shutdown and joins.
 static std::atomic<int> G_STOP_SIGNAL{0};
 static_assert(std::atomic<int>::is_always_lock_free);
-
-CommandLine::CommandLine() = default;
-CommandLine::CommandLine(std::unique_ptr<ProcessExtension> extension) : extension_(std::move(extension)) {}
-CommandLine::~CommandLine() = default;
 
 void CommandArgs::ParseCmdLine(int argc, char *const argv[]) {
     int opt;
@@ -97,25 +94,13 @@ void CommandArgs::PrintUsage(char *prog_name) {
             prog_name);
 }
 
-int CommandLine::Run(int argc, const char *argv[]) {
-    // TODO
-    // 1. parse args
-    // 2. set env
-    // 3. init Config
-    // 4. daemon
-    // 5. singal
-    // 6. init logger
-    // 7. make server by factory
-    // 8. pidfile
-    // 9. wait
-    // 10. clear resource
-
-    fprintf(stdout, "Start run command %p.\n", this);
-
+int CommandLine::RunWorker(int argc,
+                           const char *argv[],
+                           ServerConfig &config,
+                           const std::function<std::unique_ptr<Worker>(const CommandArgs &)> &create_worker) {
     CommandArgs args;
     args.ParseCmdLine(argc, const_cast<char **>(argv));
 
-    ServerConfig config;
     bool ret = config.Parse(args.GetConfigFile(), args.GetEnviron());
     if (!ret) {
         fprintf(stderr, "Parse config failed.\n");
@@ -134,68 +119,28 @@ int CommandLine::Run(int argc, const char *argv[]) {
     RegisterSignal();
 
     int result = -1;
-    const bool run_proxy = config.WorkerType() == "proxy";
+    std::unique_ptr<Worker> worker;
     try {
-        if (run_proxy) {
-            server_ = std::make_shared<ProxyWorker>();
+        worker = create_worker(args);
+        if (!worker->Init(config)) {
+            fprintf(stderr, "Worker init failed.\n");
+        } else if (!worker->Start()) {
+            fprintf(stderr, "Worker start failed.\n");
         } else {
-            if (!extension_) {
-                extension_ = CreateProcessExtension();
-            }
-            if (extension_ && extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
-                server_ = std::make_shared<Server>();
-            } else {
-                fprintf(stderr, "Process extension start failed.\n");
-            }
+            WaitForTerminationSignal();
+            KVCM_LOG_INFO("received signal %d, stopping worker", G_STOP_SIGNAL.load(std::memory_order_relaxed));
+            result = 0;
         }
-        if (server_) {
-            if (!server_->Init(config)) {
-                fprintf(stderr, "Server init failed.\n");
-            } else {
-                // Server::Init has built the metrics_registry; inject it into
-                // process-scoped extensions (metrics bridge) before Start.
-                // Proxy workers own no metrics registry: skip injection there.
-                if (!run_proxy && extension_) {
-                    if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
-                        extension_->OnServerReady(server->GetMetricsRegistry());
-                    }
-                }
-                if (!server_->Start()) {
-                    fprintf(stderr, "Server start failed.\n");
-                } else {
-                    WaitForTerminationSignal();
-                    KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
-                    result = 0;
-                }
-            }
-        }
+    } catch (const std::exception &error) {
+        KVCM_LOG_ERROR("worker startup or execution failed: %s", error.what());
     } catch (...) {
-        fprintf(stderr, "Process startup or service execution failed.\n");
+        KVCM_LOG_ERROR("worker startup or execution failed");
     }
-    // Main's Run thread owns shutdown; the extension outlives every Server
-    // dependency, including election callbacks and partially started services.
-    if (server_) {
-        server_->Stop();
-        server_->Wait();
-        // The Server is about to be destroyed: let extensions release registry
-        // references and stop writing before the registry goes away. A throwing
-        // hook must not skip the remaining teardown (server destruction,
-        // extension Stop, logger destruction).
-        if (!run_proxy && extension_) {
-            try {
-                extension_->OnServerShutdown();
-            } catch (const std::exception &e) {
-                KVCM_LOG_ERROR("extension OnServerShutdown failed: %s", e.what());
-            } catch (...) {
-                KVCM_LOG_ERROR("extension OnServerShutdown failed: unknown exception");
-            }
-        }
-        server_.reset();
+    if (worker) {
+        worker->Stop();
+        worker->Wait();
+        worker.reset();
     }
-    if (!run_proxy && extension_) {
-        extension_->Stop();
-    }
-    extension_.reset();
     LoggerBroker::DestroyLogger();
     return result;
 }

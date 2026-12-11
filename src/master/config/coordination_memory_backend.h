@@ -36,8 +36,6 @@ public:
 
 public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
-    ErrorCode UpdateEpochLease(
-        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
@@ -47,7 +45,7 @@ public:
     ErrorCode SetValue(const std::string &key, const std::string &value) override;
     ErrorCode GetValue(const std::string &key, std::string &out_value) override;
 
-private:
+protected:
     // 锁信息结构
     struct LockInfo {
         std::string value;                                 // 锁持有者标识
@@ -71,7 +69,7 @@ private:
         }
     };
 
-private:
+protected:
     // 清理过期的锁条目（调用前必须持有锁）
     void CleanupExpiredLocks();
 
@@ -83,8 +81,7 @@ private:
         return std::chrono::system_clock::time_point(std::chrono::milliseconds(ms_timestamp));
     }
 
-private:
-    std::unordered_map<std::string, uint64_t> epochs_;
+protected:
     std::mutex mutex_;
     std::unordered_map<std::string, LockInfo> locks_;
     std::unordered_map<std::string, std::string> kv_store_;

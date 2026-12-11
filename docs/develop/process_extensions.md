@@ -1,9 +1,11 @@
 # Process extensions
 
-The server keeps its existing `main → CommandLine::Run → Server` entry point.
-`ProcessExtension` supports optional process-scoped services through an interface
-and a configurable factory defined in this repository. The default factory returns a no-op;
-building and running the open-source server requires no other implementation.
+The master entry point calls `CommandLine::Run`, which passes a factory for
+`MasterWorker` to the shared `CommandLine::RunWorker` function.
+`RunWorker` parses arguments and configuration, sets up logging and signal handling,
+and drives the worker through initialization, startup and shutdown.
+`MasterWorker` owns the `Server` and its `ProcessExtension`. The default extension
+factory returns a no-op implementation.
 
 The interface is in `src/master/service/process_extension.h`. An extension
 implements `Start(context)` and `Stop() noexcept`. The context contains the
@@ -24,16 +26,16 @@ guaranteed to be paired: `OnServerShutdown()` runs whenever a Server object
 was created, including when `Server::Init` fails and `OnServerReady()` was
 never called, so implementations must tolerate a never-acquired registry
 there (release nothing / stop writing unconditionally).
-Proxy workers (`kvcm.service.worker_type=proxy`) bypass process extensions:
-`Start`, `OnServerReady`, `OnServerShutdown`, and `Stop` are all skipped.
-An extension supplied to the constructor is only destroyed during cleanup.
 
-Lifecycle order:
+A separate executable can call `CommandLine::RunWorker` with its own configuration
+and worker factory. The master entry point supplies the extension when it constructs
+`MasterWorker`. This keeps extension startup and metrics callbacks specific to the master.
+
+The master follows this lifecycle.
 
 1. Parse the normal arguments/configuration, daemonize if requested, initialize logging.
-2. Create and start the extension.
-3. Initialize the original Server; on success hand its metrics registry to the
-   extension via `OnServerReady`, then start and wait for the Server.
+2. Construct `MasterWorker` with the supplied extension or the one returned by `CreateProcessExtension()`, then start the extension.
+3. Create and initialize the Server. After initialization succeeds, pass its metrics registry to the extension via `OnServerReady` and start the Server. The runner then waits for a termination signal.
 4. Stop and join the Server, call `OnServerShutdown` so the extension releases
    registry references, then destroy the Server, including active election callbacks.
 5. Stop and destroy the extension, then destroy logging.

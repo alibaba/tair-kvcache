@@ -1,18 +1,5 @@
 package(default_visibility = ["//visibility:private"])
 
-cc_binary(
-    name = "coordination_redis_epoch_cluster_test",
-    testonly = True,
-    srcs = ["coordination_redis_epoch_cluster_test.cc"],
-    copts = ["-fno-access-control"],
-    visibility = ["//integration_test/redis_coordination:__pkg__"],
-    deps = [
-        "//src/master/common:redis_client_ext",
-        "//src/master/common:unittest",
-        "//src/master/config:coordination_backend",
-    ],
-)
-
 cc_test(
     name = "EffectiveQuotaTest",
     srcs = ["effective_quota_test.cc"],

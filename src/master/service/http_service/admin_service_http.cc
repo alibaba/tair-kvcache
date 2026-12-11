@@ -1,7 +1,6 @@
 #include "src/master/service/http_service/admin_service_http.h"
 
 #include <memory>
-#include <rapidjson/document.h>
 #include <string>
 #include <utility>
 
@@ -80,36 +79,6 @@ void AdminServiceHttp::Init() {
 
     // for logging control APIs
     MAKE_SERVICE_METRICS_COLLECTOR(UpdateLogger);
-}
-
-void AdminServiceHttp::RegisterPartitionTargetHandler(std::function<ErrorCode(uint32_t, uint32_t)> assign) {
-    RegisterPostHandler(
-        "/api/setPartitionTarget",
-        [assign = std::move(assign)](coro_http::coro_http_request &req,
-                                     coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
-            const auto body = req.get_body();
-            rapidjson::Document target;
-            target.Parse(body.data(), body.size());
-            res.add_header("Content-Type", "application/json");
-            if (target.HasParseError() || !target.IsObject() || target.MemberCount() != 2 ||
-                !target.HasMember("part_id") || !target["part_id"].IsUint() || !target.HasMember("part_count") ||
-                !target["part_count"].IsUint() || target["part_id"].GetUint() >= target["part_count"].GetUint()) {
-                res.set_status_and_content(coro_http::status_type::bad_request,
-                                           R"({"error":"invalid partition target"})");
-                co_return;
-            }
-            const auto ec = assign(target["part_id"].GetUint(), target["part_count"].GetUint());
-            if (ec == EC_OK) {
-                res.set_status_and_content(coro_http::status_type::ok, "{}");
-            } else if (ec == EC_MISMATCH) {
-                res.set_status_and_content(coro_http::status_type::conflict,
-                                           R"({"error":"partition target conflict"})");
-            } else {
-                res.set_status_and_content(coro_http::status_type::service_unavailable,
-                                           R"({"error":"assignment unavailable"})");
-            }
-            co_return;
-        });
 }
 
 void AdminServiceHttp::RegisterHandler() {

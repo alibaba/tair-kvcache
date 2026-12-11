@@ -113,7 +113,7 @@ public:
         Renew,
         Release
     };
-    // Partition election only. Acquire returns the durable epoch of this lease;
+    // For fenced elections. Acquire returns the durable epoch of this lease;
     // Renew and Release require both the same process incarnation and epoch.
     virtual ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
