@@ -58,15 +58,18 @@ bool OnlineOptimizerServer::Init(const std::string &config_file, const EnvironMa
 
     metrics_registry_ = std::make_shared<MetricsRegistry>();
     extension_reporter_ = CreateOptimizerExtension(config_.metrics_reporter_type(), config_.prometheus_prefix());
-    metrics_reporter_ =
-        std::make_shared<OptimizerMetricsReporter>(manager_, metrics_registry_, extension_reporter_);
+    metrics_reporter_ = std::make_shared<OptimizerMetricsReporter>(manager_, metrics_registry_, extension_reporter_);
 
     event_manager_ = std::make_shared<EventManager>();
     if (!event_manager_->Init()) {
         KVCM_LOG_ERROR("Failed to init optimizer event manager");
         return false;
     }
-    auto log_event_publisher = std::make_shared<LogEventPublisher>();
+    // Keep OnlineOptimizerServer on plaintext JSON: its OptimizerQueryHitEvent
+    // volume is small and operators commonly grep event_publisher.log directly on the pod.
+    LogEventPublisherConfig publisher_config;
+    publisher_config.set_format(LogEventPublisherConfig::kFormatJson);
+    auto log_event_publisher = std::make_shared<LogEventPublisher>(publisher_config);
     if (!log_event_publisher->Init("")) {
         KVCM_LOG_ERROR("Failed to init optimizer log event publisher; event log disabled");
     } else if (!event_manager_->RegisterPublisher("log_event_publisher", log_event_publisher)) {

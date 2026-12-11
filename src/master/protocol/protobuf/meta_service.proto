@@ -182,6 +182,7 @@ message CacheLocation {
     StorageType type = 1;
     int32 spec_size = 2;
     repeated LocationSpec location_specs = 3;
+    bytes cache_key_meta = 4; // Opaque caller metadata for this replica; empty means unknown.
 }
 
 message LocationSpecInfo {
@@ -337,6 +338,11 @@ enum QueryType {
 }
 
 message GetCacheLocationRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     QueryType query_type = 3;
@@ -367,6 +373,11 @@ message BackendLocationSelector {
 }
 
 message GetCacheLocationsByBackendRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     QueryType query_type = 3;              // 当前仅支持 QT_BATCH_GET
@@ -385,6 +396,11 @@ message GetCacheLocationsByBackendResponse {
 }
 
 message GetCacheLocationLenRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     QueryType query_type = 3;
@@ -404,6 +420,11 @@ message GetCacheLocationLenResponse {
 }
 
 message GetCacheMetaRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     repeated int64 block_keys = 3;
@@ -431,6 +452,11 @@ message StorageReplicaRequirement {
 
 // 在每次写入 cache 前, 需要调用这个接口获得CacheLocation信息
 message StartWriteCacheRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     repeated int64 block_keys = 3;
@@ -447,6 +473,9 @@ message StartWriteCacheRequest {
     // 按指定或排除类型统计 Location 数量，与非 0 的 min_replica_count 互斥。
     // 每次每个待写 key 至多分配一份；排除模式允许 Mark 在数量已达标时触发补写。
     StorageReplicaRequirement storage_replica_requirement = 8;
+    // Optional, one value per input block (including skipped writes), at most 256 bytes each.
+    // Metadata is returned on the selected location and does not participate in key matching.
+    repeated bytes cache_key_metas = 9;
 }
 
 message StartWriteCacheResponse {
@@ -470,6 +499,11 @@ message LocationSpecChecksumBatch {
 // 服务端会视为写入失败并将本次Request所有meta清除. 客户端调用完这个接口后,
 // 服务端还会对所有 blockKeys 进行检查
 message FinishWriteCacheRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     string write_session_id = 3;
@@ -486,6 +520,11 @@ message FinishWriteCacheRequest {
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况
 message RemoveCacheRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     repeated int64 block_keys = 3;
@@ -531,6 +570,21 @@ message TrimCacheRequest {
     int32 end_timestamp = 5;   // TS_TIMESTAMP : 淘汰掉某个时间戳(写入)前所有数据
 }
 
+// Replace opaque metadata on every currently live replica in this instance.
+// Empty keys and missing keys are idempotent no-ops. Empty metadata clears it;
+// values over 256 bytes are rejected. No payload or location state is changed.
+message UpdateCacheKeyMetaRequest {
+    // Use the same placement key as the corresponding cache read/write.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
+    string trace_id = 1;
+    string instance_id = 2;
+    repeated int64 block_keys = 3;
+    bytes cache_key_meta = 4;
+}
+
 service MetaService {
     // 客户端初始化注册信息接口, 由PD节点调用，也可以统一调用
     // instanceId由模型部署信息hash而来
@@ -548,6 +602,7 @@ service MetaService {
     rpc StartWriteCache(StartWriteCacheRequest) returns (StartWriteCacheResponse);
     // 不论写Cache成功与否，都调用这个
     rpc FinishWriteCache(FinishWriteCacheRequest) returns (CommonResponse);
+    rpc UpdateCacheKeyMeta(UpdateCacheKeyMetaRequest) returns (CommonResponse);
     // 删除指定key的cache，用于修复用户反馈的单query异常
     rpc RemoveCache(RemoveCacheRequest) returns (CommonResponse);
     // 删除全部cache或者meta，允许指定时间

@@ -245,7 +245,8 @@ TEST_F(DataStorageManagerTest, TestSimple) {
 
     // create exist delete
     DataStorageUri storage_uri1("file://storage1/data/key1?size=128");
-    // ASSERT_FALSE(data_storage_manager.Exist("storage1", {storage_uri1})[0]);
+    EXPECT_EQ((std::vector<bool>{true}), data_storage_manager.MightExist("storage1", {storage_uri1.ToUriString()}));
+    EXPECT_TRUE(data_storage_manager.MightExist("storage2", {storage_uri1.ToUriString()}).empty());
     RequestContext requesst_context("test");
     auto uris = data_storage_manager.Create(&requesst_context, "storage1", {"key1"}, 128, []() {});
     ASSERT_EQ(1, uris.size());

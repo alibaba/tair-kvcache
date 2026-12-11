@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "google/protobuf/message.h"
+#include "rapidjson/stringbuffer.h"
+#include "rapidjson/writer.h"
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
@@ -22,8 +24,6 @@
 #include "src/master/service/util/manager_message_proto_util.h"
 #include "src/master/service/util/proto_message_json_util.h"
 #include "src/master/service/util/service_call_guard.h"
-#include "rapidjson/stringbuffer.h"
-#include "rapidjson/writer.h"
 
 // TODO(rui): move into common.h
 #define API_CALL_GUARD_WITH_DEBUG(                                                                                     \
@@ -501,17 +501,18 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         request->sw_size(),
         location_spec_names);
     ErrorCode ec_info = get_cache_meta.first;
-    CacheLocationViewVecWrapper cache_location_view_vec_wrapper(std::move(get_cache_meta.second));
-    CacheLocationViewVec cache_locations_res = cache_location_view_vec_wrapper.cache_locations_view();
+    const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to get cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocation failed, ec: %d", request->trace_id().c_str(), ec_info);
     } else {
-        for (const auto &cache_location : cache_locations_res) {
-            auto *location_meta = response->add_locations();
-            ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, request->include_checksums());
+        response->mutable_locations()->Reserve(
+            static_cast<int>(response->locations_size() + cache_locations_res.size()));
+        for (const CacheLocationView &cache_location : cache_locations_res) {
+            ProtoConvert::CacheLocationViewToProto(
+                cache_location, response->add_locations(), request->include_checksums());
         }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
@@ -578,9 +579,13 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         status->set_message("Failed to get batch cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocationsByBackend failed, ec: %d", request->trace_id().c_str(), ec_info);
     } else {
-        for (const auto &wrapper : batch_result) {
-            auto *key_locs_proto = response->add_key_locations();
-            for (const auto &view : wrapper.cache_locations_view()) {
+        response->mutable_key_locations()->Reserve(
+            static_cast<int>(response->key_locations_size() + batch_result.size()));
+        for (const CacheLocationViewVecWrapper &wrapper : batch_result) {
+            proto::meta::CacheLocationVector *key_locs_proto = response->add_key_locations();
+            const CacheLocationViewVec &locations = wrapper.cache_locations_view();
+            key_locs_proto->mutable_locations()->Reserve(static_cast<int>(locations.size()));
+            for (const CacheLocationView &view : locations) {
                 ProtoConvert::CacheLocationViewToProto(
                     view, key_locs_proto->add_locations(), request->include_checksums());
             }
@@ -669,9 +674,8 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
                                      block_mask_req,
                                      request->detail_level());
     ErrorCode ec_info = get_cache_meta.first;
-    CacheMetaVecWrapper cache_meta_vec_wrapper(std::move(get_cache_meta.second));
-    CacheLocationViewVec cache_locations_res = cache_meta_vec_wrapper.cache_locations_view();
-    std::vector<std::string> metas_res = cache_meta_vec_wrapper.metas();
+    const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
+    const std::vector<std::string> &metas_res = get_cache_meta.second.metas();
 
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
@@ -679,11 +683,14 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
         status->set_message("Failed to get cache metadata : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheMeta failed", request->trace_id().c_str());
     } else {
-        for (const auto &cache_location : cache_locations_res) {
-            auto *location_meta = response->add_locations();
-            ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, request->include_checksums());
+        response->mutable_locations()->Reserve(
+            static_cast<int>(response->locations_size() + cache_locations_res.size()));
+        response->mutable_metas()->Reserve(static_cast<int>(response->metas_size() + metas_res.size()));
+        for (const CacheLocationView &cache_location : cache_locations_res) {
+            ProtoConvert::CacheLocationViewToProto(
+                cache_location, response->add_locations(), request->include_checksums());
         }
-        for (const auto &meta : metas_res) {
+        for (const std::string &meta : metas_res) {
             response->add_metas(meta);
         }
         status->set_code(proto::meta::OK);
@@ -749,7 +756,8 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         location_spec_group_names,
         request->write_timeout_seconds(),
         request->min_replica_count(),
-        storage_replica_requirement);
+        storage_replica_requirement,
+        {request->cache_key_metas().begin(), request->cache_key_metas().end()});
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();
@@ -836,6 +844,22 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                       request->trace_id().c_str(),
                       request->write_session_id().c_str());
     }
+    SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+}
+
+void MetaServiceImpl::UpdateCacheKeyMeta(RequestContext *request_context,
+                                         const proto::meta::UpdateCacheKeyMetaRequest *request,
+                                         proto::meta::CommonResponse *response) {
+    SPAN_TRACER(request_context);
+    API_CALL_GUARD("UpdateCacheKeyMeta", true);
+    auto *header = response->mutable_header();
+    auto *status = header->mutable_status();
+    const auto ec = cache_manager_->UpdateCacheKeyMeta(
+        request_context, request->instance_id(),
+        {request->block_keys().begin(), request->block_keys().end()}, request->cache_key_meta());
+    status->set_code(ec == EC_OK ? proto::meta::OK : ToMetaPbError(ec));
+    request_context->set_status_code(status->code());
+    status->set_message(ec == EC_OK ? "Cache key metadata updated" : "Failed to update cache key metadata");
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 
@@ -1062,8 +1086,9 @@ void MetaServiceImpl::GetHostCacheState(RequestContext *request_context,
         status->set_message("Failed to get host cache state: " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetHostCacheState failed, ec: %d", request->trace_id().c_str(), ec);
     } else {
-        for (const auto &match : host_matches) {
-            auto *host_match = response->add_hosts();
+        response->mutable_hosts()->Reserve(static_cast<int>(response->hosts_size() + host_matches.size()));
+        for (const CacheManager::HostCacheMatch &match : host_matches) {
+            proto::meta::HostCacheMatch *host_match = response->add_hosts();
             host_match->set_host_ip_port(match.host_ip_port);
             host_match->set_local(match.local);
             host_match->set_global(match.global);

@@ -157,6 +157,30 @@ tf_proto_library_cc(
 )
 
 tf_proto_library_cc(
+    name = "proxy_control_service",
+    srcs = ["proxy_control_service.proto"],
+    cc_grpc_version = True,
+    default_header = True,
+)
+
+cc_library(
+    name = "proxy_control_grpc",
+    visibility = ["//visibility:public"],
+    deps = [":proxy_control_service_cc_impl"],
+)
+
+generate_grpc_proto(
+    name = "proxy_control_service_py",
+    create_grpc_proto = ":create_grpc_proto",
+    proto = "proxy_control_service.proto",
+)
+
+py_library(
+    name = "proxy_control_service_py_proto",
+    srcs = [":proxy_control_service_py"],
+)
+
+tf_proto_library_cc(
     name = "optimizer_service",
     srcs = [
         "optimizer_service.proto",
@@ -174,5 +198,35 @@ generate_grpc_proto(
 py_library(
     name = "optimizer_service_py_proto",
     srcs = [":optimizer_service_py"],
+    visibility = ["//visibility:public"],
+)
+
+tf_proto_library_cc(
+    name = "event_record",
+    srcs = [
+        "event_record.proto",
+    ],
+    cc_grpc_version = False,
+    default_header = True,
+)
+
+cc_library(
+    name = "event_record_cc_proto",
+    hdrs = [
+        "event_record.pb.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [":event_record_cc_impl"],
+)
+
+generate_grpc_proto(
+    name = "event_record_py",
+    create_grpc_proto = ":create_grpc_proto",
+    proto = "event_record.proto",
+)
+
+py_library(
+    name = "event_record_py_proto",
+    srcs = [":event_record_py"],
     visibility = ["//visibility:public"],
 )

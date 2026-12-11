@@ -207,6 +207,18 @@ SYNC 使用 `copy_max_concurrency`（默认 1），ASYNC_REQUIRED 使用 `async_
 
 这些指标用于观察当前进程的整体迁移情况，不能代替单个任务状态或 SSD 实际写入量。定位具体 Block 时需结合日志、目标层位置查询和实际数据读取，示例见附录 B。
 
+### 5.4 Known Issue
+
+普通读写路径的存储存在性校验已按存储批量收口，但 **Mark 命中分支** 在大批量、高并发多核场景下仍存在随 key 数量线性增长（$O(N)$）的锁与元数据查表开销，后续需要统一收口：
+
+- **`StartWriteCache`（`FilterWriteCacheWithMinReplica` / `GenWriteLocation`）**：
+  - `FilterWriteCacheWithMinReplica` 在请求携带 `excluded_storage_types` 且命中 Mark 时，会遍历 `tiered_target_per_key` 逐 key 调用 `DataStorageManager::GetDataStorageBackend` 获取 `DataStorageManager::rw_lock_` 读锁（按类型区分 `HF3FS`/`VCNS_HF3FS` 的同类 $O(N)$ 锁问题另见 [StartWriteCache 按存储类型补写副本](start_write_storage_replica.md) 4.4 节）；
+  - `GenWriteLocation` 按 `tiered_targets` 对 key 分组时逐 key 调用 `GetDataStorageBackend`，未复用同函数内已维护的 `type_by_storage` 缓存。
+  - **收口方向**：在请求内按目标 storage 名称去重/缓存后端类型，将 `rw_lock_` 读锁获取收敛到 $O(\text{storage 数})$。
+- **`FinishWriteCache`（Mark 命中清标循环）**：
+  - 成功写入后对命中有效 Mark 的 key 逐个循环处理时，每次迭代都会重复调用 `GetMigrationMarkClearPolicy`（重复查询 `registry_manager_->GetInstanceGroup`），并逐 key 调用 `ClearTieredWriteMarkIfMatch`。
+  - **收口方向**：将 `GetMigrationMarkClearPolicy` 提到循环外单次查询，并评估对命中 Mark 的 key 提供批量条件清标接口。
+
 ## 6. 验证范围
 
 仓库中的 [MigrationManager 测试](../../kv_cache_manager/manager/test/migration_manager_test.cc)、[CacheManager 测试](../../kv_cache_manager/manager/test/cache_manager_test.cc)和 [Reclaimer 测试](../../kv_cache_manager/manager/test/cache_reclaimer_test.cc)覆盖以下行为：

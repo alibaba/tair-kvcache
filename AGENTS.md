@@ -15,6 +15,9 @@ flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
+    service --> proxy["ProxyWorker（Meta 转发 / Replica 注册）"]
+    proxy --> routing["routing（业务键选列 / 全列广播 / Leader 选择）"]
+    proxy -->|Meta gRPC| backend["分区内的 KVCM Worker"]
     service --> manager["manager（CacheManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/选主）"]
@@ -25,6 +28,7 @@ flowchart TD
     event --> protocol["protocol（proto/grpc）"]
     manager --> metrics["metrics"]
     service --> metrics
+    process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
     service --> config
     service --> data_storage
     manager --> protocol

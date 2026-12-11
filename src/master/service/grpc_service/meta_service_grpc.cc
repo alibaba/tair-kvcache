@@ -5,11 +5,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <google/protobuf/arena.h>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #ifdef __linux__
@@ -22,10 +24,30 @@
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 #include "src/master/service/meta_service_impl.h"
+#include "src/master/service/proxy/meta_forwarder.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
+
+namespace {
+template <typename Response,
+          bool UseArena = std::is_same_v<Response, proto::meta::GetCacheLocationResponse> ||
+                          std::is_same_v<Response, proto::meta::GetCacheLocationsByBackendResponse> ||
+                          std::is_same_v<Response, proto::meta::GetCacheMetaResponse>>
+struct CallResponse {
+    Response value;
+};
+
+template <typename Response>
+struct CallResponse<Response, true> {
+private:
+    google::protobuf::Arena arena_;
+
+public:
+    Response &value = *google::protobuf::Arena::CreateMessage<Response>(&arena_);
+};
+} // namespace
 
 // Next/AsyncNext also deserialize typed protobuf requests and drive network IO;
 // the last Call reference may release request/response storage on this thread.
@@ -184,7 +206,7 @@ private:
             CallLease lease;
             grpc::ServerContext context;
             Request request;
-            Response response;
+            CallResponse<Response> response;
             grpc::ServerAsyncResponseWriter<Response> writer;
             std::shared_ptr<RequestContext> request_context;
             std::atomic<bool> cancelled{false};
@@ -220,12 +242,12 @@ private:
 
         void Finish(const std::shared_ptr<Call> &call, const grpc::Status &status = grpc::Status::OK) noexcept {
             auto tag = std::make_unique<CallTag>(this, call, false);
-            call->writer.Finish(call->response, status, tag.get());
+            call->writer.Finish(call->response.value, status, tag.get());
             tag.release();
         }
 
         void Reject(const std::shared_ptr<Call> &call, ServiceRequestExecutor::SubmitResult reason) noexcept {
-            auto *header = call->response.mutable_header();
+            proto::meta::CommonResponseHeader *header = call->response.value.mutable_header();
             if (call->request_context) {
                 header->set_request_id(call->request_context->request_id());
             } else {
@@ -233,8 +255,9 @@ private:
                                        std::to_string(TimestampUtil::GetCurrentTimeUs()));
             }
             const bool full = reason == ServiceRequestExecutor::SubmitResult::kFull;
-            // Unexecuted requests can use the client's existing leader failover.
-            header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : proto::meta::SERVER_NOT_LEADER);
+            const auto stopping =
+                owner_->service_->forwarder_ ? proto::meta::SERVICE_NOT_READY : proto::meta::SERVER_NOT_LEADER;
+            header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : stopping);
             header->mutable_status()->set_message(full ? "service request queue is full" : "service is stopping");
             Finish(call);
         }
@@ -279,7 +302,7 @@ private:
             call->request_context = std::make_shared<RequestContext>(call->request.trace_id());
             call->request_context->set_client_ip(ExtractIpFromPeer(call->context.peer()));
             ServiceRequestExecutor::Request task;
-            task.run = [this, call](ServiceRequestExecutor::CompletionToken) {
+            task.run = [this, call](ServiceRequestExecutor::CompletionToken completion) {
                 // Expired queued calls have not started business work yet.
                 // Avoid spending worker capacity on a result the caller cannot receive.
                 if (const auto *reason = StopReason(*call)) {
@@ -289,10 +312,28 @@ private:
                 auto *context = call->request_context.get();
                 const grpc::Status *reason = nullptr;
                 try {
-                    const bool prepared = prepare_(context, &call->request, &call->response);
+                    Response &response = call->response.value;
+                    const auto &guard = owner_->service_->route_guard_;
+                    if (guard && !guard(call->context, MetaRoute(call->request))) {
+                        proto::meta::CommonResponseHeader *header = response.mutable_header();
+                        header->set_request_id(context->request_id());
+                        proto::meta::Status *status = header->mutable_status();
+                        status->set_code(proto::meta::SERVICE_NOT_READY);
+                        status->set_message("partition target does not match forwarded request");
+                        Finish(call);
+                        return;
+                    }
+                    if (const auto &forwarder = owner_->service_->forwarder_) {
+                        forwarder->Forward(call->request,
+                                           response,
+                                           call->context.deadline(),
+                                           [this, call, completion](grpc::Status status) { Finish(call, status); });
+                        return;
+                    }
+                    const bool prepared = prepare_(context, &call->request, &response);
                     reason = StopReason(*call);
                     if (prepared && !reason) {
-                        run_(context, &call->request, &call->response);
+                        run_(context, &call->request, &response);
                     }
                 } catch (...) {
                     FinishUnexpected(call, "worker");
@@ -343,6 +384,7 @@ private:
         ADD_METHOD(GetCacheLocationLen, GetCacheLocationLenRequest, GetCacheLocationLenResponse);
         ADD_METHOD(StartWriteCache, StartWriteCacheRequest, StartWriteCacheResponse);
         ADD_METHOD(FinishWriteCache, FinishWriteCacheRequest, CommonResponse);
+        ADD_METHOD(UpdateCacheKeyMeta, UpdateCacheKeyMetaRequest, CommonResponse);
         ADD_METHOD(RemoveCache, RemoveCacheRequest, CommonResponse);
         ADD_METHOD(TrimCache, TrimCacheRequest, CommonResponse);
         ADD_METHOD(GetClusterInfo, GetClusterInfoRequest, GetClusterInfoResponse);
@@ -379,7 +421,11 @@ MetaServiceGRpc::MetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_regist
 
 MetaServiceGRpc::~MetaServiceGRpc() = default;
 
-void MetaServiceGRpc::Init() { MetaServiceMetricsBase::InitMetrics(); }
+void MetaServiceGRpc::Init() {
+    if (!forwarder_) {
+        MetaServiceMetricsBase::InitMetrics();
+    }
+}
 
 bool MetaServiceGRpc::PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
     return async_calls_->PrepareCompletionQueue(builder, poller_count);
@@ -447,6 +493,13 @@ bool MetaServiceGRpc::PrepareFinishWriteCache(RequestContext *request_context,
                                               const proto::meta::FinishWriteCacheRequest *request,
                                               proto::meta::CommonResponse *response) {
     API_CONTEXT_GET_AND_INIT_COLLECTOR(FinishWriteCache, false);
+    request_context->InitMetricsCollector(std::move(metrics_collector));
+    return true;
+}
+bool MetaServiceGRpc::PrepareUpdateCacheKeyMeta(RequestContext *request_context,
+                                              const proto::meta::UpdateCacheKeyMetaRequest *request,
+                                              proto::meta::CommonResponse *response) {
+    API_CONTEXT_GET_AND_INIT_COLLECTOR(UpdateCacheKeyMeta, false);
     request_context->InitMetricsCollector(std::move(metrics_collector));
     return true;
 }

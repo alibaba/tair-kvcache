@@ -1,6 +1,22 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "binary_event_writer",
+    srcs = [
+        "binary_event_writer.cc",
+    ],
+    hdrs = [
+        "binary_event_writer.h",
+    ],
+    deps = [
+        "//src/master/common:logger",
+        "//src/master/protocol/protobuf:event_record_cc_proto",
+        "@com_google_protobuf//:protobuf",
+        "@zstd_lib//:zstd",
+    ],
+)
+
+cc_library(
     name = "event_publisher",
     srcs = [
         "event_manager.cc",
@@ -12,11 +28,13 @@ cc_library(
         "log_event_publisher.h",
     ],
     deps = [
+        ":base_event",
+        ":binary_event_writer",
+        ":event_publishers_config",
         "//src/master/common:logger",
         "//src/master/common:string_util",
-        ":base_event",
-        ":event_publishers_config",
         "//src/master/event/spec_events",
+        "//src/master/protocol/protobuf:event_record_cc_proto",
     ],
 )
 
@@ -28,6 +46,7 @@ cc_library(
     ],
     deps = [
         "//src/master/common:jsonizable",
+        "//src/master/protocol/protobuf:event_record_cc_proto",
     ],
 )
 

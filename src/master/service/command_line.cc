@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
 #include "src/master/service/process_extension.h"
+#include "src/master/service/proxy_worker.h"
 #include "src/master/service/server.h"
 #include "src/master/service/server_config.h"
 namespace kv_cache_manager {
@@ -132,22 +134,39 @@ int CommandLine::Run(int argc, const char *argv[]) {
     RegisterSignal();
 
     int result = -1;
+    const bool run_proxy = config.WorkerType() == "proxy";
     try {
-        if (!extension_) {
-            extension_ = CreateProcessExtension();
-        }
-        if (!extension_ || !extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
-            fprintf(stderr, "Process extension start failed.\n");
+        if (run_proxy) {
+            server_ = std::make_shared<ProxyWorker>();
         } else {
-            server_.reset(new Server);
+            if (!extension_) {
+                extension_ = CreateProcessExtension();
+            }
+            if (extension_ && extension_->Start({args.GetConfigFile(), args.GetEnviron()})) {
+                server_ = std::make_shared<Server>();
+            } else {
+                fprintf(stderr, "Process extension start failed.\n");
+            }
+        }
+        if (server_) {
             if (!server_->Init(config)) {
                 fprintf(stderr, "Server init failed.\n");
-            } else if (!server_->Start()) {
-                fprintf(stderr, "Server start failed.\n");
             } else {
-                WaitForTerminationSignal();
-                KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
-                result = 0;
+                // Server::Init has built the metrics_registry; inject it into
+                // process-scoped extensions (metrics bridge) before Start.
+                // Proxy workers own no metrics registry: skip injection there.
+                if (!run_proxy && extension_) {
+                    if (auto server = std::dynamic_pointer_cast<Server>(server_)) {
+                        extension_->OnServerReady(server->GetMetricsRegistry());
+                    }
+                }
+                if (!server_->Start()) {
+                    fprintf(stderr, "Server start failed.\n");
+                } else {
+                    WaitForTerminationSignal();
+                    KVCM_LOG_INFO("received signal %d, stopping server", G_STOP_SIGNAL.load(std::memory_order_relaxed));
+                    result = 0;
+                }
             }
         }
     } catch (...) {
@@ -158,12 +177,25 @@ int CommandLine::Run(int argc, const char *argv[]) {
     if (server_) {
         server_->Stop();
         server_->Wait();
+        // The Server is about to be destroyed: let extensions release registry
+        // references and stop writing before the registry goes away. A throwing
+        // hook must not skip the remaining teardown (server destruction,
+        // extension Stop, logger destruction).
+        if (!run_proxy && extension_) {
+            try {
+                extension_->OnServerShutdown();
+            } catch (const std::exception &e) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: %s", e.what());
+            } catch (...) {
+                KVCM_LOG_ERROR("extension OnServerShutdown failed: unknown exception");
+            }
+        }
         server_.reset();
     }
-    if (extension_) {
+    if (!run_proxy && extension_) {
         extension_->Stop();
-        extension_.reset();
     }
+    extension_.reset();
     LoggerBroker::DestroyLogger();
     return result;
 }

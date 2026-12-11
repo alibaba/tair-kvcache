@@ -34,11 +34,15 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
-进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；退出或启动失败时先停止、等待并销毁 Server，再关闭扩展，最后释放日志设施。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
 ### 服务端核心（自上而下的调用链）
+
+服务进程支持两种 Worker。默认的 KVCM Worker 装配 CacheManager 和选主，ProxyWorker 复用 Meta 的
+HTTP/gRPC 接入层，使用 `routing/` 按业务键选列、广播所有列、固定 role 0 或随机选择就绪列；每列只向 Leader 转发。
+部署示例、角色目标和扩展入口见[分区代理](partition_proxy.md)。
 
 | 模块 | 目录 | 职责 |
 |---|---|---|
@@ -75,6 +79,11 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 |---|---|---|---|
 | 元数据面 | `MetaClient` → `internal/stub:grpc_stub` | `protocol`、`config`、`service/util:manager_message_proto_util` | MetaService：`GetCacheLocation` / `StartWriteCache` / `FinishWriteCache` / `GetCacheMeta` / `RemoveCache` 等 |
 | 数据面（数据搬运） | `TransferClient` → `internal/sdk` | `data_storage`（URI/common_define）、`common` | 不经过 KVCM，直接读写存储后端 |
+
+`UpdateCacheKeyMeta` 沿 `MetaClient` / Python HTTP → `MetaServiceImpl` → `CacheManager` →
+`MetaIndexer` 更新已有副本的 opaque metadata。Indexer 在分片锁内读取完整 location map，
+复制替换当前 SERVING/WRITING 值；Copy 迁移也在目标准入的同一锁内继承源的当前标记，
+因此不会把 admission 时的旧快照写回。该接口不经过数据面，详细契约见 [MetaService API](../api/meta_service.md#update-cache-key-metadata)。
 
 **客户端侧提供多种等价的元数据面入口**，最终都落到服务端同一套 `*ServiceImpl`（`grpc_service`/`http_service` 只是传输适配层）：
 
@@ -139,6 +148,7 @@ flowchart TD
     main["main.cpp（入口）"]
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
+    process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
 
     subgraph access["接入层"]
         service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]

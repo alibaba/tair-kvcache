@@ -140,6 +140,7 @@ cc_test(
         "//src/master/metrics:metrics_registry",
         "//src/master/metrics:metrics_reporter",
         "//src/master/service:meta_service_impl",
+        "@com_google_protobuf//:protobuf",
         "@cpp_stub",
     ],
 )
@@ -342,6 +343,8 @@ cc_test(
         "-fcoroutines",
         "-fno-access-control",
     ],
+    # The registered HTTP handlers and cpp_stub must use the same ToJson entry.
+    linkstatic = True,
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
@@ -352,6 +355,21 @@ cc_test(
         "//src/master/service/http_service",
         "//src/master/service/util:proto_message_json_util",
         "//src/master/service/util:report_event_body_budget",
+        "@com_google_protobuf//:protobuf",
+        "@cpp_stub",
         "@yalantinglibs//:ylt",
+    ],
+)
+
+cc_test(
+    name = "MetaForwarderTest",
+    srcs = ["meta_forwarder_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/protocol/protobuf:service_cc_grpc",
+        "//src/master/routing",
+        "//src/master/service:grpc_wrapper",
+        "//src/master/service/proxy:meta_forwarder",
     ],
 )
