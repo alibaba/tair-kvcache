@@ -764,9 +764,12 @@ void ReplicaTopUpWorker::FinishTask(const TopUpTask &task, bool success, Failure
         const int64_t elapsed = static_cast<int64_t>(NowMs()) - task.enqueue_time_ms;
         m_duration_ms_ = static_cast<double>(elapsed > 0 ? elapsed : 0);
     }
-    // 终结即回报，无论成败：去重标记若不释放，该 block 在本 Leader 任内再也无法被补齐。
+    // 终结即回报，并把结局一并交给调用方：成功时补齐已产出健康副本，保留去重标记即可，
+    // 若此时释放，同一热点 block 会被反复重新标记、反复分配新副本（写放大）；失败时必须
+    // 释放标记，否则该 block 在本 Leader 任内再也无法重试补齐。释放与否由调用方按
+    // succeeded 决定，本 worker 只负责如实回报结局。
     if (terminal_callback_ && !task.dedup_key.empty()) {
-        terminal_callback_(task.dedup_key);
+        terminal_callback_(task.dedup_key, success);
     }
 }
 

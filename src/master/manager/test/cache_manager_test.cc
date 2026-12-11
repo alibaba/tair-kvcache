@@ -15822,7 +15822,8 @@ TEST_F(CacheManagerTopUpTest, DoCleanupClearsTopUpMarks) {
     EXPECT_EQ(0u, MarkedKeyCount());
 }
 
-// worker 回报任务终结后标记被释放，同一 block 之后可以重新入队。
+// 标记被释放后同一 block 可以重新入队（对应「失败终结释放标记」这条生产接线：
+// ReleaseTopUpMark 之后重读会再次补齐）。
 TEST_F(CacheManagerTopUpTest, TerminalCallbackReleasesMarkForRemarking) {
     EnableMarking();
     Stub stub;
@@ -15846,6 +15847,119 @@ TEST_F(CacheManagerTopUpTest, TerminalCallbackReleasesMarkForRemarking) {
     ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
     EXPECT_EQ(2u, worker_->QueueDepth());
     EXPECT_EQ(1u, MarkedKeyCount());
+}
+
+// 成功终结保留标记、失败终结释放标记——直接驱动 CacheManager::Init 接到 worker 上的生产
+// 回调。成功补齐已产出健康副本，重复读不应再次入队（否则每读一次就新分配一份副本，即写
+// 放大）；失败则释放标记，让后续读能重试。
+TEST_F(CacheManagerTopUpTest, TerminalCallbackRetainsMarkOnSuccessAndReleasesOnFailure) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{7};
+    WriteServingBlocks(keys, 1);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    ASSERT_EQ(1u, MarkedKeyCount());
+    const auto queued = PeekQueue();
+    ASSERT_EQ(1u, queued.size());
+    const std::string dedup_key = queued.front().dedup_key;
+    ASSERT_TRUE(static_cast<bool>(worker_->terminal_callback_));
+
+    // 清空队列，此后 QueueDepth 只反映「本次读是否新增入队」。
+    auto drain_queue = [this] {
+        std::lock_guard<std::mutex> lock(worker_->queue_mutex_);
+        worker_->queue_.clear();
+    };
+
+    // 成功终结：标记保留。再次读同一 block 被去重集合挡住，不再入队。
+    drain_queue();
+    worker_->terminal_callback_(dedup_key, /*succeeded=*/true);
+    EXPECT_EQ(1u, MarkedKeyCount());
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(0u, worker_->QueueDepth());
+    EXPECT_EQ(1u, MarkedKeyCount());
+
+    // 失败终结：标记释放。再次读同一 block 重新入队。
+    drain_queue();
+    worker_->terminal_callback_(dedup_key, /*succeeded=*/false);
+    EXPECT_EQ(0u, MarkedKeyCount());
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(1u, worker_->QueueDepth());
+    EXPECT_EQ(1u, MarkedKeyCount());
+}
+
+// 回归：QT_PREFIX_MATCH 带非零 block_mask.offset 时，out_locations 与「按 offset 过滤掉
+// 本地已算出下标后」的 key 列表同序，而不是与完整 keys 同序。旧代码把完整 query_keys 直接
+// 交给 MarkDrainingHits 并按位置取 key，于是把 keys[offset+i] 的字节归属到 keys[i] 名下，
+// worker 复制后 CAS 到 SERVING，后续读 keys[i] 就会读到 keys[offset+i] 的数据——静默串块。
+// 用 offset=2 钉住归属：补齐任务必须落在未被 mask 覆盖的 keys[offset+i] 上。
+TEST_F(CacheManagerTopUpTest, PrefixMatchAttributesTopUpTasksToUnmaskedKeys) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{101, 102, 103, 104};
+    WriteServingBlocks(keys, 4); // 四个 block 全部提升为 SERVING
+
+    auto clear_marks = [this] {
+        std::lock_guard<std::mutex> lock(cache_manager_->top_up_mark_mutex_);
+        cache_manager_->top_up_marked_keys_.clear();
+    };
+    auto drain_queue = [this] {
+        std::lock_guard<std::mutex> lock(worker_->queue_mutex_);
+        worker_->queue_.clear();
+    };
+
+    // ---- QT_PREFIX_MATCH，offset=2：keys[0]/keys[1] 视为本地已算出被 mask 覆盖，
+    // PrefixMatch 只查询 keys[2]=103、keys[3]=104，out_locations 与 {103,104} 同序。----
+    const BlockMask mask = BlockMaskOffset{2};
+    auto [pec, plocations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                              "test_instance",
+                                                              CacheManager::QueryType::QT_PREFIX_MATCH,
+                                                              keys,
+                                                              {},
+                                                              mask,
+                                                              0,
+                                                              {});
+    ASSERT_EQ(EC_OK, pec);
+    ASSERT_EQ(2u, plocations.cache_locations_view().size());
+
+    const auto prefix_queued = PeekQueue();
+    ASSERT_EQ(2u, prefix_queued.size());
+    std::unordered_set<int64_t> prefix_block_keys;
+    for (const auto &task : prefix_queued) {
+        prefix_block_keys.insert(task.block_key);
+        // 去重键内嵌 block key，一并核对其与归属一致。
+        EXPECT_NE(std::string::npos, task.dedup_key.find("/" + std::to_string(task.block_key) + "/"));
+    }
+    // 归属到未被 mask 覆盖的 keys[offset+i]={103,104}；旧代码会错成 keys[i]={101,102}。
+    EXPECT_EQ((std::unordered_set<int64_t>{103, 104}), prefix_block_keys);
+
+    // ---- 对照：同样的 keys、同样的 offset=2，QT_BATCH_GET 不看 block_mask，查询完整 keys，
+    // out_locations 与完整 keys 同序，因此四个 block 都应正确归属。两侧一起钉住，才能区分
+    // 「对齐规则随查询类型不同」这件事，也证明 batch-get 一侧不受该缺陷影响。----
+    clear_marks();
+    drain_queue();
+    auto [bec, blocations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                              "test_instance",
+                                                              CacheManager::QueryType::QT_BATCH_GET,
+                                                              keys,
+                                                              {},
+                                                              mask,
+                                                              0,
+                                                              {});
+    ASSERT_EQ(EC_OK, bec);
+    ASSERT_EQ(4u, blocations.cache_locations_view().size());
+    const auto batch_queued = PeekQueue();
+    ASSERT_EQ(4u, batch_queued.size());
+    std::unordered_set<int64_t> batch_block_keys;
+    for (const auto &task : batch_queued) {
+        batch_block_keys.insert(task.block_key);
+    }
+    EXPECT_EQ((std::unordered_set<int64_t>{101, 102, 103, 104}), batch_block_keys);
 }
 
 } // namespace kv_cache_manager

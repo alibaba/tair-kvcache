@@ -83,7 +83,10 @@ public:
         int64_t enqueue_time_ms = 0;
     };
 
-    using TerminalCallback = std::function<void(const std::string &dedup_key)>;
+    // succeeded 携带任务结局，由调用方决定去重标记的去留：成功时补齐已产出健康副本，
+    // 应保留标记，否则同一热点 block 会被反复重新标记、反复分配新副本（写放大）；失败时
+    // 应释放标记，让后续读能重试。本 worker 只负责如实回报结局。
+    using TerminalCallback = std::function<void(const std::string &dedup_key, bool succeeded)>;
 
     ReplicaTopUpWorker(Config config,
                        std::shared_ptr<MetaIndexerManager> meta_indexer_manager,

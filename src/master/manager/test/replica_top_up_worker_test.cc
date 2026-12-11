@@ -290,7 +290,7 @@ public:
 
     std::shared_ptr<ReplicaTopUpWorker> MakeWorkerWithConfig(const ReplicaTopUpWorker::Config &config) {
         worker_ = std::make_shared<ReplicaTopUpWorker>(config, meta_manager_, data_storage_manager_);
-        worker_->SetTerminalCallback([this](const std::string &dedup_key) {
+        worker_->SetTerminalCallback([this](const std::string &dedup_key, bool /*succeeded*/) {
             std::lock_guard<std::mutex> lock(terminal_mutex_);
             terminal_keys_.push_back(dedup_key);
         });
@@ -668,27 +668,36 @@ TEST_F(ReplicaTopUpWorkerTest, LifecycleIsIdempotentAndGatedByConfig) {
     worker_.reset();
 }
 
-// 终结回报是「同一 block 反复被读到只补齐一次」这一去重语义的另一半：
-// 任务终结后标记被释放，之后才可能再次入队。
-TEST_F(ReplicaTopUpWorkerTest, TerminalCallbackReleasesDedupKey) {
+// 终结回报携带成败，这是「同一 block 反复被读到只补齐一次」去重语义的另一半：回调按
+// succeeded 决定标记去留——成功保留（已产出健康副本，重复标记只会再分配一份，即写放大），
+// 失败释放（允许后续读重试）。此处复刻 CacheManager 的生产接线并核对回报的结局。
+TEST_F(ReplicaTopUpWorkerTest, TerminalCallbackReportsOutcomeAndReleasesOnlyOnFailure) {
     auto worker = MakeWorker();
     std::unordered_set<std::string> marked;
-    marked.insert("k1");
-    worker->SetTerminalCallback([&marked](const std::string &dedup_key) { marked.erase(dedup_key); });
+    worker->SetTerminalCallback([&marked](const std::string &dedup_key, bool succeeded) {
+        // 与 CacheManager::Init 的接线一致：仅失败时释放。
+        if (!succeeded) {
+            marked.erase(dedup_key);
+        }
+    });
 
-    auto task = MakeTask(131, {"TP0"});
-    task.dedup_key = "k1";
-    worker->ProcessBatch({task});
-    EXPECT_TRUE(marked.empty());
+    // 成功路径：回报 succeeded=true，标记被保留，重复读不会再入队。
+    marked.insert("k_ok");
+    auto ok = MakeTask(131, {"TP0"});
+    ok.dedup_key = "k_ok";
+    worker->ProcessBatch({ok});
+    EXPECT_EQ(1u, marked.count("k_ok"));
 
-    // 失败路径同样回报，否则该 block 在本 Leader 任内再也无法被补齐。
-    marked.insert("k2");
+    // 失败路径：回报 succeeded=false，标记被释放，之后才可能再次入队。
+    marked.insert("k_bad");
     backend_->copy_results_override = true;
     backend_->copy_results = {EC_IO_ERROR};
     auto failed = MakeTask(132, {"TP0"});
-    failed.dedup_key = "k2";
+    failed.dedup_key = "k_bad";
     worker->ProcessBatch({failed});
-    EXPECT_TRUE(marked.empty());
+    EXPECT_EQ(0u, marked.count("k_bad"));
+    // 成功项不受失败项影响，仍保留。
+    EXPECT_EQ(1u, marked.count("k_ok"));
 }
 
 // 同一批内 block_key 重复的项被拆到不同轮次：BatchAddLocation 以 block_key 为键，

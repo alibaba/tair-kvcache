@@ -473,12 +473,14 @@ private:
     // 全程不阻塞、不做网络调用、不写 Redis：只有一次加锁查表、一次 IsOnDrainingNode
     // 与一次可能的入队，因此可以放在 GetCacheLocation 的返回之前。
     // cache_locations 中允许出现 BatchGet 用来填充未命中的空对象，逐项跳过。
-    // query_keys 用于取回 block key：CacheLocation 本身不携带它，而去重键与
-    // BatchAddLocation 都需要。三种查询的 out_locations 都与 keys 同序对齐。
+    // aligned_keys 用于取回 block key：CacheLocation 本身不携带它，而去重键与
+    // BatchAddLocation 都需要。调用方必须传入与 cache_locations 同序对齐的 key 列表——
+    // QT_PREFIX_MATCH 下那是按 block_mask 过滤后的列表，不是原始 query_keys。
     void MarkDrainingHits(const std::string &instance_id,
-                          const KeyVector &query_keys,
+                          const KeyVector &aligned_keys,
                           const CacheLocationVector &cache_locations);
-    // worker 回报任务终结后释放去重标记，允许同一 block 之后重新被标记。
+    // worker 回报任务「失败」终结后释放去重标记，允许同一 block 之后重新被标记；成功时
+    // 保留标记（补齐已产出健康副本，重复标记只会再分配一份）。
     void ReleaseTopUpMark(const std::string &dedup_key);
 
     void ClearEventCleanupCallbacks();

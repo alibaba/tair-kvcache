@@ -730,11 +730,16 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     assert(migration_manager_ != nullptr);
 
     // 与 migration_manager_ 同理：worker 总是被构造，开关由 Config::enabled 表达，
-    // 不用指针空值承载特性开关。终结回报只擦除读路径的去重标记，不回入 CacheManager。
+    // 不用指针空值承载特性开关。终结回报按结局处理读路径的去重标记，不回入 CacheManager。
     replica_top_up_worker_ = std::make_shared<ReplicaTopUpWorker>(
         top_up_config, meta_indexer_manager_, registry_manager_->data_storage_manager(), metrics_registry_);
-    replica_top_up_worker_->SetTerminalCallback(
-        [this](const std::string &dedup_key) { this->ReleaseTopUpMark(dedup_key); });
+    // 仅在失败时释放去重标记：成功补齐已产出健康副本，保留标记可避免同一 block 被反复
+    // 重新标记、反复分配副本；失败则释放，让后续读能重试。
+    replica_top_up_worker_->SetTerminalCallback([this](const std::string &dedup_key, bool succeeded) {
+        if (!succeeded) {
+            this->ReleaseTopUpMark(dedup_key);
+        }
+    });
 
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
@@ -1383,7 +1388,26 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     // 必须在 FilterLocationSpecByName 之前标记：过滤会把 location 换成只含请求 spec 的
     // 副本，而补齐需要整个 location 的完整 spec 集合，否则目标副本会缺 spec，也会破坏
     // 选路策略「只看 location_specs().front().uri() 的 host」这一既有假设。
-    MarkDrainingHits(instance_id, query_keys, cache_locations);
+    //
+    // 下标对齐：PrefixMatch 会先丢掉 block_mask 覆盖的下标再查询（见
+    // MetaSearcher::PrefixMatch 内构造的局部 query_keys），out_locations 与过滤后的
+    // 列表同序，因此这里必须复现同一过滤；BatchGet 与 ReverseRollSlideWindowMatch
+    // 都不看 block_mask，且按完整 key 列表 padded 到 keys.size()，与 query_keys 同序。
+    // query_keys 在 keys 非空时即 keys、在 tokens 路径下即 gen_keys，两种情况都是真正
+    // 传进查询的那个列表，所以按同一规则过滤就能还原搜索侧的下标。取错 key 的后果是
+    // 把另一个 block 的字节挂到当前 block 名下并推进到 SERVING，即静默串块。
+    const KeyVector *aligned_keys = &query_keys;
+    KeyVector unmasked_keys;
+    if (query_type == QueryType::QT_PREFIX_MATCH) {
+        unmasked_keys.reserve(query_keys.size());
+        for (size_t i = 0; i < query_keys.size(); ++i) {
+            if (!IsIndexInMaskRange(block_mask, i)) {
+                unmasked_keys.push_back(query_keys[i]);
+            }
+        }
+        aligned_keys = &unmasked_keys;
+    }
+    MarkDrainingHits(instance_id, *aligned_keys, cache_locations);
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
     auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
@@ -1398,7 +1422,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
 }
 
 void CacheManager::MarkDrainingHits(const std::string &instance_id,
-                                    const KeyVector &query_keys,
+                                    const KeyVector &aligned_keys,
                                     const CacheLocationVector &cache_locations) {
     if (!replica_top_up_worker_ || !replica_top_up_worker_->enabled() || cache_locations.empty()) {
         return;
@@ -1417,12 +1441,13 @@ void CacheManager::MarkDrainingHits(const std::string &instance_id,
         if (!loc || loc->id().empty() || loc->status() != CLS_SERVING) {
             continue;
         }
-        // CacheLocation 不携带 block key，只能按位置从 query_keys 取回；三种查询的
-        // out_locations 都与 keys 同序对齐。无法归属的项跳过，宁漏勿错。
-        if (index >= query_keys.size()) {
+        // CacheLocation 不携带 block key，只能按位置从 aligned_keys 取回。调用方已保证
+        // aligned_keys 与 cache_locations 同序对齐（QT_PREFIX_MATCH 下传入的是按
+        // block_mask 过滤后的列表），因此这里的下标即真实归属。无法归属的项跳过，宁漏勿错。
+        if (index >= aligned_keys.size()) {
             continue;
         }
-        const int64_t block_key = query_keys[index];
+        const int64_t block_key = aligned_keys[index];
         // 这里的 loc 是 SelectAndMergeValidLocations 合成的聚合视图，id 形如
         // "<源 location id>_merged"，不是元数据里的真实实体。worker 只按 spec URI 搬字节，
         // 从不回写源 location，因此该 id 仅用作稳定的去重判别式与日志线索。
