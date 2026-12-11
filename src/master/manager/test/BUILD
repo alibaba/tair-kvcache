@@ -12,6 +12,7 @@ cc_test(
         "//src/master/common:unittest",
         "//src/master/manager:cache_reclaimer",
         "//src/master/manager:migration_manager",
+        "//src/master/manager:replica_top_up_worker",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "@cpp_stub",
@@ -30,6 +31,7 @@ cc_test(
         "//src/master/common:unittest",
         "//src/master/manager:cache_garbage_collector",
         "//src/master/manager:migration_manager",
+        "//src/master/manager:replica_top_up_worker",
         "@cpp_stub",
     ],
 )

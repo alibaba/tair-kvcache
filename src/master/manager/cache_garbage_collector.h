@@ -53,6 +53,7 @@ class MetaIndexer;
 class MetaIndexerManager;
 class MigrationManager;
 class RegistryManager;
+class ReplicaTopUpWorker;
 class RequestContext;
 struct MaintenanceScanBatch;
 
@@ -78,7 +79,8 @@ public:
                           std::shared_ptr<DataStorageManager> data_storage_manager,
                           std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor,
                           std::shared_ptr<MetricsRegistry> metrics_registry,
-                          std::shared_ptr<MigrationManager> migration_manager);
+                          std::shared_ptr<MigrationManager> migration_manager,
+                          std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker = nullptr);
     ~CacheGarbageCollector();
 
     CacheGarbageCollector(const CacheGarbageCollector &) = delete;
@@ -196,6 +198,8 @@ private:
     const std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor_;
     const std::shared_ptr<MetricsRegistry> metrics_registry_;
     const std::shared_ptr<MigrationManager> migration_manager_;
+    // 保护在途补齐目标不被孤儿清理误删（可为空：未启用补齐时）
+    const std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker_;
 
     mutable std::mutex lifecycle_mutex_;
     std::shared_ptr<LoopThread> worker_;

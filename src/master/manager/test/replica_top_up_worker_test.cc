@@ -96,6 +96,11 @@ public:
         ++copy_calls;
         copy_src = src_uris;
         copy_dst = dst_uris;
+        // on_copy 在 BatchAddLocation 之后、提升 CAS 之前触发，用于注入并发元数据更新
+        // 或断言在途登记此刻处于活跃状态。
+        if (on_copy) {
+            on_copy();
+        }
         if (copy_results_override) {
             return copy_results;
         }
@@ -109,6 +114,9 @@ public:
         deleted.insert(deleted.end(), storage_uris.begin(), storage_uris.end());
         if (cb) {
             cb();
+        }
+        if (delete_results_override) {
+            return delete_results;
         }
         return std::vector<ErrorCode>(storage_uris.size(), EC_OK);
     }
@@ -132,6 +140,9 @@ public:
     int fail_create_after_calls = -1;
     bool copy_results_override = false;
     std::vector<ErrorCode> copy_results;
+    std::function<void()> on_copy;
+    bool delete_results_override = false;
+    std::vector<ErrorCode> delete_results;
 
     std::atomic<int> create_calls{0};
     std::atomic<int> copy_calls{0};
@@ -711,4 +722,116 @@ TEST_F(ReplicaTopUpWorkerTest, DuplicateBlockKeysAreSplitIntoRounds) {
     // 三个任务、两个不同的 block_key -> 至少两轮。
     EXPECT_GE(add_location_stub::call_count, 2);
     EXPECT_EQ(3u, TerminalKeys().size());
+}
+
+// 在途目标登记按 (instance, block) 作用域：preparing（id 为空）保护该 block 下所有 CLS_WRITING，
+// 回填 id 后精确匹配，注销后不再保护。这是 reclaimer / GC consult 依赖的契约。
+TEST_F(ReplicaTopUpWorkerTest, HasActiveTopUpDestinationScopesByInstanceBlockAndId) {
+    auto worker = MakeWorker();
+    // preparing：id 尚未回填，保护该 block 下任意 location id。
+    worker->RegisterPreparingDestination(kInstance, 201);
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 201, "any_id"));
+    // 回填后精确匹配：只有登记的 id 受保护。
+    worker->BindDestinationLocation(kInstance, 201, "loc_bound");
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 201, "loc_bound"));
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 201, "loc_other"));
+    // 作用域隔离：不同 block / 不同 instance / 空 id 都不受保护。
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 202, "loc_bound"));
+    EXPECT_FALSE(worker->HasActiveTopUpDestination("other_instance", 201, "loc_bound"));
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 201, ""));
+    // 注销后不再保护。
+    worker->UnregisterDestination(kInstance, 201);
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 201, "loc_bound"));
+}
+
+// copy 进行期间目标已登记并绑定到精确 location id（reclaimer / GC 此刻 consult 会命中），
+// ProcessGroup 结束后登记表清空，登记项不泄漏。
+TEST_F(ReplicaTopUpWorkerTest, ReservationActiveDuringCopyAndReleasedAfter) {
+    auto worker = MakeWorker();
+    bool saw_active_reservation = false;
+    backend_->on_copy = [&] {
+        const auto ins_it = worker->active_destinations_.find(kInstance);
+        if (ins_it == worker->active_destinations_.end()) {
+            return;
+        }
+        const auto block_it = ins_it->second.find(241);
+        if (block_it != ins_it->second.end() && !block_it->second.empty() &&
+            worker->HasActiveTopUpDestination(kInstance, 241, block_it->second)) {
+            saw_active_reservation = true;
+        }
+    };
+    worker->ProcessBatch({MakeTask(241, {"TP0"})});
+    EXPECT_TRUE(saw_active_reservation) << "destination must be registered while the copy is in flight";
+    EXPECT_TRUE(worker->active_destinations_.empty()) << "registry must be cleared after the group completes";
+}
+
+// copy 失败路径（CAS->DELETING->释放）同样在组结束后注销登记，不因提前 return 泄漏登记项。
+TEST_F(ReplicaTopUpWorkerTest, ReservationReleasedAfterCopyFailure) {
+    auto worker = MakeWorker();
+    backend_->copy_results_override = true;
+    backend_->copy_results = {EC_IO_ERROR};
+    worker->ProcessBatch({MakeTask(242, {"TP0"})});
+    EXPECT_TRUE(worker->active_destinations_.empty());
+    EXPECT_TRUE(GetLocations(242).empty());
+}
+
+// CAS 提升失败路径（转 DELETING 回收）也在组结束后注销登记。
+TEST_F(ReplicaTopUpWorkerTest, ReservationReleasedAfterCasFailure) {
+    auto worker = MakeWorker();
+    cas_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(MetaSearcher, BatchCASLocationStatus), cas_stub::Stub);
+    worker->ProcessBatch({MakeTask(243, {"TP0"})});
+    EXPECT_TRUE(worker->active_destinations_.empty());
+}
+
+// 后端 Delete 失败时保留 CLS_DELETING 元数据，不移除：让按元数据扫描的 GC 能重新发现并重试。
+// 若此时删掉元数据，GA 将永久失去引用、任何清理路径都无法再发现它（永久泄漏）。
+TEST_F(ReplicaTopUpWorkerTest, BackendDeleteFailureRetainsDeletingMetadata) {
+    auto worker = MakeWorker();
+    backend_->copy_results_override = true;
+    backend_->copy_results = {EC_IO_ERROR};   // 触发 ReleaseDestination
+    backend_->delete_results_override = true;
+    backend_->delete_results = {EC_IO_ERROR}; // 后端删除失败
+    worker->ProcessBatch({MakeTask(251, {"TP0"})});
+
+    // CAS 已推进到 DELETING，但后端删除失败，元数据必须保留以便 GC 重试。
+    const auto locations = GetLocations(251);
+    ASSERT_EQ(1u, locations.size()) << "metadata must be retained when backend delete fails";
+    EXPECT_EQ(CLS_DELETING, locations.begin()->second->status());
+}
+
+// 后端 Delete 返回 EC_NOENT（目标已不存在）同样视为已释放：移除 CLS_DELETING 元数据。
+TEST_F(ReplicaTopUpWorkerTest, BackendDeleteNoentRemovesDeletingMetadata) {
+    auto worker = MakeWorker();
+    backend_->copy_results_override = true;
+    backend_->copy_results = {EC_IO_ERROR};
+    backend_->delete_results_override = true;
+    backend_->delete_results = {EC_NOENT};
+    worker->ProcessBatch({MakeTask(252, {"TP0"})});
+    EXPECT_TRUE(GetLocations(252).empty());
+}
+
+// 提升 CAS 只比较状态：copy 期间一次合法的纯元数据更新（UpdateCacheKeyMeta 会写入 CLS_WRITING
+// 目标）改变了目标的序列化值，提升仍应成功推进到 CLS_SERVING。若重新引入 expected_location_value，
+// 预拷贝快照会失配、提升与回滚 CAS 双双失败，目标被困在 CLS_WRITING —— 本用例即会失败。
+TEST_F(ReplicaTopUpWorkerTest, PromotionSucceedsAfterConcurrentMetadataOnlyUpdate) {
+    auto worker = MakeWorker();
+    bool metadata_mutated = false;
+    backend_->on_copy = [&] {
+        auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        if (!indexer) {
+            return;
+        }
+        RequestContext rc("metadata_only_update");
+        const auto result = indexer->UpdateCacheKeyMeta(&rc, {261}, "mutated_cache_key_meta");
+        metadata_mutated = result.ec == EC_OK;
+    };
+    worker->ProcessBatch({MakeTask(261, {"TP0"})});
+
+    EXPECT_TRUE(metadata_mutated) << "precondition: the metadata-only update must land during the copy";
+    const auto locations = GetLocations(261);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(CLS_SERVING, locations.begin()->second->status())
+        << "status-only CAS must promote despite the concurrent metadata-only update";
 }

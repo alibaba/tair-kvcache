@@ -747,7 +747,8 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                                                                        registry_manager_->data_storage_manager(),
                                                                        schedule_plan_executor_,
                                                                        metrics_registry_,
-                                                                       migration_manager_);
+                                                                       migration_manager_,
+                                                                       replica_top_up_worker_);
     if (cache_garbage_collector_->Validate() != EC_OK) {
         KVCM_LOG_ERROR("CacheManager init failed: invalid CacheGarbageCollector config");
         return false;
@@ -767,7 +768,8 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                                                         write_location_manager_,
                                                         std::move(cache_reclaimer_async_delete_config),
                                                         migration_manager_,
-                                                        group_lru_config);
+                                                        group_lru_config,
+                                                        replica_top_up_worker_);
     if (cache_reclaimer_->Start() != EC_OK) {
         KVCM_LOG_ERROR("CacheManager init failed");
         return false;

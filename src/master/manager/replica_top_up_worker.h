@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "src/master/common/error_code.h"
@@ -108,6 +109,13 @@ public:
     // 去重集合已满导致标记被丢弃时的计数入口，与队列满共用同一个 drop 指标。
     void RecordMarkDropped();
 
+    // Reclaimer / GC 孤儿判定使用：在途补齐目标已发布为 CLS_WRITING，但 copy 尚未结束，
+    // 运行期不能回收。与 MigrationManager::HasActiveCopyTargetLocation 同构，按
+    // (instance_id, block_key) 作用域查找，避免全表扫描与跨 block 的 id 碰撞误判。
+    bool HasActiveTopUpDestination(const std::string &instance_id,
+                                   int64_t block_key,
+                                   const std::string &location_id) const;
+
     bool enabled() const { return config_.enabled; }
     const Config &config() const { return config_; }
     size_t QueueDepth() const;
@@ -130,8 +138,6 @@ private:
         std::string dst_location_id;
         bool added = false;
         ErrorCode add_ec = EC_UNKNOWN;
-        // BatchAddLocation 之后回读的序列化值，作为 CAS 的 expected_location_value。
-        std::string expected_location_value;
         uint64_t bytes = 0;
     };
 
@@ -157,21 +163,28 @@ private:
                             const std::vector<PreparedTask> &prepared,
                             const std::vector<size_t> &failed_indices);
     // CAS 至 CLS_DELETING -> 释放 dst GA -> 删除元数据。与删除流水线同序，只是内联执行：
-    // worker 本身已是后台线程，再排一次队只会把回收推迟到迁移预算之后。
+    // worker 本身已是后台线程，再排一次队只会把回收推迟到迁移预算之后。仅当每个 URI 都已
+    // 释放或确认不存在时才删除元数据，否则保留 CLS_DELETING 让按元数据扫描的 GC 重试。
     void ReleaseDestination(RequestContext *request_context,
                             const std::string &trace_id,
                             const std::string &instance_id,
                             const std::string &storage_name,
                             int64_t block_key,
                             const std::string &dst_location_id,
-                            const std::string &expected_location_value,
                             const std::vector<DataStorageUri> &dst_uris);
-    void ReleaseUris(RequestContext *request_context,
-                     const std::string &trace_id,
-                     const std::string &storage_name,
-                     const std::vector<DataStorageUri> &uris);
+    // 返回每个 URI 的删除结局，供调用方判断是否可以移除元数据引用。
+    std::vector<ErrorCode> ReleaseUris(RequestContext *request_context,
+                                       const std::string &trace_id,
+                                       const std::string &storage_name,
+                                       const std::vector<DataStorageUri> &uris);
     void FinishTask(const TopUpTask &task, bool success, FailureStage stage);
     void UpdateQueueDepthLocked();
+
+    // ---- 在途补齐目标登记（保护 CLS_WRITING 目标不被 reclaimer / GC 误判为孤儿）----
+    // 各自加锁，调用方不得持有 destinations_mutex_。
+    void RegisterPreparingDestination(const std::string &instance_id, int64_t block_key);
+    void BindDestinationLocation(const std::string &instance_id, int64_t block_key, const std::string &location_id);
+    void UnregisterDestination(const std::string &instance_id, int64_t block_key);
 
     Config config_;
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
@@ -196,6 +209,12 @@ private:
     std::atomic<uint64_t> stat_window_expired_total_{0};
     std::atomic<uint64_t> stat_dropped_total_{0};
     std::atomic<uint64_t> stat_bytes_total_{0};
+
+    // 在途补齐目标登记表。键为 (instance_id, block_key)，值为目标 location_id；值为空表示
+    // 已登记但 BatchAddLocation 尚未回填 id（preparing），此时保护该 block 下所有 CLS_WRITING。
+    // 与 MigrationManager::active_tasks_by_instance_ 同构，供 reclaimer / GC 的孤儿判定查询。
+    mutable std::mutex destinations_mutex_;
+    std::unordered_map<std::string, std::unordered_map<int64_t, std::string>> active_destinations_;
 
     Counter m_marked_total_;
     Counter m_mark_dropped_total_;

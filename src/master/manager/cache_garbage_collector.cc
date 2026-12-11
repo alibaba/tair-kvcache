@@ -23,6 +23,7 @@
 #include "src/master/data_storage/event_report_backend.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/manager/replica_top_up_worker.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
@@ -180,14 +181,16 @@ CacheGarbageCollector::CacheGarbageCollector(Config config,
                                              std::shared_ptr<DataStorageManager> data_storage_manager,
                                              std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor,
                                              std::shared_ptr<MetricsRegistry> metrics_registry,
-                                             std::shared_ptr<MigrationManager> migration_manager)
+                                             std::shared_ptr<MigrationManager> migration_manager,
+                                             std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker)
     : config_(std::move(config))
     , registry_manager_(std::move(registry_manager))
     , meta_indexer_manager_(std::move(meta_indexer_manager))
     , data_storage_manager_(std::move(data_storage_manager))
     , schedule_plan_executor_(std::move(schedule_plan_executor))
     , metrics_registry_(std::move(metrics_registry))
-    , migration_manager_(std::move(migration_manager)) {}
+    , migration_manager_(std::move(migration_manager))
+    , replica_top_up_worker_(std::move(replica_top_up_worker)) {}
 
 CacheGarbageCollector::~CacheGarbageCollector() { Stop(); }
 
@@ -933,6 +936,10 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             if (IsOrphanWriting(location_id, *location, now_us)) {
                 if (migration_manager_ &&
                     migration_manager_->HasActiveCopyTargetLocation(instance_id, batch.keys[i], location_id)) {
+                    continue;
+                }
+                if (replica_top_up_worker_ &&
+                    replica_top_up_worker_->HasActiveTopUpDestination(instance_id, batch.keys[i], location_id)) {
                     continue;
                 }
                 candidates.emplace(candidate_key,
