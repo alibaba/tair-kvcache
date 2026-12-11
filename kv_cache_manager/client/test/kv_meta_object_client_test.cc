@@ -20,7 +20,7 @@
 namespace kv_cache_manager {
 namespace {
 
-static_assert(kKvMetaObjectClientApiVersion == 2);
+static_assert(kKvMetaObjectClientApiVersion == 3);
 
 TEST(KvMetaObjectClientVersionTest, SharedLibraryExportsHeaderCapabilityVersion) {
     EXPECT_EQ(GetKvMetaObjectClientApiVersion(), kKvMetaObjectClientApiVersion);
@@ -113,6 +113,12 @@ public:
         return {get_ec, get_result};
     }
 
+    std::pair<ClientErrorCode, KvMetaGetResult> GetWithDeadline(const std::string &trace_id,
+                                                                const std::vector<std::string> &keys,
+                                                                std::chrono::steady_clock::time_point) override {
+        return Get(trace_id, keys);
+    }
+
     std::pair<ClientErrorCode, KvMetaStartWriteResult> StartWrite(const std::string &trace_id,
                                                                   const std::vector<std::string> &keys,
                                                                   const std::vector<std::uint64_t> &value_sizes,
@@ -130,6 +136,9 @@ public:
                                 const std::string &write_session_id,
                                 const std::vector<bool> &success_keys) override {
         ++finish_calls;
+        if (finish_hook) {
+            finish_hook();
+        }
         ThrowIfRequested(finish_throw);
         finish_trace = trace_id;
         finished_session = write_session_id;
@@ -150,6 +159,7 @@ public:
     int update_calls{0};
     std::vector<std::string> updated_addresses;
     std::function<void()> update_hook;
+    std::function<void()> finish_hook;
     ClientErrorCode start_ec{ER_OK};
     ClientErrorCode finish_ec{ER_OK};
     ClientErrorCode remove_ec{ER_OK};
@@ -279,6 +289,61 @@ protected:
     FakeKvMetaTransferClient *transfer_{nullptr};
     std::unique_ptr<KvMetaObjectClientImpl> client_;
 };
+
+TEST_F(KvMetaObjectClientTest, MetadataReportsHitMissAndFailureWithoutPayloadIo) {
+    metadata_->get_result = {{true}, {{KvMetaStorageType::TAIR_MEMPOOL, 17, {}}}};
+    auto [hit_ec, hit] = client_->GetObjectMeta("first", 100, "meta-hit");
+    ASSERT_EQ(ER_OK, hit_ec);
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(17, hit->SizeBytes());
+    EXPECT_EQ("meta-hit", metadata_->get_trace);
+
+    metadata_->get_result = {{false}, {{}}};
+    auto [miss_ec, miss] = client_->GetObjectMeta("absent", 100, "meta-miss");
+    EXPECT_EQ(ER_OK, miss_ec);
+    EXPECT_FALSE(miss);
+
+    metadata_->get_ec = ER_SDK_TIMEOUT;
+    auto [error_ec, failed] = client_->GetObjectMeta("first", 100, "meta-timeout");
+    EXPECT_EQ(ER_SDK_TIMEOUT, error_ec);
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(ER_INVALID_PARAMS, client_->GetObjectMeta("first", 0, "").first);
+
+    client_->Close();
+    EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client_->GetObjectMeta("first", 100, "").first);
+}
+
+TEST_F(KvMetaObjectClientTest, LoadFromMetaOnlyTransfersTheValidatedLocation) {
+    const auto size = sizeof(first_);
+    const auto uri = PaceUri(1, size);
+    metadata_->get_result = {{true}, {MakeLocation(uri, size)}};
+    auto [ec, meta] = client_->GetObjectMeta("first", 100, "single-read");
+    ASSERT_EQ(ER_OK, ec);
+    ASSERT_TRUE(meta);
+    EXPECT_EQ("single-read", metadata_->get_trace);
+
+    EXPECT_EQ(ER_INVALID_LOCAL_BUFFERS, client_->LoadFromMeta(*meta, buffers_[1], "wrong-size").ec);
+    auto other = std::make_unique<KvMetaObjectClientImpl>(
+        std::make_unique<FakeKvMetaClient>(), std::make_unique<FakeKvMetaTransferClient>(), 1024, 30);
+    EXPECT_EQ(ER_INVALID_PARAMS, other->LoadFromMeta(*meta, buffers_[0], "wrong-client").ec);
+    EXPECT_EQ(0, transfer_->load_calls);
+
+    metadata_->get_ec = ER_CONNECT_FAIL;
+    const auto loaded = client_->LoadFromMeta(*meta, buffers_[0], "single-read");
+    EXPECT_EQ(ER_OK, loaded.ec);
+    EXPECT_FALSE(loaded.data_transfer_may_be_inflight);
+    EXPECT_EQ(1, metadata_->get_calls);
+    EXPECT_EQ(1, transfer_->load_calls);
+    EXPECT_EQ((UriStrVec{uri}), transfer_->loaded_uris);
+
+    transfer_->load_ec = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    const auto safe = client_->LoadFromMeta(*meta, buffers_[0], "safe-timeout");
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, safe.ec);
+    EXPECT_FALSE(safe.data_transfer_may_be_inflight);
+    transfer_->load_ec = ER_SDKREAD_ERROR;
+    EXPECT_TRUE(client_->LoadFromMeta(*meta, buffers_[0], "unknown-timeout").data_transfer_may_be_inflight);
+    EXPECT_EQ(1, metadata_->get_calls);
+}
 
 TEST_F(KvMetaObjectClientTest, MetadataAddressUpdateRetainsTheTransferClient) {
     EXPECT_EQ(ER_OK, client_->UpdateMetadataAddresses({"new-metadata:50051"}));
@@ -1026,7 +1091,76 @@ TEST(KvMetaObjectClientDependencyTest, ExplicitCloseWaitsForAnAdmittedOperation)
     EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.SaveObjects("after-close", keys, sizes, buffers));
 }
 
-TEST(KvMetaObjectClientDependencyTest, ConcurrentSavesAreSerializedBeforeStartingTheirWriteLeases) {
+TEST(KvMetaObjectClientDependencyTest, CompletedTransferUnlocksBeforeFinishAndCloseDrainsEveryOutcome) {
+    using namespace std::chrono_literals;
+    struct FinishCase {
+        ClientErrorCode result;
+        ThrowMode exception;
+        bool rewrite_uri;
+        ClientErrorCode expected;
+    };
+    for (const auto &test : {FinishCase{ER_OK, ThrowMode::NONE, false, ER_OK},
+                             FinishCase{ER_SERVICE_IO_ERROR, ThrowMode::NONE, false, ER_SERVICE_IO_ERROR},
+                             FinishCase{ER_OK, ThrowMode::STANDARD, false, ER_INVALID_GRPCSTATUS},
+                             FinishCase{ER_OK, ThrowMode::UNKNOWN, false, ER_INVALID_GRPCSTATUS},
+                             FinishCase{ER_OK, ThrowMode::NONE, true, ER_SDKWRITE_ERROR}}) {
+        SCOPED_TRACE(static_cast<int>(test.expected));
+        char payload = 0, destination = 0;
+        auto control = std::make_shared<BlockingStartControl>();
+        auto metadata = std::make_unique<FakeKvMetaClient>();
+        metadata->start_result.key_mask = {false};
+        metadata->start_result.write_session_id = "session";
+        metadata->start_result.locations = {MakeLocation(PaceUri(1, 1), 1)};
+        metadata->get_result.hit_mask = {true};
+        metadata->get_result.locations = {MakeLocation(PaceUri(2, 1), 1)};
+        metadata->finish_ec = test.result;
+        metadata->finish_throw = test.exception;
+        metadata->finish_hook = [control]() {
+            std::unique_lock<std::mutex> lock(control->mutex);
+            control->entered = true;
+            control->condition.notify_all();
+            control->condition.wait(lock, [&]() { return control->released; });
+        };
+        auto transfer = std::make_unique<FakeKvMetaTransferClient>();
+        transfer->actual_uris = {PaceUri(test.rewrite_uri ? 3 : 1, 1)};
+        KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 1024, 30);
+
+        auto save = std::async(std::launch::async, [&]() {
+            return client.SaveObjectsWithTransferState("save", {"write"}, {1}, {MakeBuffer(&payload, 1)});
+        });
+        bool finishing = false;
+        {
+            std::unique_lock<std::mutex> lock(control->mutex);
+            finishing = control->condition.wait_for(lock, 2s, [&]() { return control->entered; });
+        }
+        EXPECT_TRUE(finishing);
+        auto load = std::async(std::launch::async, [&]() {
+            return client.LoadObjects("read", {"read"}, {1}, {MakeBuffer(&destination, 1)});
+        });
+        EXPECT_EQ(std::future_status::ready, load.wait_for(1s));
+        std::promise<void> close_entered;
+        auto close = std::async(std::launch::async, [&]() {
+            close_entered.set_value();
+            client.Close();
+        });
+        close_entered.get_future().wait();
+        EXPECT_EQ(std::future_status::timeout, close.wait_for(20ms));
+        {
+            std::lock_guard<std::mutex> lock(control->mutex);
+            control->released = true;
+            control->condition.notify_all();
+        }
+        const auto result = save.get();
+        EXPECT_EQ(test.expected, result.ec);
+        EXPECT_FALSE(result.data_transfer_may_be_inflight);
+        EXPECT_EQ(ER_OK, load.get());
+        EXPECT_EQ(std::future_status::ready, close.wait_for(2s));
+        close.get();
+        EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.Remove("closed", {"write"}));
+    }
+}
+
+TEST(KvMetaObjectClientDependencyTest, ConcurrentSavesReachServerArbitrationIndependently) {
     using namespace std::chrono_literals;
     char payload = 0;
     auto control = std::make_shared<BlockingStartControl>();
@@ -1042,8 +1176,7 @@ TEST(KvMetaObjectClientDependencyTest, ConcurrentSavesAreSerializedBeforeStartin
     bool first_entered = false;
     {
         std::unique_lock<std::mutex> lock(control->mutex);
-        first_entered = control->condition.wait_for(lock, 2s, [&]() { return control->entered_count == 1; });
-        EXPECT_FALSE(control->condition.wait_for(lock, 50ms, [&]() { return control->entered_count == 2; }));
+        first_entered = control->condition.wait_for(lock, 2s, [&]() { return control->entered_count == 2; });
         control->released = true;
         control->condition.notify_all();
     }
@@ -1054,7 +1187,7 @@ TEST(KvMetaObjectClientDependencyTest, ConcurrentSavesAreSerializedBeforeStartin
     EXPECT_EQ(2, control->entered_count);
 }
 
-TEST(KvMetaObjectClientDependencyTest, AQueuedSaveDoesNotStartItsLeaseBehindAnActiveLoad) {
+TEST(KvMetaObjectClientDependencyTest, AnActiveLoadDoesNotBlockAnIndependentStartWrite) {
     using namespace std::chrono_literals;
     char payload = 0;
     auto control = std::make_shared<BlockingStartControl>();
@@ -1086,7 +1219,7 @@ TEST(KvMetaObjectClientDependencyTest, AQueuedSaveDoesNotStartItsLeaseBehindAnAc
     }
     ASSERT_TRUE(entered);
     auto save = std::async(std::launch::async, [&]() { return client.SaveObjects("save", keys, sizes, buffers); });
-    EXPECT_EQ(std::future_status::timeout, save.wait_for(50ms));
+    EXPECT_EQ(std::future_status::ready, save.wait_for(2s));
     {
         std::lock_guard<std::mutex> lock(control->mutex);
         control->released = true;

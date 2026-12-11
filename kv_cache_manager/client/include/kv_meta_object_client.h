@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +15,7 @@ namespace kv_cache_manager {
 // Increment when the Python-visible object API changes incompatibly.  The
 // packaged Python wrapper checks this value before constructing native state so
 // a stale extension cannot silently reinterpret exact-size object requests.
-inline constexpr std::uint32_t kKvMetaObjectClientApiVersion = 2;
+inline constexpr std::uint32_t kKvMetaObjectClientApiVersion = 3;
 
 // Returns the capability version compiled into kv_cache_manager_client.so.
 // Consumers should compare this with kKvMetaObjectClientApiVersion before
@@ -29,6 +30,22 @@ std::uint32_t GetKvMetaObjectTransferStateVersion() noexcept;
 // Separate capability symbol prevents a new binding from calling an older
 // shared library's object-client vtable when address updates are unavailable.
 std::uint32_t GetKvMetaObjectAddressUpdateVersion() noexcept;
+std::uint32_t GetKvMetaObjectMetadataVersion() noexcept;
+
+class ObjectMeta {
+public:
+    [[nodiscard]] std::uint64_t SizeBytes() const noexcept { return location_.value_size; }
+    [[nodiscard]] const KvMetaObjectUserData &UserData() const noexcept { return location_.user_data; }
+
+private:
+    friend class KvMetaObjectClientImpl;
+    struct Owner {};
+    ObjectMeta(std::weak_ptr<const Owner> owner, KvMetaValueLocation location)
+        : owner_(std::move(owner)), location_(std::move(location)) {}
+
+    std::weak_ptr<const Owner> owner_;
+    KvMetaValueLocation location_;
+};
 
 struct KvMetaObjectResult {
     ClientErrorCode ec;
@@ -123,6 +140,30 @@ public:
     // Changes only metadata channels, retaining transfer workers and memory
     // registrations. Close rejects new updates and drains admitted ones.
     virtual ClientErrorCode UpdateMetadataAddresses(const std::vector<std::string> &) { return ER_SERVICE_UNSUPPORTED; }
+
+    // Metadata only. ER_OK with no ObjectMeta means miss. The returned size
+    // does not pin the object's location for a subsequent read.
+    virtual std::pair<ClientErrorCode, std::optional<ObjectMeta>>
+    GetObjectMeta(const std::string &, std::uint32_t, const std::string & = "") {
+        return {ER_SERVICE_UNSUPPORTED, std::nullopt};
+    }
+
+    // Reuse a location from this client for the current read. A stale location
+    // can fail; callers must still validate their object payload as usual.
+    virtual KvMetaObjectResult LoadFromMeta(const ObjectMeta &, const BlockBuffer &, const std::string & = "") {
+        return {ER_SERVICE_UNSUPPORTED, false};
+    }
+
+    virtual KvMetaObjectResult SaveObjectsWithUserData(const std::string &trace_id,
+                                                        const std::vector<std::string> &keys,
+                                                        const std::vector<std::uint64_t> &sizes,
+                                                        const BlockBuffers &buffers,
+                                                        const std::vector<KvMetaObjectUserData> &user_data) {
+        if (!user_data.empty()) {
+            return {ER_SERVICE_UNSUPPORTED, false};
+        }
+        return SaveObjectsWithTransferState(trace_id, keys, sizes, buffers);
+    }
 
 protected:
     KvMetaObjectClient() = default;

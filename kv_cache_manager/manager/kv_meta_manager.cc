@@ -1,6 +1,7 @@
 #include "kv_cache_manager/manager/kv_meta_manager.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -131,6 +132,7 @@ bool ToValueLocation(const CacheLocation &location, KvMetaManager::ValueLocation
     out = {};
     out.type = location.type();
     out.value_size = size;
+    out.user_data = location.object_user_data();
     out.specs.reserve(location.location_specs().size());
     for (const auto &spec : location.location_specs()) {
         out.specs.emplace_back(spec.name(), spec.uri());
@@ -200,6 +202,7 @@ struct KvMetaManager::SessionItem {
     std::string location_id;
     CacheLocationConstPtr location;
     std::uint64_t value_size = 0;
+    std::shared_ptr<const KvMetaObjectUserData> user_data{};
 };
 
 struct KvMetaManager::ExactLocation {
@@ -747,6 +750,7 @@ private:
             return;
         }
         const std::uint64_t target = static_cast<std::uint64_t>(static_cast<long double>(capacity) * threshold);
+        owner_->ObserveReclaimGauge(group->name(), "capacity_bytes", capacity);
         owner_->ObserveReclaimGauge(group->name(), "usage_bytes", group_usage);
         owner_->ObserveReclaimGauge(group->name(), "target_bytes", target);
         std::uint64_t pending_bytes = 0, pending_credit_bytes = 0;
@@ -817,23 +821,29 @@ private:
         // Ordinary Cache also excludes pending locations before selecting
         // victims. Pending keys must not consume either metadata-read work or
         // the sampling window while their reader grace is outstanding.
-        std::map<std::string, KeyVector> pending_keys;
-        candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
-            [this, &pending_keys](const Candidate &candidate) {
-                if (!IsPendingKey(candidate)) {
-                    return false;
-                }
-                pending_keys[candidate.instance_id].push_back(candidate.key);
-                return true;
-            }), candidates.end());
-        for (const auto &[instance_id, keys] : pending_keys) {
-            if (auto indexer = owner_->cache_manager_->meta_indexer_manager()->GetMetaIndexer(instance_id)) {
-                // Yield rejected keys just like ordinary Cache. Otherwise an
-                // oldest-shard sample can repeatedly return only pending keys.
-                owner_->AddReclaimCounter(group->name(), "maintenance_touch_keys_total",
-                                         indexer->TouchKeysForMaintenance(keys));
-            }
-        }
+        enum Rejection {
+            kPending,
+            kMetadataUnavailable,
+            kNoServingLocation,
+            kInvalidLocation,
+            kUncertainCommit,
+            kCount
+        };
+        constexpr std::array<const char *, kCount> reasons{
+            "pending", "metadata_unavailable", "no_serving_location", "invalid_location", "uncertain_commit"};
+        std::array<std::uint64_t, kCount> rejection_counts{};
+        std::map<std::string, KeyVector> rejected_keys;
+        candidates.erase(std::remove_if(candidates.begin(),
+                                        candidates.end(),
+                                        [this, &rejected_keys, &rejection_counts](const Candidate &candidate) {
+                                            if (!IsPendingKey(candidate)) {
+                                                return false;
+                                            }
+                                            rejected_keys[candidate.instance_id].push_back(candidate.key);
+                                            ++rejection_counts[kPending];
+                                            return true;
+                                        }),
+                         candidates.end());
         std::sort(candidates.begin(), candidates.end(), [](const Candidate &lhs, const Candidate &rhs) {
             if (lhs.last_access_time_us != rhs.last_access_time_us) {
                 return lhs.last_access_time_us < rhs.last_access_time_us;
@@ -892,8 +902,13 @@ private:
                 auto &maps = locations_by_instance[candidate.instance_id];
                 const auto found = maps.find(candidate.key);
                 if (found == maps.end()) {
+                    rejected_keys[candidate.instance_id].push_back(candidate.key);
+                    ++rejection_counts[kMetadataUnavailable];
                     continue;
                 }
+                const auto selected_before = selected_count;
+                // Prefer the reason from the furthest check reached by any location.
+                Rejection reason = kNoServingLocation;
                 for (const auto &[location_id, location] : found->second) {
                     if (!location || location->status() != CLS_SERVING ||
                         location_id.compare(0, kKvMetaLocationIdPrefix.size(), kKvMetaLocationIdPrefix) != 0 ||
@@ -902,12 +917,14 @@ private:
                     }
                     std::uint64_t size = 0;
                     if (owner_->ValidateLocation(&context, candidate.key, location_id, *location, size) != EC_OK) {
+                        reason = std::max(reason, kInvalidLocation);
                         continue;
                     }
                     KvMetaManager::SessionItem item{candidate.key, location_id, location, size};
                     // Do not compete with an in-progress/uncertain commit's
                     // accounting and cleanup ownership.
                     if (owner_->HasUncertainUsage(candidate.instance_id, item)) {
+                        reason = kUncertainCommit;
                         owner_->ObserveReclaimStage(group->name(), "uncertain_commit", "skipped");
                         continue;
                     }
@@ -918,11 +935,26 @@ private:
                         break;
                     }
                 }
+                if (selected_count == selected_before) {
+                    rejected_keys[candidate.instance_id].push_back(candidate.key);
+                    ++rejection_counts[reason];
+                }
             }
             offset = end;
             read_batch_size = std::min(batching_size, read_batch_size * 2);
         }
 
+        // Yield unusable cold keys like ordinary Cache Group LRU. A fixed
+        // oldest-key sample otherwise keeps returning the same stale entries.
+        for (const auto &[instance_id, keys] : rejected_keys) {
+            if (auto indexer = owner_->cache_manager_->meta_indexer_manager()->GetMetaIndexer(instance_id)) {
+                owner_->AddReclaimCounter(
+                    group->name(), "maintenance_touch_keys_total", indexer->TouchKeysForMaintenance(keys));
+            }
+        }
+        for (std::size_t i = 0; i < reasons.size(); ++i) {
+            owner_->AddReclaimCounter(group->name(), "rejected_keys_total", rejection_counts[i], reasons[i]);
+        }
         owner_->ObserveReclaimGauge(group->name(), "selected_count", selected_count);
         std::uint64_t submitted_bytes = 0;
         std::size_t submitted_count = 0;
@@ -985,6 +1017,7 @@ private:
                 owner_->ObserveReclaimStage(group->name(), "delete_submit", "success");
             }
         }
+        owner_->AddReclaimCounter(group->name(), "no_progress_rounds_total", submitted_count == 0);
         owner_->AddReclaimCounter(group->name(), "submitted_objects_total", submitted_count);
         owner_->AddReclaimCounter(group->name(), "submitted_bytes_total", submitted_bytes);
         owner_->ObserveReclaimGauge(group->name(), "round_time_us", TimestampUtil::GetCurrentTimeUs() - round_us);
@@ -1559,10 +1592,15 @@ void KvMetaManager::ObserveReclaimStage(const std::string &group,
 
 void KvMetaManager::AddReclaimCounter(const std::string &group,
                                       const std::string &name,
-                                      std::uint64_t value) const noexcept {
+                                      std::uint64_t value,
+                                      const char *reason) const noexcept {
     try {
         if (const auto metrics = cache_manager_->metrics_registry()) {
-            metrics->GetCounter("kv_meta.reclaim." + name, {{"instance_group", group}}) += value;
+            MetricsTags tags{{"instance_group", group}};
+            if (reason) {
+                tags.emplace("reason", reason);
+            }
+            metrics->GetCounter("kv_meta.reclaim." + name, tags) += value;
         }
     } catch (...) { KVCM_LOG_ERROR("KVMeta reclaim counter reporting failed"); }
 }
@@ -1742,7 +1780,8 @@ KvMetaManager::StartWrite(RequestContext *request_context,
                           const std::string &instance_id,
                           const std::vector<std::string> &keys,
                           const std::vector<std::uint64_t> &value_sizes,
-                          std::int64_t write_timeout_seconds) {
+                          std::int64_t write_timeout_seconds,
+                          const std::vector<KvMetaObjectUserData> &user_data) {
     StartWriteResult response;
     if (const ErrorCode ec = CheckReady(request_context); ec != EC_OK) {
         return {ec, {}};
@@ -1751,7 +1790,9 @@ KvMetaManager::StartWrite(RequestContext *request_context,
         return {ec, {}};
     }
     if (value_sizes.size() != keys.size() || write_timeout_seconds <= 0 ||
-        write_timeout_seconds > limits_.max_write_timeout_seconds) {
+        write_timeout_seconds > limits_.max_write_timeout_seconds ||
+        (!user_data.empty() && user_data.size() != keys.size()) ||
+        std::any_of(user_data.begin(), user_data.end(), [](const auto &value) { return !value.bounded(); })) {
         return {EC_BADARGS, {}};
     }
     std::uint64_t batch_bytes = 0;
@@ -1966,6 +2007,10 @@ KvMetaManager::StartWrite(RequestContext *request_context,
             location->set_id(existing[request_index].location_id);
             unpublished[request_index] = {
                 existing[request_index].internal_key, existing[request_index].location_id, location, size};
+            if (!user_data.empty() && !user_data[request_index].empty()) {
+                unpublished[request_index].user_data =
+                    std::make_shared<const KvMetaObjectUserData>(user_data[request_index]);
+            }
             std::uint64_t actual_size = 0;
             if (ValidateLocation(request_context,
                                  existing[request_index].internal_key,
@@ -2158,6 +2203,7 @@ ErrorCode KvMetaManager::FinishWrite(RequestContext *request_context,
             auto serving = std::make_shared<CacheLocation>(*locations[0]);
             serving->set_status(CLS_SERVING);
             const auto item_index = layer[key_index];
+            serving->set_object_user_data(session.items[item_index].user_data);
             // Charge before publication; GC must never see a SERVING value
             // whose bytes have not been added. Keep cleanup ownership until
             // the metadata acknowledgement is known.

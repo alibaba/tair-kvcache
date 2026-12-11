@@ -22,7 +22,8 @@ KV_META_MAX_OBJECT_BYTES = 1024 * 1024 * 1024
 KV_META_MAX_BATCH_BYTES = 4 * 1024 * 1024 * 1024
 KV_META_MAX_CALL_TIMEOUT_MS = 600_000
 KV_META_MAX_WRITE_TIMEOUT_SECONDS = 1800
-KV_META_OBJECT_API_VERSION = 2
+KV_META_OBJECT_API_VERSION = 3
+KV_META_MAX_OBJECT_USERDATA2_BYTES = 256
 
 _MAX_UINT64 = (1 << 64) - 1
 _MAX_INT32 = (1 << 31) - 1
@@ -549,33 +550,37 @@ class KvMetaObjectClient:
             begin = end
         return batches
 
-    def _native_buffers(
-        self, objects: Tuple[KvMetaObjectBuffer, ...]
-    ) -> Tuple[Any, ...]:
-        buffers = []
-        for obj in objects:
-            iov = self._pybind.Iov()
-            iov.type = (
-                self._pybind.MemoryType.GPU
-                if obj.memory == KvMetaObjectMemory.GPU
-                else self._pybind.MemoryType.CPU
-            )
-            iov.base = obj.pointer
-            iov.size = obj.nbytes
-            iov.ignore = False
-            block = self._pybind.BlockBuffer()
-            block.iovs = [iov]
-            buffers.append(block)
-        return tuple(buffers)
+    def _native_buffer(self, pointer, nbytes, memory):
+        iov = self._pybind.Iov()
+        iov.type = (
+            self._pybind.MemoryType.GPU
+            if memory == KvMetaObjectMemory.GPU
+            else self._pybind.MemoryType.CPU
+        )
+        iov.base = pointer
+        iov.size = nbytes
+        iov.ignore = False
+        block = self._pybind.BlockBuffer()
+        block.iovs = [iov]
+        return block
 
     def _invoke_buffers(
-        self, operation: str, objects: Any, trace_id: Optional[str]
+        self, operation: str, objects: Any, trace_id: Optional[str], user_data=()
     ) -> None:
         materialized = self._validate_buffers(objects)
         batches = self._partition(materialized)
+        native_user_data = ()
+        if user_data:
+            entries = _snapshot_sequence(user_data, "KVMeta user data")
+            if len(entries) != len(materialized):
+                raise ValueError("KVMeta user data must align with keys")
+            native_user_data = tuple(self._native_user_data(entry) for entry in entries)
         keys = tuple(obj.key for obj in materialized)
         sizes = tuple(obj.nbytes for obj in materialized)
-        native_buffers = self._native_buffers(materialized)
+        native_buffers = tuple(
+            self._native_buffer(obj.pointer, obj.nbytes, obj.memory)
+            for obj in materialized
+        )
         base_trace = self._resolve_trace_id(operation, trace_id)
         client = self._client_snapshot()
         try:
@@ -592,6 +597,9 @@ class KvMetaObjectClient:
                         else "LoadObjectsWithTransferState"
                     ),
                 )
+            if native_user_data:
+                method = client.SaveObjectsWithUserData
+                with_transfer_state = True
         except Exception as error:
             raise KvMetaObjectClientError(
                 operation,
@@ -604,12 +612,15 @@ class KvMetaObjectClient:
         for batch_index, (begin, end) in enumerate(batches):
             may_be_inflight = True
             try:
-                result = method(
+                args = (
                     self._batch_trace_id(base_trace, batch_index, len(batches)),
                     list(keys[begin:end]),
                     list(sizes[begin:end]),
                     list(native_buffers[begin:end]),
                 )
+                if native_user_data:
+                    args += (list(native_user_data[begin:end]),)
+                result = method(*args)
                 if with_transfer_state:
                     if (
                         not isinstance(result, tuple)
@@ -651,6 +662,21 @@ class KvMetaObjectClient:
                     data_transfer_may_be_inflight=may_be_inflight,
                 )
 
+    def _native_user_data(self, entry):
+        value = self._pybind.KvMetaObjectUserData()
+        if entry is None:
+            return value
+        userdata1, userdata2 = entry
+        if userdata1 is not None:
+            if type(userdata1) is not int or not -(1 << 31) <= userdata1 <= _MAX_INT32:
+                raise ValueError("KVMeta userdata1 must be a signed 32-bit integer")
+            value.userdata1 = userdata1
+        if userdata2 is not None:
+            if not isinstance(userdata2, str) or _utf8_size(userdata2, "KVMeta userdata2") > KV_META_MAX_OBJECT_USERDATA2_BYTES:
+                raise ValueError("KVMeta userdata2 must be a string of at most 256 UTF-8 bytes")
+            value.userdata2 = userdata2
+        return value
+
     @staticmethod
     def _buffers_from_tensors(
         keys: Any, tensors: Any
@@ -672,6 +698,9 @@ class KvMetaObjectClient:
         trace_id: Optional[str] = None,
     ) -> None:
         self.save_buffers(self._buffers_from_tensors(keys, tensors), trace_id=trace_id)
+
+    def save_with_user_data(self, keys, tensors, user_data, *, trace_id=None) -> None:
+        self._invoke_buffers("save", self._buffers_from_tensors(keys, tensors), trace_id, user_data)
 
     def load(
         self,
@@ -745,6 +774,66 @@ class KvMetaObjectClient:
                     completed_items=completed,
                 )
             completed += end - begin
+
+    def native_object_api(self):
+        """Own a native exact-object save handle to this registered client."""
+        return self._client_snapshot().native_object_api()
+
+    def get_object_meta(
+        self, key: str, timeout_ms: int, *, trace_id: Optional[str] = None
+    ):
+        """Return ObjectMeta or None using the existing native metadata client."""
+        return self._get_object_meta(key, timeout_ms, trace_id, native_load=False)
+
+    @property
+    def supports_native_object_load(self) -> bool:
+        return getattr(self._pybind, "KV_META_OBJECT_NATIVE_LOAD_VERSION", None) == 1
+
+    def get_object_meta_with_native_load(
+        self, key: str, timeout_ms: int, *, trace_id: Optional[str] = None
+    ):
+        """Return (ObjectMeta, load capability) from one metadata lookup."""
+        return self._get_object_meta(key, timeout_ms, trace_id, native_load=True)
+
+    def _get_object_meta(self, key, timeout_ms, trace_id, *, native_load):
+        _bounded_text(key, "KVMeta object key", KV_META_MAX_KEY_BYTES)
+        _positive_int(timeout_ms, "KVMeta lookup timeout_ms", KV_META_MAX_CALL_TIMEOUT_MS)
+        trace_id = self._resolve_trace_id("get_object_meta", trace_id)
+        client = self._client_snapshot()
+        method = "get_object_meta_with_native_load" if native_load else "get_object_meta"
+        lookup = getattr(client, method, None)
+        if getattr(self._pybind, "KV_META_OBJECT_METADATA_VERSION", None) != 1 or not callable(lookup):
+            raise ImportError("installed kvcm_py_client lacks native object metadata lookup")
+        try:
+            code, meta, *handle = lookup(key, timeout_ms, trace_id=trace_id)
+        except Exception as error:
+            raise KvMetaObjectClientError(
+                "get_object_meta", type(error).__name__, data_transfer_may_be_inflight=False
+            ) from error
+        if not _is_ok_code(self._pybind, code):
+            raise KvMetaObjectClientError("get_object_meta", code, data_transfer_may_be_inflight=False)
+        if native_load:
+            return meta, handle[0]
+        return meta
+
+    def load_from_meta(self, meta, buffer: Any, *, trace_id: Optional[str] = None) -> None:
+        """Read the object location obtained from this client's get_object_meta."""
+        if not isinstance(meta, self._pybind.ObjectMeta):
+            raise TypeError("meta must be a KVCM ObjectMeta")
+        pointer, nbytes, memory = _tensor_layout(buffer)
+        if nbytes != meta.size_bytes:
+            raise ValueError("KVMeta read buffer must match ObjectMeta.size_bytes")
+        block = self._native_buffer(pointer, nbytes, memory)
+        trace_id = self._resolve_trace_id("load", trace_id)
+        client = self._client_snapshot()
+        try:
+            code, may_be_inflight = client.load_from_meta(meta, block, trace_id=trace_id)
+        except Exception as error:
+            raise KvMetaObjectClientError("load", type(error).__name__) from error
+        if not _is_ok_code(self._pybind, code):
+            raise KvMetaObjectClientError(
+                "load", code, data_transfer_may_be_inflight=may_be_inflight
+            )
 
     def update_addresses(self, addresses: Sequence[str]) -> None:
         """Replace metadata endpoints without recreating transfer resources.

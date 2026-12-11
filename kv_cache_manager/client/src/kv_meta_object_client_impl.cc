@@ -1,5 +1,6 @@
 #include "kv_cache_manager/client/src/kv_meta_object_client_impl.h"
 
+#include <chrono>
 #include <limits>
 #include <sys/stat.h>
 #include <unordered_set>
@@ -34,6 +35,37 @@ bool SameStorageUris(const UriStrVec &expected, const UriStrVec &actual) {
         }
     }
     return true;
+}
+
+ClientErrorCode ValidateBuffer(const BlockBuffer &buffer, std::uint64_t value_size) {
+    if (buffer.iovs.empty()) {
+        return ER_INVALID_PARAMS;
+    }
+    std::uint64_t buffer_size = 0;
+    for (const auto &iov : buffer.iovs) {
+        const auto base = reinterpret_cast<std::uintptr_t>(iov.base);
+        if (iov.ignore || iov.size == 0 || iov.base == nullptr ||
+            (iov.type != MemoryType::CPU && iov.type != MemoryType::GPU) || buffer_size > value_size ||
+            iov.size > value_size - buffer_size || iov.size > std::numeric_limits<std::uintptr_t>::max() - base) {
+            return ER_INVALID_LOCAL_BUFFERS;
+        }
+        buffer_size += iov.size;
+    }
+    if (buffer_size != value_size) {
+        return ER_INVALID_LOCAL_BUFFERS;
+    }
+    return ER_OK;
+}
+
+ClientErrorCode ValidateLocation(const KvMetaValueLocation &location, std::uint64_t size) {
+    if (!IsKnownStorageType(location.type) || location.location_specs.size() != 1 ||
+        location.location_specs[0].spec_name != kKvMetaValueSpecName || location.location_specs[0].uri.empty()) {
+        return ER_SERVICE_INTERNAL_ERROR;
+    }
+    if (location.value_size != size) {
+        return ER_SERVICE_SIZE_MISMATCH;
+    }
+    return ValidateStorageUri(location.type, location.location_specs[0].uri, size) ? ER_OK : ER_SERVICE_INTERNAL_ERROR;
 }
 
 std::pair<ClientErrorCode, std::unique_ptr<KvMetaObjectClient>>
@@ -93,6 +125,8 @@ std::uint32_t GetKvMetaObjectTransferStateVersion() noexcept { return 1; }
 
 std::uint32_t GetKvMetaObjectAddressUpdateVersion() noexcept { return 1; }
 
+std::uint32_t GetKvMetaObjectMetadataVersion() noexcept { return 1; }
+
 KvMetaObjectClientImpl::KvMetaObjectClientImpl(std::unique_ptr<KvMetaClient> metadata_client,
                                                std::unique_ptr<KvMetaTransferClient> transfer_client,
                                                std::uint64_t max_object_bytes,
@@ -146,19 +180,9 @@ ClientErrorCode KvMetaObjectClientImpl::ValidateRequest(const std::vector<std::s
             return ER_INVALID_PARAMS;
         }
         batch_bytes += value_sizes[i];
-        std::uint64_t buffer_size = 0;
-        for (const auto &iov : object_buffers[i].iovs) {
-            const auto base = reinterpret_cast<std::uintptr_t>(iov.base);
-            if (iov.ignore || iov.size == 0 || iov.base == nullptr ||
-                (iov.type != MemoryType::CPU && iov.type != MemoryType::GPU) || buffer_size > value_sizes[i] ||
-                iov.size > value_sizes[i] - buffer_size ||
-                iov.size > std::numeric_limits<std::uintptr_t>::max() - base) {
-                return ER_INVALID_LOCAL_BUFFERS;
-            }
-            buffer_size += iov.size;
-        }
-        if (buffer_size != value_sizes[i]) {
-            return ER_INVALID_LOCAL_BUFFERS;
+        const auto ec = ValidateBuffer(object_buffers[i], value_sizes[i]);
+        if (ec != ER_OK) {
+            return ec;
         }
     }
     return ER_OK;
@@ -174,18 +198,10 @@ ClientErrorCode KvMetaObjectClientImpl::ExtractUris(const std::vector<KvMetaValu
     uris.reserve(locations.size());
     for (std::size_t i = 0; i < locations.size(); ++i) {
         const auto &location = locations[i];
-        if (!IsKnownStorageType(location.type) || location.location_specs.size() != 1 ||
-            location.location_specs[0].spec_name != kKvMetaValueSpecName || location.location_specs[0].uri.empty()) {
+        const auto ec = ValidateLocation(location, value_sizes[i]);
+        if (ec != ER_OK) {
             uris.clear();
-            return ER_SERVICE_INTERNAL_ERROR;
-        }
-        if (location.value_size != value_sizes[i]) {
-            uris.clear();
-            return ER_SERVICE_SIZE_MISMATCH;
-        }
-        if (!ValidateStorageUri(location.type, location.location_specs[0].uri, value_sizes[i])) {
-            uris.clear();
-            return ER_SERVICE_INTERNAL_ERROR;
+            return ec;
         }
         uris.push_back(location.location_specs[0].uri);
     }
@@ -227,8 +243,17 @@ KvMetaObjectResult KvMetaObjectClientImpl::SaveObjectsWithTransferState(const st
                                                                         const std::vector<std::string> &keys,
                                                                         const std::vector<std::uint64_t> &value_sizes,
                                                                         const BlockBuffers &object_buffers) {
+    return SaveObjectsWithUserData(trace_id, keys, value_sizes, object_buffers, {});
+}
+
+KvMetaObjectResult KvMetaObjectClientImpl::SaveObjectsWithUserData(
+    const std::string &trace_id,
+    const std::vector<std::string> &keys,
+    const std::vector<std::uint64_t> &value_sizes,
+    const BlockBuffers &object_buffers,
+    const std::vector<KvMetaObjectUserData> &user_data) {
     bool may_be_inflight = false;
-    const auto ec = SaveObjectsImpl(trace_id, keys, value_sizes, object_buffers, may_be_inflight);
+    const auto ec = SaveObjectsImpl(trace_id, keys, value_sizes, object_buffers, may_be_inflight, user_data);
     return {ec, may_be_inflight};
 }
 
@@ -236,7 +261,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
                                                         const std::vector<std::string> &keys,
                                                         const std::vector<std::uint64_t> &value_sizes,
                                                         const BlockBuffers &object_buffers,
-                                                        bool &data_transfer_may_be_inflight) {
+                                                        bool &data_transfer_may_be_inflight,
+                                                        const std::vector<KvMetaObjectUserData> &user_data) {
     const auto validation_ec = ValidateRequest(keys, value_sizes, object_buffers, max_object_bytes_);
     if (validation_ec != ER_OK) {
         return validation_ec;
@@ -245,12 +271,12 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     if (!operation.admitted()) {
         return ER_CLIENT_NOT_EXISTS;
     }
-    std::lock_guard<std::mutex> data_plane_lock(data_plane_mutex_);
 
     ClientErrorCode start_ec = ER_INVALID_GRPCSTATUS;
     KvMetaStartWriteResult start_result;
     try {
-        auto result = metadata_client_->StartWrite(trace_id, keys, value_sizes, write_timeout_seconds_);
+        auto result = metadata_client_->StartWriteWithUserData(
+            trace_id, keys, value_sizes, write_timeout_seconds_, user_data);
         start_ec = result.first;
         start_result = std::move(result.second);
     } catch (...) {
@@ -323,6 +349,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         return save_ec;
     }
     data_transfer_may_be_inflight = false;
+    // Keep the complete transaction admitted until its metadata commit ends;
+    // Close drains it, while unrelated requests can continue transferring.
     if (!SameStorageUris(requested_uris, actual_uris)) {
         return AbortWrite(trace_id, start_result.write_session_id, start_result.locations.size(), ER_SDKWRITE_ERROR);
     }
@@ -365,7 +393,6 @@ ClientErrorCode KvMetaObjectClientImpl::LoadObjectsImpl(const std::string &trace
     if (!operation.admitted()) {
         return ER_CLIENT_NOT_EXISTS;
     }
-    std::lock_guard<std::mutex> data_plane_lock(data_plane_mutex_);
     ClientErrorCode get_ec = ER_SERVICE_INTERNAL_ERROR;
     KvMetaGetResult get_result;
     try {
@@ -392,19 +419,28 @@ ClientErrorCode KvMetaObjectClientImpl::LoadObjectsImpl(const std::string &trace
     if (location_ec != ER_OK) {
         return location_ec;
     }
-    data_transfer_may_be_inflight = true;
+    const auto result = LoadPayload(trace_id, uris, expected_value_sizes, object_buffers);
+    data_transfer_may_be_inflight = result.data_transfer_may_be_inflight;
+    return result.ec;
+}
+
+KvMetaObjectResult KvMetaObjectClientImpl::LoadPayload(const std::string &trace_id,
+                                                       const UriStrVec &uris,
+                                                       const std::vector<std::uint64_t> &sizes,
+                                                       const BlockBuffers &buffers) {
+    ClientErrorCode ec = ER_SDKREAD_ERROR;
     try {
-        const auto ec = transfer_client_->LoadObjects(uris, expected_value_sizes, object_buffers);
-        // Buffer-safe failures establish caller-buffer quiescence even when
-        // the remote object cannot be read. Preserve that contract so a
-        // stale address does not permanently quarantine a healthy client.
-        data_transfer_may_be_inflight =
-            ec != ER_OK && ec != ER_SDK_ERROR_BUFFER_SAFE && ec != ER_SDK_TIMEOUT_BUFFER_SAFE;
-        return ec;
+        ec = transfer_client_->LoadObjects(uris, sizes, buffers);
     } catch (...) {
-        KVCM_LOG_WARN("KVMeta object data-plane load threw");
-        return ER_SDKREAD_ERROR;
+        KVCM_LOG_WARN("KVMeta object data-plane load threw, trace_id[%s]", trace_id.c_str());
+        return {ec, true};
     }
+    if (ec != ER_OK) {
+        KVCM_LOG_WARN(
+            "KVMeta object data-plane load failed, trace_id[%s] code[%d]", trace_id.c_str(), static_cast<int>(ec));
+    }
+    // Preserve the transfer SDK's buffer-safety contract on failure.
+    return {ec, ec != ER_OK && ec != ER_SDK_ERROR_BUFFER_SAFE && ec != ER_SDK_TIMEOUT_BUFFER_SAFE};
 }
 
 ClientErrorCode KvMetaObjectClientImpl::Remove(const std::string &trace_id, const std::vector<std::string> &keys) {
@@ -428,6 +464,54 @@ ClientErrorCode KvMetaObjectClientImpl::Remove(const std::string &trace_id, cons
         KVCM_LOG_WARN("KVMeta object Remove threw; mutation outcome is unknown");
         return ER_INVALID_GRPCSTATUS;
     }
+}
+
+std::pair<ClientErrorCode, std::optional<ObjectMeta>>
+KvMetaObjectClientImpl::GetObjectMeta(const std::string &key, std::uint32_t timeout_ms, const std::string &trace_id) {
+    if (timeout_ms == 0 || timeout_ms > 600000) {
+        return {ER_INVALID_PARAMS, std::nullopt};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    OperationGuard guard(this, /*require_transfer=*/false);
+    if (!guard.admitted()) {
+        return {ER_CLIENT_NOT_EXISTS, std::nullopt};
+    }
+    auto [ec, result] = metadata_client_->GetWithDeadline(trace_id, {key}, deadline);
+    if (ec != ER_OK) {
+        return {ec, std::nullopt};
+    }
+    if (result.hit_mask.size() != 1 || result.locations.size() != 1) {
+        return {ER_SERVICE_INTERNAL_ERROR, std::nullopt};
+    }
+    if (!result.hit_mask.front()) {
+        return {ER_OK, std::nullopt};
+    }
+    const auto size = result.locations.front().value_size;
+    if (size == 0 || size > max_object_bytes_) {
+        return {ER_SERVICE_SIZE_MISMATCH, std::nullopt};
+    }
+    return {ER_OK, ObjectMeta{metadata_owner_, std::move(result.locations.front())}};
+}
+
+KvMetaObjectResult
+KvMetaObjectClientImpl::LoadFromMeta(const ObjectMeta &meta, const BlockBuffer &buffer, const std::string &trace_id) {
+    if (meta.owner_.lock() != metadata_owner_) {
+        return {ER_INVALID_PARAMS, false};
+    }
+    const auto size = meta.SizeBytes();
+    const auto buffer_ec = ValidateBuffer(buffer, size);
+    if (buffer_ec != ER_OK) {
+        return {buffer_ec, false};
+    }
+    const auto location_ec = ValidateLocation(meta.location_, size);
+    if (location_ec != ER_OK) {
+        return {location_ec, false};
+    }
+    OperationGuard operation(this, /*require_transfer=*/true);
+    if (!operation.admitted()) {
+        return {ER_CLIENT_NOT_EXISTS, false};
+    }
+    return LoadPayload(trace_id, {meta.location_.location_specs.front().uri}, {size}, {buffer});
 }
 
 ClientErrorCode KvMetaObjectClientImpl::UpdateMetadataAddresses(const std::vector<std::string> &addresses) {
