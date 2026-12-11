@@ -306,6 +306,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     size_t total_locations_to_delete = 0;
 
     std::map<std::string, std::vector<DataStorageUri>> delete_uris_by_unique_name;
+    std::string cached_storage_name;
+    std::vector<DataStorageUri> *cached_storage_vec = nullptr;
     for (size_t i = 0; i < task.block_keys.size(); i++) {
         auto &block_key = task.block_keys[i];
         auto &location_map = location_maps[i];
@@ -325,8 +327,15 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 for (const auto &loc_spec : iter->second->location_specs()) {
                     DataStorageUri uri(loc_spec.uri());
                     if (uri.Valid()) {
-                        std::string storage_unique_name = uri.GetHostName();
-                        delete_uris_by_unique_name[storage_unique_name].emplace_back(std::move(uri));
+                        const std::string &storage_unique_name = uri.GetHostName();
+                        if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
+                            cached_storage_name = storage_unique_name;
+                            cached_storage_vec = &delete_uris_by_unique_name[cached_storage_name];
+                            if (cached_storage_vec->empty()) {
+                                cached_storage_vec->reserve(task.block_keys.size() * iter->second->location_specs().size());
+                            }
+                        }
+                        cached_storage_vec->emplace_back(std::move(uri));
                     }
                 }
             }

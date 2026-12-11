@@ -434,59 +434,86 @@ private:
         std::uint64_t bytes{0};
     };
 
-    // O(1) hash-backed pending location set indexed by (instance_id, block_key),
-    // keeping each block's location_id list sorted for deterministic snapshots.
+    // Two-level O(1) pending location index: instance_id -> (block_key -> sorted location_ids).
+    // Avoids allocating/hashing std::string instance_id on per-block lookups/inserts/erases.
     class PendingLocationIndex {
     public:
-        struct BlockKey {
-            std::string instance_id;
-            std::int64_t block_key;
-
-            bool operator==(const BlockKey &other) const noexcept {
-                return block_key == other.block_key && instance_id == other.instance_id;
-            }
-        };
-
-        struct BlockKeyHash {
-            std::size_t operator()(const BlockKey &k) const noexcept {
-                const std::size_t h1 = std::hash<std::string>{}(k.instance_id);
-                const std::size_t h2 = std::hash<std::int64_t>{}(k.block_key);
-                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-            }
-        };
+        using BlockMap = std::unordered_map<std::int64_t, std::vector<std::string>>;
 
         std::pair<bool, bool> insert(const PendingLocationKey &key) {
-            auto &locs = by_block_[BlockKey{key.instance_id, key.block_key}];
-            const auto it = std::lower_bound(locs.begin(), locs.end(), key.location_id);
-            if (it != locs.end() && *it == key.location_id) {
+            return InsertInBlockMap(by_instance_[key.instance_id], key.block_key, key.location_id);
+        }
+
+        BlockMap &GetOrCreateInstance(const std::string &instance_id) { return by_instance_[instance_id]; }
+
+        const BlockMap *FindInstance(const std::string &instance_id) const {
+            const auto it = by_instance_.find(instance_id);
+            return it == by_instance_.end() ? nullptr : &it->second;
+        }
+
+        BlockMap *FindInstanceMutable(const std::string &instance_id) {
+            const auto it = by_instance_.find(instance_id);
+            return it == by_instance_.end() ? nullptr : &it->second;
+        }
+
+        std::pair<bool, bool> InsertInBlockMap(BlockMap &blocks,
+                                               std::int64_t block_key,
+                                               const std::string &location_id) {
+            auto &locs = blocks[block_key];
+            const auto it = std::lower_bound(locs.begin(), locs.end(), location_id);
+            if (it != locs.end() && *it == location_id) {
                 return {false, false};
             }
-            locs.insert(it, key.location_id);
+            locs.insert(it, location_id);
             ++size_;
             return {true, true};
         }
 
-        std::size_t erase(const PendingLocationKey &key) {
-            const auto map_it = by_block_.find(BlockKey{key.instance_id, key.block_key});
-            if (map_it == by_block_.end()) {
+        std::size_t EraseInBlockMap(BlockMap &blocks, std::int64_t block_key, const std::string &location_id) {
+            const auto map_it = blocks.find(block_key);
+            if (map_it == blocks.end()) {
                 return 0;
             }
             auto &locs = map_it->second;
-            const auto it = std::lower_bound(locs.begin(), locs.end(), key.location_id);
-            if (it == locs.end() || *it != key.location_id) {
+            const auto it = std::lower_bound(locs.begin(), locs.end(), location_id);
+            if (it == locs.end() || *it != location_id) {
                 return 0;
             }
             locs.erase(it);
             --size_;
             if (locs.empty()) {
-                by_block_.erase(map_it);
+                blocks.erase(map_it);
             }
             return 1;
         }
 
-        bool Contains(const std::string &instance_id, std::int64_t block_key, const std::string &location_id) const {
-            const auto map_it = by_block_.find(BlockKey{instance_id, block_key});
-            if (map_it == by_block_.end()) {
+        void PruneEmptyInstance(const std::string &instance_id) {
+            const auto it = by_instance_.find(instance_id);
+            if (it != by_instance_.end() && it->second.empty()) {
+                by_instance_.erase(it);
+            }
+        }
+
+        std::size_t erase(const PendingLocationKey &key) {
+            const auto inst_it = by_instance_.find(key.instance_id);
+            if (inst_it == by_instance_.end()) {
+                return 0;
+            }
+            const std::size_t erased = EraseInBlockMap(inst_it->second, key.block_key, key.location_id);
+            if (inst_it->second.empty()) {
+                by_instance_.erase(inst_it);
+            }
+            return erased;
+        }
+
+        static bool ContainsInBlockMap(const BlockMap *blocks,
+                                       std::int64_t block_key,
+                                       const std::string &location_id) {
+            if (blocks == nullptr) {
+                return false;
+            }
+            const auto map_it = blocks->find(block_key);
+            if (map_it == blocks->end()) {
                 return false;
             }
             const auto &locs = map_it->second;
@@ -496,15 +523,20 @@ private:
             return std::binary_search(locs.begin(), locs.end(), location_id);
         }
 
+        bool Contains(const std::string &instance_id, std::int64_t block_key, const std::string &location_id) const {
+            return ContainsInBlockMap(FindInstance(instance_id), block_key, location_id);
+        }
+
         std::size_t count(const PendingLocationKey &key) const {
             return Contains(key.instance_id, key.block_key, key.location_id) ? 1 : 0;
         }
 
-        void CopyForBlock(const std::string &instance_id,
-                          std::int64_t block_key,
-                          std::vector<std::string> &out) const {
-            const auto map_it = by_block_.find(BlockKey{instance_id, block_key});
-            if (map_it != by_block_.end()) {
+        void CopyForBlock(const BlockMap *blocks, std::int64_t block_key, std::vector<std::string> &out) const {
+            if (blocks == nullptr) {
+                return;
+            }
+            const auto map_it = blocks->find(block_key);
+            if (map_it != blocks->end()) {
                 out.insert(out.end(), map_it->second.begin(), map_it->second.end());
             }
         }
@@ -512,16 +544,23 @@ private:
         std::size_t size() const noexcept { return size_; }
         bool empty() const noexcept { return size_ == 0; }
         void clear() noexcept {
-            by_block_.clear();
+            by_instance_.clear();
             size_ = 0;
         }
 
     private:
-        std::unordered_map<BlockKey, std::vector<std::string>, BlockKeyHash> by_block_;
+        std::unordered_map<std::string, BlockMap> by_instance_;
         std::size_t size_{0};
     };
 
     PendingLocationIndex pending_locations_;
+    struct CachedGroupTypeGauges {
+        Gauge credited_delete_bytes;
+        Gauge pending_location_count;
+        Gauge pending_delete_bytes;
+    };
+    std::map<GroupStorageTypeKey, CachedGroupTypeGauges> cached_group_type_gauges_;
+    std::map<std::string, Gauge> cached_group_predicted_key_gauges_;
     std::map<std::string, BytesByStorageType> credited_delete_bytes_by_group_;
     std::map<std::string, std::uint64_t> predicted_deleted_keys_by_group_;
     std::map<GroupStorageTypeKey, PendingQuota> pending_quota_by_group_type_;

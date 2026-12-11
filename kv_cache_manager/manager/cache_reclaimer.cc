@@ -292,13 +292,20 @@ std::uint64_t CacheReclaimer::GetPredictedDeletedKeys(const std::string &instanc
 }
 
 void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcept {
-    for (const auto &pending_location : handler.pending_locations_) {
-        const auto [_, inserted] = pending_locations_.insert(pending_location);
-        if (!inserted) {
-            KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
-                           pending_location.instance_id.c_str(),
-                           pending_location.block_key,
-                           pending_location.location_id.c_str());
+    if (!handler.pending_locations_.empty()) {
+        auto &inst_blocks = pending_locations_.GetOrCreateInstance(handler.ins_id_);
+        for (const auto &pending_location : handler.pending_locations_) {
+            const auto [_, inserted] =
+                pending_location.instance_id == handler.ins_id_
+                    ? pending_locations_.InsertInBlockMap(
+                          inst_blocks, pending_location.block_key, pending_location.location_id)
+                    : pending_locations_.insert(pending_location);
+            if (!inserted) {
+                KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
+                               pending_location.instance_id.c_str(),
+                               pending_location.block_key,
+                               pending_location.location_id.c_str());
+            }
         }
     }
 
@@ -369,8 +376,19 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
 void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept {
     DisableCredit(handler, nullptr);
 
-    for (const auto &pending_location : handler.pending_locations_) {
-        pending_locations_.erase(pending_location);
+    if (!handler.pending_locations_.empty()) {
+        auto *inst_blocks = pending_locations_.FindInstanceMutable(handler.ins_id_);
+        for (const auto &pending_location : handler.pending_locations_) {
+            if (inst_blocks != nullptr && pending_location.instance_id == handler.ins_id_) {
+                pending_locations_.EraseInBlockMap(
+                    *inst_blocks, pending_location.block_key, pending_location.location_id);
+            } else {
+                pending_locations_.erase(pending_location);
+            }
+        }
+        if (inst_blocks != nullptr && inst_blocks->empty()) {
+            pending_locations_.PruneEmptyInstance(handler.ins_id_);
+        }
     }
     for (std::size_t idx = 0; idx < handler.location_counts_by_type_.size(); ++idx) {
         if (handler.location_counts_by_type_[idx] == 0 && handler.bytes_by_type_[idx] == 0) {
@@ -468,13 +486,21 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
                 : 0;
         const auto quota_it = pending_quota_by_group_type_.find(key);
         const PendingQuota quota = quota_it == pending_quota_by_group_type_.end() ? PendingQuota{} : quota_it->second;
-        const MetricsTags tags{{"instance_group", key.instance_group}, {"storage_type", ToString(key.storage_type)}};
-        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, credited_delete_bytes), tags) =
-            static_cast<double>(group_type_credit);
-        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, pending_location_count), tags) =
-            static_cast<double>(quota.location_count);
-        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, pending_delete_bytes), tags) =
-            static_cast<double>(quota.bytes);
+        auto gauge_it = cached_group_type_gauges_.find(key);
+        if (gauge_it == cached_group_type_gauges_.end()) {
+            const MetricsTags tags{{"instance_group", key.instance_group}, {"storage_type", ToString(key.storage_type)}};
+            gauge_it = cached_group_type_gauges_
+                           .emplace(key,
+                                    CachedGroupTypeGauges{
+                                        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, credited_delete_bytes), tags),
+                                        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, pending_location_count), tags),
+                                        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, pending_delete_bytes), tags),
+                                    })
+                           .first;
+        }
+        gauge_it->second.credited_delete_bytes = static_cast<double>(group_type_credit);
+        gauge_it->second.pending_location_count = static_cast<double>(quota.location_count);
+        gauge_it->second.pending_delete_bytes = static_cast<double>(quota.bytes);
     }
     reported_group_type_metric_keys_ = std::move(current_group_type_keys);
 
@@ -490,9 +516,16 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
         const auto predicted_it = predicted_deleted_keys_by_group_.find(instance_group);
         const std::uint64_t group_predicted_keys =
             predicted_it == predicted_deleted_keys_by_group_.end() ? 0 : predicted_it->second;
-        metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, predicted_deleted_key_count),
-                                    MetricsTags{{"instance_group", instance_group}}) =
-            static_cast<double>(group_predicted_keys);
+        auto gauge_it = cached_group_predicted_key_gauges_.find(instance_group);
+        if (gauge_it == cached_group_predicted_key_gauges_.end()) {
+            gauge_it = cached_group_predicted_key_gauges_
+                           .emplace(instance_group,
+                                    metrics_registry_->GetGauge(
+                                        METRICS_NAME_(cache_reclaimer, predicted_deleted_key_count),
+                                        MetricsTags{{"instance_group", instance_group}}))
+                           .first;
+        }
+        gauge_it->second = static_cast<double>(group_predicted_keys);
     }
     reported_group_metric_keys_ = std::move(current_group_keys);
 }
@@ -1611,9 +1644,10 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         const DataStorageUri uri(loc.location_specs().front().uri());
         return cold_storages.count(uri.GetHostName()) > 0;
     };
-    const auto is_pending_location = [this, &ins_id](const std::int64_t block_key,
-                                                     const std::string &location_id) -> bool {
-        return pending_locations_.Contains(ins_id, block_key, location_id);
+    const auto *inst_pending_blocks = pending_locations_.FindInstance(ins_id);
+    const auto is_pending_location = [inst_pending_blocks](const std::int64_t block_key,
+                                                           const std::string &location_id) -> bool {
+        return PendingLocationIndex::ContainsInBlockMap(inst_pending_blocks, block_key, location_id);
     };
     const auto cold_locations_cover_specs =
         [&is_pending_location, &loc_on_cold_storage](
@@ -2001,8 +2035,12 @@ bool CacheReclaimer::BuildMigrationCandidateBatch(const std::shared_ptr<RequestC
 std::vector<std::vector<std::string>>
 CacheReclaimer::SnapshotPendingLocations(const std::string &instance_id, const std::vector<std::int64_t> &batch) const {
     std::vector<std::vector<std::string>> snapshot(batch.size());
+    const auto *inst_blocks = pending_locations_.FindInstance(instance_id);
+    if (inst_blocks == nullptr) {
+        return snapshot;
+    }
     for (std::size_t block_idx = 0; block_idx < batch.size(); ++block_idx) {
-        pending_locations_.CopyForBlock(instance_id, batch[block_idx], snapshot[block_idx]);
+        pending_locations_.CopyForBlock(inst_blocks, batch[block_idx], snapshot[block_idx]);
     }
     return snapshot;
 }
@@ -2091,23 +2129,26 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     final_req.location_ids.reserve(req.location_ids.size());
     std::vector<PendingLocationKey> pending_locations;
     pending_locations.reserve(req.block_keys.size());
-    PendingLocationIndex request_pending_locations;
+    PendingLocationIndex::BlockMap request_pending_blocks;
+    request_pending_blocks.reserve(req.block_keys.size());
+    const auto *existing_inst_blocks = pending_locations_.FindInstance(ins_id);
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
             blk_count = SaturatingAdd(blk_count, 1);
             loc_count = SaturatingAdd(loc_count, req.location_ids[i].size());
             final_req.block_keys.emplace_back(req.block_keys[i]);
             final_req.location_ids.emplace_back(req.location_ids[i]);
+            auto &seen_locs = request_pending_blocks[req.block_keys[i]];
             for (const auto &location_id : req.location_ids[i]) {
-                PendingLocationKey pending_location{ins_id, req.block_keys[i], location_id};
-                if (!request_pending_locations.insert(pending_location).second) {
+                if (std::find(seen_locs.begin(), seen_locs.end(), location_id) != seen_locs.end()) {
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing duplicate location, block: [%ld], location: [%s]",
                                 req.block_keys[i],
                                 location_id.c_str());
                     return false;
                 }
-                if (pending_locations_.Contains(ins_id, req.block_keys[i], location_id)) {
+                seen_locs.push_back(location_id);
+                if (PendingLocationIndex::ContainsInBlockMap(existing_inst_blocks, req.block_keys[i], location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing pending location, block: [%ld], location: [%s]",
@@ -2115,7 +2156,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                 location_id.c_str());
                     return false;
                 }
-                pending_locations.emplace_back(std::move(pending_location));
+                pending_locations.emplace_back(PendingLocationKey{ins_id, req.block_keys[i], location_id});
             }
         }
     }

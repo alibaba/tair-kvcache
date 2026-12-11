@@ -16,32 +16,58 @@ bool ParseAuthority(std::string_view &uri,
     user_info = {};
     hostname = {};
     port = 0;
-    const size_t scheme_end = uri.find("://");
-    if (scheme_end == std::string_view::npos) {
+    const char *const data = uri.data();
+    const size_t len = uri.size();
+    const char *const end = data + len;
+
+    // Locate "://" in a single linear scan.
+    const char *p = data;
+    const char *scheme_end = nullptr;
+    while (p + 2 < end) {
+        if (p[0] == ':' && p[1] == '/' && p[2] == '/') {
+            scheme_end = p;
+            break;
+        }
+        ++p;
+    }
+    if (scheme_end == nullptr) {
         return false;
     }
-    protocol = uri.substr(0, scheme_end);
-    uri.remove_prefix(scheme_end + 3);
-    std::string_view host_port = uri.substr(0, uri.find_first_of("/?"));
-    uri.remove_prefix(host_port.size());
-    const size_t at = host_port.find('@');
-    if (at != std::string_view::npos) {
-        user_info = host_port.substr(0, at);
-        host_port.remove_prefix(at + 1);
-    }
+    protocol = std::string_view(data, static_cast<size_t>(scheme_end - data));
 
-    const size_t colon = host_port.find(':');
-    hostname = host_port.substr(0, colon);
-    if (colon == std::string_view::npos) {
+    // Scan authority up to '/' or '?' while locating '@' and ':' in one pass.
+    const char *const auth_start = scheme_end + 3;
+    const char *at_pos = nullptr;
+    const char *colon_pos = nullptr;
+    p = auth_start;
+    while (p < end && *p != '/' && *p != '?') {
+        if (*p == '@' && at_pos == nullptr) {
+            at_pos = p;
+            colon_pos = nullptr; // any ':' in user_info precedes '@'
+        } else if (*p == ':' && colon_pos == nullptr) {
+            colon_pos = p;
+        }
+        ++p;
+    }
+    const char *const auth_end = p;
+    uri = std::string_view(auth_end, static_cast<size_t>(end - auth_end));
+
+    const char *host_start = auth_start;
+    if (at_pos != nullptr) {
+        user_info = std::string_view(auth_start, static_cast<size_t>(at_pos - auth_start));
+        host_start = at_pos + 1;
+    }
+    if (colon_pos == nullptr) {
+        hostname = std::string_view(host_start, static_cast<size_t>(auth_end - host_start));
         return true;
     }
-    const std::string_view port_str = host_port.substr(colon + 1);
-    if (port_str.empty() || port_str.front() == '-') {
+    hostname = std::string_view(host_start, static_cast<size_t>(colon_pos - host_start));
+    const char *const port_start = colon_pos + 1;
+    if (port_start >= auth_end || *port_start == '-') {
         return false;
     }
-    const char *end = port_str.data() + port_str.size();
-    const std::from_chars_result parsed = std::from_chars(port_str.data(), end, port);
-    return parsed.ec == std::errc{} && parsed.ptr == end;
+    const std::from_chars_result parsed = std::from_chars(port_start, auth_end, port);
+    return parsed.ec == std::errc{} && parsed.ptr == auth_end;
 }
 
 // Return the first field and consume it along with its delimiter, if present.

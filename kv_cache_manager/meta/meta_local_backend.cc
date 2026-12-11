@@ -1894,6 +1894,9 @@ ErrorCode MetaLocalBackend::SampleReclaimKeys(RequestContext * /*request_context
     heap.reserve(num_rounds);
     int64_t cutoff = INT64_MAX;
     for (uint32_t s = 0; s < num_shards; ++s) {
+        if (s + 64 < num_shards) {
+            __builtin_prefetch(&shard_oldest_access_time_[s + 64], 0, 0);
+        }
         const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
         if (access_time >= cutoff) {
             continue;
@@ -1950,6 +1953,9 @@ ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_c
     heap.reserve(num_rounds);
     int64_t cutoff = INT64_MAX;
     for (uint32_t s = 0; s < num_shards; ++s) {
+        if (s + 64 < num_shards) {
+            __builtin_prefetch(&shard_oldest_access_time_[s + 64], 0, 0);
+        }
         const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
         if (access_time >= cutoff) {
             continue;
