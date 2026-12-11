@@ -173,7 +173,8 @@ extern "C" ssize_t __wrap_readlink(const char *path, char *target, size_t size) 
 }
 
 TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsErdmaBuffer) {
-    std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), &fclose);
+    const auto close_file = [](FILE *f) { fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
     ASSERT_NE(file, nullptr);
     const auto &span = *init_params_.regist_span;
     SharedMemoryRegistration registration{span.base, span.size, fileno(file.get())};
@@ -794,6 +795,51 @@ bool WaitForTrue(const std::function<bool()> &cond, int max_retry = 300) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return false;
+}
+
+class SynchronousFakeSdk : public FakeSdk {
+public:
+    SynchronousFakeSdk(std::shared_ptr<FakeSdkControl> ctrl, int64_t decision_ms)
+        : FakeSdk(std::move(ctrl)), decision_ms_(decision_ms) {}
+    bool UsesSynchronousHostRead(const BlockBuffers &) const override { return true; }
+    SynchronousReadResult GetSynchronousHost(const std::vector<DataStorageUri> &uris,
+                                             const BlockBuffers &buffers, int64_t deadline_ms) override {
+        return {GetWithDeadline(uris, buffers, deadline_ms), decision_ms_};
+    }
+
+private:
+    int64_t decision_ms_;
+};
+
+TEST_F(SdkWrapperTest, SynchronousGetWaitsForBothProvidersAndPreservesUnsafeResult) {
+    auto current = std::make_shared<FakeSdkControl>();
+    auto legacy = std::make_shared<FakeSdkControl>();
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    SdkWrapper wrapper;
+    ClientErrorCode init_ec = ER_OK;
+    auto factory = InitWrapperWithFake(wrapper, current, config, init_params_, init_ec);
+    ASSERT_EQ(ER_OK, init_ec);
+
+    const auto now = SteadyClockMs();
+    current->get_result = ER_SDK_ERROR_BUFFER_SAFE;
+    legacy->get_result = ER_SDK_TIMEOUT;
+    wrapper.sdk_map_["current"] = std::make_shared<SynchronousFakeSdk>(current, now);
+    wrapper.sdk_map_["legacy"] = std::make_shared<SynchronousFakeSdk>(legacy, now + 1);
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://current/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://legacy/test?blkid=1&size=1024")};
+    const BlockBuffers buffers{BlockBuffer(), BlockBuffer()};
+    std::promise<void> release;
+    legacy->allow_get_return = release.get_future().share();
+    auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers); });
+    EXPECT_TRUE(WaitForTrue([&] { return current->get_call_count == 1 && legacy->get_call_count == 1; }));
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(result.get(), ER_SDKREAD_ERROR);
+
+    current->get_result = ER_OK;
+    EXPECT_EQ(wrapper.Get(uris, buffers), ER_SDK_TIMEOUT);
+    legacy->get_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    EXPECT_EQ(wrapper.Get(uris, buffers), ER_SDK_TIMEOUT_BUFFER_SAFE);
 }
 
 TEST_F(SdkWrapperTest, DiscardedReadCannotPublishRecoveryAfterGetReturns) {
