@@ -1898,8 +1898,12 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         request_context->error_tracer()->AddErrorMsg("instance not exist");
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "finish write cache failed: meta searcher not found");
     }
+    const auto *retained_blocks = options.retained_blocks ? &*options.retained_blocks : nullptr;
     WriteLocationManager::WriteLocationInfo location_info;
     if (options.write_location_info_internal != nullptr) {
+        if (retained_blocks != nullptr) {
+            RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "cannot retain blocks from a consumed write session");
+        }
         location_info = std::move(*options.write_location_info_internal);
     } else {
         // Validate every caller-controlled dimension and consume atomically. A
@@ -1912,7 +1916,8 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                                                                                 success_block_mask,
                                                                                 expected_checksum_count,
                                                                                 checksum_spec_names,
-                                                                                location_info);
+                                                                                location_info,
+                                                                                retained_blocks);
         if (take_result == WriteLocationManager::TakeResult::NOT_FOUND) {
             request_context->error_tracer()->AddErrorMsg("write_session_id has been deleted");
             RETURN_IF_EC_NOT_OK_WITH_LOG(
@@ -1923,8 +1928,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                 WARN, EC_BADARGS, "write session does not belong to instance: %s", instance_id.c_str());
         }
         if (take_result == WriteLocationManager::TakeResult::BLOCK_MASK_MISMATCH) {
-            RETURN_IF_EC_NOT_OK_WITH_LOG(
-                WARN, EC_BADARGS, "invalid block mask, mask type: %zu", success_block_mask.index());
+            RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "invalid success or retention block mask");
         }
         if (take_result == WriteLocationManager::TakeResult::KEY_COUNT_MISMATCH) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
@@ -1933,6 +1937,10 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         if (take_result == WriteLocationManager::TakeResult::SPEC_NAME_MISMATCH) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 WARN, EC_BADARGS, "checksum names contain a spec not allocated by this write session");
+        }
+        if (take_result == WriteLocationManager::TakeResult::ALREADY_PARTIALLY_FINISHED) {
+            RETURN_IF_EC_NOT_OK_WITH_LOG(
+                WARN, EC_DUPLICATE_ENTITY, "write session already partially finished: %s", write_session_id.c_str());
         }
     }
     if (!IsBlockMaskValid(success_block_mask, location_info.keys.size())) {
@@ -1956,6 +1964,9 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     CacheLocationDelRequest failed_del_request{.instance_id = instance_id, .delay = std::chrono::seconds(0)};
 
     for (size_t block_key_idx = 0; block_key_idx < location_info.keys.size(); block_key_idx++) {
+        if (retained_blocks != nullptr && (*retained_blocks)[block_key_idx]) {
+            continue;
+        }
         if (IsIndexInMaskRange(success_block_mask, block_key_idx)) {
             // success
             success_batch_keys.push_back(location_info.keys[block_key_idx]);

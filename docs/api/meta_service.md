@@ -158,6 +158,17 @@ opaque `string`，Manager 原样保存非空值。空字符串表示未提供，
 checksum 对齐；新调用方使用字段号 6 的 `checksum_batches`。详细调用链
 见[Checksum 元数据存储](../design/checksum_metadata.md)。
 
+## Finish Write Cache Partial
+
+`POST /api/finishWriteCachePartial` 使用原 `write_session_id`，按本次实际分配的紧凑顺序提交两个等长掩码。
+例如 `success_blocks.bool_masks.values = [true, false, false]` 和
+`retained_blocks.values = [false, true, false]` 会发布第一项、保留第二项、回收第三项。
+成功与保留位置互斥，且该请求至少结算一项、保留一项。校验失败时会话保持可重试。
+
+保留项继续处于写入状态，使用原始截止时间，到期只回收仍保留的分配。一次会话只接受一次部分结算。
+后续重复提交或通过普通 Finish 请求再次结算会返回冲突，调用方可用 Lookup 核对已发布项。
+`checksum_batches` 仍按原始紧凑顺序对齐。
+
 ## Remove Cache
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/removeCache \

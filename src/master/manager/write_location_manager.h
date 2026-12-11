@@ -34,6 +34,7 @@ public:
         BLOCK_MASK_MISMATCH,
         KEY_COUNT_MISMATCH,
         SPEC_NAME_MISMATCH,
+        ALREADY_PARTIALLY_FINISHED,
     };
     using CallBack = std::function<void(std::unique_ptr<WriteLocationInfo>)>;
     void Start();
@@ -58,14 +59,16 @@ public:
              int64_t write_timeout_seconds,
              CallBack callback);
     bool GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info);
-    // Validates every caller-controlled FinishWrite dimension under the same
-    // lock that consumes the session. Any mismatch remains retryable.
+    // Validates and consumes a write session under one lock. When a retention
+    // mask is supplied, the retained locations stay protected until the original
+    // expiry. The returned info still uses the original allocation order.
     TakeResult GetAndDeleteForFinish(const std::string &write_session_id,
                                      const std::string &instance_id,
                                      const BlockMask &success_block_mask,
                                      std::optional<size_t> expected_checksum_count,
                                      const std::vector<std::string> &location_spec_names,
-                                     WriteLocationInfo &location_info);
+                                     WriteLocationInfo &location_info,
+                                     const BlockMaskVector *retained_blocks = nullptr);
     bool HasLocationId(const std::string &location_id) const;
     size_t ExpireSize() const { return session_id_map_.Size(); }
 
@@ -77,6 +80,7 @@ private:
         std::string write_session_id;
         CallBack callback;
         WriteLocationInfo write_location_info;
+        bool partially_finished = false;
     };
     using ExpireUnitPtr = std::shared_ptr<ExpireUnit>;
 
@@ -93,7 +97,8 @@ private:
                                          const BlockMask &success_block_mask,
                                          std::optional<size_t> expected_checksum_count,
                                          const std::vector<std::string> &location_spec_names,
-                                         WriteLocationInfo &location_info);
+                                         WriteLocationInfo &location_info,
+                                         const BlockMaskVector *retained_blocks);
         bool HasLocationId(const std::string &location_id) const;
 
     private:

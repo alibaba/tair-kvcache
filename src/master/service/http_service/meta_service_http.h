@@ -59,6 +59,10 @@ public:
     async_simple::coro::Lazy<HttpDispatchResult> FinishWriteCache(coro_http::coro_http_connection *http_conn,
                                                                   proto::meta::FinishWriteCacheRequest *request,
                                                                   proto::meta::CommonResponse *response);
+    async_simple::coro::Lazy<HttpDispatchResult>
+    FinishWriteCachePartial(coro_http::coro_http_connection *http_conn,
+                            proto::meta::FinishWriteCacheRequest *request,
+                            proto::meta::CommonResponse *response);
     async_simple::coro::Lazy<HttpDispatchResult> RemoveCache(coro_http::coro_http_connection *http_conn,
                                                              proto::meta::RemoveCacheRequest *request,
                                                              proto::meta::CommonResponse *response);
@@ -83,6 +87,12 @@ protected:
 private:
     CachedJsonResponse TryRejectRequest() override;
     CachedJsonResponse TryRejectRequest(bool over_body_budget);
+
+    async_simple::coro::Lazy<HttpDispatchResult>
+    FinishWriteCacheImpl(coro_http::coro_http_connection *http_conn,
+                         proto::meta::FinishWriteCacheRequest *request,
+                         proto::meta::CommonResponse *response,
+                         bool partial);
 
     template <typename Request, typename Response, typename Callback>
     async_simple::coro::Lazy<HttpDispatchResult> DispatchRequest(coro_http::coro_http_connection *http_conn,

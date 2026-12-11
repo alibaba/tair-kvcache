@@ -98,7 +98,8 @@ WriteLocationManager::SessionIdMap::GetAndDeleteForFinish(const std::string &wri
                                                           const BlockMask &success_block_mask,
                                                           std::optional<size_t> expected_checksum_count,
                                                           const std::vector<std::string> &location_spec_names,
-                                                          WriteLocationInfo &location_info) {
+                                                          WriteLocationInfo &location_info,
+                                                          const BlockMaskVector *retained_blocks) {
     std::unique_lock lock(mux_);
     auto session_it = session_id_map_impl_.find(write_session_id);
     if (session_it == session_id_map_impl_.end()) {
@@ -106,9 +107,13 @@ WriteLocationManager::SessionIdMap::GetAndDeleteForFinish(const std::string &wri
     }
     auto unit_it = unit_map_.find(session_it->second);
     assert(unit_it != unit_map_.end());
-    const auto &stored_info = unit_it->second->write_location_info;
+    auto &unit = *unit_it->second;
+    auto &stored_info = unit.write_location_info;
     if (stored_info.instance_id != instance_id) {
         return TakeResult::INSTANCE_ID_MISMATCH;
+    }
+    if (unit.partially_finished) {
+        return TakeResult::ALREADY_PARTIALLY_FINISHED;
     }
     if (!IsBlockMaskValid(success_block_mask, stored_info.keys.size())) {
         return TakeResult::BLOCK_MASK_MISMATCH;
@@ -121,8 +126,36 @@ WriteLocationManager::SessionIdMap::GetAndDeleteForFinish(const std::string &wri
             return TakeResult::SPEC_NAME_MISMATCH;
         }
     }
+    if (retained_blocks != nullptr) {
+        if (retained_blocks->size() != stored_info.keys.size()) {
+            return TakeResult::BLOCK_MASK_MISMATCH;
+        }
+        WriteLocationInfo retained_info;
+        retained_info.instance_id = stored_info.instance_id;
+        retained_info.location_spec_names = stored_info.location_spec_names;
+        std::vector<std::string> settled_location_ids;
+        for (size_t index = 0; index < retained_blocks->size(); ++index) {
+            if (!(*retained_blocks)[index]) {
+                settled_location_ids.push_back(stored_info.location_ids[index]);
+                continue;
+            }
+            if (IsIndexInMaskRange(success_block_mask, index)) {
+                return TakeResult::BLOCK_MASK_MISMATCH;
+            }
+            retained_info.keys.push_back(stored_info.keys[index]);
+            retained_info.location_ids.push_back(stored_info.location_ids[index]);
+        }
+        if (retained_info.keys.empty() || settled_location_ids.empty()) {
+            return TakeResult::BLOCK_MASK_MISMATCH;
+        }
+        RemoveFromLocationIndexUnsafe(settled_location_ids);
+        location_info = std::move(stored_info);
+        stored_info = std::move(retained_info);
+        unit.partially_finished = true;
+        return TakeResult::SUCCESS;
+    }
     RemoveFromLocationIndexUnsafe(stored_info.location_ids);
-    location_info = std::move(unit_it->second->write_location_info);
+    location_info = std::move(stored_info);
     unit_map_.erase(unit_it);
     session_id_map_impl_.erase(session_it);
     return TakeResult::SUCCESS;
@@ -137,6 +170,9 @@ bool WriteLocationManager::SessionIdMap::GetAndDelete(const std::string &write_s
     }
     auto it_u = unit_map_.find(it_s->second);
     assert(it_u != unit_map_.end());
+    if (it_u->second->partially_finished) {
+        return false;
+    }
     RemoveFromLocationIndexUnsafe(it_u->second->write_location_info.location_ids);
     location_info = std::move(it_u->second->write_location_info);
     unit_map_.erase(it_u);
@@ -265,9 +301,11 @@ WriteLocationManager::GetAndDeleteForFinish(const std::string &write_session_id,
                                             const BlockMask &success_block_mask,
                                             std::optional<size_t> expected_checksum_count,
                                             const std::vector<std::string> &location_spec_names,
-                                            WriteLocationInfo &location_info) {
+                                            WriteLocationInfo &location_info,
+                                            const BlockMaskVector *retained_blocks) {
     return session_id_map_.GetAndDeleteForFinish(
-        write_session_id, instance_id, success_block_mask, expected_checksum_count, location_spec_names, location_info);
+        write_session_id, instance_id, success_block_mask, expected_checksum_count, location_spec_names, location_info,
+        retained_blocks);
 }
 
 bool WriteLocationManager::SessionIdMap::HasLocationId(const std::string &location_id) const {

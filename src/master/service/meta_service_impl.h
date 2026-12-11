@@ -60,6 +60,10 @@ public:
                           const proto::meta::FinishWriteCacheRequest *request,
                           proto::meta::CommonResponse *response);
 
+    void FinishWriteCachePartial(RequestContext *request_context,
+                                 const proto::meta::FinishWriteCacheRequest *request,
+                                 proto::meta::CommonResponse *response);
+
     void RemoveCache(RequestContext *request_context,
                      const proto::meta::RemoveCacheRequest *request,
                      proto::meta::CommonResponse *response);
@@ -81,6 +85,11 @@ public:
                            proto::meta::GetHostCacheStateResponse *response);
 
 private:
+    void FinishWriteCacheImpl(RequestContext *request_context,
+                              const proto::meta::FinishWriteCacheRequest *request,
+                              proto::meta::CommonResponse *response,
+                              bool partial);
+
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetricsReporter> metrics_reporter_;
     std::shared_ptr<LeaderElector> leader_elector_;

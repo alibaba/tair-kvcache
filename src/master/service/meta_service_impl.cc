@@ -784,6 +784,19 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
 void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                                        const proto::meta::FinishWriteCacheRequest *request,
                                        proto::meta::CommonResponse *response) {
+    FinishWriteCacheImpl(request_context, request, response, false);
+}
+
+void MetaServiceImpl::FinishWriteCachePartial(RequestContext *request_context,
+                                              const proto::meta::FinishWriteCacheRequest *request,
+                                              proto::meta::CommonResponse *response) {
+    FinishWriteCacheImpl(request_context, request, response, true);
+}
+
+void MetaServiceImpl::FinishWriteCacheImpl(RequestContext *request_context,
+                                           const proto::meta::FinishWriteCacheRequest *request,
+                                           proto::meta::CommonResponse *response,
+                                           bool partial) {
     SPAN_TRACER(request_context);
     API_CALL_GUARD("FinishWriteCache", true);
     // 设置响应头
@@ -806,6 +819,11 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
     }
+    if (partial != request->has_retained_blocks()) {
+        CHECK_REQUIRED_FIELDS_VALIDATION("FinishWriteCache", "retained_blocks", true);
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
     BlockMask success_blocks_req;
     ProtoConvert::BlockMaskFromProto(&request->success_blocks(), success_blocks_req);
     std::vector<CacheManager::FinishWriteCacheOptions::ChecksumBatch> checksum_batches;
@@ -816,12 +834,13 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
         batch.checksums.assign(proto_batch.checksums().begin(), proto_batch.checksums().end());
         checksum_batches.push_back(std::move(batch));
     }
+    auto options = CacheManager::FinishWriteCacheOptions::WithChecksumBatches(std::move(checksum_batches));
+    if (partial) {
+        const auto &retained = request->retained_blocks().values();
+        options.retained_blocks.emplace(retained.begin(), retained.end());
+    }
     ErrorCode ec_info = cache_manager_->FinishWriteCache(
-        request_context,
-        request->instance_id(),
-        request->write_session_id(),
-        success_blocks_req,
-        CacheManager::FinishWriteCacheOptions::WithChecksumBatches(std::move(checksum_batches)));
+        request_context, request->instance_id(), request->write_session_id(), success_blocks_req, std::move(options));
 
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
@@ -831,7 +850,7 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
     } else {
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
-        status->set_message("Write cache session finished successfully");
+        status->set_message(partial ? "Write cache session partially finished" : "Write cache session finished successfully");
         KVCM_LOG_INFO("[traceId: %s] FinishWriteCache succeeded, writeSessionId: %s",
                       request->trace_id().c_str(),
                       request->write_session_id().c_str());

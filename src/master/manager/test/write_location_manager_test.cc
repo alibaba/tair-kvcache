@@ -97,6 +97,47 @@ TEST_F(WriteLocationManagerTest, FinishValidationMismatchDoesNotConsumeSession) 
     EXPECT_FALSE(manager_.HasLocationId("id1"));
 }
 
+TEST_F(WriteLocationManagerTest, PartialFinishKeepsOnlyRetainedLocationsUnderOriginalSession) {
+    std::vector<int64_t> expired_keys;
+    std::vector<std::string> expired_locations;
+    manager_.Put("session", "instance", {1, 2, 3}, {"id1", "id2", "id3"}, {"kv"}, 600,
+                 [&](WriteLocationInfoPtr info) {
+                     expired_keys = std::move(info->keys);
+                     expired_locations = std::move(info->location_ids);
+                 });
+    const BlockMask success = BlockMaskVector{true, false, false};
+    const BlockMaskVector overlapping{true, true, false};
+    const BlockMaskVector malformed{false, true};
+    const BlockMaskVector retain{false, true, false};
+    WriteLocationManager::WriteLocationInfo settled;
+    using Result = WriteLocationManager::TakeResult;
+    EXPECT_EQ(Result::BLOCK_MASK_MISMATCH,
+              manager_.GetAndDeleteForFinish("session", "instance", success, 3, {"kv"}, settled, &overlapping));
+    EXPECT_EQ(Result::BLOCK_MASK_MISMATCH,
+              manager_.GetAndDeleteForFinish("session", "instance", success, 3, {"kv"}, settled, &malformed));
+    EXPECT_TRUE(manager_.HasLocationId("id1"));
+    EXPECT_TRUE(manager_.HasLocationId("id2"));
+    EXPECT_TRUE(manager_.HasLocationId("id3"));
+
+    ASSERT_EQ(Result::SUCCESS,
+              manager_.GetAndDeleteForFinish("session", "instance", success, 3, {"kv"}, settled, &retain));
+    EXPECT_EQ((std::vector<int64_t>{1, 2, 3}), settled.keys);
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("id1"));
+    EXPECT_TRUE(manager_.HasLocationId("id2"));
+    EXPECT_FALSE(manager_.HasLocationId("id3"));
+    EXPECT_EQ(Result::ALREADY_PARTIALLY_FINISHED,
+              manager_.GetAndDeleteForFinish("session", "instance", success, 3, {"kv"}, settled, &retain));
+    EXPECT_EQ(Result::ALREADY_PARTIALLY_FINISHED,
+              manager_.GetAndDeleteForFinish("session", "instance", BlockMaskOffset{0}, {}, {}, settled));
+    EXPECT_TRUE(manager_.HasLocationId("id2"));
+
+    manager_.DoCleanup();
+    EXPECT_EQ((std::vector<int64_t>{2}), expired_keys);
+    EXPECT_EQ((std::vector<std::string>{"id2"}), expired_locations);
+    EXPECT_EQ(0u, manager_.ExpireSize());
+}
+
 TEST_F(WriteLocationManagerTest, ExpireLoopTest) {
     manager_.Start();
     manager_.Put("session_1", {1, 2, 3}, {"id1", "id2", "id3"}, 1, [this](WriteLocationInfoPtr info) {

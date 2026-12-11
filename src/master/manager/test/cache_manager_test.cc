@@ -3450,6 +3450,46 @@ TEST_F(CacheManagerTest, TestGetCacheNotExistLocation) {
     }
 }
 
+TEST_F(CacheManagerTest, PartialFinishPublishesPrefixWithoutConsumingRetainedWrite) {
+    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(request_context_.get(),
+                                                     "default",
+                                                     "test_instance",
+                                                     64,
+                                                     createLocationSpecInfos(),
+                                                     createModelDeployment(),
+                                                     std::vector<LocationSpecGroup>(),
+                                                     CacheManager::QueryType::QT_UNSPECIFIED,
+                                                     std::nullopt).first);
+    const KeyVector keys{101, 102};
+    auto [start_status, write] =
+        cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 600);
+    ASSERT_EQ(EC_OK, start_status);
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+
+    auto finish = CacheManager::FinishWriteCacheOptions::WithChecksumBatches({{"tp0", {"completed", ""}}});
+    finish.retained_blocks = BlockMaskVector{false, true};
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(request_context_.get(), "test_instance", write.write_session_id(),
+                                               BlockMaskVector{true, false}, std::move(finish)));
+    EXPECT_EQ(1u, cache_manager_->write_location_manager_->ExpireSize());
+    EXPECT_EQ(EC_DUPLICATE_ENTITY,
+              cache_manager_->FinishWriteCache(request_context_.get(), "test_instance", write.write_session_id(),
+                                               BlockMaskOffset{0}));
+
+    auto [lookup_status, locations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                                      "test_instance",
+                                                                      CacheManager::QueryType::QT_PREFIX_MATCH,
+                                                                      keys,
+                                                                      {},
+                                                                      BlockMaskOffset{0},
+                                                                      0,
+                                                                      {});
+    ASSERT_EQ(EC_OK, lookup_status);
+    ASSERT_EQ(1u, locations.cache_locations_view().size());
+    ASSERT_FALSE(locations.cache_locations_view()[0].location_specs().empty());
+    EXPECT_EQ("completed", locations.cache_locations_view()[0].location_specs()[0].checksum());
+}
+
 TEST_F(CacheManagerTest, TestFinishWriteCacheWithBlockMask) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     ASSERT_EQ(expected,

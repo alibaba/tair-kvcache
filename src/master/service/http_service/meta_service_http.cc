@@ -191,6 +191,8 @@ void MetaServiceHttp::RegisterHandler() {
         co_await handler(req, res);
     });
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, finishWriteCache, FinishWriteCache, Common, FinishWriteCache);
+    REGISTER_HTTP_HANDLER_FOR_META_SERVICE(
+        Post, finishWriteCachePartial, FinishWriteCache, Common, FinishWriteCachePartial);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, removeCache, RemoveCache, Common, RemoveCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, trimCache, TrimCache, Common, TrimCache);
     REGISTER_HTTP_HANDLER_FOR_META_SERVICE(Post, getClusterInfo, GetClusterInfo, GetClusterInfo, GetClusterInfo);
@@ -333,8 +335,23 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
 MetaServiceHttp::FinishWriteCache(coro_http::coro_http_connection *http_conn,
                                   proto::meta::FinishWriteCacheRequest *request,
                                   proto::meta::CommonResponse *response) {
+    return FinishWriteCacheImpl(http_conn, request, response, false);
+}
+
+async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
+MetaServiceHttp::FinishWriteCachePartial(coro_http::coro_http_connection *http_conn,
+                                         proto::meta::FinishWriteCacheRequest *request,
+                                         proto::meta::CommonResponse *response) {
+    return FinishWriteCacheImpl(http_conn, request, response, true);
+}
+
+async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
+MetaServiceHttp::FinishWriteCacheImpl(coro_http::coro_http_connection *http_conn,
+                                      proto::meta::FinishWriteCacheRequest *request,
+                                      proto::meta::CommonResponse *response,
+                                      bool partial) {
     return DispatchRequest(
-        http_conn, request, response, [this, request, response](RequestContext *request_context) -> CachedJsonResponse {
+        http_conn, request, response, [this, request, response, partial](RequestContext *request_context) -> CachedJsonResponse {
             API_CONTEXT_GET_AND_INIT_COLLECTOR(FinishWriteCache, std::nullopt);
             request_context->InitMetricsCollector(std::move(metrics_collector));
             KVCM_LOG_INFO("[traceId: %s] FinishWriteCache called with instance id: %s, write session id: %s",
@@ -344,7 +361,11 @@ MetaServiceHttp::FinishWriteCache(coro_http::coro_http_connection *http_conn,
             KVCM_LOG_DEBUG("[traceId: %s] FinishWriteCache request details: %s",
                            request->trace_id().c_str(),
                            request->ShortDebugString().c_str());
-            meta_service_impl_->FinishWriteCache(request_context, request, response);
+            if (partial) {
+                meta_service_impl_->FinishWriteCachePartial(request_context, request, response);
+            } else {
+                meta_service_impl_->FinishWriteCache(request_context, request, response);
+            }
             return request_context->TakeReusableResponseJson();
         });
 }

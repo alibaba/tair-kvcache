@@ -464,11 +464,7 @@ message LocationSpecChecksumBatch {
     repeated string checksums = 2;
 }
 
-// 写入为简单起见, 先设计为原子性接口, 全成功或全失败
-// 结束对指定 blockKeys 的写入(要保证所有 blockKeys 对应 value 都已完成写入),
-// 若客户端未调用该接口或写入长时间未完成,
-// 服务端会视为写入失败并将本次Request所有meta清除. 客户端调用完这个接口后,
-// 服务端还会对所有 blockKeys 进行检查
+// Decisions refer to the compact allocation order returned by StartWriteCache.
 message FinishWriteCacheRequest {
     string trace_id = 1;
     string instance_id = 2;
@@ -482,6 +478,11 @@ message FinishWriteCacheRequest {
     // algorithm. Duplicate/empty spec names or malformed batch sizes are rejected
     // without consuming the write session.
     repeated LocationSpecChecksumBatch checksum_batches = 6;
+    // Required by /api/finishWriteCachePartial, rejected by finishWriteCache.
+    // A true bit holds that allocation until the original lease expires.
+    // Retained positions cannot also be successful. The request must settle
+    // at least one position and retain at least one position.
+    BoolMasksType retained_blocks = 7;
 }
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况

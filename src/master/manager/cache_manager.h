@@ -216,6 +216,7 @@ public:
         // Failed positions and positions whose location
         // omits that spec are ignored.
         std::vector<ChecksumBatch> checksum_batches;
+        std::optional<BlockMaskVector> retained_blocks;
 
         static FinishWriteCacheOptions
         WithWriteLocationInfo(std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal) {
