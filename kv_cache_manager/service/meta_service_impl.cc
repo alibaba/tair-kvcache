@@ -517,9 +517,9 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Cache locations retrieved successfully");
-        KVCM_LOG_INFO("[traceId: %s] GetCacheLocation succeeded, returned %d locations",
-                      request->trace_id().c_str(),
-                      response->locations_size());
+        KVCM_LOG_DEBUG("[traceId: %s] GetCacheLocation succeeded, returned %d locations",
+                       request->trace_id().c_str(),
+                       response->locations_size());
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
@@ -780,10 +780,10 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Write cache session started successfully");
-        KVCM_LOG_INFO("[traceId: %s] StartWriteCache succeeded, writeSessionId: %s, returned %d locations",
-                      request->trace_id().c_str(),
-                      write_session_id_res.c_str(),
-                      response->locations_size());
+        KVCM_LOG_DEBUG("[traceId: %s] StartWriteCache succeeded, writeSessionId: %s, returned %d locations",
+                       request->trace_id().c_str(),
+                       write_session_id_res.c_str(),
+                       response->locations_size());
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
@@ -839,9 +839,9 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Write cache session finished successfully");
-        KVCM_LOG_INFO("[traceId: %s] FinishWriteCache succeeded, writeSessionId: %s",
-                      request->trace_id().c_str(),
-                      request->write_session_id().c_str());
+        KVCM_LOG_DEBUG("[traceId: %s] FinishWriteCache succeeded, writeSessionId: %s",
+                       request->trace_id().c_str(),
+                       request->write_session_id().c_str());
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }

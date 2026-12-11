@@ -1,6 +1,7 @@
 #include "kv_cache_manager/service/service_request_executor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -45,7 +46,7 @@ struct ServiceRequestExecutor::State {
         snapshot.queued = queue.size();
         snapshot.running = running;
         snapshot.discarding = discarding;
-        snapshot.completion_tokens = completion_tokens;
+        snapshot.completion_tokens = completion_tokens.load(std::memory_order_acquire);
         snapshot.rejected = rejected;
         snapshot.discarded = discarded;
         snapshot.queue_wait = queue_wait;
@@ -64,8 +65,10 @@ struct ServiceRequestExecutor::State {
     const std::size_t queue_capacity;
     bool closed = false;
     std::size_t running = 0;
+    std::size_t waiting_workers = 0;
+    std::size_t drain_waiters = 0;
     std::size_t discarding = 0;
-    std::size_t completion_tokens = 0;
+    std::atomic<std::size_t> completion_tokens{0};
     std::size_t rejected = 0;
     std::size_t discarded = 0;
     QueueWaitStats queue_wait;
@@ -81,11 +84,12 @@ struct ServiceRequestExecutor::CompletionLease {
     explicit CompletionLease(std::shared_ptr<State> state) : state(std::move(state)) {}
 
     ~CompletionLease() {
-        if (accepted) {
+        if (accepted && state->completion_tokens.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             // Use the same mutex as Drain to avoid losing the final wakeup.
             std::lock_guard<std::mutex> lock(state->mutex);
-            --state->completion_tokens;
-            state->changed.notify_all();
+            if (state->drain_waiters > 0) {
+                state->changed.notify_all();
+            }
         }
     }
 
@@ -137,6 +141,7 @@ ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request t
     // Keep a local lease until after the lock is released. If queue allocation
     // throws, destroying a temporary Entry cannot acquire this mutex again.
     std::shared_ptr<CompletionLease> lease;
+    bool should_notify = false;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (auto rejection = state_->RejectIfUnavailable()) {
@@ -146,13 +151,16 @@ ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request t
         state_->AccumulateQueueDepth(State::Clock::now());
         state_->queue.push_back({std::move(task), CompletionToken(lease), {}});
         state_->queue_length_max = std::max(state_->queue_length_max, state_->queue.size());
-        ++state_->completion_tokens;
+        state_->completion_tokens.fetch_add(1, std::memory_order_relaxed);
         lease->accepted = true;
         // Timestamp only successful admission, after any deque allocation and
         // before a worker can claim the task. Wall-clock changes do not matter.
         state_->queue.back().enqueued_at = std::chrono::steady_clock::now();
+        should_notify = state_->waiting_workers > 0;
     }
-    state_->work_available.notify_one();
+    if (should_notify) {
+        state_->work_available.notify_one();
+    }
     return SubmitResult::kAccepted;
 }
 
@@ -207,10 +215,12 @@ void ServiceRequestExecutor::Drain() {
         return;
     }
     std::unique_lock<std::mutex> lock(state_->mutex);
+    ++state_->drain_waiters;
     state_->changed.wait(lock, [&] {
         return state_->queue.empty() && state_->running == 0 && state_->discarding == 0 &&
-               state_->completion_tokens == 0;
+               state_->completion_tokens.load(std::memory_order_acquire) == 0;
     });
+    --state_->drain_waiters;
 }
 
 void ServiceRequestExecutor::Join() {
@@ -253,7 +263,11 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state) {
             State::Entry entry;
             {
                 std::unique_lock<std::mutex> lock(state->mutex);
-                state->work_available.wait(lock, [&] { return state->closed || !state->queue.empty(); });
+                if (!state->closed && state->queue.empty()) {
+                    ++state->waiting_workers;
+                    state->work_available.wait(lock, [&] { return state->closed || !state->queue.empty(); });
+                    --state->waiting_workers;
+                }
                 if (state->queue.empty()) {
                     return;
                 }
@@ -277,6 +291,7 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state) {
             }
             entry.task.run(std::move(entry.completion));
         }
+        bool notify_drain = false;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             --state->running;
@@ -285,8 +300,11 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state) {
             ++state->execution_time.count;
             state->execution_time.sum_us += execution_us;
             state->execution_time.max_us = std::max(state->execution_time.max_us, execution_us);
+            notify_drain = state->drain_waiters > 0 && state->running == 0 && state->queue.empty();
         }
-        state->changed.notify_all();
+        if (notify_drain) {
+            state->changed.notify_all();
+        }
     }
 }
 
