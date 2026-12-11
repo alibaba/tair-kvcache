@@ -15,7 +15,7 @@ public:
      * 测试说明：
      * 1. 编译指令：bazel test ... --config=client_with_cuda,目前只测了tcp的情况
      * 2.
-     * mooncake单机部署：https://alidocs.dingtalk.com/i/nodes/20eMKjyp810mMdK4HQ06BE9qJxAZB1Gv?cid=319308789%3A5750508195&utm_source=im&utm_scene=team_space&iframeQuery=utm_medium%3Dim_card%26utm_source%3Dim&utm_medium=im_card&corpId=dingd8e1123006514592
+     * mooncake单机部署：参考 Mooncake 官方部署文档
      */
     void SetUp() override {
         sdk_backend_config_ = std::make_shared<MooncakeSdkConfig>();
