@@ -26,6 +26,7 @@ public:
     bool RemovePublisher(const std::string &unique_name);
     std::shared_ptr<EventPublisher> GetPublisher(const std::string &unique_name) const;
     bool HasPublisher(const std::string &unique_name) const;
+    bool HasAnyPublisher() const noexcept { return has_publishers_.load(std::memory_order_acquire); }
     std::vector<std::string> ListPublishers() const;
     void ClearPublishers();
     // 事件推送
@@ -44,5 +45,6 @@ private:
     mutable std::shared_mutex publishers_mutex_; // 读写锁支持动态注册
 
     std::atomic<bool> initialized_{false};
+    std::atomic<bool> has_publishers_{false};
 };
 } // namespace kv_cache_manager

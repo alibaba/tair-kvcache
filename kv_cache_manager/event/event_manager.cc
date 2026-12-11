@@ -28,6 +28,7 @@ bool EventManager::Stop() {
         }
     }
     registered_publishers_.clear();
+    has_publishers_.store(false, std::memory_order_release);
     return true;
 }
 
@@ -43,6 +44,7 @@ bool EventManager::RegisterPublisher(const std::string &unique_name, std::shared
         return false;
     }
     registered_publishers_[unique_name] = publisher;
+    has_publishers_.store(true, std::memory_order_release);
     publisher->set_name(unique_name);
     KVCM_LOG_INFO("Publisher with name %s registered", unique_name.c_str());
     return true;
@@ -59,6 +61,7 @@ bool EventManager::RemovePublisher(const std::string &unique_name) {
         it->second->Stop();
     }
     registered_publishers_.erase(it);
+    has_publishers_.store(!registered_publishers_.empty(), std::memory_order_release);
     KVCM_LOG_INFO("Publisher with name %s removed", unique_name.c_str());
     return true;
 }
@@ -91,6 +94,7 @@ void EventManager::ClearPublishers() {
         }
     }
     registered_publishers_.clear();
+    has_publishers_.store(false, std::memory_order_release);
     KVCM_LOG_INFO("All publishers cleared");
 }
 
@@ -98,6 +102,9 @@ bool EventManager::Publish(const std::shared_ptr<BaseEvent> &event) {
     if (!event) {
         KVCM_LOG_ERROR("Invalid event to publish");
         return false;
+    }
+    if (!has_publishers_.load(std::memory_order_acquire)) {
+        return true;
     }
     KVCM_LOG_DEBUG("Publishing event ID: %s", event->event_id().c_str());
 

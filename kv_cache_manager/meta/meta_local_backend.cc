@@ -2055,13 +2055,11 @@ ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_c
     bool read_error = false;
     for (size_t i = 0; i < heap.size() && remaining > 0; ++i) {
         const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
-        const size_t visited = cache_->ApplyToOldestEntriesInShard(
+        const size_t visited = cache_->ApplyToOldestKeyValuesInShard(
             heap[i].second,
             batch,
             [&out_candidates, &read_error, require_read_success](const std::string_view &key_sv,
-                                                                 Cache::ObjectPtr value,
-                                                                 size_t /*charge*/,
-                                                                 const Cache::CacheItemHelper * /*helper*/) {
+                                                                 Cache::ObjectPtr value) {
                 if (read_error || key_sv.size() != sizeof(KeyType)) {
                     return;
                 }

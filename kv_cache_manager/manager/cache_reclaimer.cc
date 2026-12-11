@@ -292,6 +292,19 @@ std::uint64_t CacheReclaimer::GetPredictedDeletedKeys(const std::string &instanc
 }
 
 void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcept {
+    if (!handler.instance_pending_locations_.empty()) {
+        auto &inst_blocks = pending_locations_.GetOrCreateInstance(handler.ins_id_);
+        for (const auto &pending_location : handler.instance_pending_locations_) {
+            const auto [_, inserted] = pending_locations_.InsertInBlockMap(
+                inst_blocks, pending_location.block_key, pending_location.location_id);
+            if (!inserted) {
+                KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
+                               handler.ins_id_.c_str(),
+                               pending_location.block_key,
+                               pending_location.location_id.c_str());
+            }
+        }
+    }
     if (!handler.pending_locations_.empty()) {
         auto &inst_blocks = pending_locations_.GetOrCreateInstance(handler.ins_id_);
         for (const auto &pending_location : handler.pending_locations_) {
@@ -376,6 +389,18 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
 void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept {
     DisableCredit(handler, nullptr);
 
+    if (!handler.instance_pending_locations_.empty()) {
+        auto *inst_blocks = pending_locations_.FindInstanceMutable(handler.ins_id_);
+        if (inst_blocks != nullptr) {
+            for (const auto &pending_location : handler.instance_pending_locations_) {
+                pending_locations_.EraseInBlockMap(
+                    *inst_blocks, pending_location.block_key, pending_location.location_id);
+            }
+            if (inst_blocks->empty()) {
+                pending_locations_.PruneEmptyInstance(handler.ins_id_);
+            }
+        }
+    }
     if (!handler.pending_locations_.empty()) {
         auto *inst_blocks = pending_locations_.FindInstanceMutable(handler.ins_id_);
         for (const auto &pending_location : handler.pending_locations_) {
@@ -1555,11 +1580,17 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                      std::uint64_t &out_predicted_deleted_keys,
                                      AgeStats &out_create_age_stats,
                                      bool eligibility_only,
-                                     bool maintenance_read) noexcept {
+                                     bool maintenance_read,
+                                     std::vector<std::uint8_t> *out_eligible) noexcept {
     const std::string &ins_id = instance_info->instance_id();
     const std::string &ins_gr = instance_info->instance_group_name();
+    const bool eligible_bitmap_mode = eligibility_only && out_eligible != nullptr;
 
-    out_loc_ids.clear();
+    if (eligible_bitmap_mode) {
+        out_eligible->clear();
+    } else {
+        out_loc_ids.clear();
+    }
     out_bytes_by_type.fill(0);
     out_location_counts_by_type.fill(0);
     out_predicted_deleted_keys = 0;
@@ -1626,7 +1657,25 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     // inspect the cache location status of each block and get the
     // filtered location ID vecs
     const bool in_storage_type_eviction_zone = water_level_exceed.CheckStorageTypeWaterLevelExceed();
-    out_loc_ids.reserve(result_block_count);
+    if (eligible_bitmap_mode) {
+        out_eligible->assign(result_block_count, 0);
+    } else {
+        out_loc_ids.reserve(result_block_count);
+    }
+
+    // Hoist per-storage-type pending quota snapshot out of the per-block loop
+    // to avoid repeated std::string(ins_gr) heap allocations and std::map lookups.
+    std::array<PendingQuota, static_cast<std::size_t>(DataStorageType::COUNT)> initial_quota_by_type{};
+    if (!eligibility_only && !pending_quota_by_group_type_.empty()) {
+        for (const auto &[key, quota] : pending_quota_by_group_type_) {
+            if (key.instance_group == ins_gr) {
+                const std::size_t idx = ToIndex(key.storage_type);
+                if (idx < initial_quota_by_type.size()) {
+                    initial_quota_by_type[idx] = quota;
+                }
+            }
+        }
+    }
 
     // 多层存储 keep_both 配套：构建"冷层" storage 集合（迁移策略的 target_storage）。
     // 在"总水位超限"分支下，对同时拥有冷/热副本的 block 优先淘汰热(源)副本、保留冷副本，
@@ -1697,7 +1746,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     };
 
-    const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
+    const int64_t now_us = eligibility_only ? 0 : TimestampUtil::GetCurrentTimeUs();
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     std::uint64_t selected_total_bytes = 0;
@@ -1705,6 +1754,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
+        bool block_eligible = false;
 
         // 总水位超限分支：若 block 同时有冷层与非冷层(热/源)副本，则只淘汰已被冷层覆盖的热副本、保留冷副本。
         bool keep_cold_evict_hot = false;
@@ -1741,6 +1791,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
 
         for_each_block_location(block_idx, [&](const CacheLocationConstPtr &loc_ptr) {
+            if (eligible_bitmap_mode && block_eligible) {
+                return;
+            }
             if (!loc_ptr) {
                 return;
             }
@@ -1807,13 +1860,15 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 // Discovery must not reserve a budget for unselected candidates.
                 // Admission below re-runs the same eligibility rules on fresh maps.
                 if (eligibility_only) {
-                    loc_id_vec.emplace_back(loc.id());
+                    if (eligible_bitmap_mode) {
+                        block_eligible = true;
+                    } else {
+                        loc_id_vec.emplace_back(loc.id());
+                    }
                     return;
                 }
 
-                const auto quota_it = pending_quota_by_group_type_.find({ins_gr, base_type});
-                const PendingQuota current_quota =
-                    quota_it == pending_quota_by_group_type_.end() ? PendingQuota{} : quota_it->second;
+                const PendingQuota &current_quota = initial_quota_by_type[type_idx];
                 const std::uint64_t location_bytes = GetLocationBytes(loc);
 
                 const bool location_limit_reached =
@@ -1862,23 +1917,30 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 }
             }
         });
-        if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
-            out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+        if (eligible_bitmap_mode) {
+            (*out_eligible)[block_idx] = block_eligible ? 1 : 0;
+        } else {
+            if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
+                out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+            }
+            out_loc_ids.emplace_back(std::move(loc_id_vec));
         }
-        out_loc_ids.emplace_back(std::move(loc_id_vec));
     }
     if (maintenance_read) {
         KeyVector rejected_keys;
         for (size_t i = 0; i < batch.size(); ++i) {
-            if (out_loc_ids[i].empty()) {
+            const bool rejected = eligible_bitmap_mode ? ((*out_eligible)[i] == 0) : out_loc_ids[i].empty();
+            if (rejected) {
                 rejected_keys.push_back(batch[i]);
             }
         }
         // Yield keys with no deletable locations so later samples can reach
         // other cold candidates, regardless of the rejected location types.
-        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-            indexer && indexer->SupportsWriteSession() && !rejected_keys.empty()) {
-            METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(rejected_keys);
+        if (!rejected_keys.empty()) {
+            if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
+                indexer && indexer->SupportsWriteSession()) {
+                METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(rejected_keys);
+            }
         }
     }
     if (create_age_count == 0) {
@@ -2144,35 +2206,55 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     CacheLocationDelRequest final_req{ins_id, {}, {}, req.delay};
     final_req.block_keys.reserve(req.block_keys.size());
     final_req.location_ids.reserve(req.location_ids.size());
-    std::vector<PendingLocationKey> pending_locations;
+    std::vector<InstancePendingLocation> pending_locations;
     pending_locations.reserve(req.block_keys.size());
-    PendingLocationIndex::BlockMap request_pending_blocks;
-    request_pending_blocks.reserve(req.block_keys.size());
+    submit_seen_blocks_.clear();
+    submit_seen_blocks_.reserve(req.block_keys.size());
+    std::unordered_map<std::int64_t, PendingLocationIndex::LocationList> dup_block_locs;
     const auto *existing_inst_blocks = pending_locations_.FindInstance(ins_id);
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
+            const std::int64_t block_key = req.block_keys[i];
+            const auto &locs = req.location_ids[i];
             blk_count = SaturatingAdd(blk_count, 1);
-            loc_count = SaturatingAdd(loc_count, req.location_ids[i].size());
-            final_req.block_keys.emplace_back(req.block_keys[i]);
-            final_req.location_ids.emplace_back(req.location_ids[i]);
-            auto &seen_locs = request_pending_blocks[req.block_keys[i]];
-            for (const auto &location_id : req.location_ids[i]) {
-                if (!seen_locs.Insert(location_id)) {
+            loc_count = SaturatingAdd(loc_count, locs.size());
+            final_req.block_keys.emplace_back(block_key);
+            final_req.location_ids.emplace_back(locs);
+
+            const bool first_block_occurrence = submit_seen_blocks_.insert(block_key).second;
+            const bool need_exact_dedup = !first_block_occurrence || locs.size() > 1;
+            PendingLocationIndex::LocationList *seen_locs = nullptr;
+            if (need_exact_dedup) {
+                auto [dup_it, inserted] = dup_block_locs.try_emplace(block_key);
+                seen_locs = &dup_it->second;
+                if (inserted && !first_block_occurrence) {
+                    // Seed with earlier occurrence(s) of this block_key in this request.
+                    for (std::size_t prev = 0; prev < final_req.block_keys.size() - 1; ++prev) {
+                        if (final_req.block_keys[prev] == block_key) {
+                            for (const auto &prev_loc : final_req.location_ids[prev]) {
+                                seen_locs->Insert(prev_loc);
+                            }
+                        }
+                    }
+                }
+            }
+            for (const auto &location_id : locs) {
+                if (seen_locs != nullptr && !seen_locs->Insert(location_id)) {
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing duplicate location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                if (PendingLocationIndex::ContainsInBlockMap(existing_inst_blocks, req.block_keys[i], location_id)) {
+                if (PendingLocationIndex::ContainsInBlockMap(existing_inst_blocks, block_key, location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing pending location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                pending_locations.emplace_back(PendingLocationKey{ins_id, req.block_keys[i], location_id});
+                pending_locations.emplace_back(InstancePendingLocation{block_key, location_id});
             }
         }
     }
@@ -2239,14 +2321,15 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                    predicted_deleted_keys,
                                    submitted_at,
                                    credit_deadline,
-                                   std::move(submit_result.future));
+                                   std::move(submit_result.future),
+                                   std::move(submit_result.ready));
     AddDeleteHandlerState(delete_handlers_.front());
 
     METRICS_(cache_reclaimer, block_submit_count) += blk_count;
     METRICS_(cache_reclaimer, location_submit_count) += loc_count;
     METRICS_(cache_reclaimer, delete_submit_count) += 1;
 
-    if (event_manager_ != nullptr) {
+    if (event_manager_ != nullptr && event_manager_->HasAnyPublisher()) {
         auto reclaim_submit_event = std::make_shared<CacheReclaimSubmitEvent>(ins_id);
         reclaim_submit_event->SetEventTriggerTime();
         reclaim_submit_event->SetAdditionalArgs(final_req.block_keys, final_req.location_ids, final_req.delay.count());
@@ -2309,6 +2392,7 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
 }
 
 void CacheReclaimer::HandleDelRes() noexcept {
+    const auto now = std::chrono::steady_clock::now();
     auto it_pre = delete_handlers_.before_begin();
     auto it = delete_handlers_.begin();
     while (it != delete_handlers_.end()) {
@@ -2328,7 +2412,16 @@ void CacheReclaimer::HandleDelRes() noexcept {
             continue;
         }
 
-        const auto future_status = it->fut_.wait_for(std::chrono::seconds::zero());
+        // Fast non-blocking readiness check avoids libstdc++ (GCC <= 10)
+        // futex_wait_until + kernel timer_slack sleep on wait_for(0).
+        std::future_status future_status = std::future_status::timeout;
+        if (it->ready_ != nullptr) {
+            if (it->ready_->load(std::memory_order_acquire)) {
+                future_status = std::future_status::ready;
+            }
+        } else {
+            future_status = it->fut_.wait_for(std::chrono::seconds::zero());
+        }
         if (future_status == std::future_status::ready) {
             bool terminal = false;
             ErrorCode result_code = ErrorCode::EC_ERROR;
@@ -2389,7 +2482,7 @@ void CacheReclaimer::HandleDelRes() noexcept {
                 it->outcome_unknown_reported_ = true;
             }
             DisableCredit(*it, "deferred future");
-        } else if (it->credit_enabled_ && std::chrono::steady_clock::now() >= it->credit_deadline_) {
+        } else if (it->credit_enabled_ && now >= it->credit_deadline_) {
             METRICS_(cache_reclaimer, credit_timeout_count) += 1;
             DisableCredit(*it, "credit deadline exceeded");
         }
@@ -3143,7 +3236,8 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
                                              const std::uint64_t predicted_deleted_keys,
                                              const std::chrono::steady_clock::time_point submitted_at,
                                              const std::chrono::steady_clock::time_point credit_deadline,
-                                             std::future<PlanExecuteResult> fut)
+                                             std::future<PlanExecuteResult> fut,
+                                             std::shared_ptr<std::atomic<bool>> ready)
     : req_ctx_(std::move(req_ctx))
     , ins_id_(std::move(ins_id))
     , ins_gr_(std::move(ins_gr))
@@ -3157,7 +3251,37 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
     , credit_deadline_(credit_deadline)
     , credit_enabled_(true)
     , outcome_unknown_reported_(false)
-    , fut_(std::move(fut)) {}
+    , fut_(std::move(fut))
+    , ready_(std::move(ready)) {}
+
+CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req_ctx,
+                                             std::string ins_id,
+                                             std::string ins_gr,
+                                             const std::uint64_t blk_count,
+                                             const std::uint64_t loc_count,
+                                             std::vector<InstancePendingLocation> instance_pending_locations,
+                                             BytesByStorageType bytes_by_type,
+                                             CountsByStorageType location_counts_by_type,
+                                             const std::uint64_t predicted_deleted_keys,
+                                             const std::chrono::steady_clock::time_point submitted_at,
+                                             const std::chrono::steady_clock::time_point credit_deadline,
+                                             std::future<PlanExecuteResult> fut,
+                                             std::shared_ptr<std::atomic<bool>> ready)
+    : req_ctx_(std::move(req_ctx))
+    , ins_id_(std::move(ins_id))
+    , ins_gr_(std::move(ins_gr))
+    , blk_count_(blk_count)
+    , loc_count_(loc_count)
+    , instance_pending_locations_(std::move(instance_pending_locations))
+    , bytes_by_type_(std::move(bytes_by_type))
+    , location_counts_by_type_(std::move(location_counts_by_type))
+    , predicted_deleted_keys_(predicted_deleted_keys)
+    , submitted_at_(submitted_at)
+    , credit_deadline_(credit_deadline)
+    , credit_enabled_(true)
+    , outcome_unknown_reported_(false)
+    , fut_(std::move(fut))
+    , ready_(std::move(ready)) {}
 
 void CacheReclaimer::WorkerRoutine() {
     while (!worker_stop_) {

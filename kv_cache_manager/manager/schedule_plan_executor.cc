@@ -63,8 +63,16 @@ const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupR
 } // namespace
 
 struct SchedulePlanExecutor::PromiseCompletion {
-    explicit PromiseCompletion(std::shared_ptr<std::promise<PlanExecuteResult>> promise)
-        : promise_(std::move(promise)) {}
+    explicit PromiseCompletion(std::shared_ptr<std::promise<PlanExecuteResult>> promise,
+                               std::shared_ptr<std::atomic<bool>> ready = nullptr)
+        : promise_(std::move(promise)), ready_(std::move(ready)) {}
+
+    ~PromiseCompletion() {
+        // Ensure a dropped/broken completion still signals polling callers.
+        if (ready_) {
+            ready_->store(true, std::memory_order_release);
+        }
+    }
 
     void Complete(PlanExecuteResult result) noexcept {
         if (completed_.exchange(true, std::memory_order_acq_rel)) {
@@ -78,6 +86,9 @@ struct SchedulePlanExecutor::PromiseCompletion {
         } catch (...) {
             KVCM_LOG_ERROR("complete schedule plan executor promise failed with unknown exception");
         }
+        if (ready_) {
+            ready_->store(true, std::memory_order_release);
+        }
     }
 
     void Complete(ErrorCode error_code, const std::string &error_message) noexcept {
@@ -86,6 +97,7 @@ struct SchedulePlanExecutor::PromiseCompletion {
 
 private:
     std::shared_ptr<std::promise<PlanExecuteResult>> promise_;
+    std::shared_ptr<std::atomic<bool>> ready_;
     std::atomic<bool> completed_{false};
 };
 
@@ -1004,7 +1016,8 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetad
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
-    auto completion = std::make_shared<PromiseCompletion>(promise);
+    auto ready = std::make_shared<std::atomic<bool>>(false);
+    auto completion = std::make_shared<PromiseCompletion>(promise, ready);
     auto execute_task = [this, completion, task]() {
         try {
             completion->Complete(DoEventReportMetadataDelTask(task));
@@ -1021,7 +1034,7 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetad
     if (!SubmitRaw(execute_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim)) {
         return {};
     }
-    return AsyncDeleteSubmitResult{true, std::move(future)};
+    return AsyncDeleteSubmitResult{true, std::move(future), std::move(ready)};
 }
 
 PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task) {
@@ -1204,7 +1217,8 @@ SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                             std::function<LocationDelAdmissionResult()> prepare) {
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
-    auto completion = std::make_shared<PromiseCompletion>(promise);
+    auto ready = std::make_shared<std::atomic<bool>>(false);
+    auto completion = std::make_shared<PromiseCompletion>(promise, ready);
     auto admission_task = [this, completion, delay, prepare = std::move(prepare)]() {
         RunDeleteAdmission(completion, delay, prepare, ScheduleTaskClass::kReclaim);
     };
@@ -1214,7 +1228,7 @@ SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
     if (!SubmitRaw(admission_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim)) {
         return AsyncDeleteSubmitResult{};
     }
-    return AsyncDeleteSubmitResult{true, std::move(future)};
+    return AsyncDeleteSubmitResult{true, std::move(future), std::move(ready)};
 }
 
 bool SchedulePlanExecutor::SubmitNonBlocking(const CacheMetaDelRequest &req, ScheduleTaskClass task_class) {

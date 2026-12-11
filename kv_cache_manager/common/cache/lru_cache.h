@@ -402,6 +402,10 @@ public: // other function definitions
             void(const std::string_view &key, Cache::ObjectPtr value, size_t charge, const Cache::CacheItemHelper *helper)>
             &callback);
 
+    size_t ApplyToOldestKeyValues(
+        size_t count,
+        const std::function<void(const std::string_view &key, Cache::ObjectPtr value)> &callback);
+
     // Applies `callback` to the next `count` entries in an oldest-to-newest
     // sampling scan while holding the shard mutex. A scan may wrap once but
     // visits each entry at most once. The independent cursor is advanced
@@ -581,6 +585,11 @@ public:
         const std::function<
             void(const std::string_view &key, ObjectPtr value, size_t charge, const CacheItemHelper *helper)> &callback)
         override;
+
+    size_t ApplyToOldestKeyValuesInShard(
+        uint32_t shard_id,
+        size_t count,
+        const std::function<void(const std::string_view &key, ObjectPtr value)> &callback) override;
 
     size_t ApplyToNextOldestEntriesInShard(
         uint32_t shard_id,

@@ -503,6 +503,21 @@ public: // functions
         return 0;
     }
 
+    // Lightweight variant of ApplyToOldestEntriesInShard that omits charge/helper
+    // computation (avoiding per-entry metadata charge / malloc_usable_size overhead).
+    virtual size_t ApplyToOldestKeyValuesInShard(
+        uint32_t shard_id,
+        size_t count,
+        const std::function<void(const std::string_view &key, ObjectPtr obj)> &callback) {
+        if (!callback) {
+            return 0;
+        }
+        return ApplyToOldestEntriesInShard(
+            shard_id, count, [&callback](const std::string_view &key, ObjectPtr obj, size_t, const CacheItemHelper *) {
+                callback(key, obj);
+            });
+    }
+
     // Applies a callback to the next `count` entries in one shard's oldest-to-
     // newest sampling scan. The scan cursor advances independently of LRU
     // order, so repeated calls make progress without marking entries as hits
@@ -851,6 +866,13 @@ public:
             void(const std::string_view &key, ObjectPtr value, size_t charge, const CacheItemHelper *helper)> &callback)
         override {
         return target_->ApplyToOldestEntriesInShard(shard_id, count, callback);
+    }
+
+    size_t ApplyToOldestKeyValuesInShard(
+        uint32_t shard_id,
+        size_t count,
+        const std::function<void(const std::string_view &key, ObjectPtr value)> &callback) override {
+        return target_->ApplyToOldestKeyValuesInShard(shard_id, count, callback);
     }
 
     size_t ApplyToNextOldestEntriesInShard(

@@ -388,6 +388,11 @@ private:
     // workers; incremented on submit, decremented on task completion
     std::atomic<std::size_t> in_flight_sampling_tasks_{0};
 
+    struct InstancePendingLocation {
+        std::int64_t block_key;
+        std::string location_id;
+    };
+
     // a singly-linked list to help inspect the deleting result in a
     // non-blocking way
     struct DeleteHandler {
@@ -397,6 +402,7 @@ private:
         const std::uint64_t blk_count_;
         const std::uint64_t loc_count_;
         const std::vector<PendingLocationKey> pending_locations_;
+        const std::vector<InstancePendingLocation> instance_pending_locations_;
         const BytesByStorageType bytes_by_type_;
         const CountsByStorageType location_counts_by_type_;
         const std::uint64_t predicted_deleted_keys_;
@@ -405,6 +411,7 @@ private:
         bool credit_enabled_;
         bool outcome_unknown_reported_;
         std::future<PlanExecuteResult> fut_;
+        std::shared_ptr<std::atomic<bool>> ready_;
 
         DeleteHandler(std::shared_ptr<RequestContext> req_ctx,
                       std::string ins_id,
@@ -417,7 +424,22 @@ private:
                       std::uint64_t predicted_deleted_keys,
                       std::chrono::steady_clock::time_point submitted_at,
                       std::chrono::steady_clock::time_point credit_deadline,
-                      std::future<PlanExecuteResult> fut);
+                      std::future<PlanExecuteResult> fut,
+                      std::shared_ptr<std::atomic<bool>> ready = nullptr);
+
+        DeleteHandler(std::shared_ptr<RequestContext> req_ctx,
+                      std::string ins_id,
+                      std::string ins_gr,
+                      std::uint64_t blk_count,
+                      std::uint64_t loc_count,
+                      std::vector<InstancePendingLocation> instance_pending_locations,
+                      BytesByStorageType bytes_by_type,
+                      CountsByStorageType location_counts_by_type,
+                      std::uint64_t predicted_deleted_keys,
+                      std::chrono::steady_clock::time_point submitted_at,
+                      std::chrono::steady_clock::time_point credit_deadline,
+                      std::future<PlanExecuteResult> fut,
+                      std::shared_ptr<std::atomic<bool>> ready = nullptr);
     };
     std::forward_list<DeleteHandler> delete_handlers_;
 
@@ -631,6 +653,7 @@ private:
 
     PendingLocationIndex pending_locations_;
     CompactLocationsPerKey maintenance_compact_locations_;
+    std::unordered_set<std::int64_t> submit_seen_blocks_;
     struct CachedGroupTypeGauges {
         Gauge credited_delete_bytes;
         Gauge pending_location_count;
@@ -928,9 +951,25 @@ private:
                                   std::chrono::steady_clock::time_point deadline,
                                   std::vector<GroupLruCandidate> &out_candidates) noexcept;
 
+    struct SamplingNotifier {
+        std::mutex mux;
+        std::condition_variable cv;
+        std::atomic<std::uint64_t> completed_seq{0};
+
+        void Notify() noexcept {
+            {
+                std::lock_guard<std::mutex> lock(mux);
+                completed_seq.fetch_add(1, std::memory_order_release);
+            }
+            cv.notify_one();
+        }
+    };
+
     // The sole task-submission primitive for bounded sampling. Each task owns
     // its results/cancellation token and keeps its in-flight slot until it exits.
-    std::future<SamplingResult> SubmitSamplingTask(std::function<SamplingResult()> sample);
+    std::future<SamplingResult> SubmitSamplingTask(std::function<SamplingResult()> sample,
+                                                   std::shared_ptr<std::atomic<bool>> ready = nullptr,
+                                                   std::shared_ptr<SamplingNotifier> notifier = nullptr);
 
     void HandleDelRes() noexcept;
 
@@ -1001,7 +1040,8 @@ private:
                          std::uint64_t &out_predicted_deleted_keys,
                          AgeStats &out_create_age_stats,
                          bool eligibility_only,
-                         bool maintenance_read) noexcept;
+                         bool maintenance_read,
+                         std::vector<std::uint8_t> *out_eligible = nullptr) noexcept;
 
     /**
      * @brief 评估并执行一个 instance group 的多层存储迁移（水位触发）。
