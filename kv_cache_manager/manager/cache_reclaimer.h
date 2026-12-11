@@ -25,6 +25,7 @@
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
+#include "kv_cache_manager/meta/cache_location.h"
 #include "kv_cache_manager/meta/types.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 
@@ -434,11 +435,95 @@ private:
         std::uint64_t bytes{0};
     };
 
-    // Two-level O(1) pending location index: instance_id -> (block_key -> sorted location_ids).
-    // Avoids allocating/hashing std::string instance_id on per-block lookups/inserts/erases.
+    // Two-level O(1) pending location index: instance_id -> (block_key -> inline-1 sorted location_ids).
+    // Avoids std::string instance_id copies and per-block std::vector heap allocations for single-location blocks.
     class PendingLocationIndex {
     public:
-        using BlockMap = std::unordered_map<std::int64_t, std::vector<std::string>>;
+        struct LocationList {
+            std::string first;
+            std::vector<std::string> extra;
+
+            bool empty() const noexcept { return first.empty() && extra.empty(); }
+
+            bool Insert(const std::string &loc_id) {
+                if (first.empty() && extra.empty()) {
+                    first = loc_id;
+                    return true;
+                }
+                if (extra.empty()) {
+                    if (loc_id == first) {
+                        return false;
+                    }
+                    if (loc_id < first) {
+                        extra.push_back(std::move(first));
+                        first = loc_id;
+                    } else {
+                        extra.push_back(loc_id);
+                    }
+                    return true;
+                }
+                if (loc_id == first) {
+                    return false;
+                }
+                if (loc_id < first) {
+                    extra.insert(extra.begin(), std::move(first));
+                    first = loc_id;
+                    return true;
+                }
+                const auto it = std::lower_bound(extra.begin(), extra.end(), loc_id);
+                if (it != extra.end() && *it == loc_id) {
+                    return false;
+                }
+                extra.insert(it, loc_id);
+                return true;
+            }
+
+            bool Erase(const std::string &loc_id) {
+                if (empty()) {
+                    return false;
+                }
+                if (loc_id == first) {
+                    if (extra.empty()) {
+                        first.clear();
+                    } else {
+                        first = std::move(extra.front());
+                        extra.erase(extra.begin());
+                    }
+                    return true;
+                }
+                if (extra.empty()) {
+                    return false;
+                }
+                const auto it = std::lower_bound(extra.begin(), extra.end(), loc_id);
+                if (it == extra.end() || *it != loc_id) {
+                    return false;
+                }
+                extra.erase(it);
+                return true;
+            }
+
+            bool Contains(const std::string &loc_id) const noexcept {
+                if (empty()) {
+                    return false;
+                }
+                if (loc_id == first) {
+                    return true;
+                }
+                if (extra.empty()) {
+                    return false;
+                }
+                return std::binary_search(extra.begin(), extra.end(), loc_id);
+            }
+
+            void AppendTo(std::vector<std::string> &out) const {
+                if (!empty()) {
+                    out.push_back(first);
+                    out.insert(out.end(), extra.begin(), extra.end());
+                }
+            }
+        };
+
+        using BlockMap = std::unordered_map<std::int64_t, LocationList>;
 
         std::pair<bool, bool> insert(const PendingLocationKey &key) {
             return InsertInBlockMap(by_instance_[key.instance_id], key.block_key, key.location_id);
@@ -460,11 +545,9 @@ private:
                                                std::int64_t block_key,
                                                const std::string &location_id) {
             auto &locs = blocks[block_key];
-            const auto it = std::lower_bound(locs.begin(), locs.end(), location_id);
-            if (it != locs.end() && *it == location_id) {
+            if (!locs.Insert(location_id)) {
                 return {false, false};
             }
-            locs.insert(it, location_id);
             ++size_;
             return {true, true};
         }
@@ -474,14 +557,11 @@ private:
             if (map_it == blocks.end()) {
                 return 0;
             }
-            auto &locs = map_it->second;
-            const auto it = std::lower_bound(locs.begin(), locs.end(), location_id);
-            if (it == locs.end() || *it != location_id) {
+            if (!map_it->second.Erase(location_id)) {
                 return 0;
             }
-            locs.erase(it);
             --size_;
-            if (locs.empty()) {
+            if (map_it->second.empty()) {
                 blocks.erase(map_it);
             }
             return 1;
@@ -516,11 +596,7 @@ private:
             if (map_it == blocks->end()) {
                 return false;
             }
-            const auto &locs = map_it->second;
-            if (locs.size() == 1) {
-                return locs[0] == location_id;
-            }
-            return std::binary_search(locs.begin(), locs.end(), location_id);
+            return map_it->second.Contains(location_id);
         }
 
         bool Contains(const std::string &instance_id, std::int64_t block_key, const std::string &location_id) const {
@@ -537,7 +613,7 @@ private:
             }
             const auto map_it = blocks->find(block_key);
             if (map_it != blocks->end()) {
-                out.insert(out.end(), map_it->second.begin(), map_it->second.end());
+                map_it->second.AppendTo(out);
             }
         }
 
@@ -554,6 +630,7 @@ private:
     };
 
     PendingLocationIndex pending_locations_;
+    CompactLocationsPerKey maintenance_compact_locations_;
     struct CachedGroupTypeGauges {
         Gauge credited_delete_bytes;
         Gauge pending_location_count;

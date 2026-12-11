@@ -344,6 +344,9 @@ public:
     std::vector<ErrorCode> GetLocationMapsForMaintenance(RequestContext *request_context,
                                                          const KeyTypeVec &keys,
                                                          CacheLocationMapVector &out_locations) noexcept override;
+    std::vector<ErrorCode> GetLocationValuesCompactForMaintenance(RequestContext *request_context,
+                                                                  const KeyTypeVec &keys,
+                                                                  CompactLocationsPerKey &out_locations) noexcept override;
     std::vector<ErrorCode> GetProperties(RequestContext *request_context,
                                          const KeyTypeVec &keys,
                                          const std::vector<std::string> &field_names,

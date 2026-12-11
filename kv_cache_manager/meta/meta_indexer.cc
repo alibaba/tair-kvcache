@@ -2552,11 +2552,37 @@ bool MetaIndexer::ParallelForQuery(std::size_t count, const QueryExecutor::Range
     return false;
 }
 
+bool MetaIndexer::SupportsCompactMaintenanceRead() const noexcept {
+    return backend_manager_ != nullptr && backend_manager_->SupportsCompactMaintenanceRead();
+}
+
 MetaIndexer::Result MetaIndexer::GetLocationMapsForMaintenance(RequestContext *request_context,
                                                                const KeyVector &keys,
                                                                CacheLocationMapVector &out_locations) noexcept {
     auto codes = backend_manager_->GetLocationMapsForMaintenance(request_context, keys, out_locations);
     ValidateSimpleReadResults(keys.size(), out_locations, codes);
+    Result result(keys.size());
+    if (keys.empty()) {
+        result.ec = EC_OK;
+        return result;
+    }
+    const auto &trace_id = request_context->trace_id();
+    const auto errors = ProcessErrorCodes(trace_id, codes, {}, keys, kGetMetaOperation, result);
+    ProcessErrorResult(trace_id, kGetMetaOperation, errors, keys.size(), result);
+    return result;
+}
+
+MetaIndexer::Result MetaIndexer::GetLocationValuesCompactForMaintenance(RequestContext *request_context,
+                                                                        const KeyVector &keys,
+                                                                        CompactLocationsPerKey &out_locations) noexcept {
+    auto codes = backend_manager_->GetLocationValuesCompactForMaintenance(request_context, keys, out_locations);
+    if (codes.size() != keys.size() || !out_locations.IsValid(keys.size())) {
+        codes.assign(keys.size(), EC_ERROR);
+        out_locations.Clear(keys.size(), 0);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out_locations.FinishKey();
+        }
+    }
     Result result(keys.size());
     if (keys.empty()) {
         result.ec = EC_OK;

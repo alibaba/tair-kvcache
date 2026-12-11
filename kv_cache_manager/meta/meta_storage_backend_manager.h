@@ -88,9 +88,13 @@ public:
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 
     // ----- Read APIs -----
+    bool SupportsCompactMaintenanceRead() const noexcept { return cache_backend_ != nullptr; }
     std::vector<ErrorCode> GetLocationMapsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
                                                          CacheLocationMapVector &out_locations) noexcept;
+    std::vector<ErrorCode> GetLocationValuesCompactForMaintenance(RequestContext *request_context,
+                                                                  const KeyVector &keys,
+                                                                  CompactLocationsPerKey &out_locations) noexcept;
     std::vector<ErrorCode> Get(RequestContext *request_context,
                                const KeyVector &keys,
                                CacheLocationMapVector &out_locations,

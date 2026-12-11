@@ -453,6 +453,26 @@ public:
         return GetLocations(request_context, keys, out_locations);
     }
 
+    // Compact maintenance Location read avoiding per-key CacheLocationMap
+    // allocations. Default adapts GetLocationMapsForMaintenance().
+    virtual std::vector<ErrorCode> GetLocationValuesCompactForMaintenance(RequestContext *request_context,
+                                                                          const KeyTypeVec &keys,
+                                                                          CompactLocationsPerKey &out_locations) noexcept {
+        CacheLocationMapVector maps;
+        auto results = GetLocationMapsForMaintenance(request_context, keys, maps);
+        out_locations.Clear(keys.size(), keys.size());
+        if (maps.size() != keys.size()) {
+            return results;
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            for (const auto &[_, loc] : maps[i]) {
+                out_locations.values.push_back(loc);
+            }
+            out_locations.FinishKey();
+        }
+        return results;
+    }
+
     // 检查 key 是否存在。
     // @param request_context   请求上下文；可为 nullptr
     // @param keys              待查询的 key 列表

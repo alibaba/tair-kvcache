@@ -1701,6 +1701,78 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationMapsForMaintenance(RequestCo
     return results;
 }
 
+std::vector<ErrorCode>
+MetaLocalBackend::GetLocationValuesCompactForMaintenance(RequestContext * /*request_context*/,
+                                                         const KeyTypeVec &keys,
+                                                         CompactLocationsPerKey &out_locations) noexcept {
+    const size_t key_count = keys.size();
+    out_locations.Clear(key_count, key_count);
+    std::vector<ErrorCode> results(key_count, EC_ERROR);
+    if (!cache_) {
+        for (size_t i = 0; i < key_count; ++i) {
+            out_locations.FinishKey();
+        }
+        return results;
+    }
+    if (key_count == 0) {
+        return results;
+    }
+
+    CompactReadScratchLease scratch_lease(key_count);
+    auto &scratch = scratch_lease.get();
+    auto &key_views = scratch.key_views;
+    key_views.resize(key_count);
+    for (size_t i = 0; i < key_count; ++i) {
+        key_views[i] = KeyToView(keys[i]);
+    }
+    cache_->PrepareBatchOperationScratch(key_count, &scratch.cache_batch);
+
+    std::vector<CacheLocationConstPtr> single_locs(key_count);
+    std::unordered_map<size_t, std::vector<CacheLocationConstPtr>> multi_locs;
+    cache_->ApplyToEntriesNoTouchBatchWithScratch(
+        key_views.data(),
+        key_count,
+        &scratch.cache_batch,
+        [&](size_t idx, bool found, Cache::ObjectPtr value) {
+            if (!found) {
+                results[idx] = EC_NOENT;
+                return;
+            }
+            if (value == nullptr) {
+                results[idx] = EC_ERROR;
+                return;
+            }
+            const auto *item = static_cast<const MetaMemCacheItem *>(value);
+            std::shared_lock lock(ItemMutex(keys[idx]));
+            const size_t loc_cnt = item->LocationCount();
+            if (loc_cnt == 1) {
+                item->ForEachLocation(
+                    [&](const LocationId &, const CacheLocationConstPtr &loc) { single_locs[idx] = loc; });
+            } else if (loc_cnt > 1) {
+                auto &vec = multi_locs[idx];
+                vec.reserve(loc_cnt);
+                item->ForEachLocation(
+                    [&](const LocationId &, const CacheLocationConstPtr &loc) { vec.push_back(loc); });
+            }
+            results[idx] = EC_OK;
+        });
+
+    for (size_t i = 0; i < key_count; ++i) {
+        if (single_locs[i]) {
+            out_locations.values.push_back(std::move(single_locs[i]));
+        } else if (!multi_locs.empty()) {
+            const auto it = multi_locs.find(i);
+            if (it != multi_locs.end()) {
+                for (auto &loc : it->second) {
+                    out_locations.values.push_back(std::move(loc));
+                }
+            }
+        }
+        out_locations.FinishKey();
+    }
+    return results;
+}
+
 std::vector<ErrorCode> MetaLocalBackend::GetProperties(RequestContext * /*request_context*/,
                                                        const KeyTypeVec &keys,
                                                        const std::vector<std::string> &field_names,

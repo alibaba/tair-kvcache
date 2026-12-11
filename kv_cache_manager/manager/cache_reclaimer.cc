@@ -1580,14 +1580,18 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     }
 
-    // get the location map of each block in the batch
+    // get the locations of each block in the batch
     std::vector<CacheLocationMap> loc_maps;
+    bool use_compact = false;
     if (maintenance_read) {
         const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
         if (!indexer) {
             return false;
         }
-        const auto result = indexer->GetLocationMapsForMaintenance(request_context, batch, loc_maps);
+        use_compact = indexer->SupportsCompactMaintenanceRead();
+        const auto result =
+            use_compact ? indexer->GetLocationValuesCompactForMaintenance(request_context, batch, maintenance_compact_locations_)
+                        : indexer->GetLocationMapsForMaintenance(request_context, batch, loc_maps);
         if (result.error_codes.size() != batch.size() ||
             std::any_of(result.error_codes.begin(), result.error_codes.end(), [](const auto ec) {
                 return ec != ErrorCode::EC_OK && ec != ErrorCode::EC_NOENT;
@@ -1610,10 +1614,11 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
     }
 
-    if (loc_maps.size() != batch.size()) {
+    const std::size_t result_block_count = use_compact ? maintenance_compact_locations_.size() : loc_maps.size();
+    if (result_block_count != batch.size()) {
         LOG_WITH_ID(WARN,
                     "get cache location maps failed: result vec size [%zu] not match batch size [%zu]",
-                    loc_maps.size(),
+                    result_block_count,
                     batch.size());
         return false;
     }
@@ -1621,7 +1626,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     // inspect the cache location status of each block and get the
     // filtered location ID vecs
     const bool in_storage_type_eviction_zone = water_level_exceed.CheckStorageTypeWaterLevelExceed();
-    out_loc_ids.reserve(loc_maps.size());
+    out_loc_ids.reserve(result_block_count);
 
     // 多层存储 keep_both 配套：构建"冷层" storage 集合（迁移策略的 target_storage）。
     // 在"总水位超限"分支下，对同时拥有冷/热副本的 block 优先淘汰热(源)副本、保留冷副本，
@@ -1641,37 +1646,50 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         if (cold_storages.empty() || loc.location_specs().empty()) {
             return false;
         }
-        const DataStorageUri uri(loc.location_specs().front().uri());
-        return cold_storages.count(uri.GetHostName()) > 0;
+        std::string_view hostname;
+        if (!StandardUri::ExtractHostName(loc.location_specs().front().uri(), hostname)) {
+            return false;
+        }
+        return cold_storages.count(std::string(hostname)) > 0;
     };
     const auto *inst_pending_blocks = pending_locations_.FindInstance(ins_id);
     const auto is_pending_location = [inst_pending_blocks](const std::int64_t block_key,
                                                            const std::string &location_id) -> bool {
         return PendingLocationIndex::ContainsInBlockMap(inst_pending_blocks, block_key, location_id);
     };
+    const auto for_each_block_location = [&](std::size_t block_idx, const auto &fn) {
+        if (use_compact) {
+            for (const auto &loc_ptr : maintenance_compact_locations_[block_idx]) {
+                fn(loc_ptr);
+            }
+        } else {
+            for (const auto &[_, loc_ptr] : loc_maps[block_idx]) {
+                fn(loc_ptr);
+            }
+        }
+    };
     const auto cold_locations_cover_specs =
-        [&is_pending_location, &loc_on_cold_storage](
-            const std::int64_t block_key, const CacheLocationMap &loc_map, const CacheLocation &source_loc) -> bool {
+        [&is_pending_location, &loc_on_cold_storage, &for_each_block_location](
+            const std::int64_t block_key, const std::size_t block_idx, const CacheLocation &source_loc) -> bool {
         if (source_loc.location_specs().empty()) {
             return false;
         }
         for (const auto &source_spec : source_loc.location_specs()) {
-            const bool covered =
-                std::any_of(loc_map.begin(),
-                            loc_map.end(),
-                            [&is_pending_location, &loc_on_cold_storage, block_key, &source_spec](const auto &entry) {
-                                const auto &loc_ptr = entry.second;
-                                if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
-                                    IsEventReportStorageType(loc_ptr->type()) ||
-                                    is_pending_location(block_key, loc_ptr->id()) || !loc_on_cold_storage(*loc_ptr)) {
-                                    return false;
-                                }
-                                return std::any_of(loc_ptr->location_specs().begin(),
-                                                   loc_ptr->location_specs().end(),
-                                                   [&source_spec](const auto &cold_spec) {
-                                                       return cold_spec.name() == source_spec.name();
-                                                   });
-                            });
+            bool covered = false;
+            for_each_block_location(block_idx, [&](const CacheLocationConstPtr &loc_ptr) {
+                if (covered || !loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
+                    IsEventReportStorageType(loc_ptr->type()) || is_pending_location(block_key, loc_ptr->id()) ||
+                    !loc_on_cold_storage(*loc_ptr)) {
+                    return;
+                }
+                if (std::any_of(loc_ptr->location_specs().begin(),
+                                loc_ptr->location_specs().end(),
+                                [&source_spec](const auto &cold_spec) {
+                                    return cold_spec.name() == source_spec.name();
+                                })) {
+                    covered = true;
+                }
+            });
             if (!covered) {
                 return false;
             }
@@ -1683,8 +1701,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     std::uint64_t selected_total_bytes = 0;
-    for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
-        const auto &loc_map = loc_maps[block_idx];
+    for (std::size_t block_idx = 0; block_idx < result_block_count; ++block_idx) {
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
@@ -1694,16 +1711,16 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         if (!in_storage_type_eviction_zone && !cold_storages.empty()) {
             bool has_cold = false;
             bool has_hot = false;
-            for (const auto &[_, loc_ptr] : loc_map) {
+            for_each_block_location(block_idx, [&](const CacheLocationConstPtr &loc_ptr) {
                 if (!loc_ptr) {
-                    continue;
+                    return;
                 }
                 const auto &loc = *loc_ptr;
                 if (IsEventReportStorageType(loc.type())) {
-                    continue;
+                    return;
                 }
                 if (is_pending_location(block_key, loc.id())) {
-                    continue;
+                    return;
                 }
                 const bool is_active_copy_target =
                     loc.status() == CacheLocationStatus::CLS_WRITING && migration_manager_ != nullptr &&
@@ -1712,20 +1729,20 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                     loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
                     !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
                 if (loc.status() != CacheLocationStatus::CLS_SERVING && !is_orphaned_writing) {
-                    continue;
+                    return;
                 }
                 if (loc.status() == CacheLocationStatus::CLS_SERVING && loc_on_cold_storage(loc)) {
                     has_cold = true;
                 } else if (loc.status() == CacheLocationStatus::CLS_SERVING) {
                     has_hot = true;
                 }
-            }
+            });
             keep_cold_evict_hot = has_cold && has_hot;
         }
 
-        for (const auto &[_, loc_ptr] : loc_map) {
+        for_each_block_location(block_idx, [&](const CacheLocationConstPtr &loc_ptr) {
             if (!loc_ptr) {
-                continue;
+                return;
             }
             // Reporter-owned locations are not reclaim candidates, but still
             // keep the metadata key alive after all ordinary locations have
@@ -1737,11 +1754,11 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 // Generic reclamation must not remove metadata owned by a
                 // ReportEvent reporter. Dedicated lifecycle/snapshot cleanup
                 // uses metadata-only conditional deletion instead.
-                continue;
+                return;
             }
             if (is_pending_location(block_key, loc.id())) {
                 METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
-                continue;
+                return;
             }
             // a location is eligible for eviction if:
             // 1. it is in CLS_SERVING status, OR
@@ -1767,7 +1784,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                            loc_on_cold_storage(loc)) {
                     // 多副本 keep_both：保留冷层副本，不淘汰（优先腾出热层空间）。
                 } else if (keep_cold_evict_hot && loc.status() == CacheLocationStatus::CLS_SERVING &&
-                           !cold_locations_cover_specs(block_key, loc_map, loc)) {
+                           !cold_locations_cover_specs(block_key, block_idx, loc)) {
                     // spec group 场景下，只有当该热 location 的 specs 已被冷层 SERVING location 覆盖时才删热。
                 } else {
                     // there's no storage type water level exceeded
@@ -1777,21 +1794,21 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                     selected_by_water_level = true;
                 }
                 if (!selected_by_water_level) {
-                    continue;
+                    return;
                 }
 
                 const DataStorageType base_type = ToBaseType(loc.type());
                 const std::size_t type_idx = ToIndex(base_type);
                 if (type_idx >= out_bytes_by_type.size()) {
                     LOG_WITH_ID(WARN, "skip location with invalid storage type index: [%zu]", type_idx);
-                    continue;
+                    return;
                 }
 
                 // Discovery must not reserve a budget for unselected candidates.
                 // Admission below re-runs the same eligibility rules on fresh maps.
                 if (eligibility_only) {
                     loc_id_vec.emplace_back(loc.id());
-                    continue;
+                    return;
                 }
 
                 const auto quota_it = pending_quota_by_group_type_.find({ins_gr, base_type});
@@ -1829,7 +1846,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                          loc.id().c_str(),
                                          static_cast<int>(base_type),
                                          location_bytes);
-                    continue;
+                    return;
                 }
 
                 loc_id_vec.emplace_back(loc.id());
@@ -1844,7 +1861,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                     ++create_age_count;
                 }
             }
-        }
+        });
         if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
             out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
         }
@@ -2140,14 +2157,13 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
             final_req.location_ids.emplace_back(req.location_ids[i]);
             auto &seen_locs = request_pending_blocks[req.block_keys[i]];
             for (const auto &location_id : req.location_ids[i]) {
-                if (std::find(seen_locs.begin(), seen_locs.end(), location_id) != seen_locs.end()) {
+                if (!seen_locs.Insert(location_id)) {
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing duplicate location, block: [%ld], location: [%s]",
                                 req.block_keys[i],
                                 location_id.c_str());
                     return false;
                 }
-                seen_locs.push_back(location_id);
                 if (PendingLocationIndex::ContainsInBlockMap(existing_inst_blocks, req.block_keys[i], location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,

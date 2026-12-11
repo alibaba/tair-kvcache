@@ -337,6 +337,12 @@ public: // Function definitions expected as parameter to ShardedCache
         const std::function<ssize_t(Cache::ObjectPtr obj, size_t charge, const Cache::CacheItemHelper *helper)>
             &callback);
 
+    void ApplyToEntriesNoTouchBatch(const std::string_view *keys,
+                                    const uint32_t *hashes,
+                                    const size_t *ordered_indices,
+                                    size_t count,
+                                    const std::function<void(size_t index, bool found, Cache::ObjectPtr obj)> &callback);
+
     bool Release(LRUHandle *handle, bool useful, bool erase_if_last_ref);
     void ReleaseBatch(Cache::Handle *const *handles, const size_t *ordered_indices, size_t count);
     bool Ref(LRUHandle *handle);
@@ -549,6 +555,11 @@ public:
                                 BatchOperationScratch *scratch) override;
     void ReleaseBatch(Handle *const *handles, size_t count) override;
     void ReleaseBatchWithScratch(Handle *const *handles, size_t count, BatchOperationScratch *scratch) override;
+    void ApplyToEntriesNoTouchBatchWithScratch(
+        const std::string_view *keys,
+        size_t count,
+        BatchOperationScratch *scratch,
+        const std::function<void(size_t index, bool found, ObjectPtr obj)> &callback) override;
 
     void ApplyToHandle(Cache *cache,
                        Handle *handle,

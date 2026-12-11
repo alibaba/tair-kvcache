@@ -540,6 +540,27 @@ public: // functions
         return false;
     }
 
+    // Read-only batched variant of ApplyToEntryNoTouch: groups keys by shard so
+    // each shard mutex is acquired once, and invokes callback(index, found, value)
+    // without touching LRU order or handle refs.
+    virtual void ApplyToEntriesNoTouchBatchWithScratch(
+        const std::string_view *keys,
+        size_t count,
+        BatchOperationScratch * /*scratch*/,
+        const std::function<void(size_t index, bool found, ObjectPtr obj)> &callback) {
+        for (size_t i = 0; i < count; ++i) {
+            bool found = false;
+            ApplyToEntryNoTouch(keys[i], [&](ObjectPtr obj, size_t, const CacheItemHelper *) -> ssize_t {
+                found = true;
+                callback(i, true, obj);
+                return 0;
+            });
+            if (!found) {
+                callback(i, false, nullptr);
+            }
+        }
+    }
+
 
     // Insert a mapping from key->object only if the key does not already exist.
     // Returns EC_OK on successful insertion, EC_EXIST if the key is already
@@ -845,6 +866,13 @@ public:
         const std::string_view &key,
         const std::function<ssize_t(ObjectPtr obj, size_t charge, const CacheItemHelper *helper)> &callback) override {
         return target_->ApplyToEntryNoTouch(key, callback);
+    }
+    void ApplyToEntriesNoTouchBatchWithScratch(
+        const std::string_view *keys,
+        size_t count,
+        BatchOperationScratch *scratch,
+        const std::function<void(size_t index, bool found, ObjectPtr obj)> &callback) override {
+        target_->ApplyToEntriesNoTouchBatchWithScratch(keys, count, scratch, callback);
     }
     size_t GetAvailableCapacity(const std::string_view &key) const override {
         return target_->GetAvailableCapacity(key);

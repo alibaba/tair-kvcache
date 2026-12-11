@@ -530,6 +530,25 @@ void LRUCacheShard::LookupBatch(const std::string_view *keys,
     }
 }
 
+void LRUCacheShard::ApplyToEntriesNoTouchBatch(
+    const std::string_view *keys,
+    const uint32_t *hashes,
+    const size_t *ordered_indices,
+    size_t count,
+    const std::function<void(size_t index, bool found, Cache::ObjectPtr obj)> &callback) {
+    std::lock_guard<std::mutex> l(mutex_);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t idx = ordered_indices[i];
+        LRUHandle *e = table_.Lookup(keys[idx], hashes[idx]);
+        if (e == nullptr) {
+            callback(idx, false, nullptr);
+        } else {
+            assert(e->InCache());
+            callback(idx, true, e->value);
+        }
+    }
+}
+
 bool LRUCacheShard::ApplyToEntryNoTouch(
     const std::string_view &key,
     uint32_t hash,
@@ -1069,6 +1088,82 @@ void LRUCache::LookupBatchWithScratch(const std::string_view *keys,
             .LookupBatch(keys, hashes.data(), ordered_indices.data() + begin, end - begin, out_handles);
     }
     scratch->lookup_layout_valid = true;
+}
+
+void LRUCache::ApplyToEntriesNoTouchBatchWithScratch(
+    const std::string_view *keys,
+    size_t count,
+    BatchOperationScratch *scratch,
+    const std::function<void(size_t index, bool found, ObjectPtr obj)> &callback) {
+    if (count == 0 || !callback) {
+        return;
+    }
+    BatchOperationScratch local_scratch;
+    if (!scratch) {
+        if (count > 1) {
+            PrepareBatchOperationScratch(count, &local_scratch);
+        }
+        scratch = &local_scratch;
+    }
+    scratch->lookup_layout_valid = false;
+    if (count == 1) {
+        const uint32_t hash = LRUCacheShard::ComputeHash(keys[0], hash_seed_);
+        const size_t idx = 0;
+        GetShard(hash).ApplyToEntriesNoTouchBatch(keys, &hash, &idx, 1, callback);
+        return;
+    }
+
+    const size_t shard_count = GetNumShards();
+    scratch->hashes.resize(count);
+    auto &hashes = scratch->hashes;
+    for (size_t i = 0; i < count; ++i) {
+        hashes[i] = LRUCacheShard::ComputeHash(keys[i], hash_seed_);
+    }
+
+    auto shard_for_index = [&](size_t index) {
+        return LRUCacheShard::HashPieceForSharding(hashes[index]) & shard_mask_;
+    };
+    if (UseSparseShardGrouping(count, shard_count)) {
+        scratch->ordered_indices.resize(count);
+        std::iota(scratch->ordered_indices.begin(), scratch->ordered_indices.end(), 0);
+        BuildSparseShardRuns(count, shard_for_index, scratch);
+        for (size_t i = 0; i + 1 < scratch->shard_offsets.size(); ++i) {
+            const size_t begin = scratch->shard_offsets[i];
+            const size_t end = scratch->shard_offsets[i + 1];
+            GetShard(hashes[scratch->ordered_indices[begin]])
+                .ApplyToEntriesNoTouchBatch(
+                    keys, hashes.data(), scratch->ordered_indices.data() + begin, end - begin, callback);
+        }
+        return;
+    }
+
+    scratch->shard_offsets.assign(shard_count + 1, 0);
+    auto &shard_offsets = scratch->shard_offsets;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t shard = shard_for_index(i);
+        ++shard_offsets[shard + 1];
+    }
+    for (size_t shard = 0; shard < shard_count; ++shard) {
+        shard_offsets[shard + 1] += shard_offsets[shard];
+    }
+
+    scratch->cursors.assign(shard_offsets.begin(), shard_offsets.end());
+    scratch->ordered_indices.resize(count);
+    auto &cursors = scratch->cursors;
+    auto &ordered_indices = scratch->ordered_indices;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t shard = LRUCacheShard::HashPieceForSharding(hashes[i]) & shard_mask_;
+        ordered_indices[cursors[shard]++] = i;
+    }
+    for (size_t shard = 0; shard < shard_count; ++shard) {
+        const size_t begin = shard_offsets[shard];
+        const size_t end = shard_offsets[shard + 1];
+        if (begin == end) {
+            continue;
+        }
+        GetShard(hashes[ordered_indices[begin]])
+            .ApplyToEntriesNoTouchBatch(keys, hashes.data(), ordered_indices.data() + begin, end - begin, callback);
+    }
 }
 
 void LRUCache::ReleaseBatch(Handle *const *handles, size_t count) {

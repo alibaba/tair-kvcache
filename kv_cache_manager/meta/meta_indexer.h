@@ -178,9 +178,13 @@ public:
                                 const KeyVector &keys,
                                 const LocationIdsPerKey &location_ids,
                                 LocationsPerKey &out_locations) noexcept;
+    bool SupportsCompactMaintenanceRead() const noexcept;
     Result GetLocationMapsForMaintenance(RequestContext *request_context,
                                          const KeyVector &keys,
                                          CacheLocationMapVector &out_locations) noexcept;
+    Result GetLocationValuesCompactForMaintenance(RequestContext *request_context,
+                                                  const KeyVector &keys,
+                                                  CompactLocationsPerKey &out_locations) noexcept;
     Result GetProperties(RequestContext *request_context,
                          const KeyVector &keys,
                          const std::vector<std::string> &property_names,

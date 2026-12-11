@@ -2012,6 +2012,76 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(
                               });
 }
 
+std::vector<ErrorCode> MetaStorageBackendManager::GetLocationValuesCompactForMaintenance(
+    RequestContext *request_context, const KeyVector &keys, CompactLocationsPerKey &out_locations) noexcept {
+    out_locations.Clear(keys.size(), keys.size());
+    if (keys.empty()) {
+        return {};
+    }
+    auto *const first = cache_backend_ ? static_cast<MetaStorageBackend *>(cache_backend_.get())
+                                       : persistent_backend_.get();
+    if (!first) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out_locations.FinishKey();
+        }
+        return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+    }
+    auto results = first->GetLocationValuesCompactForMaintenance(request_context, keys, out_locations);
+    if (results.size() != keys.size() || !out_locations.IsValid(keys.size())) {
+        out_locations.Clear(keys.size(), 0);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out_locations.FinishKey();
+        }
+        return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+    }
+    if (!cache_backend_ || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning ||
+        !persistent_backend_) {
+        return results;
+    }
+    KeyVector missing;
+    std::vector<size_t> positions;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (results[i] == EC_NOENT) {
+            missing.push_back(keys[i]);
+            positions.push_back(i);
+        }
+    }
+    FilterRecoverFallbackKeys(missing, positions);
+    if (missing.empty()) {
+        return results;
+    }
+    CompactLocationsPerKey fallback;
+    const auto fallback_results =
+        persistent_backend_->GetLocationValuesCompactForMaintenance(request_context, missing, fallback);
+    const bool valid_shape = fallback_results.size() == missing.size() && fallback.IsValid(missing.size());
+    std::unordered_map<size_t, size_t> pos_to_fallback;
+    pos_to_fallback.reserve(positions.size());
+    for (size_t i = 0; i < positions.size(); ++i) {
+        results[positions[i]] = valid_shape ? fallback_results[i] : EC_ERROR;
+        if (valid_shape && fallback_results[i] == EC_OK) {
+            pos_to_fallback.emplace(positions[i], i);
+        }
+    }
+    if (pos_to_fallback.empty()) {
+        return results;
+    }
+    CompactLocationsPerKey merged;
+    merged.Clear(keys.size(), out_locations.values.size() + fallback.values.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto fb_it = pos_to_fallback.find(i);
+        if (fb_it != pos_to_fallback.end()) {
+            const auto view = fallback[fb_it->second];
+            merged.values.insert(merged.values.end(), view.begin(), view.end());
+        } else {
+            const auto view = out_locations[i];
+            merged.values.insert(merged.values.end(), view.begin(), view.end());
+        }
+        merged.FinishKey();
+    }
+    out_locations = std::move(merged);
+    return results;
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::GetProperties(RequestContext *request_context,
                                                                 const KeyVector &keys,
                                                                 const std::vector<std::string> &field_names,
