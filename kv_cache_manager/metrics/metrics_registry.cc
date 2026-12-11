@@ -29,7 +29,7 @@ MetricsValueWrapper::MetricsValueWrapper(std::shared_ptr<MetricsValue> v) noexce
 std::shared_ptr<MetricsValue> MetricsValueWrapper::GetRaw() const noexcept { return value_; }
 
 void MetricsValueWrapper::MarkTouched() noexcept {
-    if (value_ != nullptr) {
+    if (value_ != nullptr && !value_->touched.load(std::memory_order_relaxed)) {
         value_->touched.store(true, std::memory_order_relaxed);
     }
 }
@@ -67,7 +67,7 @@ Counter &Counter::operator++() {
     if (value_ == nullptr) {
         return *this;
     }
-    std::get<CounterValue>(value_->value).fetch_add(1, std::memory_order_acq_rel);
+    std::get<CounterValue>(value_->value).fetch_add(1, std::memory_order_relaxed);
     MarkTouched();
     return *this;
 }
@@ -76,7 +76,7 @@ Counter &Counter::operator--() {
     if (value_ == nullptr) {
         return *this;
     }
-    std::get<CounterValue>(value_->value).fetch_sub(1, std::memory_order_acq_rel);
+    std::get<CounterValue>(value_->value).fetch_sub(1, std::memory_order_relaxed);
     MarkTouched();
     return *this;
 }
@@ -97,7 +97,7 @@ Counter &Counter::operator+=(const std::uint64_t v) {
     if (value_ == nullptr) {
         return *this;
     }
-    std::get<CounterValue>(value_->value).fetch_add(v, std::memory_order_acq_rel);
+    std::get<CounterValue>(value_->value).fetch_add(v, std::memory_order_relaxed);
     MarkTouched();
     return *this;
 }
@@ -106,7 +106,7 @@ Counter &Counter::operator-=(const std::uint64_t v) {
     if (value_ == nullptr) {
         return *this;
     }
-    std::get<CounterValue>(value_->value).fetch_sub(v, std::memory_order_acq_rel);
+    std::get<CounterValue>(value_->value).fetch_sub(v, std::memory_order_relaxed);
     MarkTouched();
     return *this;
 }

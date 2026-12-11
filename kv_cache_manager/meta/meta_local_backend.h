@@ -459,7 +459,9 @@ private:
                            const std::vector<std::string> *field_names,
                            CacheLocationMap *out_location_map,
                            PropertyMap *out_property_map,
-                           std::vector<LocationId> *out_location_ids);
+                           std::vector<LocationId> *out_location_ids,
+                           std::vector<int64_t> *revisit_intervals = nullptr,
+                           int64_t access_time_us = 0);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids);

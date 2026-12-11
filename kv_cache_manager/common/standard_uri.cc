@@ -1,6 +1,6 @@
 #include "kv_cache_manager/common/standard_uri.h"
 
-#include <sstream>
+#include <cstring>
 
 namespace kv_cache_manager {
 
@@ -120,16 +120,42 @@ std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_vie
     if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
         return {};
     }
-    const size_t query_start = uri.find('?');
-    if (query_start == std::string_view::npos) {
+    const char *p = uri.data();
+    const char *const end = p + uri.size();
+    while (p < end && *p != '?') {
+        ++p;
+    }
+    if (p == end) {
         return {};
     }
-    uri.remove_prefix(query_start + 1);
+    ++p; // skip '?'
+
+    const char *const key_data = key.data();
+    const size_t key_len = key.size();
     std::string_view last_value;
-    while (!uri.empty()) {
-        std::string_view value = ConsumeField(uri, '&');
-        if (ConsumeField(value, '=') == key) {
-            last_value = value;
+    while (p < end) {
+        const char *const field_start = p;
+        const char *eq = nullptr;
+        while (p < end && *p != '&') {
+            if (eq == nullptr && *p == '=') {
+                eq = p;
+            }
+            ++p;
+        }
+        const char *const field_end = p;
+        if (p < end) {
+            ++p; // skip '&'
+        }
+        if (eq != nullptr) {
+            if (static_cast<size_t>(eq - field_start) == key_len &&
+                (key_len == 0 || std::memcmp(field_start, key_data, key_len) == 0)) {
+                last_value = std::string_view(eq + 1, static_cast<size_t>(field_end - (eq + 1)));
+            }
+        } else {
+            if (static_cast<size_t>(field_end - field_start) == key_len &&
+                (key_len == 0 || std::memcmp(field_start, key_data, key_len) == 0)) {
+                last_value = std::string_view{};
+            }
         }
     }
     return last_value;
@@ -139,29 +165,41 @@ std::string StandardUri::ToUriString() const {
     if (!Valid()) {
         return "";
     }
-    std::ostringstream ss;
-    ss << protocol_ << "://";
-    if (!user_info_.empty()) {
-        ss << user_info_ << "@";
+    size_t estimated_size = protocol_.size() + user_info_.size() + hostname_.size() + path_.size() + 16;
+    for (const auto &[param_key, param_value] : params_) {
+        estimated_size += param_key.size() + param_value.size() + 2;
     }
-    ss << hostname_;
+    std::string result;
+    result.reserve(estimated_size);
+    result.append(protocol_).append("://");
+    if (!user_info_.empty()) {
+        result.append(user_info_).push_back('@');
+    }
+    result.append(hostname_);
     if (port_ > 0) {
-        ss << ":" << port_;
+        char port_buf[32];
+        const auto [ptr, ec] = std::to_chars(port_buf, port_buf + sizeof(port_buf), port_);
+        if (ec == std::errc{}) {
+            result.push_back(':');
+            result.append(port_buf, static_cast<size_t>(ptr - port_buf));
+        }
     }
     if (!path_.empty()) {
-        ss << path_;
+        result.append(path_);
     }
     if (!params_.empty()) {
-        ss << '?';
+        result.push_back('?');
         bool first = true;
-        for (const auto &kv : params_) {
-            if (!first)
-                ss << '&';
-            ss << kv.first << '=' << kv.second;
+        for (const auto &[param_key, param_value] : params_) {
+            if (!first) {
+                result.push_back('&');
+            }
+            result.append(param_key).push_back('=');
+            result.append(param_value);
             first = false;
         }
     }
-    return ss.str();
+    return result;
 }
 
 std::string StandardUri::ToUriStringWithExtraParam(const std::string &key, const std::string &value) const {

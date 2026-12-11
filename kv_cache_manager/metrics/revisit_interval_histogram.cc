@@ -1,5 +1,6 @@
 #include "kv_cache_manager/metrics/revisit_interval_histogram.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace kv_cache_manager {
@@ -83,7 +84,18 @@ void RevisitIntervalHistogram::ObserveBatch(const std::vector<int64_t> &interval
         return;
     }
 
-    std::vector<uint64_t> bucket_deltas(boundaries_.size() + 1, 0);
+    const size_t num_buckets = boundaries_.size() + 1;
+    uint64_t stack_exact[64];
+    std::vector<uint64_t> heap_exact;
+    uint64_t *exact_deltas = nullptr;
+    if (num_buckets <= 64) {
+        std::fill_n(stack_exact, num_buckets, 0);
+        exact_deltas = stack_exact;
+    } else {
+        heap_exact.assign(num_buckets, 0);
+        exact_deltas = heap_exact.data();
+    }
+
     uint64_t sum_delta = 0;
     uint64_t count_delta = 0;
     for (const int64_t interval_us : intervals_us) {
@@ -91,12 +103,9 @@ void RevisitIntervalHistogram::ObserveBatch(const std::vector<int64_t> &interval
             continue;
         }
         const double interval_s = static_cast<double>(interval_us) / 1e6;
-        for (size_t i = 0; i < boundaries_.size(); ++i) {
-            if (boundaries_[i] >= interval_s) {
-                ++bucket_deltas[i];
-            }
-        }
-        ++bucket_deltas.back();
+        const auto it = std::lower_bound(boundaries_.begin(), boundaries_.end(), interval_s);
+        const size_t bucket_idx = static_cast<size_t>(it - boundaries_.begin());
+        ++exact_deltas[bucket_idx];
         sum_delta += static_cast<uint64_t>(interval_us);
         ++count_delta;
     }
@@ -104,9 +113,11 @@ void RevisitIntervalHistogram::ObserveBatch(const std::vector<int64_t> &interval
     if (count_delta == 0) {
         return;
     }
-    for (size_t i = 0; i < bucket_deltas.size(); ++i) {
-        if (bucket_deltas[i] != 0) {
-            bucket_counters_[i] += bucket_deltas[i];
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < num_buckets; ++i) {
+        cumulative += exact_deltas[i];
+        if (cumulative != 0) {
+            bucket_counters_[i] += cumulative;
         }
     }
     sum_counter_ += sum_delta;
