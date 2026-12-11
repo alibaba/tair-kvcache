@@ -65,20 +65,24 @@ public:
     ~AsyncCalls() {
         // Server owns shutdown ordering. This also handles a failed startup,
         // where no application RequestX was posted.
-        assert(live_calls_ == 0);
+        assert(live_calls_.load(std::memory_order_acquire) == 0);
         ShutdownCompletionQueueAndJoin();
     }
 
     bool PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
-        assert(!cq_ && poller_count > 0);
-        cq_ = builder.AddCompletionQueue();
+        assert(cqs_.empty() && poller_count > 0);
+        cqs_.reserve(poller_count);
         pollers_.reserve(poller_count);
         for (std::size_t i = 0; i < poller_count; ++i) {
-            RegisterMethods(cq_.get());
+            auto cq_state = std::make_unique<CqState>();
+            cq_state->cq = builder.AddCompletionQueue();
+            RegisterMethods(cq_state.get());
+            cqs_.push_back(std::move(cq_state));
         }
         for (std::size_t i = 0; i < poller_count; ++i) {
+            grpc::ServerCompletionQueue *cq = cqs_[i]->cq.get();
             try {
-                pollers_.emplace_back([this] { Poll(); });
+                pollers_.emplace_back([this, cq] { Poll(cq); });
             } catch (const std::system_error &error) {
                 KVCM_LOG_ERROR("create Meta gRPC CQ poller failed: %s", error.what());
                 ShutdownCompletionQueueAndJoin();
@@ -89,10 +93,16 @@ public:
     }
 
     void StartAccepting() {
+        assert(!cqs_.empty());
         {
-            std::lock_guard<std::mutex> lock(accept_mutex_);
-            assert(cq_ && !accepting_);
-            accepting_ = true;
+            std::lock_guard<std::mutex> lock(calls_mutex_);
+            drained_ = false;
+        }
+        CallLease startup_lease(this);
+        for (const auto &cq_state : cqs_) {
+            std::lock_guard<std::mutex> lock(cq_state->accept_mutex);
+            assert(cq_state->cq && !cq_state->accepting);
+            cq_state->accepting = true;
         }
         for (const auto &method : methods_) {
             method->Post();
@@ -100,18 +110,22 @@ public:
     }
 
     void StopAccepting() {
-        std::lock_guard<std::mutex> lock(accept_mutex_);
-        accepting_ = false;
+        for (const auto &cq_state : cqs_) {
+            std::lock_guard<std::mutex> lock(cq_state->accept_mutex);
+            cq_state->accepting = false;
+        }
     }
 
     void WaitForCalls() {
         std::unique_lock<std::mutex> lock(calls_mutex_);
-        calls_drained_.wait(lock, [this] { return live_calls_ == 0; });
+        calls_drained_.wait(lock, [this] { return drained_ && live_calls_.load(std::memory_order_acquire) == 0; });
     }
 
     void ShutdownCompletionQueueAndJoin() {
-        if (cq_) {
-            cq_->Shutdown();
+        for (const auto &cq_state : cqs_) {
+            if (cq_state && cq_state->cq) {
+                cq_state->cq->Shutdown();
+            }
         }
         for (auto &poller : pollers_) {
             if (poller.joinable()) {
@@ -120,17 +134,23 @@ public:
         }
         pollers_.clear();
         methods_.clear();
-        cq_.reset();
+        cqs_.clear();
     }
 
 private:
-    void Poll() {
+    struct alignas(64) CqState {
+        std::unique_ptr<grpc::ServerCompletionQueue> cq;
+        std::mutex accept_mutex;
+        bool accepting = false;
+    };
+
+    void Poll(grpc::ServerCompletionQueue *cq) {
 #ifdef __linux__
         pthread_setname_np(pthread_self(), "kvcm_meta_cq");
 #endif
         void *raw_tag = nullptr;
         bool ok = false;
-        while (cq_->Next(&raw_tag, &ok)) {
+        while (cq->Next(&raw_tag, &ok)) {
             std::unique_ptr<Tag> tag(static_cast<Tag *>(raw_tag));
             tag->Complete(ok);
         }
@@ -150,13 +170,15 @@ private:
     // both event tags and the executor task release their shared ownership.
     struct CallLease {
         explicit CallLease(AsyncCalls *owner) : owner(owner) {
-            std::lock_guard<std::mutex> lock(owner->calls_mutex_);
-            ++owner->live_calls_;
+            owner->live_calls_.fetch_add(1, std::memory_order_relaxed);
         }
         ~CallLease() {
-            std::lock_guard<std::mutex> lock(owner->calls_mutex_);
-            if (--owner->live_calls_ == 0) {
-                owner->calls_drained_.notify_all();
+            if (owner->live_calls_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(owner->calls_mutex_);
+                if (owner->live_calls_.load(std::memory_order_acquire) == 0) {
+                    owner->drained_ = true;
+                    owner->calls_drained_.notify_all();
+                }
             }
         }
         AsyncCalls *owner;
@@ -173,14 +195,9 @@ private:
         using PrepareFn = std::function<bool(RequestContext *, const Request *, Response *)>;
         using RunFn = std::function<void(RequestContext *, const Request *, Response *)>;
 
-        Method(AsyncCalls *owner,
-               grpc::ServerCompletionQueue *cq,
-               const char *name,
-               RequestFn request,
-               PrepareFn prepare,
-               RunFn run)
+        Method(AsyncCalls *owner, CqState *cq_state, const char *name, RequestFn request, PrepareFn prepare, RunFn run)
             : owner_(owner)
-            , cq_(cq)
+            , cq_state_(cq_state)
             , name_(name)
             , request_(std::move(request))
             , prepare_(std::move(prepare))
@@ -188,9 +205,9 @@ private:
 
         void Post() noexcept override {
             // Register the lease before closing admission. Issue RequestX outside
-            // this lock so transport work cannot serialize all CQ pollers.
-            std::unique_lock<std::mutex> lock(owner_->accept_mutex_);
-            if (!owner_->accepting_) {
+            // this lock so transport work cannot serialize CQ shutdown or pollers.
+            std::unique_lock<std::mutex> lock(cq_state_->accept_mutex);
+            if (!cq_state_->accepting) {
                 return;
             }
             auto call = std::make_shared<Call>(owner_);
@@ -199,7 +216,7 @@ private:
             tag->unmatched_done = done;
             call->context.AsyncNotifyWhenDone(done);
             lock.unlock();
-            request_(&call->context, &call->request, &call->writer, cq_, tag.get());
+            request_(&call->context, &call->request, &call->writer, cq_state_->cq.get(), tag.get());
             tag.release();
         }
 
@@ -267,7 +284,9 @@ private:
         void Accepted(const std::shared_ptr<Call> &call) {
             try {
                 Dispatch(call);
-            } catch (...) { FinishUnexpected(call, "ingress"); }
+            } catch (...) {
+                FinishUnexpected(call, "ingress");
+            }
             // Resolve admission before potentially blocking in RequestX.
             // Keep reposting outside the catch to avoid finishing a call twice.
             Post();
@@ -336,7 +355,7 @@ private:
         }
 
         AsyncCalls *owner_;
-        grpc::ServerCompletionQueue *const cq_;
+        CqState *const cq_state_;
         const char *const name_;
         RequestFn request_;
         PrepareFn prepare_;
@@ -346,11 +365,11 @@ private:
         const grpc::Status cancelled_{grpc::StatusCode::CANCELLED, "Request cancelled before execution"};
     };
 
-    void RegisterMethods(grpc::ServerCompletionQueue *cq) {
+    void RegisterMethods(CqState *cq_state) {
         auto *service = service_;
 #define ADD_METHOD(method, request, response)                                                                          \
     AddMethod<proto::meta::request, proto::meta::response>(                                                            \
-        cq,                                                                                                            \
+        cq_state,                                                                                                      \
         #method,                                                                                                       \
         [service](auto *context, auto *req, auto *writer, auto *cq, void *tag) {                                       \
             service->Request##method(context, req, writer, cq, cq, tag);                                               \
@@ -378,19 +397,18 @@ private:
     }
 
     template <typename Request, typename Response, typename RequestFn, typename PrepareFn, typename RunFn>
-    void AddMethod(grpc::ServerCompletionQueue *cq, const char *name, RequestFn request, PrepareFn prepare, RunFn run) {
-        methods_.push_back(std::make_unique<Method<Request, Response>>(this, cq, name, request, prepare, run));
+    void AddMethod(CqState *cq_state, const char *name, RequestFn request, PrepareFn prepare, RunFn run) {
+        methods_.push_back(std::make_unique<Method<Request, Response>>(this, cq_state, name, request, prepare, run));
     }
 
     MetaServiceGRpc *const service_;
     std::shared_ptr<ServiceRequestExecutor> executor_;
-    std::unique_ptr<grpc::ServerCompletionQueue> cq_;
+    std::vector<std::unique_ptr<CqState>> cqs_;
     std::vector<std::thread> pollers_;
-    std::mutex accept_mutex_;
-    bool accepting_ = false;
     std::mutex calls_mutex_;
     std::condition_variable calls_drained_;
-    size_t live_calls_ = 0;
+    bool drained_ = true;
+    std::atomic<size_t> live_calls_{0};
     std::vector<std::unique_ptr<MethodBase>> methods_;
 };
 
