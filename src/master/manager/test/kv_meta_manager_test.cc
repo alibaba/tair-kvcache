@@ -2089,6 +2089,32 @@ TEST_F(KvMetaManagerTest, CancelInterruptsReclaimerGrace) {
     EXPECT_EQ(0u, pace_backend_->delete_count());
 }
 
+TEST_F(KvMetaManagerTest, RecoveryUnblocksAKeyLeftDeletingWithoutReleasingItsOldAddress) {
+    const std::string instance = "recover-deleting-instance";
+    CreateGroup("recover-deleting", instance, 100, 0.8, 30000);
+    const auto original = Start(instance, {"object"}, {90});
+    ASSERT_EQ(1u, original.locations.size());
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, instance, original.write_session_id, {true}));
+    cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() {
+        const auto [ec, objects] = manager_->Get(&context_, instance, {"object"});
+        return ec == EC_OK && objects.size() == 1 && !objects[0].found;
+    }, std::chrono::seconds(2)));
+    ASSERT_EQ(EC_EXIST, manager_->StartWrite(&context_, instance, {"object"}, {90}, 30).first);
+    manager_->DoCleanup();
+
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() { return manager_->recovery_complete_.load(std::memory_order_acquire); },
+                          std::chrono::seconds(3)));
+    EXPECT_EQ(0u, Indexer(instance)->GetStorageUsage());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+
+    const auto replacement = Start(instance, {"object"}, {90});
+    ASSERT_EQ(1u, replacement.locations.size());
+    EXPECT_NE(original.locations[0].specs, replacement.locations[0].specs);
+}
+
 TEST_F(KvMetaManagerTest, RejectsMalformedRequestsWithoutMutation) {
     EXPECT_EQ(EC_BADARGS, manager_->StartWrite(&context_, kDefaultInstance, {}, {}, 30).first);
     EXPECT_EQ(EC_DUPLICATE_ENTITY, manager_->StartWrite(&context_, kDefaultInstance, {"dup", "dup"}, {1, 1}, 30).first);
@@ -2204,6 +2230,51 @@ protected:
     }
     HookRedisBackend *redis_ = nullptr;
 };
+
+TEST_F(KvMetaManagerRedisTest, RecoveryRemovesPersistedDeletingMetadata) {
+    const std::string key = "interrupted-delete";
+    const auto original = Start(kDefaultInstance, {key}, {41});
+    ASSERT_EQ(1u, original.locations.size());
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kDefaultInstance, original.write_session_id, {true}));
+    Commit(kDefaultInstance, "kept", 32);
+    auto indexer = Indexer(kDefaultInstance);
+    const KeyVector keys{KvMetaManager::InternalKey(key)};
+    const LocationIdsPerKey ids{{KvMetaManager::StableLocationId(key)}};
+    auto mark_deleting = [](const std::vector<ErrorCode> &codes,
+                            const LocationIdVector &,
+                            std::size_t,
+                            CacheLocationVector &locations,
+                            PropertyMap &) -> LocationModifierResult {
+        if (codes != std::vector<ErrorCode>{EC_OK} || locations.size() != 1 || !locations[0]) {
+            return {MA_FAIL, {EC_MISMATCH}};
+        }
+        auto deleting = std::make_shared<CacheLocation>(*locations[0]);
+        deleting->set_status(CLS_DELETING);
+        locations[0] = std::move(deleting);
+        return {MA_OK, {EC_OK}};
+    };
+    ASSERT_EQ(EC_OK, indexer->ReadModifyWriteLocation(&context_, keys, ids, mark_deleting, true, true).ec);
+    ASSERT_TRUE(indexer->Sync(keys));
+
+    manager_->DoCleanup();
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() { return manager_->recovery_complete_.load(std::memory_order_acquire); },
+                          std::chrono::seconds(3)));
+    ExpectAbsent(key);
+    EXPECT_EQ(32u, indexer->GetStorageUsage());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+
+    const auto replacement = Start(kDefaultInstance, {key}, {41});
+    ASSERT_EQ(1u, replacement.locations.size());
+    EXPECT_NE(original.locations[0].specs, replacement.locations[0].specs);
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kDefaultInstance, replacement.write_session_id, {true}));
+    const auto [ec, objects] = manager_->Get(&context_, kDefaultInstance, {key, "kept"});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, objects.size());
+    EXPECT_TRUE(objects[0].found && objects[1].found);
+    EXPECT_EQ(73u, indexer->GetStorageUsage());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+}
 
 TEST_F(KvMetaManagerRedisTest, RemoveAndReregisterSameIdDoesNotExposeRedisObjectsOrSessions) {
     const std::string name = "kvmeta-retire-" + std::to_string(TimestampUtil::GetCurrentTimeUs());
