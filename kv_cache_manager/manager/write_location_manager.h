@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -97,16 +98,34 @@ private:
         bool HasLocationId(const std::string &location_id) const;
 
     private:
-        void AddToLocationIndexUnsafe(const std::vector<std::string> &location_ids);
-        void RemoveFromLocationIndexUnsafe(const std::vector<std::string> &location_ids);
+        static constexpr size_t kSessionShardCount = 64;
+        static constexpr size_t kLocationShardCount = 256;
 
-        mutable std::mutex mux_;
-        std::unordered_map<std::string, int64_t> session_id_map_impl_;
-        std::map<int64_t, ExpireUnitPtr> unit_map_;
+        struct alignas(64) SessionShard {
+            mutable std::mutex mux;
+            std::unordered_map<std::string, int64_t> session_id_map_impl;
+            std::map<int64_t, ExpireUnitPtr> unit_map;
+        };
 
-        // inverted index to enable O(1) HasLocationId lookups:
-        // location_id -> refcount (number of sessions referencing it)
-        std::unordered_map<std::string, std::size_t> location_id_index_;
+        struct alignas(64) LocationShard {
+            mutable std::mutex mux;
+            std::unordered_map<std::string, std::size_t> location_id_index;
+        };
+
+        static size_t SessionShardIndex(const std::string &write_session_id) noexcept {
+            return std::hash<std::string>{}(write_session_id) & (kSessionShardCount - 1);
+        }
+
+        static size_t LocationShardIndex(const std::string &location_id) noexcept {
+            return std::hash<std::string>{}(location_id) & (kLocationShardCount - 1);
+        }
+
+        void AddToLocationIndex(const std::vector<std::string> &location_ids);
+        void RemoveFromLocationIndex(const std::vector<std::string> &location_ids);
+
+        std::array<SessionShard, kSessionShardCount> session_shards_;
+        std::array<LocationShard, kLocationShardCount> location_shards_;
+        std::atomic<size_t> total_size_{0};
     };
 
     SessionIdMap session_id_map_;

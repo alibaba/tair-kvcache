@@ -310,4 +310,49 @@ TEST_F(WriteLocationManagerTest, HasLocationIdAfterDoCleanupTest) {
     ASSERT_FALSE(manager_.HasLocationId("id1"));
 }
 
+TEST_F(WriteLocationManagerTest, ConcurrentPutTakeAndHasLocationIdAcrossShards) {
+    constexpr int kThreads = 8;
+    constexpr int kItersPerThread = 250;
+    constexpr int kLocationsPerSession = 16;
+    std::atomic_bool start{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < kItersPerThread; ++i) {
+                std::string sid = "s_" + std::to_string(t) + "_" + std::to_string(i);
+                std::vector<int64_t> keys;
+                std::vector<std::string> locs;
+                keys.reserve(kLocationsPerSession);
+                locs.reserve(kLocationsPerSession);
+                for (int k = 0; k < kLocationsPerSession; ++k) {
+                    keys.push_back(static_cast<int64_t>(t) * 100000 + i * kLocationsPerSession + k);
+                    locs.push_back("loc_" + std::to_string(t) + "_" + std::to_string(i) + "_" + std::to_string(k));
+                }
+                std::string probe_loc = locs.front();
+                manager_.Put(sid,
+                             "inst-0",
+                             std::move(keys),
+                             std::move(locs),
+                             {"spec0"},
+                             1000,
+                             [](WriteLocationInfoPtr) {});
+                ASSERT_TRUE(manager_.HasLocationId(probe_loc));
+                WriteLocationManager::WriteLocationInfo out;
+                ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
+                          manager_.GetAndDeleteForFinish(
+                              sid, "inst-0", BlockMaskOffset{kLocationsPerSession}, kLocationsPerSession, {"spec0"}, out));
+                ASSERT_EQ(kLocationsPerSession, out.location_ids.size());
+                ASSERT_FALSE(manager_.HasLocationId(probe_loc));
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto &th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(0u, manager_.ExpireSize());
+}
+
 } // namespace kv_cache_manager
