@@ -128,12 +128,13 @@ bool IsBlockMaskValid(const BlockMask &mask, size_t size) {
 CacheLocation::CacheLocation() = default;
 
 void CacheLocation::set_cache_key_meta(std::string_view value) {
-    if (value.size() == 1 && value.front() != '\0') {
-        inline_key_meta_ = value.front();
-        extended_key_meta_.value.reset();
-    } else {
-        extended_key_meta_.value = value.empty() ? nullptr : std::make_unique<const std::string>(value);
-        inline_key_meta_ = '\0';
+    const bool fits_inline = value.size() == 1 && value.front() != '\0';
+    inline_key_meta_ = fits_inline ? value.front() : '\0';
+    if (!value.empty() && !fits_inline) {
+        extended_key_meta_.Ensure().key_meta.assign(value);
+    } else if (extended_key_meta_.value) {
+        extended_key_meta_.value->key_meta.clear();
+        extended_key_meta_.DropIfEmpty();
     }
 }
 
