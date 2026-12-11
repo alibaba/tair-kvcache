@@ -112,14 +112,8 @@ std::pair<std::string_view, int64_t> StandardUri::ExtractHostPortOrEmpty(std::st
     return {hostname, port};
 }
 
-std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_view key) {
-    std::string_view protocol;
-    std::string_view user_info;
-    std::string_view hostname;
-    int64_t port = 0;
-    if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
-        return {};
-    }
+namespace {
+std::string_view ScanQueryParam(std::string_view uri, std::string_view key) {
     const char *p = uri.data();
     const char *const end = p + uri.size();
     while (p < end && *p != '?') {
@@ -159,6 +153,29 @@ std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_vie
         }
     }
     return last_value;
+}
+} // namespace
+
+std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_view key) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
+        return {};
+    }
+    return ScanQueryParam(uri, key);
+}
+
+std::string_view StandardUri::ExtractValidParam(std::string_view uri, std::string_view key) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port) || protocol.empty()) {
+        return {};
+    }
+    return ScanQueryParam(uri, key);
 }
 
 std::string StandardUri::ToUriString() const {

@@ -491,6 +491,18 @@ public: // functions
         return 0;
     }
 
+    // Applies a callback to up to `count` oldest (least recently used) in-cache
+    // entries in the specified shard, walking from oldest to newest without
+    // modifying LRU order or advancing any scan cursor. The callback runs while
+    // the shard lock is held and must not call back into this Cache.
+    virtual size_t ApplyToOldestEntriesInShard(
+        uint32_t /*shard_id*/,
+        size_t /*count*/,
+        const std::function<void(
+            const std::string_view &key, ObjectPtr obj, size_t charge, const CacheItemHelper *helper)> & /*callback*/) {
+        return 0;
+    }
+
     // Applies a callback to the next `count` entries in one shard's oldest-to-
     // newest sampling scan. The scan cursor advances independently of LRU
     // order, so repeated calls make progress without marking entries as hits
@@ -809,6 +821,15 @@ public:
             void(const std::string_view &key, ObjectPtr value, size_t charge, const CacheItemHelper *helper)> &callback)
         override {
         target_->ApplyToSingleShard(shard_id, callback);
+    }
+
+    size_t ApplyToOldestEntriesInShard(
+        uint32_t shard_id,
+        size_t count,
+        const std::function<
+            void(const std::string_view &key, ObjectPtr value, size_t charge, const CacheItemHelper *helper)> &callback)
+        override {
+        return target_->ApplyToOldestEntriesInShard(shard_id, count, callback);
     }
 
     size_t ApplyToNextOldestEntriesInShard(

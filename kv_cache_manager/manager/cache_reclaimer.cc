@@ -273,12 +273,8 @@ std::uint64_t CacheReclaimer::SaturatingAdd(const std::uint64_t lhs, const std::
 std::uint64_t CacheReclaimer::GetLocationBytes(const CacheLocation &location) noexcept {
     std::uint64_t total = 0;
     for (const auto &location_spec : location.location_specs()) {
-        DataStorageUri uri(location_spec.uri());
-        if (!uri.Valid()) {
-            continue;
-        }
         std::uint64_t size = 0;
-        uri.GetParamAs<std::uint64_t>("size", size);
+        StandardUri::ExtractValidParamAs<std::uint64_t>(location_spec.uri(), "size", size);
         total = SaturatingAdd(total, size);
     }
     return total;
@@ -1617,7 +1613,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     };
     const auto is_pending_location = [this, &ins_id](const std::int64_t block_key,
                                                      const std::string &location_id) -> bool {
-        return pending_locations_.find(PendingLocationKey{ins_id, block_key, location_id}) != pending_locations_.end();
+        return pending_locations_.Contains(ins_id, block_key, location_id);
     };
     const auto cold_locations_cover_specs =
         [&is_pending_location, &loc_on_cold_storage](
@@ -2006,12 +2002,7 @@ std::vector<std::vector<std::string>>
 CacheReclaimer::SnapshotPendingLocations(const std::string &instance_id, const std::vector<std::int64_t> &batch) const {
     std::vector<std::vector<std::string>> snapshot(batch.size());
     for (std::size_t block_idx = 0; block_idx < batch.size(); ++block_idx) {
-        const auto block_key = batch[block_idx];
-        auto it = pending_locations_.lower_bound(PendingLocationKey{instance_id, block_key, ""});
-        while (it != pending_locations_.end() && it->instance_id == instance_id && it->block_key == block_key) {
-            snapshot[block_idx].push_back(it->location_id);
-            ++it;
-        }
+        pending_locations_.CopyForBlock(instance_id, batch[block_idx], snapshot[block_idx]);
     }
     return snapshot;
 }
@@ -2096,8 +2087,11 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     std::uint64_t blk_count = 0;
     std::uint64_t loc_count = 0;
     CacheLocationDelRequest final_req{ins_id, {}, {}, req.delay};
+    final_req.block_keys.reserve(req.block_keys.size());
+    final_req.location_ids.reserve(req.location_ids.size());
     std::vector<PendingLocationKey> pending_locations;
-    std::set<PendingLocationKey> request_pending_locations;
+    pending_locations.reserve(req.block_keys.size());
+    PendingLocationIndex request_pending_locations;
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
             blk_count = SaturatingAdd(blk_count, 1);
@@ -2113,7 +2107,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                 location_id.c_str());
                     return false;
                 }
-                if (pending_locations_.find(pending_location) != pending_locations_.end()) {
+                if (pending_locations_.Contains(ins_id, req.block_keys[i], location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing pending location, block: [%ld], location: [%s]",

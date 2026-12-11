@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <climits>
@@ -18,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "kv_cache_manager/common/error_code.h"
@@ -432,7 +434,94 @@ private:
         std::uint64_t bytes{0};
     };
 
-    std::set<PendingLocationKey> pending_locations_;
+    // O(1) hash-backed pending location set indexed by (instance_id, block_key),
+    // keeping each block's location_id list sorted for deterministic snapshots.
+    class PendingLocationIndex {
+    public:
+        struct BlockKey {
+            std::string instance_id;
+            std::int64_t block_key;
+
+            bool operator==(const BlockKey &other) const noexcept {
+                return block_key == other.block_key && instance_id == other.instance_id;
+            }
+        };
+
+        struct BlockKeyHash {
+            std::size_t operator()(const BlockKey &k) const noexcept {
+                const std::size_t h1 = std::hash<std::string>{}(k.instance_id);
+                const std::size_t h2 = std::hash<std::int64_t>{}(k.block_key);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            }
+        };
+
+        std::pair<bool, bool> insert(const PendingLocationKey &key) {
+            auto &locs = by_block_[BlockKey{key.instance_id, key.block_key}];
+            const auto it = std::lower_bound(locs.begin(), locs.end(), key.location_id);
+            if (it != locs.end() && *it == key.location_id) {
+                return {false, false};
+            }
+            locs.insert(it, key.location_id);
+            ++size_;
+            return {true, true};
+        }
+
+        std::size_t erase(const PendingLocationKey &key) {
+            const auto map_it = by_block_.find(BlockKey{key.instance_id, key.block_key});
+            if (map_it == by_block_.end()) {
+                return 0;
+            }
+            auto &locs = map_it->second;
+            const auto it = std::lower_bound(locs.begin(), locs.end(), key.location_id);
+            if (it == locs.end() || *it != key.location_id) {
+                return 0;
+            }
+            locs.erase(it);
+            --size_;
+            if (locs.empty()) {
+                by_block_.erase(map_it);
+            }
+            return 1;
+        }
+
+        bool Contains(const std::string &instance_id, std::int64_t block_key, const std::string &location_id) const {
+            const auto map_it = by_block_.find(BlockKey{instance_id, block_key});
+            if (map_it == by_block_.end()) {
+                return false;
+            }
+            const auto &locs = map_it->second;
+            if (locs.size() == 1) {
+                return locs[0] == location_id;
+            }
+            return std::binary_search(locs.begin(), locs.end(), location_id);
+        }
+
+        std::size_t count(const PendingLocationKey &key) const {
+            return Contains(key.instance_id, key.block_key, key.location_id) ? 1 : 0;
+        }
+
+        void CopyForBlock(const std::string &instance_id,
+                          std::int64_t block_key,
+                          std::vector<std::string> &out) const {
+            const auto map_it = by_block_.find(BlockKey{instance_id, block_key});
+            if (map_it != by_block_.end()) {
+                out.insert(out.end(), map_it->second.begin(), map_it->second.end());
+            }
+        }
+
+        std::size_t size() const noexcept { return size_; }
+        bool empty() const noexcept { return size_ == 0; }
+        void clear() noexcept {
+            by_block_.clear();
+            size_ = 0;
+        }
+
+    private:
+        std::unordered_map<BlockKey, std::vector<std::string>, BlockKeyHash> by_block_;
+        std::size_t size_{0};
+    };
+
+    PendingLocationIndex pending_locations_;
     std::map<std::string, BytesByStorageType> credited_delete_bytes_by_group_;
     std::map<std::string, std::uint64_t> predicted_deleted_keys_by_group_;
     std::map<GroupStorageTypeKey, PendingQuota> pending_quota_by_group_type_;
@@ -719,7 +808,7 @@ private:
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
                                   std::size_t instance_index,
-                                  const std::map<std::int64_t, std::int64_t> &times,
+                                  const ReclaimCandidateVector &sampled_candidates,
                                   std::chrono::steady_clock::time_point deadline,
                                   std::vector<GroupLruCandidate> &out_candidates) noexcept;
 

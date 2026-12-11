@@ -1885,61 +1885,124 @@ ErrorCode MetaLocalBackend::SampleReclaimKeys(RequestContext * /*request_context
         return EC_OK;
     }
 
-    size_t num_shards = shard_mask_ + 1;
+    const size_t num_shards = shard_mask_ + 1;
     size_t num_rounds = std::min(sample_times_, num_shards);
     num_rounds = std::min(num_rounds, static_cast<size_t>(count));
-    int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
-    std::vector<std::pair<int64_t, uint32_t>> shard_times;
-    shard_times.reserve(num_shards);
+    const int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
+
+    std::vector<std::pair<int64_t, uint32_t>> heap;
+    heap.reserve(num_rounds);
+    int64_t cutoff = INT64_MAX;
     for (uint32_t s = 0; s < num_shards; ++s) {
-        int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
-        if (access_time < INT64_MAX) {
-            shard_times.emplace_back(access_time, s);
+        const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+        if (access_time >= cutoff) {
+            continue;
+        }
+        if (heap.size() < num_rounds) {
+            heap.emplace_back(access_time, s);
+            if (heap.size() == num_rounds) {
+                std::make_heap(heap.begin(), heap.end());
+                cutoff = heap.front().first;
+            }
+        } else {
+            // Tie-breaking: strictly smaller access_time always wins; equal access_time cannot beat
+            // an earlier shard_id since s increases monotonically.
+            std::pop_heap(heap.begin(), heap.end());
+            heap.back() = {access_time, s};
+            std::push_heap(heap.begin(), heap.end());
+            cutoff = heap.front().first;
         }
     }
-    if (shard_times.empty()) {
+    if (heap.empty()) {
         return EC_OK;
     }
 
-    size_t select_count = std::min(num_rounds, shard_times.size());
-    std::partial_sort(shard_times.begin(), shard_times.begin() + select_count, shard_times.end());
+    std::sort(heap.begin(), heap.end());
+    out_keys.reserve(static_cast<size_t>(count));
     int64_t remaining = count;
-    for (size_t i = 0; i < select_count && remaining > 0; ++i) {
-        size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
-        size_t collected = CollectOldestKeysFromShard(shard_times[i].second, batch, out_keys);
+    for (size_t i = 0; i < heap.size() && remaining > 0; ++i) {
+        const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+        const size_t collected = CollectOldestKeysFromShard(heap[i].second, batch, out_keys);
         remaining -= static_cast<int64_t>(collected);
     }
     return EC_OK;
 }
 
-ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext *request_context,
+ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_context*/,
                                                     const int64_t count,
                                                     ReclaimCandidateVector &out_candidates,
                                                     bool require_read_success) noexcept {
     out_candidates.clear();
-    KeyTypeVec keys;
-    const ErrorCode sample_ec = SampleReclaimKeys(request_context, count, keys);
-    if (sample_ec != EC_OK || keys.empty()) {
-        return sample_ec;
-    }
-
-    // Reuse the cold-shard key selection, but never read timestamps through
-    // GetProperties(): that path treats maintenance sampling as business hits.
-    std::vector<int64_t> last_access_times;
-    const auto results = GetLastAccessTimesForMaintenance(request_context, keys, last_access_times);
-    if (results.size() != keys.size() || last_access_times.size() != keys.size()) {
+    if (!cache_) {
+        KVCM_LOG_ERROR("local backend not inited");
         return EC_ERROR;
     }
-    out_candidates.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (results[i] == EC_NOENT) {
+    if (count <= 0) {
+        return EC_OK;
+    }
+
+    const size_t num_shards = shard_mask_ + 1;
+    size_t num_rounds = std::min(sample_times_, num_shards);
+    num_rounds = std::min(num_rounds, static_cast<size_t>(count));
+    const int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
+
+    std::vector<std::pair<int64_t, uint32_t>> heap;
+    heap.reserve(num_rounds);
+    int64_t cutoff = INT64_MAX;
+    for (uint32_t s = 0; s < num_shards; ++s) {
+        const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+        if (access_time >= cutoff) {
             continue;
         }
-        if (results[i] != EC_OK && require_read_success) {
-            out_candidates.clear();
-            return results[i];
+        if (heap.size() < num_rounds) {
+            heap.emplace_back(access_time, s);
+            if (heap.size() == num_rounds) {
+                std::make_heap(heap.begin(), heap.end());
+                cutoff = heap.front().first;
+            }
+        } else {
+            std::pop_heap(heap.begin(), heap.end());
+            heap.back() = {access_time, s};
+            std::push_heap(heap.begin(), heap.end());
+            cutoff = heap.front().first;
         }
-        out_candidates.push_back({keys[i], results[i] == EC_OK ? last_access_times[i] : 0});
+    }
+    if (heap.empty()) {
+        return EC_OK;
+    }
+
+    std::sort(heap.begin(), heap.end());
+    out_candidates.reserve(static_cast<size_t>(count));
+    int64_t remaining = count;
+    bool read_error = false;
+    for (size_t i = 0; i < heap.size() && remaining > 0; ++i) {
+        const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+        const size_t visited = cache_->ApplyToOldestEntriesInShard(
+            heap[i].second,
+            batch,
+            [&out_candidates, &read_error, require_read_success](const std::string_view &key_sv,
+                                                                 Cache::ObjectPtr value,
+                                                                 size_t /*charge*/,
+                                                                 const Cache::CacheItemHelper * /*helper*/) {
+                if (read_error || key_sv.size() != sizeof(KeyType)) {
+                    return;
+                }
+                if (value == nullptr) {
+                    if (require_read_success) {
+                        read_error = true;
+                        return;
+                    }
+                    out_candidates.push_back({ViewToKey(key_sv), 0});
+                    return;
+                }
+                const auto *item = static_cast<const MetaMemCacheItem *>(value);
+                out_candidates.push_back({ViewToKey(key_sv), item->GetLastAccessTime()});
+            });
+        if (read_error) {
+            out_candidates.clear();
+            return EC_ERROR;
+        }
+        remaining -= static_cast<int64_t>(visited);
     }
     return EC_OK;
 }
