@@ -37,7 +37,7 @@ std::string MetaAsyncRedisBackend::GetStorageType() noexcept { return META_ASYNC
 // ---------------------------------------------------------------------------
 
 std::shared_ptr<RedisClient> MetaAsyncRedisBackend::CreateRedisClient() const {
-    return std::make_shared<RedisClient>(storage_uri_);
+    return std::make_shared<RedisClient>(storage_uri_, RedisClient::ConnectionType::kMetaStorage);
 }
 
 ErrorCode MetaAsyncRedisBackend::Init(const std::string &instance_id,

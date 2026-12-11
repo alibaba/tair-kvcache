@@ -13,7 +13,12 @@ namespace kv_cache_manager {
 
 class RedisClient {
 public:
-    RedisClient(const StandardUri &storage_uri);
+    enum class ConnectionType {
+        kDefault,
+        kMetaStorage
+    };
+
+    RedisClient(const StandardUri &storage_uri, ConnectionType connection_type = ConnectionType::kDefault);
     virtual ~RedisClient(); // virtual for test
 
     RedisClient(const RedisClient &) = delete;

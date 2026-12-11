@@ -29,7 +29,7 @@ KVCM 启动时，若目标 Instance Group 不存在，可从环境变量创建 S
 
 ```bash
 export KVCM_L2P_STORAGE='{"unique_name":"vineyard_s_test"}'
-export KVCM_INSTANCE_GROUP='{"name":"group_test","quota_capacity":7476679068870,"reclaim_used_percentage":0.8,"metadata_backend_mode":3,"meta_storage_backend_config":"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test&capacity=65536"}'
+export KVCM_INSTANCE_GROUP='{"name":"group_test","quota_capacity":7476679068870,"reclaim_used_percentage":0.8,"metadata_backend_mode":3,"meta_storage_backend_config":"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test"}'
 ```
 
 将 Redis 地址和 `<password>` 替换为实际配置。`cluster_name` 是必填的 URI 参数；采用 `cached` 模式时，其余常用参数会按第 2 节的 URI 参数表自动补齐。主 Storage 优先级为 **PACE → L1.5 → L2**；已配置的 L1.5/L2 还会加入 EventReport candidates。
@@ -41,7 +41,7 @@ export KVCM_L2P_STORAGE='{"unique_name":"vineyard_s_test"}'
 export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"local,local://?capacity=65536&num_shard_bits=15&sample_times=1024"}'
 ```
 
-`local` 不需要 Redis 地址或 `cluster_name`；也可简写为 `"meta_storage_backend_config":"local"`，此时使用 KVCM 后端默认值：`capacity=32768` MB、`num_shard_bits=10`、`sample_times=10`。纯内存 Meta 数据不会从旧 Redis 迁移，重启后也不会由 local 后端持久化恢复。
+`local` 不需要 Redis 地址或 `cluster_name`；也可简写为 `"meta_storage_backend_config":"local"`，此时使用 KVCM 后端默认值 `capacity=65536` MiB、`num_shard_bits=15`、`sample_times=1024`。纯内存 Meta 数据不会从旧 Redis 迁移，重启后也不会由 local 后端持久化恢复。
 
 ### 组合示例：PACE + L2
 
@@ -51,7 +51,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 {
   "KVCM_PACE_STORAGE": "{\"unique_name\":\"tairmempool_s_test\",\"domain\":\"empty\",\"timeout\":30,\"service_discovery_url\":\"spectrum://v-example?cache_time=30&retry_time=3&timeout=5000&port=12348\"}",
   "KVCM_L2P_STORAGE": "{\"unique_name\":\"vineyard_s_test\"}",
-  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test&capacity=65536\"}"
+  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test\"}"
 }
 ```
 
@@ -63,7 +63,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 {
   "KVCM_L1P5_STORAGE": "{\"unique_name\":\"subscriber_s_test\"}",
   "KVCM_L2P_STORAGE": "{\"unique_name\":\"vineyard_s_test\"}",
-  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test&capacity=65536\"}"
+  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test\"}"
 }
 ```
 
@@ -78,7 +78,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
   "KVCM_PACE_STORAGE": "{\"unique_name\":\"tairmempool_s_test\",\"domain\":\"empty\",\"timeout\":30,\"service_discovery_url\":\"spectrum://v-example?cache_time=30&retry_time=3&timeout=5000&port=12348\"}",
   "KVCM_L1P5_STORAGE": "{\"unique_name\":\"subscriber_s_test\"}",
   "KVCM_L2P_STORAGE": "{\"unique_name\":\"vineyard_s_test\"}",
-  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test&capacity=65536\"}"
+  "KVCM_INSTANCE_GROUP": "{\"name\":\"group_test\",\"quota_capacity\":7476679068870,\"reclaim_used_percentage\":0.8,\"metadata_backend_mode\":3,\"meta_storage_backend_config\":\"cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test\"}"
 }
 ```
 
@@ -128,21 +128,22 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 
 `meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`；local URI 不需要 Redis 地址或参数。local 的 `capacity`、`num_shard_bits`、`sample_times` 可分别省略，省略时由 KVCM 后端使用默认值。显式填写时，`capacity` 和 `sample_times` 必须是正整数，`num_shard_bits` 必须是 0～19 的整数，URI 原样传给后端。Bootstrap 只为 `redis` 和 `cached` 补齐缺失的 URI 参数。Group 的数值字段应直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
 
-| URI 参数 | Bootstrap 默认值 | 适用类型 |
+| URI 参数 | 代码默认值 | 适用类型 |
 |---|---:|---|
 | `timeout_ms` | 1000 | `redis`、`cached` |
 | `retry_count` | 3 | `redis`、`cached` |
-| `num_shard_bits` | 15 | `cached` |
-| `sample_times` | 1024 | `cached` |
+| `capacity` | 65536 MiB | `local`、`cached` |
+| `num_shard_bits` | 15 | `local`、`cached` |
+| `sample_times` | 1024 | `local`、`cached` |
 | `persistent_type` | `async_redis` | `cached` |
 | `cache_type` | `local` | `cached` |
-| `async_queue_count` | 32 | `cached` 且使用 `async_redis` |
+| `async_queue_count` | 16 | `cached` 且使用 `async_redis` |
 | `async_max_batch` | 204800 | `cached` 且使用 `async_redis` |
 | `async_max_size` | 204800 | `cached` 且使用 `async_redis` |
 | `async_enqueue_timeout_ms` | 10 | `cached` 且使用 `async_redis` |
 | `async_wait_us` | 1000000 | `cached` 且使用 `async_redis` |
 
-上面的 PACE + L2 示例只保留 `db`、`cluster_name` 和 `capacity` 等显式参数；其余参数由 Bootstrap 补齐。这些是 Bootstrap 补齐的默认值，不会修改 Meta Backend 本身的默认值。直接调用 `create_instance_group` 时，需要自行写出所需参数。未配置 `capacity` 时，本地 Meta 缓存使用后端默认的 32768 MB。
+直接调用 `create_instance_group` 和通过 Bootstrap 创建 Group 都使用表中的默认值。显式传入的 URI 参数优先。已有 Group 中保存的显式值继续生效，例如 `async_queue_count=32`。旧的 `cached` 配置若依赖省略 `persistent_type` 时同步写 Redis，升级前需显式填写 `persistent_type=redis`。
 
 ## 3. 普通启动：只初始化缺失的 Group
 
@@ -189,7 +190,7 @@ MetaIndexer 配置包括 `meta_storage_backend_config`、`max_key_count`、`mute
 
 ## 附录：不使用 bootstrap 时的手工命令
 
-按第 1 节配置环境变量时，无需执行以下命令。若选择手工创建，可参考 PACE + L2 的例子：先创建两个 Storage，再创建 Group。手工调用 `create_instance_group` 不会补齐第 2 节的 URI 默认参数，因此命令中要显式写出它们。
+按第 1 节配置环境变量时，无需执行以下命令。若选择手工创建，可参考 PACE + L2 的例子：先创建两个 Storage，再创建 Group。手工创建时，KVCM 后端会使用第 2 节的 URI 默认值。
 
 <details>
 <summary>展开查看 PACE + L2 手工命令</summary>
@@ -215,7 +216,7 @@ python3 -m kvcm_ops create_instance_group \
   --max_key_count 1000000000 \
   --mutex_shard_num 131072 \
   --batch_key_size 1024 \
-  --meta_storage_backend_config 'cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test&capacity=65536&timeout_ms=1000&retry_count=3&num_shard_bits=15&sample_times=1024&persistent_type=async_redis&cache_type=local&async_queue_count=32&async_max_batch=204800&async_max_size=204800&async_enqueue_timeout_ms=10&async_wait_us=1000000' \
+  --meta_storage_backend_config 'cached,redis://default:<password>@redis.example.com:6379?db=4&cluster_name=group_test' \
   --search_cache_capacity 10240 \
   --search_cache_shard_bits 6 \
   --extra_info '{"metadata_backend_mode":3}' \

@@ -268,17 +268,18 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertEqual({
             "timeout_ms": ["1000"],
             "retry_count": ["3"],
+            "capacity": ["65536"],
             "num_shard_bits": ["15"],
             "sample_times": ["1024"],
             "persistent_type": ["async_redis"],
             "cache_type": ["local"],
-            "async_queue_count": ["32"],
+            "async_queue_count": ["16"],
             "async_max_batch": ["204800"],
             "async_max_size": ["204800"],
             "async_enqueue_timeout_ms": ["10"],
             "async_wait_us": ["1000000"],
         }, {key: query[key] for key in (
-            "timeout_ms", "retry_count", "num_shard_bits", "sample_times",
+            "timeout_ms", "retry_count", "capacity", "num_shard_bits", "sample_times",
             "persistent_type", "cache_type", "async_queue_count", "async_max_batch",
             "async_max_size", "async_enqueue_timeout_ms", "async_wait_us")})
         self.assertEqual(
@@ -290,7 +291,7 @@ class EnvironmentParsingTest(unittest.TestCase):
     def test_explicit_uri_values_override_bootstrap_defaults(self):
         uri = (
             "redis://redis.example:6379/?cluster_name=test"
-            "&timeout_ms=2500&retry_count=4&num_shard_bits=8"
+            "&timeout_ms=2500&retry_count=4&capacity=4096&num_shard_bits=8"
             "&persistent_type=redis&cache_type=local")
         environ = dict(BASE_ENV)
         environ["KVCM_INSTANCE_GROUP"] = group_env(
@@ -302,6 +303,7 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertTrue(config.meta_storage_uri.startswith(uri + "&"))
         self.assertEqual(["2500"], query["timeout_ms"])
         self.assertEqual(["4"], query["retry_count"])
+        self.assertEqual(["4096"], query["capacity"])
         self.assertEqual(["8"], query["num_shard_bits"])
         self.assertEqual(["redis"], query["persistent_type"])
         self.assertNotIn("async_queue_count", query)
@@ -390,7 +392,7 @@ class EnvironmentParsingTest(unittest.TestCase):
 
         self.assertEqual("redis.example", config.redis_host)
         self.assertTrue(config.meta_storage_uri.startswith(raw_uri + "&"))
-        self.assertIn("async_queue_count=32", config.meta_storage_uri)
+        self.assertIn("async_queue_count=16", config.meta_storage_uri)
         self.assertEqual(
             config.meta_storage_uri,
             group["cache_config"]["meta_indexer_config"]

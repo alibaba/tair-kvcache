@@ -4560,7 +4560,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruDefaultRatioExpandsSamplesWithoutChanging
     CacheReclaimer::GroupLruPlan plan;
     ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
         request_context_.get(), group->name(), scope, instance_infos, 100, 100, plan));
-    EXPECT_EQ(2000, plan.sampling_size);
+    EXPECT_EQ(800, plan.sampling_size);
     EXPECT_EQ(200, plan.theoretical_batch_size);
     EXPECT_EQ(200, CacheReclaimer::GroupLruBatchSize(plan, plan.sampling_size));
     // Explicitly larger shared sampling baselines remain effective.
