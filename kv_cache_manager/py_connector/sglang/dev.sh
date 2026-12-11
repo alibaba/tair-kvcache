@@ -3,7 +3,7 @@ sudo docker run -d -it \
     --ulimit memlock=-1  --ulimit stack=67108864  --ulimit core=-1 \
     --ipc=host --network=host --privileged \
     --shm-size=64g --gpus all \
-    -v /home/zhikuan.psc/data:/data-home \
+    -v /home/user/data:/data-home \
     -v /mnt/vdb1:/data-mnt \
     --name sglang \
     <sglang-image> bash
@@ -12,11 +12,11 @@ sudo docker run -d -it \
     --ulimit memlock=-1  --ulimit stack=67108864  --ulimit core=-1 \
     --ipc=host --network=host --privileged \
     --shm-size=64g --gpus all \
-    -v /home/zhikuan.psc/data:/data-home \
+    -v /home/user/data:/data-home \
     -v /mnt/vdb1:/data-mnt \
     --name kvcm-251109 \
     --entrypoint /bin/bash \
-    hub.docker.alibaba-inc.com/isearch/kv_cache_manager_prod:2025_11_09_21_00_e42bd6e
+    '<kvcm-image>'
 
 apt install libaio-dev
 pip install kvcm_py_client-0.0.1-cp312-cp312-manylinux_2_35_x86_64.whl
