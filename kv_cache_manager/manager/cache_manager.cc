@@ -101,7 +101,41 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
         std::vector<std::string_view> uris;
         std::vector<std::pair<const CacheLocation *, size_t>> location_ends;
     };
-    std::unordered_map<std::string_view, StorageBatch> batches;
+    if (locations.empty()) {
+        return {};
+    }
+    size_t total_uris = 0;
+    for (const CacheLocation *location : locations) {
+        total_uris += location->location_specs().size();
+    }
+
+    // Reuse a thread-local buffer for the dominant single-storage path so large
+    // StartWriteCache batches do not trigger repeated >128KB glibc mmap/mprotect
+    // churn across all worker threads.
+    thread_local StorageBatch primary_batch;
+    primary_batch.uris.clear();
+    primary_batch.location_ends.clear();
+    if (primary_batch.uris.capacity() < total_uris) {
+        primary_batch.uris.reserve(total_uris);
+    }
+    if (primary_batch.location_ends.capacity() < locations.size()) {
+        primary_batch.location_ends.reserve(locations.size());
+    }
+    constexpr size_t kMaxRetainedUriCapacity = 65536;
+    struct PrimaryBatchCleanup {
+        StorageBatch &batch;
+        ~PrimaryBatchCleanup() {
+            batch.uris.clear();
+            batch.location_ends.clear();
+            if (batch.uris.capacity() > kMaxRetainedUriCapacity) {
+                std::vector<std::string_view>().swap(batch.uris);
+                std::vector<std::pair<const CacheLocation *, size_t>>().swap(batch.location_ends);
+            }
+        }
+    } primary_cleanup{primary_batch};
+
+    std::string_view primary_host;
+    std::unordered_map<std::string_view, StorageBatch> extra_batches;
     // Fast path for consecutive URIs targeting the same storage host.
     std::string_view last_authority_prefix;
     StorageBatch *last_batch = nullptr;
@@ -116,7 +150,17 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                     continue;
                 }
                 if (!batch) {
-                    last_batch = &batches[host];
+                    if (primary_host.empty() || host == primary_host) {
+                        primary_host = host;
+                        last_batch = &primary_batch;
+                    } else {
+                        auto [it, inserted] = extra_batches.try_emplace(host);
+                        if (inserted) {
+                            it->second.uris.reserve(total_uris);
+                            it->second.location_ends.reserve(locations.size());
+                        }
+                        last_batch = &it->second;
+                    }
                     // Include the path or query delimiter so a longer hostname or malformed port cannot match.
                     const size_t host_end = host.data() + host.size() - uri.data();
                     const size_t delimiter = uri.find_first_of("/?", host_end);
@@ -134,20 +178,19 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     }
 
     MetaSearcher::StorageLocationExistResult probe_result;
-    for (const decltype(batches)::value_type &entry : batches) {
-        const StorageBatch &batch = entry.second;
-        const std::vector<bool> result = storage_manager.MightExist(entry.first, batch.uris);
+    auto probe_batch = [&](std::string_view host, const StorageBatch &batch) {
+        const std::vector<bool> result = storage_manager.MightExist(host, batch.uris);
         if (result.size() != batch.uris.size()) {
             KVCM_INTERVAL_LOG_WARN(10,
                                    "storage MightExist shape mismatch, storage[%.*s] uris[%zu] results[%zu]",
-                                   static_cast<int>(entry.first.size()),
-                                   entry.first.data(),
+                                   static_cast<int>(host.size()),
+                                   host.data(),
                                    batch.uris.size(),
                                    result.size());
             for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
                 probe_result.unknown.insert(range.first);
             }
-            continue;
+            return;
         }
         size_t begin = 0;
         for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
@@ -157,6 +200,12 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
             }
             begin = end;
         }
+    };
+    if (!primary_host.empty()) {
+        probe_batch(primary_host, primary_batch);
+    }
+    for (const decltype(extra_batches)::value_type &entry : extra_batches) {
+        probe_batch(entry.first, entry.second);
     }
     return probe_result;
 }
