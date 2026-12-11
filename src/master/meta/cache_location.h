@@ -19,6 +19,7 @@
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/jsonizable.h"
+#include "src/master/common/kv_meta_constants.h"
 #include "src/master/data_storage/common_define.h"
 
 namespace kv_cache_manager {
@@ -206,6 +207,13 @@ public:
         Put(writer, "create_time", create_time_);
         Put(writer, "location_specs", location_specs_);
         WriteCacheKeyMeta(writer);
+        const auto &user_data = object_user_data();
+        if (user_data && user_data->userdata1) {
+            Put(writer, "userdata1", *user_data->userdata1);
+        }
+        if (user_data && user_data->userdata2) {
+            Put(writer, "userdata2", *user_data->userdata2);
+        }
     }
 
     bool FromRapidValue(const rapidjson::Value &rapid_value) override {
@@ -240,7 +248,7 @@ public:
         if (inline_key_meta_ != '\0') {
             return {&inline_key_meta_, 1};
         }
-        return extended_key_meta_.value ? std::string_view(*extended_key_meta_.value) : std::string_view("");
+        return extended_key_meta_.value ? std::string_view(extended_key_meta_.value->key_meta) : std::string_view("");
     }
     void push_location_spec(LocationSpec &&location_spec) {
         ClearValidatedTotalSize();
@@ -277,6 +285,17 @@ public:
         return true;
     }
 
+    void set_object_user_data(std::shared_ptr<const KvMetaObjectUserData> value) {
+        if (value) {
+            extended_key_meta_.Ensure().user_data = std::move(value);
+        } else if (extended_key_meta_.value) {
+            extended_key_meta_.value->user_data.reset();
+            extended_key_meta_.DropIfEmpty();
+        }
+    }
+    [[nodiscard]] std::shared_ptr<const KvMetaObjectUserData> object_user_data() const noexcept {
+        return extended_key_meta_.value ? extended_key_meta_.value->user_data : nullptr;
+    }
     [[nodiscard]] const std::vector<LocationSpec> &location_specs() const { return location_specs_; }
     [[nodiscard]] std::vector<LocationSpec> &mutable_location_specs() {
         ClearValidatedTotalSize();
@@ -300,7 +319,7 @@ public:
         // text per item so LRU accounting stays stable.
         size_t usage = sizeof(CacheLocation);
         if (extended_key_meta_.value) {
-            usage += sizeof(std::string) + EstimateStringPayloadCharge(*extended_key_meta_.value);
+            usage += sizeof(ExtendedKeyMeta::Payload) + EstimateStringPayloadCharge(extended_key_meta_.value->key_meta);
         }
         if (id_) {
             usage += id_is_interned_ ? id_->size()
@@ -313,6 +332,12 @@ public:
                 usage += spec.checksum().size() + 1;
             }
         }
+        if (const auto &user_data = object_user_data()) {
+            usage += sizeof(KvMetaObjectUserData) + 2 * sizeof(void *);
+            if (user_data->userdata2) {
+                usage += EstimateStringPayloadCharge(*user_data->userdata2);
+            }
+        }
         return usage;
     }
 
@@ -323,15 +348,30 @@ private:
     // One-byte nonzero producer tags fit in the existing tail padding. Other
     // opaque values have independent ownership when a location is copied.
     struct ExtendedKeyMeta {
-        std::unique_ptr<const std::string> value;
+        struct Payload {
+            std::string key_meta;
+            std::shared_ptr<const KvMetaObjectUserData> user_data;
+        };
+        std::unique_ptr<Payload> value;
+        Payload &Ensure() {
+            if (!value) {
+                value = std::make_unique<Payload>();
+            }
+            return *value;
+        }
+        void DropIfEmpty() {
+            if (value && value->key_meta.empty() && !value->user_data) {
+                value.reset();
+            }
+        }
         ExtendedKeyMeta() = default;
         ExtendedKeyMeta(const ExtendedKeyMeta &other) {
             if (other.value) {
-                value = std::make_unique<const std::string>(*other.value);
+                value = std::make_unique<Payload>(*other.value);
             }
         }
         ExtendedKeyMeta &operator=(const ExtendedKeyMeta &other) {
-            value = other.value ? std::make_unique<const std::string>(*other.value) : nullptr;
+            value = other.value ? std::make_unique<Payload>(*other.value) : nullptr;
             return *this;
         }
         ExtendedKeyMeta(ExtendedKeyMeta &&) noexcept = default;
@@ -381,6 +421,22 @@ private:
             return false;
         }
         set_spec_size(spec_size);
+        KvMetaObjectUserData user_data;
+        const auto first = rapid_value.FindMember("userdata1");
+        if (first != rapid_value.MemberEnd()) {
+            if (!first->value.IsInt()) {
+                return false;
+            }
+            user_data.userdata1 = first->value.GetInt();
+        }
+        const auto second = rapid_value.FindMember("userdata2");
+        if (second != rapid_value.MemberEnd()) {
+            if (!second->value.IsString() || second->value.GetStringLength() > kKvMetaMaxObjectUserData2Bytes) {
+                return false;
+            }
+            user_data.userdata2.emplace(second->value.GetString(), second->value.GetStringLength());
+        }
+        set_object_user_data(user_data.empty() ? nullptr : std::make_shared<const KvMetaObjectUserData>(std::move(user_data)));
         return ParseCacheKeyMeta(rapid_value);
     }
 

@@ -18,7 +18,7 @@ flowchart TD
     service --> proxy["ProxyWorker（Meta 转发 / Replica 注册）"]
     proxy --> routing["routing（业务键选列 / 全列广播 / Leader 选择）"]
     proxy -->|Meta gRPC| backend["分区内的 KVCM Worker"]
-    service --> manager["manager（CacheManager）"]
+    service --> manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/选主）"]
     config --> data_storage["data_storage（存储后端）"]
@@ -39,6 +39,7 @@ flowchart TD
 
     %% 对外分支与 optimizer
     py_connector["py_connector（vLLM/SGLang/TRT-LLM）"] --> client["client SDK（C++/pybind）"]
+    client -. KvMetaClient / 主 gRPC listener .-> service
     client -.-> config
     client_java["client_java（gRPC/HTTP）"] -. 元数据面 .-> service
     manager_client["manager_client（Python HTTP）"] -. 元数据面 .-> service

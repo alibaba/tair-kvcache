@@ -22,6 +22,7 @@
 #include "src/master/event/optimizer_event_publisher.h"
 #include "src/master/event/optimizer_stream/subscription_event_sink.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/kv_meta_manager.h"
 #include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -35,11 +36,13 @@
 #include "src/master/service/grpc_service/admin_service_grpc.h"
 #include "src/master/service/grpc_service/debug_service_grpc.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
+#include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/grpc_service/meta_service_grpc.h"
 #include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
 #include "src/master/service/http_service/admin_service_http.h"
 #include "src/master/service/http_service/debug_service_http.h"
 #include "src/master/service/http_service/meta_service_http.h"
+#include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/proxy/partition_reporter.h"
 #include "src/master/service/service_request_executor.h"
@@ -165,6 +168,17 @@ bool Server::Init(const ServerConfig &config) {
                                                      include_access_log_payload);
     debug_impl_ = std::make_shared<DebugServiceImpl>(cache_manager_);
 
+    if (config_.IsKvMetaEnabled()) {
+        kv_meta_manager_ = std::make_shared<KvMetaManager>(cache_manager_, registry_manager_);
+        if (!kv_meta_manager_->Init()) {
+            KVCM_LOG_ERROR("KVMeta manager init failed");
+            return false;
+        }
+        kv_meta_impl_ = std::make_shared<KvMetaServiceImpl>(cache_manager_, kv_meta_manager_, metrics_reporter_, include_access_log_payload);
+        kv_meta_impl_->DisableLeaderOnlyRequests();
+        KVCM_LOG_INFO("KVMeta service enabled on the primary RPC port %d", config_.GetServiceRpcPort());
+    }
+
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
 
@@ -202,8 +216,17 @@ bool Server::OnBecomeLeader() {
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
 
-    if (leader_elector_->RunIfCurrentPromotionValid([this]() {
+    // Starting workers can join previous threads, so keep it outside the
+    // elector's fast transition callback. Admission opens only for this epoch.
+    const bool kv_meta_ready = !kv_meta_manager_ || kv_meta_manager_->ResumeMaintenance();
+    if (!kv_meta_ready) {
+        KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
+    }
+    if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready]() {
             meta_impl_->EnableLeaderOnlyRequests();
+            if (kv_meta_manager_ && kv_meta_ready) {
+                kv_meta_impl_->EnableLeaderOnlyRequests();
+            }
             admin_impl_->EnableLeaderOnlyRequests();
             if (optimizer_event_service_) {
                 optimizer_event_service_->EnableSubscriptions();
@@ -212,6 +235,9 @@ bool Server::OnBecomeLeader() {
         KVCM_LOG_INFO("recover end");
         return true;
     } else {
+        if (kv_meta_manager_) {
+            kv_meta_manager_->CancelMaintenance();
+        }
         KVCM_LOG_INFO("recover finished after leadership was revoked, cleanup required");
     }
     return false;
@@ -227,6 +253,10 @@ void Server::OnNoLongerLeader() {
 
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
+    if (kv_meta_manager_) {
+        kv_meta_impl_->DisableLeaderOnlyRequests();
+        kv_meta_manager_->CancelMaintenance();
+    }
 
     meta_impl_->WaitForAllLeaderOnlyRequestsToComplete();
     admin_impl_->WaitForAllLeaderOnlyRequestsToComplete();
@@ -235,6 +265,11 @@ void Server::OnNoLongerLeader() {
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
     cache_manager_->StopMigrationManager();
+
+    if (kv_meta_manager_) {
+        kv_meta_impl_->WaitForAllLeaderOnlyRequestsToComplete();
+        kv_meta_manager_->DoCleanup();
+    }
 
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
@@ -351,10 +386,20 @@ bool Server::StartRpcServer() {
     }
     admin_service_.reset(new AdminServiceGRpc(metrics_registry_, admin_impl_));
     debug_service_.reset(new DebugServiceGRpc(metrics_registry_, debug_impl_));
+    if (config_.IsKvMetaEnabled()) {
+        if (!kv_meta_impl_ || !kv_meta_manager_) {
+            KVCM_LOG_ERROR("KVMeta is enabled but its manager is unavailable");
+            return false;
+        }
+        kv_meta_service_ = std::make_shared<KvMetaServiceGRpc>(metrics_registry_, kv_meta_impl_);
+    }
 
     meta_service_->Init();
     admin_service_->Init();
     debug_service_->Init();
+    if (kv_meta_service_) {
+        kv_meta_service_->Init();
+    }
 
     grpc::ServerBuilder builder;
     builder.SetMaxReceiveMessageSize(kMetaGrpcMaxReceiveMessageBytes);
@@ -365,11 +410,18 @@ bool Server::StartRpcServer() {
                             "meta",
                             metrics_registry_,
                             metrics_reporter_,
-                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
+                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0,
+                            kv_meta_service_ != nullptr);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(meta_service_.get());
     if (optimizer_event_service_) {
         builder.RegisterService(optimizer_event_service_.get());
+    }
+    if (kv_meta_service_) {
+        // The protobuf packages are distinct, so KVMeta and the fixed-block
+        // MetaService have different fully qualified RPC method names even
+        // though both proto services are named MetaService.
+        builder.RegisterService(kv_meta_service_.get());
     }
     if (!use_separate_admin_server) {
         builder.RegisterService(admin_service_.get());
@@ -629,6 +681,9 @@ bool Server::CreateLeaderElector() {
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
+        if (kv_meta_impl_) {
+            kv_meta_impl_->DisableLeaderOnlyRequests();
+        }
     });
 
     // 写入本节点的连接信息到协调后端
@@ -864,6 +919,14 @@ void Server::Stop() {
     if (optimizer_event_service_) {
         optimizer_event_service_->DisableSubscriptions();
     }
+    if (kv_meta_manager_) {
+        kv_meta_impl_->DisableLeaderOnlyRequests();
+        kv_meta_manager_->CancelMaintenance();
+    }
+
+    // Close KVMeta admission before shutting down the shared primary listener.
+    // In-flight KVMeta and fixed-block calls then follow the same existing
+    // graceful gRPC shutdown semantics.
     if (rpc_server_) {
         rpc_server_->Shutdown();
     }
@@ -911,6 +974,11 @@ void Server::Stop() {
     // Join the report thread before sampling once more to avoid double counting.
     ReportMetrics(true);
     KVCM_LOG_INFO("admin http server stopped.");
+
+    if (kv_meta_manager_) {
+        kv_meta_impl_->WaitForAllLeaderOnlyRequestsToComplete();
+        kv_meta_manager_->DoCleanup();
+    }
     KVCM_LOG_INFO("kvcm server stopped, goodbye!");
 }
 

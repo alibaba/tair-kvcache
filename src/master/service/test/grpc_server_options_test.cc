@@ -247,6 +247,20 @@ TEST_P(GrpcServerOptionsTest, CountsEveryGrpcStatusWithDefaultThreadQuota) {
     EXPECT_EQ(18u, responses);
 }
 
+TEST_P(GrpcServerOptionsTest, TwoCoreAutoQuotaKeepsUnaryHeadroomDuringBlockedIO) {
+    EXPECT_EQ(32, ResolveGrpcMaxThreads(0, 2, 0, true));
+    EXPECT_EQ(36, ResolveGrpcMaxThreads(0, 2, 4, true));
+    EXPECT_EQ(8, ResolveGrpcMaxThreads(8, 2, 4, true));
+    StartServer(ResolveGrpcMaxThreads(0, 2, 0, true));
+    StartBlockedRequest();
+    ASSERT_TRUE(service_.WaitUntilEntered());
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_TRUE(Query(*stub_).ok());
+    }
+    EXPECT_EQ(8, service_.query_calls.load());
+    EXPECT_EQ(0u, Count("RESOURCE_EXHAUSTED", GetParam()));
+}
+
 TEST_P(GrpcServerOptionsTest, CountsFrameworkRejectionsAndRecovers) {
     StartServer(2, 128 * 1024 * 1024); // one handler plus one polling/rejection thread, with a memory quota
     ASSERT_NE(nullptr, stub_);

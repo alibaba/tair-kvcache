@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string>
+
+#include "src/master/common/error_code.h"
+#include "src/master/protocol/protobuf/kv_meta_service.pb.h"
+#include "src/master/service/service_impl_base.h"
+
+namespace kv_cache_manager {
+
+class CacheManager;
+class KvMetaManager;
+class MetricsReporter;
+class RequestContext;
+
+// Protocol adapter for the generic object metadata path. This service has its
+// own leader gate and is registered only when explicitly enabled. Its fully
+// qualified gRPC methods are disjoint from the fixed-block MetaService even
+// though both services share the primary listener.
+class KvMetaServiceImpl final : public ServiceImplBase {
+public:
+    KvMetaServiceImpl(std::shared_ptr<CacheManager> cache_manager,
+                      std::shared_ptr<KvMetaManager> kv_meta_manager,
+                      std::shared_ptr<MetricsReporter> metrics_reporter, bool include_access_log_payload = false);
+    ~KvMetaServiceImpl() override = default;
+
+    void RegisterInstance(RequestContext *request_context,
+                          const proto::kv_meta::RegisterInstanceRequest *request,
+                          proto::kv_meta::RegisterInstanceResponse *response);
+    void GetInstanceInfo(RequestContext *request_context,
+                         const proto::kv_meta::GetInstanceInfoRequest *request,
+                         proto::kv_meta::GetInstanceInfoResponse *response);
+    void Get(RequestContext *request_context,
+             const proto::kv_meta::GetRequest *request,
+             proto::kv_meta::GetResponse *response);
+    void PutStart(RequestContext *request_context,
+                  const proto::kv_meta::PutStartRequest *request,
+                  proto::kv_meta::PutStartResponse *response);
+    void PutFinish(RequestContext *request_context,
+                   const proto::kv_meta::PutFinishRequest *request,
+                   proto::kv_meta::CommonResponse *response);
+    void Remove(RequestContext *request_context,
+                const proto::kv_meta::RemoveRequest *request,
+                proto::kv_meta::CommonResponse *response);
+
+private:
+    std::shared_ptr<CacheManager> cache_manager_;
+    std::shared_ptr<KvMetaManager> kv_meta_manager_;
+    std::shared_ptr<MetricsReporter> metrics_reporter_;
+    const bool include_access_log_payload_;
+};
+
+} // namespace kv_cache_manager

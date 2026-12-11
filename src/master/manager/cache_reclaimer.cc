@@ -34,6 +34,7 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_group_quota.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/migration_strategy.h"
 #include "src/master/config/quota_config.h"
 #include "src/master/config/registry_manager.h"
@@ -2759,9 +2760,18 @@ CacheReclaimer::TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request
 
     // Retrieve the list before branching, as in the legacy path. The budget
     // policy only changes planning and execution after this point.
-    const auto [ec, instance_infos] = registry_manager_->ListInstanceInfo(request_context.get(), ins_gr);
+    auto [ec, instance_infos] = registry_manager_->ListInstanceInfo(request_context.get(), ins_gr);
     if (ec != ErrorCode::EC_OK) {
         LOG_WITH_GR(WARN, "list instances info failed, error code: [%d]", static_cast<std::int32_t>(ec));
+        return result;
+    }
+    // KVMeta has its own exact-key lifecycle and reclaimer. Do not spend the
+    // fixed-block reclaim or migration budget sampling those namespaces.
+    instance_infos.erase(std::remove_if(instance_infos.begin(),
+                                        instance_infos.end(),
+                                        [](const auto &instance) { return instance && IsKvMetaInstance(*instance); }),
+                         instance_infos.end());
+    if (instance_infos.empty()) {
         return result;
     }
 
