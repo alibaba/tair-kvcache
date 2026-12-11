@@ -19,7 +19,7 @@ Running 写结果：local 成功、Redis 失败 → 返回成功，不回退 loc
 
 “取消反压”只针对 Running 阶段由条件写入口提交的普通 Redis 备份：业务线程不等待队列腾出容量、不等待 Redis 写入；队列满时丢弃该次备份，不撤销内存更新。Recover 阶段 Redis 仍是主写，使用 `WaitAndReserve` 和原 `async_enqueue_timeout_ms`。**不取消启动/Recover 时读取 Redis 的依赖，物理删除继续复用原 executor 锁外 Sync。** Recover 对未恢复 key 的读取、写前补齐和普通写仍可能受 Redis 影响。
 
-V1 仅支持 `cached + local + async_redis`。复用现有双 backend、MetaIndexer 分片锁、MPSC 队列、Redis consumer 和恢复链路，不新增 backend 类型、manager 子类、线程池、WAL 或自动全量同步服务。同步 `redis` 无法提供 Running 阶段的非等待备份，因此要求显式配置 `persistent_type=async_redis`。
+V1 仅支持 `cached + local + async_redis`。复用现有双 backend、MetaIndexer 分片锁、MPSC 队列、Redis consumer 和恢复链路，不新增 backend 类型、manager 子类、线程池、WAL 或自动全量同步服务。`cached` 在省略 `persistent_type` 时使用 `async_redis`。显式使用同步 `redis` 时无法开启 `memory_primary`。
 
 边界如下：
 

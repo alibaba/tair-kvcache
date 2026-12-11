@@ -865,6 +865,38 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
 
 
 
+TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
+    const std::string uri = "redis://localhost:6379/?db=4&cluster_name=test";
+    const std::string options = "&timeout_ms=1000&retry_count=3&capacity=65536&num_shard_bits=15&sample_times=1024"
+                                "&persistent_type=async_redis&cache_type=local&async_queue_count=16"
+                                "&async_max_batch=204800&async_max_size=204800&async_enqueue_timeout_ms=10"
+                                "&async_wait_us=1000000";
+    for (const auto &storage_uri : {uri, uri + options}) {
+        SCOPED_TRACE(storage_uri);
+        config->SetStorageUri(storage_uri);
+        MetaStorageBackendManager mgr;
+        ASSERT_EQ(EC_OK, mgr.Init("test", config));
+        auto *local = dynamic_cast<MetaLocalBackend *>(mgr.cache_backend_.get());
+        ASSERT_NE(nullptr, local);
+        EXPECT_EQ(64ULL << 30, local->cache_->GetCapacity());
+        EXPECT_EQ((1u << 15) - 1, local->shard_mask_);
+        EXPECT_EQ(1024, local->sample_times_);
+        auto *redis = dynamic_cast<MetaAsyncRedisBackend *>(mgr.persistent_backend_.get());
+        ASSERT_NE(nullptr, redis);
+        EXPECT_EQ(16, redis->queue_count_);
+        EXPECT_EQ(204800, redis->max_batch_size_);
+        EXPECT_EQ(204800, redis->queue_max_size_);
+        EXPECT_EQ(10, redis->enqueue_timeout_ms_);
+        EXPECT_EQ(1000000, redis->batch_wait_timeout_us_);
+        EXPECT_EQ(1000, redis->timeout_ms_);
+        auto client = redis->CreateRedisClient();
+        ASSERT_NE(nullptr, client);
+        EXPECT_EQ(1000, client->timeout_ms_);
+        EXPECT_EQ(3, client->retry_count_);
+    }
+}
+
 TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryConfigValidationAndForwarding) {
     auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
     config->SetMemoryPrimary(true);
