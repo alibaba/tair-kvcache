@@ -4,6 +4,8 @@
 #include <chrono>
 #include <fcntl.h>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -18,6 +20,14 @@
 namespace kv_cache_manager {
 
 namespace {
+
+bool IsErdmaBufferFd(int fd) {
+    constexpr std::string_view name = "anon_inode:[erdma_mem]";
+    char target[name.size() + 1]; // An extra byte distinguishes longer names with the same prefix.
+    const auto path = "/proc/self/fd/" + std::to_string(fd);
+    const ssize_t length = readlink(path.c_str(), target, sizeof(target));
+    return length >= 0 && std::string_view(target, static_cast<size_t>(length)) == name;
+}
 
 bool IsGroupBufferSafe(ClientErrorCode ec) {
     return ec == ER_OK || ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
@@ -566,9 +576,14 @@ ClientErrorCode SdkWrapper::PrepareSharedMemoryRegistration(const SharedMemoryRe
     }
 
     struct stat file_stat{};
-    if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0 ||
-        static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
-        KVCM_LOG_WARN("shared memory fd is invalid or smaller than the registered range");
+    if (fstat(shared_memory_registration.fd, &file_stat) != 0 || file_stat.st_size < 0) {
+        KVCM_LOG_WARN("failed to get a valid shared memory fd size");
+        return ER_INVALID_PARAMS;
+    }
+    // An eRDMA buffer is mappable even though its driver reports st_size == 0.
+    const bool is_erdma_buffer = file_stat.st_size == 0 && IsErdmaBufferFd(shared_memory_registration.fd);
+    if (!is_erdma_buffer && static_cast<uintmax_t>(file_stat.st_size) < shared_memory_registration.size) {
+        KVCM_LOG_WARN("shared memory fd is smaller than the registered range");
         return ER_INVALID_PARAMS;
     }
 

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -157,6 +158,37 @@ TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationOwnsFd) {
     struct stat file_stat{};
     EXPECT_EQ(fstat(prepared_registration.fd, &file_stat), 0);
 }
+
+#ifdef __linux__
+namespace {
+thread_local std::string erdma_fd_path;
+} // namespace
+
+extern "C" ssize_t __real_readlink(const char *path, char *target, size_t size);
+extern "C" ssize_t __wrap_readlink(const char *path, char *target, size_t size) {
+    if (!erdma_fd_path.empty() && erdma_fd_path == path) {
+        return std::string_view("anon_inode:[erdma_mem]").copy(target, size);
+    }
+    return __real_readlink(path, target, size);
+}
+
+TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsErdmaBuffer) {
+    std::unique_ptr<FILE, int (*)(FILE *)> file(tmpfile(), &fclose);
+    ASSERT_NE(file, nullptr);
+    const auto &span = *init_params_.regist_span;
+    SharedMemoryRegistration registration{span.base, span.size, fileno(file.get())};
+    SdkWrapper wrapper;
+    SharedMemoryRegistration prepared;
+
+    // The empty file reports zero size. Simulate only its eRDMA procfs link.
+    erdma_fd_path = "/proc/self/fd/" + std::to_string(registration.fd);
+    auto ec = wrapper.PrepareSharedMemoryRegistration(registration, prepared);
+    erdma_fd_path.clear();
+
+    ASSERT_EQ(ER_OK, ec);
+    EXPECT_EQ(registration.size, prepared.size);
+}
+#endif
 
 TEST_F(SdkWrapperTest, TestDestructorKeepsSharedMemoryFdAliveForRunningTasks) {
     FILE *file = tmpfile();
