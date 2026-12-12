@@ -70,6 +70,9 @@ bazelisk info --announce_rc repository_cache
     - 运行：```bazelisk test //integration_test/redis_coordination:redis_leader_recovery_test```。覆盖恢复期间外部删锁、反复删锁后恢复、连接中断、续约响应丢失/迟到和 Redis 重启，验证 Meta/Admin 门禁以及双节点切主。
     - 只跑外部删锁用例：```bazelisk test //integration_test/redis_coordination:redis_leader_recovery_test --test_arg=-k --test_arg=external_lock_deletion```。确定性恢复窗口由该目标自动编译并启动 C++ 测试驱动，无需单独配置共享 Redis。
 - 启用ASAN：上述命令后添加 ```--config=debug --config=asan --test_env ASAN_OPTIONS=detect_odr_violation=0```
+- 覆盖率：
+  - ```tools/coverage/run_coverage.sh``` 默认运行 ```//src/master/... //kv_cache_manager/... //integration_test/...```，摘要统计 ```src/master/``` 和 ```kv_cache_manager/``` 下的源码。需安装 ```genhtml```，也可以加 ```--no-html``` 跳过 HTML 报告。
+  - ```coverage/coverage-summary.md``` 和 PR 评论展示全量行、函数、分支覆盖率，以及改动行覆盖率。打开 ```coverage/html/index.html``` 可查看详细报告，CI 会将其随覆盖率产物上传。
 ### 测试资源清理
 
 测试结束后会自动清理资源。测试工作目录位于 bazel runfiles 目录中，不会污染源代码目录。如果测试异常退出，可能需要手动清理：
@@ -183,4 +186,4 @@ githooks中已经添加了C++等语言的格式化脚本，请确保开发环境
 发起和参与 PR 时应遵守 [Pull Request 协作指南](pull_request_guidelines.md)，主动控制评审负担并为其他参与者准备所需的信息。
 
 ## CI
-可参考```.github/workflows```目录下的配置。```test-opensrc``` 在一个 ```normal_test``` job 中运行普通单元测试和集成测试（包含默认配置下的客户端测试目标），ASAN 测试使用独立 job。
+可参考```.github/workflows```目录下的配置。```test-opensrc``` 在一个 ```normal_test``` job 中运行普通单元测试和集成测试（包含默认配置下的客户端测试目标），ASAN 测试使用独立 job。```coverage``` 负责全量 LCOV、增量覆盖率和 HTML 报告。
