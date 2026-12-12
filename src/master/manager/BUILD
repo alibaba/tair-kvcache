@@ -103,6 +103,7 @@ cc_library(
     deps = [
         "//src/master/meta:meta_indexer",
         "//src/master/config",
+        "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/manager:meta_searcher",
         "//src/master/manager:migration_manager",
@@ -146,8 +147,8 @@ cc_library(
 
 cc_library(
     name = "schedule_plan_executor",
-    srcs = ["schedule_plan_executor.cc"],
-    hdrs = ["schedule_plan_executor.h"],
+    srcs = ["delete_admission.cc", "reclaim_delete_task.cc", "schedule_plan_executor.cc"],
+    hdrs = ["delete_admission.h", "delete_limits.h", "free_busy.h", "schedule_plan_executor.h"],
     deps = [
         "//src/master/meta:meta_indexer",
         "//src/master/common",

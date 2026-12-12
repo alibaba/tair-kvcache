@@ -56,6 +56,7 @@ cc_library(
         "//src/master/event:optimizer_event_publisher",
         "//src/master/manager:cache_location_view",
         "//src/master/manager:cache_manager",
+        "//src/master/manager:schedule_plan_executor",
         "//src/master/manager:write_location_manager",
         "//src/master/metrics:metrics_lifecycle",
         "//src/master/metrics:metrics_registry",
