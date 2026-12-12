@@ -489,6 +489,24 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
         return false;
     };
 
+    // SAFE survives only when each submitted group confirms its buffer is safe.
+    bool all_buffer_safe = true;
+    auto drain = [&](size_t from) {
+        stop->store(true);
+        bool timed_out = false;
+        for (size_t j = from; j < futures.size(); ++j) {
+            if (!wait_ready(futures[j])) {
+                all_buffer_safe = false;
+                timed_out = true;
+                continue;
+            }
+            const auto ec = futures[j].get();
+            all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
+            timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
+        }
+        return timed_out;
+    };
+
     try {
         for (auto &task : tasks) {
             auto wrapped = [stop, deadline, task]() -> ClientErrorCode {
@@ -506,27 +524,20 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                 }
                 return task();
             };
-            futures.emplace_back(wait_task_thread_pool_->async(wrapped));
-        }
-
-        // SAFE survives only when every
-        // submitted host returned success, explicit SAFE, or cancellation before I/O.
-        bool all_buffer_safe = true;
-        auto drain = [&](size_t from) {
-            stop->store(true);
-            bool timed_out = false;
-            for (size_t j = from; j < futures.size(); ++j) {
-                if (!wait_ready(futures[j])) {
-                    all_buffer_safe = false;
-                    timed_out = true;
-                    continue;
-                }
-                const auto ec = futures[j].get();
-                all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
-                timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
+            if (!wait_for_completion_) {
+                futures.emplace_back(wait_task_thread_pool_->async(std::move(wrapped)));
+                continue;
             }
-            return timed_out;
-        };
+            auto future = wait_task_thread_pool_->TryAsync(std::move(wrapped));
+            if (!future) {
+                if (drain(0)) {
+                    return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
+                }
+                return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE
+                                       : (op_type == OpType::GET ? ER_SDKREAD_ERROR : ER_SDKWRITE_ERROR);
+            }
+            futures.emplace_back(std::move(*future));
+        }
 
         for (size_t i = 0; i < futures.size(); ++i) {
             if (!wait_ready(futures[i])) {
