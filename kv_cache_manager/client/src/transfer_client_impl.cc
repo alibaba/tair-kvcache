@@ -176,12 +176,13 @@ ClientErrorCode TransferClientImpl::LoadKvCachesWithDeadline(const UriStrVec &ur
                                                              const BlockBuffers &block_buffers,
                                                              int64_t deadline_ms,
                                                              std::shared_ptr<TransferTraceInfo> trace_info) {
+    CHECK_SDK();
+    const int64_t entry_deadline = sdk_wrapper_->GetDeadline(deadline_ms);
     KVCM_LOG_DEBUG("load kv caches with uri_str_vec %s, block_buffers %s",
                    DebugStringUtil::ToString(uri_str_vec).c_str(),
                    DebugStringUtil::ToString(block_buffers).c_str());
-    CHECK_SDK();
     auto remote_uris = ParseLocations(uri_str_vec);
-    auto ec = sdk_wrapper_->Get(remote_uris, block_buffers, deadline_ms, trace_info.get());
+    auto ec = sdk_wrapper_->Get(remote_uris, block_buffers, deadline_ms, trace_info.get(), entry_deadline);
     if (ec != ER_OK) {
         return ec;
     }

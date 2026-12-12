@@ -12215,6 +12215,8 @@ TEST_F(HostCacheStateWithoutP2PTest, GetCacheLocationLenAndStartWriteCacheBatchO
 }
 
 TEST_F(HostCacheStateWithoutP2PTest, ShortMightExistReturnSkipsHitsAndNeverPrunesToDeleting) {
+    // Keep background quota eviction from deleting the replicas checked by this read-path test.
+    cache_manager_->cache_reclaimer()->Stop();
     Prepare(CacheManager::QueryType::QT_BATCH_GET, {LocationSpecInfo("tp0", 16)});
     ON_CALL(*tair_, Delete(_, _, _))
         .WillByDefault([](const std::vector<DataStorageUri> &uris, const std::string &, std::function<void()> cb) {

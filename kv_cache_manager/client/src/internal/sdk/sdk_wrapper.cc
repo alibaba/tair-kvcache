@@ -1,5 +1,6 @@
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
@@ -180,10 +181,18 @@ ClientErrorCode SdkWrapper::GroupBySdk(const std::vector<DataStorageUri> &remote
     return ER_OK;
 }
 
+int64_t SdkWrapper::GetDeadline(int64_t parent_deadline_ms) const {
+    return wrapper_config_ ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
+                           : parent_deadline_ms;
+}
+
 ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
                                 const BlockBuffers &local_buffers,
                                 int64_t parent_deadline_ms,
-                                const TransferTraceInfo *trace_info) {
+                                const TransferTraceInfo *trace_info,
+                                int64_t entry_deadline_ms) {
+    if (!wrapper_config_) return ER_SDK_ERROR_BUFFER_SAFE;
+    const int64_t get_deadline = entry_deadline_ms > 0 ? entry_deadline_ms : GetDeadline(parent_deadline_ms);
     const auto read_recovery_cancelled = trace_info ? trace_info->read_recovery_cancelled : nullptr;
     if (read_recovery_cancelled && read_recovery_cancelled->load()) {
         return ER_SDK_TIMEOUT_BUFFER_SAFE;
@@ -197,9 +206,15 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    const int64_t deadline_ms = parent_deadline_ms > 0
-                                    ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
-                                    : 0;
+    if (std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+            return group.sdk->UsesSynchronousHostRead(group.buffers);
+        })) {
+        int grace_ms = 0;
+        for (const auto &group : groups) grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
+        if (get_deadline - grace_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+        return RunSynchronousHostGet(groups, get_deadline - grace_ms, read_recovery_cancelled);
+    }
+    const int64_t deadline_ms = parent_deadline_ms > 0 ? get_deadline : 0;
 
     std::shared_ptr<ReadRecovery> recovery;
     if (trace_info && !trace_info->read_execution_id.empty()) {
@@ -246,6 +261,63 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
         }
     }
     return ec;
+}
+
+ClientErrorCode SdkWrapper::RunSynchronousHostGet(const std::vector<SdkGroup> &groups, int64_t deadline_ms,
+                                                 const std::shared_ptr<const std::atomic<bool>> &cancelled) const {
+    if (DeadlineExpired(deadline_ms)) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+    if (wait_task_thread_pool_->isFull()) return ER_SDK_ERROR_BUFFER_SAFE;
+
+    using Result = SdkInterface::SynchronousReadResult;
+    auto stopped = [&] { return (cancelled && cancelled->load()) || DeadlineExpired(deadline_ms); };
+    Result first{ER_OK};
+    bool all_buffer_safe = true;
+    auto collect = [&](Result result) {
+        if (result.code == ER_OK) return;
+        all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(result.code);
+        if (result.decision_ms >= deadline_ms) {
+            result = {ER_SDK_TIMEOUT, deadline_ms};
+        } else if (result.code == ER_SDK_TIMEOUT_BUFFER_SAFE) {
+            result.code = ER_SDK_TIMEOUT;
+        }
+        if (first.code == ER_OK || result.decision_ms < first.decision_ms) first = result;
+    };
+
+    std::vector<std::shared_future<Result>> futures;
+    try {
+        futures.reserve(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (stopped()) {
+                collect({ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()});
+                break;
+            }
+            futures.emplace_back(wait_task_thread_pool_->async([&, i]() -> Result {
+                if (stopped()) return {ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()};
+                const auto &group = groups[i];
+                try {
+                    auto result = group.sdk->GetSynchronousHost(group.uris, group.buffers, deadline_ms);
+                    if (result.code != ER_OK && result.decision_ms == 0) result.decision_ms = SteadyClockMs();
+                    return result;
+                } catch (...) {
+                    return {ER_SDKREAD_ERROR, SteadyClockMs()};
+                }
+            }));
+        }
+    } catch (...) {
+        collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
+    }
+    // A submission error may leave earlier groups in flight. Join every one
+    // and compare business event times independently of drain order.
+    for (auto &future : futures) {
+        try {
+            collect(future.get());
+        } catch (...) {
+            collect({ER_SDKREAD_ERROR, SteadyClockMs()});
+        }
+    }
+    if (first.code == ER_OK) return ER_OK;
+    if (first.code == ER_SDK_TIMEOUT) return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
+    return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDKREAD_ERROR;
 }
 
 bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
