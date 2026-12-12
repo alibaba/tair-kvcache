@@ -12,6 +12,7 @@
 namespace kv_cache_manager {
 
 class MetaServiceImpl;
+class KvMetaServiceGRpc;
 class MetaForwarder;
 class ServiceRequestExecutor;
 class MetricsRegistry;
@@ -33,8 +34,11 @@ public:
     void SetForwarder(std::shared_ptr<MetaForwarder> forwarder) { forwarder_ = std::move(forwarder); }
     using RouteGuard = std::function<bool(const grpc::ServerContext &, const RouteKey &)>;
     void SetRouteGuard(RouteGuard guard) { route_guard_ = std::move(guard); }
-    // Prepare before BuildAndStart; post application requests only after it succeeds.
-    bool PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count = 1);
+    // Register the services and prepare their shared CQ before BuildAndStart.
+    // The optional KVMeta service must outlive the registered calls.
+    bool RegisterAsyncServices(grpc::ServerBuilder &builder,
+                               std::size_t poller_count,
+                               KvMetaServiceGRpc *kv_meta_service = nullptr);
     void StartAccepting();
     void StopAccepting();
     // The gRPC server must be shut down while the CQ poller and executor still run.

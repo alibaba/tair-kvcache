@@ -491,6 +491,24 @@ TEST(KvMetaClientTest, MapsWriteInProgressWithoutRetryingAnotherServer) {
     EXPECT_EQ(0, fallback.put_start_calls.load());
 }
 
+TEST(KvMetaClientTest, MapsQueueBusyAndResourceExhaustedWithoutRetry) {
+    FakeKvMetaService primary;
+    FakeKvMetaService fallback;
+    RunningServer primary_server(&primary);
+    RunningServer fallback_server(&fallback);
+    ASSERT_TRUE(primary_server.valid());
+    ASSERT_TRUE(fallback_server.valid());
+
+    auto client = KvMetaClient::Create({{primary_server.address(), fallback_server.address()}, "emb-instance", 1000});
+    ASSERT_TRUE(client);
+    primary.set_put_finish_status(proto::kv_meta::SERVICE_BUSY);
+    EXPECT_EQ(ER_SERVICE_BUSY, client->FinishWrite("trace-busy", "session-1", {true}));
+    primary.set_put_finish_status(proto::kv_meta::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(ER_SERVICE_RESOURCE_EXHAUSTED, client->FinishWrite("trace-resource", "session-1", {true}));
+    EXPECT_EQ(2, primary.put_finish_calls.load());
+    EXPECT_EQ(0, fallback.put_finish_calls.load());
+}
+
 TEST(KvMetaClientTest, DeadlineIsSharedAcrossReadAttempts) {
     FakeKvMetaService slow;
     FakeKvMetaService fallback;

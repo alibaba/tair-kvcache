@@ -1,6 +1,8 @@
 # MetaService Reactor 请求分发
 
-全部 13 个 MetaService unary RPC 及对应 HTTP 接口共享 `ServiceRequestExecutor`。
+普通 MetaService unary RPC、对应 HTTP 接口和六个 KVMeta gRPC 方法共享 `ServiceRequestExecutor`。
+普通 Meta 和 KVMeta 共用主 gRPC 监听器的 CompletionQueue 和 poller。
+服务启动通过 `RegisterAsyncServices` 一次完成 gRPC 服务注册和共享 CompletionQueue 准备。
 Admin、Debug、健康检查和 Optimizer stream 保持原执行路径。
 
 ```mermaid
@@ -49,9 +51,9 @@ gRPC Call 持有请求、响应、ServerContext 和 writer，最后 Finish CQ �
 | `kvcm.service.worker_shutdown_mode` | `discard_pending` | 也支持 drain |
 
 支持配置文件、`-e key=value` 和将点替换为下划线的环境变量，重启生效。
-队列满时不等待空位、不执行业务，返回 SERVICE_BUSY。队列关闭或停机丢弃时，请求尚未执行业务，返回 SERVER_NOT_LEADER，使支持故障切换的客户端可以重新发现 Leader 并重试。
+队列满时直接拒绝。Meta 和 KVMeta 均返回 SERVICE_BUSY，消息为 `service request queue is full`。请求在节点停机时尚未进入业务处理，节点返回 SERVER_NOT_LEADER，支持故障切换的客户端可以重新发现 Leader 并重试。Proxy 停机时返回 SERVICE_NOT_READY。
 受理阶段的拒绝通过聚合计数记录，并跳过业务 access log 和实例级指标采集。
-gRPC transport 仍为 OK；C++/Python SDK 将队满映射为 ER_SERVICE_BUSY，不自动重试。
+gRPC transport 仍为 OK。两套 SDK 均将 SERVICE_BUSY 映射为 ER_SERVICE_BUSY，并停止本次请求。
 队列容量限制请求数。HTTP ReportEvent 另设 64 MiB 在途请求体预算，覆盖解析、排队和响应发送；预算耗尽返回 SERVICE_BUSY，也计入 rejected。该预算按原始 body 计量，不是进程 RSS 上限，也不限制其他请求。
 
 当前版本接受 HTTP 全量快照的大小限制。单个请求超过 64 MiB 时，空载也会返回 SERVICE_BUSY，原样重试仍会被拒绝。全量快照低频上报，且协议要求一次提交完整快照。
