@@ -10,32 +10,38 @@ namespace kv_cache_manager {
 
 class KvMetaServiceImpl;
 class MetricsRegistry;
+class RequestContext;
 
-class KvMetaServiceGRpc final : public proto::kv_meta::MetaService::Service {
+using KvMetaRpc = proto::kv_meta::MetaService;
+// Register async receives only for implemented RPCs. The generated base
+// responds to Trim with UNIMPLEMENTED.
+using KvMetaAsyncService = KvMetaRpc::WithAsyncMethod_RegisterInstance<
+    KvMetaRpc::WithAsyncMethod_GetInstanceInfo<KvMetaRpc::WithAsyncMethod_Get<KvMetaRpc::WithAsyncMethod_PutStart<
+        KvMetaRpc::WithAsyncMethod_PutFinish<KvMetaRpc::WithAsyncMethod_Remove<KvMetaRpc::Service>>>>>>;
+
+class KvMetaServiceGRpc final : public KvMetaAsyncService {
 public:
     KvMetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_registry,
                       std::shared_ptr<KvMetaServiceImpl> service_impl);
 
     void Init();
 
-    grpc::Status RegisterInstance(grpc::ServerContext *context,
-                                  const proto::kv_meta::RegisterInstanceRequest *request,
-                                  proto::kv_meta::RegisterInstanceResponse *response) override;
-    grpc::Status GetInstanceInfo(grpc::ServerContext *context,
-                                 const proto::kv_meta::GetInstanceInfoRequest *request,
-                                 proto::kv_meta::GetInstanceInfoResponse *response) override;
-    grpc::Status Get(grpc::ServerContext *context,
-                     const proto::kv_meta::GetRequest *request,
-                     proto::kv_meta::GetResponse *response) override;
-    grpc::Status PutStart(grpc::ServerContext *context,
-                          const proto::kv_meta::PutStartRequest *request,
-                          proto::kv_meta::PutStartResponse *response) override;
-    grpc::Status PutFinish(grpc::ServerContext *context,
-                           const proto::kv_meta::PutFinishRequest *request,
-                           proto::kv_meta::CommonResponse *response) override;
-    grpc::Status Remove(grpc::ServerContext *context,
-                        const proto::kv_meta::RemoveRequest *request,
-                        proto::kv_meta::CommonResponse *response) override;
+    void RegisterInstance(RequestContext *context,
+                          const proto::kv_meta::RegisterInstanceRequest *request,
+                          proto::kv_meta::RegisterInstanceResponse *response);
+    void GetInstanceInfo(RequestContext *context,
+                         const proto::kv_meta::GetInstanceInfoRequest *request,
+                         proto::kv_meta::GetInstanceInfoResponse *response);
+    void Get(RequestContext *context, const proto::kv_meta::GetRequest *request, proto::kv_meta::GetResponse *response);
+    void PutStart(RequestContext *context,
+                  const proto::kv_meta::PutStartRequest *request,
+                  proto::kv_meta::PutStartResponse *response);
+    void PutFinish(RequestContext *context,
+                   const proto::kv_meta::PutFinishRequest *request,
+                   proto::kv_meta::CommonResponse *response);
+    void Remove(RequestContext *context,
+                const proto::kv_meta::RemoveRequest *request,
+                proto::kv_meta::CommonResponse *response);
 
 private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;

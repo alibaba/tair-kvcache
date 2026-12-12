@@ -102,6 +102,7 @@ cc_test(
         "//src/master/metrics:metrics_registry",
         "//src/master/metrics:metrics_reporter",
         "//src/master/protocol/protobuf:service_cc_grpc",
+        "//src/master/service:kv_meta_service_impl",
         "//src/master/service:meta_service_impl",
         "//src/master/service:service_request_executor",
         "//src/master/service/grpc_service",

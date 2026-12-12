@@ -140,13 +140,12 @@ private:
 
 int ResolveGrpcMaxThreads(int configured_max_threads,
                           unsigned int hardware_threads,
-                          std::size_t reserved_stream_threads,
-                          bool serves_kv_meta) {
+                          std::size_t reserved_stream_threads) {
     if (configured_max_threads != 0) {
         return configured_max_threads;
     }
-    const auto base = static_cast<int>(std::clamp(
-        hardware_threads, serves_kv_meta ? 32u : 2u, static_cast<unsigned int>(std::numeric_limits<int>::max())));
+    const auto base =
+        static_cast<int>(std::clamp(hardware_threads, 2u, static_cast<unsigned int>(std::numeric_limits<int>::max())));
     const auto headroom = static_cast<std::size_t>(std::numeric_limits<int>::max() - base);
     return base + static_cast<int>(std::min(reserved_stream_threads, headroom));
 }
@@ -157,10 +156,9 @@ int ConfigureGrpcServer(grpc::ServerBuilder &builder,
                         const std::string &server_name,
                         const std::shared_ptr<MetricsRegistry> &metrics_registry,
                         const std::shared_ptr<MetricsReporter> &metrics_reporter,
-                        std::size_t reserved_stream_threads,
-                        bool serves_kv_meta) {
-    const int max_threads = ResolveGrpcMaxThreads(
-        configured_max_threads, std::thread::hardware_concurrency(), reserved_stream_threads, serves_kv_meta);
+                        std::size_t reserved_stream_threads) {
+    const int max_threads =
+        ResolveGrpcMaxThreads(configured_max_threads, std::thread::hardware_concurrency(), reserved_stream_threads);
     if (max_threads >= 2 && reserved_stream_threads > static_cast<std::size_t>(max_threads - 2)) {
         KVCM_LOG_WARN("gRPC server[%s] thread limit %d cannot accommodate %zu subscriptions alongside a poller and "
                       "a unary RPC; increase kvcm.service.grpc_max_threads or set it to -1",

@@ -187,8 +187,7 @@ void GrpcStubTest::StartService(int port) {
     ASSERT_LT(0, port_);
     std::string server_spec = std::string("0.0.0.0:") + std::to_string(port_);
     builder.AddListeningPort(server_spec, grpc::InsecureServerCredentials());
-    builder.RegisterService(meta_service_.get());
-    ASSERT_TRUE(meta_service_->PrepareCompletionQueue(builder));
+    ASSERT_TRUE(meta_service_->RegisterAsyncServices(builder, 1));
     rpc_server_ = builder.BuildAndStart();
     ASSERT_TRUE(rpc_server_ != nullptr);
     meta_service_->StartAccepting();
@@ -260,8 +259,7 @@ TEST_F(GrpcStubTest, TestRetry) {
         grpc::ServerBuilder builder;
         std::string server_spec = "0.0.0.0:" + std::to_string(port_);
         builder.AddListeningPort(server_spec, grpc::InsecureServerCredentials());
-        builder.RegisterService(meta_service_.get());
-        ASSERT_TRUE(meta_service_->PrepareCompletionQueue(builder));
+        ASSERT_TRUE(meta_service_->RegisterAsyncServices(builder, 1));
         rpc_server_ = builder.BuildAndStart();
         ASSERT_TRUE(rpc_server_ != nullptr);
         meta_service_->StartAccepting();
@@ -1058,8 +1056,7 @@ TEST_F(GrpcStubTest, TestGetClusterInfoWithLeaderElector) {
     grpc::ServerBuilder builder;
     std::string server_spec = "0.0.0.0:" + std::to_string(port_);
     builder.AddListeningPort(server_spec, grpc::InsecureServerCredentials());
-    builder.RegisterService(meta_service_.get());
-    ASSERT_TRUE(meta_service_->PrepareCompletionQueue(builder));
+    ASSERT_TRUE(meta_service_->RegisterAsyncServices(builder, 1));
     rpc_server_ = builder.BuildAndStart();
     ASSERT_TRUE(rpc_server_ != nullptr);
     meta_service_->StartAccepting();

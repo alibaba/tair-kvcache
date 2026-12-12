@@ -215,8 +215,7 @@ bool ProxyWorker::Start() {
     builder.AddListeningPort("0.0.0.0:" + std::to_string(r.config.GetServiceRpcPort()),
                              grpc::InsecureServerCredentials());
     builder.RegisterService(r.control.get());
-    builder.RegisterService(r.grpc_meta.get());
-    if (!r.grpc_meta->PrepareCompletionQueue(builder, r.config.GetServiceGrpcCqThreadNum())) {
+    if (!r.grpc_meta->RegisterAsyncServices(builder, r.config.GetServiceGrpcCqThreadNum())) {
         return false;
     }
     r.public_server = builder.BuildAndStart();
