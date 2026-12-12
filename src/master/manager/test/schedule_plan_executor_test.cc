@@ -419,6 +419,25 @@ public:
     std::unique_ptr<SchedulePlanExecutor> executor;
 };
 
+TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    auto backend = AddBackend("pace_gc", type);
+    const std::string valid = "pace://pace_gc/1?node_id=1&size=64";
+    const std::string malformed = "pace://pace_gc/2?node_id=bad&size=1024";
+    SetLocation(41, "kvmeta:v1:61", type, {valid});
+    SetLocation(41, "kvmeta:v1:62", type, {malformed});
+
+    const auto result = Run(Request(41, {"kvmeta:v1:61", "kvmeta:v1:62"}, {}));
+
+    EXPECT_EQ(EC_OK, result.status);
+    EXPECT_EQ(2u, result.reclaimed_locations);
+    EXPECT_EQ(64u, result.reclaimed_bytes);
+    EXPECT_EQ(1u, result.reclaimed_unknown_size_locations);
+    EXPECT_EQ(64u, result.physical_deleted_bytes);
+    EXPECT_EQ((std::vector<std::string>{valid, malformed}), DeletedUris(*backend));
+    EXPECT_TRUE(Locations(41).empty());
+}
+
 TEST_F(BackendGcDeleteTest, BackendPolicyHandlesAllAndPartiallyMissingLocations) {
     int64_t key = 100;
     for (const auto type : {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,

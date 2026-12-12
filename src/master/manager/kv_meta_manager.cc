@@ -604,6 +604,8 @@ private:
             owner_->ObserveReclaimGauge(it->group, "deleted_bytes", result.reclaimed_bytes);
             owner_->AddReclaimCounter(it->group, "deleted_objects_total", result.reclaimed_locations);
             owner_->AddReclaimCounter(it->group, "deleted_bytes_total", result.reclaimed_bytes);
+            owner_->AddReclaimCounter(
+                it->group, "deleted_unknown_size_objects_total", result.reclaimed_unknown_size_locations);
             owner_->AddReclaimCounter(it->group, "physical_deleted_objects_total", result.physical_deleted_locations);
             owner_->AddReclaimCounter(it->group, "physical_deleted_bytes_total", result.physical_deleted_bytes);
             owner_->ObserveReclaimStage(it->group, "delete_complete", result.status == EC_OK ? "success" : "error");

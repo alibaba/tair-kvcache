@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +14,7 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/string_util.h"
+#include "src/master/config/kv_meta_instance.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/kv_meta_uri.h"
@@ -356,7 +358,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             }
             std::uint64_t size = 0;
             if (IsTairMempoolStorageType(iter->second->type()) && iter->second->location_specs().size() == 1) {
-                IsValidKvMetaLocation(iter->second->location_specs().front().uri(), size);
+                if (!IsValidKvMetaLocation(iter->second->location_specs().front().uri(), size)) {
+                    size = 0;
+                }
             }
             location_sizes.push_back(size);
             cad_tasks.push_back({iter->first, CacheLocationStatus::CLS_DELETING});
@@ -475,7 +479,13 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             for (size_t location_idx = 0; location_idx < location_result_count; location_idx++) {
                 if (results[location_idx] == EC_OK) {
                     ++result.reclaimed_locations;
-                    result.reclaimed_bytes += batch_location_sizes[block_key_idx][location_idx];
+                    const auto size = batch_location_sizes[block_key_idx][location_idx];
+                    const auto &id = batch_cad_tasks[block_key_idx][location_idx].location_id;
+                    result.reclaimed_bytes += size;
+                    if (size == 0 && std::string_view(id).compare(0, kKvMetaLocationIdPrefix.size(),
+                                                                  kKvMetaLocationIdPrefix) == 0) {
+                        ++result.reclaimed_unknown_size_locations;
+                    }
                 } else {
                     result.status = ErrorCode::EC_PARTIAL_OK;
                     KVCM_LOG_WARN("Failed to CAD meta, instance[%s] key %ld, location: %s, error_code: %d",
@@ -486,6 +496,11 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 }
             }
         }
+    }
+    if (result.reclaimed_unknown_size_locations != 0) {
+        KVCM_LOG_WARN("KVMeta reclaim removed %lu metadata locations with unknown size, instance[%s]",
+                      result.reclaimed_unknown_size_locations,
+                      task.instance_id.c_str());
     }
     // All storage/CAD failures above have detailed diagnostics. Early returns
     // and worker exceptions keep the default false so callers still log them.

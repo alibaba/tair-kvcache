@@ -58,6 +58,7 @@ struct PlanExecuteResult {
     // Actual successful deletion results, not the submitted/predicted batch size.
     std::uint64_t reclaimed_locations{0};
     std::uint64_t reclaimed_bytes{0};
+    std::uint64_t reclaimed_unknown_size_locations{0};
     std::uint64_t physical_deleted_locations{0};
     std::uint64_t physical_deleted_bytes{0};
 };
