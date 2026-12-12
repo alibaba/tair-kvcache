@@ -509,7 +509,9 @@ TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminRespons
     EXPECT_EQ(proto::meta::SERVICE_BUSY, meta.response.header().status().code());
     const auto [status, response] = CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart);
     EXPECT_TRUE(status.ok());
-    EXPECT_EQ(proto::kv_meta::RESOURCE_EXHAUSTED, response.header().status().code());
+    EXPECT_EQ(proto::kv_meta::SERVICE_BUSY, response.header().status().code());
+    EXPECT_EQ(static_cast<int>(meta.response.header().status().code()),
+              static_cast<int>(response.header().status().code()));
     EXPECT_EQ("service request queue is full", response.header().status().message());
     EXPECT_FALSE(response.header().request_id().empty());
     const auto trim = CallKvMeta(&proto::kv_meta::MetaService::Stub::Trim);

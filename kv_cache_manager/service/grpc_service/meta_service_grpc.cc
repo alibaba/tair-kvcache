@@ -254,9 +254,6 @@ private:
             tag.release();
         }
 
-        static constexpr bool kKvMeta = std::is_same_v<decltype(std::declval<Response &>().mutable_header()),
-                                                       proto::kv_meta::CommonResponseHeader *>;
-
         void Reject(const std::shared_ptr<Call> &call, ServiceRequestExecutor::SubmitResult reason) noexcept {
             auto *header = call->response.value.mutable_header();
             if (call->request_context) {
@@ -266,13 +263,10 @@ private:
                                        std::to_string(TimestampUtil::GetCurrentTimeUs()));
             }
             const bool full = reason == ServiceRequestExecutor::SubmitResult::kFull;
-            if constexpr (kKvMeta) {
-                header->mutable_status()->set_code(full ? proto::kv_meta::RESOURCE_EXHAUSTED
-                                                        : proto::kv_meta::SERVER_NOT_LEADER);
-            } else {
-                header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : proto::meta::SERVER_NOT_LEADER);
-            }
-            header->mutable_status()->set_message(full ? "service request queue is full" : "service is stopping");
+            auto *status = header->mutable_status();
+            using Code = decltype(status->code());
+            status->set_code(full ? Code::SERVICE_BUSY : Code::SERVER_NOT_LEADER);
+            status->set_message(full ? "service request queue is full" : "service is stopping");
             Finish(call);
         }
 
@@ -327,7 +321,7 @@ private:
                 const grpc::Status *reason = nullptr;
                 try {
                     Response &response = call->response.value;
-                    const bool prepared = kKvMeta || prepare_(context, &call->request, &response);
+                    const bool prepared = !prepare_ || prepare_(context, &call->request, &response);
                     reason = StopReason(*call);
                     if (prepared && !reason) {
                         run_(context, &call->request, &response);

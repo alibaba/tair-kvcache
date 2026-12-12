@@ -22,6 +22,7 @@ enum ErrorCode {
     WRITE_IN_PROGRESS = 12;
     SESSION_NOT_FOUND = 13;
     SIZE_MISMATCH = 14;
+    SERVICE_BUSY = 15; // The request was rejected because the worker queue is full.
 
     IO_ERROR = 20;
     UNKNOWN_ERROR = 100;

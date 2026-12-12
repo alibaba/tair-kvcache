@@ -81,6 +81,7 @@ transport error 代表结果可能未知，应先 `Get` 对账，不能盲目重
 | `WRITE_IN_PROGRESS` | 相同 key 已有未结束写会话 |
 | `SESSION_NOT_FOUND` | write session 不存在或已过期 |
 | `SIZE_MISMATCH` | 已有对象 size 与请求不一致 |
+| `SERVICE_BUSY` | 业务线程池的等待队列已满 |
 | `RESOURCE_EXHAUSTED` | session 或后端资源不足 |
 | `IO_ERROR` | 存储或超时错误 |
 
