@@ -11,6 +11,7 @@
 namespace kv_cache_manager {
 
 class MetaServiceImpl;
+class KvMetaServiceGRpc;
 class ServiceRequestExecutor;
 class MetricsRegistry;
 struct MetricsLifecycle;
@@ -29,7 +30,10 @@ public:
 
     void Init();
     // Prepare before BuildAndStart; post application requests only after it succeeds.
-    bool PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count = 1);
+    // The optional KVMeta service shares these pollers and must outlive the registered calls.
+    bool PrepareCompletionQueue(grpc::ServerBuilder &builder,
+                                std::size_t poller_count = 1,
+                                KvMetaServiceGRpc *kv_meta_service = nullptr);
     void StartAccepting();
     void StopAccepting();
     // The gRPC server must be shut down while the CQ poller and executor still run.

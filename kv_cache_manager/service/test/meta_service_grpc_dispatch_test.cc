@@ -22,7 +22,9 @@
 #include "kv_cache_manager/metrics/metrics_registry.h"
 #include "kv_cache_manager/protocol/protobuf/admin_service.grpc.pb.h"
 #include "kv_cache_manager/service/grpc_service/grpc_server_options.h"
+#include "kv_cache_manager/service/grpc_service/kv_meta_service_grpc.h"
 #include "kv_cache_manager/service/grpc_service/meta_service_grpc.h"
+#include "kv_cache_manager/service/kv_meta_service_impl.h"
 #include "kv_cache_manager/service/meta_service_impl.h"
 #include "kv_cache_manager/service/server.h"
 #include "kv_cache_manager/service/service_request_executor.h"
@@ -276,7 +278,8 @@ protected:
                bool mixed_admin = true,
                std::size_t worker_count = 1,
                std::shared_ptr<LeaderElector> elector = nullptr,
-               bool start_accepting = true) {
+               bool start_accepting = true,
+               bool enable_kv_meta = false) {
         executor_ = std::make_shared<ServiceRequestExecutor>();
         ASSERT_TRUE(executor_->Init(worker_count, capacity));
         metrics_ = std::make_shared<MetricsRegistry>();
@@ -298,7 +301,14 @@ protected:
         if (mixed_admin) {
             builder.RegisterService(&admin_);
         }
-        ASSERT_TRUE(service_->PrepareCompletionQueue(builder, GetParam()));
+        if (enable_kv_meta) {
+            auto kv_meta_impl = std::make_shared<KvMetaServiceImpl>(cache_manager_, nullptr, grpc_reporter_, false);
+            kv_meta_impl->EnableLeaderOnlyRequests();
+            kv_meta_service_ = std::make_unique<KvMetaServiceGRpc>(metrics_, std::move(kv_meta_impl));
+            kv_meta_service_->Init();
+            builder.RegisterService(kv_meta_service_.get());
+        }
+        ASSERT_TRUE(service_->PrepareCompletionQueue(builder, GetParam(), kv_meta_service_.get()));
         server_ = builder.BuildAndStart();
         ASSERT_NE(nullptr, server_);
         ASSERT_GT(port_, 0);
@@ -341,6 +351,20 @@ protected:
         RpcResult result;
         result.status = stub->GetClusterInfo(context ? context : &default_context, request, &result.response);
         return result;
+    }
+
+    template <typename Request, typename Response>
+    std::pair<grpc::Status, Response> CallKvMeta(
+        grpc::Status (proto::kv_meta::MetaService::Stub::*method)(grpc::ClientContext *, const Request &, Response *),
+        std::chrono::milliseconds timeout = 2s) {
+        auto client = proto::kv_meta::MetaService::NewStub(channel_);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + timeout);
+        Request request;
+        request.set_trace_id("kvmeta-dispatch-test");
+        Response response;
+        auto status = (client.get()->*method)(&context, request, &response);
+        return {std::move(status), std::move(response)};
     }
 
     std::future<RpcResult> BeginGetClusterInfo() {
@@ -420,6 +444,7 @@ protected:
     std::shared_ptr<RegistryManager> registry_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetaServiceImpl> impl_;
+    std::unique_ptr<KvMetaServiceGRpc> kv_meta_service_;
     std::shared_ptr<MetaServiceGRpc> service_;
     SyncAdmin admin_;
     std::unique_ptr<grpc::Server> server_;
@@ -471,6 +496,68 @@ TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdm
     EXPECT_EQ("Leader elector not initialized", result.response.header().status().message());
     EXPECT_FALSE(result.response.header().request_id().empty());
     EXPECT_EQ(1u, GrpcResponseCount("OK"));
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminResponsive) {
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto pending =
+        std::async(std::launch::async, [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::Get); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    const auto meta = GetClusterInfo();
+    EXPECT_TRUE(meta.status.ok());
+    EXPECT_EQ(proto::meta::SERVICE_BUSY, meta.response.header().status().code());
+    const auto [status, response] = CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart);
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(proto::kv_meta::RESOURCE_EXHAUSTED, response.header().status().code());
+    EXPECT_EQ("service request queue is full", response.header().status().message());
+    EXPECT_FALSE(response.header().request_id().empty());
+    const auto trim = CallKvMeta(&proto::kv_meta::MetaService::Stub::Trim);
+    EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, trim.first.error_code());
+    EXPECT_EQ(2u, executor_->GetSnapshot().rejected);
+    CheckAdmin(channel_);
+
+    ReleaseWorker();
+    const auto [get_status, get_response] = pending.get();
+    EXPECT_TRUE(get_status.ok());
+    EXPECT_EQ(proto::kv_meta::SERVICE_NOT_READY, get_response.header().status().code());
+
+    using KvMetaStub = proto::kv_meta::MetaService::Stub;
+    const auto check_dispatched = [this](auto method) {
+        const auto [rpc_status, rpc_response] = CallKvMeta(method);
+        EXPECT_TRUE(rpc_status.ok());
+        EXPECT_EQ(proto::kv_meta::SERVICE_NOT_READY, rpc_response.header().status().code());
+        EXPECT_FALSE(rpc_response.header().request_id().empty());
+    };
+    check_dispatched(&KvMetaStub::RegisterInstance);
+    check_dispatched(&KvMetaStub::GetInstanceInfo);
+    check_dispatched(&KvMetaStub::PutStart);
+    check_dispatched(&KvMetaStub::PutFinish);
+    check_dispatched(&KvMetaStub::Remove);
+    ASSERT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().execution_time.count == 7; }));
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, QueuedKvMetaCallsObserveDeadlineAndDiscardOnShutdown) {
+    ASSERT_NO_FATAL_FAILURE(Start(2, true, 1, nullptr, true, true));
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto timed_out = std::async(std::launch::async,
+                                [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart, 750ms); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    EXPECT_EQ(grpc::StatusCode::DEADLINE_EXCEEDED, timed_out.get().first.error_code());
+    ReleaseWorker();
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().execution_time.count == 2; }));
+
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto discard =
+        std::async(std::launch::async, [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::PutFinish); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    executor_->CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+    const auto [status, response] = discard.get();
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(proto::kv_meta::SERVER_NOT_LEADER, response.header().status().code());
+    EXPECT_FALSE(response.header().request_id().empty());
+    EXPECT_EQ(1u, executor_->GetSnapshot().discarded);
+    ReleaseWorker();
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, DefaultQueueDoesNotRejectWhenWorkerIsBusy) {

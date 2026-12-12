@@ -13,7 +13,7 @@
 ```mermaid
 flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
-    service --> manager["manager（CacheManager）"]
+    service --> manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/选主）"]
     config --> data_storage["data_storage（存储后端）"]
@@ -33,6 +33,7 @@ flowchart TD
 
     %% 对外分支与 optimizer
     py_connector["py_connector（vLLM/SGLang/TRT-LLM）"] --> client["client SDK（C++/pybind）"]
+    client -. KvMetaClient / 主 gRPC listener .-> service
     client -.-> config
     client_java["client_java（gRPC/HTTP）"] -. 元数据面 .-> service
     manager_client["manager_client（Python HTTP）"] -. 元数据面 .-> service

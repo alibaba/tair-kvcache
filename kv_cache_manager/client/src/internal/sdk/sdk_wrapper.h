@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -28,7 +29,15 @@ public:
     ClientErrorCode Init(const std::unique_ptr<ClientConfig> &client_config,
                          const InitParams &init_params,
                          const std::vector<SharedMemoryRegistration> &host_registrations = {},
-                         const std::vector<GpuMemorySpan> &gpu_registrations = {});
+                         const std::vector<GpuMemorySpan> &gpu_registrations = {},
+                         bool wait_for_completion = false, bool exact_object_sizes = false, const std::shared_ptr<GpuMemoryReleaseState> &release_state = {});
+    ClientErrorCode Init(const std::unique_ptr<ClientConfig> &client_config, const InitParams &init_params,
+                         const KvMetaMemoryRegistrations *memory_registrations,
+                         bool wait_for_completion,
+                         bool exact_object_sizes = false);
+
+    bool WaitsForCompletion() const { return wait_for_completion_; }
+    bool CompletionUnconfirmed() const { return completion_unconfirmed_.load(std::memory_order_acquire); }
 
     ClientErrorCode Get(const std::vector<DataStorageUri> &remote_uris,
                         const BlockBuffers &local_buffers,
@@ -78,7 +87,8 @@ private:
                                                     SharedMemoryRegistration &prepared_registration);
     ClientErrorCode UpdateTairMempoolSdkConfig(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
                                                const std::vector<SharedMemoryRegistration> &host_registrations,
-                                               const std::vector<GpuMemorySpan> &gpu_registrations);
+                                               const std::vector<GpuMemorySpan> &gpu_registrations,
+                                               const std::shared_ptr<GpuMemoryReleaseState> &release_state = {});
 
 private:
     SdkFactory *sdk_factory_;
@@ -91,6 +101,10 @@ private:
     std::vector<int> owned_shm_fds_;
     std::mutex read_recovery_mu_;
     std::unordered_map<std::string, std::shared_ptr<ReadRecovery>> read_recovery_;
+    // KVMeta gives the backend time to drain after its I/O deadline.
+    bool wait_for_completion_{false};
+    std::shared_ptr<GpuMemoryReleaseState> release_state_;
+    mutable std::atomic<bool> completion_unconfirmed_{false};
 };
 
 } // namespace kv_cache_manager

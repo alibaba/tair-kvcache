@@ -23,6 +23,7 @@
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 #include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
+#include "kv_cache_manager/service/grpc_service/kv_meta_service_grpc.h"
 #include "kv_cache_manager/service/meta_service_impl.h"
 #include "kv_cache_manager/service/service_request_executor.h"
 #include "kv_cache_manager/service/util/common.h"
@@ -69,12 +70,16 @@ public:
         ShutdownCompletionQueueAndJoin();
     }
 
-    bool PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
+    bool
+    PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count, KvMetaServiceGRpc *kv_meta_service) {
         assert(!cq_ && poller_count > 0);
         cq_ = builder.AddCompletionQueue();
         pollers_.reserve(poller_count);
         for (std::size_t i = 0; i < poller_count; ++i) {
             RegisterMethods(cq_.get());
+            if (kv_meta_service) {
+                RegisterKvMetaMethods(cq_.get(), kv_meta_service);
+            }
         }
         for (std::size_t i = 0; i < poller_count; ++i) {
             try {
@@ -249,8 +254,11 @@ private:
             tag.release();
         }
 
+        static constexpr bool kKvMeta = std::is_same_v<decltype(std::declval<Response &>().mutable_header()),
+                                                       proto::kv_meta::CommonResponseHeader *>;
+
         void Reject(const std::shared_ptr<Call> &call, ServiceRequestExecutor::SubmitResult reason) noexcept {
-            proto::meta::CommonResponseHeader *header = call->response.value.mutable_header();
+            auto *header = call->response.value.mutable_header();
             if (call->request_context) {
                 header->set_request_id(call->request_context->request_id());
             } else {
@@ -258,8 +266,12 @@ private:
                                        std::to_string(TimestampUtil::GetCurrentTimeUs()));
             }
             const bool full = reason == ServiceRequestExecutor::SubmitResult::kFull;
-            // Unexecuted requests can use the client's existing leader failover.
-            header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : proto::meta::SERVER_NOT_LEADER);
+            if constexpr (kKvMeta) {
+                header->mutable_status()->set_code(full ? proto::kv_meta::RESOURCE_EXHAUSTED
+                                                        : proto::kv_meta::SERVER_NOT_LEADER);
+            } else {
+                header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : proto::meta::SERVER_NOT_LEADER);
+            }
             header->mutable_status()->set_message(full ? "service request queue is full" : "service is stopping");
             Finish(call);
         }
@@ -315,7 +327,7 @@ private:
                 const grpc::Status *reason = nullptr;
                 try {
                     Response &response = call->response.value;
-                    const bool prepared = prepare_(context, &call->request, &response);
+                    const bool prepared = kKvMeta || prepare_(context, &call->request, &response);
                     reason = StopReason(*call);
                     if (prepared && !reason) {
                         run_(context, &call->request, &response);
@@ -377,6 +389,25 @@ private:
 #undef ADD_METHOD
     }
 
+    void RegisterKvMetaMethods(grpc::ServerCompletionQueue *cq, KvMetaServiceGRpc *service) {
+#define ADD_KV_META_METHOD(method, request, response)                                                                  \
+    AddMethod<proto::kv_meta::request, proto::kv_meta::response>(                                                      \
+        cq,                                                                                                            \
+        "KvMeta." #method,                                                                                             \
+        [service](auto *context, auto *req, auto *writer, auto *cq, void *tag) {                                       \
+            service->Request##method(context, req, writer, cq, cq, tag);                                               \
+        },                                                                                                             \
+        nullptr,                                                                                                       \
+        [service](auto *context, const auto *req, auto *resp) { service->method(context, req, resp); })
+        ADD_KV_META_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse);
+        ADD_KV_META_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse);
+        ADD_KV_META_METHOD(Get, GetRequest, GetResponse);
+        ADD_KV_META_METHOD(PutStart, PutStartRequest, PutStartResponse);
+        ADD_KV_META_METHOD(PutFinish, PutFinishRequest, CommonResponse);
+        ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse);
+#undef ADD_KV_META_METHOD
+    }
+
     template <typename Request, typename Response, typename RequestFn, typename PrepareFn, typename RunFn>
     void AddMethod(grpc::ServerCompletionQueue *cq, const char *name, RequestFn request, PrepareFn prepare, RunFn run) {
         methods_.push_back(std::make_unique<Method<Request, Response>>(this, cq, name, request, prepare, run));
@@ -407,8 +438,10 @@ MetaServiceGRpc::~MetaServiceGRpc() = default;
 
 void MetaServiceGRpc::Init() { MetaServiceMetricsBase::InitMetrics(); }
 
-bool MetaServiceGRpc::PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
-    return async_calls_->PrepareCompletionQueue(builder, poller_count);
+bool MetaServiceGRpc::PrepareCompletionQueue(grpc::ServerBuilder &builder,
+                                             std::size_t poller_count,
+                                             KvMetaServiceGRpc *kv_meta_service) {
+    return async_calls_->PrepareCompletionQueue(builder, poller_count, kv_meta_service);
 }
 
 void MetaServiceGRpc::StartAccepting() { async_calls_->StartAccepting(); }
