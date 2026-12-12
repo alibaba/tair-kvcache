@@ -21,6 +21,10 @@ namespace kv_cache_manager {
 
 namespace {
 
+// Allow the transport to drain after the I/O deadline. Past this point the
+// caller must treat the buffer as still in use and retire this wrapper.
+constexpr auto kCompletionGrace = std::chrono::seconds(10);
+
 bool IsErdmaBufferFd(int fd) {
     constexpr std::string_view name = "anon_inode:[erdma_mem]";
     char target[name.size() + 1]; // An extra byte distinguishes longer names with the same prefix.
@@ -80,6 +84,7 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
                                  const std::vector<GpuMemorySpan> &gpu_registrations,
                                  bool wait_for_completion, bool exact_object_sizes, const std::shared_ptr<GpuMemoryReleaseState> &release_state) {
     wait_for_completion_ = wait_for_completion;
+    release_state_ = release_state;
     if (!client_config) {
         KVCM_LOG_WARN("client config is null");
         return ER_INVALID_CLIENT_CONFIG;
@@ -217,7 +222,7 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    const int64_t deadline_ms = parent_deadline_ms > 0
+    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0
                                     ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
                                     : 0;
 
@@ -348,7 +353,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    const int64_t deadline_ms = parent_deadline_ms > 0
+    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0
                                     ? ClampDeadline(wrapper_config_->timeout_config().put_timeout_ms(), parent_deadline_ms)
                                     : 0;
     actual_remote_uris->resize(remote_uris.size());
@@ -447,6 +452,9 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
     }
 
     // Check capacity before submitting any tasks
+    if (CompletionUnconfirmed()) {
+        return ER_SDK_ERROR_BUFFER_SAFE;
+    }
     if (wait_task_thread_pool_->isFull()) {
         KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full", getOpTypeString(op_type).c_str());
         return ER_SDK_ERROR_BUFFER_SAFE;
@@ -465,6 +473,21 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
     GroupFutures local_futures;
     auto &futures = pending ? *pending : local_futures;
     futures.reserve(tasks.size());
+
+    const auto completion_deadline = wait_for_completion_ ? deadline + kCompletionGrace : deadline;
+    auto wait_ready = [&](std::shared_future<ClientErrorCode> &future) {
+        if (future.wait_until(completion_deadline) == std::future_status::ready) {
+            return true;
+        }
+        stop->store(true);
+        if (wait_for_completion_ && !completion_unconfirmed_.exchange(true, std::memory_order_acq_rel)) {
+            if (release_state_) {
+                release_state_->MarkUnsafe();
+            }
+            KVCM_LOG_ERROR("KVMeta transport did not complete after deadline; retain buffers and retire SDK");
+        }
+        return false;
+    };
 
     try {
         for (auto &task : tasks) {
@@ -485,18 +508,6 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
             };
             futures.emplace_back(wait_task_thread_pool_->async(wrapped));
         }
-
-        // Ordinary KVCache keeps its advisory deadline. KVMeta is already called
-        // from a deadline-bounded worker and retains buffers while this call runs:
-        // wait for the backend's actual result instead of turning a late success
-        // into client teardown and permanent GPU registration quarantine.
-        auto wait_ready = [&](std::shared_future<ClientErrorCode> &future) {
-            if (wait_for_completion_) {
-                future.wait();
-                return true;
-            }
-            return future.wait_until(deadline) == std::future_status::ready;
-        };
 
         // SAFE survives only when every
         // submitted host returned success, explicit SAFE, or cancellation before I/O.
@@ -562,7 +573,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
         if (wait_for_completion_) {
             stop->store(true);
             for (auto &future : futures) {
-                if (future.valid()) {
+                if (future.valid() && wait_ready(future)) {
                     try {
                         (void)future.get();
                     } catch (...) {

@@ -593,18 +593,7 @@ PYBIND11_MODULE(kvcm_py_client, module) {
                 std::pair<kvcm::ClientErrorCode, std::unique_ptr<kvcm::KvMetaObjectClient>> result;
                 try {
                     py::gil_scoped_release release;
-                    if (!registrations.gpu.empty()) {
-                        result =
-                            kvcm::KvMetaObjectClient::CreateWithMemoryRegistrations(trace_id, config, registrations);
-                    } else if (captured_span != nullptr && captured_span->fd != -1) {
-                        kvcm::SharedMemoryRegistration registration;
-                        registration.base = captured_span->span.base;
-                        registration.size = captured_span->span.size;
-                        registration.fd = captured_span->fd;
-                        result = kvcm::KvMetaObjectClient::Create(trace_id, config, registration);
-                    } else {
-                        result = kvcm::KvMetaObjectClient::Create(trace_id, config);
-                    }
+                    result = kvcm::KvMetaObjectClient::CreateWithMemoryRegistrations(trace_id, config, registrations);
                 } catch (...) {
                     QuarantineGpuOwners(registrations.gpu_release_state, gpu_owner, captured_owner, captured_span);
                     throw;
@@ -763,14 +752,11 @@ PYBIND11_MODULE(kvcm_py_client, module) {
                 py::gil_scoped_release release;
                 client.Close();
             }
-            // Close synchronously destroys the transfer client and attempts
-            // deregistration. Only now is its cleanup result known. Propagate
-            // failure so callers retain allocator pools as well as tensors.
-            // The process-wide check is deliberately conservative: no client
-            // may claim safe GPU cleanup after an unconfirmed deregistration.
+            // Propagate uncertain completion or deregistration so callers
+            // retain external allocation pools as well as registered tensors.
             if (kvcm::GpuMemoryReleaseState::RegistrationBlocked().load(std::memory_order_acquire)) {
-                throw std::runtime_error("GPU deregistration did not complete; retain registered buffers and "
-                                         "allocation pools until process exit; restart required");
+                throw std::runtime_error("KVMeta transfer or deregistration did not complete; retain registered "
+                                         "buffers and allocation pools until process exit; restart required");
             }
         });
 

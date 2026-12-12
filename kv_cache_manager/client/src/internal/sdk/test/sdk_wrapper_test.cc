@@ -1010,6 +1010,34 @@ TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
               wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, {[]() { return ER_SDK_TIMEOUT; }}, 100));
 }
 
+TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
+    using namespace std::chrono_literals;
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> peer_started, release;
+    auto peer_ready = peer_started.get_future().share();
+    auto released = release.get_future().share();
+    auto operation = std::async(std::launch::async, [&]() {
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT,
+                                              {[peer_ready]() -> ClientErrorCode {
+                                                   peer_ready.wait();
+                                                   throw std::runtime_error("injected transfer exception");
+                                               },
+                                               [&]() {
+                                                   peer_started.set_value();
+                                                   released.wait();
+                                                   return ER_OK;
+                                               }},
+                                              1'000);
+    });
+    EXPECT_EQ(std::future_status::ready, operation.wait_for(14s));
+    EXPECT_TRUE(wrapper.CompletionUnconfirmed());
+    release.set_value();
+    EXPECT_THROW((void)operation.get(), std::runtime_error);
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE,
+              wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 1000));
+}
+
 // 验证静态预算注入：wrapper 在 Init 阶段把自身 timeout_config 注入
 // SdkBackendConfig，后端（fake 观测面）读到的是同一份预算 —— 这是后端
 // "从自身任务起点起算 deadline 并自律"的数据来源。
