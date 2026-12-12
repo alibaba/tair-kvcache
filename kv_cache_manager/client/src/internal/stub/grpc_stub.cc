@@ -392,7 +392,8 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
                           int64_t write_timeout_seconds,
                           int32_t min_replica_count,
                           std::optional<StorageReplicaRequirement> storage_replica_requirement,
-                          const std::vector<std::string> &cache_key_metas) {
+                          const std::vector<std::string> &cache_key_metas,
+                          const std::string &refresh_existing_key_meta) {
     if (min_replica_count < 0 || (!cache_key_metas.empty() && !keys.empty() && cache_key_metas.size() != keys.size())) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -420,6 +421,9 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
         request.add_location_spec_group_names(name);
     }
     request.set_write_timeout_seconds(write_timeout_seconds);
+    if (!refresh_existing_key_meta.empty()) {
+        request.set_refresh_existing_key_meta(refresh_existing_key_meta);
+    }
     request.set_min_replica_count(min_replica_count);
     if (storage_replica_requirement) {
         auto *requirement = request.mutable_storage_replica_requirement();
@@ -476,31 +480,6 @@ ClientErrorCode GrpcStub::FinishWriteCache(const std::string &trace_id,
                    write_session_id.c_str(),
                    DebugStringUtil::ToString(success_block).c_str(),
                    DebugStringUtil::ToString(locations).c_str());
-    return ER_OK;
-}
-
-ClientErrorCode GrpcStub::UpdateCacheKeyMeta(const std::string &trace_id,
-                                             const std::string &instance_id,
-                                             const KeyVector &keys,
-                                             const std::string &cache_key_meta) {
-    if (cache_key_meta.size() > 256) {
-        return ER_INVALID_PARAMS;
-    }
-    auto stub = GET_AND_CHECK_STUB();
-    proto::meta::UpdateCacheKeyMetaRequest request;
-    SetCommonInfo(request, trace_id, instance_id);
-    for (const auto key : keys) {
-        request.add_block_keys(key);
-    }
-    request.set_cache_key_meta(cache_key_meta);
-    grpc::ClientContext context;
-    proto::meta::CommonResponse response;
-    const auto grpc_status = stub->UpdateCacheKeyMeta(&context, request, &response);
-    if (grpc_status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
-        return ER_SERVICE_UNSUPPORTED;
-    }
-    CHECK_GRPC_STATUS(grpc_status);
-    CHECK_COMMON_HEADER(response);
     return ER_OK;
 }
 

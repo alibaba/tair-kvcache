@@ -51,9 +51,6 @@ public:
     CachedJsonResponse FinishWriteCache(coro_http::coro_http_connection *http_conn,
                                         proto::meta::FinishWriteCacheRequest *request,
                                         proto::meta::CommonResponse *response);
-    CachedJsonResponse UpdateCacheKeyMeta(coro_http::coro_http_connection *http_conn,
-                                          proto::meta::UpdateCacheKeyMetaRequest *request,
-                                          proto::meta::CommonResponse *response);
     CachedJsonResponse RemoveCache(coro_http::coro_http_connection *http_conn,
                                    proto::meta::RemoveCacheRequest *request,
                                    proto::meta::CommonResponse *response);

@@ -1840,7 +1840,50 @@ TEST_F(CacheManagerTest, KeyMetaFollowsStoredBlocksThroughFilteredWritesAndQueri
     }
 }
 
-TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewritingPayload) {
+TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSkip) {
+    const std::string instance = "refresh_replica_threshold";
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
+                         ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_NE(nullptr, searcher);
+    auto [seed_ec, seed] = cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 1, std::nullopt, {"D"});
+    ASSERT_EQ(EC_OK, seed_ec);
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, seed.write_session_id(), BlockMaskOffset{1}));
+
+    auto [pending_ec, pending] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 2, std::nullopt, {"W"});
+    ASSERT_EQ(EC_OK, pending_ec);
+    auto [add_ec, add] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 3, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, add_ec);
+    ASSERT_EQ(BlockMask(BlockMaskOffset{0}), add.block_mask());
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(ctx, {42}, BlockMaskOffset{0}, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(3u, maps[0].size());
+    for (const auto &[id, loc] : maps[0]) {
+        EXPECT_EQ("P", loc->cache_key_meta());
+    }
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, pending.write_session_id(), BlockMaskOffset{1}));
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, add.write_session_id(), BlockMaskOffset{1}));
+
+    auto [skip_ec, skip] =
+        cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 3, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, skip_ec);
+    EXPECT_EQ(BlockMask(BlockMaskOffset{1}), skip.block_mask());
+    EXPECT_TRUE(skip.locations().cache_locations_view().empty());
+    maps.clear();
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(ctx, {42}, BlockMaskOffset{0}, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(3u, maps[0].size());
+    for (const auto &[id, loc] : maps[0]) {
+        EXPECT_EQ("P", loc->cache_key_meta());
+    }
+    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, skip.write_session_id(), BlockMaskOffset{0}));
+}
+
+TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnapshots) {
     auto *ctx = request_context_.get();
     for (const auto &instance : {"consume_meta", "other_meta"}) {
         ASSERT_EQ(EC_OK,
@@ -1858,7 +1901,11 @@ TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewriting
     };
     auto [old_ec, snapshot] = query("consume_meta");
     ASSERT_EQ(EC_OK, old_ec);
-    ASSERT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1, 99}, "P"));
+    auto [skip_ec, skip] =
+        cache_manager_->StartWriteCache(ctx, "consume_meta", {1}, {}, {}, 1000, 1, std::nullopt, {"P"}, "P");
+    ASSERT_EQ(EC_OK, skip_ec);
+    EXPECT_TRUE(skip.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "consume_meta", skip.write_session_id(), BlockMaskOffset{0}));
     auto [ec, current] = query("consume_meta");
     ASSERT_EQ(EC_OK, ec);
     EXPECT_EQ("D", snapshot.cache_locations_view()[0].cache_key_meta());
@@ -1866,8 +1913,6 @@ TEST_F(CacheManagerTest, UpdateCacheKeyMetaChangesSharedInstanceWithoutRewriting
     auto [other_ec, other] = query("other_meta");
     ASSERT_EQ(EC_OK, other_ec);
     EXPECT_EQ("D", other.cache_locations_view()[0].cache_key_meta());
-    EXPECT_EQ(EC_BADARGS, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {1}, std::string(257, 'x')));
-    EXPECT_EQ(EC_OK, cache_manager_->UpdateCacheKeyMeta(ctx, "consume_meta", {}, "P"));
 }
 
 // A token-only StartWriteCache (block_keys empty, keys derived from token_ids)

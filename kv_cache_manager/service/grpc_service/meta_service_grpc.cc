@@ -84,13 +84,6 @@ grpc::Status MetaServiceGRpc::FinishWriteCache(grpc::ServerContext *context,
     meta_service_impl_->FinishWriteCache(request_context, request, response);
     return grpc::Status::OK;
 }
-grpc::Status MetaServiceGRpc::UpdateCacheKeyMeta(grpc::ServerContext *context,
-                                                 const proto::meta::UpdateCacheKeyMetaRequest *request,
-                                                 proto::meta::CommonResponse *response) {
-    API_CONTEXT_GET_COLLECTOR_AND_INIT_GRPC(UpdateCacheKeyMeta, grpc::Status::OK);
-    meta_service_impl_->UpdateCacheKeyMeta(request_context, request, response);
-    return grpc::Status::OK;
-}
 grpc::Status MetaServiceGRpc::RemoveCache(grpc::ServerContext *context,
                                           const proto::meta::RemoveCacheRequest *request,
                                           proto::meta::CommonResponse *response) {

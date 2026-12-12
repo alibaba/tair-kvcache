@@ -353,12 +353,18 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Stable sort + unique keeps the first seen spec for each name in O(N log N).
     std::stable_sort(unique_specs.begin(),
                      unique_specs.end(),
-                     [](const std::pair<const LocationSpec *, const CacheLocation *> &lhs,
-                        const std::pair<const LocationSpec *, const CacheLocation *> &rhs) {
-                         return lhs.first->name() < rhs.first->name();
+                     [winner_location = winner.get()](const auto &lhs, const auto &rhs) {
+                         if (lhs.first->name() != rhs.first->name()) {
+                             return lhs.first->name() < rhs.first->name();
+                         }
+                         const bool lhs_is_winner = lhs.second == winner_location;
+                         const bool rhs_is_winner = rhs.second == winner_location;
+                         if (lhs_is_winner != rhs_is_winner) {
+                             return lhs_is_winner;
+                         }
+                         return lhs.second->id() < rhs.second->id();
                      });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
@@ -370,6 +376,7 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         unique_specs.end());
 
     std::optional<std::string_view> contributor_meta;
+    bool mixed = false;
     std::vector<LocationSpec> specs;
     specs.reserve(unique_specs.size());
     for (const std::pair<const LocationSpec *, const CacheLocation *> &entry : unique_specs) {
@@ -379,8 +386,7 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
             if (!contributor_meta) {
                 contributor_meta = meta;
             } else if (*contributor_meta != meta) {
-                // Different producers supplied different returned specs for this block.
-                contributor_meta = std::string_view("");
+                mixed = true;
             }
         }
         specs.push_back(spec);
@@ -389,7 +395,9 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     result->set_id(winner->id() + "_merged");
     result->set_status(CacheLocationStatus::CLS_SERVING);
     result->set_type(winner->type());
-    result->set_cache_key_meta(contributor_meta.value_or(""));
+    if (contributor_meta && !mixed) {
+        result->set_cache_key_meta(*contributor_meta);
+    }
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));
     return result;
