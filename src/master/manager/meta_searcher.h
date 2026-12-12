@@ -124,7 +124,7 @@ public:
     ~MetaSearcher();
 
     // Filters the request's snapshot. Stored locations and their legacy siblings remain intact.
-    static void KeepRankTailLocations(CacheLocationMap &locations, uint64_t write_id_bytes = 0);
+    static void KeepRankTailLocations(CacheLocationMap &locations);
     static std::string BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results);
 
     ErrorCode PrefixMatch(RequestContext *request_context,
@@ -397,6 +397,7 @@ public:
 
         // A confirmed corrupt read selects one exact stored spec under the metadata shard lock.
         std::string quarantine_uri;
+        std::string quarantine_checksum;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();

@@ -47,6 +47,9 @@ constexpr bool IsTairMempoolStorageType(const DataStorageType &type) noexcept {
 // Storage type names are persisted in KVCM metadata, while both TairMempool
 // media types use the same PACE data-plane URI scheme.
 inline constexpr char kTairMempoolUriScheme[] = "pace";
+inline constexpr char kRankTailFormat[] = "rank_tail_v2";
+// Two raw SHA-256 digests, shared by every slot of a protected part.
+inline constexpr uint64_t kRankTailIdentityBytes = 64;
 
 // help mapping sub storage type to base storage type
 // e.g., VCNS_HF3FS (sub) --> HF3FS (base)

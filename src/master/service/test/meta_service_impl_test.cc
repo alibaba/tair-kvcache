@@ -56,7 +56,10 @@ StartWriteCacheForMetrics(CacheManager *,
                           const std::vector<std::string> &,
                           int64_t,
                           int32_t,
-                          std::optional<CacheManager::StorageReplicaRequirement>) {
+                          std::optional<CacheManager::StorageReplicaRequirement>,
+                          const std::vector<std::string> &,
+                          const std::string &,
+                          bool) {
     return {RequestResult(context), StartWriteCacheInfo{}};
 }
 
@@ -312,6 +315,22 @@ TEST_F(MetaServiceImplTest, StartWriteCacheErrorMetrics) {
     request.set_instance_id("test-instance");
     request.add_block_keys(1);
     CheckErrorMetrics("StartWriteCache", request, &MetaServiceImpl::StartWriteCache);
+}
+
+TEST_F(MetaServiceImplTest, LegacyIdentityLengthsCannotDowngradeProtectedWrites) {
+    service_->EnableLeaderOnlyRequests();
+    proto::meta::StartWriteCacheRequest request;
+    request.set_instance_id("not-registered");
+    request.add_block_keys(1);
+    request.add_crc_id_lengths(64); // A v1 identity can have the same length as the new digest pair.
+    for (bool require_rank_tail : {false, true}) {
+        RequestContext context("legacy-identity");
+        request.set_require_rank_tail(require_rank_tail);
+        proto::meta::StartWriteCacheResponse response;
+        service_->StartWriteCache(&context, &request, &response);
+        EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.header().status().code());
+        EXPECT_TRUE(response.write_session_id().empty());
+    }
 }
 
 TEST_F(MetaServiceImplTest, InvalidStorageReplicaRequirementIsRejectedBeforeInstanceLookup) {

@@ -723,6 +723,11 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
     }
+    if (!request->crc_id_lengths().empty()) {
+        CHECK_REQUIRED_FIELDS_VALIDATION("StartWriteCache", "crc_id_lengths", true);
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
     // 调用Manager层开始写入缓存
     // 处理location_spec_group_names参数
     std::vector<std::string> location_spec_group_names;
@@ -763,7 +768,7 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
         refresh_target,
-        {request->crc_id_lengths().begin(), request->crc_id_lengths().end()});
+        request->require_rank_tail());
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();
@@ -859,7 +864,7 @@ void MetaServiceImpl::ReportCorruptPart(RequestContext *request_context, const p
     API_CALL_GUARD("ReportCorruptPart", true);
     const auto ec = request->observed_key_case() == proto::meta::ReportCorruptPartRequest::kBlockKey
         ? cache_manager_->ReportCorruptPart(request_context, request->instance_id(), request->block_key(),
-                                            request->spec_name(), request->uri())
+                                            request->part_digest(), request->uri())
         : EC_BADARGS;
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();

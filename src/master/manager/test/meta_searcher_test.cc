@@ -3502,7 +3502,7 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsContinuesMergeAfterPartialBl
 TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLocation) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     const std::string old_uri = "pace://pool/10?size=32";
-    const std::string tail_uri = "pace://pool/20?size=32&crc_format=rank_tail_v1&crc_slots=4&crc_id_bytes=16"
+    const std::string tail_uri = "pace://pool/20?size=32&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64"
                                  "&crc_generation=2&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
     const MetaSearcher::KeyVector keys{10001};
     auto store = [&](const std::string &id, const std::string &uri) {
@@ -3518,11 +3518,17 @@ TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLoc
     ASSERT_EQ(EC_OK, store("old", old_uri));
     auto original = maps();
     auto write_candidates = original;
-    MetaSearcher::KeepRankTailLocations(write_candidates, 16);
+    MetaSearcher::KeepRankTailLocations(write_candidates);
     EXPECT_TRUE(write_candidates.empty());
+    auto legacy = tail_uri;
+    legacy.replace(legacy.find("rank_tail_v2"), 12, "rank_tail_v1");
+    ASSERT_EQ(EC_OK, store("legacy", legacy));
+    auto malformed = tail_uri;
+    malformed.replace(malformed.find("crc_id_bytes=64"), 15, "crc_id_bytes=63");
+    ASSERT_EQ(EC_OK, store("malformed", malformed));
     ASSERT_EQ(EC_OK, store("new", tail_uri));
     write_candidates = maps();
-    MetaSearcher::KeepRankTailLocations(write_candidates, 16);
+    MetaSearcher::KeepRankTailLocations(write_candidates);
     ASSERT_EQ(1u, write_candidates.size());
     EXPECT_TRUE(write_candidates.count("new"));
     auto read_candidates = maps();
@@ -3546,9 +3552,11 @@ TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLoc
 
 TEST_F(MetaSearcherTest, QuarantineRequiresMatchingServingSpecAndPreservesSiblings) {
     const std::string id = "owner";
-    const std::string saved = "pace://pool/42?crc_format=rank_tail_v1&crc_generation=2&crc_incarnation=boot";
+    const std::string saved = "pace://pool/42?crc_format=rank_tail_v2&crc_generation=2&crc_incarnation=boot";
+    LocationSpec first("a", saved);
+    first.set_checksum(std::string(64, 'a'));
     const std::vector<MetaSearcher::MergeLocationSpecsTask> parts{{id, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
-        CLS_SERVING, {LocationSpec("a", saved), LocationSpec("b", saved + "2")}}};
+        CLS_SERVING, {first, LocationSpec("b", saved + "2")}}};
     std::vector<ErrorCode> ecs;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), {79}, {parts}, ecs));
     MetaSearcher::DeleteLocationSpecsTask task{id, {"a"}};
@@ -3562,6 +3570,11 @@ TEST_F(MetaSearcherTest, QuarantineRequiresMatchingServingSpecAndPreservesSiblin
         EXPECT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {79}, BlockMaskOffset{0}, maps));
         return maps.at(0).at(id)->location_specs();
     };
+    task.quarantine_checksum = first.checksum();
+    task.quarantine_checksum.back() = 'b'; // Same native key, different full part digest.
+    ASSERT_EQ(EC_OK, report(saved));
+    EXPECT_EQ(2u, visible().size());
+    task.quarantine_checksum = first.checksum();
     ASSERT_EQ(EC_OK, report(saved + "_stale"));
     EXPECT_EQ(2u, visible().size());
     ASSERT_EQ(EC_OK, report(saved));

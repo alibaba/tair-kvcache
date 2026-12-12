@@ -41,7 +41,7 @@ struct DataStorageCreateRequest {
         }
         const uint64_t slots = uint64_t{4} * crc_slot_count;
         const uint64_t limit = std::min<uint64_t>(SIZE_MAX, INT64_MAX);
-        if (!crc_slot_count || crc_id_bytes < 11 || !size_per_key || size_per_key % crc_slot_count != 0 ||
+        if (!crc_slot_count || crc_id_bytes != kRankTailIdentityBytes || !size_per_key || size_per_key % crc_slot_count != 0 ||
             slots > limit || size_per_key > limit - slots || crc_id_bytes > limit - slots - size_per_key) {
             return false;
         }

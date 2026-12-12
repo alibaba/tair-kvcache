@@ -491,8 +491,10 @@ message StartWriteCacheRequest {
         // Accept the original snake_case and camelCase HTTP request field names.
         bytes refresh_skipped_key_meta = 11;
     }
-    // One identity length per original block. Missing or zero uses the ordinary layout.
+    // Reject legacy variable-length requests explicitly to prevent an unprotected allocation.
     repeated uint64 crc_id_lengths = 12;
+    // Every selected spec uses its registered slot count and a fixed 64-byte identity.
+    bool require_rank_tail = 13;
 }
 
 message StartWriteCacheResponse {
@@ -544,8 +546,10 @@ message ReportCorruptPartRequest {
     string trace_id = 1;
     string instance_id = 2;
     oneof observed_key { int64 block_key = 3; }
-    string spec_name = 4;
+    reserved 4;
+    reserved "spec_name";
     string uri = 5; // Exact stored URI returned by lookup, including allocation generation and incarnation.
+    string part_digest = 6; // Full lowercase SHA-256 hex string from the requested part, matching the spec checksum.
 }
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况

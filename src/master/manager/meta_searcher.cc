@@ -2003,19 +2003,19 @@ MetaSearcher::~MetaSearcher() = default;
 
 namespace {
 
-bool FilterRankTailLocation(CacheLocationConstPtr &loc, uint64_t write_id_bytes) {
+bool FilterRankTailLocation(CacheLocationConstPtr &loc) {
     if (!loc || loc->type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
         return false;
     }
-    auto eligible = [write_id_bytes](const LocationSpec &spec) {
+    auto eligible = [](const LocationSpec &spec) {
         DataStorageUri uri(spec.uri());
         if (uri.GetProtocol() != kTairMempoolUriScheme || !uri.HasParamWithPrefix("crc_")) return false;
-        if (!write_id_bytes) return true; // Let the reader diagnose malformed marked records.
         uint64_t id_bytes = 0, slots = 0, generation = 0;
         uri.GetParamAs("crc_id_bytes", id_bytes);
         uri.GetParamAs("crc_slots", slots);
         uri.GetParamAs("crc_generation", generation);
-        return uri.GetParam("crc_format") == "rank_tail_v1" && id_bytes == write_id_bytes && slots && generation &&
+        return uri.GetParam("crc_format") == kRankTailFormat && id_bytes == kRankTailIdentityBytes &&
+               slots && generation &&
                !uri.GetParam("crc_incarnation").empty() && !uri.GetParam("crc_provider").empty();
     };
     const auto &specs = loc->location_specs();
@@ -2040,7 +2040,7 @@ void FilterRankTailLocations(CompactLocationsPerKey &locations) {
     for (size_t key = 0; key < locations.size(); ++key) {
         const size_t end = locations.offsets[key + 1];
         for (; src < end; ++src) {
-            if (FilterRankTailLocation(locations.values[src], 0)) {
+            if (FilterRankTailLocation(locations.values[src])) {
                 if (dst != src) {
                     locations.values[dst] = std::move(locations.values[src]);
                 }
@@ -2054,9 +2054,9 @@ void FilterRankTailLocations(CompactLocationsPerKey &locations) {
 
 } // namespace
 
-void MetaSearcher::KeepRankTailLocations(CacheLocationMap &locations, uint64_t write_id_bytes) {
+void MetaSearcher::KeepRankTailLocations(CacheLocationMap &locations) {
     for (auto it = locations.begin(); it != locations.end();) {
-        if (!FilterRankTailLocation(it->second, write_id_bytes)) {
+        if (!FilterRankTailLocation(it->second)) {
             it = locations.erase(it);
             continue;
         }
@@ -4013,7 +4013,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         deleted_specs.reserve(task.spec_names.size());
         for (const auto &spec : locs[0]->location_specs()) {
             if (delete_spec_names.count(spec.name()) == 0 ||
-                (!task.quarantine_uri.empty() && task.quarantine_uri != spec.uri())) {
+                (!task.quarantine_uri.empty() && (task.quarantine_uri != spec.uri() ||
+                                                  task.quarantine_checksum != spec.checksum()))) {
                 kept_specs.push_back(spec);
             } else {
                 deleted_specs.push_back(spec);

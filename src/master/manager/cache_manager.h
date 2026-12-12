@@ -210,7 +210,7 @@ public:
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
                     const std::string &refresh_existing_key_meta = {},
-                    const std::vector<uint64_t> &crc_id_lengths = {});
+                    bool require_rank_tail = false);
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -244,7 +244,7 @@ public:
                                FinishWriteCacheOptions options = FinishWriteCacheOptions{});
 
     ErrorCode ReportCorruptPart(RequestContext *context, const std::string &instance_id, int64_t key,
-                                const std::string &spec_name, const std::string &uri);
+                                const std::string &part_digest, const std::string &uri);
     ErrorCode RemoveCache(RequestContext *request_context,
                           const std::string &instance_id,
                           const KeyVector &keys,
@@ -348,7 +348,7 @@ private:
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
                                ExistingKeyMetaRefresh *refresh = nullptr,
-                               const std::vector<uint64_t> &crc_id_lengths = {});
+                               bool require_rank_tail = false);
     ErrorCode FilterWriteCacheWithMinReplica(RequestContext *request_context,
                                              const std::string &instance_id,
                                              MetaSearcher *meta_searcher,
@@ -362,7 +362,7 @@ private:
                                              std::optional<DataStorageType> target_storage_type = std::nullopt,
                                              const std::vector<DataStorageType> &excluded_storage_types = {},
                                              ExistingKeyMetaRefresh *refresh = nullptr,
-                                             const std::vector<uint64_t> &crc_id_lengths = {});
+                                             bool require_rank_tail = false);
     ErrorCode GenWriteLocation(RequestContext *request_context,
                                const std::string &instance_id,
                                const CacheManager::KeyVector &keys,
@@ -372,7 +372,7 @@ private:
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
                                const std::vector<std::string_view> &cache_key_metas = {},
-                               const std::vector<uint64_t> &crc_id_lengths = {});
+                               bool require_rank_tail = false);
     // 按 LocationSpec URI 汇总各 storage 的预估写入字节并记录到 per-storage 指标。
     // URI 约定：hostname = storage unique_name（DataStorageManager::Create 设置），
     // size 参数 = 该 spec 的字节数（各 backend Create 时写入）。解析失败的 spec 跳过。
@@ -389,7 +389,7 @@ private:
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
                                         const std::vector<std::string_view> &cache_key_metas = {},
-                                        const std::vector<uint64_t> &crc_id_lengths = {});
+                                        bool require_rank_tail = false);
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
                               const KeyVector &keys,
@@ -416,7 +416,7 @@ private:
                            std::vector<DataStorageUri> &allocated_uris,
                            std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
                            bool &is_create_success,
-                           const std::vector<uint64_t> &crc_id_lengths = {});
+                           bool require_rank_tail = false);
 
     ErrorCode TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id);
     std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>
