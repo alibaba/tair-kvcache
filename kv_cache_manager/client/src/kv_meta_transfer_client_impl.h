@@ -24,7 +24,7 @@ ClientErrorCode ValidateKvMetaMemoryRegistrations(const InitParams &init_params,
 class KvMetaTransferClientImpl final : public KvMetaTransferClient {
 public:
     KvMetaTransferClientImpl() = default;
-    ~KvMetaTransferClientImpl() override = default;
+    ~KvMetaTransferClientImpl() override;
 
     ClientErrorCode LoadObjects(const UriStrVec &uri_str_vec,
                                 const std::vector<std::uint64_t> &value_sizes,

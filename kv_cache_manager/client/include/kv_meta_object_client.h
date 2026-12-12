@@ -113,9 +113,10 @@ public:
 
     virtual ClientErrorCode Remove(const std::string &trace_id, const std::vector<std::string> &keys) = 0;
 
-    // Waits for operations already admitted by this client and releases its
-    // metadata/data-plane resources. Close is idempotent; subsequent valid
-    // operations return ER_CLIENT_NOT_EXISTS.
+    // Drains admitted operations. A transport past its completion deadline
+    // keeps the SDK and registrations alive during retirement. Retain buffers
+    // flagged as in flight and consult the registration release state before
+    // freeing registered memory. Close is idempotent.
     virtual void Close() noexcept = 0;
 
     // False proves that this call no longer uses the caller's buffers. It does

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <future>
 #include <map>
@@ -583,6 +584,75 @@ TEST(KvMetaTransferClientConcurrencyTest, SingleClientHasMultipleDifferentSizeRe
     }
     EXPECT_EQ((std::map<std::string, std::int64_t>{{"value", 1}}), recording->seen_sizes);
     EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.LoadObjects("closed", {"2"}, {2}, {RegionBuffer(region.get(), 2)}));
+}
+
+TEST(KvMetaTransferClientConcurrencyTest, CloseRetiresHungSdkWithoutReleasingItsRegistrations) {
+    using namespace std::chrono_literals;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::tmpfile(), &std::fclose);
+    ASSERT_NE(nullptr, file);
+    ASSERT_EQ(0, ftruncate(fileno(file.get()), 16));
+    void *mapping = mmap(nullptr, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file.get()), 0);
+    ASSERT_NE(MAP_FAILED, mapping);
+    const auto unmap = [](char *base) { munmap(base, 16); };
+    std::unique_ptr<char, decltype(unmap)> region(static_cast<char *>(mapping), unmap);
+    struct RestoreRegistrationGate {
+        const bool previous = GpuMemoryReleaseState::RegistrationBlocked().load();
+        ~RestoreRegistrationGate() { GpuMemoryReleaseState::RegistrationBlocked().store(previous); }
+    } restore_registration_gate;
+    KvMetaMemoryRegistrations registrations;
+    registrations.host = {region.get(), 16, fileno(file.get())};
+    RecordingSdkFactory factory;
+    RecordingSdk *recording = nullptr;
+    auto transfer = MakeTransferClient(factory, recording, 32, 2000, 2, &registrations);
+    const int sdk_fd = transfer->sdk_wrapper_->owned_shm_fds_.front();
+    std::weak_ptr<RecordingSdk> sdk = factory.sdk;
+    std::promise<void> read_started, write_started, release;
+    auto read_entered = read_started.get_future();
+    auto write_entered = write_started.get_future();
+    auto released = release.get_future().share();
+    recording->before_io = [&, released](const auto &uris) {
+        (uris.front().GetParam("size") == "5" ? read_started : write_started).set_value();
+        released.wait();
+    };
+    recording->read_data = [](const auto &, const auto &buffers) {
+        std::memset(buffers.front().iovs.front().base, 'r', 5);
+    };
+    factory.sdk.reset();
+    KvMetaObjectClientImpl client(std::make_unique<ConcurrentMetadata>(), std::move(transfer), 32, 30);
+    auto read = std::async(std::launch::async, [&] {
+        return client.LoadObjectsWithTransferState("read", {"5"}, {5}, {RegionBuffer(region.get(), 5)});
+    });
+    auto write = std::async(std::launch::async, [&] {
+        return client.SaveObjectsWithTransferState("write", {"7"}, {7}, {RegionBuffer(region.get() + 5, 7)});
+    });
+    EXPECT_EQ(std::future_status::ready, read_entered.wait_for(2s));
+    EXPECT_EQ(std::future_status::ready, write_entered.wait_for(2s));
+    auto closing = std::async(std::launch::async, [&] { client.Close(); });
+    auto concurrent_close = std::async(std::launch::async, [&] { client.Close(); });
+    const bool closed_while_blocked = closing.wait_for(15s) == std::future_status::ready;
+    EXPECT_TRUE(closed_while_blocked);
+    if (closed_while_blocked) {
+        EXPECT_EQ(std::future_status::ready, concurrent_close.wait_for(1s));
+        EXPECT_NE(-1, fcntl(sdk_fd, F_GETFD));
+        EXPECT_FALSE(sdk.expired());
+        EXPECT_FALSE(registrations.gpu_release_state->release_safe.load());
+        EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.LoadObjects("closed", {"5"}, {5}, {RegionBuffer(region.get(), 5)}));
+    }
+    release.set_value();
+    closing.get();
+    concurrent_close.get();
+    for (auto *operation : {&read, &write}) {
+        const auto result = operation->get();
+        EXPECT_EQ(ER_SDK_TIMEOUT, result.ec);
+        EXPECT_TRUE(result.data_transfer_may_be_inflight);
+    }
+    const auto cleanup_deadline = std::chrono::steady_clock::now() + 2s;
+    while ((!sdk.expired() || fcntl(sdk_fd, F_GETFD) != -1) && std::chrono::steady_clock::now() < cleanup_deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_TRUE(sdk.expired());
+    EXPECT_EQ(-1, fcntl(sdk_fd, F_GETFD));
+    EXPECT_EQ('r', region.get()[0]);
 }
 
 TEST(KvMetaTransferClientConcurrencyTest, SameKeyWritesAreArbitratedBeforeASecondDataTransfer) {

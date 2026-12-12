@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <sys/stat.h>
+#include <thread>
 #include <utility>
 
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
@@ -22,6 +23,21 @@ bool AddressRangeIsRepresentable(const void *base, std::size_t size) {
 }
 
 } // namespace
+
+KvMetaTransferClientImpl::~KvMetaTransferClientImpl() {
+    if (!sdk_wrapper_ || !sdk_wrapper_->CompletionUnconfirmed()) {
+        return;
+    }
+    // The executor, SDK handles and duplicated fds must outlive stuck I/O.
+    // Join off the closing thread. If a worker never returns, the SDK stays
+    // quarantined for the rest of the process.
+    auto *retired = sdk_wrapper_.release();
+    try {
+        std::thread([retired]() { delete retired; }).detach();
+    } catch (...) {
+        KVCM_LOG_ERROR("Cannot start KVMeta SDK retirement thread; retaining SDK until process exit");
+    }
+}
 
 ClientErrorCode ValidateKvMetaMemoryRegistrations(const InitParams &init_params,
                                                   const KvMetaMemoryRegistrations *memory_registrations) {
@@ -158,8 +174,6 @@ ClientErrorCode KvMetaTransferClientImpl::LoadObjects(const UriStrVec &uri_str_v
     if (!sdk_wrapper_ || !sdk_wrapper_->WaitsForCompletion()) {
         return ER_INVALID_SDKWRAPPER_CONFIG;
     }
-    // Init selects completion-wait mode. The wrapper remains immutable and
-    // drains this operation's host tasks on exceptions without closing peers.
     return sdk_wrapper_->Get(locations, object_buffers);
 }
 

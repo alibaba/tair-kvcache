@@ -225,6 +225,8 @@ def _safe_code_label(code: Any) -> str:
 
 
 class KvMetaObjectClientError(RuntimeError):
+    """If a transfer may still be in flight, retain its buffers without reusing them."""
+
     def __init__(
         self,
         operation: str,
@@ -863,9 +865,9 @@ class KvMetaObjectClient:
     def close(self) -> None:
         """Close once; native Close drains admitted operations.
 
-        GPU deregistration failure raises: retain any external allocation pool
-        until process exit. Native ownership retains the registered tensors;
-        subsequent GPU registrations require a process restart.
+        Unconfirmed transfer or deregistration raises. Retain any external
+        allocation pool until process exit. Native ownership retains the
+        registered buffers. Subsequent GPU registrations require a restart.
         """
 
         with self._close_condition:
