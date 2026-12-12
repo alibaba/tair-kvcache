@@ -205,7 +205,7 @@ public:
         Put(writer, "spec_size", spec_size());
         Put(writer, "create_time", create_time_);
         Put(writer, "location_specs", location_specs_);
-        const auto &user_data = object_user_data();
+        const auto user_data = object_user_data();
         if (user_data && user_data->userdata1) {
             Put(writer, "userdata1", *user_data->userdata1);
         }
@@ -277,10 +277,16 @@ public:
     }
 
     void set_object_user_data(std::shared_ptr<const KvMetaObjectUserData> value) {
-        object_user_data_ = std::move(value);
+        if (!value) {
+            object_user_data_.value.reset();
+        } else if (object_user_data_.value) {
+            *object_user_data_.value = std::move(value);
+        } else {
+            object_user_data_.value = std::make_unique<ObjectUserData::Payload>(std::move(value));
+        }
     }
-    [[nodiscard]] const std::shared_ptr<const KvMetaObjectUserData> &object_user_data() const noexcept {
-        return object_user_data_;
+    [[nodiscard]] std::shared_ptr<const KvMetaObjectUserData> object_user_data() const noexcept {
+        return object_user_data_.value ? *object_user_data_.value : nullptr;
     }
     [[nodiscard]] const std::vector<LocationSpec> &location_specs() const { return location_specs_; }
     [[nodiscard]] std::vector<LocationSpec> &mutable_location_specs() {
@@ -315,8 +321,9 @@ public:
                 usage += spec.checksum().size() + 1;
             }
         }
-        if (const auto &user_data = object_user_data()) {
-            usage += sizeof(KvMetaObjectUserData) + 2 * sizeof(void *);
+        if (object_user_data_.value) {
+            const auto &user_data = *object_user_data_.value;
+            usage += sizeof(ObjectUserData::Payload) + sizeof(KvMetaObjectUserData) + 2 * sizeof(void *);
             if (user_data->userdata2) {
                 usage += EstimateStringPayloadCharge(*user_data->userdata2);
             }
@@ -325,6 +332,22 @@ public:
     }
 
 private:
+    // Ordinary cache locations have no userdata. Allocate a holder only when
+    // present, and keep its immutable payload shared across location copies.
+    struct ObjectUserData {
+        using Payload = std::shared_ptr<const KvMetaObjectUserData>;
+        std::unique_ptr<Payload> value;
+
+        ObjectUserData() = default;
+        ObjectUserData(const ObjectUserData &other) { *this = other; }
+        ObjectUserData &operator=(const ObjectUserData &other) {
+            value = other.value ? std::make_unique<Payload>(*other.value) : nullptr;
+            return *this;
+        }
+        ObjectUserData(ObjectUserData &&) noexcept = default;
+        ObjectUserData &operator=(ObjectUserData &&) noexcept = default;
+    };
+
     static size_t EstimateStringPayloadCharge(const std::string &value) noexcept {
         static const size_t inline_capacity = std::string().capacity();
         // Preserve the existing small-string charge; count allocated capacity for heap-backed strings.
@@ -394,7 +417,7 @@ private:
     void ClearValidatedTotalSize() { packed_sizes_ |= kValidatedTotalSizeMask; }
 
     InternedLocationId id_;
-    std::shared_ptr<const KvMetaObjectUserData> object_user_data_;
+    ObjectUserData object_user_data_;
     int64_t create_time_ = 0;
     std::vector<LocationSpec> location_specs_;
     // Pure-local ReportEvent has already validated every URI and summed its

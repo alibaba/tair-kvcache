@@ -72,7 +72,7 @@ TEST_F(CacheLocationTest, UserDataRoundTripsAndOldRecordsClearPresence) {
     EXPECT_FALSE(parsed.object_user_data());
 }
 
-TEST_F(CacheLocationTest, KeyMetaAndObjectUserDataSurviveIndependentUpdates) {
+TEST_F(CacheLocationTest, ObjectUserDataSurvivesIndependentLocationCopies) {
     CacheLocation original;
     auto data = std::make_shared<KvMetaObjectUserData>();
     data->userdata1 = 17;
@@ -84,9 +84,17 @@ TEST_F(CacheLocationTest, KeyMetaAndObjectUserDataSurviveIndependentUpdates) {
     EXPECT_EQ(17, decoded.object_user_data()->userdata1);
 
     CacheLocation copy = decoded;
-    EXPECT_EQ(data->userdata1, copy.object_user_data()->userdata1);
+    CacheLocation assigned;
+    assigned = decoded;
+    const auto parsed_data = decoded.object_user_data();
     decoded.set_object_user_data(nullptr);
     EXPECT_FALSE(decoded.object_user_data());
+    EXPECT_EQ(parsed_data, copy.object_user_data());
+    EXPECT_EQ(parsed_data, assigned.object_user_data());
+
+    assigned.set_object_user_data(data);
+    EXPECT_EQ(data, assigned.object_user_data());
+    EXPECT_EQ(parsed_data, copy.object_user_data());
 }
 
 TEST_F(CacheLocationTest, OpaqueChecksumIsPreserved) {
