@@ -1038,6 +1038,37 @@ TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
               wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 1000));
 }
 
+TEST_F(SdkWrapperTest, SaturatedKvMetaQueueCannotBlockSubmissionPastCompletionDeadline) {
+    using namespace std::chrono_literals;
+    client_config_->sdk_wrapper_config()->set_thread_num(1);
+    client_config_->sdk_wrapper_config()->set_queue_size(1);
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> worker_started, release;
+    auto started = worker_started.get_future();
+    auto released = release.get_future().share();
+    std::atomic<int> io_calls{0};
+    auto worker = wrapper.wait_task_thread_pool_->async([&] {
+        worker_started.set_value();
+        released.wait();
+    });
+    EXPECT_EQ(std::future_status::ready, started.wait_for(2s));
+    auto operation = std::async(std::launch::async, [&]() {
+        std::vector<std::function<ClientErrorCode()>> tasks(8, [&]() {
+            ++io_calls;
+            return ER_OK;
+        });
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, std::move(tasks), 1'000);
+    });
+    EXPECT_EQ(std::future_status::ready, operation.wait_for(14s));
+    EXPECT_TRUE(wrapper.CompletionUnconfirmed());
+    release.set_value();
+    worker.get();
+    EXPECT_EQ(ER_SDK_TIMEOUT, operation.get());
+    wrapper.wait_task_thread_pool_->waitFinish();
+    EXPECT_EQ(0, io_calls.load());
+}
+
 // 验证静态预算注入：wrapper 在 Init 阶段把自身 timeout_config 注入
 // SdkBackendConfig，后端（fake 观测面）读到的是同一份预算 —— 这是后端
 // "从自身任务起点起算 deadline 并自律"的数据来源。
