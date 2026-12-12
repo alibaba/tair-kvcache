@@ -550,6 +550,11 @@ message ReportCorruptPartRequest {
     reserved "spec_name";
     string uri = 5; // Exact stored URI returned by lookup, including allocation generation and incarnation.
     string part_digest = 6; // Full lowercase SHA-256 hex string from the requested part, matching the spec checksum.
+    // A report is evidence for quarantine only. The storage owner must
+    // independently confirm identity and corruption before reclamation.
+    string reason = 7;
+    uint64 range_offset = 8;
+    uint64 range_length = 9;
 }
 
 // 删除指定 blockKeys，用于修复线上用户反馈case说某些提示词会胡言乱语的情况

@@ -216,6 +216,11 @@ public:
     bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
+    // Inspect the recovery source even when memory is the current write primary.
+    std::vector<ErrorCode> GetPersistentLocations(RequestContext *context, const KeyVector &keys,
+                                                  CacheLocationMapVector &locations) noexcept {
+        return persistent_backend_->GetLocationMapsForMaintenance(context, keys, locations);
+    }
 
     // A persistent-only backend has no synchronous hot view that can expose an
     // accepted maintenance delete to the next same-key RMW. Conservatively

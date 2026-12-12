@@ -398,6 +398,7 @@ public:
         // A confirmed corrupt read selects one exact stored spec under the metadata shard lock.
         std::string quarantine_uri;
         std::string quarantine_checksum;
+        std::string QuarantineProperty() const;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -411,6 +412,8 @@ public:
                                                                                    : nullptr;
         }
     };
+    ErrorCode CheckQuarantinedSpec(RequestContext *context, int64_t key, const DeleteLocationSpecsTask &task,
+                                    bool retired);
     // Missing block/location targets are idempotent EC_OK. Keys and location
     // ids within a key must be unique, and every task must name at least one
     // non-empty spec. When requested, out_missing_targets mirrors

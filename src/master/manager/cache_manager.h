@@ -38,6 +38,7 @@ class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
 class ReclaimerTaskSupervisor;
+class CorruptPartReclaimer;
 class StartupConfigLoader;
 class EventManager;
 class CacheManagerMetricsRecorder;
@@ -244,7 +245,8 @@ public:
                                FinishWriteCacheOptions options = FinishWriteCacheOptions{});
 
     ErrorCode ReportCorruptPart(RequestContext *context, const std::string &instance_id, int64_t key,
-                                const std::string &part_digest, const std::string &uri);
+                                const std::string &part_digest, const std::string &uri,
+                                const std::string &reason = {}, uint64_t range_offset = 0, uint64_t range_length = 0);
     ErrorCode RemoveCache(RequestContext *request_context,
                           const std::string &instance_id,
                           const KeyVector &keys,
@@ -514,6 +516,8 @@ private:
     std::shared_ptr<MigrationManager> migration_manager_;
     // 无需清理 - SchedulePlanExecutor遗留的Plan会继续跑完
     std::unique_ptr<ReclaimerTaskSupervisor> reclaimer_task_supervisor_;
+    // Stop on leadership loss. Pending work is recovered from the registry.
+    std::unique_ptr<CorruptPartReclaimer> corrupt_part_reclaimer_;
     // 无需清理 - 不包含运行时状态
     std::shared_ptr<EventManager> event_manager_;
     bool EnqueueOptimizerEvent(const std::string &trace_id,

@@ -1,5 +1,6 @@
 #include <google/protobuf/arena.h>
 #include <memory>
+#include <string_view>
 
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
@@ -384,6 +385,38 @@ TEST_F(MetaServiceImplTest, InvalidExcludedStorageTypesFailBeforeInstanceLookup)
         proto::meta::StartWriteCacheResponse response;
         service_->StartWriteCache(&context, &request, &response);
         EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.header().status().code());
+    }
+}
+
+TEST_F(MetaServiceImplTest, CorruptionReportAcknowledgesAdmissionAndSignalsRetry) {
+    Stub stub;
+    StubCacheRead(stub, &CacheManager::ReportCorruptPart,
+                  [](CacheManager *, RequestContext *context, const std::string &, int64_t, const std::string &,
+                     const std::string &, const std::string &reason, uint64_t offset, uint64_t length) {
+                      EXPECT_EQ("crc_mismatch", reason);
+                      EXPECT_EQ(16u, offset);
+                      EXPECT_EQ(32u, length);
+                      return RequestResult(context);
+                  });
+    service_->EnableLeaderOnlyRequests();
+    proto::meta::ReportCorruptPartRequest request;
+    request.set_block_key(0);
+    request.set_reason("crc_mismatch");
+    request.set_range_offset(16);
+    request.set_range_length(32);
+    for (const auto *trace : {"success", "failure", "invalid"}) {
+        if (std::string_view(trace) == "invalid") {
+            request.clear_block_key();
+        }
+        RequestContext context(trace);
+        proto::meta::CommonResponse response;
+        service_->ReportCorruptPart(&context, &request, &response);
+        const auto status = response.header().status().code();
+        if (context.trace_id() == "invalid") {
+            EXPECT_EQ(proto::meta::INVALID_ARGUMENT, status);
+        } else {
+            EXPECT_EQ(context.trace_id() == "success" ? proto::meta::OK : proto::meta::SERVICE_BUSY, status);
+        }
     }
 }
 

@@ -130,6 +130,11 @@ public:
     // Default to deletion: a missing URI does not always imply reclaimed data.
     // This policy does not affect metadata-only cleanup.
     virtual bool ShouldSkipConfirmedMissingBackendDelete() const { return false; }
+    // Only retire the exact allocation if the owner confirms both the full
+    // identity and local corruption. Never fall back to ordinary Delete.
+    virtual ErrorCode RetireCorruptPart(const DataStorageUri &, const std::string &, const std::string &) {
+        return EC_MISMATCH;
+    }
     virtual bool Available() = 0;
     virtual double GetStorageUsageRatio(const std::string &trace_id) const = 0;
     // Static backend capability, independent of startup, health, or refresh results.

@@ -27,6 +27,7 @@ static constexpr const char *kRegistryGroupKey = "instance_group";
 static constexpr const char *kRegistryInstanceKey = "instance";
 static constexpr const char *kRegistryRetiredSuffix = ":retired";
 static constexpr const char *kRegistryAccountKey = "account";
+static constexpr const char *kCorruptPartTasks = "__corrupt_part_retirement_v1";
 
 #define PREFIX_LOG_I(LEVEL, format, args...)                                                                           \
     do {                                                                                                               \
@@ -154,6 +155,23 @@ bool RegistryManager::ValidateAutomaticQuota(const InstanceGroup &group, std::st
         }
     }
     return true;
+}
+
+ErrorCode RegistryManager::LoadCorruptPartTasks(std::map<std::string, std::string> &tasks) {
+    tasks.clear();
+    if (!storage_) {
+        return EC_ERROR;
+    }
+    const auto ec = storage_->Load(kCorruptPartTasks, tasks);
+    return ec == EC_NOENT ? EC_OK : ec;
+}
+
+ErrorCode RegistryManager::SaveCorruptPartTask(const std::string &id, const std::string &phase) {
+    return storage_ ? storage_->UpsertField(kCorruptPartTasks, id, phase) : EC_ERROR;
+}
+
+ErrorCode RegistryManager::RemoveCorruptPartTask(const std::string &id) {
+    return storage_ ? storage_->DeleteField(kCorruptPartTasks, id) : EC_ERROR;
 }
 
 bool RegistryManager::Init() {

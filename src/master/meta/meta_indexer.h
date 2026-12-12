@@ -251,6 +251,9 @@ public:
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;
+    // EC_NOENT denotes an absent or superseded marker. Never delete a replacement location.
+    ErrorCode CheckQuarantinedSpec(RequestContext *context, int64_t key, const std::string &location,
+                                    const std::string &property, const LocationSpec &expected, bool retired);
     bool SyncAll() noexcept;
 
     // Returns async write path stats from async backend.

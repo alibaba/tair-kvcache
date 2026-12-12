@@ -411,6 +411,45 @@ TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
     EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH, EC_MISMATCH, EC_MISMATCH}), long_result.error_codes);
 }
 
+TEST_F(MetaIndexerTest, CorruptRetirementRequiresDetachedPersistentReplicaAfterSync) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count": 100, "mutex_shard_num": 8,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })"));
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<PagedTrimBackend>();
+    auto *backup = persistent.get();
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, persistent->Init("test", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, cache->Init("test", config));
+    ASSERT_EQ(EC_OK, cache->Open());
+    const KeyVector keys{11};
+    const auto old = MakeLocation("current", "old");
+    const auto expected = old->location_specs().front();
+    const auto marker = PROPERTY_CRC_QUARANTINE_PREFIX + "7#currentdefault";
+    const PropertyMapVector properties{{{marker, expected.ToJsonString()}}};
+    const CacheLocationMapVector replaced{{{"current", MakeLocation("current", "replacement")}}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, cache->Put(nullptr, keys, replaced, properties));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              persistent->Put(nullptr, keys, {{{"current", old}}}, PropertyMapVector(1)));
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(cache);
+    manager.memory_primary_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    auto check = [&] {
+        return meta_indexer_->CheckQuarantinedSpec(request_context_.get(), 11, "current", marker, expected, false);
+    };
+    EXPECT_EQ(EC_ERROR, check());
+    EXPECT_EQ(keys, backup->synced_keys);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backup->Put(nullptr, keys, replaced, properties));
+    backup->sync_result = false;
+    EXPECT_EQ(EC_ERROR, check());
+    backup->sync_result = true;
+    EXPECT_EQ(EC_OK, check());
+}
+
 TEST_F(MetaIndexerTest, TestTrimResiduesContinuesAfterEmptyPersistentPage) {
     const std::string config = R"({
         "max_key_count" : 100, "mutex_shard_num" : 8,

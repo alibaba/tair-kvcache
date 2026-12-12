@@ -39,6 +39,7 @@
 #include "src/master/event/spec_events/optimizer_event.h"
 #include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
+#include "src/master/manager/corrupt_part_reclaimer.h"
 #include "src/master/manager/data_storage_selector.h"
 #include "src/master/manager/event_report_cleanup_util.h"
 #include "src/master/manager/hash_util.h"
@@ -673,7 +674,9 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
     , registry_manager_(std::move(registry_manager))
     , metrics_lifecycle_(metrics_lifecycle ? std::move(metrics_lifecycle) : std::make_shared<MetricsLifecycle>())
     , metrics_recorder_(std::make_shared<CacheManagerMetricsRecorder>(
-          meta_indexer_manager_, write_location_manager_, registry_manager_, metrics_lifecycle_)) {}
+          meta_indexer_manager_, write_location_manager_, registry_manager_, metrics_lifecycle_)) {
+    corrupt_part_reclaimer_ = std::make_unique<CorruptPartReclaimer>(registry_manager_, meta_searcher_manager_, metrics_lifecycle_);
+}
 
 CacheManager::~CacheManager() {
     if (schedule_plan_executor_) {
@@ -690,6 +693,7 @@ CacheManager::~CacheManager() {
         cache_garbage_collector_.reset();
     }
     StopRecoverRetryLoop();
+    corrupt_part_reclaimer_->Stop();
     DeactivateEventCleanupCallbacks();
     if (write_location_manager_) {
         write_location_manager_->Stop();
@@ -2359,8 +2363,17 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
 }
 
 ErrorCode CacheManager::ReportCorruptPart(RequestContext *context, const std::string &instance_id, int64_t key,
-                                          const std::string &part_digest, const std::string &raw_uri) {
+                                          const std::string &part_digest, const std::string &raw_uri,
+                                          const std::string &reason, uint64_t range_offset, uint64_t range_length) {
+    if (!reason.empty() && reason != "crc_mismatch" && reason != "wrong_identity" && reason != "invalid_record") {
+        return EC_BADARGS;
+    }
     const DataStorageUri uri(raw_uri);
+    uint64_t payload = 0;
+    uri.GetParamAs("size", payload);
+    if (!reason.empty() && (!range_length || range_offset >= payload || range_length > payload - range_offset)) {
+        return EC_BADARGS;
+    }
     uint64_t generation = 0;
     uri.GetParamAs("crc_generation", generation);
     uint64_t id_bytes = 0;
@@ -2385,6 +2398,15 @@ ErrorCode CacheManager::ReportCorruptPart(RequestContext *context, const std::st
             return spec.checksum() == part_digest && spec.uri() == raw_uri;
         });
         if (match == specs.end()) continue;
+        if (reason == "crc_mismatch") {
+            const auto submit = corrupt_part_reclaimer_->Submit(context, searcher, instance_id, key, id, match->name(),
+                                                                part_digest, raw_uri);
+            if (submit != EC_OK) {
+                return submit;
+            }
+            continue;
+        }
+        // Legacy clients and identity/format failures cannot establish ownership.
         MetaSearcher::DeleteLocationSpecsTask task{id, {match->name()}};
         task.quarantine_uri = raw_uri;
         task.quarantine_checksum = part_digest;
@@ -5938,6 +5960,10 @@ ErrorCode CacheManager::DoRecoverOnce() {
         ++error_count;
     }
 
+    if (corrupt_part_reclaimer_->Recover() != EC_OK) {
+        KVCM_LOG_WARN("Failed to load pending corrupt part retirements");
+        ++error_count;
+    }
     KVCM_LOG_INFO("CacheManager do recover once done, error_count[%zu]", error_count.load());
     return error_count.load() > 0 ? EC_ERROR : EC_OK;
 }
@@ -6015,6 +6041,7 @@ ErrorCode CacheManager::DoCleanup() {
         cache_garbage_collector_->Stop();
     }
     StopRecoverRetryLoop();
+    corrupt_part_reclaimer_->Stop();
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ClearEventCleanupCallbacks();

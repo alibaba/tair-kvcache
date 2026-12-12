@@ -83,6 +83,11 @@ public:
     // Keep a durable deletion intent until cache and persistent metadata have been reclaimed.
     ErrorCode BeginRemoveInstance(RequestContext *request_context, const std::string &instance_id);
     ErrorCode CompleteRemoveInstance(const std::string &instance_id);
+    // A block can be evicted before the storage owner acknowledges retirement.
+    ErrorCode LoadCorruptPartTasks(std::map<std::string, std::string> &tasks);
+    ErrorCode SaveCorruptPartTask(const std::string &id, const std::string &phase);
+    ErrorCode RemoveCorruptPartTask(const std::string &id);
+
     bool IsInstanceRemovalRetired(const std::string &instance_id) const;
     std::shared_ptr<const InstanceInfo> GetRemovingInstanceInfo(const std::string &instance_id) const;
     std::vector<std::shared_ptr<const InstanceInfo>> ListRemovingInstanceInfos() const;

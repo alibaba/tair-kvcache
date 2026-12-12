@@ -1406,7 +1406,10 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 CacheLocationMap upsert_loc_map;
                 int64_t added_locations = 0;
                 LocationIdVector deleting_ids;
-                bool requires_secondary_admission = false;
+                bool requires_secondary_admission =
+                    std::any_of(upsert_property_map.begin(), upsert_property_map.end(), [](const auto &entry) {
+                        return entry.first.rfind(PROPERTY_CRC_QUARANTINE_PREFIX, 0) == 0;
+                    });
                 for (size_t loc_index = 0; loc_index < loc_ids.size(); ++loc_index) {
                     if (modifier_ecs[loc_index] != EC_OK) {
                         location_result.per_location_error_codes[global_idx][loc_index] = modifier_ecs[loc_index];
@@ -2915,6 +2918,103 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,
                                        const LocationIdsPerKey &location_ids) noexcept {
     return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
+}
+
+ErrorCode MetaIndexer::CheckQuarantinedSpec(RequestContext *context, int64_t key, const std::string &location,
+                                            const std::string &property, const LocationSpec &expected, bool retired) {
+    const KeyVector keys{key};
+    const auto batches = MakeBatches(keys);
+    ScopedBatchLock lock(*this, batches.front().shard_indices, nullptr, nullptr);
+    if (!backend_manager_->Sync(keys)) {
+        return EC_ERROR;
+    }
+    CacheLocationMapVector maps;
+    PropertyMapVector properties;
+    const auto codes = backend_manager_->Get(context, keys, maps, properties);
+    if (codes.size() == 1 && codes.front() == EC_NOENT) {
+        return EC_NOENT;
+    }
+    if (codes.size() != 1 || codes.front() != EC_OK || maps.size() != 1 || properties.size() != 1) {
+        return EC_ERROR;
+    }
+
+    const auto &attributes = properties.front();
+    const auto marker = attributes.find(property);
+    LocationSpec removed;
+    if (marker == attributes.end() || marker->second == "retired" || !removed.FromJsonString(marker->second) ||
+        removed.name() != expected.name() || removed.uri() != expected.uri() ||
+        removed.checksum() != expected.checksum()) {
+        return EC_NOENT;
+    }
+    const auto referenced = [&](const CacheLocationMap &locations) {
+        for (const auto &[id, replica] : locations) {
+            if (!replica) {
+                return true;
+            }
+            for (const auto &spec : replica->location_specs()) {
+                if (spec.uri() == expected.uri()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (referenced(maps.front())) {
+        return EC_NOENT;
+    }
+    if (!retired) {
+        // The memory primary may already be detached while its async backup
+        // still serves this allocation. Sync alone cannot detect a rejected write.
+        if (backend_manager_->HasCacheBackend()) {
+            CacheLocationMapVector backup;
+            const auto persisted = backend_manager_->GetPersistentLocations(context, keys, backup);
+            if (persisted.size() != 1 || (persisted[0] != EC_NOENT &&
+                (persisted[0] != EC_OK || backup.size() != 1 || referenced(backup.front())))) {
+                return EC_ERROR;
+            }
+        }
+        return EC_OK;
+    }
+
+    // Only remove the whole key when the exact empty tombstone is all that
+    // remains. A concurrent publication or another disputed owner must survive.
+    const auto it = maps.front().find(location);
+    const bool empty = it != maps.front().end() && it->second->status() == CLS_NOT_FOUND &&
+                       it->second->location_specs().empty();
+    const bool disputed = std::any_of(attributes.begin(), attributes.end(), [&](const auto &entry) {
+        return entry.first != property && entry.first.rfind(PROPERTY_CRC_QUARANTINE_PREFIX, 0) == 0 &&
+               entry.second != "retired";
+    });
+    if (empty && maps.front().size() == 1 && !disputed) {
+        const auto deleted = backend_manager_->Delete(context, keys);
+        if (deleted.size() != 1 || (deleted[0] != EC_OK && deleted[0] != EC_NOENT)) {
+            return EC_ERROR;
+        }
+        if (deleted[0] == EC_OK) {
+            AdjustLocationCountMeta(-1);
+            AdjustKeyCountMeta(-1);
+        }
+    } else {
+        if (empty && maps.front().size() > 1) {
+            int32_t reclaimed = 0;
+            const auto deleted = backend_manager_->Delete(context, keys, {{location}}, reclaimed);
+            if (deleted.size() != 1 || deleted[0] != EC_OK) {
+                return EC_ERROR;
+            }
+            AdjustLocationCountMeta(-1);
+        }
+        // Do not replace the key to clear a single field. Preserve siblings
+        // and unrelated properties, compacting only the matched evidence.
+        BatchMetaData batch;
+        batch.batch_keys = keys;
+        batch.batch_locations.resize(1);
+        batch.batch_properties = {{{property, "retired"}}};
+        const auto updated = backend_manager_->Upsert(context, batch);
+        if (updated.size() != 1 || updated[0] != EC_OK) {
+            return EC_ERROR;
+        }
+    }
+    return backend_manager_->Sync(keys) ? EC_OK : EC_ERROR;
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }

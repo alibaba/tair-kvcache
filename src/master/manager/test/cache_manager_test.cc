@@ -36,6 +36,7 @@
 #include "src/master/manager/cache_location_view.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/cache_reclaimer.h"
+#include "src/master/manager/corrupt_part_reclaimer.h"
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/migration_manager.h"
@@ -14506,6 +14507,10 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredMarkChecksSpecGroupOnTarget) 
 class MockBatchBackend : public MockDataStorageBackend {
 public:
     using MockDataStorageBackend::MockDataStorageBackend;
+    MOCK_METHOD(ErrorCode,
+                RetireCorruptPart,
+                (const DataStorageUri &, const std::string &, const std::string &),
+                (override));
     MOCK_METHOD(DataStorageBatchCreateResult,
                 CreateBatch,
                 (const std::vector<DataStorageCreateRequest> &, const std::string &, std::function<void()>),
@@ -14730,6 +14735,234 @@ TEST_F(BatchAllocationTest, CorruptionReportMatchesInstanceFullPartDigestAndCurr
     EXPECT_FALSE(visible(instance_id_));
     EXPECT_TRUE(visible(other));
     EXPECT_EQ(EC_OK, report(digest, uri));
+}
+
+class CorruptPartRetirementTest : public BatchAllocationTest {
+protected:
+    static constexpr int64_t kKey = 42;
+    const std::string scope_digest_ = std::string(64, 'c');
+    const std::string instance_ = "kvs-" + scope_digest_;
+    const std::string part_digest_ = "000000000000002a" + std::string(48, '0');
+    std::shared_ptr<MetaSearcher> searcher_;
+    const std::shared_ptr<std::atomic<size_t>> attempts_ = std::make_shared<std::atomic<size_t>>(0);
+
+    void SetUp() override {
+        BatchAllocationTest::SetUp();
+        const std::vector<LocationSpecInfo> specs{{"k", 64, 4}, {"v", 64, 4}};
+        Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+        ASSERT_EQ(EC_OK,
+                  cache_manager_->RegisterInstance(request_context_.get(), "default", instance_, 64, specs,
+                                                   createModelDeployment(), {}, CacheManager::QueryType::QT_UNSPECIFIED,
+                                                   std::nullopt)
+                      .first);
+        searcher_ = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_);
+        ASSERT_TRUE(searcher_);
+        EXPECT_CALL(*batch_backend_, Delete(_, _, _)).Times(0);
+        Publish(8);
+    }
+
+    std::string ProtectedUri(uint64_t generation, uint64_t ga = 42) const {
+        return DataStorageUri("pace://" + storage_name_ + "/" + std::to_string(ga) +
+                              "?size=64&node_id=1&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64&crc_generation=" +
+                              std::to_string(generation) + "&crc_incarnation=boot&crc_provider=127.0.0.1:7000")
+            .ToUriString();
+    }
+
+    void Publish(uint64_t generation) {
+        LocationSpec target("k", ProtectedUri(generation));
+        target.set_checksum(part_digest_);
+        LocationSpec sibling("v", ProtectedUri(1, 43));
+        sibling.set_checksum(std::string(64, 'b'));
+        std::vector<ErrorCode> results;
+        ASSERT_EQ(EC_OK,
+                  searcher_->BatchMergeLocationSpecs(request_context_.get(), {kKey},
+                                                      {{{"current", storage_type_, CLS_SERVING, {target, sibling}}}},
+                                                      results));
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, results);
+    }
+
+    void ExpectServing(uint64_t target_generation) {
+        CacheLocationMapVector maps;
+        ASSERT_EQ(EC_OK, searcher_->BatchGetLocation(request_context_.get(), {kKey}, BlockMaskOffset{0}, maps));
+        ASSERT_EQ(1u, maps.size());
+        const auto &location = maps.front().at("current");
+        ASSERT_TRUE(location);
+        EXPECT_EQ(CLS_SERVING, location->status());
+        std::map<std::string, std::string> expected{{"v", ProtectedUri(1, 43)}};
+        if (target_generation) {
+            expected.emplace("k", ProtectedUri(target_generation));
+        }
+        ASSERT_EQ(expected.size(), location->location_specs().size());
+        for (const auto &spec : location->location_specs()) {
+            EXPECT_EQ(expected.at(spec.name()), spec.uri());
+        }
+    }
+
+    ErrorCode Report(uint64_t generation, const std::string &reason = "crc_mismatch") {
+        return cache_manager_->ReportCorruptPart(request_context_.get(), instance_, kKey, part_digest_,
+                                                 ProtectedUri(generation), reason, 15, 2);
+    }
+
+    // The backend runs on a worker. An empty registry is meaningful only after the expected call.
+    void WaitForTasks(size_t min_attempts, size_t pending) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::map<std::string, std::string> tasks;
+        do {
+            ASSERT_EQ(EC_OK, registry_manager_->LoadCorruptPartTasks(tasks));
+            if (attempts_->load() >= min_attempts && tasks.size() == pending) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (std::chrono::steady_clock::now() < deadline);
+        FAIL() << "backend attempts=" << attempts_->load() << ", pending tasks=" << tasks.size();
+    }
+};
+
+TEST_F(CorruptPartRetirementTest, RetriesExactAllocationAndKeepsSiblingAndReplacement) {
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(testing::Property(&DataStorageUri::ToUriString, ProtectedUri(8)),
+                                                  scope_digest_ + part_digest_, _))
+        .Times(2)
+        .WillRepeatedly([attempts = attempts_, caller = std::this_thread::get_id()](const auto &, const auto &,
+                                                                                   const auto &) {
+            EXPECT_NE(caller, std::this_thread::get_id());
+            return attempts->fetch_add(1) == 0 ? EC_ERROR : EC_OK;
+        });
+    EXPECT_EQ(EC_BADARGS, Report(8, "transport_timeout"));
+    EXPECT_EQ(EC_BADARGS, cache_manager_->ReportCorruptPart(request_context_.get(), instance_, kKey, part_digest_,
+                                                             ProtectedUri(8), "crc_mismatch", 0, 0));
+    EXPECT_EQ(EC_BADARGS, cache_manager_->ReportCorruptPart(request_context_.get(), instance_, kKey, part_digest_,
+                                                             ProtectedUri(8), "crc_mismatch", 63, 2));
+    EXPECT_EQ(EC_BADARGS, cache_manager_->ReportCorruptPart(request_context_.get(), instance_, kKey, part_digest_,
+                                                             ProtectedUri(8), "crc_mismatch", UINT64_MAX, 2));
+    EXPECT_EQ(EC_OK, Report(7));
+    EXPECT_EQ(EC_OK, cache_manager_->ReportCorruptPart(request_context_.get(), instance_, kKey,
+                                                        part_digest_.substr(0, 63) + "1", ProtectedUri(8),
+                                                        "crc_mismatch", 0, 64));
+    ExpectServing(8);
+    ASSERT_EQ(EC_OK, Report(8));
+    EXPECT_EQ(EC_OK, Report(8));
+    ExpectServing(0);
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(2, 0));
+
+    Publish(9);
+    EXPECT_EQ(EC_OK, Report(8));
+    ExpectServing(9);
+    WaitForTasks(2, 0);
+}
+
+TEST_F(CorruptPartRetirementTest, IdentityRecordAndLegacyReportsOnlyQuarantine) {
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(_, _, _)).Times(0);
+    for (const auto *reason : {"wrong_identity", "invalid_record", ""}) {
+        SCOPED_TRACE(reason);
+        ASSERT_EQ(EC_OK, Report(8, reason));
+        ExpectServing(0);
+        WaitForTasks(0, 0);
+        Publish(8);
+    }
+}
+
+TEST_F(CorruptPartRetirementTest, ProviderMismatchIsTerminalWithoutOrdinaryDelete) {
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(_, scope_digest_ + part_digest_, _))
+        .WillOnce([attempts = attempts_](const auto &, const auto &, const auto &) {
+            ++*attempts;
+            return EC_MISMATCH;
+        });
+    ASSERT_EQ(EC_OK, Report(8));
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(1, 0));
+    ExpectServing(0);
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    std::vector<ErrorCode> codes;
+    ASSERT_EQ(EC_OK, searcher_->BatchGetRawMeta(request_context_.get(), {kKey}, locations, properties, codes));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, codes);
+    ASSERT_EQ(1u, properties.size());
+    MetaSearcher::DeleteLocationSpecsTask task{"current", {"k"}};
+    LocationSpec evidence;
+    ASSERT_TRUE(evidence.FromJsonString(properties.front().at(task.QuarantineProperty())));
+    EXPECT_EQ(ProtectedUri(8), evidence.uri());
+    EXPECT_EQ(part_digest_, evidence.checksum());
+    EXPECT_EQ(EC_OK, Report(8));
+    WaitForTasks(1, 0);
+}
+
+TEST_F(CorruptPartRetirementTest, RecoveryRetiresOnlyDetachedGenerationAfterRepublication) {
+    auto available = std::make_shared<std::atomic<bool>>(false);
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(testing::Property(&DataStorageUri::ToUriString, ProtectedUri(8)),
+                                                  scope_digest_ + part_digest_, _))
+        .Times(testing::AtLeast(2))
+        .WillRepeatedly([attempts = attempts_, available](const auto &, const auto &, const auto &) {
+            ++*attempts;
+            return available->load() ? EC_OK : EC_ERROR;
+        });
+
+    ASSERT_EQ(EC_OK, Report(8));
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(1, 1));
+    cache_manager_->corrupt_part_reclaimer_->Stop();
+    const auto before = attempts_->load();
+    std::map<std::string, std::string> tasks;
+    ASSERT_EQ(EC_OK, registry_manager_->LoadCorruptPartTasks(tasks));
+    ASSERT_EQ(1u, tasks.size());
+    EXPECT_EQ("detached", tasks.begin()->second);
+    ExpectServing(0);
+    Publish(9);
+    available->store(true);
+    ASSERT_EQ(EC_OK, cache_manager_->corrupt_part_reclaimer_->Recover());
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(before + 1, 0));
+    EXPECT_EQ(before + 1, attempts_->load());
+    ExpectServing(9);
+}
+
+TEST_F(CorruptPartRetirementTest, ReplaysPendingAfterIsolationAndPrunesTheLastEmptyLocation) {
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK, searcher_->BatchDeleteLocationSpecs(request_context_.get(), {kKey}, {{{"current", {"v"}}}},
+                                                        results));
+    cache_manager_->corrupt_part_reclaimer_->Stop();
+    CorruptPartReclaimer::Task task{instance_, kKey, "current", "k", part_digest_, ProtectedUri(8)};
+    ASSERT_EQ(EC_OK, registry_manager_->SaveCorruptPartTask(task.Encode(), "pending"));
+    MetaSearcher::DeleteLocationSpecsTask isolate{"current", {"k"}};
+    isolate.quarantine_uri = task.uri;
+    isolate.quarantine_checksum = part_digest_;
+    ASSERT_EQ(EC_OK, searcher_->BatchDeleteLocationSpecs(request_context_.get(), {kKey}, {{isolate}}, results));
+    ASSERT_EQ(EC_OK, searcher_->CheckQuarantinedSpec(request_context_.get(), kKey, isolate, false));
+
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(_, scope_digest_ + part_digest_, _))
+        .WillOnce([attempts = attempts_](const auto &, const auto &, const auto &) {
+            ++*attempts;
+            return EC_OK;
+        });
+    ASSERT_EQ(EC_OK, cache_manager_->corrupt_part_reclaimer_->Recover());
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(1, 0));
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    std::vector<ErrorCode> codes;
+    searcher_->BatchGetRawMeta(request_context_.get(), {kKey}, locations, properties, codes);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, codes);
+    Publish(9);
+    ExpectServing(9);
+}
+
+TEST_F(CorruptPartRetirementTest, RecoveredCleanupNeverRetiresOrErasesReplacement) {
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(_, _, _)).Times(0);
+    cache_manager_->corrupt_part_reclaimer_->Stop();
+    CorruptPartReclaimer::Task task{instance_, kKey, "current", "k", part_digest_, ProtectedUri(8)};
+    ASSERT_EQ(EC_OK, registry_manager_->SaveCorruptPartTask(task.Encode(), "retired"));
+    ASSERT_EQ(EC_OK, Report(8, "invalid_record"));
+    Publish(9);
+    ASSERT_EQ(EC_OK, cache_manager_->corrupt_part_reclaimer_->Recover());
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(0, 0));
+    ExpectServing(9);
+}
+
+TEST_F(CorruptPartRetirementTest, RecoveredPendingIntentNeedsMatchingQuarantineEvidence) {
+    // A stale report can match the initial lookup and lose the race at metadata mutation.
+    // A successful no-op during recovery must never authorize physical deletion.
+    EXPECT_CALL(*batch_backend_, RetireCorruptPart(_, _, _)).Times(0);
+    cache_manager_->corrupt_part_reclaimer_->Stop();
+    CorruptPartReclaimer::Task stale{instance_, kKey, "current", "k", part_digest_, ProtectedUri(7)};
+    ASSERT_EQ(EC_OK, registry_manager_->SaveCorruptPartTask(stale.Encode(), "pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->corrupt_part_reclaimer_->Recover());
+    ASSERT_NO_FATAL_FAILURE(WaitForTasks(0, 0));
+    ExpectServing(8);
 }
 
 TEST_F(BatchAllocationTest, RankTailInvalidLengthsFailBeforeAllocation) {

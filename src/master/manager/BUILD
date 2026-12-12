@@ -11,9 +11,11 @@ cc_library(
     name = "cache_manager",
     srcs = [
         "cache_manager.cc",
+        "corrupt_part_reclaimer.cc",
     ],
     hdrs = [
         "cache_manager.h",
+        "corrupt_part_reclaimer.h",
     ],
     deps = [
         "//src/master/meta:meta_indexer",

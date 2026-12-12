@@ -13,6 +13,7 @@ static const std::string META_CACHED_BACKEND_TYPE_STR = "cached";
 
 // Hash field prefixes: BP#{prop}, L#{location_id}, P#{location_id}#{prop}.
 static const std::string PROPERTY_BLOCK_PREFIX = "BP#";
+static const std::string PROPERTY_CRC_QUARANTINE_PREFIX = "BP#crc_quarantine#";
 static const std::string PROPERTY_LOCATION_PREFIX = "L#";
 static const std::string PROPERTY_LOC_SUB_PREFIX = "P#";
 

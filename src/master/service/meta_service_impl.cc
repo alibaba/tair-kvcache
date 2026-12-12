@@ -864,11 +864,19 @@ void MetaServiceImpl::ReportCorruptPart(RequestContext *request_context, const p
     API_CALL_GUARD("ReportCorruptPart", true);
     const auto ec = request->observed_key_case() == proto::meta::ReportCorruptPartRequest::kBlockKey
         ? cache_manager_->ReportCorruptPart(request_context, request->instance_id(), request->block_key(),
-                                            request->part_digest(), request->uri())
+                                            request->part_digest(), request->uri(), request->reason(),
+                                            request->range_offset(), request->range_length())
         : EC_BADARGS;
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
-    status->set_code(ToMetaPbError(ec));
+    if (ec == EC_OK) {
+        status->set_code(proto::meta::OK);
+    } else if (ec == EC_ERROR || ec == EC_IO_ERROR || ec == EC_TIMEOUT) {
+        // Admission and storage failures can be retried by the reporting client.
+        status->set_code(proto::meta::SERVICE_BUSY);
+    } else {
+        status->set_code(ToMetaPbError(ec));
+    }
     request_context->set_status_code(status->code());
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }

@@ -3863,6 +3863,22 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
     return final_ec;
 }
 
+std::string MetaSearcher::DeleteLocationSpecsTask::QuarantineProperty() const {
+    const auto &id = ResolvedLocationId();
+    return PROPERTY_CRC_QUARANTINE_PREFIX + std::to_string(id.size()) + "#" + id + spec_names.front();
+}
+
+ErrorCode MetaSearcher::CheckQuarantinedSpec(RequestContext *context, int64_t key, const DeleteLocationSpecsTask &task,
+                                             bool retired) {
+    if (task.spec_names.size() != 1 || task.quarantine_uri.empty() || task.quarantine_checksum.empty()) {
+        return EC_BADARGS;
+    }
+    LocationSpec expected(task.spec_names.front(), task.quarantine_uri);
+    expected.set_checksum(task.quarantine_checksum);
+    return meta_indexer_->CheckQuarantinedSpec(context, key, task.ResolvedLocationId(), task.QuarantineProperty(),
+                                               expected, retired);
+}
+
 ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context,
                                                  const KeyVector &keys,
                                                  const std::vector<std::vector<DeleteLocationSpecsTask>> &tasks_per_key,
@@ -4030,9 +4046,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
             // Preserve evidence alongside the source key. A stale A->B mapping does not
             // prove ownership of B and must never enter the physical delete queue.
             const auto &spec = deleted_specs.front();
-            const std::string property = PROPERTY_BLOCK_PREFIX + "crc_quarantine#" +
-                                         std::to_string(loc_id.size()) + "#" + loc_id + spec.name();
-            upsert_property_map[property] = spec.ToJsonString();
+            upsert_property_map[task.QuarantineProperty()] = spec.ToJsonString();
         }
         if (kept_specs.empty() && task.quarantine_uri.empty()) {
             if (!deleted_location_ages.empty() && locs[0]->create_time() > 0) {
