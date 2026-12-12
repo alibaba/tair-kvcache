@@ -28,6 +28,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/cache_garbage_collector.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/manager/replica_top_up_worker.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
@@ -482,7 +483,8 @@ public:
                                                        data_storage_manager_,
                                                        executor_,
                                                        metrics_registry_,
-                                                       migration_manager_);
+                                                       migration_manager_,
+                                                       replica_top_up_worker_);
     }
 
     void PrepareForSingleStep(CacheGarbageCollector &gc) {
@@ -530,6 +532,7 @@ protected:
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     std::shared_ptr<SchedulePlanExecutor> executor_;
     std::shared_ptr<MigrationManager> migration_manager_;
+    std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker_;
 };
 
 TEST_F(CacheGarbageCollectorTest, ConfigAndRestartableLifecycle) {
@@ -1711,6 +1714,48 @@ TEST_F(CacheGarbageCollectorTest, ActiveMigrationCopyTargetIsNotCollected) {
     EXPECT_EQ((KeyVector{10}), other_instance_request.block_keys);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"migration_target"}}), other_instance_request.location_ids);
     EXPECT_EQ(2, gc->get_cache_gc_candidate_count_metrics());
+}
+
+// 在途补齐目标（已登记）不能被 GC 当作孤儿 CLS_WRITING 回收；注销后恢复可回收。
+// 与 ActiveMigrationCopyTargetIsNotCollected 同构，覆盖 GC 侧的补齐登记 consult。
+TEST_F(CacheGarbageCollectorTest, ActiveTopUpDestinationIsNotCollected) {
+    auto config = DefaultConfig();
+    replica_top_up_worker_ =
+        std::make_shared<ReplicaTopUpWorker>(ReplicaTopUpWorker::Config{}, meta_indexer_manager_, data_storage_manager_);
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
+
+    // 直接写入登记表（-fno-access-control）：instance_a 的 block 10 上有一个在途补齐目标。
+    replica_top_up_worker_->active_destinations_["instance_a"][10] = "top_up_target";
+
+    const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
+    const int64_t orphan_create_us = now_us - config.orphan_writing_grace_period_ms * 1000 - 1;
+    CacheLocationMap top_up_locations;
+    top_up_locations["top_up_target"] = MakeLocation("top_up_target", CLS_WRITING, orphan_create_us);
+    CacheLocationMap orphan_locations;
+    orphan_locations["plain_orphan"] = MakeLocation("plain_orphan", CLS_WRITING, orphan_create_us);
+
+    // block 10 的目标受登记保护被跳过；block 20 的普通孤儿照常回收。
+    auto batch = MakeBatch(SCAN_BASE_CURSOR, {10, 20}, {top_up_locations, orphan_locations});
+    const CacheLocationDelRequest same_instance_request =
+        gc->BuildDeleteActions("instance_a", batch, now_us).executor_request;
+    EXPECT_EQ((KeyVector{20}), same_instance_request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"plain_orphan"}}), same_instance_request.location_ids);
+
+    // 登记按 (instance, block) 作用域：换 instance 后同一 block 不再受保护。
+    batch = MakeBatch(SCAN_BASE_CURSOR, {10}, {top_up_locations});
+    const CacheLocationDelRequest other_instance_request =
+        gc->BuildDeleteActions("instance_b", batch, now_us).executor_request;
+    EXPECT_EQ((KeyVector{10}), other_instance_request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"top_up_target"}}), other_instance_request.location_ids);
+
+    // 注销登记后，原 instance 的同一目标重新变为可回收。
+    replica_top_up_worker_->active_destinations_.clear();
+    batch = MakeBatch(SCAN_BASE_CURSOR, {10}, {top_up_locations});
+    const CacheLocationDelRequest released_request =
+        gc->BuildDeleteActions("instance_a", batch, now_us).executor_request;
+    EXPECT_EQ((KeyVector{10}), released_request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"top_up_target"}}), released_request.location_ids);
 }
 
 TEST_F(CacheGarbageCollectorTest, AbandonedCopyTargetAndMissingSourceUseOrdinaryCleanup) {

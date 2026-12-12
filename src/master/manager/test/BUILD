@@ -13,6 +13,7 @@ cc_test(
         "//src/master/manager:cache_reclaimer",
         "//src/master/config:instance_info",
         "//src/master/manager:migration_manager",
+        "//src/master/manager:replica_top_up_worker",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "@cpp_stub",
@@ -32,6 +33,7 @@ cc_test(
         "//src/master/manager:cache_garbage_collector",
         "//src/master/config:instance_info",
         "//src/master/manager:migration_manager",
+        "//src/master/manager:replica_top_up_worker",
         "@cpp_stub",
     ],
 )
@@ -90,6 +92,26 @@ cc_test(
         "//src/master/common:unittest",
         "//src/master/event:event_publisher",
         "//src/master/manager:migration_manager",
+        "@cpp_stub",
+    ],
+)
+
+cc_test(
+    name = "ReplicaTopUpWorkerTest",
+    srcs = [
+        "replica_top_up_worker_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    data = [],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/manager:meta_searcher",
+        "//src/master/manager:replica_top_up_worker",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
         "@cpp_stub",
     ],
 )

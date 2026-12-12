@@ -45,6 +45,7 @@
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/manager/replica_top_up_worker.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/cache_location.h"
@@ -7043,6 +7044,70 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveWritingLocations) {
     EXPECT_EQ("orphan_writing", out[1][0]);
     EXPECT_TRUE(out[2].empty()) << "active client write location should not be treated as orphan";
     EXPECT_TRUE(out[3].empty()) << "preparing copy target should be protected before location id is bound";
+}
+
+// 在途补齐目标（已登记）不能被 reclaimer 当作孤儿 CLS_WRITING 淘汰；注销后恢复可淘汰。
+// 与 TestFilterLocIDSkipsActiveWritingLocations 的迁移保护同构，覆盖 reclaimer 侧的补齐 consult。
+TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveTopUpDestination) {
+    auto write_location_manager = std::make_shared<WriteLocationManager>();
+    auto top_up_worker = std::make_shared<ReplicaTopUpWorker>(ReplicaTopUpWorker::Config{}, mim_, dsm_);
+    cache_reclaimer_ = std::make_unique<CacheReclaimer>(10,
+                                                        100,
+                                                        1,
+                                                        10,
+                                                        16,
+                                                        rm_,
+                                                        mim_,
+                                                        msm_,
+                                                        spe_,
+                                                        mr_,
+                                                        em_,
+                                                        write_location_manager,
+                                                        CacheReclaimerAsyncDeleteConfig{},
+                                                        mm_,
+                                                        CacheReclaimerGroupLruConfig{},
+                                                        top_up_worker);
+
+    const auto ins_info = InstanceInfoFactory();
+    // block 42 上有一个在途补齐目标，已回填精确 location_id。
+    top_up_worker->active_destinations_[ins_info->instance_id()][42] = "top_up_writing";
+
+    auto make_writing_map = [](const std::string &loc_id) {
+        CacheLocationMap m;
+        auto loc =
+            std::make_shared<CacheLocation>(loc_id,
+                                            CacheLocationStatus::CLS_WRITING,
+                                            DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                            1,
+                                            std::vector<LocationSpec>{LocationSpec("TP0", "dummy://d/" + loc_id)});
+        m.emplace(loc_id, loc);
+        return m;
+    };
+
+    // block 42 的目标受登记保护被跳过；block 43 的普通孤儿照常淘汰。
+    batch_get_loc_out_maps = {make_writing_map("top_up_writing"), make_writing_map("orphan_writing")};
+    batch_get_loc_result = ErrorCode::EC_OK;
+
+    CacheReclaimer::WaterLevelExceed wl;
+    wl.SetGroupBytesWaterLevelExceed(true);
+
+    std::vector<std::vector<std::string>> out;
+    CacheReclaimer::AgeStats age_stats;
+    ASSERT_TRUE(FilterLocations(ins_info, {42, 43}, wl, out, age_stats));
+    ASSERT_EQ(2u, out.size());
+    EXPECT_TRUE(out[0].empty()) << "active top-up destination should not be treated as orphan";
+    ASSERT_EQ(1u, out[1].size());
+    EXPECT_EQ("orphan_writing", out[1][0]);
+
+    // 注销登记后，同一目标重新变为可淘汰。
+    top_up_worker->active_destinations_.clear();
+    batch_get_loc_out_maps = {make_writing_map("top_up_writing")};
+    std::vector<std::vector<std::string>> released_out;
+    CacheReclaimer::AgeStats released_age_stats;
+    ASSERT_TRUE(FilterLocations(ins_info, {42}, wl, released_out, released_age_stats));
+    ASSERT_EQ(1u, released_out.size());
+    ASSERT_EQ(1u, released_out[0].size());
+    EXPECT_EQ("top_up_writing", released_out[0][0]) << "released top-up destination becomes eligible again";
 }
 
 TEST_F(CacheReclaimerTest, TestFilterLocIDAllowsSourceAndAbandonedCopyTargetWithoutActiveTask) {

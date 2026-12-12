@@ -715,6 +715,77 @@ TEST_F(ServerConfigTest, TestCacheGcConfig) {
     EXPECT_TRUE(config.Check());
 }
 
+TEST_F(ServerConfigTest, TestTopUpConfig) {
+    // 默认值：特性关闭，其余为计划规定的灰度基线。
+    {
+        ServerConfig config;
+        ASSERT_TRUE(config.Parse("", {}));
+        ASSERT_TRUE(config.Check());
+        EXPECT_FALSE(config.IsTopUpEnabled());
+        EXPECT_EQ(1u, config.GetTopUpMaxConcurrency());
+        EXPECT_EQ(32u, config.GetTopUpBatchSize());
+        EXPECT_EQ(90000u, config.GetTopUpMinRemainingMs());
+        EXPECT_EQ(480000u, config.GetTopUpFallbackGraceMs());
+        EXPECT_EQ(1000000u, config.GetTopUpMarkDedupCapacity());
+        EXPECT_EQ(100000u, config.GetTopUpQueueCapacity());
+    }
+    {
+        ServerConfig config;
+        const std::unordered_map<std::string, std::string> environ{
+            {"kvcm.top_up.enabled", "true"},
+            {"kvcm.top_up.max_concurrency", "4"},
+            {"kvcm.top_up.batch_size", "8"},
+            {"kvcm.top_up.min_remaining_ms", "1500"},
+            {"kvcm.top_up.fallback_grace_ms", "60000"},
+            {"kvcm.top_up.mark_dedup_capacity", "17"},
+            {"kvcm.top_up.queue_capacity", "19"},
+        };
+        ASSERT_TRUE(config.Parse("", environ));
+        ASSERT_TRUE(config.Check());
+        EXPECT_TRUE(config.IsTopUpEnabled());
+        EXPECT_EQ(4u, config.GetTopUpMaxConcurrency());
+        EXPECT_EQ(8u, config.GetTopUpBatchSize());
+        EXPECT_EQ(1500u, config.GetTopUpMinRemainingMs());
+        EXPECT_EQ(60000u, config.GetTopUpFallbackGraceMs());
+        EXPECT_EQ(17u, config.GetTopUpMarkDedupCapacity());
+        EXPECT_EQ(19u, config.GetTopUpQueueCapacity());
+
+        // 剩余窗口为 0 是合法的：它关闭窗口守卫，逐位退化为「不检查截止时间」。
+        auto no_window = environ;
+        no_window["kvcm.top_up.min_remaining_ms"] = "0";
+        no_window["kvcm.top_up.fallback_grace_ms"] = "0";
+        ASSERT_TRUE(config.Parse("", no_window));
+        EXPECT_EQ(0u, config.GetTopUpMinRemainingMs());
+        EXPECT_EQ(0u, config.GetTopUpFallbackGraceMs());
+    }
+    // 计数类配置的零值与非法值在解析阶段即被拒绝，不留半套配置。
+    const std::vector<std::pair<std::string, std::string>> rejected = {
+        {"kvcm.top_up.max_concurrency", "0"},
+        {"kvcm.top_up.max_concurrency", "-1"},
+        {"kvcm.top_up.batch_size", "0"},
+        {"kvcm.top_up.queue_capacity", "0"},
+        {"kvcm.top_up.mark_dedup_capacity", "0"},
+        {"kvcm.top_up.min_remaining_ms", "-1"},
+        {"kvcm.top_up.fallback_grace_ms", "not-a-number"},
+        {"kvcm.top_up.enabled", "yes"},
+    };
+    for (const auto &[key, value] : rejected) {
+        ServerConfig config;
+        EXPECT_FALSE(config.Parse("", {{key, value}})) << key << "=" << value;
+    }
+    // 环境变量形式（点替换为下划线）同样生效，用于灰度。
+    {
+        ServerConfig config;
+        std::unordered_map<std::string, std::string> environ;
+        ScopedEnv enabled("kvcm_top_up_enabled", "true");
+        ScopedEnv concurrency("kvcm_top_up_max_concurrency", "3");
+        ASSERT_TRUE(config.Parse("", environ));
+        ASSERT_TRUE(config.Check());
+        EXPECT_TRUE(config.IsTopUpEnabled());
+        EXPECT_EQ(3u, config.GetTopUpMaxConcurrency());
+    }
+}
+
 TEST_F(ServerConfigTest, TestMalformedNumericEnvironmentValueReturnsParseError) {
     ServerConfig config;
     std::unordered_map<std::string, std::string> environ{

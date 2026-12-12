@@ -82,6 +82,13 @@ public:
     ErrorCode RequestCancelAsyncCopy(const std::string &unique_name, const std::string &operation_id);
     std::vector<bool> Exist(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<bool> MightExist(std::string_view unique_name, const std::vector<std::string_view> &storage_uris);
+    // 优雅下线视图透传。节点归属是 backend 的私有 URI 语义，本层只按 unique_name 路由，
+    // 不解析 URI；storage 不存在时与 Exist 一样返回空结果，由调用方按「无下线节点」处理。
+    // 这里刻意不改成上面 MightExist 的 string_view 口径：读路径的标记入口在总开关关闭时
+    // 直接返回，不会构造任何 URI，因此不需要为它付出视图化改造的成本。
+    std::vector<bool> IsOnDrainingNode(const std::string &unique_name,
+                                       const std::vector<DataStorageUri> &storage_uris);
+    uint64_t GetDrainingDeadline(const std::string &unique_name, const DataStorageUri &storage_uri);
     std::vector<ErrorCode> Lock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<ErrorCode> UnLock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
 

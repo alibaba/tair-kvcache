@@ -233,6 +233,22 @@ kvcm.cache_gc.event_report_cleanup_during_recover_enabled=true
 # 每个 GC tick 最多提交的 EventReport metadata Block key 数；Location 总数仍受 scan_batch_size 限制。
 kvcm.cache_gc.event_report_action_batch_size=256
 
+# Provider 优雅下线期间的副本补齐，默认关闭。读路径命中 draining 节点上的 SERVING
+# location 时异步在健康节点上补建一份副本，只在 leader 上运行。
+kvcm.top_up.enabled=false
+# worker 线程数，即最大在途 copy 批数。backend 的 Copy 是同步的，因此不再另设字节限流。
+kvcm.top_up.max_concurrency=1
+# 单次出队上限；同一批内共享一次 BatchAddLocation 与一次 Copy。
+kvcm.top_up.batch_size=32
+# 剩余窗口不足此值则丢弃任务并停止接单，避免产生「dst 已分配但 copy 未完成」的悬挂状态。
+kvcm.top_up.min_remaining_ms=90000
+# Meta 未上报 draining_until_ms 时的本地兜底窗口，比 PACE 侧的 540 秒更保守。
+kvcm.top_up.fallback_grace_ms=480000
+# 读路径去重集合的容量上限；满则停止接受新标记并计入 kvcm_topup_mark_dropped_total。
+kvcm.top_up.mark_dedup_capacity=1000000
+# 待处理任务队列上限，满则丢弃并计入同一个 drop 指标。
+kvcm.top_up.queue_capacity=100000
+
 # 可选值有dummy，local，logging；若不配置或配置为空，默认使用local
 kvcm.metrics.reporter_type=local
 

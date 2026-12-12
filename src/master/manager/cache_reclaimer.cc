@@ -47,6 +47,7 @@
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/manager/replica_top_up_worker.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/cache_location.h"
@@ -581,7 +582,8 @@ CacheReclaimer::CacheReclaimer(const std::size_t sampling_size_total,
                                std::shared_ptr<WriteLocationManager> write_location_manager,
                                CacheReclaimerAsyncDeleteConfig async_delete_config,
                                std::shared_ptr<MigrationManager> migration_manager,
-                               CacheReclaimerGroupLruConfig group_lru_config)
+                               CacheReclaimerGroupLruConfig group_lru_config,
+                               std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker)
     : registry_manager_(std::move(registry_manager))
     , meta_indexer_manager_(std::move(meta_indexer_manager))
     , meta_searcher_manager_(std::move(meta_searcher_manager))
@@ -590,6 +592,7 @@ CacheReclaimer::CacheReclaimer(const std::size_t sampling_size_total,
     , event_manager_(std::move(event_manager))
     , write_location_manager_(std::move(write_location_manager))
     , migration_manager_(std::move(migration_manager))
+    , replica_top_up_worker_(std::move(replica_top_up_worker))
     , group_lru_config_(group_lru_config)
     , job_state_flag_(false)
     , pause_flag_(false)
@@ -1679,9 +1682,13 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 const bool is_active_copy_target =
                     loc.status() == CacheLocationStatus::CLS_WRITING && migration_manager_ != nullptr &&
                     migration_manager_->HasActiveCopyTargetLocation(ins_id, block_key, loc.id());
+                const bool is_active_top_up_destination =
+                    loc.status() == CacheLocationStatus::CLS_WRITING && replica_top_up_worker_ != nullptr &&
+                    replica_top_up_worker_->HasActiveTopUpDestination(ins_id, block_key, loc.id());
                 const bool is_orphaned_writing =
                     loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
-                    !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
+                    !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target &&
+                    !is_active_top_up_destination;
                 if (loc.status() != CacheLocationStatus::CLS_SERVING && !is_orphaned_writing) {
                     continue;
                 }
@@ -1718,13 +1725,18 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
             // 1. it is in CLS_SERVING status, OR
             // 2. it is in CLS_WRITING status but its write session is
             //    no longer active (orphaned after a server restart) and
-            //    it is not an active migration copy target.
+            //    it is neither an active migration copy target nor an
+            //    in-flight replica top-up destination.
             const bool is_active_copy_target =
                 loc.status() == CacheLocationStatus::CLS_WRITING && migration_manager_ != nullptr &&
                 migration_manager_->HasActiveCopyTargetLocation(ins_id, block_key, loc.id());
+            const bool is_active_top_up_destination =
+                loc.status() == CacheLocationStatus::CLS_WRITING && replica_top_up_worker_ != nullptr &&
+                replica_top_up_worker_->HasActiveTopUpDestination(ins_id, block_key, loc.id());
             const bool is_orphaned_writing =
                 loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
-                !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
+                !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target &&
+                !is_active_top_up_destination;
             if (loc.status() == CacheLocationStatus::CLS_SERVING || is_orphaned_writing) {
                 bool selected_by_water_level = false;
                 if (in_storage_type_eviction_zone) {

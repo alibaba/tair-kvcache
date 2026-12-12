@@ -15,6 +15,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include "src/master/common/env_util.h"
@@ -15585,6 +15586,381 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     }
     EXPECT_EQ(1u, final[1].size());
     EXPECT_EQ(1u, final[2].size());
+}
+
+// ---- 副本补齐：读路径标记 ----
+// 存根打在 DataStorageManager 的透传层：读路径标记只应产生一次查表与一次可能的入队，
+// 因此调用次数本身就是「不阻塞、不重试」的证据。
+namespace top_up_mark_stub {
+std::atomic<int> is_on_draining_calls{0};
+std::atomic<int> deadline_calls{0};
+bool draining = true;
+uint64_t deadline_ms = 0;
+
+void Reset(bool draining_value = true, uint64_t deadline = 0) {
+    is_on_draining_calls.store(0, std::memory_order_release);
+    deadline_calls.store(0, std::memory_order_release);
+    draining = draining_value;
+    deadline_ms = deadline;
+}
+
+std::vector<bool> IsOnDrainingNode(void * /*obj*/,
+                                   const std::string & /*unique_name*/,
+                                   const std::vector<DataStorageUri> &storage_uris) {
+    is_on_draining_calls.fetch_add(1, std::memory_order_relaxed);
+    return std::vector<bool>(storage_uris.size(), draining);
+}
+
+uint64_t GetDrainingDeadline(void * /*obj*/, const std::string & /*unique_name*/, const DataStorageUri & /*uri */) {
+    deadline_calls.fetch_add(1, std::memory_order_relaxed);
+    return deadline_ms;
+}
+} // namespace top_up_mark_stub
+
+class CacheManagerTopUpTest : public CacheManagerTest {
+public:
+    void SetUp() override {
+        CacheManagerTest::SetUp();
+        ASSERT_EQ((std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs)),
+                  cache_manager_->RegisterInstance(request_context_.get(),
+                                                   "default",
+                                                   "test_instance",
+                                                   64,
+                                                   createLocationSpecInfos(),
+                                                   createModelDeployment(),
+                                                   std::vector<LocationSpecGroup>(),
+                                                   CacheManager::QueryType::QT_UNSPECIFIED,
+                                                   std::nullopt));
+        worker_ = cache_manager_->replica_top_up_worker_;
+        ASSERT_NE(nullptr, worker_);
+        top_up_mark_stub::Reset();
+    }
+
+    void TearDown() override {
+        worker_->accepting_submissions_.store(false, std::memory_order_release);
+        CacheManagerTest::TearDown();
+    }
+
+    // 打开特性开关并放行入队，但不启动 worker 线程：任务留在队列里供断言检查。
+    void EnableMarking() {
+        worker_->config_.enabled = true;
+        worker_->accepting_submissions_.store(true, std::memory_order_release);
+    }
+
+    void InstallStubs(Stub &stub) {
+        stub.set(ADDR(DataStorageManager, IsOnDrainingNode), top_up_mark_stub::IsOnDrainingNode);
+        stub.set(ADDR(DataStorageManager, GetDrainingDeadline), top_up_mark_stub::GetDrainingDeadline);
+    }
+
+    // 写入 keys 并把前 finished_count 个提升为 SERVING。
+    void WriteServingBlocks(const std::vector<int64_t> &keys, size_t finished_count) {
+        auto [ec, session] =
+            cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
+        ASSERT_EQ(EC_OK, ec);
+        BlockMask block_mask = static_cast<size_t>(finished_count);
+        ASSERT_EQ(EC_OK,
+                  cache_manager_->FinishWriteCache(
+                      request_context_.get(), "test_instance", session.write_session_id(), block_mask));
+    }
+
+    std::pair<ErrorCode, size_t> ReadBlocks(const std::vector<int64_t> &keys) {
+        BlockMask block_mask = static_cast<size_t>(0);
+        auto [ec, locations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                                "test_instance",
+                                                                CacheManager::QueryType::QT_BATCH_GET,
+                                                                keys,
+                                                                {},
+                                                                block_mask,
+                                                                0,
+                                                                {});
+        return {ec, locations.cache_locations_view().size()};
+    }
+
+    size_t MarkedKeyCount() {
+        std::lock_guard<std::mutex> lock(cache_manager_->top_up_mark_mutex_);
+        return cache_manager_->top_up_marked_keys_.size();
+    }
+
+    std::vector<ReplicaTopUpWorker::TopUpTask> PeekQueue() {
+        std::lock_guard<std::mutex> lock(worker_->queue_mutex_);
+        return {worker_->queue_.begin(), worker_->queue_.end()};
+    }
+
+    std::shared_ptr<ReplicaTopUpWorker> worker_;
+};
+
+// 命中 draining 节点上的 SERVING location 时入队一个补齐任务，且读路径本身不受影响：
+// 每次读只查一次表，去重命中的读连截止时间都不查。
+TEST_F(CacheManagerTopUpTest, GetCacheLocationEnqueuesDrainingHitsWithoutBlocking) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{1, 2, 3, 4};
+    WriteServingBlocks(keys, 3); // 1/2/3 变为 SERVING，4 仍是未命中填充
+
+    const auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100; ++i) {
+        const auto [ec, size] = ReadBlocks(keys);
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(keys.size(), size);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+
+    // 三个 block 各入队一次：100 次读被去重成 3 个任务。
+    EXPECT_EQ(3u, worker_->QueueDepth());
+    EXPECT_EQ(3u, MarkedKeyCount());
+    // 只有第一次读会解析 URI 并查 draining 视图；之后 99 次读被去重集合挡在查表之前，
+    // 稳态开销只剩一次加锁查哈希。
+    EXPECT_EQ(3, top_up_mark_stub::is_on_draining_calls.load());
+    // 截止时间只在真正建任务时查询一次。
+    EXPECT_EQ(3, top_up_mark_stub::deadline_calls.load());
+    EXPECT_LT(elapsed, std::chrono::seconds(30));
+
+    const auto queued = PeekQueue();
+    ASSERT_EQ(3u, queued.size());
+    std::unordered_set<int64_t> block_keys;
+    for (const auto &task : queued) {
+        EXPECT_EQ("test_instance", task.instance_id);
+        EXPECT_FALSE(task.src_location_id.empty());
+        EXPECT_EQ("nfs_01", task.storage_name);
+        EXPECT_EQ(1893456000000ULL, task.draining_deadline_ms);
+        // 整个 location 的全部 spec 一起补齐。
+        EXPECT_EQ(4u, task.specs.size());
+        for (const auto &spec : task.specs) {
+            EXPECT_GT(spec.size, 0u);
+        }
+        block_keys.insert(task.block_key);
+    }
+    EXPECT_EQ((std::unordered_set<int64_t>{1, 2, 3}), block_keys);
+}
+
+// 没有节点下线时读路径完全不产生任务，也不占用去重集合。
+TEST_F(CacheManagerTopUpTest, GetCacheLocationSkipsWhenNothingIsDraining) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(false, 0);
+
+    const std::vector<int64_t> keys{1, 2};
+    WriteServingBlocks(keys, 2);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    }
+    EXPECT_EQ(0u, worker_->QueueDepth());
+    EXPECT_EQ(0u, MarkedKeyCount());
+    EXPECT_EQ(0, top_up_mark_stub::deadline_calls.load());
+}
+
+// 特性关闭时（默认）读路径连 draining 视图都不查。
+TEST_F(CacheManagerTopUpTest, GetCacheLocationDoesNothingWhenFeatureDisabled) {
+    Stub stub;
+    InstallStubs(stub);
+    worker_->accepting_submissions_.store(true, std::memory_order_release);
+
+    const std::vector<int64_t> keys{1};
+    WriteServingBlocks(keys, 1);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(0, top_up_mark_stub::is_on_draining_calls.load());
+    EXPECT_EQ(0u, worker_->QueueDepth());
+}
+
+// 去重集合达到上限后停止接受新标记，只计数：读路径不会因为补齐而被拖慢或阻塞。
+TEST_F(CacheManagerTopUpTest, MarkDedupCapacityStopsAccepting) {
+    EnableMarking();
+    worker_->config_.mark_dedup_capacity = 2;
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{1, 2, 3, 4};
+    WriteServingBlocks(keys, 4);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+
+    EXPECT_EQ(2u, worker_->QueueDepth());
+    EXPECT_EQ(2u, MarkedKeyCount());
+    EXPECT_EQ(2u, worker_->DroppedTotal());
+
+    // 集合已满，后续读继续被拒绝，但读本身照常成功。
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(2u, worker_->QueueDepth());
+    EXPECT_EQ(4u, worker_->DroppedTotal());
+}
+
+// worker 未接单（队列满或窗口关闭）时，标记必须立刻释放，否则该 block 在本 Leader
+// 任内再也不会被补齐。
+TEST_F(CacheManagerTopUpTest, FailedSubmitReleasesTheMark) {
+    EnableMarking();
+    worker_->config_.queue_capacity = 1;
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{1, 2};
+    WriteServingBlocks(keys, 2);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+
+    EXPECT_EQ(1u, worker_->QueueDepth());
+    // 第二个 block 未能入队，标记已被回收，因此集合里只剩一个键。
+    EXPECT_EQ(1u, MarkedKeyCount());
+    EXPECT_EQ(1u, worker_->DroppedTotal());
+}
+
+// DoCleanup 清空去重集合：Stop 时被丢弃的任务收不到终结回报，只能整体清空。
+TEST_F(CacheManagerTopUpTest, DoCleanupClearsTopUpMarks) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{1, 2, 3};
+    WriteServingBlocks(keys, 3);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    ASSERT_EQ(3u, MarkedKeyCount());
+
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    EXPECT_EQ(0u, MarkedKeyCount());
+}
+
+// 标记被释放后同一 block 可以重新入队（对应「失败终结释放标记」这条生产接线：
+// ReleaseTopUpMark 之后重读会再次补齐）。
+TEST_F(CacheManagerTopUpTest, TerminalCallbackReleasesMarkForRemarking) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{1};
+    WriteServingBlocks(keys, 1);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    ASSERT_EQ(1u, MarkedKeyCount());
+
+    // 重复读不会再次入队。
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(1u, worker_->QueueDepth());
+
+    const auto queued = PeekQueue();
+    ASSERT_EQ(1u, queued.size());
+    cache_manager_->ReleaseTopUpMark(queued.front().dedup_key);
+    EXPECT_EQ(0u, MarkedKeyCount());
+
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(2u, worker_->QueueDepth());
+    EXPECT_EQ(1u, MarkedKeyCount());
+}
+
+// 成功终结保留标记、失败终结释放标记——直接驱动 CacheManager::Init 接到 worker 上的生产
+// 回调。成功补齐已产出健康副本，重复读不应再次入队（否则每读一次就新分配一份副本，即写
+// 放大）；失败则释放标记，让后续读能重试。
+TEST_F(CacheManagerTopUpTest, TerminalCallbackRetainsMarkOnSuccessAndReleasesOnFailure) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{7};
+    WriteServingBlocks(keys, 1);
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    ASSERT_EQ(1u, MarkedKeyCount());
+    const auto queued = PeekQueue();
+    ASSERT_EQ(1u, queued.size());
+    const std::string dedup_key = queued.front().dedup_key;
+    ASSERT_TRUE(static_cast<bool>(worker_->terminal_callback_));
+
+    // 清空队列，此后 QueueDepth 只反映「本次读是否新增入队」。
+    auto drain_queue = [this] {
+        std::lock_guard<std::mutex> lock(worker_->queue_mutex_);
+        worker_->queue_.clear();
+    };
+
+    // 成功终结：标记保留。再次读同一 block 被去重集合挡住，不再入队。
+    drain_queue();
+    worker_->terminal_callback_(dedup_key, /*succeeded=*/true);
+    EXPECT_EQ(1u, MarkedKeyCount());
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(0u, worker_->QueueDepth());
+    EXPECT_EQ(1u, MarkedKeyCount());
+
+    // 失败终结：标记释放。再次读同一 block 重新入队。
+    drain_queue();
+    worker_->terminal_callback_(dedup_key, /*succeeded=*/false);
+    EXPECT_EQ(0u, MarkedKeyCount());
+    ASSERT_EQ(EC_OK, ReadBlocks(keys).first);
+    EXPECT_EQ(1u, worker_->QueueDepth());
+    EXPECT_EQ(1u, MarkedKeyCount());
+}
+
+// 回归：QT_PREFIX_MATCH 带非零 block_mask.offset 时，out_locations 与「按 offset 过滤掉
+// 本地已算出下标后」的 key 列表同序，而不是与完整 keys 同序。旧代码把完整 query_keys 直接
+// 交给 MarkDrainingHits 并按位置取 key，于是把 keys[offset+i] 的字节归属到 keys[i] 名下，
+// worker 复制后 CAS 到 SERVING，后续读 keys[i] 就会读到 keys[offset+i] 的数据——静默串块。
+// 用 offset=2 钉住归属：补齐任务必须落在未被 mask 覆盖的 keys[offset+i] 上。
+TEST_F(CacheManagerTopUpTest, PrefixMatchAttributesTopUpTasksToUnmaskedKeys) {
+    EnableMarking();
+    Stub stub;
+    InstallStubs(stub);
+    top_up_mark_stub::Reset(true, 1893456000000ULL);
+
+    const std::vector<int64_t> keys{101, 102, 103, 104};
+    WriteServingBlocks(keys, 4); // 四个 block 全部提升为 SERVING
+
+    auto clear_marks = [this] {
+        std::lock_guard<std::mutex> lock(cache_manager_->top_up_mark_mutex_);
+        cache_manager_->top_up_marked_keys_.clear();
+    };
+    auto drain_queue = [this] {
+        std::lock_guard<std::mutex> lock(worker_->queue_mutex_);
+        worker_->queue_.clear();
+    };
+
+    // ---- QT_PREFIX_MATCH，offset=2：keys[0]/keys[1] 视为本地已算出被 mask 覆盖，
+    // PrefixMatch 只查询 keys[2]=103、keys[3]=104，out_locations 与 {103,104} 同序。----
+    const BlockMask mask = BlockMaskOffset{2};
+    auto [pec, plocations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                              "test_instance",
+                                                              CacheManager::QueryType::QT_PREFIX_MATCH,
+                                                              keys,
+                                                              {},
+                                                              mask,
+                                                              0,
+                                                              {});
+    ASSERT_EQ(EC_OK, pec);
+    ASSERT_EQ(2u, plocations.cache_locations_view().size());
+
+    const auto prefix_queued = PeekQueue();
+    ASSERT_EQ(2u, prefix_queued.size());
+    std::unordered_set<int64_t> prefix_block_keys;
+    for (const auto &task : prefix_queued) {
+        prefix_block_keys.insert(task.block_key);
+        // 去重键内嵌 block key，一并核对其与归属一致。
+        EXPECT_NE(std::string::npos, task.dedup_key.find("/" + std::to_string(task.block_key) + "/"));
+    }
+    // 归属到未被 mask 覆盖的 keys[offset+i]={103,104}；旧代码会错成 keys[i]={101,102}。
+    EXPECT_EQ((std::unordered_set<int64_t>{103, 104}), prefix_block_keys);
+
+    // ---- 对照：同样的 keys、同样的 offset=2，QT_BATCH_GET 不看 block_mask，查询完整 keys，
+    // out_locations 与完整 keys 同序，因此四个 block 都应正确归属。两侧一起钉住，才能区分
+    // 「对齐规则随查询类型不同」这件事，也证明 batch-get 一侧不受该缺陷影响。----
+    clear_marks();
+    drain_queue();
+    auto [bec, blocations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                              "test_instance",
+                                                              CacheManager::QueryType::QT_BATCH_GET,
+                                                              keys,
+                                                              {},
+                                                              mask,
+                                                              0,
+                                                              {});
+    ASSERT_EQ(EC_OK, bec);
+    ASSERT_EQ(4u, blocations.cache_locations_view().size());
+    const auto batch_queued = PeekQueue();
+    ASSERT_EQ(4u, batch_queued.size());
+    std::unordered_set<int64_t> batch_block_keys;
+    for (const auto &task : batch_queued) {
+        batch_block_keys.insert(task.block_key);
+    }
+    EXPECT_EQ((std::unordered_set<int64_t>{101, 102, 103, 104}), batch_block_keys);
 }
 
 } // namespace kv_cache_manager
