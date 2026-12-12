@@ -53,10 +53,6 @@ public:
                           const proto::meta::FinishWriteCacheRequest *request,
                           proto::meta::CommonResponse *response);
 
-    void UpdateCacheKeyMeta(RequestContext *request_context,
-                            const proto::meta::UpdateCacheKeyMetaRequest *request,
-                            proto::meta::CommonResponse *response);
-
     void RemoveCache(RequestContext *request_context,
                      const proto::meta::RemoveCacheRequest *request,
                      proto::meta::CommonResponse *response);

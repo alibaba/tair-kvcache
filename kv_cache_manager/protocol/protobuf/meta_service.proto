@@ -448,6 +448,13 @@ message StartWriteCacheRequest {
     // Optional, one value per input block (including skipped writes), at most 256 bytes each.
     // Metadata is returned on the selected location and does not participate in key matching.
     repeated bytes cache_key_metas = 9;
+    // Refresh live replicas when the corresponding input metadata equals this nonempty target,
+    // including when adding a replica. Old and new SDKs send wire field 10.
+    oneof existing_key_meta_refresh {
+        bytes refresh_existing_key_meta = 10;
+        // Accept the original snake_case and camelCase HTTP request field names.
+        bytes refresh_skipped_key_meta = 11;
+    }
 }
 
 message StartWriteCacheResponse {
@@ -532,21 +539,6 @@ message TrimCacheRequest {
     int32 end_timestamp = 5;   // TS_TIMESTAMP : 淘汰掉某个时间戳(写入)前所有数据
 }
 
-// Replace opaque metadata on every currently live replica in this instance.
-// Empty keys and missing keys are idempotent no-ops. Empty metadata clears it;
-// values over 256 bytes are rejected. No payload or location state is changed.
-message UpdateCacheKeyMetaRequest {
-    // Use the same placement key as the corresponding cache read/write.
-    oneof routing_key {
-        string session_id = 30;
-        string emb_key = 31;
-    }
-    string trace_id = 1;
-    string instance_id = 2;
-    repeated int64 block_keys = 3;
-    bytes cache_key_meta = 4;
-}
-
 service MetaService {
     // 客户端初始化注册信息接口, 由PD节点调用，也可以统一调用
     // instanceId由模型部署信息hash而来
@@ -564,7 +556,6 @@ service MetaService {
     rpc StartWriteCache(StartWriteCacheRequest) returns (StartWriteCacheResponse);
     // 不论写Cache成功与否，都调用这个
     rpc FinishWriteCache(FinishWriteCacheRequest) returns (CommonResponse);
-    rpc UpdateCacheKeyMeta(UpdateCacheKeyMetaRequest) returns (CommonResponse);
     // 删除指定key的cache，用于修复用户反馈的单query异常
     rpc RemoveCache(RemoveCacheRequest) returns (CommonResponse);
     // 删除全部cache或者meta，允许指定时间
