@@ -158,9 +158,15 @@ if [[ "${{BASH_SOURCE[0]}}" == "$0" ]]; then main "$@"; fi
         self.assertEqual({"kvcm", "proxy"}, set(services))
         _, health = self.http(self.ports[3], "checkHealth", {})
         self.assertFalse(health.get("is_leader", False))
-        for _ in range(2):
+
+        def assign_partition():
             status, _ = self.http(self.ports[3], "setPartitionTarget", {"part_id": 0, "part_count": 1})
             self.assertEqual(200, status)
+            return True
+
+        # Assignment is idempotent, so retry a lost response within the existing bounded wait.
+        for _ in range(2):
+            self.eventually(assign_partition)
         self.eventually(lambda: self.http(self.ports[3], "checkHealth", {})[1].get("is_leader", False))
         self.eventually(lambda: bool(list((self.root / "proxy-logs/logs").glob("proxy-routes-*/*.json"))))
         self.assertTrue((self.root / "proxy-logs/kv_cache_manager.log").exists())

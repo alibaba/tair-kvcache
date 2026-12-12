@@ -260,7 +260,8 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
             const std::string persistent_type = uri.GetParam("persistent_type");
             const std::string cache_type = uri.GetParam("cache_type");
             if ((!persistent_type.empty() && persistent_type != META_REDIS_BACKEND_TYPE_STR &&
-                 persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR) ||
+                 persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR &&
+                 persistent_type != META_ROCKS_BACKEND_TYPE_STR) ||
                 (!cache_type.empty() && cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
                 KVCM_LOG_ERROR("instance[%s] unsupported simple cached backend types", instance_id.c_str());
                 return EC_CONFIG_ERROR;

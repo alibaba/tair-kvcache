@@ -397,9 +397,10 @@ bool RegistryManager::ValidateSimpleInstanceConfig(const InstanceGroup &instance
     if (cached) {
         const std::string persistent_type = uri.GetParam("persistent_type");
         const std::string cache_type = uri.GetParam("cache_type");
-        if ((!persistent_type.empty() && persistent_type != "redis" && persistent_type != "async_redis") ||
+        if ((!persistent_type.empty() && persistent_type != "redis" && persistent_type != "async_redis" &&
+             persistent_type != "rocksdb") ||
             (!cache_type.empty() && cache_type != "local")) {
-            error_message = "simple cached metadata requires Redis/async Redis and local cache";
+            error_message = "simple cached metadata requires Redis/async Redis/RocksDB and local cache";
             return false;
         }
     }

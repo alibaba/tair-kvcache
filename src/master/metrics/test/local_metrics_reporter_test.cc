@@ -871,6 +871,30 @@ TEST_F(LocalMetricsReporterTest, TestReportIntervalCacheManagerMetrics) {
     }
 }
 
+TEST_F(LocalMetricsReporterTest, DroppedBackupMetricsExposePerInstanceSamplesAndReturnToZero) {
+    cache_manager_->meta_indexer_manager_ = std::make_shared<MetaIndexerManager>();
+    cache_manager_->write_location_manager_ = std::make_shared<WriteLocationManager>();
+    auto recorder = std::make_shared<CacheManagerMetricsRecorder>(cache_manager_->meta_indexer_manager_,
+                                                                  cache_manager_->write_location_manager_,
+                                                                  registry_manager_,
+                                                                  cache_manager_->metrics_lifecycle());
+    cache_manager_->metrics_recorder_ = recorder;
+    auto &sample = recorder->group_instance_id_metric_map_["drop_group"]["drop_instance"];
+    const MetricsTags tags{{"instance_group", "drop_group"}, {"instance_id", "drop_instance"}};
+
+    for (const int64_t dropped_keys : {7, 0}) {
+        sample.async_dropped_key_count = dropped_keys;
+        reporter_->ReportInterval();
+        EXPECT_DOUBLE_EQ(dropped_keys,
+                         metrics_registry_->GetGauge("cache_manager_instance.async_dropped_key_count", tags).Get());
+        const auto output = PrometheusExporter::Expose(*metrics_registry_);
+        const auto series = "kvcm_cache_manager_instance_async_dropped_key_count{instance_group=\"drop_group\","
+                            "instance_id=\"drop_instance\"} " +
+                            std::to_string(dropped_keys) + "\n";
+        EXPECT_NE(output.find(series), std::string::npos) << output;
+    }
+}
+
 TEST_F(LocalMetricsReporterTest, UnlimitedQuotaMetricsUseReferenceAndExposeUnknownCapacity) {
     cache_manager_->meta_indexer_manager_ = std::make_shared<MetaIndexerManager>();
     cache_manager_->write_location_manager_ = std::make_shared<WriteLocationManager>();

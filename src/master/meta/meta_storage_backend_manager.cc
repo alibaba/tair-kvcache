@@ -127,8 +127,9 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         persistent_type = persistent_type.empty() ? META_ASYNC_REDIS_BACKEND_TYPE_STR : persistent_type;
         cache_type = cache_type.empty() ? META_LOCAL_BACKEND_TYPE_STR : cache_type;
         if (config->GetMemoryPrimary() &&
-            (persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR || cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
-            KVCM_LOG_ERROR("memory_primary requires cached local + async_redis");
+            ((persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR && persistent_type != META_ROCKS_BACKEND_TYPE_STR) ||
+             cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
+            KVCM_LOG_ERROR("memory_primary requires cached local + async_redis or rocksdb");
             return EC_BADARGS;
         }
 

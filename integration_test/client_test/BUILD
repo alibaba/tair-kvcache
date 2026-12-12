@@ -11,9 +11,9 @@ cc_library(
         "service_process_controller.h",
     ],
     deps = [
+        "//kv_cache_manager/client",
         "//src/master/common:logger",
         "//src/master/common:unittest",
-        "//kv_cache_manager/client",
     ],
 )
 
@@ -45,4 +45,37 @@ cc_test(
     deps = [
         ":client_test_lib",
     ],
+)
+
+cc_binary(
+    name = "rocksdb_client_probe",
+    testonly = True,
+    srcs = ["rocksdb_client_probe.cc"],
+    deps = ["//kv_cache_manager/client"],
+)
+
+py_test(
+    name = "rocksdb_client_readiness_test",
+    srcs = [
+        "rocksdb_client_readiness_test.py",
+        "rocksdb_client_restart_test.py",
+    ],
+    imports = ["."],
+)
+
+py_test(
+    name = "rocksdb_client_restart_test",
+    size = "large",
+    srcs = ["rocksdb_client_restart_test.py"],
+    args = [
+        "--master",
+        "$(location //src/master:kv_cache_manager_bin)",
+        "--client",
+        "$(location :rocksdb_client_probe)",
+    ],
+    data = [
+        ":rocksdb_client_probe",
+        "//src/master:kv_cache_manager_bin",
+    ],
+    tags = ["no-remote-exec"],
 )

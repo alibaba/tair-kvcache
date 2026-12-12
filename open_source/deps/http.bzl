@@ -1,8 +1,29 @@
 """Pinned public dependencies shared by standalone and embedding builds."""
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file")
+load(
+    "//3rdparty/rocksdb:rocksdb_repository.bzl",
+    "ROCKSDB_SHA256",
+    "ROCKSDB_URL",
+    "ROCKSDB_VERSION",
+    _rocksdb_repository = "rocksdb_repository",
+)
 load("//bazel:tf_http_archive.bzl", "tf_http_archive")
 load("//bazel/repositories:vendored.bzl", "vendored_repository")
+
+def rocksdb_repository(**overrides):
+    if native.existing_rule("rocksdb"):
+        return
+    attrs = dict(
+        name = "rocksdb",
+        version = ROCKSDB_VERSION,
+        urls = [ROCKSDB_URL],
+        sha256 = ROCKSDB_SHA256,
+        strip_prefix = "rocksdb-" + ROCKSDB_VERSION,
+        build_file = Label("//3rdparty/rocksdb:rocksdb.BUILD"),
+    )
+    attrs.update(overrides)
+    _rocksdb_repository(**attrs)
 
 def hf3fs_rpm_aarch64_repository(**overrides):
     if native.existing_rule("hf3fs_rpm_aarch64"):
@@ -301,6 +322,7 @@ def zstd_lib_repository(**overrides):
     http_archive(**attrs)
 
 def http_deps():
+    rocksdb_repository()
     hf3fs_rpm_aarch64_repository()
     hf3fs_rpm_x86_64_repository()
     boost_repository()
