@@ -733,7 +733,8 @@ public:
         MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kInstance));
         std::vector<std::vector<ErrorCode>> results;
         ASSERT_EQ(ErrorCode::EC_OK,
-                  meta_searcher.BatchDeleteLocations(rc.get(), {block_key}, {{location_id}}, results));
+                  meta_searcher.BatchDeleteLocations(
+                      rc.get(), {block_key}, {{location_id}}, results, {}, true, true, false, false));
     }
 
     template <typename Pred>

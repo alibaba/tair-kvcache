@@ -2839,8 +2839,10 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
                                                      location_ids_per_key,
                                                      delete_results,
                                                      {},
-                                                     false /* these failed adds were never included in usage */,
-                                                     false /* failed adds were never counted as new keys */);
+                                                     /*adjust_storage_usage=*/false,
+                                                     /*adjust_reclaimed_key_count=*/false,
+                                                     /*maintenance_no_touch=*/false,
+                                                     /*force_delete_on_noent=*/true);
     const size_t invalid_result_count =
         std::count_if(delete_results.begin(), delete_results.end(), [](const auto &per_location_results) {
             return per_location_results.size() != 1;
@@ -2857,7 +2859,8 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
 
     KeyVector sync_keys;
     for (size_t i = 0; i < delete_results.size(); ++i) {
-        if (delete_results[i].front() == EC_OK) {
+        const ErrorCode per_location_ec = delete_results[i].front();
+        if (per_location_ec == EC_OK || per_location_ec == EC_NOENT) {
             sync_keys.push_back(uncertain_keys[i]);
         }
     }
@@ -2872,14 +2875,14 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
 
     for (size_t i = 0; i < delete_results.size(); ++i) {
         const ErrorCode per_location_ec = delete_results[i].front();
-        if (per_location_ec == EC_NOENT || (per_location_ec == EC_OK && metadata_synced)) {
-            out_plan.direct_delete_indices.push_back(uncertain_indices[i]);
-        } else if (per_location_ec != EC_OK) {
+        if (per_location_ec != EC_OK && per_location_ec != EC_NOENT) {
             KVCM_LOG_WARN("ReconcileAddLocationRollback metadata delete failed, key[%lu](%lu), location_id %s, ec %d",
                           i,
                           uncertain_keys[i],
                           uncertain_location_ids[i].c_str(),
                           per_location_ec);
+        } else if (metadata_synced) {
+            out_plan.direct_delete_indices.push_back(uncertain_indices[i]);
         }
     }
     return EC_OK;
@@ -4118,11 +4121,15 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                                              const std::vector<std::vector<std::string>> &expected_location_values,
                                              bool adjust_storage_usage,
                                              bool adjust_reclaimed_key_count,
-                                             bool maintenance_no_touch) {
+                                             bool maintenance_no_touch,
+                                             bool force_delete_on_noent) {
     if (keys.size() != location_ids_per_key.size()) {
         return EC_BADARGS;
     }
     const bool check_expected_values = !expected_location_values.empty();
+    if (force_delete_on_noent && (check_expected_values || adjust_storage_usage)) {
+        return EC_BADARGS;
+    }
     if (check_expected_values) {
         if (expected_location_values.size() != location_ids_per_key.size()) {
             return EC_BADARGS;
@@ -4136,13 +4143,13 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
     out_per_location_ec.clear();
     out_per_location_ec.resize(keys.size());
 
-    auto batch = BuildLocationDeleteBatch(keys, location_ids_per_key);
+    const LocationDeleteBatch batch = BuildLocationDeleteBatch(keys, location_ids_per_key);
     if (!batch.targets.empty()) {
         LocationIdsPerKey unique_ids(batch.keys.size());
         std::vector<std::vector<std::string>> unique_values(check_expected_values ? batch.keys.size() : 0);
-        for (const auto &target : batch.targets) {
-            const auto &id = location_ids_per_key[target.input_key_index][target.input_location_index];
-            auto &ids = unique_ids[target.key_index];
+        for (const LocationDeleteBatch::Target &target : batch.targets) {
+            const LocationId &id = location_ids_per_key[target.input_key_index][target.input_location_index];
+            LocationIdVector &ids = unique_ids[target.key_index];
             if (target.location_index == ids.size()) {
                 ids.push_back(id);
                 if (check_expected_values) {
@@ -4156,14 +4163,15 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
             }
         }
         std::vector<std::vector<ErrorCode>> results;
-        const auto ec = BatchDeleteLocations(request_context,
-                                             batch.keys,
-                                             unique_ids,
-                                             results,
-                                             unique_values,
-                                             adjust_storage_usage,
-                                             adjust_reclaimed_key_count,
-                                             maintenance_no_touch);
+        const ErrorCode ec = BatchDeleteLocations(request_context,
+                                                  batch.keys,
+                                                  unique_ids,
+                                                  results,
+                                                  unique_values,
+                                                  adjust_storage_usage,
+                                                  adjust_reclaimed_key_count,
+                                                  maintenance_no_touch,
+                                                  force_delete_on_noent);
         RestoreLocationDeleteResults(batch, location_ids_per_key, results, out_per_location_ec);
         return ec;
     }
@@ -4173,16 +4181,22 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
         locs_sz[i].resize(location_ids_per_key[i].size());
     }
 
-    auto modifier = [&keys, &locs_sz, &expected_location_values, check_expected_values](
+    auto modifier = [&keys, &locs_sz, &expected_location_values, check_expected_values, force_delete_on_noent](
                         const std::vector<ErrorCode> &get_ecs,
                         const LocationIdVector &loc_ids,
                         size_t key_index,
                         CacheLocationVector &locs,
                         PropertyMap & /*upsert_property_map*/) -> LocationModifierResult {
         std::vector<ErrorCode> modifier_ecs(loc_ids.size(), ErrorCode::EC_OK);
-        bool any_found = false;
+        bool any_to_delete = false;
         for (size_t k = 0; k < loc_ids.size(); ++k) {
             const ErrorCode ec = get_ecs[k];
+            if (force_delete_on_noent && ec == ErrorCode::EC_NOENT && !loc_ids[k].empty()) {
+                // A failed add may have reached persistent storage before the cache insert failed.
+                modifier_ecs[k] = ErrorCode::EC_OK;
+                any_to_delete = true;
+                continue;
+            }
             if (ec == ErrorCode::EC_NOENT || loc_ids[k].empty()) {
                 modifier_ecs[k] = (ec != ErrorCode::EC_OK) ? ec : ErrorCode::EC_NOENT;
                 continue;
@@ -4203,9 +4217,9 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                 modifier_ecs[k] = ErrorCode::EC_MISMATCH;
                 continue;
             }
-            any_found = true;
+            any_to_delete = true;
             std::uint64_t sz = 0;
-            for (const auto &loc_spec : locs[k]->location_specs()) {
+            for (const LocationSpec &loc_spec : locs[k]->location_specs()) {
                 if (DataStorageUri ds_uri(loc_spec.uri()); ds_uri.Valid()) {
                     std::uint64_t spec_sz = 0;
                     ds_uri.GetParamAs<std::uint64_t>("size", spec_sz);
@@ -4214,19 +4228,21 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
             }
             locs_sz[key_index][k] = std::make_pair(locs[k]->type(), sz);
         }
-        if (!any_found) {
+        if (!any_to_delete) {
             return {ModifierAction::MA_SKIP, std::move(modifier_ecs)};
         }
         return {ModifierAction::MA_DELETE, std::move(modifier_ecs)};
     };
 
-    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    ServiceMetricsCollector *service_metrics_collector =
+        dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result = maintenance_no_touch
-                      ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(
-                            request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count)
-                      : meta_indexer_->ReadModifyWriteLocation(
-                            request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
+    MetaIndexer::LocationResult result =
+        maintenance_no_touch
+            ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(
+                  request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count)
+            : meta_indexer_->ReadModifyWriteLocation(
+                  request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_per_location_ec = std::move(result.per_location_error_codes);
 
@@ -4390,8 +4406,15 @@ ErrorCode MetaSearcher::CleanupLocationsByPredicate(RequestContext *request_cont
                         compact_expected_values.push_back(std::move(expected_location_values[i]));
                     }
                     std::vector<std::vector<ErrorCode>> per_location_ec;
-                    const ErrorCode delete_ec = BatchDeleteLocations(
-                        request_context, delete_keys, compact_location_ids, per_location_ec, compact_expected_values);
+                    const ErrorCode delete_ec = BatchDeleteLocations(request_context,
+                                                                     delete_keys,
+                                                                     compact_location_ids,
+                                                                     per_location_ec,
+                                                                     compact_expected_values,
+                                                                     /*adjust_storage_usage=*/true,
+                                                                     /*adjust_reclaimed_key_count=*/true,
+                                                                     /*maintenance_no_touch=*/false,
+                                                                     /*force_delete_on_noent=*/false);
                     if (delete_ec != EC_OK) {
                         has_failure = true;
                     }
@@ -4508,11 +4531,15 @@ ErrorCode MetaSearcher::CleanupLocationsByHost(RequestContext *request_context,
                         compact_expected_location_values.push_back(std::move(expected_location_values[i]));
                     }
                     std::vector<std::vector<ErrorCode>> per_location_ec;
-                    auto del_ec = BatchDeleteLocations(request_context,
-                                                       delete_keys,
-                                                       compact_delete_loc_ids,
-                                                       per_location_ec,
-                                                       compact_expected_location_values);
+                    const ErrorCode del_ec = BatchDeleteLocations(request_context,
+                                                                  delete_keys,
+                                                                  compact_delete_loc_ids,
+                                                                  per_location_ec,
+                                                                  compact_expected_location_values,
+                                                                  /*adjust_storage_usage=*/true,
+                                                                  /*adjust_reclaimed_key_count=*/true,
+                                                                  /*maintenance_no_touch=*/false,
+                                                                  /*force_delete_on_noent=*/false);
                     if (del_ec != EC_OK) {
                         KVCM_LOG_WARN("CleanupLocationsByHost: BatchDeleteLocations failed, ec %d", del_ec);
                         has_failure = true;

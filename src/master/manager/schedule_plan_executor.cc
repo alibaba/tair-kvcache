@@ -1232,8 +1232,15 @@ PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const Event
         }
         std::vector<std::vector<ErrorCode>> per_location_ec;
         RequestContext context("event_report_metadata_delete");
-        const ErrorCode ec = meta_searcher.BatchDeleteLocations(
-            &context, {task.block_keys[key_index]}, location_ids, per_location_ec, expected_values, true, true, true);
+        const ErrorCode ec = meta_searcher.BatchDeleteLocations(&context,
+                                                                {task.block_keys[key_index]},
+                                                                location_ids,
+                                                                per_location_ec,
+                                                                expected_values,
+                                                                /*adjust_storage_usage=*/true,
+                                                                /*adjust_reclaimed_key_count=*/true,
+                                                                /*maintenance_no_touch=*/true,
+                                                                /*force_delete_on_noent=*/false);
         if (per_location_ec.size() != 1 || per_location_ec.front().size() != targets.size()) {
             hard_error_targets += targets.size();
             for (const auto &target : targets) {
