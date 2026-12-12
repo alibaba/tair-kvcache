@@ -23,6 +23,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/proxy/meta_forwarder.h"
 #include "src/master/service/service_request_executor.h"
@@ -54,8 +55,10 @@ public:
 // Business code and potentially blocking preparation run on the shared executor.
 class MetaServiceGRpc::AsyncCalls {
 public:
-    AsyncCalls(MetaServiceGRpc *service, std::shared_ptr<ServiceRequestExecutor> executor)
-        : service_(service), executor_(std::move(executor)) {
+    AsyncCalls(MetaServiceGRpc *service,
+               std::shared_ptr<ServiceRequestExecutor> executor,
+               std::shared_ptr<MetricsRegistry> metrics_registry)
+        : service_(service), executor_(std::move(executor)), metrics_registry_(std::move(metrics_registry)) {
         assert(executor_);
     }
 
@@ -66,7 +69,8 @@ public:
         ShutdownCompletionQueueAndJoin();
     }
 
-    bool PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
+    bool
+    PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count, KvMetaServiceGRpc *kv_meta_service) {
         assert(cqs_.empty() && poller_count > 0);
         cqs_.reserve(poller_count);
         pollers_.reserve(poller_count);
@@ -74,6 +78,9 @@ public:
             auto cq_state = std::make_unique<CqState>();
             cq_state->cq = builder.AddCompletionQueue();
             RegisterMethods(cq_state.get());
+            if (kv_meta_service) {
+                RegisterKvMetaMethods(cq_state.get(), kv_meta_service);
+            }
             cqs_.push_back(std::move(cq_state));
         }
         for (std::size_t i = 0; i < poller_count; ++i) {
@@ -158,6 +165,8 @@ private:
         virtual void Complete(bool ok) = 0;
     };
 
+    using Admission = ServiceRequestExecutor::Admission;
+
     struct MethodBase {
         virtual ~MethodBase() = default;
         virtual void Post() = 0;
@@ -189,16 +198,31 @@ private:
                                              grpc::ServerAsyncResponseWriter<Response> *,
                                              grpc::ServerCompletionQueue *,
                                              void *)>;
-        using PrepareFn = std::function<bool(RequestContext *, const Request *, Response *)>;
+        using PrepareFn = std::function<bool(grpc::ServerContext &, RequestContext *, const Request *, Response *)>;
         using RunFn = std::function<void(RequestContext *, const Request *, Response *)>;
+        using ForwardFn = std::function<void(const Request &,
+                                             Response &,
+                                             std::chrono::system_clock::time_point,
+                                             std::function<void(grpc::Status)>)>;
 
-        Method(AsyncCalls *owner, CqState *cq_state, const char *name, RequestFn request, PrepareFn prepare, RunFn run)
+        Method(AsyncCalls *owner,
+               CqState *cq_state,
+               const char *name,
+               Counter queue_full_counter,
+               RequestFn request,
+               PrepareFn prepare,
+               RunFn run,
+               ForwardFn forward,
+               Admission admission)
             : owner_(owner)
             , cq_state_(cq_state)
             , name_(name)
+            , queue_full_counter_(std::move(queue_full_counter))
             , request_(std::move(request))
             , prepare_(std::move(prepare))
-            , run_(std::move(run)) {}
+            , run_(std::move(run))
+            , forward_(std::move(forward))
+            , admission_(admission) {}
 
         void Post() noexcept override {
             // Register the lease before closing admission. Issue RequestX outside
@@ -264,7 +288,7 @@ private:
         }
 
         void Reject(const std::shared_ptr<Call> &call, ServiceRequestExecutor::SubmitResult reason) noexcept {
-            proto::meta::CommonResponseHeader *header = call->response.value.mutable_header();
+            auto *header = call->response.value.mutable_header();
             if (call->request_context) {
                 header->set_request_id(call->request_context->request_id());
             } else {
@@ -272,10 +296,14 @@ private:
                                        std::to_string(TimestampUtil::GetCurrentTimeUs()));
             }
             const bool full = reason == ServiceRequestExecutor::SubmitResult::kFull;
-            const auto stopping =
-                owner_->service_->forwarder_ ? proto::meta::SERVICE_NOT_READY : proto::meta::SERVER_NOT_LEADER;
-            header->mutable_status()->set_code(full ? proto::meta::SERVICE_BUSY : stopping);
-            header->mutable_status()->set_message(full ? "service request queue is full" : "service is stopping");
+            if (full) {
+                ++queue_full_counter_;
+            }
+            auto *status = header->mutable_status();
+            using Code = decltype(status->code());
+            const auto stopping = forward_ ? Code::SERVICE_NOT_READY : Code::SERVER_NOT_LEADER;
+            status->set_code(full ? Code::SERVICE_BUSY : stopping);
+            status->set_message(full ? "service request queue is full" : "service is stopping");
             Finish(call);
         }
 
@@ -298,6 +326,11 @@ private:
         }
 
         const grpc::Status *StopReason(const Call &call) const {
+            // Once admitted, a finalizer owns the client's commit/rollback decision.
+            // The session manager still checks the lease and generation.
+            if (admission_ == Admission::kFinalizer) {
+                return nullptr;
+            }
             if (call.context.deadline() <= std::chrono::system_clock::now()) {
                 return &deadline_exceeded_;
             }
@@ -309,7 +342,7 @@ private:
                 Finish(call, deadline_exceeded_);
                 return;
             }
-            if (const auto rejection = owner_->executor_->RejectIfUnavailable()) {
+            if (const auto rejection = owner_->executor_->RejectIfUnavailable(false, admission_)) {
                 Reject(call, *rejection);
                 return;
             }
@@ -320,8 +353,6 @@ private:
             call->request_context->set_client_ip(ExtractIpFromPeer(call->context.peer()));
             ServiceRequestExecutor::Request task;
             task.run = [this, call](ServiceRequestExecutor::CompletionToken completion) {
-                // Expired queued calls have not started business work yet.
-                // Avoid spending worker capacity on a result the caller cannot receive.
                 if (const auto *reason = StopReason(*call)) {
                     Finish(call, *reason);
                     return;
@@ -330,24 +361,14 @@ private:
                 const grpc::Status *reason = nullptr;
                 try {
                     Response &response = call->response.value;
-                    const auto &guard = owner_->service_->route_guard_;
-                    if (guard && !guard(call->context, MetaRoute(call->request))) {
-                        proto::meta::CommonResponseHeader *header = response.mutable_header();
-                        header->set_request_id(context->request_id());
-                        proto::meta::Status *status = header->mutable_status();
-                        status->set_code(proto::meta::SERVICE_NOT_READY);
-                        status->set_message("partition target does not match forwarded request");
-                        Finish(call);
+                    const bool prepared = !prepare_ || prepare_(call->context, context, &call->request, &response);
+                    if (prepared && forward_) {
+                        forward_(call->request,
+                                 response,
+                                 call->context.deadline(),
+                                 [this, call, completion](grpc::Status status) { Finish(call, status); });
                         return;
                     }
-                    if (const auto &forwarder = owner_->service_->forwarder_) {
-                        forwarder->Forward(call->request,
-                                           response,
-                                           call->context.deadline(),
-                                           [this, call, completion](grpc::Status status) { Finish(call, status); });
-                        return;
-                    }
-                    const bool prepared = prepare_(context, &call->request, &response);
                     reason = StopReason(*call);
                     if (prepared && !reason) {
                         run_(context, &call->request, &response);
@@ -361,7 +382,7 @@ private:
             task.on_discard = [this, call](ServiceRequestExecutor::CompletionToken) {
                 Reject(call, ServiceRequestExecutor::SubmitResult::kClosed);
             };
-            const auto result = owner_->executor_->TrySubmit(std::move(task));
+            const auto result = owner_->executor_->TrySubmit(std::move(task), admission_);
             if (result != ServiceRequestExecutor::SubmitResult::kAccepted) {
                 Reject(call, result);
             }
@@ -370,29 +391,66 @@ private:
         AsyncCalls *owner_;
         CqState *const cq_state_;
         const char *const name_;
+        Counter queue_full_counter_;
         RequestFn request_;
         PrepareFn prepare_;
         RunFn run_;
+        ForwardFn forward_;
+        const Admission admission_;
         const grpc::Status unexpected_error_{grpc::StatusCode::UNKNOWN, "Unexpected error in RPC handling"};
         const grpc::Status deadline_exceeded_{grpc::StatusCode::DEADLINE_EXCEEDED, "Request expired before execution"};
         const grpc::Status cancelled_{grpc::StatusCode::CANCELLED, "Request cancelled before execution"};
     };
 
+    template <typename Request, typename Response>
+    bool CheckPartitionTarget(grpc::ServerContext &rpc_context,
+                              RequestContext *request_context,
+                              const Request &request,
+                              Response &response) const {
+        const auto &guard = service_->route_guard_;
+        if (!guard || guard(rpc_context, MetaRoute(request))) {
+            return true;
+        }
+        auto *header = response.mutable_header();
+        header->set_request_id(request_context->request_id());
+        auto *status = header->mutable_status();
+        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_message("partition target does not match forwarded request");
+        return false;
+    }
+
+    template <typename Request, typename Response>
+    typename Method<Request, Response>::ForwardFn BindForwarder() const {
+        if (!service_->forwarder_) {
+            return {};
+        }
+        return [forwarder = service_->forwarder_](const Request &request,
+                                                 Response &response,
+                                                 auto deadline,
+                                                 auto finish) {
+            forwarder->Forward(request, response, deadline, std::move(finish));
+        };
+    }
+
     void RegisterMethods(CqState *cq_state) {
         auto *service = service_;
+        const auto queue_full = metrics_registry_->GetCounter("grpc.request_queue_full", {{"rpc_service", "meta"}});
 #define ADD_METHOD(method, request, response)                                                                          \
     AddMethod<proto::meta::request, proto::meta::response>(                                                            \
         cq_state,                                                                                                      \
         #method,                                                                                                       \
+        queue_full,                                                                                                    \
         [service](auto *context, auto *req, auto *writer, auto *cq, void *tag) {                                       \
             service->Request##method(context, req, writer, cq, cq, tag);                                               \
         },                                                                                                             \
-        [service](auto *context, const auto *req, auto *resp) {                                                        \
-            return service->Prepare##method(context, req, resp);                                                       \
+        [this, service](auto &rpc_context, auto *context, const auto *req, auto *resp) {                                \
+            return CheckPartitionTarget(rpc_context, context, *req, *resp) &&                                           \
+                   (service->forwarder_ || service->Prepare##method(context, req, resp));                             \
         },                                                                                                             \
         [service](auto *context, const auto *req, auto *resp) {                                                        \
             service->meta_service_impl_->method(context, req, resp);                                                   \
-        })
+        },                                                                                                             \
+        BindForwarder<proto::meta::request, proto::meta::response>())
         ADD_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse);
         ADD_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse);
         ADD_METHOD(GetCacheMeta, GetCacheMetaRequest, GetCacheMetaResponse);
@@ -409,13 +467,45 @@ private:
 #undef ADD_METHOD
     }
 
+    void RegisterKvMetaMethods(CqState *cq_state, KvMetaServiceGRpc *service) {
+        const auto queue_full = metrics_registry_->GetCounter("grpc.request_queue_full", {{"rpc_service", "kv_meta"}});
+#define ADD_KV_META_METHOD(method, request, response, admission)                                                       \
+    AddMethod<proto::kv_meta::request, proto::kv_meta::response>(                                                      \
+        cq_state,                                                                                                      \
+        "KvMeta." #method,                                                                                             \
+        queue_full,                                                                                                    \
+        [service](auto *context, auto *req, auto *writer, auto *cq, void *tag) {                                       \
+            service->Request##method(context, req, writer, cq, cq, tag);                                               \
+        },                                                                                                             \
+        nullptr,                                                                                                       \
+        [service](auto *context, const auto *req, auto *resp) { service->method(context, req, resp); },                \
+        {},                                                                                                            \
+        admission)
+        ADD_KV_META_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(Get, GetRequest, GetResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(PutStart, PutStartRequest, PutStartResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(PutFinish, PutFinishRequest, CommonResponse, Admission::kFinalizer);
+        ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse, Admission::kRegular);
+#undef ADD_KV_META_METHOD
+    }
+
     template <typename Request, typename Response, typename RequestFn, typename PrepareFn, typename RunFn>
-    void AddMethod(CqState *cq_state, const char *name, RequestFn request, PrepareFn prepare, RunFn run) {
-        methods_.push_back(std::make_unique<Method<Request, Response>>(this, cq_state, name, request, prepare, run));
+    void AddMethod(CqState *cq_state,
+                   const char *name,
+                   const Counter &queue_full,
+                   RequestFn request,
+                   PrepareFn prepare,
+                   RunFn run,
+                   typename Method<Request, Response>::ForwardFn forward = {},
+                   Admission admission = Admission::kRegular) {
+        methods_.push_back(std::make_unique<Method<Request, Response>>(
+            this, cq_state, name, queue_full, request, prepare, run, std::move(forward), admission));
     }
 
     MetaServiceGRpc *const service_;
     std::shared_ptr<ServiceRequestExecutor> executor_;
+    std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::unique_ptr<CqState>> cqs_;
     std::vector<std::thread> pollers_;
     std::mutex calls_mutex_;
@@ -434,9 +524,9 @@ MetaServiceGRpc::MetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_regist
                                  std::shared_ptr<RegistryManager> registry_manager,
                                  std::shared_ptr<ServiceRequestExecutor> executor,
                                  std::shared_ptr<MetricsLifecycle> metrics_lifecycle)
-    : MetaServiceMetricsBase(std::move(metrics_registry), registry_manager, std::move(metrics_lifecycle))
+    : MetaServiceMetricsBase(metrics_registry, registry_manager, std::move(metrics_lifecycle))
     , meta_service_impl_(std::move(meta_service_impl))
-    , async_calls_(std::make_unique<AsyncCalls>(this, std::move(executor))) {}
+    , async_calls_(std::make_unique<AsyncCalls>(this, std::move(executor), std::move(metrics_registry))) {}
 
 MetaServiceGRpc::~MetaServiceGRpc() = default;
 
@@ -446,8 +536,17 @@ void MetaServiceGRpc::Init() {
     }
 }
 
-bool MetaServiceGRpc::PrepareCompletionQueue(grpc::ServerBuilder &builder, std::size_t poller_count) {
-    return async_calls_->PrepareCompletionQueue(builder, poller_count);
+bool MetaServiceGRpc::RegisterAsyncServices(grpc::ServerBuilder &builder,
+                                            std::size_t poller_count,
+                                            KvMetaServiceGRpc *kv_meta_service) {
+    if (!async_calls_->PrepareCompletionQueue(builder, poller_count, kv_meta_service)) {
+        return false;
+    }
+    builder.RegisterService(this);
+    if (kv_meta_service) {
+        builder.RegisterService(kv_meta_service);
+    }
+    return true;
 }
 
 void MetaServiceGRpc::StartAccepting() { async_calls_->StartAccepting(); }

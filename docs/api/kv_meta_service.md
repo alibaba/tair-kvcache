@@ -56,7 +56,12 @@ KVMeta 为 embedding 等变长对象提供独立的 exact-key 元数据协议。
 不能确认远端 I/O 已停止时，不发送 `PutFinish`，尤其不能用全 `false` 触发地址回收。
 session 超时或切主后，服务端只清理遗留 `WRITING` metadata，不释放可能仍被写入的 PACE allocation。当前 PACE 接口没有写入隔离机制，这些孤儿 allocation 不会由 KVMeta 自动回收。
 
-transport error 代表结果可能未知，应先 `Get` 对账，不能盲目重试 mutation。
+只有收到明确的 `SERVICE_BUSY` 才能确认本次 `PutFinish` 未执行。
+`KvMetaObjectClient` 对提交和回滚沿用同一 session ID 和原掩码，按 1、2、4、8、16、32 ms 退避，最多重试 6 次。
+重试窗口从发出 `PutStart` 前开始计算，达到写会话时限后不再发起重试。持续队满仍会返回 `ER_SERVICE_BUSY`，可能遗留分配。
+
+已入队的 `PutFinish` 即使在等待期间发生 RPC 超时或客户端取消，worker 仍按原掩码处理。会话有效期、实例校验和停机策略继续生效。
+传输错误代表结果可能未知，应先 `Get` 对账，不能盲目重试 mutation。
 
 ## 删除
 
@@ -81,6 +86,7 @@ transport error 代表结果可能未知，应先 `Get` 对账，不能盲目重
 | `WRITE_IN_PROGRESS` | 相同 key 已有未结束写会话 |
 | `SESSION_NOT_FOUND` | write session 不存在或已过期 |
 | `SIZE_MISMATCH` | 已有对象 size 与请求不一致 |
+| `SERVICE_BUSY` | 业务线程池的等待队列已满 |
 | `RESOURCE_EXHAUSTED` | session 或后端资源不足 |
 | `IO_ERROR` | 存储或超时错误 |
 

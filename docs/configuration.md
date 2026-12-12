@@ -119,7 +119,7 @@ kvcm.service.admin_http_port=6492
 # 正数指定每个 HTTP 服务的 I/O 线程数。gRPC 线程数单独配置。
 kvcm.service.io_thread_num=2
 
-# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(2, 硬件并行数)。启用 KVMeta 的主监听端口取 max(32, 硬件并行数)，为同步 IO 留出并发余量。
+# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(3, 硬件并行数)。
 # Manager 开启 optimizer 事件发布时，主 Meta Server 的自动上限额外加上 max_subscribers，
 # 为长期订阅预留线程；独立 Admin Server 不增加。显式设置正数时仍作为总上限，不额外增加。
 # -1 沿用 gRPC 框架默认，不额外设限；显式上限必须 >= 2。
@@ -127,7 +127,7 @@ kvcm.service.io_thread_num=2
 # 不限制 HTTP、Meta 共享业务 worker、独立 CQ 轮询线程、后台任务及 gRPC 其他内部线程。
 # Admin/Debug 等同步 RPC 和 Optimizer 同步流式 RPC 仍占用该配额。
 # 同步 RPC 的线程配额耗尽时可能返回 RESOURCE_EXHAUSTED；异步 Meta 不再因该线程配额被拒绝。
-# Meta 默认使用最多 2048 个等待请求的业务队列；修改后需要重启。
+# Meta 和 KVMeta 共用业务队列。修改后需要重启。
 # 环境变量形式：kvcm_service_grpc_max_threads。
 kvcm.service.grpc_max_threads=0
 
@@ -157,7 +157,8 @@ kvcm.service.grpc_cq_thread_num=0
 # 环境变量形式：kvcm_service_worker_thread_num。
 kvcm.service.worker_thread_num=0
 
-# 默认最多 2048 个等待请求，不包括正在执行的任务。0 显式不限制，正数满时快速返回 SERVICE_BUSY。
+# 普通请求等待上限默认 2048，不含正在执行的任务。0 表示无界。
+# 有界队列为 KVMeta PutFinish 额外预留每个 worker 一个等待位，达到各自上限时返回 SERVICE_BUSY。
 # gRPC 拒绝仍是 transport OK + 业务 SERVICE_BUSY，不等价于原 RESOURCE_EXHAUSTED。
 # 环境变量形式：kvcm_service_worker_queue_capacity。
 kvcm.service.worker_queue_capacity=2048

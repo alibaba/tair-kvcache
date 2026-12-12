@@ -24,7 +24,9 @@
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
+#include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/grpc_service/meta_service_grpc.h"
+#include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/server.h"
 #include "src/master/service/service_request_executor.h"
@@ -61,6 +63,17 @@ public:
         response->set_is_health(true);
         return grpc::Status::OK;
     }
+
+    grpc::Status RemoveInstance(grpc::ServerContext *,
+                                const proto::admin::RemoveInstanceRequest *,
+                                proto::admin::CommonResponse *) override {
+        remove_entered.set_value();
+        release_remove.get_future().wait();
+        return grpc::Status::OK;
+    }
+
+    std::promise<void> remove_entered;
+    std::promise<void> release_remove;
 };
 
 struct RpcResult {
@@ -85,6 +98,21 @@ bool ReportResponseArena(MetaServiceGRpc *, RequestContext *, const Request *, R
 
 std::atomic<bool> migration_wait_entered{false};
 std::atomic<int> executed_cluster_calls{0};
+std::atomic<int> executed_put_start_calls{0};
+std::atomic<std::chrono::system_clock::time_point> queued_deadline{};
+
+bool CaptureDeadlineWithoutCancellation(const grpc::ServerContext *context) {
+    queued_deadline.store(context->deadline());
+    return false;
+}
+
+void CountPutStart(KvMetaServiceImpl *,
+                   RequestContext *,
+                   const proto::kv_meta::PutStartRequest *,
+                   proto::kv_meta::PutStartResponse *) {
+    ++executed_put_start_calls;
+}
+
 std::atomic<bool> block_next_decode{false};
 std::atomic<bool> decode_entered{false};
 std::shared_future<void> release_decode;
@@ -290,11 +318,17 @@ public:
     }
 
 protected:
+    // DoneTag can still call IsCancelled after the client has returned.
+    // Fixture members outlive the CQ join in TearDown, including on ASSERT failures.
+    Stub cancellation_stub_;
+
     void Start(std::size_t capacity = 0,
                bool mixed_admin = true,
                std::size_t worker_count = 1,
                std::shared_ptr<LeaderElector> elector = nullptr,
-               bool start_accepting = true) {
+               bool start_accepting = true,
+               bool enable_kv_meta = false,
+               int grpc_threads = 2) {
         executor_ = std::make_shared<ServiceRequestExecutor>();
         ASSERT_TRUE(executor_->Init(worker_count, capacity));
         metrics_ = std::make_shared<MetricsRegistry>();
@@ -309,14 +343,19 @@ protected:
         ASSERT_TRUE(grpc_reporter_->Init(cache_manager_, metrics_, ""));
 
         grpc::ServerBuilder builder;
-        EXPECT_EQ(2, ConfigureGrpcServer(builder, 2, 0, "meta", metrics_, grpc_reporter_));
+        EXPECT_EQ(grpc_threads, ConfigureGrpcServer(builder, grpc_threads, 0, "meta", metrics_, grpc_reporter_));
         builder.AddChannelArgument("grpc.so_reuseport", 0);
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port_);
-        builder.RegisterService(service_.get());
         if (mixed_admin) {
             builder.RegisterService(&admin_);
         }
-        ASSERT_TRUE(service_->PrepareCompletionQueue(builder, GetParam()));
+        if (enable_kv_meta) {
+            auto kv_meta_impl = std::make_shared<KvMetaServiceImpl>(cache_manager_, nullptr, grpc_reporter_, false);
+            kv_meta_impl->EnableLeaderOnlyRequests();
+            kv_meta_service_ = std::make_unique<KvMetaServiceGRpc>(metrics_, std::move(kv_meta_impl));
+            kv_meta_service_->Init();
+        }
+        ASSERT_TRUE(service_->RegisterAsyncServices(builder, GetParam(), kv_meta_service_.get()));
         server_ = builder.BuildAndStart();
         ASSERT_NE(nullptr, server_);
         ASSERT_GT(port_, 0);
@@ -376,6 +415,20 @@ protected:
         return GetClusterInfoOnChannel(channel_, context, instance_id);
     }
 
+    template <typename Request, typename Response>
+    std::pair<grpc::Status, Response> CallKvMeta(
+        grpc::Status (proto::kv_meta::MetaService::Stub::*method)(grpc::ClientContext *, const Request &, Response *),
+        std::chrono::milliseconds timeout = 2s) {
+        auto client = proto::kv_meta::MetaService::NewStub(channel_);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + timeout);
+        Request request;
+        request.set_trace_id("kvmeta-dispatch-test");
+        Response response;
+        auto status = (client.get()->*method)(&context, request, &response);
+        return {std::move(status), std::move(response)};
+    }
+
     std::future<RpcResult> BeginGetClusterInfo() {
         return std::async(std::launch::async, [this] { return GetClusterInfo(); });
     }
@@ -423,6 +476,35 @@ protected:
         EXPECT_TRUE(response.is_health());
     }
 
+    void CheckHealthWhileRemoveIsBlocked(grpc::StatusCode expected_status) {
+        auto entered = admin_.remove_entered.get_future();
+        auto removing = std::async(std::launch::async, [this] {
+            auto stub = proto::admin::AdminService::NewStub(channel_);
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + 5s);
+            proto::admin::RemoveInstanceRequest request;
+            proto::admin::CommonResponse response;
+            return stub->RemoveInstance(&context, request, &response);
+        });
+        EXPECT_EQ(std::future_status::ready, entered.wait_for(2s));
+        const auto snapshot = executor_->GetSnapshot();
+        EXPECT_EQ(0u, snapshot.running);
+        EXPECT_EQ(0u, snapshot.queued);
+
+        auto stub = proto::admin::AdminService::NewStub(channel_);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 2s);
+        proto::admin::CheckHealthRequest request;
+        proto::admin::CheckHealthResponse response;
+        EXPECT_EQ(expected_status, stub->CheckHealth(&context, request, &response).error_code());
+        if (expected_status == grpc::StatusCode::OK) {
+            EXPECT_TRUE(response.is_health());
+        }
+        EXPECT_EQ(std::future_status::timeout, removing.wait_for(0s));
+        admin_.release_remove.set_value();
+        EXPECT_TRUE(removing.get().ok());
+    }
+
     grpc::Status RawUnary(const std::string &method, const std::string &payload) {
         grpc::GenericStub stub(channel_);
         grpc::ClientContext context;
@@ -453,6 +535,7 @@ protected:
     std::shared_ptr<RegistryManager> registry_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetaServiceImpl> impl_;
+    std::unique_ptr<KvMetaServiceGRpc> kv_meta_service_;
     std::shared_ptr<MetaServiceGRpc> service_;
     SyncAdmin admin_;
     std::unique_ptr<grpc::Server> server_;
@@ -504,6 +587,103 @@ TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdm
     EXPECT_EQ("Leader elector not initialized", result.response.header().status().message());
     EXPECT_FALSE(result.response.header().request_id().empty());
     EXPECT_EQ(1u, GrpcResponseCount("OK"));
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, TwoSyncThreadsCanRejectAdminHealthWhileRemoveIsRunning) {
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    CheckHealthWhileRemoveIsBlocked(grpc::StatusCode::RESOURCE_EXHAUSTED);
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, LowCoreAutomaticQuotaKeepsAdminHealthAvailable) {
+    const int threads = ResolveGrpcMaxThreads(0, 2);
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true, threads));
+    CheckHealthWhileRemoveIsBlocked(grpc::StatusCode::OK);
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminResponsive) {
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto pending =
+        std::async(std::launch::async, [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::Get); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    const auto meta_queue_full = metrics_->GetCounter("grpc.request_queue_full", {{"rpc_service", "meta"}});
+    const auto kv_meta_queue_full = metrics_->GetCounter("grpc.request_queue_full", {{"rpc_service", "kv_meta"}});
+    const auto meta = GetClusterInfo();
+    EXPECT_TRUE(meta.status.ok());
+    EXPECT_EQ(proto::meta::SERVICE_BUSY, meta.response.header().status().code());
+    EXPECT_EQ(1u, meta_queue_full.Get());
+    EXPECT_EQ(0u, kv_meta_queue_full.Get());
+    const auto [status, response] = CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart);
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(proto::kv_meta::SERVICE_BUSY, response.header().status().code());
+    EXPECT_EQ(static_cast<int>(meta.response.header().status().code()),
+              static_cast<int>(response.header().status().code()));
+    EXPECT_EQ("service request queue is full", response.header().status().message());
+    EXPECT_FALSE(response.header().request_id().empty());
+    const auto trim = CallKvMeta(&proto::kv_meta::MetaService::Stub::Trim);
+    EXPECT_EQ(grpc::StatusCode::UNIMPLEMENTED, trim.first.error_code());
+    EXPECT_EQ(2u, executor_->GetSnapshot().rejected);
+    EXPECT_EQ(1u, meta_queue_full.Get());
+    EXPECT_EQ(1u, kv_meta_queue_full.Get());
+    CheckAdmin(channel_);
+
+    ReleaseWorker();
+    const auto [get_status, get_response] = pending.get();
+    EXPECT_TRUE(get_status.ok());
+    EXPECT_EQ(proto::kv_meta::SERVICE_NOT_READY, get_response.header().status().code());
+
+    using KvMetaStub = proto::kv_meta::MetaService::Stub;
+    const auto check_dispatched = [this](auto method) {
+        const auto [rpc_status, rpc_response] = CallKvMeta(method);
+        EXPECT_TRUE(rpc_status.ok());
+        EXPECT_EQ(proto::kv_meta::SERVICE_NOT_READY, rpc_response.header().status().code());
+        EXPECT_FALSE(rpc_response.header().request_id().empty());
+    };
+    check_dispatched(&KvMetaStub::RegisterInstance);
+    check_dispatched(&KvMetaStub::GetInstanceInfo);
+    check_dispatched(&KvMetaStub::PutStart);
+    check_dispatched(&KvMetaStub::PutFinish);
+    check_dispatched(&KvMetaStub::Remove);
+    ASSERT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().execution_time.count == 7; }));
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, QueuedKvMetaCallsObserveDeadlineAndDiscardOnShutdown) {
+    ASSERT_NO_FATAL_FAILURE(Start(2, true, 1, nullptr, true, true));
+    Stub stub;
+    stub.set(ADDR(KvMetaServiceImpl, PutStart), CountPutStart);
+    executed_put_start_calls = 0;
+    // A cancellation notification must not mask a missing deadline check.
+    queued_deadline.store({});
+    cancellation_stub_.set(ADDR(grpc::ServerContext, IsCancelled), CaptureDeadlineWithoutCancellation);
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto timed_out = std::async(std::launch::async,
+                                [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart, 750ms); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    EXPECT_EQ(grpc::StatusCode::DEADLINE_EXCEEDED, timed_out.get().first.error_code());
+    // The rounded server deadline can trail the client's timeout.
+    EXPECT_TRUE(WaitUntil([] {
+        const auto deadline = queued_deadline.load();
+        return deadline != std::chrono::system_clock::time_point{} && deadline <= std::chrono::system_clock::now();
+    }));
+    ReleaseWorker();
+    executor_->Drain();
+    EXPECT_EQ(2u, executor_->GetSnapshot().execution_time.count);
+    EXPECT_EQ(0, executed_put_start_calls.load());
+    EXPECT_TRUE(CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart).first.ok());
+    EXPECT_EQ(1, executed_put_start_calls.load());
+
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto discard =
+        std::async(std::launch::async, [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::PutFinish); });
+    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+    executor_->CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+    const auto [status, response] = discard.get();
+    EXPECT_TRUE(status.ok());
+    EXPECT_EQ(proto::kv_meta::SERVER_NOT_LEADER, response.header().status().code());
+    EXPECT_FALSE(response.header().request_id().empty());
+    EXPECT_EQ(1u, executor_->GetSnapshot().discarded);
+    EXPECT_EQ(0u, metrics_->GetCounter("grpc.request_queue_full", {{"rpc_service", "kv_meta"}}).Get());
+    ReleaseWorker();
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, DefaultQueueDoesNotRejectWhenWorkerIsBusy) {
@@ -1090,7 +1270,7 @@ TEST_P(MetaServiceGrpcDispatchTest, CancellationDuringCollectorLookupDoesNotExec
     Stub stub;
     stub.set(ADDR(RegistryManager, GetInstanceGroupName), PauseCollectorLookup);
     stub.set(ADDR(MetaServiceImpl, GetClusterInfo), CountClusterCall);
-    stub.set(ADDR(grpc::ServerContext, IsCancelled), ObserveCancelledDoneTag);
+    cancellation_stub_.set(ADDR(grpc::ServerContext, IsCancelled), ObserveCancelledDoneTag);
 
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 15s);
@@ -1195,8 +1375,7 @@ TEST_P(MetaServiceGrpcDispatchTest, FailedBindCanStopPreparedPollerWithoutPostin
     ConfigureGrpcServer(builder, 2, 0, "failed-bind", metrics_, nullptr);
     builder.AddChannelArgument("grpc.so_reuseport", 0);
     builder.AddListeningPort("127.0.0.1:" + std::to_string(port_), grpc::InsecureServerCredentials());
-    builder.RegisterService(&second);
-    ASSERT_TRUE(second.PrepareCompletionQueue(builder, GetParam()));
+    ASSERT_TRUE(second.RegisterAsyncServices(builder, GetParam()));
     auto failed = builder.BuildAndStart();
     EXPECT_EQ(nullptr, failed);
     second.StopAccepting();
@@ -1302,8 +1481,7 @@ TEST_P(MetaServiceGrpcDispatchTest, ConcurrentMultiChannelTrafficAndShutdownDrai
         ConfigureGrpcServer(builder, -1, 0, "multi-cq-stress", metrics, grpc_reporter);
         builder.AddChannelArgument("grpc.so_reuseport", 0);
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-        builder.RegisterService(service.get());
-        ASSERT_TRUE(service->PrepareCompletionQueue(builder, poller_count));
+        ASSERT_TRUE(service->RegisterAsyncServices(builder, poller_count));
         auto server = builder.BuildAndStart();
         ASSERT_NE(nullptr, server);
         ASSERT_GT(port, 0);
