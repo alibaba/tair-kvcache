@@ -83,7 +83,9 @@ public:
     };
     virtual int ReadDrainGraceMs() const { return 0; }
     virtual bool UsesSynchronousHostRead(const BlockBuffers &) const { return false; }
-    // On return every destination is reusable, including on submission error.
+    // Destinations may be reused on ER_OK, ER_SDK_TIMEOUT_BUFFER_SAFE, or ER_SDK_ERROR_BUFFER_SAFE.
+    // On ER_SDK_TIMEOUT or ER_SDKREAD_ERROR, keep them isolated: a legacy Provider may still be
+    // writing after an accepted Push.
     virtual SynchronousReadResult GetSynchronousHost(const std::vector<DataStorageUri> &, const BlockBuffers &,
                                                       int64_t) {
         return {ER_SDK_ERROR_BUFFER_SAFE};
