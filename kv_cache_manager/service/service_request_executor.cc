@@ -18,14 +18,17 @@ struct ServiceRequestExecutor::State {
         std::chrono::steady_clock::time_point enqueued_at;
     };
 
-    explicit State(std::size_t capacity) : queue_capacity(capacity) {}
+    State(std::size_t capacity, std::size_t finalizer_reserve)
+        : queue_capacity(capacity), finalizer_reserve(finalizer_reserve) {}
 
-    std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit = false) {
+    std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit, Admission admission) {
         if (closed) {
             ++rejected;
             return SubmitResult::kClosed;
         }
-        if (over_protocol_limit || (queue_capacity != 0 && queue.size() >= queue_capacity)) {
+        const bool full = queue_capacity != 0 && queue.size() >= queue_capacity &&
+                          (admission == Admission::kRegular || queue.size() - queue_capacity >= finalizer_reserve);
+        if (over_protocol_limit || full) {
             ++rejected;
             return SubmitResult::kFull;
         }
@@ -62,6 +65,7 @@ struct ServiceRequestExecutor::State {
     std::condition_variable changed;
     std::deque<Entry> queue;
     const std::size_t queue_capacity;
+    const std::size_t finalizer_reserve;
     bool closed = false;
     std::size_t running = 0;
     std::size_t discarding = 0;
@@ -104,7 +108,7 @@ bool ServiceRequestExecutor::InitWithThreadFactory(std::size_t worker_count,
     if (worker_count == 0 || state_) {
         return false;
     }
-    state_ = std::make_shared<State>(queue_capacity);
+    state_ = std::make_shared<State>(queue_capacity, worker_count);
     workers_.reserve(worker_count);
     for (std::size_t i = 0; i < worker_count; ++i) {
         try {
@@ -125,7 +129,7 @@ ServiceRequestExecutor::~ServiceRequestExecutor() {
     Join();
 }
 
-ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request task) {
+ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request task, Admission admission) {
     if (!task.run || !task.on_discard) {
         return SubmitResult::kInvalid;
     }
@@ -139,7 +143,7 @@ ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request t
     std::shared_ptr<CompletionLease> lease;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (auto rejection = state_->RejectIfUnavailable()) {
+        if (auto rejection = state_->RejectIfUnavailable(false, admission)) {
             return *rejection;
         }
         lease = std::make_shared<CompletionLease>(state_);
@@ -157,12 +161,12 @@ ServiceRequestExecutor::SubmitResult ServiceRequestExecutor::TrySubmit(Request t
 }
 
 std::optional<ServiceRequestExecutor::SubmitResult>
-ServiceRequestExecutor::RejectIfUnavailable(bool over_protocol_limit) {
+ServiceRequestExecutor::RejectIfUnavailable(bool over_protocol_limit, Admission admission) {
     if (!state_) {
         return SubmitResult::kClosed;
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
-    return state_->RejectIfUnavailable(over_protocol_limit);
+    return state_->RejectIfUnavailable(over_protocol_limit, admission);
 }
 
 void ServiceRequestExecutor::CloseAdmission(ShutdownMode mode) {

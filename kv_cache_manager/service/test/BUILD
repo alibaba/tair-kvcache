@@ -379,7 +379,11 @@ cc_test(
         "//kv_cache_manager/manager:kv_meta_manager",
         "//kv_cache_manager/manager:startup_config_loader",
         "//kv_cache_manager/metrics:metrics_registry",
+        "//kv_cache_manager/protocol/protobuf:service_cc_grpc",
         "//kv_cache_manager/protocol/protobuf:service_cc_proto",
         "//kv_cache_manager/service:kv_meta_service_impl",
+        "//kv_cache_manager/service:meta_service_impl",
+        "//kv_cache_manager/service:service_request_executor",
+        "//kv_cache_manager/service/grpc_service",
     ],
 )

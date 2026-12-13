@@ -70,6 +70,29 @@ TEST(ServiceRequestExecutorTest, EarlyRejectionCountsOnceAndDoesNotReserveQueueS
     executor.Drain();
 }
 
+TEST(ServiceRequestExecutorTest, FinalizerReserveIsBoundedEvenAfterSuccessfulPreflight) {
+    Gate gate;
+    Executor executor;
+    ASSERT_TRUE(executor.Init(2, 1));
+    for (int i = 1; i <= 2; ++i) {
+        ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { gate.Enter(); })));
+        ASSERT_TRUE(gate.WaitForArrivals(i));
+    }
+    const auto task = MakeTask([](Token) {});
+    constexpr auto finalizer = Executor::Admission::kFinalizer;
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task));
+    EXPECT_EQ(Result::kFull, executor.TrySubmit(task));
+    EXPECT_FALSE(executor.RejectIfUnavailable(false, finalizer));
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(Result::kFull, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(3u, executor.GetSnapshot().queued);
+    executor.CloseAdmission(Mode::kDrain);
+    EXPECT_EQ(Result::kClosed, executor.TrySubmit(task, finalizer));
+    gate.Open();
+    executor.Drain();
+}
+
 TEST(ServiceRequestExecutorTest, QueueWaitEndsWhenWorkerClaimsTask) {
     Gate gate;
     Executor executor;

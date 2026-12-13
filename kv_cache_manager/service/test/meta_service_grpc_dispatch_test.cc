@@ -61,6 +61,17 @@ public:
         response->set_is_health(true);
         return grpc::Status::OK;
     }
+
+    grpc::Status RemoveInstance(grpc::ServerContext *,
+                                const proto::admin::RemoveInstanceRequest *,
+                                proto::admin::CommonResponse *) override {
+        remove_entered.set_value();
+        release_remove.get_future().wait();
+        return grpc::Status::OK;
+    }
+
+    std::promise<void> remove_entered;
+    std::promise<void> release_remove;
 };
 
 struct RpcResult {
@@ -85,6 +96,21 @@ bool ReportResponseArena(MetaServiceGRpc *, RequestContext *, const Request *, R
 
 std::atomic<bool> migration_wait_entered{false};
 std::atomic<int> executed_cluster_calls{0};
+std::atomic<int> executed_put_start_calls{0};
+std::atomic<std::chrono::system_clock::time_point> queued_deadline{};
+
+bool CaptureDeadlineWithoutCancellation(const grpc::ServerContext *context) {
+    queued_deadline.store(context->deadline());
+    return false;
+}
+
+void CountPutStart(KvMetaServiceImpl *,
+                   RequestContext *,
+                   const proto::kv_meta::PutStartRequest *,
+                   proto::kv_meta::PutStartResponse *) {
+    ++executed_put_start_calls;
+}
+
 std::atomic<bool> block_next_decode{false};
 std::atomic<bool> decode_entered{false};
 std::shared_future<void> release_decode;
@@ -279,7 +305,8 @@ protected:
                std::size_t worker_count = 1,
                std::shared_ptr<LeaderElector> elector = nullptr,
                bool start_accepting = true,
-               bool enable_kv_meta = false) {
+               bool enable_kv_meta = false,
+               int grpc_threads = 2) {
         executor_ = std::make_shared<ServiceRequestExecutor>();
         ASSERT_TRUE(executor_->Init(worker_count, capacity));
         metrics_ = std::make_shared<MetricsRegistry>();
@@ -294,7 +321,7 @@ protected:
         ASSERT_TRUE(grpc_reporter_->Init(cache_manager_, metrics_, ""));
 
         grpc::ServerBuilder builder;
-        EXPECT_EQ(2, ConfigureGrpcServer(builder, 2, 0, "meta", metrics_, grpc_reporter_));
+        EXPECT_EQ(grpc_threads, ConfigureGrpcServer(builder, grpc_threads, 0, "meta", metrics_, grpc_reporter_));
         builder.AddChannelArgument("grpc.so_reuseport", 0);
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port_);
         builder.RegisterService(service_.get());
@@ -414,6 +441,35 @@ protected:
         EXPECT_TRUE(response.is_health());
     }
 
+    void CheckHealthWhileRemoveIsBlocked(grpc::StatusCode expected_status) {
+        auto entered = admin_.remove_entered.get_future();
+        auto removing = std::async(std::launch::async, [this] {
+            auto stub = proto::admin::AdminService::NewStub(channel_);
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + 5s);
+            proto::admin::RemoveInstanceRequest request;
+            proto::admin::CommonResponse response;
+            return stub->RemoveInstance(&context, request, &response);
+        });
+        EXPECT_EQ(std::future_status::ready, entered.wait_for(2s));
+        const auto snapshot = executor_->GetSnapshot();
+        EXPECT_EQ(0u, snapshot.running);
+        EXPECT_EQ(0u, snapshot.queued);
+
+        auto stub = proto::admin::AdminService::NewStub(channel_);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 2s);
+        proto::admin::CheckHealthRequest request;
+        proto::admin::CheckHealthResponse response;
+        EXPECT_EQ(expected_status, stub->CheckHealth(&context, request, &response).error_code());
+        if (expected_status == grpc::StatusCode::OK) {
+            EXPECT_TRUE(response.is_health());
+        }
+        EXPECT_EQ(std::future_status::timeout, removing.wait_for(0s));
+        admin_.release_remove.set_value();
+        EXPECT_TRUE(removing.get().ok());
+    }
+
     grpc::Status RawUnary(const std::string &method, const std::string &payload) {
         grpc::GenericStub stub(channel_);
         grpc::ClientContext context;
@@ -498,6 +554,17 @@ TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdm
     EXPECT_EQ(1u, GrpcResponseCount("OK"));
 }
 
+TEST_P(MetaServiceGrpcDispatchTest, TwoSyncThreadsCanRejectAdminHealthWhileRemoveIsRunning) {
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    CheckHealthWhileRemoveIsBlocked(grpc::StatusCode::RESOURCE_EXHAUSTED);
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, LowCoreAutomaticQuotaKeepsAdminHealthAvailable) {
+    const int threads = ResolveGrpcMaxThreads(0, 2, 0, /*has_sync_admin=*/true);
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true, threads));
+    CheckHealthWhileRemoveIsBlocked(grpc::StatusCode::OK);
+}
+
 TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminResponsive) {
     ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
@@ -541,13 +608,28 @@ TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminRespons
 
 TEST_P(MetaServiceGrpcDispatchTest, QueuedKvMetaCallsObserveDeadlineAndDiscardOnShutdown) {
     ASSERT_NO_FATAL_FAILURE(Start(2, true, 1, nullptr, true, true));
+    Stub stub;
+    stub.set(ADDR(KvMetaServiceImpl, PutStart), CountPutStart);
+    executed_put_start_calls = 0;
+    // A cancellation notification must not mask a missing deadline check.
+    queued_deadline.store({});
+    stub.set(ADDR(grpc::ServerContext, IsCancelled), CaptureDeadlineWithoutCancellation);
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
     auto timed_out = std::async(std::launch::async,
                                 [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart, 750ms); });
     EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
     EXPECT_EQ(grpc::StatusCode::DEADLINE_EXCEEDED, timed_out.get().first.error_code());
+    // The rounded server deadline can trail the client's timeout.
+    EXPECT_TRUE(WaitUntil([] {
+        const auto deadline = queued_deadline.load();
+        return deadline != std::chrono::system_clock::time_point{} && deadline <= std::chrono::system_clock::now();
+    }));
     ReleaseWorker();
-    EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().execution_time.count == 2; }));
+    executor_->Drain();
+    EXPECT_EQ(2u, executor_->GetSnapshot().execution_time.count);
+    EXPECT_EQ(0, executed_put_start_calls.load());
+    EXPECT_TRUE(CallKvMeta(&proto::kv_meta::MetaService::Stub::PutStart).first.ok());
+    EXPECT_EQ(1, executed_put_start_calls.load());
 
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
     auto discard =

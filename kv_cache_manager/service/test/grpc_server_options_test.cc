@@ -136,6 +136,10 @@ TEST(GrpcMaxThreadsTest, ResolvesConfiguredAndAutomaticLimits) {
 }
 
 TEST(GrpcMaxThreadsTest, ReservesStreamThreadsOnlyForAutomaticLimits) {
+    EXPECT_EQ(3, ResolveGrpcMaxThreads(0, 2, 0, /*has_sync_admin=*/true));
+    EXPECT_EQ(7, ResolveGrpcMaxThreads(0, 1, 4, /*has_sync_admin=*/true));
+    EXPECT_EQ(2, ResolveGrpcMaxThreads(2, 2, 4, /*has_sync_admin=*/true));
+    EXPECT_EQ(-1, ResolveGrpcMaxThreads(-1, 2, 4, /*has_sync_admin=*/true));
     EXPECT_EQ(6, ResolveGrpcMaxThreads(0, 2, 4));
     EXPECT_EQ(6, ResolveGrpcMaxThreads(0, 1, 4));
     EXPECT_EQ(6, ResolveGrpcMaxThreads(0, 0, 4));

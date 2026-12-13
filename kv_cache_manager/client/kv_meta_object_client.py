@@ -329,14 +329,15 @@ def _mutation_outcome_is_unknown(pybind: Any, code: Any) -> bool:
 
 
 def _remove_outcome_is_unknown(pybind: Any, code: Any) -> bool:
-    # Service errors can follow partial deletion. Only these local rejections
-    # prove that Remove did not dispatch a mutation.
+    # Most service errors can follow partial deletion. These rejections
+    # guarantee that the batch never reached the mutation handler.
     return not any(
         _matches_native_code(pybind, code, name, value)
         for name, value in (
             ("ER_INVALID_STUB", 1),
             ("ER_INVALID_PARAMS", 3),
             ("ER_CLIENT_NOT_EXISTS", 15),
+            ("ER_SERVICE_BUSY", 57),
             ("ER_SDK_TIMEOUT", 100),
         )
     )

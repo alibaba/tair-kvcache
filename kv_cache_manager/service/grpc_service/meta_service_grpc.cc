@@ -146,6 +146,8 @@ private:
         virtual void Complete(bool ok) = 0;
     };
 
+    using Admission = ServiceRequestExecutor::Admission;
+
     struct MethodBase {
         virtual ~MethodBase() = default;
         virtual void Post() = 0;
@@ -183,13 +185,15 @@ private:
                const char *name,
                RequestFn request,
                PrepareFn prepare,
-               RunFn run)
+               RunFn run,
+               Admission admission)
             : owner_(owner)
             , cq_(cq)
             , name_(name)
             , request_(std::move(request))
             , prepare_(std::move(prepare))
-            , run_(std::move(run)) {}
+            , run_(std::move(run))
+            , admission_(admission) {}
 
         void Post() noexcept override {
             // Register the lease before closing admission. Issue RequestX outside
@@ -300,7 +304,7 @@ private:
                 Finish(call, deadline_exceeded_);
                 return;
             }
-            if (const auto rejection = owner_->executor_->RejectIfUnavailable()) {
+            if (const auto rejection = owner_->executor_->RejectIfUnavailable(false, admission_)) {
                 Reject(call, *rejection);
                 return;
             }
@@ -335,7 +339,7 @@ private:
             task.on_discard = [this, call](ServiceRequestExecutor::CompletionToken) {
                 Reject(call, ServiceRequestExecutor::SubmitResult::kClosed);
             };
-            const auto result = owner_->executor_->TrySubmit(std::move(task));
+            const auto result = owner_->executor_->TrySubmit(std::move(task), admission_);
             if (result != ServiceRequestExecutor::SubmitResult::kAccepted) {
                 Reject(call, result);
             }
@@ -347,6 +351,7 @@ private:
         RequestFn request_;
         PrepareFn prepare_;
         RunFn run_;
+        const Admission admission_;
         const grpc::Status unexpected_error_{grpc::StatusCode::UNKNOWN, "Unexpected error in RPC handling"};
         const grpc::Status deadline_exceeded_{grpc::StatusCode::DEADLINE_EXCEEDED, "Request expired before execution"};
         const grpc::Status cancelled_{grpc::StatusCode::CANCELLED, "Request cancelled before execution"};
@@ -384,7 +389,7 @@ private:
     }
 
     void RegisterKvMetaMethods(grpc::ServerCompletionQueue *cq, KvMetaServiceGRpc *service) {
-#define ADD_KV_META_METHOD(method, request, response)                                                                  \
+#define ADD_KV_META_METHOD(method, request, response, admission)                                                       \
     AddMethod<proto::kv_meta::request, proto::kv_meta::response>(                                                      \
         cq,                                                                                                            \
         "KvMeta." #method,                                                                                             \
@@ -392,19 +397,26 @@ private:
             service->Request##method(context, req, writer, cq, cq, tag);                                               \
         },                                                                                                             \
         nullptr,                                                                                                       \
-        [service](auto *context, const auto *req, auto *resp) { service->method(context, req, resp); })
-        ADD_KV_META_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse);
-        ADD_KV_META_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse);
-        ADD_KV_META_METHOD(Get, GetRequest, GetResponse);
-        ADD_KV_META_METHOD(PutStart, PutStartRequest, PutStartResponse);
-        ADD_KV_META_METHOD(PutFinish, PutFinishRequest, CommonResponse);
-        ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse);
+        [service](auto *context, const auto *req, auto *resp) { service->method(context, req, resp); },                \
+        admission)
+        ADD_KV_META_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(Get, GetRequest, GetResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(PutStart, PutStartRequest, PutStartResponse, Admission::kRegular);
+        ADD_KV_META_METHOD(PutFinish, PutFinishRequest, CommonResponse, Admission::kFinalizer);
+        ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse, Admission::kRegular);
 #undef ADD_KV_META_METHOD
     }
 
     template <typename Request, typename Response, typename RequestFn, typename PrepareFn, typename RunFn>
-    void AddMethod(grpc::ServerCompletionQueue *cq, const char *name, RequestFn request, PrepareFn prepare, RunFn run) {
-        methods_.push_back(std::make_unique<Method<Request, Response>>(this, cq, name, request, prepare, run));
+    void AddMethod(grpc::ServerCompletionQueue *cq,
+                   const char *name,
+                   RequestFn request,
+                   PrepareFn prepare,
+                   RunFn run,
+                   Admission admission = Admission::kRegular) {
+        methods_.push_back(std::make_unique<Method<Request, Response>>(
+            this, cq, name, request, prepare, run, admission));
     }
 
     MetaServiceGRpc *const service_;

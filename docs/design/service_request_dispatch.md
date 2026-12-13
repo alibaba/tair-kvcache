@@ -45,12 +45,14 @@ gRPC Call 持有请求、响应、ServerContext 和 writer，最后 Finish CQ �
 | 配置 | 默认 | 含义 |
 |---|---|---|
 | `kvcm.service.worker_thread_num` | `0` | 正数指定 worker 数；0 沿用正数 `grpc_max_threads`，否则取 `max(2, hardware_concurrency())` |
-| `kvcm.service.worker_queue_capacity` | `2048` | 等待请求上限，不含运行中请求；显式 0 不限制 |
+| `kvcm.service.worker_queue_capacity` | `2048` | 普通请求的入队上限，不含运行中请求。显式 0 不限制 |
 | `kvcm.service.grpc_cq_thread_num` | `2` | CQ poller 数，必须为正数 |
 | `kvcm.service.worker_shutdown_mode` | `discard_pending` | 也支持 drain |
 
 支持配置文件、`-e key=value` 和将点替换为下划线的环境变量，重启生效。
-队列满时直接拒绝。Meta 和 KVMeta 均返回 SERVICE_BUSY，消息为 `service request queue is full`。请求在节点停机时尚未进入业务处理，节点返回 SERVER_NOT_LEADER，支持故障切换的客户端可以重新发现 Leader 并重试。
+有界队列的普通请求在等待数达到配置容量时被拒绝。`PutFinish` 用于提交或回滚已分配的写会话，可额外使用每个 worker 一个等待位。
+预检和最终入队都检查相同的上限。所有请求仍按 FIFO 排队，等待期间仍受 deadline 和停机策略约束。
+达到对应上限时，Meta 和 KVMeta 均返回 SERVICE_BUSY，消息为 `service request queue is full`。请求在节点停机时尚未进入业务处理，节点返回 SERVER_NOT_LEADER，支持故障切换的客户端可以重新发现 Leader 并重试。
 受理阶段的拒绝通过聚合计数记录，并跳过业务 access log 和实例级指标采集。
 gRPC transport 仍为 OK。两套 SDK 均将 SERVICE_BUSY 映射为 ER_SERVICE_BUSY，并停止本次请求。
 队列容量限制请求数。HTTP ReportEvent 另设 64 MiB 在途请求体预算，覆盖解析、排队和响应发送；预算耗尽返回 SERVICE_BUSY，也计入 rejected。该预算按原始 body 计量，不是进程 RSS 上限，也不限制其他请求。
@@ -67,7 +69,7 @@ grpc_max_threads 继续限制同步 Admin/Debug 和 Optimizer；正数也作为�
 | 指标 | 口径 |
 |---|---|
 | `service.request_queue_capacity` | 配置容量，0 为显式无界 |
-| `service.request_queue_length` | 快照时等待请求数 |
+| `service.request_queue_length` | 快照时等待请求数，包含使用预留位置的 PutFinish，可能高于配置容量 |
 | `service.request_queue_length_max` | 上次采样到本次采样的峰值 |
 | `service.request_queue_length_avg` | 同窗口时间加权平均，队列每次变化累积面积后除以窗口时长 |
 | `service.request_running` | 已领取尚未完成数 |

@@ -383,7 +383,8 @@ bool Server::StartRpcServer() {
                             "meta",
                             metrics_registry_,
                             metrics_reporter_,
-                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
+                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0,
+                            !use_separate_admin_server);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(meta_service_.get());
     if (optimizer_event_service_) {
@@ -434,7 +435,9 @@ bool Server::StartSeparateAdminRpcServer() {
                                                 config_.GetServiceGrpcMemoryQuotaBytes(),
                                                 "admin",
                                                 metrics_registry_,
-                                                metrics_reporter_);
+                                                metrics_reporter_,
+                                                0,
+                                                /*has_sync_admin=*/true);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(admin_service_.get());
     if (config_.IsEnableDebugService()) {
