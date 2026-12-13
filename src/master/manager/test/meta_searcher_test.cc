@@ -823,6 +823,22 @@ TEST_F(MetaSearcherTest, TestBatchAddLocation) {
     }
 }
 
+TEST_F(MetaSearcherTest, BatchAddLocationCountsOnlyValidSizes) {
+    const auto storage = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const std::vector<LocationSpec> specs = {
+        LocationSpec("tp0", "tair://pool/1/tp0?size=16"),
+        LocationSpec("tp1", "tair://pool/1/tp1"),
+        LocationSpec("tp2", "tair://pool/1/tp2?size=invalid"),
+    };
+    const CacheLocationVector locations = {std::make_shared<CacheLocation>(storage, specs.size(), specs)};
+    std::vector<MetaSearcher::AddLocationResult> results;
+
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchAddLocation(request_context_.get(), {1}, locations, results));
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_OK, results[0].ec);
+    EXPECT_EQ(16u, meta_indexer_->GetStorageUsageByType(storage));
+}
+
 TEST_F(MetaSearcherTest, TestBatchAddLocationReturnsAlignedPartialResults) {
     meta_indexer_->batch_key_size_ = 1;
     meta_indexer_->max_key_count_ = 1;
