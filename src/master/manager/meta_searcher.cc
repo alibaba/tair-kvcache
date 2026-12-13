@@ -2855,7 +2855,7 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         std::uint64_t sz = 0;
         for (const auto &loc_spec : locations[index]->location_specs()) {
             if (DataStorageUri ds_uri(loc_spec.uri()); ds_uri.Valid()) {
-                std::uint64_t spec_sz;
+                std::uint64_t spec_sz = 0;
                 ds_uri.GetParamAs<std::uint64_t>("size", spec_sz);
                 sz += spec_sz;
             }
