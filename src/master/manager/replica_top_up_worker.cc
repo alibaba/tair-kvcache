@@ -954,8 +954,18 @@ void ReplicaTopUpWorker::ReleaseDestination(RequestContext *request_context,
         return;
     }
     std::vector<std::vector<ErrorCode>> delete_results;
-    const ErrorCode delete_ec =
-        meta_searcher.BatchDeleteLocations(request_context, {block_key}, {{dst_location_id}}, delete_results);
+    // 沿用 #481 去掉默认参数之前的口径。走到这里时 CAS 到 CLS_DELETING 已成功、URI 也已全部
+    // 删除，元数据条目必然存在，故不需要 force_delete_on_noent（且它与 adjust_storage_usage
+    // 互斥）；目标 GA 占用的用量与回收计数都要随本次删除归还。
+    const ErrorCode delete_ec = meta_searcher.BatchDeleteLocations(request_context,
+                                                                  {block_key},
+                                                                  {{dst_location_id}},
+                                                                  delete_results,
+                                                                  /*expected_location_values=*/{},
+                                                                  /*adjust_storage_usage=*/true,
+                                                                  /*adjust_reclaimed_key_count=*/true,
+                                                                  /*maintenance_no_touch=*/false,
+                                                                  /*force_delete_on_noent=*/false);
     if (delete_ec != EC_OK) {
         KVCM_LOG_WARN("[%s] top-up dst metadata delete failed, instance %s block_key %ld location %s ec %d",
                       trace_id.c_str(),
