@@ -59,6 +59,8 @@ public:
     uint32_t GetMetaQueryWorkerCount() const { return meta_query_worker_count_; }
     uint32_t GetMetaQueryParallelThreshold() const { return meta_query_parallel_threshold_; }
     uint32_t GetMetaQueryChunkSize() const { return meta_query_chunk_size_; }
+    uint32_t GetWriteLocationManagerSessionShardCount() const { return write_location_manager_session_shard_count_; }
+    uint32_t GetWriteLocationManagerLocationShardCount() const { return write_location_manager_location_shard_count_; }
     uint64_t GetCacheReclaimerKeySamplingSizeTotal() { return cache_reclaimer_key_sampling_size_total_; }
     uint64_t GetCacheReclaimerKeySamplingSizePerTask() { return cache_reclaimer_key_sampling_size_per_task_; }
     uint64_t GetCacheReclaimerDelBatchSize() { return cache_reclaimer_del_batch_size_; }
@@ -156,6 +158,8 @@ private:
     uint32_t meta_query_worker_count_ = 0;
     uint32_t meta_query_parallel_threshold_ = 0;
     uint32_t meta_query_chunk_size_ = 0;
+    uint32_t write_location_manager_session_shard_count_ = 0;
+    uint32_t write_location_manager_location_shard_count_ = 0;
     uint64_t cache_reclaimer_key_sampling_size_total_ = 0;
     uint64_t cache_reclaimer_key_sampling_size_per_task_ = 0;
     uint64_t cache_reclaimer_del_batch_size_ = 0;

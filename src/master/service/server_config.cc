@@ -13,6 +13,7 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/string_util.h"
 #include "src/master/manager/cache_garbage_collector.h"
+#include "src/master/manager/write_location_manager.h"
 #include "src/master/metrics/metrics_reporter_factory.h"
 #include "src/master/metrics/prometheus_exporter.h"
 #include "src/master/service/util/report_event_body_budget.h"
@@ -254,6 +255,24 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.meta_query.chunk_size",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_chunk_size_);
+     }},
+    {"kvcm.write_location_manager.session_shard_count",
+     [](const std::string &value, ServerConfig *config) {
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+             !ParseUint32Setting(value, config->write_location_manager_session_shard_count_)) {
+             return false;
+         }
+         return config->write_location_manager_session_shard_count_ >= 1 &&
+                config->write_location_manager_session_shard_count_ <= WriteLocationManager::kMaxShardCount;
+     }},
+    {"kvcm.write_location_manager.location_shard_count",
+     [](const std::string &value, ServerConfig *config) {
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+             !ParseUint32Setting(value, config->write_location_manager_location_shard_count_)) {
+             return false;
+         }
+         return config->write_location_manager_location_shard_count_ >= 1 &&
+                config->write_location_manager_location_shard_count_ <= WriteLocationManager::kMaxShardCount;
      }},
     {"kvcm.cache_reclaimer.key_sampling_size_total",
      [](const std::string &value, ServerConfig *config) {
@@ -524,6 +543,10 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
+    write_location_manager_session_shard_count_ =
+        static_cast<uint32_t>(WriteLocationManager::kDefaultSessionShardCount);
+    write_location_manager_location_shard_count_ =
+        static_cast<uint32_t>(WriteLocationManager::kDefaultLocationShardCount);
     cache_reclaimer_key_sampling_size_total_ = 100;
     cache_reclaimer_key_sampling_size_per_task_ = 1000;
     cache_reclaimer_del_batch_size_ = 1000;
@@ -706,6 +729,16 @@ bool ServerConfig::Check() {
         meta_query_chunk_size_ == 0 || meta_query_chunk_size_ > meta_query_parallel_threshold_) {
         fprintf(stderr,
                 "Meta query executor requires 1 <= worker_count <= 64 and 0 < chunk_size <= parallel_threshold\n");
+        return false;
+    }
+
+    if (write_location_manager_session_shard_count_ == 0 ||
+        write_location_manager_session_shard_count_ > WriteLocationManager::kMaxShardCount ||
+        write_location_manager_location_shard_count_ == 0 ||
+        write_location_manager_location_shard_count_ > WriteLocationManager::kMaxShardCount) {
+        fprintf(stderr,
+                "WriteLocationManager requires 1 <= session_shard_count, location_shard_count <= %zu\n",
+                WriteLocationManager::kMaxShardCount);
         return false;
     }
 

@@ -124,6 +124,9 @@ bool Server::Init(const ServerConfig &config) {
         config_.IsCacheGcEventReportCleanupDuringRecoverEnabled();
     cache_gc_config.event_report_action_batch_size =
         static_cast<size_t>(config_.GetCacheGcEventReportActionBatchSize());
+    WriteLocationManager::Config write_location_manager_config;
+    write_location_manager_config.session_shard_count = config_.GetWriteLocationManagerSessionShardCount();
+    write_location_manager_config.location_shard_count = config_.GetWriteLocationManagerLocationShardCount();
     if (!cache_manager_->Init(config_.GetSchedulePlanExecutorThreadCount(),
                               config_.GetCacheReclaimerKeySamplingSizeTotal(),
                               config_.GetCacheReclaimerKeySamplingSizePerTask(),
@@ -136,7 +139,8 @@ bool Server::Init(const ServerConfig &config) {
                               config_.GetMetaQueryParallelThreshold(),
                               config_.GetMetaQueryChunkSize(),
                               cache_gc_config,
-                              group_lru_config)) {
+                              group_lru_config,
+                              write_location_manager_config)) {
         KVCM_LOG_ERROR("cache manager init failed");
         return false;
     }

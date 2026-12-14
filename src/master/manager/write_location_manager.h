@@ -19,8 +19,26 @@ namespace kv_cache_manager {
 
 class WriteLocationManager {
 public:
+    static constexpr size_t kDefaultSessionShardCount = 128;
+    static constexpr size_t kDefaultLocationShardCount = 512;
+    static constexpr size_t kMaxShardCount = 4096;
+
+    struct Config {
+        size_t session_shard_count = kDefaultSessionShardCount;
+        size_t location_shard_count = kDefaultLocationShardCount;
+
+        bool IsValid() const noexcept {
+            return session_shard_count >= 1 && session_shard_count <= kMaxShardCount && location_shard_count >= 1 &&
+                   location_shard_count <= kMaxShardCount;
+        }
+    };
+
     WriteLocationManager();
+    explicit WriteLocationManager(const Config &config);
     ~WriteLocationManager();
+    bool Configure(const Config &config);
+    size_t session_shard_count() const noexcept { return session_id_map_.session_shard_count(); }
+    size_t location_shard_count() const noexcept { return session_id_map_.location_shard_count(); }
     struct WriteLocationInfo {
         std::string instance_id;
         std::vector<int64_t> keys;
@@ -82,6 +100,11 @@ private:
 
     class SessionIdMap {
     public:
+        explicit SessionIdMap(size_t session_shard_count = kDefaultSessionShardCount,
+                              size_t location_shard_count = kDefaultLocationShardCount);
+        void Reset(size_t session_shard_count, size_t location_shard_count);
+        size_t session_shard_count() const noexcept { return session_shard_count_; }
+        size_t location_shard_count() const noexcept { return location_shard_count_; }
         size_t Size() const;
         bool Empty() const;
         int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
@@ -97,16 +120,41 @@ private:
         bool HasLocationId(const std::string &location_id) const;
 
     private:
-        void AddToLocationIndexUnsafe(const std::vector<std::string> &location_ids);
-        void RemoveFromLocationIndexUnsafe(const std::vector<std::string> &location_ids);
+        struct alignas(64) SessionShard {
+            mutable std::mutex mux;
+            std::unordered_map<std::string, int64_t> session_id_map_impl;
+            std::map<int64_t, ExpireUnitPtr> unit_map;
+        };
 
-        mutable std::mutex mux_;
-        std::unordered_map<std::string, int64_t> session_id_map_impl_;
-        std::map<int64_t, ExpireUnitPtr> unit_map_;
+        struct alignas(64) LocationShard {
+            mutable std::mutex mux;
+            // inverted index to enable O(1) HasLocationId lookups:
+            // location_id -> refcount (number of sessions referencing it)
+            std::unordered_map<std::string, std::size_t> location_id_index;
+        };
 
-        // inverted index to enable O(1) HasLocationId lookups:
-        // location_id -> refcount (number of sessions referencing it)
-        std::unordered_map<std::string, std::size_t> location_id_index_;
+        static bool IsPowerOfTwo(size_t n) noexcept { return n > 0 && (n & (n - 1)) == 0; }
+
+        size_t SessionShardIndex(const std::string &write_session_id) const noexcept {
+            const size_t h = std::hash<std::string>{}(write_session_id);
+            return session_shard_pow2_ ? (h & (session_shard_count_ - 1)) : (h % session_shard_count_);
+        }
+
+        size_t LocationShardIndex(const std::string &location_id) const noexcept {
+            const size_t h = std::hash<std::string>{}(location_id);
+            return location_shard_pow2_ ? (h & (location_shard_count_ - 1)) : (h % location_shard_count_);
+        }
+
+        void AddToLocationIndex(const std::vector<std::string> &location_ids);
+        void RemoveFromLocationIndex(const std::vector<std::string> &location_ids);
+
+        size_t session_shard_count_ = 0;
+        bool session_shard_pow2_ = false;
+        size_t location_shard_count_ = 0;
+        bool location_shard_pow2_ = false;
+        std::unique_ptr<SessionShard[]> session_shards_;
+        std::unique_ptr<LocationShard[]> location_shards_;
+        std::atomic<size_t> total_size_{0};
     };
 
     SessionIdMap session_id_map_;

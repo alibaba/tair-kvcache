@@ -310,4 +310,217 @@ TEST_F(WriteLocationManagerTest, HasLocationIdAfterDoCleanupTest) {
     ASSERT_FALSE(manager_.HasLocationId("id1"));
 }
 
+TEST_F(WriteLocationManagerTest, DefaultAndCustomShardConfiguration) {
+    EXPECT_EQ(WriteLocationManager::kDefaultSessionShardCount, manager_.session_shard_count());
+    EXPECT_EQ(WriteLocationManager::kDefaultLocationShardCount, manager_.location_shard_count());
+
+    // Valid reconfigure before Start() with both power-of-2 and non-power-of-2 counts.
+    ASSERT_TRUE(manager_.Configure({37, 100}));
+    EXPECT_EQ(37u, manager_.session_shard_count());
+    EXPECT_EQ(100u, manager_.location_shard_count());
+
+    // Reject invalid shard counts without mutating existing configuration.
+    EXPECT_FALSE(manager_.Configure({0, 100}));
+    EXPECT_FALSE(manager_.Configure({37, 0}));
+    EXPECT_FALSE(manager_.Configure({WriteLocationManager::kMaxShardCount + 1, 100}));
+    EXPECT_FALSE(manager_.Configure({37, WriteLocationManager::kMaxShardCount + 1}));
+    EXPECT_EQ(37u, manager_.session_shard_count());
+    EXPECT_EQ(100u, manager_.location_shard_count());
+
+    // Active sessions must block Configure().
+    manager_.Put("s1", {1}, {"loc1"}, 1000, [](WriteLocationInfoPtr) {});
+    EXPECT_FALSE(manager_.Configure({16, 32}));
+    EXPECT_EQ(37u, manager_.session_shard_count());
+    EXPECT_EQ(100u, manager_.location_shard_count());
+    EXPECT_TRUE(manager_.HasLocationId("loc1"));
+    WriteLocationManager::WriteLocationInfo out;
+    ASSERT_TRUE(manager_.GetAndDelete("s1", out));
+    EXPECT_FALSE(manager_.HasLocationId("loc1"));
+
+    // Boundary shard counts {1, 1} and {kMaxShardCount, kMaxShardCount} work.
+    ASSERT_TRUE(manager_.Configure({1, 1}));
+    EXPECT_EQ(1u, manager_.session_shard_count());
+    EXPECT_EQ(1u, manager_.location_shard_count());
+    manager_.Put("s_single", {1, 2}, {"loc_a", "loc_b"}, 1000, [](WriteLocationInfoPtr) {});
+    EXPECT_TRUE(manager_.HasLocationId("loc_a"));
+    ASSERT_TRUE(manager_.GetAndDelete("s_single", out));
+    EXPECT_FALSE(manager_.HasLocationId("loc_a"));
+
+    // Configure() after Start() must be rejected.
+    manager_.Start();
+    EXPECT_FALSE(manager_.Configure({64, 256}));
+    EXPECT_EQ(1u, manager_.session_shard_count());
+    manager_.Stop();
+
+    // Direct constructor with out-of-range values clamps safely.
+    WriteLocationManager clamped(WriteLocationManager::Config{0, WriteLocationManager::kMaxShardCount + 10});
+    EXPECT_EQ(1u, clamped.session_shard_count());
+    EXPECT_EQ(WriteLocationManager::kMaxShardCount, clamped.location_shard_count());
+    clamped.Put("s_clamped", {7}, {"loc_clamped"}, 1000, [](WriteLocationInfoPtr) {});
+    EXPECT_TRUE(clamped.HasLocationId("loc_clamped"));
+    ASSERT_TRUE(clamped.GetAndDelete("s_clamped", out));
+    EXPECT_FALSE(clamped.HasLocationId("loc_clamped"));
+}
+
+TEST_F(WriteLocationManagerTest, ConcurrentPutTakeAndHasLocationIdAcrossShards) {
+    const std::vector<WriteLocationManager::Config> configs = {
+        {WriteLocationManager::kDefaultSessionShardCount, WriteLocationManager::kDefaultLocationShardCount},
+        {7, 19},
+    };
+    for (const auto &cfg : configs) {
+        WriteLocationManager manager(cfg);
+        constexpr int kThreads = 8;
+        constexpr int kItersPerThread = 250;
+        constexpr int kLocationsPerSession = 16;
+        std::atomic_bool start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                while (!start.load(std::memory_order_acquire)) {
+                }
+                for (int i = 0; i < kItersPerThread; ++i) {
+                    std::string sid = "s_" + std::to_string(t) + "_" + std::to_string(i);
+                    std::vector<int64_t> keys;
+                    std::vector<std::string> locs;
+                    keys.reserve(kLocationsPerSession);
+                    locs.reserve(kLocationsPerSession);
+                    for (int k = 0; k < kLocationsPerSession; ++k) {
+                        keys.push_back(static_cast<int64_t>(t) * 100000 + i * kLocationsPerSession + k);
+                        locs.push_back("loc_" + std::to_string(t) + "_" + std::to_string(i) + "_" + std::to_string(k));
+                    }
+                    std::string probe_loc = locs.front();
+                    manager.Put(sid,
+                                "inst-0",
+                                std::move(keys),
+                                std::move(locs),
+                                {"spec0"},
+                                1000,
+                                [](WriteLocationInfoPtr) {});
+                    ASSERT_TRUE(manager.HasLocationId(probe_loc));
+                    WriteLocationManager::WriteLocationInfo out;
+                    ASSERT_EQ(
+                        WriteLocationManager::TakeResult::SUCCESS,
+                        manager.GetAndDeleteForFinish(
+                            sid, "inst-0", BlockMaskOffset{kLocationsPerSession}, kLocationsPerSession, {"spec0"}, out));
+                    ASSERT_EQ(kLocationsPerSession, out.location_ids.size());
+                    ASSERT_FALSE(manager.HasLocationId(probe_loc));
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto &th : threads) {
+            th.join();
+        }
+        EXPECT_EQ(0u, manager.ExpireSize());
+    }
+}
+
+TEST_F(WriteLocationManagerTest, ConcurrentSharedLocationIdRefcountAndHasLocationId) {
+    WriteLocationManager manager({16, 17});
+    constexpr int kWriterThreads = 8;
+    constexpr int kReaderThreads = 4;
+    constexpr int kItersPerThread = 200;
+    constexpr int kSharedLocCount = 8;
+
+    // Anchor session holds one refcount on shared_loc_0 for the entire test to
+    // verify concurrent add/remove on the same LocationShard never drops it.
+    manager.Put("anchor", "inst-0", {0}, {"shared_loc_0"}, {"spec0"}, 1000, [](WriteLocationInfoPtr) {});
+    ASSERT_TRUE(manager.HasLocationId("shared_loc_0"));
+
+    std::atomic_bool stop_readers{false};
+    std::atomic_bool anchor_missing{false};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < kReaderThreads; ++r) {
+        readers.emplace_back([&]() {
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                if (!manager.HasLocationId("shared_loc_0")) {
+                    anchor_missing.store(true, std::memory_order_release);
+                }
+                for (int k = 1; k < kSharedLocCount; ++k) {
+                    (void)manager.HasLocationId("shared_loc_" + std::to_string(k));
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kWriterThreads; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < kItersPerThread; ++i) {
+                std::string sid = "shared_s_" + std::to_string(t) + "_" + std::to_string(i);
+                std::vector<int64_t> keys;
+                std::vector<std::string> locs;
+                for (int k = 0; k < kSharedLocCount; ++k) {
+                    keys.push_back(k);
+                    locs.push_back("shared_loc_" + std::to_string(k));
+                }
+                manager.Put(sid, "inst-0", std::move(keys), std::move(locs), {"spec0"}, 1000, [](WriteLocationInfoPtr) {});
+                ASSERT_TRUE(manager.HasLocationId("shared_loc_0"));
+                WriteLocationManager::WriteLocationInfo out;
+                ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
+                          manager.GetAndDeleteForFinish(
+                              sid, "inst-0", BlockMaskOffset{kSharedLocCount}, kSharedLocCount, {"spec0"}, out));
+            }
+        });
+    }
+    for (auto &w : writers) {
+        w.join();
+    }
+    stop_readers.store(true, std::memory_order_release);
+    for (auto &r : readers) {
+        r.join();
+    }
+
+    EXPECT_FALSE(anchor_missing.load());
+    EXPECT_TRUE(manager.HasLocationId("shared_loc_0"));
+    for (int k = 1; k < kSharedLocCount; ++k) {
+        EXPECT_FALSE(manager.HasLocationId("shared_loc_" + std::to_string(k)));
+    }
+    WriteLocationManager::WriteLocationInfo out;
+    ASSERT_TRUE(manager.GetAndDelete("anchor", out));
+    EXPECT_FALSE(manager.HasLocationId("shared_loc_0"));
+    EXPECT_EQ(0u, manager.ExpireSize());
+}
+
+TEST_F(WriteLocationManagerTest, DropByExpirePointTracksEarliestAcrossShards) {
+    WriteLocationManager manager({13, 29});
+    std::vector<std::string> expired_sessions;
+    auto make_unit = [&](const std::string &sid, int64_t expire_point, const std::string &loc) {
+        auto unit = std::make_shared<WriteLocationManager::ExpireUnit>();
+        unit->write_session_id = sid;
+        unit->expire_point = expire_point;
+        unit->write_location_info.keys = {expire_point};
+        unit->write_location_info.location_ids = {loc};
+        unit->callback = [&expired_sessions, sid](WriteLocationInfoPtr) { expired_sessions.push_back(sid); };
+        return unit;
+    };
+
+    manager.session_id_map_.Put(make_unit("s_late", 3000, "loc_late"));
+    manager.session_id_map_.Put(make_unit("s_early", 1000, "loc_early"));
+    manager.session_id_map_.Put(make_unit("s_mid", 2000, "loc_mid"));
+    ASSERT_EQ(3u, manager.ExpireSize());
+
+    // Nothing expired yet.
+    EXPECT_EQ(0, manager.session_id_map_.DropByExpirePoint(500));
+    EXPECT_EQ(3u, manager.ExpireSize());
+    EXPECT_TRUE(expired_sessions.empty());
+
+    // Expire s_early; next earliest across all shards must be s_mid (2000).
+    EXPECT_EQ(2000, manager.session_id_map_.DropByExpirePoint(1000));
+    EXPECT_EQ(2u, manager.ExpireSize());
+    ASSERT_EQ(1u, expired_sessions.size());
+    EXPECT_EQ("s_early", expired_sessions[0]);
+    EXPECT_FALSE(manager.HasLocationId("loc_early"));
+    EXPECT_TRUE(manager.HasLocationId("loc_mid"));
+    EXPECT_TRUE(manager.HasLocationId("loc_late"));
+
+    // Expire remaining sessions; next point returns 0.
+    EXPECT_EQ(0, manager.session_id_map_.DropByExpirePoint(5000));
+    EXPECT_EQ(0u, manager.ExpireSize());
+    EXPECT_EQ(3u, expired_sessions.size());
+    EXPECT_FALSE(manager.HasLocationId("loc_mid"));
+    EXPECT_FALSE(manager.HasLocationId("loc_late"));
+}
+
 } // namespace kv_cache_manager

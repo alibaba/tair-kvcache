@@ -356,6 +356,53 @@ TEST_F(ServerConfigTest, GrpcCompletionQueueThreads) {
     }
 }
 
+TEST_F(ServerConfigTest, WriteLocationManagerShardConfig) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(128u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(512u, config.GetWriteLocationManagerLocationShardCount());
+
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "64"},
+                              {"kvcm.write_location_manager.location_shard_count", "256"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(64u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(256u, config.GetWriteLocationManagerLocationShardCount());
+
+    // Non-power-of-2 and boundary values [1, 4096] are accepted.
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "37"},
+                              {"kvcm.write_location_manager.location_shard_count", "100"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(37u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(100u, config.GetWriteLocationManagerLocationShardCount());
+
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "1"},
+                              {"kvcm.write_location_manager.location_shard_count", "4096"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(1u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(4096u, config.GetWriteLocationManagerLocationShardCount());
+
+    for (const char *key : {"kvcm.write_location_manager.session_shard_count",
+                            "kvcm.write_location_manager.location_shard_count"}) {
+        for (const char *invalid : {"0", "-1", "+64", "12x", "", "4097", "4294967296"}) {
+            SCOPED_TRACE(std::string(key) + "=" + invalid);
+            EXPECT_FALSE(config.Parse("", {{key, invalid}}));
+        }
+    }
+
+    ScopedEnv env_session("kvcm_write_location_manager_session_shard_count", "256");
+    ScopedEnv env_location("kvcm_write_location_manager_location_shard_count", "1024");
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "32"},
+                              {"kvcm.write_location_manager.location_shard_count", "64"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(256u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(1024u, config.GetWriteLocationManagerLocationShardCount());
+}
+
 TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
