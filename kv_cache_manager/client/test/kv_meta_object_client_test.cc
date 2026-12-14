@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -136,6 +137,7 @@ public:
                                 const std::string &write_session_id,
                                 const std::vector<bool> &success_keys) override {
         ++finish_calls;
+        attempts.emplace_back(write_session_id, success_keys);
         if (finish_hook) {
             finish_hook();
         }
@@ -172,6 +174,7 @@ public:
     int get_calls{0};
     int start_calls{0};
     int finish_calls{0};
+    std::vector<std::pair<std::string, std::vector<bool>>> attempts;
     int remove_calls{0};
     std::string get_trace;
     std::string start_trace;
@@ -515,6 +518,58 @@ TEST_F(KvMetaObjectClientTest, SavesOnlyMissingObjectsAndCommits) {
     EXPECT_EQ("trace", metadata_->finish_trace);
     EXPECT_EQ("session", metadata_->finished_session);
     EXPECT_EQ((std::vector<bool>{true}), metadata_->finished_keys);
+}
+
+TEST_F(KvMetaObjectClientTest, RetriesOnlyBusyFinishWithOriginalSessionAndMask) {
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    for (const auto outcome : {ER_OK, ER_INVALID_LOCAL_BUFFERS}) {
+        const std::string session = outcome == ER_OK ? "commit" : "rollback";
+        metadata_->start_result.write_session_id = session;
+        transfer_->save_ec = outcome;
+        metadata_->attempts.clear();
+        metadata_->finish_hook = [&] {
+            metadata_->finish_ec = metadata_->attempts.size() < 3 ? ER_SERVICE_BUSY : ER_OK;
+        };
+        EXPECT_EQ(outcome, client_->SaveObjects("trace", keys_, sizes_, buffers_));
+        ASSERT_EQ(3u, metadata_->attempts.size());
+        for (const auto &[id, mask] : metadata_->attempts) {
+            EXPECT_EQ(session, id);
+            EXPECT_EQ(std::vector<bool>{outcome == ER_OK}, mask);
+        }
+    }
+    EXPECT_EQ(2, metadata_->start_calls);
+    EXPECT_EQ(2, transfer_->save_calls);
+}
+
+TEST_F(KvMetaObjectClientTest, BoundedFinishRetriesStopOnAmbiguousErrors) {
+    metadata_->start_result.write_session_id = "session";
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    metadata_->finish_ec = ER_SERVICE_BUSY;
+    EXPECT_EQ(ER_SERVICE_BUSY, client_->SaveObjects("busy", keys_, sizes_, buffers_));
+    EXPECT_EQ(7, metadata_->finish_calls);
+    for (const auto error : {ER_INVALID_GRPCSTATUS, ER_SDK_TIMEOUT, ER_SERVICE_RESOURCE_EXHAUSTED}) {
+        metadata_->attempts.clear();
+        metadata_->finish_hook = [&, error] {
+            metadata_->finish_ec = metadata_->attempts.size() == 1 ? ER_SERVICE_BUSY : error;
+        };
+        EXPECT_EQ(error, client_->SaveObjects("ambiguous", keys_, sizes_, buffers_));
+        EXPECT_EQ(2u, metadata_->attempts.size());
+    }
+}
+
+TEST_F(KvMetaObjectClientTest, BusyFinishDoesNotRestartTheWriteLease) {
+    auto metadata = std::make_unique<FakeKvMetaClient>();
+    auto *calls = metadata.get();
+    calls->start_result.write_session_id = "short-lease";
+    calls->start_result.key_mask = {true, false};
+    calls->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    calls->finish_ec = ER_SERVICE_BUSY;
+    calls->finish_hook = [] { std::this_thread::sleep_for(std::chrono::seconds(1)); };
+    KvMetaObjectClientImpl client(std::move(metadata), std::make_unique<FakeKvMetaTransferClient>(), 1024, 1);
+    EXPECT_EQ(ER_SERVICE_BUSY, client.SaveObjects("expired", keys_, sizes_, buffers_));
+    EXPECT_EQ(1, calls->finish_calls);
 }
 
 TEST_F(KvMetaObjectClientTest, StartFailureDoesNotReadWriteOrFinish) {

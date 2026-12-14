@@ -3,6 +3,7 @@
 #include <chrono>
 #include <limits>
 #include <sys/stat.h>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -117,6 +118,44 @@ CreateObjectClient(const std::string &trace_id,
     return {ER_OK, std::move(object_client)};
 }
 
+// Only SERVICE_BUSY confirms rejection before execution. Never replay an
+// ambiguous transport failure, PutStart, or the data transfer.
+ClientErrorCode FinishSession(KvMetaClient &client,
+                              const std::string &trace_id,
+                              const std::string &session_id,
+                              std::size_t count,
+                              ClientErrorCode outcome,
+                              std::chrono::steady_clock::time_point lease_deadline) {
+    if (session_id.empty() || count == 0) {
+        return outcome;
+    }
+    try {
+        const std::vector<bool> mask(count, outcome == ER_OK);
+        auto ec = client.FinishWrite(trace_id, session_id, mask);
+        for (int delay_ms = 1; ec == ER_SERVICE_BUSY && delay_ms <= 32; delay_ms *= 2) {
+            const auto retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+            if (retry_at >= lease_deadline) {
+                break;
+            }
+            std::this_thread::sleep_until(retry_at);
+            if (std::chrono::steady_clock::now() >= lease_deadline) {
+                break;
+            }
+            ec = client.FinishWrite(trace_id, session_id, mask);
+        }
+        if (ec != ER_OK && outcome != ER_OK) {
+            KVCM_LOG_WARN("KVMeta object rollback failed, original error [%d], rollback error [%d]",
+                          static_cast<int>(outcome),
+                          static_cast<int>(ec));
+        }
+        return ec == ER_OK ? outcome : ec;
+    } catch (...) {
+        KVCM_LOG_WARN("KVMeta object FinishWrite threw, outcome unknown, original result [%d]",
+                      static_cast<int>(outcome));
+        return ER_INVALID_GRPCSTATUS;
+    }
+}
+
 } // namespace
 
 std::uint32_t GetKvMetaObjectClientApiVersion() noexcept { return kKvMetaObjectClientApiVersion; }
@@ -208,30 +247,6 @@ ClientErrorCode KvMetaObjectClientImpl::ExtractUris(const std::vector<KvMetaValu
     return ER_OK;
 }
 
-ClientErrorCode KvMetaObjectClientImpl::AbortWrite(const std::string &trace_id,
-                                                   const std::string &write_session_id,
-                                                   std::size_t location_count,
-                                                   ClientErrorCode original_error) {
-    if (write_session_id.empty() || location_count == 0) {
-        return original_error;
-    }
-    ClientErrorCode abort_ec = ER_INVALID_GRPCSTATUS;
-    try {
-        abort_ec = metadata_client_->FinishWrite(trace_id, write_session_id, std::vector<bool>(location_count, false));
-    } catch (...) {
-        KVCM_LOG_WARN("KVMeta object write rollback threw, original error [%d]; rollback outcome is unknown",
-                      static_cast<int>(original_error));
-        return ER_INVALID_GRPCSTATUS;
-    }
-    if (abort_ec != ER_OK) {
-        KVCM_LOG_WARN("KVMeta object write rollback failed, original error [%d], rollback error [%d]",
-                      static_cast<int>(original_error),
-                      static_cast<int>(abort_ec));
-        return abort_ec;
-    }
-    return original_error;
-}
-
 ClientErrorCode KvMetaObjectClientImpl::SaveObjects(const std::string &trace_id,
                                                     const std::vector<std::string> &keys,
                                                     const std::vector<std::uint64_t> &value_sizes,
@@ -273,6 +288,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     }
 
     ClientErrorCode start_ec = ER_INVALID_GRPCSTATUS;
+    // Start the local retry budget before PutStart, never after the transfer.
+    const auto lease_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(write_timeout_seconds_);
     KvMetaStartWriteResult start_result;
     try {
         auto result = metadata_client_->StartWriteWithUserData(
@@ -286,9 +303,12 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     if (start_ec != ER_OK) {
         return start_ec;
     }
+    const auto finish = [&](std::size_t count, ClientErrorCode outcome) {
+        return FinishSession(
+            *metadata_client_, trace_id, start_result.write_session_id, count, outcome, lease_deadline);
+    };
     if (start_result.key_mask.size() != keys.size()) {
-        return AbortWrite(
-            trace_id, start_result.write_session_id, start_result.locations.size(), ER_SERVICE_INTERNAL_ERROR);
+        return finish(start_result.locations.size(), ER_SERVICE_INTERNAL_ERROR);
     }
 
     std::vector<std::uint64_t> missing_sizes;
@@ -303,11 +323,10 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     }
     if (missing_sizes.empty()) {
         if (!start_result.locations.empty() || !start_result.write_session_id.empty()) {
-            return AbortWrite(
-                trace_id, start_result.write_session_id, start_result.locations.size(), ER_SERVICE_INTERNAL_ERROR);
+            return finish(start_result.locations.size(), ER_SERVICE_INTERNAL_ERROR);
         }
     } else if (missing_sizes.size() != start_result.locations.size() || start_result.write_session_id.empty()) {
-        return AbortWrite(trace_id, start_result.write_session_id, missing_sizes.size(), ER_SERVICE_INTERNAL_ERROR);
+        return finish(missing_sizes.size(), ER_SERVICE_INTERNAL_ERROR);
     }
 
     if (missing_sizes.empty()) {
@@ -317,7 +336,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     UriStrVec requested_uris;
     const auto location_ec = ExtractUris(start_result.locations, missing_sizes, requested_uris);
     if (location_ec != ER_OK) {
-        return AbortWrite(trace_id, start_result.write_session_id, start_result.locations.size(), location_ec);
+        return finish(start_result.locations.size(), location_ec);
     }
     ClientErrorCode save_ec = ER_SDKWRITE_ERROR;
     UriStrVec actual_uris;
@@ -344,7 +363,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         if (save_ec == ER_INVALID_PARAMS || save_ec == ER_INVALID_LOCAL_BUFFERS ||
             save_ec == ER_INVALID_SDKWRAPPER_CONFIG) {
             data_transfer_may_be_inflight = false;
-            return AbortWrite(trace_id, start_result.write_session_id, start_result.locations.size(), save_ec);
+            return finish(start_result.locations.size(), save_ec);
         }
         return save_ec;
     }
@@ -352,15 +371,9 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     // Keep the complete transaction admitted until its metadata commit ends;
     // Close drains it, while unrelated requests can continue transferring.
     if (!SameStorageUris(requested_uris, actual_uris)) {
-        return AbortWrite(trace_id, start_result.write_session_id, start_result.locations.size(), ER_SDKWRITE_ERROR);
+        return finish(start_result.locations.size(), ER_SDKWRITE_ERROR);
     }
-    try {
-        return metadata_client_->FinishWrite(
-            trace_id, start_result.write_session_id, std::vector<bool>(start_result.locations.size(), true));
-    } catch (...) {
-        KVCM_LOG_WARN("KVMeta object FinishWrite threw; commit outcome is unknown");
-        return ER_INVALID_GRPCSTATUS;
-    }
+    return finish(start_result.locations.size(), ER_OK);
 }
 
 ClientErrorCode KvMetaObjectClientImpl::LoadObjects(const std::string &trace_id,

@@ -179,6 +179,7 @@ every `kvcm.metrics.report_interval_ms`, default 20s).
 | `service.query_rt_us` | gauge | Last query response time (us) |
 | `service.request_queue_size` | gauge | Reserved; queue depth is not currently collected |
 | `grpc.response_counter` | counter | Total gRPC responses, labeled by `server` (`meta`/`admin`), `method` (`Service/Method`), and `grpc_code` (standard status name); counted once per RPC |
+| `grpc.request_queue_full` | counter | gRPC requests rejected when the shared worker queue is full, labeled by `rpc_service` (`meta`/`kv_meta`) |
 | `manager.request_key_count` | gauge | Keys per request |
 | `manager.prefix_match_len` | gauge | Prefix match length |
 | `manager.get_cache_location_query_block_counter` | counter | Total blocks queried via GetCacheLocation (cumulative) |

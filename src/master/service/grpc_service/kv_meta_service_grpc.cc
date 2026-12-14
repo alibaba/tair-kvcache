@@ -6,7 +6,6 @@
 #include "src/master/common/request_context.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/kv_meta_service_impl.h"
-#include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
 
@@ -27,52 +26,46 @@ void KvMetaServiceGRpc::Init() {
     MAKE_KV_META_SERVICE_METRICS_COLLECTOR(Remove);
 }
 
-grpc::Status KvMetaServiceGRpc::RegisterInstance(grpc::ServerContext *context,
-                                                 const proto::kv_meta::RegisterInstanceRequest *request,
-                                                 proto::kv_meta::RegisterInstanceResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaRegisterInstance);
-    service_impl_->RegisterInstance(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::RegisterInstance(RequestContext *context,
+                                         const proto::kv_meta::RegisterInstanceRequest *request,
+                                         proto::kv_meta::RegisterInstanceResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaRegisterInstance));
+    service_impl_->RegisterInstance(context, request, response);
 }
 
-grpc::Status KvMetaServiceGRpc::GetInstanceInfo(grpc::ServerContext *context,
-                                                const proto::kv_meta::GetInstanceInfoRequest *request,
-                                                proto::kv_meta::GetInstanceInfoResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaGetInstanceInfo);
-    service_impl_->GetInstanceInfo(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::GetInstanceInfo(RequestContext *context,
+                                        const proto::kv_meta::GetInstanceInfoRequest *request,
+                                        proto::kv_meta::GetInstanceInfoResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaGetInstanceInfo));
+    service_impl_->GetInstanceInfo(context, request, response);
 }
 
-grpc::Status KvMetaServiceGRpc::Get(grpc::ServerContext *context,
-                                    const proto::kv_meta::GetRequest *request,
-                                    proto::kv_meta::GetResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaGet);
-    service_impl_->Get(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::Get(RequestContext *context,
+                            const proto::kv_meta::GetRequest *request,
+                            proto::kv_meta::GetResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaGet));
+    service_impl_->Get(context, request, response);
 }
 
-grpc::Status KvMetaServiceGRpc::PutStart(grpc::ServerContext *context,
-                                         const proto::kv_meta::PutStartRequest *request,
-                                         proto::kv_meta::PutStartResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaPutStart);
-    service_impl_->PutStart(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::PutStart(RequestContext *context,
+                                 const proto::kv_meta::PutStartRequest *request,
+                                 proto::kv_meta::PutStartResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaPutStart));
+    service_impl_->PutStart(context, request, response);
 }
 
-grpc::Status KvMetaServiceGRpc::PutFinish(grpc::ServerContext *context,
-                                          const proto::kv_meta::PutFinishRequest *request,
-                                          proto::kv_meta::CommonResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaPutFinish);
-    service_impl_->PutFinish(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::PutFinish(RequestContext *context,
+                                  const proto::kv_meta::PutFinishRequest *request,
+                                  proto::kv_meta::CommonResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaPutFinish));
+    service_impl_->PutFinish(context, request, response);
 }
 
-grpc::Status KvMetaServiceGRpc::Remove(grpc::ServerContext *context,
-                                       const proto::kv_meta::RemoveRequest *request,
-                                       proto::kv_meta::CommonResponse *response) {
-    API_CONTEXT_INIT_GRPC(KvMetaRemove);
-    service_impl_->Remove(request_context, request, response);
-    return grpc::Status::OK;
+void KvMetaServiceGRpc::Remove(RequestContext *context,
+                               const proto::kv_meta::RemoveRequest *request,
+                               proto::kv_meta::CommonResponse *response) {
+    context->InitMetricsCollector(KVCM_METRICS_COLLECTOR_(KvMetaRemove));
+    service_impl_->Remove(context, request, response);
 }
 
 #undef MAKE_KV_META_SERVICE_METRICS_COLLECTOR

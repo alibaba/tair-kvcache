@@ -410,18 +410,10 @@ bool Server::StartRpcServer() {
                             "meta",
                             metrics_registry_,
                             metrics_reporter_,
-                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0,
-                            kv_meta_service_ != nullptr);
+                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
-    builder.RegisterService(meta_service_.get());
     if (optimizer_event_service_) {
         builder.RegisterService(optimizer_event_service_.get());
-    }
-    if (kv_meta_service_) {
-        // The protobuf packages are distinct, so KVMeta and the fixed-block
-        // MetaService have different fully qualified RPC method names even
-        // though both proto services are named MetaService.
-        builder.RegisterService(kv_meta_service_.get());
     }
     if (!use_separate_admin_server) {
         builder.RegisterService(admin_service_.get());
@@ -430,8 +422,8 @@ bool Server::StartRpcServer() {
         builder.RegisterService(debug_service_.get());
     }
     const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
-    if (!meta_service_->PrepareCompletionQueue(builder, grpc_cq_thread_num)) {
-        KVCM_LOG_ERROR("Failed to start Meta RPC completion queue");
+    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
+        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
         return false;
     }
     auto server = builder.BuildAndStart();
@@ -927,9 +919,7 @@ void Server::Stop() {
         kv_meta_manager_->CancelMaintenance();
     }
 
-    // Close KVMeta admission before shutting down the shared primary listener.
-    // In-flight KVMeta and fixed-block calls then follow the same existing
-    // graceful gRPC shutdown semantics.
+    // Keep the shared Meta completion queue alive until both services finish.
     if (rpc_server_) {
         rpc_server_->Shutdown();
     }
