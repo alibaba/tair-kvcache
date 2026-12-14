@@ -432,12 +432,13 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
 }
 
 void CacheGarbageCollector::RunOneTick() noexcept {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
     try {
         if (stop_requested_.load(std::memory_order_acquire)) {
             return;
         }
         PollInflightDeletes();
-        if (stop_requested_.load(std::memory_order_acquire)) {
+        if (stop_requested_.load(std::memory_order_acquire) || !primary_epoch_guard_.IsCurrent(primary_epoch)) {
             return;
         }
 
@@ -548,6 +549,9 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                 tracked_action.reservation = request.reservation;
                 if constexpr (std::is_same_v<std::decay_t<decltype(request)>, CacheLocationDelRequest>) {
                     request.free_busy = request.reservation->protocol;
+                }
+                if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+                    return false;
                 }
                 submit_result = schedule_plan_executor_->SubmitAsync(request);
             } catch (const std::exception &e) {

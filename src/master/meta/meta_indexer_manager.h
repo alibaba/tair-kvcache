@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/master/common/error_code.h"
+#include "src/master/meta/metadata_replication.h"
 
 namespace kv_cache_manager {
 
@@ -19,6 +20,7 @@ class InstanceInfo;
 class MetaIndexer;
 class MetricsRegistry;
 class QueryExecutor;
+struct MetadataStoreRuntime;
 
 class MetaIndexerManager {
 public:
@@ -41,6 +43,12 @@ public:
                                 const std::vector<double> &boundaries,
                                 std::shared_ptr<const InstanceInfo> instance_info);
 
+    // Does not publish service readiness or establish Redis leadership.
+    ErrorCode AdoptHotMetaIndexer(const std::shared_ptr<MetaIndexerConfig> &config,
+                                  const std::vector<double> &boundaries,
+                                  std::shared_ptr<const InstanceInfo> instance_info,
+                                  MetadataStoreRuntime &runtime);
+
     std::shared_ptr<MetaIndexer> GetMetaIndexer(const std::string &instance_id) const;
 
     // Reuse only an indexer initialized for the same registry registration and configuration.
@@ -54,12 +62,23 @@ public:
     std::shared_ptr<MetaIndexer> ExtractMetaIndexer(const std::string &instance_id);
     bool RestoreMetaIndexer(const std::string &instance_id, std::shared_ptr<MetaIndexer> indexer);
 
+    void RecordReplicationRecoveryOrigins() noexcept;
     size_t GetIndexerSize();
 
     std::map<std::string, std::shared_ptr<MetaIndexer>> GetIndexers() const;
     using StorageBackendConfigs = std::map<std::string, std::pair<std::string, std::string>>;
     // Copy only configuration, without retaining indexers or waiting for recovery.
     std::optional<StorageBackendConfigs> TryGetStorageBackendConfigs() const;
+
+    static std::string RegistrationFingerprint(const InstanceInfo &instance, const MetaIndexerConfig &config);
+
+    // The caller keeps business admission closed until source preparation ends.
+    ErrorCode PrepareReplicationSource(const MetadataReplicationOrigin &base,
+                                       const std::shared_ptr<MetadataReplicationBuffer> &buffer,
+                                       std::vector<MetadataReplicationOrigin> &origins);
+    ErrorCode PrepareHotReplicationSource(const MetadataReplicationOrigin &base,
+                                          const std::shared_ptr<MetadataReplicationBuffer> &buffer,
+                                          std::vector<MetadataReplicationOrigin> &origins);
 
     // Waits for creation/extraction/restoration, then clears the managed indexers.
     // Callers still drain traffic and coordinate cross-manager instance operations.
@@ -88,6 +107,10 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<double> revisit_boundaries_;
     std::shared_ptr<QueryExecutor> query_executor_;
+    std::shared_ptr<MetadataReplicationBuffer> replication_buffer_;
+    std::vector<std::string> replication_instances_;
+
+    void InvalidateReplicationCatalog() noexcept;
 };
 
 } // namespace kv_cache_manager

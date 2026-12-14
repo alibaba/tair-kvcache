@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "src/master/common/error_code.h"
@@ -117,6 +118,51 @@ public:
     // Renew and Release require both the same process incarnation and epoch.
     virtual ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+        return EC_UNIMPLEMENTED;
+    }
+    // Read-only authorization check. A replica must never renew its source's lease.
+    virtual ErrorCode ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) {
+        return EC_UNIMPLEMENTED;
+    }
+
+    // Ready information is valid only while the matching epoch lease is live.
+    virtual ErrorCode
+    PublishEpochReady(const std::string &key, const std::string &owner, uint64_t epoch, const std::string &payload) {
+        return EC_UNIMPLEMENTED;
+    }
+    virtual ErrorCode GetEpochReady(const std::string &key,
+                                    std::string &owner,
+                                    uint64_t &epoch,
+                                    std::string &payload,
+                                    int64_t *remaining_ttl_ms = nullptr,
+                                    std::string *standby_generation = nullptr) {
+        return EC_UNIMPLEMENTED;
+    }
+    // Control-plane history only: this record may belong to an expired lease.
+    // Never use it for discovery or authorization. A current candidate can
+    // compare it under its own lease before reusing an inherited hot baseline.
+    virtual ErrorCode GetLastEpochReady(const std::string &key,
+                                        std::string &owner,
+                                        uint64_t &epoch,
+                                        std::string &payload,
+                                        std::string *standby_generation = nullptr) {
+        return EC_UNIMPLEMENTED;
+    }
+    // Only the live Ready publisher can replace the designated standby.
+    virtual ErrorCode SelectEpochStandby(const std::string &key,
+                                         const std::string &owner,
+                                         uint64_t epoch,
+                                         const std::string &generation) {
+        return EC_UNIMPLEMENTED;
+    }
+    // A persistent first-baseline marker prevents a restarted empty node from
+    // replacing an existing dataset. Creation requires a current epoch lease.
+    virtual ErrorCode
+    ClaimEpochBootstrap(const std::string &key, const std::string &owner, uint64_t epoch, const std::string &baseline) {
+        return EC_UNIMPLEMENTED;
+    }
+    virtual ErrorCode
+    GetEpochBootstrap(const std::string &key, const std::string &baseline, std::string &owner, uint64_t &epoch) {
         return EC_UNIMPLEMENTED;
     }
 

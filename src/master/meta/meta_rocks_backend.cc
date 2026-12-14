@@ -1,13 +1,17 @@
 #include "src/master/meta/meta_rocks_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <openssl/sha.h>
@@ -16,7 +20,14 @@
 #include <rocksdb/env.h>
 #include <rocksdb/options.h>
 #include <rocksdb/perf_context.h>
+#include <rocksdb/utilities/checkpoint.h>
 #include <rocksdb/write_batch.h>
+#include <set>
+#include <sys/stat.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
 #include <shared_mutex>
 #include <thread>
 #include <unistd.h>
@@ -38,6 +49,10 @@ constexpr char kMetadataKey[] = "M";
 constexpr char kFormatVersion[] = "kvcm-fieldmap-v1";
 constexpr char kMultiQueueFormatVersion[] = "kvcm-fieldmap-v2";
 constexpr char kQueueCountKey[] = "Q";
+constexpr char kReplicationHistoryKey[] = "R";
+constexpr char kRecoveryOriginKey[] = "O";
+constexpr size_t kMaxCheckpointReadBytes = 4u << 20;
+constexpr size_t kMaxCheckpointFiles = 100000;
 constexpr uint64_t kMaxQueueCount = 2048;
 constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
@@ -144,6 +159,123 @@ bool BooleanParameter(const StandardUri &uri, const char *name, bool fallback, b
     }
     return false;
 }
+
+bool CheckpointName(const std::string &name) {
+    return !name.empty() && name != "." && name != ".." && name.size() <= 255 &&
+           name.find_first_of("/\\") == std::string::npos && name.find('\0') == std::string::npos;
+}
+
+class CheckpointDescriptor {
+public:
+    explicit CheckpointDescriptor(const std::filesystem::path &path)
+        : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) {}
+    ~CheckpointDescriptor() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    int Get() const { return fd_; }
+    bool Size(uint64_t &size) const {
+        struct stat status {};
+        if (fd_ < 0 || ::fstat(fd_, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0) {
+            return false;
+        }
+        size = static_cast<uint64_t>(status.st_size);
+        return true;
+    }
+
+private:
+    int fd_;
+};
+
+ErrorCode CheckpointDigest(const std::filesystem::path &path, uint64_t &size, std::string &digest) {
+    CheckpointDescriptor file(path);
+    if (!file.Size(size)) {
+        return EC_IO_ERROR;
+    }
+    SHA256_CTX context;
+    if (!SHA256_Init(&context)) {
+        return EC_ERROR;
+    }
+    std::array<unsigned char, 65536> buffer;
+    uint64_t read = 0;
+    for (;;) {
+        const auto count = ::read(file.Get(), buffer.data(), buffer.size());
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return EC_IO_ERROR;
+        }
+        if (count == 0) {
+            break;
+        }
+        read += count;
+        if (read > size || !SHA256_Update(&context, buffer.data(), static_cast<size_t>(count))) {
+            return EC_CORRUPTION;
+        }
+    }
+    unsigned char bytes[SHA256_DIGEST_LENGTH];
+    if (read != size || !SHA256_Final(bytes, &context)) {
+        return EC_CORRUPTION;
+    }
+    digest = Hex(std::string_view(reinterpret_cast<const char *>(bytes), sizeof(bytes)));
+    return EC_OK;
+}
+
+bool ValidRecoveryOrigin(const MetadataReplicationOrigin &origin, const std::string &instance, size_t lanes) {
+    return origin.instance_id == instance && !origin.group_id.empty() && !origin.source_id.empty() &&
+           !origin.history_id.empty() && !origin.instance_generation.empty() && !origin.baseline_id.empty() &&
+           origin.leader_epoch > 0 && origin.lane_count == lanes && origin.hash_version == 1 &&
+           !origin.registration_fingerprint.empty();
+}
+
+FieldMap RecoveryOriginFields(const MetadataReplicationOrigin &origin) {
+    FieldMap fields = {{"group", origin.group_id},
+                       {"source", origin.source_id},
+                       {"history", origin.history_id},
+                       {"instance", origin.instance_id},
+                       {"generation", origin.instance_generation},
+                       {"baseline", origin.baseline_id},
+                       {"epoch", std::to_string(origin.leader_epoch)},
+                       {"lanes", std::to_string(origin.lane_count)},
+                       {"hash", std::to_string(origin.hash_version)},
+                       {"registration", origin.registration_fingerprint}};
+    if (!origin.local_copy_id.empty()) {
+        fields.emplace("local_copy", origin.local_copy_id);
+    }
+    return fields;
+}
+
+bool RecoveryOriginFromFields(const FieldMap &fields, MetadataReplicationOrigin &out) {
+    const bool has_copy_id = fields.find("local_copy") != fields.end();
+    if (fields.size() != (has_copy_id ? 11 : 10)) {
+        return false;
+    }
+    auto text = [&](const char *name, std::string &value) {
+        const auto found = fields.find(name);
+        if (found == fields.end() || found->second.empty() || found->second.size() > 65536) {
+            return false;
+        }
+        value = found->second;
+        return true;
+    };
+    auto number = [&](const char *name, auto &value) {
+        std::string encoded;
+        if (!text(name, encoded)) {
+            return false;
+        }
+        const auto decoded = std::from_chars(encoded.data(), encoded.data() + encoded.size(), value);
+        return decoded.ec == std::errc{} && decoded.ptr == encoded.data() + encoded.size();
+    };
+    out.local_copy_id.clear();
+    return (!has_copy_id || text("local_copy", out.local_copy_id)) && text("group", out.group_id) &&
+           text("source", out.source_id) && text("history", out.history_id) && text("instance", out.instance_id) &&
+           text("generation", out.instance_generation) && text("baseline", out.baseline_id) &&
+           text("registration", out.registration_fingerprint) && number("epoch", out.leader_epoch) &&
+           number("lanes", out.lane_count) && number("hash", out.hash_version);
+}
+
 } // namespace
 struct MetaRocksBackend::Impl {
     struct State;
@@ -164,6 +296,8 @@ struct MetaRocksBackend::Impl {
         bool asynchronous = true;
         bool memory_primary = false;
         const pid_t pid = getpid();
+        std::string replication_history;
+        bool replication_sealed = false;
 
         ErrorCode Health() const {
             if (pid != getpid() || !opened.load() || closing.load()) {
@@ -184,11 +318,17 @@ struct MetaRocksBackend::Impl {
     struct Job {
         WriteKind kind = WriteKind::kPut;
         std::vector<Entry> entries;
+        std::shared_ptr<const std::vector<MetadataMutation>> replication_mutations;
+        ReplicationCompletion replication_completion;
+        uint64_t replication_first = 0;
+        uint64_t replication_durable = 0;
         uint64_t sequence = 0;
         uint64_t bytes = 0;
         bool completed = false;
         ErrorCode result = EC_OK;
-        uint64_t KeyCount() const { return std::max<uint64_t>(entries.size(), 1); }
+        uint64_t KeyCount() const {
+            return std::max<uint64_t>(replication_mutations ? replication_mutations->size() : entries.size(), 1);
+        }
     };
     struct State {
         explicit State(std::shared_ptr<Runtime> shared) : runtime(std::move(shared)) {}
@@ -202,6 +342,7 @@ struct MetaRocksBackend::Impl {
         std::string sequence_key;
         uint64_t accepted = 0;
         uint64_t durable = 0;
+        uint64_t replication_durable = 0;
         uint64_t queued_bytes = 0;
         uint64_t queued_keys = 0;
         uint64_t queue_keys = kDefaultQueueKeys;
@@ -233,7 +374,47 @@ struct MetaRocksBackend::Impl {
         }
         ErrorCode WriteBatch(const std::function<ErrorCode()> &hook) {
             rocksdb::WriteBatch batch;
+            uint64_t next_replication_durable = replication_durable;
             for (const auto &job : batch_jobs) {
+                if (job->replication_mutations) {
+                    for (const auto &mutation : *job->replication_mutations) {
+                        const auto key = DiskKey(mutation.key);
+                        std::string payload;
+                        rocksdb::Status status;
+                        switch (mutation.kind) {
+                        case MetadataMutationKind::kPut:
+                            if (!rocks_meta_detail::EncodeFields(mutation.Fields(), &payload)) {
+                                return EC_BADARGS;
+                            }
+                            status = batch.Put(key, payload);
+                            break;
+                        case MetadataMutationKind::kUpsert:
+                        case MetadataMutationKind::kDeleteLocations:
+                            if (!rocks_meta_detail::EncodeDelta(mutation.Fields(), mutation.EraseFields(), &payload)) {
+                                return EC_BADARGS;
+                            }
+                            status = batch.Merge(key, payload);
+                            break;
+                        case MetadataMutationKind::kDelete:
+                            status = batch.Delete(key);
+                            break;
+                        }
+                        if (!status.ok()) {
+                            return StatusCode(status);
+                        }
+                    }
+                    if (next_replication_durable != std::numeric_limits<uint64_t>::max() &&
+                        job->replication_first == next_replication_durable + 1) {
+                        next_replication_durable = job->replication_first + job->replication_mutations->size() - 1;
+                    }
+                    job->replication_durable = next_replication_durable;
+                    const auto status =
+                        batch.Put("R/" + std::to_string(queue_index), std::to_string(next_replication_durable));
+                    if (!status.ok()) {
+                        return StatusCode(status);
+                    }
+                    continue;
+                }
                 for (const auto &entry : job->entries) {
                     rocksdb::Status status;
                     switch (job->kind) {
@@ -285,12 +466,12 @@ struct MetaRocksBackend::Impl {
                         }
                         // An admitted job progresses even if it exceeds a batch limit alone.
                         if (!batch_jobs.empty() &&
-                            (keys >= runtime->max_batch_keys || job->entries.size() > runtime->max_batch_keys - keys ||
+                            (keys >= runtime->max_batch_keys || job->KeyCount() > runtime->max_batch_keys - keys ||
                              bytes >= kMaxBatchBytes || job->bytes > kMaxBatchBytes - bytes)) {
                             break;
                         }
                         batch_jobs.push_back(job);
-                        keys += job->entries.size();
+                        keys += job->KeyCount();
                         bytes += job->bytes;
                     }
                     try {
@@ -316,7 +497,10 @@ struct MetaRocksBackend::Impl {
                     } else {
                         durable = batch_jobs.back()->sequence;
                         for (const auto &job : batch_jobs) {
-                            stats.flush_key_count += job->entries.size();
+                            stats.flush_key_count += job->KeyCount();
+                            if (job->replication_mutations) {
+                                replication_durable = job->replication_durable;
+                            }
                         }
                     }
                     for (const auto &job : batch_jobs) {
@@ -330,6 +514,18 @@ struct MetaRocksBackend::Impl {
                     flush_time_us +=
                         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
                     changed.notify_all();
+                }
+                for (const auto &job : batch_jobs) {
+                    if (job->replication_completion) {
+                        try {
+                            job->replication_completion(
+                                error, error == EC_OK ? job->replication_durable : replication_durable);
+                        } catch (...) {
+                            KVCM_LOG_WARN("rocksdb replication completion failed, instance[%s] lane[%zu]",
+                                          runtime->instance.c_str(),
+                                          queue_index);
+                        }
+                    }
                 }
                 if (error != EC_OK) {
                     runtime->NotifyAll();
@@ -762,14 +958,15 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
                                                 const PropertyMapVector *properties,
                                                 const LocationIdsPerKey *ids,
                                                 const std::vector<ErrorCode> *previous,
-                                                bool force_enqueue) noexcept {
+                                                bool force_enqueue,
+                                                const PreparedMetadataMutations *prepared) noexcept {
     try {
         const bool fields = kind == WriteKind::kPut || kind == WriteKind::kUpsert;
         const bool deleting = kind == WriteKind::kDelete || kind == WriteKind::kDeleteLocations;
-        if ((previous && previous->size() != keys.size()) ||
-            (fields &&
+        if ((previous && previous->size() != keys.size()) || (prepared && prepared->size() != keys.size()) ||
+            (!prepared && fields &&
              (!locations || !properties || locations->size() != keys.size() || properties->size() != keys.size())) ||
-            (kind == WriteKind::kDeleteLocations && (!ids || ids->size() != keys.size()))) {
+            (!prepared && kind == WriteKind::kDeleteLocations && (!ids || ids->size() != keys.size()))) {
             return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
         }
         auto results = previous ? *previous : std::vector<ErrorCode>(keys.size(), EC_OK);
@@ -787,7 +984,11 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
             if (results[i] != EC_OK && !(deleting && results[i] == EC_NOENT)) {
                 continue;
             }
-            if (kind == WriteKind::kDeleteLocations && (*ids)[i].empty()) {
+            if (prepared && !(*prepared)[i]) {
+                continue;
+            }
+            if (kind == WriteKind::kDeleteLocations &&
+                (prepared ? (*prepared)[i]->mutation.EraseFields().empty() : (*ids)[i].empty())) {
                 continue;
             }
             if (health != EC_OK || impl_->lanes.empty()) {
@@ -812,21 +1013,28 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
                 auto &entry = job->entries.emplace_back();
                 entry.key = DiskKey(keys[i]);
                 if (fields) {
-                    const auto encoded = impl_->codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
+                    FieldMap encoded;
+                    if (!prepared) {
+                        encoded = impl_->codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
+                    }
+                    const auto &value = prepared ? (*prepared)[i]->mutation.Fields() : encoded;
                     const bool valid = kind == WriteKind::kPut
-                                           ? rocks_meta_detail::EncodeFields(encoded, &entry.payload)
-                                           : rocks_meta_detail::EncodeDelta(encoded, {}, &entry.payload);
+                                           ? rocks_meta_detail::EncodeFields(value, &entry.payload)
+                                           : rocks_meta_detail::EncodeDelta(value, {}, &entry.payload);
                     if (!valid) {
                         error = EC_ERROR;
                         break;
                     }
                 } else if (kind == WriteKind::kDeleteLocations) {
                     std::vector<std::string> erased;
-                    erased.reserve((*ids)[i].size());
-                    for (const auto &id : (*ids)[i]) {
-                        erased.push_back(PROPERTY_LOCATION_PREFIX + id);
+                    if (!prepared) {
+                        erased.reserve((*ids)[i].size());
+                        for (const auto &id : (*ids)[i]) {
+                            erased.push_back(PROPERTY_LOCATION_PREFIX + id);
+                        }
                     }
-                    if (!rocks_meta_detail::EncodeDelta({}, erased, &entry.payload)) {
+                    const auto &value = prepared ? (*prepared)[i]->mutation.EraseFields() : erased;
+                    if (!rocks_meta_detail::EncodeDelta({}, value, &entry.payload)) {
                         error = EC_ERROR;
                         break;
                     }
@@ -885,6 +1093,63 @@ std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
             }
         }
         return results;
+    } catch (...) {
+        return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+    }
+}
+
+std::vector<ErrorCode> MetaRocksBackend::SubmitPrepared(RequestContext *request_context,
+                                                        const KeyVector &keys,
+                                                        const PreparedMetadataMutations &mutations,
+                                                        const std::vector<ErrorCode> &previous,
+                                                        bool force_enqueue) noexcept {
+    try {
+        if (mutations.size() != previous.size() || mutations.size() != keys.size()) {
+            return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+        }
+        const auto first =
+            std::find_if(mutations.begin(), mutations.end(), [](const auto &record) { return record != nullptr; });
+        if (first == mutations.end()) {
+            return previous;
+        }
+        const auto mutation_kind = (*first)->mutation.kind;
+        WriteKind kind;
+        switch (mutation_kind) {
+        case MetadataMutationKind::kPut:
+            kind = WriteKind::kPut;
+            break;
+        case MetadataMutationKind::kUpsert:
+            kind = WriteKind::kUpsert;
+            break;
+        case MetadataMutationKind::kDelete:
+            kind = WriteKind::kDelete;
+            break;
+        case MetadataMutationKind::kDeleteLocations:
+            kind = WriteKind::kDeleteLocations;
+            break;
+        default:
+            return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+        }
+        const bool deleting = kind == WriteKind::kDelete || kind == WriteKind::kDeleteLocations;
+        for (size_t i = 0; i < mutations.size(); ++i) {
+            if (previous[i] != EC_OK && !(deleting && previous[i] == EC_NOENT)) {
+                continue;
+            }
+            if (!mutations[i]) {
+                if (kind == WriteKind::kDeleteLocations) {
+                    continue;
+                }
+                return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+            }
+            const auto &mutation = mutations[i]->mutation;
+            if (mutation.key != keys[i] || mutation.kind != mutation_kind ||
+                ((kind == WriteKind::kPut || kind == WriteKind::kUpsert) && !mutation.EraseFields().empty()) ||
+                (deleting && !mutation.Fields().empty()) ||
+                (kind == WriteKind::kDelete && !mutation.EraseFields().empty())) {
+                return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+            }
+        }
+        return Submit(kind, request_context, keys, nullptr, nullptr, nullptr, &previous, force_enqueue, &mutations);
     } catch (...) {
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
     }
@@ -1420,4 +1685,648 @@ ErrorCode MetaRocksBackend::GetMetaData(FieldMap &fields) noexcept {
         return EC_ERROR;
     }
 }
+
+ErrorCode MetaRocksBackend::InitializeReplication(const std::string &history_id) noexcept {
+    try {
+        if (history_id.empty()) {
+            return EC_BADARGS;
+        }
+        auto &runtime = *impl_->state;
+        std::unique_lock lock(runtime.lifecycle_mutex);
+        if (const auto ec = runtime.Health(); ec != EC_OK) {
+            return ec;
+        }
+        if (!runtime.replication_history.empty()) {
+            return runtime.replication_history == history_id ? EC_OK : EC_MISMATCH;
+        }
+        std::string previous;
+        const auto found = runtime.database->Get(rocksdb::ReadOptions{}, kReplicationHistoryKey, &previous);
+        if (!found.IsNotFound()) {
+            return found.ok() ? EC_MISMATCH : StatusCode(found);
+        }
+        std::unique_ptr<rocksdb::Iterator> iterator(runtime.database->NewIterator(rocksdb::ReadOptions{}));
+        iterator->Seek("K");
+        if (iterator->Valid() && iterator->key().starts_with("K")) {
+            return EC_MISMATCH;
+        }
+        if (!iterator->status().ok()) {
+            return StatusCode(iterator->status());
+        }
+        rocksdb::WriteOptions options;
+        options.sync = true;
+        const auto status = runtime.database->Put(options, kReplicationHistoryKey, history_id);
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        runtime.replication_history = history_id;
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::SubmitReplicationBatch(const std::string &history_id,
+                                                   uint32_t lane_id,
+                                                   uint64_t first_sequence,
+                                                   std::shared_ptr<const std::vector<MetadataMutation>> mutations,
+                                                   ReplicationCompletion completion) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        if (runtime.pid != getpid()) {
+            return EC_ERROR;
+        }
+        std::shared_lock lock(runtime.lifecycle_mutex);
+        if (const auto ec = runtime.Health(); ec != EC_OK) {
+            return ec;
+        }
+        if (history_id.empty() || history_id != runtime.replication_history || lane_id >= impl_->lanes.size() ||
+            !mutations || mutations->empty() || first_sequence == 0 ||
+            mutations->size() - 1 > std::numeric_limits<uint64_t>::max() - first_sequence) {
+            return EC_BADARGS;
+        }
+        if (runtime.replication_sealed) {
+            return EC_MISMATCH;
+        }
+        auto job = std::make_shared<Impl::Job>();
+        job->bytes = sizeof(Impl::Job) + 128 + mutations->capacity() * sizeof(MetadataMutation);
+        for (const auto &mutation : *mutations) {
+            if (HashKey(mutation.key) % impl_->lanes.size() != lane_id) {
+                return EC_BADARGS;
+            }
+            switch (mutation.kind) {
+            case MetadataMutationKind::kPut:
+                if (!mutation.EraseFields().empty()) {
+                    return EC_BADARGS;
+                }
+                break;
+            case MetadataMutationKind::kUpsert:
+            case MetadataMutationKind::kDeleteLocations:
+                break;
+            case MetadataMutationKind::kDelete:
+                if (!mutation.Fields().empty() || !mutation.EraseFields().empty()) {
+                    return EC_BADARGS;
+                }
+                break;
+            default:
+                return EC_BADARGS;
+            }
+            for (const auto &[name, value] : mutation.Fields()) {
+                job->bytes += sizeof(FieldMap::value_type) + name.capacity() + value.capacity() + 64;
+            }
+            job->bytes += mutation.EraseFields().capacity() * sizeof(std::string);
+            for (const auto &name : mutation.EraseFields()) {
+                job->bytes += name.capacity();
+            }
+        }
+        job->replication_first = first_sequence;
+        job->replication_mutations = std::move(mutations);
+        job->replication_completion = std::move(completion);
+        return impl_->Enqueue(impl_->lanes[lane_id], job, false);
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::SealReplication(const std::string &history_id) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        if (runtime.pid != getpid()) {
+            return EC_ERROR;
+        }
+        std::unique_lock lock(runtime.lifecycle_mutex);
+        if (history_id.empty() || history_id != runtime.replication_history) {
+            return EC_MISMATCH;
+        }
+        runtime.replication_sealed = true;
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+bool MetaRocksBackend::IsMemoryPrimaryBackup() const noexcept {
+    return impl_->state->memory_primary && impl_->state->asynchronous;
+}
+
+ErrorCode
+MetaRocksBackend::GetReplicationProgress(uint32_t lane_id, std::string &history_id, uint64_t &sequence) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        std::shared_lock lock(runtime.lifecycle_mutex);
+        if (const auto ec = runtime.Health(); ec != EC_OK) {
+            return ec;
+        }
+        if (lane_id >= impl_->lanes.size()) {
+            return EC_BADARGS;
+        }
+        const auto found = runtime.database->Get(rocksdb::ReadOptions{}, kReplicationHistoryKey, &history_id);
+        if (!found.ok()) {
+            return StatusCode(found);
+        }
+        sequence = 0;
+        std::string text;
+        const auto status = runtime.database->Get(rocksdb::ReadOptions{}, "R/" + std::to_string(lane_id), &text);
+        if (status.IsNotFound()) {
+            return EC_OK;
+        }
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), sequence);
+        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? EC_OK : EC_CORRUPTION;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+std::string MetaRocksBackend::GetDatabasePath() const { return impl_->path; }
+
+ErrorCode MetaRocksBackend::CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept {
+    out = {};
+    try {
+        const auto destination = std::filesystem::path(directory);
+        if (!destination.is_absolute() || directory.find('\0') != std::string::npos ||
+            std::filesystem::exists(destination) || std::filesystem::is_symlink(destination)) {
+            return EC_BADARGS;
+        }
+        std::filesystem::create_directories(destination.parent_path());
+        {
+            auto &runtime = *impl_->state;
+            std::shared_lock lock(runtime.lifecycle_mutex);
+            if (const auto error = runtime.Health(); error != EC_OK) {
+                return error;
+            }
+            rocksdb::Checkpoint *raw = nullptr;
+            auto status = rocksdb::Checkpoint::Create(runtime.database.get(), &raw);
+            std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw);
+            if (!status.ok()) {
+                return StatusCode(status);
+            }
+            status = checkpoint->CreateCheckpoint(directory, std::numeric_limits<uint64_t>::max());
+            if (!status.ok()) {
+                return StatusCode(status);
+            }
+        }
+        struct Cleanup {
+            std::filesystem::path path;
+            bool keep = false;
+            ~Cleanup() {
+                if (!keep) {
+                    std::error_code ignored;
+                    std::filesystem::remove_all(path, ignored);
+                }
+            }
+        } cleanup{destination};
+        MetadataCheckpoint result;
+        result.directory = directory;
+        for (const auto &entry : std::filesystem::directory_iterator(destination)) {
+            MetadataCheckpointFile file;
+            file.name = entry.path().filename().string();
+            if (!CheckpointName(file.name) || result.files.size() >= kMaxCheckpointFiles) {
+                return EC_OUT_OF_LIMIT;
+            }
+            const auto error = CheckpointDigest(entry.path(), file.size, file.sha256);
+            if (error != EC_OK) {
+                return error;
+            }
+            result.files.push_back(std::move(file));
+        }
+        std::sort(result.files.begin(), result.files.end(), [](const auto &left, const auto &right) {
+            return left.name < right.name;
+        });
+        out = std::move(result);
+        cleanup.keep = true;
+        return EC_OK;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ReadCheckpointFile(const MetadataCheckpoint &checkpoint,
+                                               const std::string &name,
+                                               uint64_t offset,
+                                               size_t max_bytes,
+                                               std::string &out) noexcept {
+    out.clear();
+    try {
+        if (!CheckpointName(name) || checkpoint.files.size() > kMaxCheckpointFiles || max_bytes == 0 ||
+            max_bytes > kMaxCheckpointReadBytes || !std::filesystem::path(checkpoint.directory).is_absolute() ||
+            checkpoint.directory.find('\0') != std::string::npos || std::filesystem::is_symlink(checkpoint.directory)) {
+            return EC_BADARGS;
+        }
+        const auto found = std::find_if(
+            checkpoint.files.begin(), checkpoint.files.end(), [&](const auto &file) { return file.name == name; });
+        if (found == checkpoint.files.end() || offset > found->size ||
+            offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+            return EC_BADARGS;
+        }
+        CheckpointDescriptor file(std::filesystem::path(checkpoint.directory) / name);
+        uint64_t size = 0;
+        if (!file.Size(size) || size != found->size) {
+            return EC_CORRUPTION;
+        }
+        const auto count = static_cast<size_t>(std::min<uint64_t>(max_bytes, size - offset));
+        out.resize(count);
+        size_t received = 0;
+        while (received < count) {
+            const auto amount = ::pread(file.Get(), out.data() + received, count - received, offset + received);
+            if (amount < 0 && errno == EINTR) {
+                continue;
+            }
+            if (amount <= 0) {
+                out.clear();
+                return EC_IO_ERROR;
+            }
+            received += amount;
+        }
+        return EC_OK;
+    } catch (...) {
+        out.clear();
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ValidateCheckpoint(const MetadataCheckpoint &checkpoint) noexcept {
+    try {
+        if (checkpoint.files.empty() || checkpoint.files.size() > kMaxCheckpointFiles ||
+            !std::filesystem::path(checkpoint.directory).is_absolute() ||
+            checkpoint.directory.find('\0') != std::string::npos || std::filesystem::is_symlink(checkpoint.directory)) {
+            return EC_BADARGS;
+        }
+        std::set<std::string> names;
+        for (const auto &file : checkpoint.files) {
+            if (!CheckpointName(file.name) || !names.insert(file.name).second || file.sha256.size() != 64 ||
+                file.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                return EC_BADARGS;
+            }
+            uint64_t size = 0;
+            std::string digest;
+            const auto error = CheckpointDigest(std::filesystem::path(checkpoint.directory) / file.name, size, digest);
+            if (error != EC_OK || size != file.size || digest != file.sha256) {
+                return error == EC_OK ? EC_CORRUPTION : error;
+            }
+        }
+        for (const auto &entry : std::filesystem::directory_iterator(checkpoint.directory)) {
+            if (!names.count(entry.path().filename().string())) {
+                return EC_CORRUPTION;
+            }
+        }
+        if (!names.count("CURRENT")) {
+            return EC_CORRUPTION;
+        }
+        return EC_OK;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::RestoreCheckpoint(const MetadataCheckpoint &checkpoint,
+                                              bool clear_source_identity) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        std::unique_lock lock(runtime.lifecycle_mutex);
+        if (!impl_->initialized || runtime.pid != getpid() || runtime.opened.load() || runtime.database ||
+            std::filesystem::is_symlink(impl_->path)) {
+            return EC_BADARGS;
+        }
+        if (const auto error = ValidateCheckpoint(checkpoint); error != EC_OK) {
+            return error;
+        }
+        struct DatasetLock {
+            rocksdb::FileLock *value = nullptr;
+            ~DatasetLock() {
+                if (value) {
+                    (void)rocksdb::Env::Default()->UnlockFile(value);
+                }
+            }
+        } dataset_lock;
+        if (std::filesystem::exists(impl_->path)) {
+            if (!std::filesystem::is_directory(impl_->path)) {
+                return EC_BADARGS;
+            }
+            const auto locked = rocksdb::Env::Default()->LockFile(impl_->path + "/LOCK", &dataset_lock.value);
+            if (!locked.ok()) {
+                return StatusCode(locked);
+            }
+        }
+        std::random_device random;
+        const auto staging = impl_->path + ".restore-" + std::to_string(getpid()) + "-" + std::to_string(random());
+        std::filesystem::create_directories(std::filesystem::path(impl_->path).parent_path());
+        if (!std::filesystem::create_directory(staging)) {
+            return EC_EXIST;
+        }
+        struct Cleanup {
+            std::string path;
+            ~Cleanup() {
+                std::error_code ignored;
+                std::filesystem::remove_all(path, ignored);
+            }
+        } cleanup{staging};
+        for (const auto &file : checkpoint.files) {
+            const auto copied = std::filesystem::path(staging) / file.name;
+            std::ofstream target(copied, std::ios::binary | std::ios::trunc);
+            if (!target) {
+                return EC_IO_ERROR;
+            }
+            uint64_t offset = 0;
+            while (offset < file.size) {
+                std::string data;
+                const auto error = ReadCheckpointFile(checkpoint, file.name, offset, kMaxCheckpointReadBytes, data);
+                if (error != EC_OK || data.empty()) {
+                    return error == EC_OK ? EC_CORRUPTION : error;
+                }
+                target.write(data.data(), data.size());
+                if (!target) {
+                    return EC_IO_ERROR;
+                }
+                offset += data.size();
+            }
+            target.close();
+            if (!target) {
+                return EC_IO_ERROR;
+            }
+        }
+        auto installed = checkpoint;
+        installed.directory = staging;
+        if (const auto error = ValidateCheckpoint(installed); error != EC_OK) {
+            return error;
+        }
+        rocksdb::Options options;
+        options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+        rocksdb::DB *raw = nullptr;
+        const auto opened = clear_source_identity ? rocksdb::DB::Open(options, staging, &raw)
+                                                  : rocksdb::DB::OpenForReadOnly(options, staging, &raw);
+        std::unique_ptr<rocksdb::DB> database(raw);
+        if (!opened.ok()) {
+            return StatusCode(opened);
+        }
+        std::string format, instance;
+        auto status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
+        if (!status.ok() || (format != kFormatVersion && format != kMultiQueueFormatVersion)) {
+            return EC_CORRUPTION;
+        }
+        status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &instance);
+        if (!status.ok() || instance != runtime.instance) {
+            return EC_MISMATCH;
+        }
+        if (clear_source_identity) {
+            // A crash after the directory swap must leave an ineligible copy until it has its own identity.
+            rocksdb::WriteOptions write;
+            write.sync = true;
+            status = database->Delete(write, kRecoveryOriginKey);
+            if (!status.ok()) {
+                return StatusCode(status);
+            }
+        }
+        database.reset();
+        if (!std::filesystem::exists(impl_->path)) {
+            std::filesystem::rename(staging, impl_->path);
+            return EC_OK;
+        }
+#if defined(__linux__) && defined(SYS_renameat2)
+        if (::syscall(SYS_renameat2, AT_FDCWD, staging.c_str(), AT_FDCWD, impl_->path.c_str(), RENAME_EXCHANGE) == 0) {
+            return EC_OK;
+        }
+#endif
+        return EC_IO_ERROR;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ProbeRecoveryOrigin(const std::string &instance_id,
+                                                const std::shared_ptr<MetaStorageBackendConfig> &config,
+                                                MetadataReplicationOrigin &out) noexcept {
+    out = {};
+    try {
+        MetaRocksBackend probe;
+        if (const auto error = probe.Init(instance_id, config); error != EC_OK) {
+            return error;
+        }
+        const auto path = probe.GetDatabasePath();
+        if (std::filesystem::is_symlink(path)) {
+            return EC_BADARGS;
+        }
+        if (!std::filesystem::exists(path)) {
+            return EC_NOENT;
+        }
+        if (!std::filesystem::is_directory(path)) {
+            return EC_BADARGS;
+        }
+        rocksdb::Options options;
+        options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+        rocksdb::DB *raw = nullptr;
+        const auto opened = rocksdb::DB::OpenForReadOnly(options, path, &raw);
+        std::unique_ptr<rocksdb::DB> database(raw);
+        if (!opened.ok()) {
+            return StatusCode(opened);
+        }
+        struct Snapshot {
+            rocksdb::DB *database;
+            const rocksdb::Snapshot *value;
+            ~Snapshot() {
+                if (value)
+                    database->ReleaseSnapshot(value);
+            }
+        } snapshot{database.get(), database->GetSnapshot()};
+        rocksdb::ReadOptions read;
+        read.snapshot = snapshot.value;
+        read.fill_cache = false;
+        std::string format, instance, encoded, count;
+        auto status = database->Get(read, kFormatKey, &format);
+        if (!status.ok() || (format != kFormatVersion && format != kMultiQueueFormatVersion)) {
+            return EC_CORRUPTION;
+        }
+        status = database->Get(read, kInstanceKey, &instance);
+        if (!status.ok() || instance != instance_id) {
+            return EC_MISMATCH;
+        }
+        status = database->Get(read, kRecoveryOriginKey, &encoded);
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        FieldMap fields;
+        MetadataReplicationOrigin origin;
+        if (!rocks_meta_detail::DecodeFields(encoded, &fields) || !RecoveryOriginFromFields(fields, origin) ||
+            origin.lane_count == 0 || origin.lane_count > kMaxQueueCount ||
+            !ValidRecoveryOrigin(origin, instance_id, origin.lane_count)) {
+            return EC_CORRUPTION;
+        }
+        uint64_t stored_lanes = 1;
+        if (format == kMultiQueueFormatVersion) {
+            status = database->Get(read, kQueueCountKey, &count);
+            if (!status.ok() || !Impl::DecodeSequence(count, stored_lanes)) {
+                return EC_CORRUPTION;
+            }
+        }
+        if (stored_lanes != origin.lane_count) {
+            return EC_CORRUPTION;
+        }
+        out = std::move(origin);
+        return EC_OK;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ReadRecoveryOrigin(MetadataReplicationOrigin &out) noexcept {
+    out = {};
+    try {
+        FieldMap fields;
+        const auto error = impl_->Read(kRecoveryOriginKey, fields);
+        if (error != EC_OK) {
+            return error;
+        }
+        MetadataReplicationOrigin decoded;
+        if (!RecoveryOriginFromFields(fields, decoded) ||
+            !ValidRecoveryOrigin(decoded, impl_->state->instance, impl_->lanes.size())) {
+            return EC_CORRUPTION;
+        }
+        out = std::move(decoded);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::SubmitRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        std::shared_lock lock(runtime.lifecycle_mutex);
+        if (runtime.pid != getpid() || !ValidRecoveryOrigin(origin, runtime.instance, impl_->lanes.size())) {
+            return EC_BADARGS;
+        }
+        if (const auto error = runtime.Health(); error != EC_OK) {
+            return error;
+        }
+        auto job = std::make_shared<Impl::Job>();
+        job->entries.resize(1);
+        job->entries.front().key = kRecoveryOriginKey;
+        if (!rocks_meta_detail::EncodeFields(RecoveryOriginFields(origin), &job->entries.front().payload)) {
+            return EC_BADARGS;
+        }
+        job->bytes = sizeof(Impl::Job) + sizeof(Impl::Entry) + job->entries.front().payload.capacity() + 128;
+        return impl_->Enqueue(impl_->lanes.front(), job, false);
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::RebaseReplication(const MetadataReplicationOrigin &origin,
+                                              const std::vector<uint64_t> &memory_start) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        std::unique_lock lock(runtime.lifecycle_mutex);
+        if (runtime.pid != getpid() || memory_start.size() != impl_->lanes.size() ||
+            !ValidRecoveryOrigin(origin, runtime.instance, impl_->lanes.size())) {
+            return EC_BADARGS;
+        }
+        if (const auto error = runtime.Health(); error != EC_OK) {
+            return error;
+        }
+        for (const auto &lane : impl_->lanes) {
+            std::lock_guard queue_lock(lane->mutex);
+            if (!lane->queue.empty() || lane->accepted != lane->durable) {
+                return EC_MISMATCH;
+            }
+        }
+        rocksdb::WriteBatch batch;
+        std::string encoded;
+        if (!rocks_meta_detail::EncodeFields(RecoveryOriginFields(origin), &encoded)) {
+            return EC_BADARGS;
+        }
+        batch.Put(kRecoveryOriginKey, encoded);
+        batch.Put(kReplicationHistoryKey, origin.history_id);
+        for (size_t lane = 0; lane < impl_->lanes.size(); ++lane) {
+            batch.Put("R/" + std::to_string(lane), "0");
+        }
+        rocksdb::WriteOptions options;
+        const auto error = StatusCode(runtime.database->Write(options, &batch));
+        if (error != EC_OK) {
+            return error;
+        }
+        runtime.replication_history = origin.history_id;
+        runtime.replication_sealed = false;
+        for (const auto &lane : impl_->lanes) {
+            lane->replication_durable = 0;
+        }
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size, const RecoveryBatch &callback) noexcept {
+    try {
+        if (batch_size == 0 || batch_size > 65536 || !callback) {
+            return EC_BADARGS;
+        }
+        auto &runtime = *impl_->state;
+        std::shared_lock lock(runtime.lifecycle_mutex);
+        if (const auto error = runtime.Health(); error != EC_OK) {
+            return error;
+        }
+        struct Snapshot {
+            rocksdb::DB *database;
+            const rocksdb::Snapshot *value;
+            ~Snapshot() {
+                if (value)
+                    database->ReleaseSnapshot(value);
+            }
+        } snapshot{runtime.database.get(), runtime.database->GetSnapshot()};
+        if (!snapshot.value) {
+            return EC_IO_ERROR;
+        }
+        rocksdb::ReadOptions options;
+        options.snapshot = snapshot.value;
+        options.fill_cache = false;
+        std::unique_ptr<rocksdb::Iterator> iterator(runtime.database->NewIterator(options));
+        KeyVector keys;
+        CacheLocationMapVector locations;
+        PropertyMapVector properties;
+        keys.reserve(batch_size);
+        locations.reserve(batch_size);
+        properties.reserve(batch_size);
+        auto emit = [&] {
+            const auto error = callback(keys, locations, properties);
+            keys.clear();
+            locations.clear();
+            properties.clear();
+            return error;
+        };
+        for (iterator->Seek("K"); iterator->Valid() && iterator->key().starts_with("K"); iterator->Next()) {
+            KeyType key = 0;
+            FieldMap fields;
+            if (!DecodeKey(iterator->key().ToStringView(), key) ||
+                !rocks_meta_detail::DecodeFields(iterator->value().ToStringView(), &fields)) {
+                return EC_CORRUPTION;
+            }
+            if (fields.empty()) {
+                continue;
+            }
+            CacheLocationMap values;
+            PropertyMap attributes;
+            const auto error =
+                impl_->codec.DeserializeFieldMap(fields, values, &attributes, &impl_->ids, &impl_->names);
+            if (error != EC_OK) {
+                return error;
+            }
+            keys.push_back(key);
+            locations.push_back(std::move(values));
+            properties.push_back(std::move(attributes));
+            if (keys.size() == batch_size) {
+                if (const auto result = emit(); result != EC_OK) {
+                    return result;
+                }
+            }
+        }
+        if (!iterator->status().ok()) {
+            return StatusCode(iterator->status());
+        }
+        return keys.empty() ? EC_OK : emit();
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
 } // namespace kv_cache_manager

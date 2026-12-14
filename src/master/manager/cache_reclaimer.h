@@ -25,6 +25,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/delete_limits.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/types.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -207,6 +208,9 @@ public:
      * This will stop the reclaimer thread if it is running.
      */
     ~CacheReclaimer();
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_.SetProvider(std::move(provider));
+    }
 
     /**
      * @brief Start the execution of the working thread that performs
@@ -319,6 +323,7 @@ public:
     void SetSleepIntervalMs(const RequestContext *request_context, std::uint32_t sleep_interval_ms) noexcept;
 
 private:
+    PrimaryEpochGuard primary_epoch_guard_;
     static constexpr double kEpsilon = 1e-9;
     static constexpr std::size_t kSizeLimit = 1 << 16;
     // timeout for key sampling worker futures to prevent indefinite blocking

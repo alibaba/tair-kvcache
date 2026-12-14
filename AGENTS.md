@@ -16,8 +16,11 @@ flowchart TD
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     service --> manager["manager（CacheManager / KvMetaManager）"]
-    manager --> meta["meta（索引/CacheLocation）"]
-    meta --> config["config（注册表/选主）"]
+    service --> replication["replication（可选主备异步复制 / 热接管 / 后台恢复）"]
+    replication --> meta
+    replication --> protocol
+    manager --> meta["meta（索引/CacheLocation/后台编码/热存储转交）"]
+    meta --> config["config（注册表/租约/Ready）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
     manager -->|"回收任务按 Location 获取存储删除结果"| data_storage
@@ -55,6 +58,7 @@ flowchart TD
 - 本仓库必须能够独立构建。扩展接口及默认实现定义在本仓；需要定制功能时，由独立的扩展工程绑定其依赖、配置和实现。本仓不读取父目录、不注册扩展工程仓库、不导入扩展工程构建文件，详见 [构建与依赖](docs/develop/build_dependencies.md)。
 
 - **Instance 隔离**：KVCache 仅在同一个 `instance_id` 内复用，跨 Instance 不匹配。
+- **主备复制**：备机内存应用与尽力磁盘备份分开；磁盘失败不等于内存失败。`MetadataStoreRuntime` 的热接入只转交存储；Server 必须先取得当前 Redis epoch lease，条件激活 Ready 后才能开放请求。普通请求使用本地租约/epoch 守卫，旧主与无合法非空基线的节点保持待恢复，不能绕过主权或把空 Local 冒充恢复完成。恢复期 Q 仅表示临时接收，不能替代基线加载和内存应用完成；D/S 不代表可完整恢复的持久化前缀。
 
 <!--
 约束收录原则：只放会导致方向性错误的系统级约束，不放通用工程实践。

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
+#include "src/master/common/error_code.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
 #include "src/master/service/service_impl_base.h"
 
@@ -12,6 +14,7 @@ class LeaderElector;
 class MetricsReporter;
 class MetricsRegistry;
 class RequestContext;
+class NodeEndpointInfo;
 
 class MetaServiceImpl : public ServiceImplBase {
 public:
@@ -26,6 +29,9 @@ public:
                     std::shared_ptr<LeaderElector> leader_elector,
                     AccessLogOptions access_log_options);
     ~MetaServiceImpl() override = default;
+    void SetReadyLeaderProvider(std::function<ErrorCode(NodeEndpointInfo &)> provider) {
+        ready_leader_provider_ = std::move(provider);
+    }
 
     // 实现所有MetaService的接口方法
     void RegisterInstance(RequestContext *request_context,
@@ -85,6 +91,7 @@ private:
     std::shared_ptr<MetricsReporter> metrics_reporter_;
     std::shared_ptr<LeaderElector> leader_elector_;
     const AccessLogOptions access_log_options_;
+    std::function<ErrorCode(NodeEndpointInfo &)> ready_leader_provider_;
 };
 
 } // namespace kv_cache_manager

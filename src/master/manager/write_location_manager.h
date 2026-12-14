@@ -62,6 +62,8 @@ public:
     void Start();
     void Stop();
     void DoCleanup();
+    // The caller stops expiration and drains requests before dropping obsolete sessions.
+    void ClearSessionsWithoutCallbacks();
     void Put(const std::string &write_session_id,
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,
@@ -132,6 +134,7 @@ private:
         bool IsLocationIndexEmpty() const;
         int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
         void DropAll();
+        void Clear();
         void Put(ExpireUnitPtr unit);
         bool GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info);
         TakeResult GetAndDeleteForFinish(const std::string &write_session_id,
@@ -181,6 +184,7 @@ private:
     };
 
     SessionIdMap session_id_map_;
+    std::mutex lifecycle_mutex_;
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;

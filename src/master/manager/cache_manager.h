@@ -24,6 +24,7 @@
 #include "src/master/manager/data_storage_selector.h"
 #include "src/master/manager/delete_limits.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
@@ -34,6 +35,9 @@ class RegistryManager;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
+class MetadataReplicaStore;
+struct MetadataReplicationOrigin;
+struct MetadataStoreRuntime;
 class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
@@ -116,6 +120,11 @@ public:
               CacheReclaimerGroupLruConfig group_lru_config = {},
               WriteLocationManager::Config write_location_manager_config = {},
               std::optional<DeleteLimits> delete_limits = std::nullopt);
+    ErrorCode ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
+                                 bool verify_persistent_catalog = false) const;
+    ErrorCode AdoptHotReplica(MetadataReplicaStore &store,
+                              const std::vector<MetadataReplicationOrigin> &origins,
+                              bool *fully_adopted = nullptr);
     ErrorCode DoRecover();
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
@@ -298,6 +307,13 @@ public:
     // 多层存储迁移控制面随 leader 生命周期启停（OnBecomeLeader/OnNoLongerLeader）。
     void StartMigrationManager();
     void StopMigrationManager();
+    // After the request gate closes, freeze an invalidated replication source
+    // without running session-abort or event-cleanup mutations.
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider);
+    bool PrimaryEpochIsCurrent(uint64_t epoch) const noexcept;
+    void StopPrimaryCallbacks();
+    ErrorCode ResumePrimaryCallbacks();
+    void SuspendEventCleanupCallbacks(bool suspended);
 
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager() { return meta_indexer_manager_; }
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor() { return schedule_plan_executor_; }
@@ -316,6 +332,9 @@ public:
 private:
     class ReportEventProcessor;
     ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
+    uint64_t CapturePrimaryEpoch() const noexcept;
+    // No cleanup: shared authorization observation outlives delayed callbacks.
+    std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -325,6 +344,7 @@ private:
     struct EventCleanupCallbackState {
         std::shared_mutex mutex;
         bool accepting = true;
+        bool suspended = false;
         // Advances whenever cleanup is deactivated. A task admitted before a
         // leader cleanup must stay stale even if the same CacheManager is later
         // activated again during recovery.
@@ -484,6 +504,8 @@ private:
 
     // 需要清理
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
+    // Failed hot adoption retains ownership until explicit cleanup; demotion never waits for disk teardown.
+    std::vector<std::unique_ptr<MetadataStoreRuntime>> pending_hot_runtimes_;
     // 需要清理 - 所有正在执行的写入均按失败处理
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理

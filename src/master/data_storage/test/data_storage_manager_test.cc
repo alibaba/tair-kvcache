@@ -2,6 +2,7 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <memory>
+#include <set>
 #include <thread>
 #include <unistd.h>
 
@@ -11,6 +12,9 @@
 #include "src/master/data_storage/dummy_backend.h"
 #include "src/master/data_storage/pace_uri.h"
 #include "src/master/data_storage/reclaim_storage.h"
+#ifdef ENABLE_MOONCAKE
+#include "src/master/data_storage/mooncake_backend.h"
+#endif
 #include "src/master/metrics/metrics_registry.h"
 
 using namespace kv_cache_manager;
@@ -228,7 +232,10 @@ TEST_F(DataStorageManagerTest, TestSimple) {
     auto uris = data_storage_manager.Create(&requesst_context, "storage1", {"key1"}, 128, []() {});
     ASSERT_EQ(1, uris.size());
     ASSERT_EQ(EC_OK, uris[0].first);
-    ASSERT_EQ(storage_uri1.ToUriString(), uris[0].second.ToUriString());
+    EXPECT_EQ(storage_uri1.GetProtocol(), uris[0].second.GetProtocol());
+    EXPECT_EQ(storage_uri1.GetHostName(), uris[0].second.GetHostName());
+    EXPECT_EQ(0u, uris[0].second.GetPath().find("/data/key1.kvcm-"));
+    EXPECT_EQ("128", uris[0].second.GetParam("size"));
     // unique name not exist
     uris = data_storage_manager.Create(&requesst_context, "storage2", {"key1"}, 128, []() {});
     ASSERT_EQ(0, uris.size());
@@ -377,6 +384,73 @@ TEST_F(DataStorageManagerTest, TestPaceReclaimRejectsMalformedGAPaths) {
     }
     EXPECT_FALSE(batch->HasRequests());
 }
+
+#ifdef ENABLE_MOONCAKE
+TEST_F(DataStorageManagerTest, MooncakeCleanupReleasesClientOnceAfterLastUser) {
+    int destroys = 0;
+    DataStorageManager manager(metrics_registry_);
+    auto backend = std::make_shared<MooncakeBackend>(metrics_registry_);
+    backend->client_.reset(&destroys, [&destroys](void *) { ++destroys; });
+    backend->SetOpen(true);
+    backend->SetAvailable(true);
+    manager.storage_map_["store"] = backend;
+
+    auto in_flight = backend->GetClient();
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+    EXPECT_FALSE(backend->Available());
+    EXPECT_EQ(nullptr, backend->GetClient());
+    EXPECT_DOUBLE_EQ(0.0, backend->GetStorageUsageRatio("trace"));
+    EXPECT_EQ(0, destroys);
+    in_flight.reset();
+    EXPECT_EQ(1, destroys);
+    EXPECT_EQ(EC_OK, backend->Close());
+    backend.reset();
+    EXPECT_EQ(1, destroys);
+}
+
+TEST_F(DataStorageManagerTest, MooncakeCloseInterruptsHealthCheckWait) {
+    MooncakeBackend backend(metrics_registry_);
+    backend.SetOpen(true);
+    bool stopped = false;
+    backend.available_thread_ = std::thread([&] {
+        stopped = backend.WaitForStop(std::chrono::seconds(5));
+        backend.SetAvailable(true);
+    });
+    EXPECT_EQ(EC_OK, backend.Close());
+    EXPECT_TRUE(stopped);
+    EXPECT_FALSE(backend.IsAvailable());
+}
+
+TEST_F(DataStorageManagerTest, MooncakeAllocationsDoNotReuseRetiredObjectKeys) {
+    DataStorageManager manager(metrics_registry_);
+    const auto backend = manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
+    ASSERT_NE(nullptr, backend);
+    const std::string block = "instance/tp0/232a";
+    const DataStorageUri legacy("mooncake://store/?key=" + block + "&size=1024");
+    EXPECT_EQ(block, MooncakeDataStorageItem::FromUri(legacy).key);
+
+    const auto first = backend->Create({block, block}, 1024, "trace", nullptr);
+    const auto next = backend->Create({block}, 1024, "trace", nullptr);
+    const auto other_worker =
+        std::async(std::launch::async, [&] { return backend->Create({block}, 1024, "trace", nullptr); }).get();
+    ASSERT_EQ(2u, first.size());
+    ASSERT_EQ(1u, next.size());
+    ASSERT_EQ(1u, other_worker.size());
+    std::set<std::string> keys{block};
+    for (const auto *entry : {&first[0], &first[1], &next[0], &other_worker[0]}) {
+        ASSERT_EQ(EC_OK, entry->first);
+        auto uri = entry->second;
+        uri.SetHostName("store");
+        const DataStorageUri restored(uri.ToUriString());
+        EXPECT_EQ("mooncake", restored.GetProtocol());
+        EXPECT_EQ("1024", restored.GetParam("size"));
+        const auto key = MooncakeDataStorageItem::FromUri(restored).key;
+        EXPECT_FALSE(key.empty());
+        EXPECT_EQ(uri.GetParam("key"), key);
+        EXPECT_TRUE(keys.insert(key).second);
+    }
+}
+#endif
 
 TEST_F(DataStorageManagerTest, TestConfirmedMissingDeletePolicies) {
     DataStorageManager manager(metrics_registry_);

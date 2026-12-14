@@ -794,7 +794,7 @@ void CacheReclaimer::Pause() noexcept {
 
 void CacheReclaimer::Resume() noexcept { pause_flag_.store(false); }
 
-bool CacheReclaimer::IsPaused() const noexcept { return pause_flag_.load(); }
+bool CacheReclaimer::IsPaused() const noexcept { return pause_flag_.load() || primary_epoch_guard_.Capture() == 0; }
 
 std::size_t CacheReclaimer::GetSamplingSize(const RequestContext *request_context) const noexcept {
     const std::size_t sampling_size = sampling_size_.load();
@@ -2085,6 +2085,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                   const BytesByStorageType &bytes_by_type,
                                   const CountsByStorageType &location_counts_by_type,
                                   const std::uint64_t predicted_deleted_keys) noexcept {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
     if (!IsRunning() || IsPaused()) {
         // fast exiting in the middle of one job round
         return false;
@@ -2155,7 +2156,8 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
         return false;
     }
     final_req.free_busy = final_req.reservation->protocol;
-    if (IsPaused() || !IsRunning() || !final_req.reservation->Active()) {
+    if (IsPaused() || !IsRunning() || !final_req.reservation->Active() ||
+        !primary_epoch_guard_.IsCurrent(primary_epoch)) {
         return false;
     }
     auto submit_result = sched_plan_executor_->SubmitAsync(final_req);

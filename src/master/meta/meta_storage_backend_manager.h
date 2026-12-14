@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "src/master/meta/meta_async_recoverer.h"
 #include "src/master/meta/meta_cache_base_backend.h"
 #include "src/master/meta/meta_storage_backend.h"
+#include "src/master/meta/metadata_replication.h"
 #include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
@@ -20,6 +22,9 @@ namespace kv_cache_manager {
 class MetaStorageBackendConfig;
 class RequestContext;
 struct SingleLocationRmwScratch;
+class MetadataEncodingPipeline;
+struct MetadataStoreRuntime;
+struct MetadataCheckpoint;
 
 // Backend orchestrator with two modes (auto-selected at Init):
 //   * Dual-backend: persistent (source-of-truth) + cache (hot cache).
@@ -52,7 +57,17 @@ public:
     ErrorCode Open() noexcept;
     ErrorCode Close() noexcept;
 
+    // Internal ownership transfer; the caller separately establishes leader authority.
+    ErrorCode AdoptHotRuntime(MetadataStoreRuntime &runtime) noexcept;
+
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
+
+    ErrorCode SetMutationObserver(std::shared_ptr<MetadataMutationObserver> observer) noexcept;
+    bool ReplicationEncodingDrained() const noexcept;
+    ErrorCode GetReplicationLaneCount(uint32_t &out) const noexcept;
+    ErrorCode PrepareReplicationBaseline(const std::string &history_id, uint32_t &lane_count) noexcept;
+    ErrorCode CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept;
+    void RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept;
 
     // ----- Write APIs -----
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
@@ -285,11 +300,27 @@ private:
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const std::vector<ErrorCode> &delete_results) noexcept;
+    std::optional<std::vector<ErrorCode>> SubmitMutation(MetadataMutationKind kind,
+                                                         const KeyVector &keys,
+                                                         const CacheLocationMapVector *locations,
+                                                         const PropertyMapVector *properties,
+                                                         const LocationIdsPerKey *location_ids,
+                                                         const std::vector<ErrorCode> &results,
+                                                         bool local_primary,
+                                                         const std::vector<size_t> &force_indices = {}) noexcept;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;
     bool memory_primary_ = false;
+    bool hot_best_effort_backup_ = false;
     bool force_deleting_async_enqueue_ = true;
+    bool replication_rocks_ = false;
+    uint32_t replication_lane_count_ = 1;
+    uint64_t replication_sync_timeout_ms_ = 30000;
+    std::shared_ptr<MetadataEncodingPipeline> encoding_pipeline_;
+    SharedLocationSpecName replication_simple_spec_name_;
+    std::shared_ptr<MetadataMutationObserver> mutation_observer_;
+    std::atomic<bool> mutation_observer_enabled_{false};
 
     std::atomic<RecoverState> recover_state_{RecoverState::kRecover};
     int32_t recover_pool_cap_ = INT32_MAX;

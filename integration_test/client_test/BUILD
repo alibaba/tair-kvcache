@@ -51,6 +51,7 @@ cc_binary(
     name = "rocksdb_client_probe",
     testonly = True,
     srcs = ["rocksdb_client_probe.cc"],
+    visibility = ["//integration_test/meta_replication:__pkg__"],
     deps = ["//kv_cache_manager/client"],
 )
 

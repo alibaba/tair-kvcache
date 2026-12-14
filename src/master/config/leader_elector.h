@@ -40,6 +40,19 @@ public:
     // Fenced elections attach a durable epoch to each new lease.
     void ConfigureFencedElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
     uint64_t ReadyEpoch() const;
+    // Configure before Start. Replication leases must survive wall-clock jumps
+    // and count system suspension toward their local expiry.
+    void EnableBootTimeLeaseClock() noexcept;
+    int64_t GetLeaseClockTimeUs() const noexcept { return LeaseNowUs(); }
+    uint64_t ServingEpoch() const noexcept;
+    bool IsServingEpoch(uint64_t epoch) const noexcept;
+    // Also exposes a valid lease while its promotion callback is running.
+    uint64_t CurrentLeaseEpoch() const;
+    // Gates future acquisitions without revoking or interrupting the current lease.
+    void SetCampaignEnabled(bool enabled);
+    // Set before Start. The predicate runs under transition_mutex_ and must
+    // only read local state; it must not call back into the elector or do I/O.
+    void SetCampaignEligibility(std::function<bool()> predicate);
     bool Start();
     bool Start(const std::string &assigned_lock_key);
     void Stop();
@@ -57,17 +70,22 @@ public:
 
     // 主动降级
     void Demote();
+    // Revoke the specified serving lease and suspend campaigning before the
+    // conditional backend release. A failed release does not restore authority.
+    ErrorCode HandoffRelease(uint64_t epoch);
 
     // 设置回调（必须在 Start 之前调用）
     void SetNoLongerLeaderHandler(const HandlerFuncType &handler);
     void SetBecomeLeaderHandler(const HandlerFuncType &handler);
     // 快速关闭业务入口，在失锁线程持有 transition_mutex_ 时执行；不得阻塞或重入 LeaderElector。
-    // 尤其不能调用 IsStableState、WaitForStableState、Demote、Stop 或 RunIfCurrentPromotionValid：
+    // 尤其不能调用 IsStableState、WaitForStableState、Demote、Stop、SetCampaignEnabled 或 RunIfCurrentPromotionValid：
     // 它们会再次获取同一把非递归锁，即使是查询也会自锁。
     void SetLeadershipLostHandler(const HandlerFuncType &handler);
     // 仅在恢复回调的成功路径调用。与失锁处理串行，避免旧恢复重新开放业务。
     // handler 同样持有 transition_mutex_，遵守上述快速回调的限制；不改变恢复失败的处理方式。
     bool RunIfCurrentPromotionValid(const HandlerFuncType &handler);
+    // Runs a fast callback under the same restrictions as promotion callbacks.
+    bool RunIfServingEpoch(uint64_t epoch, const HandlerFuncType &handler);
 
     // Leader 信息
     std::string GetLeaderNodeID() const;
@@ -87,11 +105,13 @@ public:
 
 private:
     // 选主相关
+    int64_t LeaseNowUs() const noexcept;
+    int64_t ToWallTimeUs(int64_t lease_time_us) const noexcept;
     bool WorkLoop();
     void DoWorkLoop(int64_t currentTime);
     void CampaignLeader(int64_t current_time);
     void HoldLeader(int64_t current_time);
-    void DoDemote(int64_t current_time);
+    ErrorCode DoDemote(int64_t current_time, uint64_t expected_serving_epoch = 0);
     bool DoCheckLeaseTimeout(int64_t current_time);
     void CheckLeaseTimeout();
 
@@ -105,7 +125,7 @@ private:
     bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch, uint64_t granted_epoch = 0);
     bool CheckLeaseLocked(int64_t current_time);
     void LoseLeaseLocked(int64_t current_time);
-    void ReleaseLock(uint64_t granted_epoch);
+    ErrorCode ReleaseLock(uint64_t granted_epoch);
     void InvokeHandler(const HandlerFuncType &handler);
     void ProcessStateTransitionsForTest();
 
@@ -123,6 +143,10 @@ private:
     // 锁状态的修改由 transition_mutex_ 串行，原子变量供查询接口读取。
     std::atomic<bool> lock_acquired_{false}; // 是否持有锁
     std::atomic<int64_t> lease_expiration_time_us_{-1};
+    std::atomic<bool> boot_time_lease_clock_{false};
+    std::atomic<uint64_t> serving_epoch_{0};
+    std::atomic<uint64_t> lease_epoch_snapshot_{0};
+    std::atomic<uint64_t> lease_snapshot_version_{0};
 
     std::string current_lock_holder_;
     mutable std::mutex current_lock_holder_mutex_;
@@ -155,6 +179,8 @@ private:
     // === 其他配置 ===
     std::atomic<int64_t> next_can_campaign_time_us_{0};
     std::atomic<int64_t> forbid_campaign_time_ms_{0};
+    std::atomic<bool> campaign_enabled_{true};
+    std::function<bool()> campaign_eligibility_;
 
     // === 自身节点信息缓存 ===
     std::unique_ptr<NodeEndpointInfo> self_node_info_cache_;

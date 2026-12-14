@@ -1,6 +1,58 @@
 package(default_visibility = ["//visibility:private"])
 
 cc_test(
+    name = "ServerHotRetryTest",
+    srcs = ["server_hot_retry_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
+        "//src/master/manager:cache_manager",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/service",
+        "//src/master/service:admin_service_impl",
+        "//src/master/service:meta_service_impl",
+    ],
+)
+
+cc_test(
+    name = "MetadataResponseEpochTest",
+    srcs = ["metadata_response_epoch_test.cc"],
+    copts = ["-fno-access-control"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/data_storage:common_define",
+        "//src/master/manager:cache_manager",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/service:admin_service_impl",
+        "//src/master/service:meta_service_impl",
+        "@cpp_stub",
+    ],
+)
+
+cc_test(
+    name = "ServerMetadataReplicationTest",
+    srcs = ["server_metadata_replication_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
+        "//src/master/meta:metadata_replication",
+        "//src/master/service",
+    ],
+)
+
+cc_test(
     name = "ProcessExtensionTest",
     srcs = ["process_extension_test.cc"],
     deps = [
@@ -95,7 +147,6 @@ cc_test(
         "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
-        "//src/master/service",
         "//src/master/manager:cache_manager",
         "//src/master/manager:migration_manager",
         "//src/master/metrics:metrics_lifecycle",
@@ -104,6 +155,7 @@ cc_test(
         "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/service:kv_meta_service_impl",
         "//src/master/service:meta_service_impl",
+        "//src/master/service:server",
         "//src/master/service:service_request_executor",
         "//src/master/service/grpc_service",
         "//src/master/service/grpc_service:grpc_server_options",

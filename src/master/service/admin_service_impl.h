@@ -1,6 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "src/master/protocol/protobuf/admin_service.pb.h"
 #include "src/master/service/service_impl_base.h"
@@ -114,6 +117,8 @@ public:
     void LeaderDemote(RequestContext *request_context,
                       const proto::admin::LeaderDemoteRequest *request,
                       proto::admin::CommonResponse *response);
+    using LeaderHandoff = std::function<proto::admin::ErrorCode(std::string &)>;
+    void SetLeaderHandoff(LeaderHandoff handoff) { leader_handoff_ = std::move(handoff); }
     void GetLeaderElectorConfig(RequestContext *request_context,
                                 const proto::admin::GetLeaderElectorConfigRequest *request,
                                 proto::admin::GetLeaderElectorConfigResponse *response);
@@ -131,6 +136,7 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_; // for the GetMetrics API
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<LeaderElector> leader_elector_;
+    LeaderHandoff leader_handoff_;
     const bool include_access_log_payload_;
 };
 

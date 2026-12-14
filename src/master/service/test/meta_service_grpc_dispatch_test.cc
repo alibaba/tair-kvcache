@@ -774,6 +774,32 @@ TEST_P(MetaServiceGrpcDispatchTest, ColdCollectorLookupsCanOccupyAllWorkersButSh
     EXPECT_TRUE(warm.get().status.ok());
 }
 
+TEST_P(MetaServiceGrpcDispatchTest, ReplicaGuardPrecedesMissingRegistryAndKeepsDiscoveryAvailable) {
+    auto backend = std::make_shared<CoordinationMemoryBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(StandardUri("memory://")));
+    auto elector = std::make_shared<LeaderElector>(backend, "lock", "standby", 10000, 100);
+    Start(0, true, 1, elector, false);
+    impl_->DisableLeaderOnlyRequests();
+    service_->SetLeaderGuardBeforeRegistryBinding(true);
+    service_->StartAccepting();
+    const auto missing = GetMissingInstance();
+    EXPECT_TRUE(missing.first.ok());
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, missing.second.header().status().code());
+    EXPECT_FALSE(missing.second.header().request_id().empty());
+    const auto discovery = GetClusterInfo();
+    EXPECT_TRUE(discovery.status.ok());
+    EXPECT_EQ(proto::meta::OK, discovery.response.header().status().code());
+    EXPECT_EQ("standby", discovery.response.self_node_id());
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, LegacyFollowerKeepsMissingInstanceErrorPriority) {
+    Start();
+    impl_->DisableLeaderOnlyRequests();
+    const auto missing = GetMissingInstance();
+    EXPECT_TRUE(missing.first.ok());
+    EXPECT_EQ(proto::meta::INSTANCE_NOT_EXIST, missing.second.header().status().code());
+}
+
 TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeaderCleanup) {
     auto backend = std::make_shared<CoordinationMemoryBackend>();
     ASSERT_EQ(EC_OK, backend->Init(StandardUri("memory://")));

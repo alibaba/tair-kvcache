@@ -82,15 +82,36 @@ public:
         }
         return CoordinationMemoryBackend::Unlock(key, value);
     }
+    ErrorCode UpdateEpochLease(
+        const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl, uint64_t &epoch) override {
+        if (action == LeaseAction::Release) {
+            ++epoch_releases;
+            if (before_epoch_release) {
+                before_epoch_release();
+            }
+            if (epoch_release_error != EC_OK) {
+                return epoch_release_error;
+            }
+        }
+        const auto result = CoordinationMemoryBackend::UpdateEpochLease(key, owner, action, ttl, epoch);
+        if (action == LeaseAction::Renew && after_epoch_renew) {
+            after_epoch_renew();
+        }
+        return result;
+    }
     std::atomic<int> campaigns{0};
     std::atomic<int> renewals{0};
+    std::atomic<int> epoch_releases{0};
     ErrorCode renew_error = EC_OK;
     ErrorCode unlock_error = EC_OK;
+    ErrorCode epoch_release_error = EC_OK;
     std::function<void()> before_try;
     std::function<void()> after_renew;
     std::function<void()> before_get;
     std::function<void()> after_get;
     std::function<void()> before_unlock;
+    std::function<void()> before_epoch_release;
+    std::function<void()> after_epoch_renew;
 };
 
 } // namespace
@@ -144,6 +165,60 @@ TEST_F(LeaderReconcileTest, LockChurnBeforeRecoveryCoalescesWithoutStaleCallback
     EXPECT_TRUE(ready);
     EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
     EXPECT_EQ(1, recoveries);
+}
+
+TEST_F(LeaderReconcileTest, DisabledCampaignStillDiscoversCurrentLeader) {
+    elector->SetCampaignEnabled(false);
+    EXPECT_EQ(EC_OK, backend->TryLock("lock", "other", 60000));
+    const auto campaigns = backend->campaigns.load();
+    Acquire();
+    EXPECT_EQ(campaigns, backend->campaigns.load());
+    EXPECT_EQ("other", elector->GetLeaderNodeID());
+    EXPECT_FALSE(elector->IsLeader());
+}
+
+TEST_F(LeaderReconcileTest, DisablingCampaignRejectsAnInflightAcquisition) {
+    backend->before_try = [this] { elector->SetCampaignEnabled(false); };
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    ExpectBackendUnlocked();
+    Reconcile();
+    EXPECT_EQ(0, recoveries.load());
+}
+
+TEST_F(LeaderReconcileTest, DisablingCampaignKeepsCurrentLeaseButPreventsReacquisition) {
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    elector->SetCampaignEnabled(false);
+    const auto renewals = backend->renewals.load();
+    elector->HoldLeader(TimestampUtil::GetCurrentTimeUs());
+    EXPECT_GT(backend->renewals.load(), renewals);
+    EXPECT_TRUE(elector->IsLeader());
+    LoseLock();
+    Reconcile();
+    const auto campaigns = backend->campaigns.load();
+    Acquire();
+    EXPECT_EQ(campaigns, backend->campaigns.load());
+    EXPECT_FALSE(elector->IsLeader());
+}
+
+TEST_F(LeaderReconcileTest, CurrentLeaseEpochIsAvailableBeforeReady) {
+    elector->ConfigureFencedElection(
+        [this] {
+            EXPECT_EQ(73u, elector->CurrentLeaseEpoch());
+            EXPECT_EQ(0u, elector->ReadyEpoch());
+            return true;
+        },
+        [](uint64_t, bool) {});
+    const auto now = TimestampUtil::GetCurrentTimeUs();
+    ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 73));
+    EXPECT_EQ(73u, elector->CurrentLeaseEpoch());
+    EXPECT_EQ(0u, elector->ReadyEpoch());
+    Reconcile();
+    EXPECT_EQ(73u, elector->ReadyEpoch());
+    elector->DoDemote(now);
+    EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
 }
 
 TEST_F(LeaderReconcileTest, LossDuringRecoveryBlocksCampaignThroughCleanupAndRecoversAgain) {
@@ -720,4 +795,217 @@ TEST_F(LeaderReconcileTest, StopDuringCleanupWaitsForAlreadyRunningCleanup) {
     EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
     EXPECT_EQ(1, cleanups);
     ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, BootTimeLeaseReportsWallClockTimestampsToAdmin) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    EXPECT_EQ(-1, elector->GetLastLoopTimeUs());
+    EXPECT_EQ(-1, elector->GetLeaseExpirationTime());
+    const auto before = TimestampUtil::GetCurrentTimeUs();
+    Acquire();
+    const auto loop = elector->GetLastLoopTimeUs();
+    EXPECT_GE(loop, before - 1000);
+    EXPECT_LE(loop, TimestampUtil::GetCurrentTimeUs());
+    EXPECT_GT(elector->GetLeaseExpirationTime(), loop);
+}
+
+TEST_F(LeaderReconcileTest, ServingEpochRequiresReadyAndChecksBootTimeDeadlineWithoutWorker) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    const auto now = elector->LeaseNowUs();
+    ASSERT_GT(now, 0);
+    ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 101));
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_FALSE(elector->IsServingEpoch(101));
+    Reconcile();
+    EXPECT_EQ(101u, elector->ServingEpoch());
+    EXPECT_TRUE(elector->IsServingEpoch(101));
+    EXPECT_FALSE(elector->IsServingEpoch(100));
+    EXPECT_FALSE(elector->IsServingEpoch(0));
+    EXPECT_GT(elector->GetLeaseExpirationTime(), TimestampUtil::GetCurrentTimeUs());
+
+    // No lease-check thread is needed to reject requests after a process pause.
+    elector->lease_expiration_time_us_.store(elector->LeaseNowUs() - 1);
+    EXPECT_TRUE(elector->IsLeader());
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_FALSE(elector->IsServingEpoch(101));
+    EXPECT_FALSE(elector->RunIfServingEpoch(101, [] { ADD_FAILURE() << "expired lease reopened admission"; }));
+    elector->DoCheckLeaseTimeout(elector->LeaseNowUs());
+    EXPECT_FALSE(elector->IsLeader());
+    EXPECT_EQ(0u, elector->serving_epoch_.load());
+}
+
+TEST_F(LeaderReconcileTest, HandoffOnlyReleasesCurrentServingEpoch) {
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    const auto epoch = elector->CurrentLeaseEpoch();
+    ASSERT_NE(0u, epoch);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, elector->HandoffRelease(epoch));
+    Reconcile();
+    ASSERT_TRUE(elector->IsServingEpoch(epoch));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, elector->HandoffRelease(epoch + 1));
+    EXPECT_EQ(0, backend->epoch_releases);
+    std::string holder;
+    int64_t expiration;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+
+    EXPECT_EQ(EC_OK, elector->HandoffRelease(epoch));
+    EXPECT_EQ(1, backend->epoch_releases);
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    ExpectBackendUnlocked();
+    Reconcile();
+    Acquire();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, HandoffReleaseFailureDoesNotReopenAdmissionOrCampaign) {
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    const auto epoch = elector->ServingEpoch();
+    ASSERT_NE(0u, epoch);
+
+    int restored = 0;
+    const auto reopen = [&] { ++restored; };
+    EXPECT_FALSE(elector->RunIfServingEpoch(epoch + 1, reopen));
+    EXPECT_TRUE(elector->RunIfServingEpoch(epoch, reopen));
+    backend->epoch_release_error = EC_TIMEOUT;
+    EXPECT_EQ(EC_TIMEOUT, elector->HandoffRelease(epoch));
+    EXPECT_FALSE(elector->RunIfServingEpoch(epoch, reopen));
+    EXPECT_EQ(1, restored);
+    std::string holder;
+    int64_t expiration;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+
+    Reconcile();
+    Acquire();
+    EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
+    EXPECT_EQ(1, backend->epoch_releases);
+}
+
+TEST_F(LeaderReconcileTest, HandoffDoesNotReleaseReplacementAuthority) {
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    const auto epoch = elector->ServingEpoch();
+    ASSERT_NE(0u, epoch);
+
+    auto released = epoch;
+    using Action = CoordinationBackend::LeaseAction;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "self", Action::Release, 0, released));
+    uint64_t replacement = 0;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "backup", Action::Acquire, 60000, replacement));
+    ASSERT_GT(replacement, epoch);
+    EXPECT_EQ(EC_MISMATCH, elector->HandoffRelease(epoch));
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_EQ(EC_OK, backend->UpdateEpochLease("lock", "backup", Action::Renew, 60000, replacement));
+}
+
+TEST_F(LeaderReconcileTest, LateRenewalCannotCompeteWithHandoffRelease) {
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    const auto epoch = elector->ServingEpoch();
+    ASSERT_NE(0u, epoch);
+
+    BlockingPoint renew_reply;
+    BlockingPoint release_request;
+    backend->after_epoch_renew = [&] { renew_reply.Block(); };
+    backend->before_epoch_release = [&] { release_request.Block(); };
+    auto renewal = std::async(std::launch::async, [&] { elector->HoldLeader(elector->GetLeaseClockTimeUs()); });
+    EXPECT_TRUE(renew_reply.WaitEntered());
+    auto handoff = std::async(std::launch::async, [&] { return elector->HandoffRelease(epoch); });
+    EXPECT_TRUE(release_request.WaitEntered());
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, elector->HandoffRelease(epoch));
+    EXPECT_EQ(EC_EXIST, elector->DoDemote(elector->GetLeaseClockTimeUs()));
+
+    renew_reply.Release();
+    EXPECT_EQ(std::future_status::ready, renewal.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(1, backend->epoch_releases);
+    release_request.Release();
+    renewal.get();
+    EXPECT_EQ(EC_OK, handoff.get());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, FailedPromotionNeverPublishesServingEpoch) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection(
+        [&] {
+            EXPECT_EQ(0u, elector->ServingEpoch());
+            elector->DoCheckLeaseTimeout(elector->lease_expiration_time_us_.load() + 1);
+            EXPECT_FALSE(elector->RunIfCurrentPromotionValid([] {}));
+            return true;
+        },
+        [](uint64_t, bool) {});
+    const auto now = elector->LeaseNowUs();
+    ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 102));
+    Reconcile();
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
+}
+
+TEST_F(LeaderReconcileTest, CampaignEligibilityIsRecheckedBeforeCommittingAnAcquisition) {
+    std::atomic<bool> eligible{true};
+    elector->SetCampaignEligibility([&] { return eligible.load(); });
+    backend->before_try = [&] { eligible.store(false); };
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    EXPECT_EQ(0, recoveries);
+    ExpectBackendUnlocked();
+    const auto campaigns = backend->campaigns.load();
+    Acquire();
+    EXPECT_EQ(campaigns, backend->campaigns.load());
+
+    backend->before_try = {};
+    eligible.store(true);
+    Acquire();
+    Reconcile();
+    EXPECT_TRUE(elector->IsLeader());
+    EXPECT_TRUE(ready);
+    eligible.store(false);
+    const auto renewals = backend->renewals.load();
+    Acquire();
+    EXPECT_TRUE(elector->IsLeader());
+    EXPECT_GT(backend->renewals.load(), renewals);
+}
+
+TEST_F(LeaderReconcileTest, RenewalExtendsDeadlineWithoutInvalidatingServingSnapshot) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    const auto epoch = elector->ServingEpoch();
+    ASSERT_NE(0u, epoch);
+    const auto version = elector->lease_snapshot_version_.load();
+    const auto deadline = elector->lease_expiration_time_us_.load();
+
+    elector->HoldLeader(elector->GetLeaseClockTimeUs() + elector->loop_interval_us_);
+
+    EXPECT_GT(elector->lease_expiration_time_us_.load(), deadline);
+    EXPECT_EQ(version, elector->lease_snapshot_version_.load());
+    EXPECT_EQ(epoch, elector->ServingEpoch());
+}
+
+TEST_F(LeaderReconcileTest, ServingSnapshotRejectsMixedEpochsAndInProgressUpdates) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    const auto now = elector->GetLeaseClockTimeUs();
+    ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 103));
+    Reconcile();
+    ASSERT_EQ(103u, elector->ServingEpoch());
+    elector->lease_epoch_snapshot_.store(104);
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    elector->lease_epoch_snapshot_.store(103);
+    elector->lease_snapshot_version_.fetch_add(1);
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    elector->lease_snapshot_version_.fetch_add(1);
+    EXPECT_EQ(103u, elector->ServingEpoch());
 }

@@ -1,0 +1,332 @@
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <unordered_map>
+
+#include "src/master/common/request_context.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/cache_config.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/instance_group.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
+#include "src/master/metrics/metrics_registry.h"
+#include "src/master/service/admin_service_impl.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/replication/metadata_replication.h"
+#include "src/master/service/server.h"
+
+namespace kv_cache_manager {
+namespace {
+
+class ActivationBackend : public CoordinationMemoryBackend {
+public:
+    ErrorCode GetLastEpochReady(const std::string &,
+                                std::string &owner,
+                                uint64_t &epoch,
+                                std::string &payload,
+                                std::string *standby = nullptr) override {
+        if (standby) {
+            *standby = selected_standby;
+        }
+        owner = last_owner;
+        epoch = last_epoch;
+        payload = last_payload;
+        return EC_OK;
+    }
+    ErrorCode PublishEpochReady(const std::string &,
+                                const std::string &owner,
+                                uint64_t epoch,
+                                const std::string &payload) override {
+        ++publications;
+        if (fail_publication && !persist_failed_publication) {
+            return EC_TIMEOUT;
+        }
+        last_owner = owner;
+        last_epoch = epoch;
+        last_payload = payload;
+        return fail_publication ? EC_TIMEOUT : EC_OK;
+    }
+    ErrorCode GetEpochReady(const std::string &,
+                            std::string &owner,
+                            uint64_t &epoch,
+                            std::string &payload,
+                            int64_t *ttl_ms = nullptr,
+                            std::string * = nullptr) override {
+        if (ttl_ms) {
+            *ttl_ms = 0;
+        }
+        if (ready_readback) {
+            owner = last_owner;
+            epoch = last_epoch;
+            payload = last_payload;
+            return ready_readback(owner, epoch, payload);
+        }
+        return EC_TIMEOUT;
+    }
+    std::function<ErrorCode(std::string &, uint64_t &, std::string &)> ready_readback;
+    bool fail_publication = true;
+    bool persist_failed_publication = false;
+    int publications = 0;
+    std::string selected_standby;
+    std::string last_owner = "source-A";
+    uint64_t last_epoch = 1;
+    std::string last_payload = "history-A\nbaseline";
+};
+
+class ServerHotRetryTest : public testing::Test {
+protected:
+    void SetUp() override {
+        static std::atomic<unsigned> next{0};
+        const auto *tmp = std::getenv("TEST_TMPDIR");
+        root_ =
+            std::string(tmp ? tmp : "/tmp") + "/hot-retry-" + std::to_string(getpid()) + "-" + std::to_string(next++);
+        std::ofstream(root_) << "no-disk";
+        const std::string uri = "rocksdb://" + root_ + "?capacity=32&num_shard_bits=0&async_queue_count=1";
+        const std::unordered_map<std::string, std::string> settings{
+            {"kvcm.meta_replication.enabled", "true"},
+            {"kvcm.meta_replication.group_id", "column"},
+            {"kvcm.meta_replication.baseline_id", "baseline"},
+            {"kvcm.meta_replication.peer_endpoint", "127.0.0.1:1"},
+            {"kvcm.meta_replication.replica_storage_uri", uri},
+            {"kvcm.coordination.uri", "redis://127.0.0.1:6379"}};
+        server_ = std::make_unique<Server>();
+        ASSERT_TRUE(server_->config_.Parse("", settings));
+        server_->metrics_registry_ = std::make_shared<MetricsRegistry>();
+        server_->registry_manager_ = std::make_shared<RegistryManager>("", server_->metrics_registry_);
+        ASSERT_TRUE(server_->registry_manager_->Init());
+        auto instance = std::make_shared<InstanceInfo>();
+        instance->set_instance_id("hot-instance");
+        instance->set_instance_group_name("group");
+        instance->set_block_size(128);
+        instance->set_location_spec_infos({LocationSpecInfo("tp0", 128)});
+        auto storage = std::make_shared<MetaStorageBackendConfig>("cached");
+        storage->SetMemoryPrimary(true);
+        storage->SetStorageUri(uri + "&persistent_type=rocksdb&cache_type=local");
+        auto indexer_config = std::make_shared<MetaIndexerConfig>(1000, 4, 16, storage);
+        indexer_config->SetPersistMetaDataIntervalTimeMs(0);
+        auto group = std::make_shared<InstanceGroup>();
+        group->name_ = "group";
+        group->cache_config_ = std::make_shared<CacheConfig>();
+        group->cache_config_->meta_indexer_config_ = indexer_config;
+        group->cache_config_->cache_prefer_strategy_ = CachePreferStrategy::CPS_PREFER_3FS;
+        group->cache_config_->reclaim_strategy_ = std::make_shared<CacheReclaimStrategy>();
+        auto &registry = *server_->registry_manager_;
+        registry.instance_group_configs_["group"] = group;
+        registry.instance_infos_["hot-instance"] = instance;
+        registry.recover_complete_.store(true);
+        ASSERT_EQ(EC_OK, registry.storage_->UpsertField("instance_group", "group", group->ToJsonString()));
+        ASSERT_EQ(EC_OK, registry.storage_->UpsertField("instance", "hot-instance", "hot-instance"));
+        ASSERT_EQ(EC_OK, registry.storage_->UpsertField("hot-instance", "hot-instance", instance->ToJsonString()));
+        server_->cache_manager_ =
+            std::make_shared<CacheManager>(server_->metrics_registry_, server_->registry_manager_);
+        ASSERT_TRUE(server_->cache_manager_->Init());
+        server_->cache_manager_->PauseReclaimer();
+        backend_ = std::make_shared<ActivationBackend>();
+        ASSERT_EQ(EC_OK, backend_->Init(StandardUri("memory://")));
+        server_->coordination_backend_ = backend_;
+        server_->replication_lock_key_ = "column-lock";
+        server_->leader_elector_ = std::make_shared<LeaderElector>(backend_, "column-lock", "candidate-B", 10000, 100);
+        server_->leader_elector_->EnableBootTimeLeaseClock();
+        server_->meta_impl_ = std::make_shared<MetaServiceImpl>(
+            server_->cache_manager_, nullptr, server_->leader_elector_, MetaServiceImpl::AccessLogOptions{});
+        server_->admin_impl_ = std::make_shared<AdminServiceImpl>(server_->cache_manager_,
+                                                                  nullptr,
+                                                                  server_->metrics_registry_,
+                                                                  server_->registry_manager_,
+                                                                  server_->leader_elector_,
+                                                                  false);
+        server_->meta_impl_->DisableLeaderOnlyRequests();
+        server_->admin_impl_->DisableLeaderOnlyRequests();
+        ASSERT_TRUE(server_->InitMetadataReplication());
+        origin_ = {"column", "source-A", "history-A", "hot-instance", "generation", "baseline", 1, 1, 1};
+        origin_.local_copy_id = origin_.InitialStandbyId();
+        origin_.registration_fingerprint = MetaIndexerManager::RegistrationFingerprint(*instance, *indexer_config);
+        ASSERT_EQ(EC_OK, server_->metadata_replica_store_->OpenInstance(origin_));
+        ASSERT_EQ(EC_OK,
+                  server_->metadata_replica_store_->ApplyBatch(
+                      "hot-instance", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "retained-memory"}}}}));
+        ASSERT_EQ(EC_OK, server_->cache_manager_->AdoptHotReplica(*server_->metadata_replica_store_, {origin_}));
+        server_->metadata_adopted_origins_ = std::make_shared<const std::vector<MetadataReplicationOrigin>>(
+            std::vector<MetadataReplicationOrigin>{origin_});
+        server_->metadata_retry_adopted_.store(true);
+        server_->metadata_bound_source_.store(true);
+        server_->metadata_role_.store(Server::MetadataRole::kHotStandby);
+    }
+    void TearDown() override {
+        server_.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(root_, ignored);
+    }
+    void SetPromotionLease(uint64_t epoch) {
+        auto &elector = *server_->leader_elector_;
+        std::lock_guard lock(elector.transition_mutex_);
+        ++elector.lock_epoch_;
+        elector.promotion_epoch_ = elector.lock_epoch_;
+        elector.granted_epoch_ = epoch;
+        elector.lock_acquired_.store(true);
+        elector.lease_expiration_time_us_.store(elector.GetLeaseClockTimeUs() + 10000000);
+        elector.role_state_.store(RoleState::PROMOTING);
+    }
+    void FailFirstActivation() {
+        SetPromotionLease(2);
+        ASSERT_FALSE(server_->PromoteMetadataPrimary());
+        EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
+        EXPECT_FALSE(server_->metadata_ever_served_.load());
+        server_->OnNoLongerLeader();
+        EXPECT_EQ(Server::MetadataRole::kHotStandby, server_->metadata_role_.load());
+    }
+    std::unique_ptr<Server> server_;
+    std::shared_ptr<ActivationBackend> backend_;
+    MetadataReplicationOrigin origin_;
+    std::string root_;
+};
+
+TEST_F(ServerHotRetryTest, RecoveryDoesNotClearMemoryAfterAnUnreadyLeaseHasBeenAccepted) {
+    const auto indexer = server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance");
+    server_->metadata_retry_adopted_.store(false);
+    server_->metadata_cleanup_required_.store(true);
+    SetPromotionLease(2);
+    ASSERT_TRUE(server_->leader_elector_->IsLeader());
+    ASSERT_EQ(0, server_->leader_elector_->ServingEpoch());
+    server_->RefreshMetadataRecovery();
+    EXPECT_EQ(indexer, server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance"));
+    EXPECT_TRUE(server_->metadata_cleanup_required_.load());
+    EXPECT_EQ(2, server_->leader_elector_->CurrentLeaseEpoch());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    RequestContext context("recovery-promotion-exclusion");
+    ASSERT_EQ(EC_OK, indexer->Get(&context, {7}, locations, properties).ec);
+    EXPECT_EQ("retained-memory", properties[0].at("BP#value"));
+}
+
+TEST_F(ServerHotRetryTest, UnservedCandidateRetriesWithTheSameLocalAndANewHistory) {
+    auto indexer = server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance");
+    auto *local = indexer->backend_manager_->persistent_backend_.get();
+    FailFirstActivation();
+    ASSERT_FALSE(HasFatalFailure());
+    const auto failed_history = server_->metadata_history_id_;
+    backend_->fail_publication = false;
+    SetPromotionLease(3);
+    ASSERT_TRUE(server_->PromoteMetadataPrimary());
+    EXPECT_NE(failed_history, server_->metadata_history_id_);
+    EXPECT_EQ(2, backend_->publications);
+    EXPECT_EQ(Server::MetadataRole::kServing, server_->metadata_role_.load());
+    EXPECT_EQ(local, indexer->backend_manager_->persistent_backend_.get());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    RequestContext context("retry-query");
+    ASSERT_EQ(EC_OK, indexer->Get(&context, {7}, locations, properties).ec);
+    EXPECT_EQ("retained-memory", properties[0].at("BP#value"));
+}
+
+TEST_F(ServerHotRetryTest, UnknownPublishedActivationCanBeRetriedWithoutLosingMemory) {
+    backend_->persist_failed_publication = true;
+    FailFirstActivation();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ("candidate-B", backend_->last_owner);
+    ASSERT_EQ(2, backend_->last_epoch);
+    const auto previous_history = server_->metadata_history_id_;
+    const auto previous_buffer = server_->metadata_replication_buffer_;
+    backend_->fail_publication = false;
+    SetPromotionLease(3);
+    ASSERT_TRUE(server_->PromoteMetadataPrimary());
+    EXPECT_NE(previous_history, server_->metadata_history_id_);
+    EXPECT_NE(previous_buffer, server_->metadata_replication_buffer_);
+    EXPECT_EQ(3, backend_->last_epoch);
+}
+
+TEST_F(ServerHotRetryTest, LostActivationReplyCanBeConfirmedWithoutRepeatingPromotion) {
+    backend_->persist_failed_publication = true;
+    backend_->ready_readback = [](auto &, auto &, auto &) { return EC_OK; };
+    const auto indexer = server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance");
+    SetPromotionLease(2);
+    ASSERT_TRUE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(1, backend_->publications);
+    EXPECT_EQ(Server::MetadataRole::kServing, server_->metadata_role_.load());
+    EXPECT_TRUE(server_->meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_TRUE(server_->admin_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_EQ(indexer, server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance"));
+}
+
+TEST_F(ServerHotRetryTest, LostActivationReplyCannotBeConfirmedByAnotherEpoch) {
+    backend_->persist_failed_publication = true;
+    backend_->ready_readback = [](auto &, auto &epoch, auto &) {
+        ++epoch;
+        return EC_OK;
+    };
+    SetPromotionLease(2);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
+    EXPECT_FALSE(server_->meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_->admin_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_->meta_impl_->AcceptingLeaderRequests());
+    EXPECT_FALSE(server_->admin_impl_->AcceptingLeaderRequests());
+}
+
+TEST_F(ServerHotRetryTest, LeaseExpiryDuringActivationReadbackKeepsRequestsClosed) {
+    backend_->persist_failed_publication = true;
+    backend_->ready_readback = [this](auto &, auto &, auto &) {
+        server_->leader_elector_->lease_expiration_time_us_.store(0);
+        return EC_OK;
+    };
+    SetPromotionLease(2);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
+    EXPECT_FALSE(server_->meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_->admin_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_->meta_impl_->AcceptingLeaderRequests());
+    EXPECT_FALSE(server_->admin_impl_->AcceptingLeaderRequests());
+}
+
+TEST_F(ServerHotRetryTest, InitialStandbyRequiresAnIdentifiedCopyEvenWhenNoReplacementIsRegistered) {
+    EXPECT_TRUE(Server::IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "replacement-C", true));
+    origin_.local_copy_id.clear();
+    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", false));
+    origin_.local_copy_id = origin_.source_id;
+    EXPECT_TRUE(Server::IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", false));
+}
+
+TEST_F(ServerHotRetryTest, ReplacementBeforeActivationDisqualifiesTheRetainedCandidate) {
+    FailFirstActivation();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->selected_standby = "replacement-C";
+    backend_->fail_publication = false;
+    SetPromotionLease(3);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_FALSE(server_->metadata_retry_adopted_.load());
+    EXPECT_EQ(1, backend_->publications);
+    server_->OnNoLongerLeader();
+    EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
+}
+
+TEST_F(ServerHotRetryTest, AnotherActivatedHistoryDisqualifiesTheRetainedCandidate) {
+    FailFirstActivation();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->last_owner = "other-primary";
+    backend_->last_epoch = 3;
+    backend_->last_payload = "other-history\nbaseline";
+    backend_->fail_publication = false;
+    SetPromotionLease(4);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_FALSE(server_->metadata_retry_adopted_.load());
+    EXPECT_EQ(1, backend_->publications);
+    server_->OnNoLongerLeader();
+    EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
+}
+
+} // namespace
+} // namespace kv_cache_manager

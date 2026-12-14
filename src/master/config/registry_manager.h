@@ -40,6 +40,12 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     bool IsRecoverComplete() const;
+    using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
+    using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    // Read current persisted configuration without changing loaded objects or running storage lifecycle.
+    ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
+                                            GroupCatalog &groups,
+                                            std::map<std::string, StorageConfig> *storages = nullptr) const;
     ErrorCode DoCleanup();
 
 public:

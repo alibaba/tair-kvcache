@@ -36,7 +36,8 @@
         request_context->set_request_debug_json(force_full_access_log ? BuildProtoMessageDebugJson(request)            \
                                                                       : (request_debug_expr));                         \
     }                                                                                                                  \
-    if (!CheckAndIncrementRequestCount(is_leader_only)) {                                                              \
+    uint64_t request_leader_epoch = 0;                                                                                 \
+    if (!CheckAndIncrementRequestCount(is_leader_only, &request_leader_epoch)) {                                       \
         auto *header = response->mutable_header();                                                                     \
         auto *status = header->mutable_status();                                                                       \
         status->set_code(proto::meta::SERVER_NOT_LEADER);                                                              \
@@ -56,7 +57,19 @@
             access_log_response_kind);                                                                                 \
     }                                                                                                                  \
     ServiceCallGuard service_call_guard(                                                                               \
-        cache_manager_.get(), request_context, metrics_reporter_.get(), include_access_log_payload, [this]() {         \
+        cache_manager_.get(),                                                                                          \
+        request_context,                                                                                               \
+        metrics_reporter_.get(),                                                                                       \
+        include_access_log_payload,                                                                                    \
+        [this, response, request_context, request_leader_epoch]() {                                                    \
+            if (is_leader_only && !IsLeaderRequestEpochCurrent(request_leader_epoch)) {                                \
+                response->Clear();                                                                                     \
+                auto *header = response->mutable_header();                                                             \
+                header->set_request_id(request_context->request_id());                                                 \
+                header->mutable_status()->set_code(proto::meta::SERVER_NOT_LEADER);                                    \
+                header->mutable_status()->set_message("Leadership changed while processing the request");              \
+                request_context->set_status_code(header->status().code());                                             \
+            }                                                                                                          \
             DecrementRequestCount(is_leader_only);                                                                     \
         });
 
@@ -948,28 +961,34 @@ void MetaServiceImpl::GetClusterInfo(RequestContext *request_context,
     }
 
     std::string self_node_id = leader_elector_->GetSelfNodeID();
-    std::string leader_node_id = leader_elector_->GetLeaderNodeID();
-
+    std::string leader_node_id;
+    NodeEndpointInfo node_info;
+    ErrorCode endpoint_ec = EC_NOENT;
+    if (ready_leader_provider_) {
+        endpoint_ec = ready_leader_provider_(node_info);
+        if (endpoint_ec != EC_OK) {
+            response->set_self_node_id(self_node_id);
+            status->set_code(proto::meta::SERVICE_NOT_READY);
+            status->set_message("No Ready metadata leader is available");
+            request_context->set_status_code(status->code());
+            return;
+        }
+        leader_node_id = node_info.node_id();
+    } else {
+        leader_node_id = leader_elector_->GetLeaderNodeID();
+        if (!leader_node_id.empty()) {
+            endpoint_ec = leader_elector_->GetLeaderNodeInfo(node_info);
+        }
+    }
     response->set_self_node_id(self_node_id);
     response->set_leader_node_id(leader_node_id);
-
-    // 尝试读取 leader 的节点连接信息
-    if (!leader_node_id.empty()) {
-        NodeEndpointInfo node_info;
-        ErrorCode ec = leader_elector_->GetLeaderNodeInfo(node_info);
-        if (ec == EC_OK) {
-            auto *endpoint = response->mutable_leader_endpoint();
-            endpoint->set_node_id(node_info.node_id());
-            endpoint->set_host(node_info.host());
-            endpoint->set_meta_rpc_port(node_info.meta_rpc_port());
-            endpoint->set_meta_http_port(node_info.meta_http_port());
-            endpoint->set_custom_info(node_info.custom_info());
-        } else {
-            KVCM_LOG_WARN("[traceId: %s] GetClusterInfo: failed to read node info for leader %s, ec=%d",
-                          request->trace_id().c_str(),
-                          leader_node_id.c_str(),
-                          ec);
-        }
+    if (endpoint_ec == EC_OK) {
+        auto *endpoint = response->mutable_leader_endpoint();
+        endpoint->set_node_id(node_info.node_id());
+        endpoint->set_host(node_info.host());
+        endpoint->set_meta_rpc_port(node_info.meta_rpc_port());
+        endpoint->set_meta_http_port(node_info.meta_http_port());
+        endpoint->set_custom_info(node_info.custom_info());
     }
 
     status->set_code(proto::meta::OK);

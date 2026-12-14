@@ -50,7 +50,8 @@ kv_cache_manager::RequestContext::JsonFragment BuildProtoMessageDebugJson(const 
     if (include_access_log_payload_) {                                                                                 \
         request_context->set_request_debug_json(BuildProtoMessageDebugJson(request));                                  \
     }                                                                                                                  \
-    if (!CheckAndIncrementRequestCount(is_leader_only)) {                                                              \
+    uint64_t request_leader_epoch = 0;                                                                                 \
+    if (!CheckAndIncrementRequestCount(is_leader_only, &request_leader_epoch)) {                                       \
         auto *header = response->mutable_header();                                                                     \
         auto *status = header->mutable_status();                                                                       \
         status->set_code(proto::admin::SERVER_NOT_LEADER);                                                             \
@@ -62,7 +63,19 @@ kv_cache_manager::RequestContext::JsonFragment BuildProtoMessageDebugJson(const 
     request_context->set_response_debug_json_generator([response]() { return BuildProtoMessageDebugJson(response); },  \
                                                        RequestContext::ResponseJsonKind::kFullMessage);                \
     ServiceCallGuard service_call_guard(                                                                               \
-        cache_manager_.get(), request_context, metrics_reporter_.get(), include_access_log_payload_, [this]() {        \
+        cache_manager_.get(),                                                                                          \
+        request_context,                                                                                               \
+        metrics_reporter_.get(),                                                                                       \
+        include_access_log_payload_,                                                                                   \
+        [this, response, request_context, request_leader_epoch]() {                                                    \
+            if (is_leader_only && !IsLeaderRequestEpochCurrent(request_leader_epoch)) {                                \
+                response->Clear();                                                                                     \
+                auto *header = response->mutable_header();                                                             \
+                header->set_request_id(request_context->request_id());                                                 \
+                header->mutable_status()->set_code(proto::admin::SERVER_NOT_LEADER);                                   \
+                header->mutable_status()->set_message("Leadership changed while processing the request");              \
+                request_context->set_status_code(header->status().code());                                             \
+            }                                                                                                          \
             DecrementRequestCount(is_leader_only);                                                                     \
         });
 
@@ -1081,6 +1094,14 @@ void AdminServiceImpl::LeaderDemote(RequestContext *request_context,
     API_CALL_GUARD("LeaderDemote", false); // 不标记为leader请求，避免demote和等待所有leader请求结束互相死锁
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
+
+    if (leader_handoff_) {
+        std::string message;
+        status->set_code(leader_handoff_(message));
+        status->set_message(std::move(message));
+        request_context->set_status_code(status->code());
+        return;
+    }
 
     if (!leader_elector_->IsLeader()) {
         status->set_code(proto::admin::SERVER_NOT_LEADER);

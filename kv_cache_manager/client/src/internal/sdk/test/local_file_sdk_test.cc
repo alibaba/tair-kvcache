@@ -1,4 +1,6 @@
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -8,6 +10,8 @@
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/local_file_sdk.h"
 #include "src/master/common/unittest.h"
+#include "src/master/data_storage/nfs_backend.h"
+#include "src/master/metrics/metrics_registry.h"
 #ifdef USING_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -149,6 +153,51 @@ TEST_F(LocalFileSdkTest, TestPutGetWithCpu) {
     auto &iov2_res = local_buffers[0].iovs[1];
     ASSERT_EQ(std::memcmp(iov2_res.base, test_data_2, iov2_res.size), 0);
     free(get_buffer);
+}
+
+TEST_F(LocalFileSdkTest, TestLatePutToRetiredFileKeepsCurrentPayload) {
+    auto spec = std::make_shared<NfsStorageSpec>();
+    spec->set_root_path(root_path_ + "/local_file/");
+    spec->set_key_count_per_file(1);
+    NfsBackend backend(std::make_shared<MetricsRegistry>());
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "files", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    LocalFileSdk old_client;
+    LocalFileSdk current_client;
+    ASSERT_EQ(ER_OK, old_client.Init(sdk_backend_config_, nullptr));
+    ASSERT_EQ(ER_OK, current_client.Init(sdk_backend_config_, nullptr));
+
+    constexpr size_t kBlockSize = 1024;
+    auto first = backend.Create({"same_key"}, kBlockSize, "test", nullptr);
+    ASSERT_EQ(1u, first.size());
+    ASSERT_EQ(EC_OK, first.front().first);
+    const std::vector<DataStorageUri> saved_uri = {first.front().second};
+    std::array<unsigned char, kBlockSize> payload;
+    Iov iov{};
+    iov.base = payload.data();
+    iov.size = payload.size();
+    iov.type = MemoryType::CPU;
+    BlockBuffer block;
+    block.iovs.push_back(iov);
+    BlockBuffers buffers = {block};
+    auto written = std::make_shared<std::vector<DataStorageUri>>();
+
+    payload.fill(0x11);
+    ASSERT_EQ(ER_OK, old_client.Put(saved_uri, buffers, written));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete(saved_uri, "test", nullptr));
+    auto second = backend.Create({"same_key"}, kBlockSize, "test", nullptr);
+    ASSERT_EQ(1u, second.size());
+    ASSERT_EQ(EC_OK, second.front().first);
+    const std::vector<DataStorageUri> current_uri = {second.front().second};
+    ASSERT_NE(saved_uri.front().GetPath(), current_uri.front().GetPath());
+    payload.fill(0x22);
+    ASSERT_EQ(ER_OK, current_client.Put(current_uri, buffers, written));
+
+    payload.fill(0x11);
+    ASSERT_EQ(ER_OK, old_client.Put(saved_uri, buffers, written));
+    payload.fill(0);
+    ASSERT_EQ(ER_OK, current_client.Get(current_uri, buffers));
+    AssertBufferAllBytes(buffers.front(), 0x22);
 }
 
 TEST_F(LocalFileSdkTest, TestPutGetWithGpu) {

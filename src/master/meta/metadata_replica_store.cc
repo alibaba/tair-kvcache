@@ -1,0 +1,940 @@
+#include "src/master/meta/metadata_replica_store.h"
+
+#include <algorithm>
+#include <atomic>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+
+#include "src/master/common/standard_uri.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/utils.h"
+
+namespace kv_cache_manager {
+namespace {
+bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
+    return a.group_id == b.group_id && a.source_id == b.source_id && a.history_id == b.history_id &&
+           a.instance_id == b.instance_id && a.instance_generation == b.instance_generation &&
+           a.baseline_id == b.baseline_id && a.leader_epoch == b.leader_epoch && a.lane_count == b.lane_count &&
+           a.hash_version == b.hash_version && a.registration_fingerprint == b.registration_fingerprint;
+}
+
+using Usage = std::array<uint64_t, static_cast<size_t>(DataStorageType::COUNT)>;
+void AddLocationUsage(const CacheLocationConstPtr &location, Usage &usage) {
+    if (!location) {
+        return;
+    }
+    const auto index = ToIndex(ToBaseType(location->type()));
+    if (index >= usage.size()) {
+        return;
+    }
+    uint64_t bytes = 0;
+    if (!location->GetValidatedTotalSize(bytes)) {
+        for (const auto &spec : location->location_specs()) {
+            StandardUri uri;
+            uint64_t size = 0;
+            if (uri.Parse(spec.uri()) && uri.Valid()) {
+                uri.GetParamAs("size", size);
+                bytes += size;
+            }
+        }
+    }
+    usage[index] += bytes;
+}
+
+Usage LocationUsage(const CacheLocationMap &locations) {
+    Usage usage{};
+    for (const auto &[id, location] : locations) {
+        AddLocationUsage(location, usage);
+    }
+    return usage;
+}
+} // namespace
+
+struct MetadataReplicaStore::Impl {
+    struct Lane {
+        std::mutex mutex;
+        std::atomic<uint64_t> memory{0};
+        std::atomic<uint64_t> durable{0};
+        uint64_t key_count = 0;
+        uint64_t location_count = 0;
+        Usage usage{};
+    };
+    struct Backup {
+        std::atomic<MetadataBackupQuality> quality{MetadataBackupQuality::kHealthy};
+        std::atomic<uint64_t> dropped{0};
+        std::atomic<uint64_t> failed{0};
+
+        void Drop() {
+            ++dropped;
+            auto expected = MetadataBackupQuality::kHealthy;
+            quality.compare_exchange_strong(expected, MetadataBackupQuality::kGap);
+        }
+    };
+    struct Instance {
+        MetadataReplicationOrigin origin;
+        std::shared_ptr<MetaStorageBackendConfig> config;
+        std::unique_ptr<MetaCacheBaseBackend> local;
+        std::unique_ptr<MetaRocksBackend> rocks;
+        std::vector<std::shared_ptr<Lane>> lanes;
+        std::shared_ptr<Backup> backup = std::make_shared<Backup>();
+        mutable std::shared_mutex lifecycle;
+        std::atomic<bool> failed{false};
+        std::atomic<bool> admission_closed{false};
+        bool taken = false;
+        std::string recovery_token;
+        std::vector<uint64_t> recovery_start;
+        std::shared_ptr<MetadataRecoveryInbox> inbox;
+        std::mutex recovery_operation;
+        std::atomic<bool> recovering{false};
+        std::atomic<bool> baseline_loaded{false};
+    };
+
+    explicit Impl(Options value) : options(std::move(value)) {}
+    std::shared_ptr<Instance> Find(const std::string &id) const {
+        std::lock_guard lock(mutex);
+        const auto it = instances.find(id);
+        return stopped || it == instances.end() ? nullptr : it->second;
+    }
+    std::optional<ErrorCode> CheckOpen(const MetadataReplicationOrigin &origin) const {
+        std::shared_ptr<Instance> instance;
+        {
+            std::lock_guard lock(mutex);
+            if (stopped) {
+                return EC_ERROR;
+            }
+            const auto found = instances.find(origin.instance_id);
+            if (found == instances.end()) {
+                return instances.size() >= options.max_instances ? std::optional<ErrorCode>(EC_OUT_OF_LIMIT)
+                                                                 : std::nullopt;
+            }
+            instance = found->second;
+        }
+        std::shared_lock lifecycle(instance->lifecycle);
+        std::lock_guard lock(mutex);
+        const auto found = instances.find(origin.instance_id);
+        if (stopped) {
+            return EC_ERROR;
+        }
+        if (found == instances.end() || found->second != instance) {
+            return EC_MISMATCH;
+        }
+        return !instance->recovering.load() && !instance->failed.load() && !instance->admission_closed.load() &&
+                       !instance->taken && SameOrigin(instance->origin, origin)
+                   ? EC_OK
+                   : EC_MISMATCH;
+    }
+    Options options;
+    mutable std::mutex mutex;
+    std::mutex open_mutex;
+    bool stopped = false;
+    std::map<std::string, std::shared_ptr<Instance>> instances;
+};
+
+MetadataReplicaStore::MetadataReplicaStore(Options options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+MetadataReplicaStore::~MetadataReplicaStore() { Stop(); }
+
+ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &origin) noexcept {
+    try {
+        if (origin.instance_id.empty() || origin.instance_generation.empty() || origin.group_id.empty() ||
+            origin.baseline_id.empty() || origin.source_id.empty() || origin.history_id.empty() ||
+            origin.leader_epoch == 0 || origin.lane_count == 0 || origin.lane_count > 2048 ||
+            origin.hash_version != 1) {
+            return EC_BADARGS;
+        }
+        if (const auto existing = impl_->CheckOpen(origin)) {
+            return *existing;
+        }
+        std::lock_guard opening(impl_->open_mutex);
+        if (const auto existing = impl_->CheckOpen(origin)) {
+            return *existing;
+        }
+        auto uri = StandardUri::FromUri(impl_->options.storage_uri);
+        if (!uri.Valid() || uri.GetProtocol() != "rocksdb") {
+            return EC_BADARGS;
+        }
+        uri.SetParam("async_queue_count", std::to_string(origin.lane_count));
+        uri.SetParam("rocksdb_async", "true");
+        auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+        config->SetStorageUri(uri.ToUriString());
+        config->SetMemoryPrimary(true);
+        auto instance = std::make_shared<Impl::Instance>();
+        instance->origin = origin;
+        instance->config = config;
+        for (size_t i = 0; i < origin.lane_count; ++i) {
+            instance->lanes.push_back(std::make_shared<Impl::Lane>());
+        }
+        instance->local = std::make_unique<MetaLocalBackend>();
+        auto ec = instance->local->Init(origin.instance_id, config);
+        if (ec == EC_OK) {
+            ec = instance->local->Open();
+        }
+        if (ec != EC_OK) {
+            return ec;
+        }
+        instance->rocks = std::make_unique<MetaRocksBackend>();
+        ec = instance->rocks->Init(origin.instance_id, config);
+        if (ec == EC_OK) {
+            ec = instance->rocks->Open();
+        }
+        if (ec == EC_OK) {
+            ec = instance->rocks->InitializeReplication(origin.history_id);
+            // A previous disk history is not a valid empty Local baseline.
+            if (ec == EC_MISMATCH) {
+                return ec;
+            }
+        }
+        if (ec != EC_OK) {
+            instance->backup->quality.store(MetadataBackupQuality::kUnavailable);
+            instance->rocks.reset();
+        } else if (!origin.registration_fingerprint.empty() && instance->rocks->SubmitRecoveryOrigin(origin) != EC_OK) {
+            instance->backup->Drop();
+        }
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stopped) {
+                return EC_ERROR;
+            }
+            impl_->instances.emplace(origin.instance_id, std::move(instance));
+        }
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
+                                                MetadataReplicationOrigin &out) noexcept {
+    try {
+        if (instance_id.empty()) {
+            return EC_BADARGS;
+        }
+        auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+        config->SetStorageUri(impl_->options.storage_uri);
+        config->SetMemoryPrimary(true);
+        return MetaRocksBackend::ProbeRecoveryOrigin(instance_id, config, out);
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+void MetadataReplicaStore::ResetForRecovery() noexcept {
+    try {
+        std::lock_guard opening(impl_->open_mutex);
+        std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stopped) {
+                return;
+            }
+            retired.swap(impl_->instances);
+        }
+        for (const auto &[id, instance] : retired) {
+            instance->admission_closed.store(true);
+            instance->failed.store(true);
+            if (instance->inbox) {
+                instance->inbox->Cancel();
+            }
+        }
+        // The recovery worker owns this wait; role/lease callbacks never call it.
+        for (const auto &[id, instance] : retired) {
+            std::lock_guard operation(instance->recovery_operation);
+            std::unique_lock lifecycle(instance->lifecycle);
+        }
+    } catch (...) {}
+}
+
+ErrorCode MetadataReplicaStore::BeginRecovery(const MetadataReplicationOrigin &origin,
+                                              const std::vector<uint64_t> &start,
+                                              const std::string &token) noexcept {
+    try {
+        if (origin.instance_id.empty() || origin.instance_generation.empty() || origin.group_id.empty() ||
+            origin.baseline_id.empty() || origin.source_id.empty() || origin.history_id.empty() ||
+            origin.registration_fingerprint.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
+            origin.lane_count > 2048 || origin.hash_version != 1 || start.size() != origin.lane_count ||
+            token.empty() || token.size() > 256 || impl_->options.recovery_scan_batch_size == 0) {
+            return EC_BADARGS;
+        }
+        std::lock_guard opening(impl_->open_mutex);
+        auto previous = impl_->Find(origin.instance_id);
+        if (previous) {
+            if (previous->recovery_token == token && SameOrigin(previous->origin, origin) && !previous->failed.load() &&
+                !previous->admission_closed.load()) {
+                return EC_OK;
+            }
+            if (!previous->failed.load() && !previous->admission_closed.load()) {
+                return EC_EXIST;
+            }
+            {
+                std::lock_guard operation(previous->recovery_operation);
+                std::unique_lock lifecycle(previous->lifecycle);
+                if (previous->taken) {
+                    return EC_MISMATCH;
+                }
+                std::lock_guard lock(impl_->mutex);
+                impl_->instances.erase(origin.instance_id);
+            }
+            previous.reset();
+        }
+        auto uri = StandardUri::FromUri(impl_->options.storage_uri);
+        if (!uri.Valid() || uri.GetProtocol() != "rocksdb") {
+            return EC_BADARGS;
+        }
+        uri.SetParam("async_queue_count", std::to_string(origin.lane_count));
+        uri.SetParam("rocksdb_async", "true");
+        auto instance = std::make_shared<Impl::Instance>();
+        instance->origin = origin;
+        instance->config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+        instance->config->SetStorageUri(uri.ToUriString());
+        instance->config->SetMemoryPrimary(true);
+        instance->recovery_token = token;
+        instance->recovery_start = start;
+        instance->recovering.store(true);
+        instance->inbox = std::make_shared<MetadataRecoveryInbox>(start, impl_->options.recovery_inbox);
+        for (const auto sequence : start) {
+            auto lane = std::make_shared<Impl::Lane>();
+            lane->memory.store(sequence);
+            instance->lanes.push_back(std::move(lane));
+        }
+        instance->backup->quality.store(MetadataBackupQuality::kGap);
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopped) {
+            return EC_ERROR;
+        }
+        if (impl_->instances.size() >= impl_->options.max_instances) {
+            return EC_OUT_OF_LIMIT;
+        }
+        return impl_->instances.emplace(origin.instance_id, std::move(instance)).second ? EC_OK : EC_EXIST;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetadataReplicaStore::ReceiveRecoveryBatch(const std::string &instance_id,
+                                                     const std::string &token,
+                                                     uint32_t lane_id,
+                                                     uint64_t first_sequence,
+                                                     const std::vector<MetadataMutation> &mutations) noexcept {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance || token.empty() || instance->recovery_token != token || !instance->inbox ||
+        instance->failed.load() || instance->admission_closed.load()) {
+        return EC_MISMATCH;
+    }
+    try {
+        const auto ec = instance->inbox->Push(lane_id, first_sequence, mutations);
+        if (ec == EC_EXIST) {
+            const auto applied = ApplyBatchInternal(instance_id, lane_id, first_sequence, mutations, &token);
+            if (applied != EC_OK) {
+                instance->inbox->Cancel();
+                instance->failed.store(true);
+            }
+            return applied;
+        }
+        if (ec != EC_OK && instance->inbox->IsFailed()) {
+            instance->failed.store(true);
+        }
+        return ec;
+    } catch (...) {
+        instance->inbox->Cancel();
+        instance->failed.store(true);
+        return EC_ERROR;
+    }
+}
+
+MetadataReplicaStore::RecoveryProgress MetadataReplicaStore::GetRecoveryProgress(const std::string &instance_id,
+                                                                                 const std::string &token) const {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance || instance->recovery_token != token || !instance->inbox) {
+        RecoveryProgress result;
+        result.failed = true;
+        return result;
+    }
+    RecoveryProgress result;
+    result.baseline_loaded = instance->baseline_loaded.load();
+    result.complete = instance->inbox->IsComplete() && !instance->recovering.load();
+    result.failed = instance->failed.load() || instance->admission_closed.load() || instance->inbox->IsFailed();
+    result.received = instance->inbox->Received();
+    for (const auto &lane : instance->lanes) {
+        result.memory.push_back(result.baseline_loaded ? lane->memory.load() : 0);
+    }
+    if (instance->inbox->IsComplete()) {
+        result.received = result.memory;
+    } else {
+        for (size_t i = 0; i < result.memory.size(); ++i) {
+            result.received[i] = std::max(result.received[i], result.memory[i]);
+        }
+    }
+    return result;
+}
+
+std::vector<uint64_t> MetadataReplicaStore::GetReceivedProgress(const std::string &instance_id,
+                                                                const std::string &token) const {
+    const auto progress = GetRecoveryProgress(instance_id, token);
+    return progress.failed ? std::vector<uint64_t>{} : progress.received;
+}
+
+ErrorCode MetadataReplicaStore::LoadRecoveryBaseline(const std::string &instance_id,
+                                                     const std::string &token,
+                                                     const MetadataCheckpoint *checkpoint,
+                                                     const std::string *expected_copy_id) noexcept {
+    try {
+        const auto instance = impl_->Find(instance_id);
+        if (!instance || token.empty() || instance->recovery_token != token || !instance->inbox) {
+            return EC_MISMATCH;
+        }
+        std::lock_guard operation(instance->recovery_operation);
+        if (instance->failed.load() || instance->admission_closed.load() || instance->inbox->IsFailed() ||
+            (impl_->options.recovery_cancelled && impl_->options.recovery_cancelled())) {
+            return EC_MISMATCH;
+        }
+        if (instance->baseline_loaded.load()) {
+            return EC_EXIST;
+        }
+        auto rocks = std::make_unique<MetaRocksBackend>();
+        auto ec = rocks->Init(instance_id, instance->config);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        if (checkpoint) {
+            ec = rocks->RestoreCheckpoint(*checkpoint, /*clear_source_identity=*/true);
+        } else {
+            MetadataReplicationOrigin stored;
+            ec = MetaRocksBackend::ProbeRecoveryOrigin(instance_id, instance->config, stored);
+            if (ec == EC_OK && (!SameOrigin(stored, instance->origin) ||
+                                (expected_copy_id && stored.local_copy_id != *expected_copy_id))) {
+                ec = EC_MISMATCH;
+            }
+        }
+        if (ec != EC_OK) {
+            return ec;
+        }
+        ec = rocks->Open();
+        if (ec != EC_OK) {
+            return ec;
+        }
+        auto local = std::make_unique<MetaLocalBackend>();
+        ec = local->Init(instance_id, instance->config);
+        if (ec == EC_OK) {
+            ec = local->Open();
+        }
+        if (ec != EC_OK) {
+            return ec;
+        }
+        struct Counts {
+            uint64_t keys = 0;
+            uint64_t locations = 0;
+            Usage usage{};
+        };
+        std::vector<Counts> counts(instance->lanes.size());
+        ec = rocks->ScanRecoveryRecords(
+            impl_->options.recovery_scan_batch_size,
+            [&](const KeyVector &keys, const CacheLocationMapVector &locations, const PropertyMapVector &properties) {
+                if (instance->failed.load() || instance->admission_closed.load() || instance->inbox->IsFailed() ||
+                    (impl_->options.recovery_cancelled && impl_->options.recovery_cancelled())) {
+                    return EC_MISMATCH;
+                }
+                if (keys.size() != locations.size() || keys.size() != properties.size()) {
+                    return EC_CORRUPTION;
+                }
+                const auto results = local->Put(nullptr, keys, locations, properties);
+                if (results.size() != keys.size()) {
+                    return EC_ERROR;
+                }
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (results[i] != EC_OK) {
+                        return results[i];
+                    }
+                    auto &lane = counts[HashKey(keys[i]) % counts.size()];
+                    ++lane.keys;
+                    lane.locations += locations[i].size();
+                    const auto usage = LocationUsage(locations[i]);
+                    for (size_t type = 0; type < usage.size(); ++type) {
+                        lane.usage[type] += usage[type];
+                    }
+                }
+                return EC_OK;
+            });
+        if (ec != EC_OK) {
+            return ec;
+        }
+        // The readable image establishes a new best-effort baseline, never D=P0.
+        ec = rocks->RebaseReplication(instance->origin, instance->recovery_start);
+        if (ec != EC_OK) {
+            rocks.reset();
+        }
+        std::unique_lock lifecycle(instance->lifecycle);
+        if (instance->failed.load() || instance->admission_closed.load() || instance->inbox->IsFailed()) {
+            return EC_MISMATCH;
+        }
+        instance->local = std::move(local);
+        instance->rocks = std::move(rocks);
+        instance->backup->quality.store(instance->rocks ? MetadataBackupQuality::kGap
+                                                        : MetadataBackupQuality::kUnavailable);
+        for (size_t i = 0; i < counts.size(); ++i) {
+            instance->lanes[i]->key_count = counts[i].keys;
+            instance->lanes[i]->location_count = counts[i].locations;
+            instance->lanes[i]->usage = counts[i].usage;
+        }
+        instance->baseline_loaded.store(true);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetadataReplicaStore::CompleteRecovery(const std::string &instance_id,
+                                                 const std::string &token,
+                                                 const std::vector<uint64_t> &target) noexcept {
+    try {
+        const auto instance = impl_->Find(instance_id);
+        if (!instance || token.empty() || instance->recovery_token != token || !instance->inbox ||
+            target.size() != instance->lanes.size()) {
+            return EC_BADARGS;
+        }
+        std::lock_guard operation(instance->recovery_operation);
+        if (!instance->baseline_loaded.load() || instance->failed.load() || instance->admission_closed.load()) {
+            return EC_MISMATCH;
+        }
+        for (size_t i = 0; i < target.size(); ++i) {
+            if (target[i] < instance->recovery_start[i]) {
+                return EC_BADARGS;
+            }
+        }
+        size_t processed = 0;
+        while (!instance->inbox->IsComplete()) {
+            if (impl_->options.recovery_cancelled && impl_->options.recovery_cancelled()) {
+                return EC_MISMATCH;
+            }
+            MetadataRecoveryInbox::Batch batch;
+            auto ec = instance->inbox->Pop(batch);
+            if (ec == EC_NOENT) {
+                std::vector<uint64_t> memory;
+                for (const auto &lane : instance->lanes) {
+                    memory.push_back(lane->memory.load());
+                }
+                ec = instance->inbox->Complete(memory, target);
+                if (ec == EC_EXIST) {
+                    continue;
+                }
+                if (ec != EC_OK) {
+                    return ec;
+                }
+            } else if (ec == EC_OK) {
+                struct ReleaseBatch {
+                    MetadataRecoveryInbox &inbox;
+                    MetadataRecoveryInbox::Batch &batch;
+                    ~ReleaseBatch() { inbox.FinishBatch(batch); }
+                } release{*instance->inbox, batch};
+                ec = ApplyBatchInternal(instance_id, batch.lane_id, batch.first_sequence, batch.mutations, &token);
+                if (ec != EC_OK) {
+                    instance->failed.store(true);
+                    instance->inbox->Cancel();
+                    return ec;
+                }
+                processed += batch.mutations.size();
+                if (processed >= 65536) {
+                    return EC_TIMEOUT;
+                }
+            } else {
+                return ec;
+            }
+        }
+        for (size_t i = 0; i < target.size(); ++i) {
+            if (instance->lanes[i]->memory.load() < target[i]) {
+                return EC_TIMEOUT;
+            }
+        }
+        instance->recovering.store(false);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+void MetadataReplicaStore::CancelRecovery(const std::string &instance_id, const std::string &token) noexcept {
+    const auto instance = impl_->Find(instance_id);
+    if (instance && !token.empty() && instance->recovery_token == token && instance->inbox) {
+        instance->admission_closed.store(true);
+        instance->failed.store(true);
+        instance->inbox->Cancel();
+    }
+}
+
+ErrorCode MetadataReplicaStore::ApplyBatch(const std::string &instance_id,
+                                           uint32_t lane_id,
+                                           uint64_t first_sequence,
+                                           const std::vector<MetadataMutation> &mutations) noexcept {
+    return ApplyBatchInternal(instance_id, lane_id, first_sequence, mutations, nullptr);
+}
+
+ErrorCode MetadataReplicaStore::ApplyBatchInternal(const std::string &instance_id,
+                                                   uint32_t lane_id,
+                                                   uint64_t first_sequence,
+                                                   const std::vector<MetadataMutation> &mutations,
+                                                   const std::string *recovery_token) noexcept {
+    std::shared_ptr<Impl::Instance> instance;
+    bool applying = false;
+    bool applied_batch = false;
+    try {
+        instance = impl_->Find(instance_id);
+        if (!instance || lane_id >= instance->lanes.size() || mutations.empty() || mutations.size() > 65536 ||
+            first_sequence == 0 || mutations.size() - 1 > std::numeric_limits<uint64_t>::max() - first_sequence) {
+            return EC_BADARGS;
+        }
+        if ((recovery_token && instance->recovery_token != *recovery_token) ||
+            (instance->recovering.load() && !recovery_token)) {
+            return EC_MISMATCH;
+        }
+        struct Decoded {
+            CacheLocationMap locations;
+            PropertyMap properties;
+            LocationIdVector erases;
+        };
+        std::vector<Decoded> decoded(mutations.size());
+        RedisLocationCodec codec;
+        size_t bytes = 0;
+        for (size_t i = 0; i < mutations.size(); ++i) {
+            const auto &mutation = mutations[i];
+            if (HashKey(mutation.key) % instance->lanes.size() != lane_id) {
+                return EC_BADARGS;
+            }
+            for (const auto &[name, value] : mutation.Fields()) {
+                bytes += name.size() + value.size();
+            }
+            for (const auto &field : mutation.EraseFields()) {
+                bytes += field.size();
+                if (field.rfind(PROPERTY_LOCATION_PREFIX, 0) != 0 || field.size() == PROPERTY_LOCATION_PREFIX.size()) {
+                    return EC_BADARGS;
+                }
+                decoded[i].erases.push_back(field.substr(PROPERTY_LOCATION_PREFIX.size()));
+            }
+            if (bytes > (16u << 20)) {
+                return EC_OUT_OF_LIMIT;
+            }
+            if (codec.DeserializeFieldMap(
+                    mutation.Fields(), decoded[i].locations, &decoded[i].properties, nullptr, nullptr) != EC_OK) {
+                return EC_BADARGS;
+            }
+            switch (mutation.kind) {
+            case MetadataMutationKind::kPut:
+            case MetadataMutationKind::kUpsert:
+                if (!mutation.EraseFields().empty()) {
+                    return EC_BADARGS;
+                }
+                break;
+            case MetadataMutationKind::kDelete:
+                if (!mutation.Fields().empty() || !mutation.EraseFields().empty()) {
+                    return EC_BADARGS;
+                }
+                break;
+            case MetadataMutationKind::kDeleteLocations:
+                if (!mutation.Fields().empty() || mutation.EraseFields().empty()) {
+                    return EC_BADARGS;
+                }
+                break;
+            default:
+                return EC_BADARGS;
+            }
+        }
+        std::shared_ptr<std::vector<MetadataMutation>> backup_batch;
+        try {
+            backup_batch = std::make_shared<std::vector<MetadataMutation>>(mutations);
+        } catch (...) {
+            // Disk buffering is optional; the decoded memory batch is still usable.
+        }
+        std::shared_lock lifecycle(instance->lifecycle);
+        if (instance->failed.load() || instance->admission_closed.load() || instance->taken || !instance->local) {
+            return EC_MISMATCH;
+        }
+        const auto lane = instance->lanes[lane_id];
+        std::lock_guard lock(lane->mutex);
+        const auto last_sequence = first_sequence + mutations.size() - 1;
+        const auto memory = lane->memory.load();
+        if (last_sequence <= memory) {
+            return EC_OK;
+        }
+        if (first_sequence > memory + 1) {
+            return EC_MISMATCH;
+        }
+        const auto skip = static_cast<size_t>(memory >= first_sequence ? memory - first_sequence + 1 : 0);
+        applying = true;
+        for (size_t i = skip; i < mutations.size(); ++i) {
+            const auto &mutation = mutations[i];
+            CacheLocationMapVector before;
+            const auto read = instance->local->GetLocationsForMaintenance(nullptr, {mutation.key}, before);
+            if (read.size() != 1 || (read.front() != EC_OK && read.front() != EC_NOENT) || before.size() != 1) {
+                instance->failed.store(true);
+                return EC_ERROR;
+            }
+            const bool existed = read.front() == EC_OK;
+            const auto old_location_count = before.front().size();
+            auto new_location_count = old_location_count;
+            Usage old_usage{}, new_usage{};
+            bool exists_after = true;
+            switch (mutation.kind) {
+            case MetadataMutationKind::kPut:
+                new_location_count = decoded[i].locations.size();
+                old_usage = LocationUsage(before.front());
+                new_usage = LocationUsage(decoded[i].locations);
+                break;
+            case MetadataMutationKind::kUpsert:
+                for (const auto &[id, location] : decoded[i].locations) {
+                    const auto found = before.front().find(id);
+                    if (found == before.front().end()) {
+                        ++new_location_count;
+                    } else {
+                        AddLocationUsage(found->second, old_usage);
+                    }
+                    AddLocationUsage(location, new_usage);
+                }
+                break;
+            case MetadataMutationKind::kDelete:
+                old_usage = LocationUsage(before.front());
+                new_location_count = 0;
+                exists_after = false;
+                break;
+            case MetadataMutationKind::kDeleteLocations:
+                exists_after = existed;
+                for (const auto &id : decoded[i].erases) {
+                    const auto found = before.front().find(id);
+                    if (found != before.front().end()) {
+                        AddLocationUsage(found->second, old_usage);
+                        before.front().erase(found);
+                        --new_location_count;
+                    }
+                }
+                break;
+            }
+            std::vector<ErrorCode> result;
+            switch (mutation.kind) {
+            case MetadataMutationKind::kPut:
+                result = instance->local->Put(nullptr, {mutation.key}, {decoded[i].locations}, {decoded[i].properties});
+                break;
+            case MetadataMutationKind::kUpsert:
+                result =
+                    instance->local->Upsert(nullptr, {mutation.key}, {decoded[i].locations}, {decoded[i].properties});
+                break;
+            case MetadataMutationKind::kDelete:
+                result = instance->local->Delete(nullptr, {mutation.key});
+                break;
+            case MetadataMutationKind::kDeleteLocations:
+                result = instance->local->DeleteLocations(nullptr, {mutation.key}, {decoded[i].erases});
+                break;
+            }
+            const auto ec = result.size() == 1 ? result.front() : EC_ERROR;
+            const bool deleting = mutation.kind == MetadataMutationKind::kDelete ||
+                                  mutation.kind == MetadataMutationKind::kDeleteLocations;
+            if (ec != EC_OK && !(deleting && ec == EC_NOENT)) {
+                instance->failed.store(true);
+                return ec;
+            }
+            lane->key_count = lane->key_count - static_cast<uint64_t>(existed) + static_cast<uint64_t>(exists_after);
+            lane->location_count = lane->location_count - old_location_count + new_location_count;
+            for (size_t type = 0; type < lane->usage.size(); ++type) {
+                lane->usage[type] = lane->usage[type] - old_usage[type] + new_usage[type];
+            }
+            lane->memory.store(first_sequence + i);
+        }
+        applying = false;
+        applied_batch = true;
+        const auto backup = instance->backup;
+        if (!instance->rocks || !backup_batch) {
+            backup->Drop();
+            return EC_OK;
+        }
+        backup_batch->erase(backup_batch->begin(), backup_batch->begin() + skip);
+        const auto ec =
+            instance->rocks->SubmitReplicationBatch(instance->origin.history_id,
+                                                    lane_id,
+                                                    memory + 1,
+                                                    std::move(backup_batch),
+                                                    [lane, backup](ErrorCode result, uint64_t durable) {
+                                                        if (result == EC_OK) {
+                                                            lane->durable.store(durable);
+                                                        } else {
+                                                            ++backup->failed;
+                                                            backup->quality.store(MetadataBackupQuality::kIoError);
+                                                        }
+                                                    });
+        if (ec != EC_OK) {
+            backup->Drop();
+        }
+        return EC_OK;
+    } catch (...) {
+        if (instance && applied_batch) {
+            instance->backup->Drop();
+            return EC_OK;
+        }
+        if (instance && applying) {
+            instance->failed.store(true);
+        }
+        return EC_ERROR;
+    }
+}
+
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+MetadataReplicaStore::GetProgress(const std::string &instance_id) const {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance) {
+        return {};
+    }
+    std::shared_lock lifecycle(instance->lifecycle);
+    if (instance->failed.load() || instance->admission_closed.load() || instance->taken) {
+        return {};
+    }
+    std::pair<std::vector<uint64_t>, std::vector<uint64_t>> progress;
+    for (const auto &lane : instance->lanes) {
+        const auto durable = lane->durable.load();
+        progress.first.push_back(
+            instance->recovering.load() && !instance->baseline_loaded.load() ? 0 : lane->memory.load());
+        progress.second.push_back(durable);
+    }
+    return progress;
+}
+
+MetadataBackupStatus MetadataReplicaStore::GetBackupStatus(const std::string &instance_id) const {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance) {
+        return {};
+    }
+    std::shared_lock lifecycle(instance->lifecycle);
+    MetadataBackupStatus status{
+        instance->backup->quality.load(), instance->backup->dropped.load(), instance->backup->failed.load()};
+    if (status.quality == MetadataBackupQuality::kHealthy) {
+        for (const auto &lane : instance->lanes) {
+            if (lane->durable.load() < lane->memory.load()) {
+                status.quality = MetadataBackupQuality::kLagging;
+                break;
+            }
+        }
+    }
+    return status;
+}
+
+ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const {
+    out.clear();
+    std::vector<std::shared_ptr<Impl::Instance>> instances;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopped) {
+            return EC_ERROR;
+        }
+        for (const auto &[id, instance] : impl_->instances) {
+            instances.push_back(instance);
+        }
+    }
+    for (const auto &instance : instances) {
+        std::shared_lock lifecycle(instance->lifecycle);
+        if (instance->recovering.load() || instance->failed.load() || instance->admission_closed.load() ||
+            instance->taken || !instance->local) {
+            out.clear();
+            return EC_MISMATCH;
+        }
+        out.push_back(instance->origin);
+    }
+    return out.empty() ? EC_NOENT : EC_OK;
+}
+
+ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, MetadataStoreRuntime &out) noexcept {
+    try {
+        if (out.local || out.rocks) {
+            return EC_BADARGS;
+        }
+        const auto instance = impl_->Find(instance_id);
+        if (!instance) {
+            return EC_NOENT;
+        }
+        if (instance->recovering.load() || instance->admission_closed.exchange(true)) {
+            return EC_MISMATCH;
+        }
+        std::unique_lock lifecycle(instance->lifecycle);
+        if (instance->taken || instance->failed.load() || !instance->local) {
+            return EC_MISMATCH;
+        }
+        MetadataStoreRuntime runtime;
+        runtime.origin = instance->origin;
+        runtime.config = instance->config;
+        runtime.backup_status = {
+            instance->backup->quality.load(), instance->backup->dropped.load(), instance->backup->failed.load()};
+        for (const auto &lane : instance->lanes) {
+            runtime.key_count += lane->key_count;
+            runtime.location_count += lane->location_count;
+            runtime.memory_progress.push_back(lane->memory.load());
+            runtime.durable_progress.push_back(lane->durable.load());
+            if (runtime.backup_status.quality == MetadataBackupQuality::kHealthy &&
+                runtime.durable_progress.back() < runtime.memory_progress.back()) {
+                runtime.backup_status.quality = MetadataBackupQuality::kLagging;
+            }
+            for (size_t type = 0; type < lane->usage.size(); ++type) {
+                runtime.storage_usage_by_type[type] += lane->usage[type];
+            }
+        }
+        if (instance->rocks) {
+            const auto ec = instance->rocks->SealReplication(instance->origin.history_id);
+            if (ec != EC_OK) {
+                return ec;
+            }
+        }
+        runtime.local = std::move(instance->local);
+        runtime.rocks = std::move(instance->rocks);
+        instance->taken = true;
+        out = std::move(runtime);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetadataReplicaStore::Get(const std::string &instance_id,
+                                    const KeyVector &keys,
+                                    CacheLocationMapVector &locations,
+                                    PropertyMapVector &properties) noexcept {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance) {
+        return EC_NOENT;
+    }
+    std::shared_lock lifecycle(instance->lifecycle);
+    if (instance->recovering.load() || instance->failed.load() || instance->admission_closed.load() ||
+        instance->taken || !instance->local) {
+        return EC_MISMATCH;
+    }
+    const auto results = instance->local->Get(nullptr, keys, locations, properties);
+    for (const auto ec : results) {
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    return results.size() == keys.size() ? EC_OK : EC_ERROR;
+}
+
+void MetadataReplicaStore::Stop() noexcept {
+    std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->stopped = true;
+        retired.swap(impl_->instances);
+    }
+    for (const auto &[id, instance] : retired) {
+        instance->admission_closed.store(true);
+        instance->failed.store(true);
+        if (instance->inbox) {
+            instance->inbox->Cancel();
+        }
+    }
+}
+
+void MetadataReplicaStore::SetBeforeWriteHookForTesting(const std::string &instance_id,
+                                                        uint32_t lane_id,
+                                                        std::function<ErrorCode()> hook) {
+    if (const auto instance = impl_->Find(instance_id)) {
+        std::shared_lock lifecycle(instance->lifecycle);
+        if (instance->rocks) {
+            instance->rocks->SetBeforeWriteHookForTesting(lane_id, std::move(hook));
+        }
+    }
+}
+} // namespace kv_cache_manager

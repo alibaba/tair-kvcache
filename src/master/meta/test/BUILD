@@ -1,5 +1,106 @@
 package(default_visibility = ["//visibility:public"])
 
+cc_binary(
+    name = "metadata_replication_benchmark",
+    testonly = True,
+    srcs = ["metadata_replication_benchmark.cc"],
+    tags = ["manual"],
+    deps = [
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_hot_replication_test",
+    srcs = ["metadata_hot_replication_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_hot_adoption_test",
+    srcs = ["metadata_hot_adoption_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:metadata_store_runtime",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_replication_source_test",
+    srcs = ["metadata_replication_source_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_replication_test",
+    srcs = ["metadata_replication_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "meta_storage_backend_replication_test",
+    srcs = ["meta_storage_backend_replication_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_replica_store_test",
+    srcs = ["metadata_replica_store_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_replica_store",
+        "@rocksdb",
+    ],
+)
+
 cc_test(
     name = "SimpleKVCacheChargeTest",
     srcs = ["simple_kv_cache_charge_test.cc"],
@@ -351,5 +452,32 @@ cc_test(
         "//src/master/meta:common",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_local_backend",
+    ],
+)
+
+cc_test(
+    name = "metadata_encoding_pipeline_test",
+    srcs = ["metadata_encoding_pipeline_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_recovery_test",
+    srcs = ["metadata_recovery_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_recovery",
+        "//src/master/meta:metadata_replica_store",
     ],
 )

@@ -23,6 +23,7 @@
 #include "src/master/data_storage/event_report_backend.h"
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -166,6 +167,7 @@ struct ScheduledTask {
     std::function<void()> cancel_task;
     std::chrono::steady_clock::time_point execute_time;
     uint64_t sequence_id;
+    uint64_t primary_epoch = 1;
 
     bool operator<(const ScheduledTask &other) const {
         if (execute_time != other.execute_time) {
@@ -192,6 +194,9 @@ public:
                              uint64_t generation,
                              const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
                              DeleteSize per_provider = DeleteLimits::kDefaultPerProvider);
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_->SetProvider(std::move(provider));
+    }
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
@@ -217,9 +222,15 @@ public:
                     std::function<void()> cancel_task = {});
 
     std::size_t GetWorkerCount() const noexcept { return workers_.size(); }
+    bool TaskEpochIsCurrent() const noexcept;
 
 private:
     struct PromiseCompletion;
+    class EpochScope;
+    uint64_t CaptureTaskEpoch() const noexcept;
+    static thread_local const SchedulePlanExecutor *current_executor_;
+    static thread_local uint64_t current_primary_epoch_;
+    std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();
     struct LocationDelAdmissionResult {
         PlanExecuteResult result{ErrorCode::EC_OK, ""};
         CacheLocationDelRequest actual_task;

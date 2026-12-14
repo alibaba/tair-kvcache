@@ -408,13 +408,21 @@ private:
                      Response &response) const {
         const auto &filter = service_->filter_;
         const char *error = filter ? filter->Reject(&rpc_context, request) : nullptr;
+        auto code = proto::meta::SERVICE_NOT_READY;
+        if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
+            if (!error && !service_->handler_ && service_->leader_guard_before_registry_binding_ &&
+                (!service_->meta_service_impl_ || !service_->meta_service_impl_->AcceptingLeaderRequests())) {
+                code = proto::meta::SERVER_NOT_LEADER;
+                error = "Server is not leader";
+            }
+        }
         if (!error) {
             return true;
         }
         auto *header = response.mutable_header();
         header->set_request_id(request_context->request_id());
         auto *status = header->mutable_status();
-        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_code(code);
         status->set_message(error);
         return false;
     }

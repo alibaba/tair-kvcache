@@ -1,0 +1,740 @@
+#include <algorithm>
+#include <cinttypes>
+#include <filesystem>
+
+#include "src/master/common/loop_thread.h"
+#include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
+#include "src/master/config/coordination_backend.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
+#include "src/master/manager/startup_config_loader.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
+#include "src/master/meta/metadata_replication.h"
+#include "src/master/service/admin_service_impl.h"
+#include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/replication/metadata_replication.h"
+#include "src/master/service/server.h"
+
+namespace kv_cache_manager {
+
+bool Server::InitMetadataReplication() {
+    MetadataReplicaStore::Options store_options;
+    store_options.storage_uri = config_.MetaReplicationStorageUri();
+    store_options.recovery_inbox.max_bytes = static_cast<size_t>(config_.MetaRecoveryInboxBytes());
+    store_options.recovery_scan_batch_size = config_.MetaRecoveryScanBatchSize();
+    store_options.recovery_cancelled = [this] { return stop_.load(); };
+    metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
+    MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
+    metadata_replication_buffer_ = std::make_shared<MetadataReplicationBuffer>(buffer_options);
+    MetadataReplicationController::Options options;
+    options.peer_endpoint = config_.MetaReplicationPeerEndpoint();
+    options.group_id = config_.MetaReplicationGroupId();
+    options.baseline_id = config_.MetaReplicationBaselineId();
+    options.worker_count = config_.MetaReplicationWorkerCount();
+    options.max_batch_records = config_.MetaReplicationMaxBatchRecords();
+    options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
+    options.rpc_timeout_ms = config_.MetaReplicationRpcTimeoutMs();
+    options.retry_interval_ms = config_.MetaReplicationRetryIntervalMs();
+    options.recovery_timeout_ms = config_.MetaRecoveryTimeoutMs();
+    options.recovery_max_snapshot_bytes = config_.MetaRecoveryMaxSnapshotBytes();
+    options.recovery_chunk_bytes = config_.MetaRecoveryChunkBytes();
+    options.recovery_bytes_per_second = config_.MetaRecoveryBytesPerSecond();
+    MetadataReplicationController::Callbacks callbacks;
+    callbacks.validate_source = [this](const auto &origin) { return ValidateReplicationSource(origin); };
+    callbacks.open_instance = [store = metadata_replica_store_](const auto &origin) {
+        return store->OpenInstance(origin);
+    };
+    callbacks.apply_batch = [store = metadata_replica_store_](
+                                const auto &instance_id, uint32_t lane, uint64_t first, const auto &mutations) {
+        return store->ApplyBatch(instance_id, lane, first, mutations);
+    };
+    callbacks.get_progress = [store = metadata_replica_store_](const auto &instance_id) {
+        return store->GetProgress(instance_id);
+    };
+    callbacks.get_backup_status = [store = metadata_replica_store_](const auto &instance_id) {
+        return store->GetBackupStatus(instance_id);
+    };
+    callbacks.source_accepted = [this](const auto &) {
+        metadata_bound_source_.store(true);
+        metadata_campaign_eligible_.store(false);
+        leader_elector_->SetCampaignEnabled(false);
+    };
+    callbacks.validate_stream = [this](const auto &origin) { return ValidateReplicationStream(origin); };
+    callbacks.validate_handoff = [this](const auto &origin) { return ValidateMetadataHandoff(origin); };
+    metadata_replication_ = std::make_shared<MetadataReplicationController>(std::move(options), std::move(callbacks));
+    ConfigureMetadataRecovery();
+    const auto provider = [elector = leader_elector_] { return elector->ServingEpoch(); };
+    meta_impl_->SetLeaderRequestEpochProvider(provider);
+    admin_impl_->SetLeaderRequestEpochProvider(provider);
+    cache_manager_->SetPrimaryEpochProvider([provider, paused = metadata_background_paused_] {
+        return paused->load(std::memory_order_acquire) ? 0 : provider();
+    });
+    admin_impl_->SetLeaderHandoff([this](std::string &message) {
+        const auto ec = HandoffMetadataPrimary(message);
+        if (ec == EC_OK) {
+            return proto::admin::OK;
+        }
+        if (ec == EC_TIMEOUT || ec == EC_EXIST || ec == EC_MISMATCH) {
+            return proto::admin::SERVICE_NOT_READY;
+        }
+        return ToPbError<proto::admin::ErrorCode>(ec);
+    });
+    meta_impl_->SetReadyLeaderProvider([this](NodeEndpointInfo &info) { return GetReadyMetadataNode(info); });
+    return true;
+}
+
+bool Server::ValidateReplicationSource(const MetadataReplicationOrigin &origin) {
+    if (stop_.load() || origin.group_id != config_.MetaReplicationGroupId() ||
+        origin.baseline_id != config_.MetaReplicationBaselineId() ||
+        origin.source_id == leader_elector_->GetSelfNodeID() || leader_elector_->IsLeader()) {
+        return false;
+    }
+    const auto &lock_key = replication_lock_key_;
+    if (lock_key.empty() ||
+        coordination_backend_->ValidateEpochLease(lock_key, origin.source_id, origin.leader_epoch) != EC_OK) {
+        return false;
+    }
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    int64_t ttl_ms = 0;
+    const auto begin = leader_elector_->GetLeaseClockTimeUs();
+    if (begin < 0 || coordination_backend_->GetEpochReady(lock_key, owner, epoch, payload, &ttl_ms) != EC_OK ||
+        owner != origin.source_id || epoch != origin.leader_epoch ||
+        payload != origin.history_id + "\n" + origin.baseline_id) {
+        return false;
+    }
+    std::string bootstrap_owner;
+    uint64_t bootstrap_epoch = 0;
+    const bool empty_baseline = coordination_backend_->GetEpochBootstrap(
+                                    lock_key, origin.baseline_id, bootstrap_owner, bootstrap_epoch) == EC_OK &&
+                                bootstrap_owner == origin.source_id && bootstrap_epoch == origin.leader_epoch;
+    if (!empty_baseline) {
+        std::vector<MetadataReplicationOrigin> recovered;
+        if (!config_.MetaRecoveryEnabled() || metadata_replica_store_->GetHotOrigins(recovered) != EC_OK ||
+            cache_manager_->ValidateHotReplica(recovered) != EC_OK ||
+            std::none_of(recovered.begin(), recovered.end(), [&](const auto &value) {
+                return value.instance_id == origin.instance_id && value.source_id == origin.source_id &&
+                       value.history_id == origin.history_id && value.leader_epoch == origin.leader_epoch &&
+                       value.baseline_id == origin.baseline_id &&
+                       value.instance_generation == origin.instance_generation &&
+                       value.lane_count == origin.lane_count && value.hash_version == origin.hash_version &&
+                       value.registration_fingerprint == origin.registration_fingerprint;
+            })) {
+            return false;
+        }
+    }
+    auto authority = std::make_shared<MetadataAuthority>();
+    authority->source_id = owner;
+    authority->history_id = origin.history_id;
+    authority->epoch = epoch;
+    authority->deadline_us = begin + ttl_ms * 1000 - config_.GetLeaderElectorLoopIntervalMs() * 1000;
+    std::atomic_store(&metadata_authority_, std::shared_ptr<const MetadataAuthority>(std::move(authority)));
+    return ValidateReplicationStream(origin);
+}
+
+bool Server::StartMetadataReplication() {
+    const auto epoch = leader_elector_->CurrentLeaseEpoch();
+    if (epoch == 0) {
+        return false;
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.MetaReplicationRpcTimeoutMs());
+    auto indexers = cache_manager_->meta_indexer_manager();
+    while (true) {
+        bool ready = registry_manager_->IsRecoverComplete();
+        for (const auto &[id, indexer] : indexers->GetIndexers()) {
+            ready = ready && indexer && !indexer->IsRecovering();
+        }
+        if (ready) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline || leader_elector_->CurrentLeaseEpoch() != epoch) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
+    metadata_replication_buffer_ = std::make_shared<MetadataReplicationBuffer>(buffer_options);
+    MetadataReplicationOrigin base;
+    base.group_id = config_.MetaReplicationGroupId();
+    base.baseline_id = config_.MetaReplicationBaselineId();
+    base.source_id = leader_elector_->GetSelfNodeID();
+    base.local_copy_id = base.source_id;
+    base.history_id = StringUtil::GenerateRandomString(32);
+    metadata_history_id_ = base.history_id;
+    base.leader_epoch = epoch;
+    std::vector<MetadataReplicationOrigin> origins;
+    const auto prepared = indexers->PrepareHotReplicationSource(base, metadata_replication_buffer_, origins);
+    if (prepared != EC_OK) {
+        KVCM_LOG_ERROR("metadata replication source preparation failed, ec=%d", prepared);
+        return false;
+    }
+    if (leader_elector_->CurrentLeaseEpoch() != epoch) {
+        metadata_replication_buffer_->Stop();
+        return false;
+    }
+    std::vector<MetadataReplicationStreamSpec> streams;
+    streams.reserve(origins.size());
+    for (auto &origin : origins) {
+        streams.push_back({std::move(origin), metadata_replication_buffer_});
+    }
+    return metadata_replication_->StartSource({base.source_id, epoch}, streams);
+}
+
+ErrorCode Server::AuthorizeReplicationBootstrap(const std::string &source_id, uint64_t epoch) {
+    const auto &lock_key = replication_lock_key_;
+    if (lock_key.empty() || source_id.empty() || epoch == 0 || config_.MetaReplicationBaselineId().empty()) {
+        return EC_BADARGS;
+    }
+    std::string legacy;
+    const auto legacy_ec = coordination_backend_->GetValue(
+        lock_key + ".replication-bootstrap/" + config_.MetaReplicationBaselineId(), legacy);
+    if (legacy_ec != EC_NOENT) {
+        return legacy_ec == EC_OK ? EC_MISMATCH : legacy_ec;
+    }
+    auto ec =
+        coordination_backend_->ClaimEpochBootstrap(lock_key, source_id, epoch, config_.MetaReplicationBaselineId());
+    if (ec == EC_TIMEOUT || ec == EC_IO_ERROR) {
+        std::string owner;
+        uint64_t observed = 0;
+        if (coordination_backend_->GetEpochBootstrap(lock_key, config_.MetaReplicationBaselineId(), owner, observed) ==
+                EC_OK &&
+            owner == source_id && observed == epoch) {
+            ec = EC_OK;
+        }
+    }
+    return ec;
+}
+
+bool Server::HasFreshMetadataDirectories() const {
+    RequestContext context("metadata-empty-baseline-check");
+    const auto [ec, groups] = registry_manager_->ListInstanceGroup(&context);
+    if (ec != EC_OK || groups.empty()) {
+        return false;
+    }
+    for (const auto &group : groups) {
+        const auto cache = group->cache_config();
+        const auto indexer = cache ? cache->meta_indexer_config() : nullptr;
+        const auto storage = indexer ? indexer->GetMetaStorageBackendConfig() : nullptr;
+        if (!storage || !storage->GetMemoryPrimary() || storage->GetStorageType() != META_CACHED_BACKEND_TYPE_STR) {
+            return false;
+        }
+        const auto uri = StandardUri::FromUri(storage->GetStorageUri());
+        if (!uri.Valid() || uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR || uri.GetPath().empty()) {
+            return false;
+        }
+        std::error_code error;
+        const bool exists = std::filesystem::exists(uri.GetPath(), error);
+        if (error || (exists && !std::filesystem::is_empty(uri.GetPath(), error)) || error) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Server::StartMetadataRoleMonitor() {
+    RefreshMetadataRole();
+    const auto interval_us = std::clamp<int64_t>(config_.GetLeaderElectorLeaseMs() * 250, 1000, 100000);
+    metadata_role_thread_ =
+        LoopThread::CreateLoopThread([this] { RefreshMetadataRole(); }, interval_us, "metadata-role");
+    if (metadata_role_thread_ && config_.MetaRecoveryEnabled()) {
+        metadata_next_recovery_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.MetaRecoveryRetryIntervalMs() * 2ULL);
+        metadata_recovery_thread_ =
+            LoopThread::CreateLoopThread([this] { RefreshMetadataRecovery(); },
+                                         static_cast<int64_t>(config_.MetaRecoveryRetryIntervalMs()) * 1000,
+                                         "metadata-recover");
+        return metadata_recovery_thread_ != nullptr;
+    }
+    return metadata_role_thread_ != nullptr;
+}
+
+void Server::CheckStalledPrimary(uint64_t epoch) {
+    using Clock = std::chrono::steady_clock;
+    const auto timeout = std::chrono::milliseconds(config_.GetLeaderElectorLeaseMs());
+    if (!request_executor_ || !request_executor_->IsStalled(timeout)) {
+        return;
+    }
+    // A normal handoff drains the very requests which are stuck. Probe the live
+    // standby directly, and keep the incumbent if the peer cannot take over.
+    std::unique_lock handoff_lock(metadata_handoff_mutex_, std::try_to_lock);
+    MetadataReplicationController::HandoffTarget target;
+    if (!handoff_lock.owns_lock() || metadata_replication_->CaptureHandoffTarget(epoch, target) != EC_OK) {
+        return;
+    }
+    struct CancelProbe {
+        MetadataReplicationController &controller;
+        MetadataReplicationController::HandoffTarget &target;
+        ~CancelProbe() { controller.CancelHandoffTarget(target); }
+    } cancel{*metadata_replication_, target};
+    const auto deadline = Clock::now() + std::min(timeout, std::chrono::milliseconds(500));
+    while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < deadline) {
+        const auto result = metadata_replication_->CheckHandoffTarget(target);
+        if (result == EC_OK && request_executor_->IsStalled(timeout)) {
+            KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
+            leader_elector_->HandoffRelease(epoch);
+        }
+        if (result != EC_NOENT) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+bool Server::IsSelectedCopy(const MetadataReplicationOrigin &origin, const std::string &standby, bool local) {
+    if (origin.local_copy_id.empty())
+        return false;
+    return (local && origin.local_copy_id == origin.source_id) ||
+           origin.local_copy_id == (standby.empty() ? origin.InitialStandbyId() : standby);
+}
+
+void Server::RefreshMetadataRole() {
+    try {
+        if (stop_.load()) {
+            return;
+        }
+        const auto &key = replication_lock_key_;
+        if (key.empty()) {
+            return;
+        }
+        std::string owner, payload;
+        uint64_t epoch = 0;
+        int64_t ttl_ms = 0;
+        const auto begin = leader_elector_->GetLeaseClockTimeUs();
+        std::string standby;
+        const auto ready = coordination_backend_->GetEpochReady(key, owner, epoch, payload, &ttl_ms, &standby);
+        const auto separator = payload.find('\n');
+        std::shared_ptr<const MetadataAuthority> authority;
+        if (begin >= 0 && ready == EC_OK && separator != std::string::npos &&
+            payload.substr(separator + 1) == config_.MetaReplicationBaselineId()) {
+            auto value = std::make_shared<MetadataAuthority>();
+            value->source_id = owner;
+            value->history_id = payload.substr(0, separator);
+            value->epoch = epoch;
+            value->deadline_us = begin + ttl_ms * 1000 - config_.GetLeaderElectorLoopIntervalMs() * 1000;
+            authority = std::move(value);
+        }
+        std::atomic_store(&metadata_authority_, std::move(authority));
+        const auto role = metadata_role_.load();
+        if (role == MetadataRole::kServing) {
+            const auto serving_epoch = leader_elector_->ServingEpoch();
+            if (serving_epoch != 0) {
+                CheckStalledPrimary(serving_epoch);
+                std::lock_guard lock(metadata_background_mutex_);
+                if (!stop_.load() && leader_elector_->IsServingEpoch(serving_epoch) &&
+                    metadata_background_epoch_ != serving_epoch) {
+                    if (cache_manager_->StartCacheGarbageCollector() == EC_OK) {
+                        cache_manager_->ResumeReclaimer();
+                        cache_manager_->StartMigrationManager();
+                        cache_manager_->SuspendEventCleanupCallbacks(false);
+                        metadata_background_epoch_ = serving_epoch;
+                    }
+                }
+            }
+            return;
+        }
+        if (role == MetadataRole::kPromoting || role == MetadataRole::kNeedsRecovery) {
+            return;
+        }
+        std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
+        if (!recovery_lock.owns_lock() || metadata_role_.load() != role) {
+            metadata_campaign_eligible_.store(false);
+            leader_elector_->SetCampaignEnabled(false);
+            return;
+        }
+        if (metadata_recovery_loading_.load() || metadata_replication_->RecoveryRunning()) {
+            metadata_campaign_eligible_.store(false);
+            leader_elector_->SetCampaignEnabled(false);
+            return;
+        }
+        if (!registry_manager_->IsRecoverComplete() &&
+            (registry_manager_->DoRecoverOnce() != EC_OK || !registry_manager_->IsRecoverComplete())) {
+            metadata_campaign_eligible_.store(false);
+            leader_elector_->SetCampaignEnabled(false);
+            return;
+        }
+        if (metadata_ever_served_.load()) {
+            metadata_campaign_eligible_.store(false);
+            leader_elector_->SetCampaignEnabled(false);
+            return;
+        }
+        std::vector<MetadataReplicationOrigin> origins;
+        const auto adopted = std::atomic_load(&metadata_adopted_origins_);
+        bool hot = false;
+        if (adopted && !metadata_ever_served_.load()) {
+            hot = cache_manager_->ValidateHotReplica(*adopted) == EC_OK;
+        } else {
+            hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
+                  (metadata_replication_->HasHealthyReceiverStreams(origins) || metadata_local_recovered_.load()) &&
+                  cache_manager_->ValidateHotReplica(origins) == EC_OK;
+        }
+        if (hot) {
+            const auto &copies = adopted ? *adopted : origins;
+            const bool local = metadata_local_recovered_.load();
+            const bool have_history =
+                ready == EC_OK || (ready == EC_NOENT && coordination_backend_->GetLastEpochReady(
+                                                            key, owner, epoch, payload, &standby) == EC_OK);
+            const bool own_retry = adopted && owner == leader_elector_->GetSelfNodeID();
+            hot = have_history && (!local || ready == EC_NOENT) && !copies.empty() &&
+                  (own_retry || (owner == copies.front().source_id && epoch == copies.front().leader_epoch &&
+                                 payload == copies.front().history_id + "\n" + copies.front().baseline_id &&
+                                 std::all_of(copies.begin(), copies.end(), [&](const auto &copy) {
+                                     return IsSelectedCopy(copy, standby, local);
+                                 })));
+        }
+        auto expected_role = role;
+        if (hot) {
+            if (metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kHotStandby)) {
+                metadata_campaign_eligible_.store(true);
+                leader_elector_->SetCampaignEnabled(true);
+            }
+            return;
+        }
+        metadata_campaign_eligible_.store(false);
+        if (role == MetadataRole::kHotStandby) {
+            metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kPreparing);
+        }
+        leader_elector_->SetCampaignEnabled(false);
+        if (metadata_bound_source_.load()) {
+            return;
+        }
+        std::string bootstrap_owner;
+        uint64_t bootstrap_epoch = 0;
+        const auto bootstrap = coordination_backend_->GetEpochBootstrap(
+            key, config_.MetaReplicationBaselineId(), bootstrap_owner, bootstrap_epoch);
+        std::string legacy;
+        const auto old_marker = coordination_backend_->GetValue(
+            key + ".replication-bootstrap/" + config_.MetaReplicationBaselineId(), legacy);
+        if (bootstrap == EC_NOENT && old_marker == EC_NOENT && HasFreshMetadataDirectories() &&
+            metadata_role_.load() == MetadataRole::kPreparing && !metadata_bound_source_.load()) {
+            metadata_campaign_eligible_.store(true);
+            leader_elector_->SetCampaignEnabled(true);
+        }
+    } catch (const std::exception &error) {
+        KVCM_LOG_WARN("metadata role refresh failed: %s", error.what());
+    } catch (...) {
+        KVCM_LOG_WARN("metadata role refresh failed");
+    }
+}
+
+bool Server::ValidateReplicationStream(const MetadataReplicationOrigin &origin) const {
+    const auto authority = std::atomic_load(&metadata_authority_);
+    const auto role = metadata_role_.load();
+    const auto now = leader_elector_->GetLeaseClockTimeUs();
+    return now >= 0 && !stop_.load() && role != MetadataRole::kPromoting && role != MetadataRole::kServing &&
+           role != MetadataRole::kNeedsRecovery && authority && authority->source_id == origin.source_id &&
+           authority->history_id == origin.history_id && authority->epoch == origin.leader_epoch &&
+           now < authority->deadline_us;
+}
+
+bool Server::ValidateMetadataHandoff(const MetadataReplicationOrigin &origin) {
+    if (metadata_role_.load() != MetadataRole::kHotStandby || !metadata_campaign_eligible_.load() ||
+        !ValidateReplicationStream(origin)) {
+        return false;
+    }
+    const auto &key = replication_lock_key_;
+    std::string owner, payload, standby;
+    uint64_t epoch = 0;
+    return !key.empty() &&
+           coordination_backend_->GetEpochReady(key, owner, epoch, payload, nullptr, &standby) == EC_OK &&
+           IsSelectedCopy(origin, standby, false) && owner == origin.source_id && epoch == origin.leader_epoch &&
+           payload == origin.history_id + "\n" + origin.baseline_id &&
+           metadata_role_.load() == MetadataRole::kHotStandby && metadata_campaign_eligible_.load() &&
+           ValidateReplicationStream(origin);
+}
+
+bool Server::IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,
+                                              const std::string &owner,
+                                              uint64_t previous_epoch,
+                                              const std::string &payload,
+                                              uint64_t current_epoch) const {
+    if (metadata_ever_served_.load() || previous_epoch == 0 || previous_epoch >= current_epoch) {
+        return false;
+    }
+    if (owner == origin.source_id && previous_epoch == origin.leader_epoch &&
+        payload == origin.history_id + "\n" + origin.baseline_id) {
+        return true;
+    }
+    const auto separator = payload.find('\n');
+    return !metadata_ever_served_.load() && owner == leader_elector_->GetSelfNodeID() &&
+           separator != std::string::npos && separator > 0 &&
+           payload.substr(separator + 1) == config_.MetaReplicationBaselineId();
+}
+
+ErrorCode Server::GetReadyMetadataNode(NodeEndpointInfo &node_info) {
+    const auto &key = replication_lock_key_;
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    auto ec = coordination_backend_->GetEpochReady(key, owner, epoch, payload);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    ec = leader_elector_->GetNodeInfo(owner, node_info);
+    return ec;
+}
+
+bool Server::PromoteMetadataPrimary() {
+    const auto epoch = leader_elector_->CurrentLeaseEpoch();
+    const auto previous_role = metadata_role_.exchange(MetadataRole::kPromoting);
+    metadata_recovery_attempt_active_.store(false);
+    const bool hot = metadata_bound_source_.load() || previous_role == MetadataRole::kHotStandby;
+    leader_elector_->SetCampaignEnabled(false);
+    cache_manager_->SuspendEventCleanupCallbacks(true);
+    auto fail = [this] {
+        metadata_role_.store(MetadataRole::kNeedsRecovery);
+        return false;
+    };
+    if (epoch == 0 || stop_.load()) {
+        return fail();
+    }
+    metadata_replication_->FreezeReceiver();
+    if (hot) {
+        const auto adopted = std::atomic_load(&metadata_adopted_origins_);
+        std::vector<MetadataReplicationOrigin> origins;
+        if (adopted) {
+            if (metadata_ever_served_.load()) {
+                return fail();
+            }
+            origins = *adopted;
+        } else if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK ||
+                   (!metadata_local_recovered_.load() && !metadata_replication_->HasHealthyReceiverStreams(origins))) {
+            return fail();
+        }
+        std::string last_owner, last_payload, standby;
+        uint64_t last_epoch = 0;
+        const auto &key = replication_lock_key_;
+        if (origins.empty() ||
+            coordination_backend_->GetLastEpochReady(key, last_owner, last_epoch, last_payload, &standby) != EC_OK ||
+            leader_elector_->CurrentLeaseEpoch() != epoch) {
+            return fail();
+        }
+        // A replacement may have completed after the last campaign check.
+        if (!IsHotActivationHistoryCompatible(origins.front(), last_owner, last_epoch, last_payload, epoch) ||
+            (last_owner != leader_elector_->GetSelfNodeID() &&
+             !std::all_of(origins.begin(), origins.end(), [&](const auto &copy) {
+                 return IsSelectedCopy(copy, standby, metadata_local_recovered_.load());
+             }))) {
+            metadata_retry_adopted_.store(false);
+            return fail();
+        }
+        if (adopted) {
+            const auto validation = cache_manager_->ValidateHotReplica(origins, true);
+            if (validation != EC_OK) {
+                if (validation == EC_MISMATCH || validation == EC_CONFIG_ERROR) {
+                    metadata_retry_adopted_.store(false);
+                }
+                return fail();
+            }
+        } else {
+            auto identity = std::make_shared<const std::vector<MetadataReplicationOrigin>>(origins);
+            bool fully_adopted = false;
+            const auto adoption = cache_manager_->AdoptHotReplica(*metadata_replica_store_, origins, &fully_adopted);
+            if (fully_adopted) {
+                std::atomic_store(&metadata_adopted_origins_, std::move(identity));
+                metadata_retry_adopted_.store(adoption != EC_MISMATCH && adoption != EC_CONFIG_ERROR);
+            }
+            if (adoption != EC_OK) {
+                return fail();
+            }
+        }
+    } else {
+        // Only the first explicit empty baseline may initialize a cold process.
+        if (AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK ||
+            !HasFreshMetadataDirectories()) {
+            return fail();
+        }
+        if (registry_manager_->DoRecover() != EC_OK) {
+            return fail();
+        }
+        if (!is_startup_loaded_) {
+            is_startup_loaded_ = true;
+            StartupConfigLoader loader;
+            loader.Init(registry_manager_);
+            if (!loader.Load(config_.startup_config())) {
+                return fail();
+            }
+        }
+        if (cache_manager_->DoRecoverOnce() != EC_OK) {
+            return fail();
+        }
+    }
+    if (leader_elector_->CurrentLeaseEpoch() != epoch || !StartMetadataReplication() ||
+        cache_manager_->ResumePrimaryCallbacks() != EC_OK) {
+        return fail();
+    }
+    const auto &key = replication_lock_key_;
+    const auto owner = leader_elector_->GetSelfNodeID();
+    const auto payload = metadata_history_id_ + "\n" + config_.MetaReplicationBaselineId();
+    if (restart_lease_file_.IsOpen() && !restart_lease_file_.Write(key, owner, epoch)) {
+        KVCM_LOG_WARN("could not record metadata lease for crash restart");
+    }
+    auto published = coordination_backend_->PublishEpochReady(key, owner, epoch, payload);
+    if (published == EC_TIMEOUT || published == EC_IO_ERROR) {
+        std::string observed_owner, observed_payload;
+        uint64_t observed_epoch = 0;
+        if (coordination_backend_->GetEpochReady(key, observed_owner, observed_epoch, observed_payload) == EC_OK &&
+            observed_owner == owner && observed_epoch == epoch && observed_payload == payload) {
+            published = EC_OK;
+        }
+    }
+    if (published == EC_OK) {
+        cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
+    }
+    if (published != EC_OK || !leader_elector_->RunIfCurrentPromotionValid([this] {
+            metadata_background_paused_->store(false, std::memory_order_release);
+            meta_impl_->PauseLeaderOnlyAdmission(false);
+            admin_impl_->PauseLeaderOnlyAdmission(false);
+            meta_impl_->EnableLeaderOnlyRequests();
+            admin_impl_->EnableLeaderOnlyRequests();
+            if (optimizer_event_service_) {
+                optimizer_event_service_->EnableSubscriptions();
+            }
+            metadata_role_.store(MetadataRole::kServing);
+        })) {
+        return fail();
+    }
+    return true;
+}
+
+ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
+    using Clock = std::chrono::steady_clock;
+    std::unique_lock handoff_lock(metadata_handoff_mutex_, std::try_to_lock);
+    if (!handoff_lock.owns_lock()) {
+        message = "Metadata handoff already in progress";
+        return EC_EXIST;
+    }
+    const auto epoch = leader_elector_->ReadyEpoch();
+    if (stop_.load() || epoch == 0) {
+        message = "Server is not the ready metadata leader";
+        return EC_SERVICE_NOT_LEADER;
+    }
+
+    const auto deadline = Clock::now() + std::chrono::milliseconds(config_.MetaHandoffTimeoutMs());
+    auto still_leader = [&] { return !stop_.load() && leader_elector_->ReadyEpoch() == epoch; };
+    auto wait_until = [&](const auto &ready) {
+        while (Clock::now() < deadline && still_leader()) {
+            if (ready()) {
+                return true;
+            }
+            std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(10)));
+        }
+        return false;
+    };
+
+    const auto indexer_manager = cache_manager_->meta_indexer_manager();
+    std::unique_lock background_lock(metadata_background_mutex_, std::defer_lock);
+    // Release the snapshot before allowing the recovery thread to retire its indexers.
+    decltype(indexer_manager->GetIndexers()) indexers;
+    MetadataReplicationController::HandoffTarget target;
+    bool target_captured = false;
+    bool release_started = false;
+    meta_impl_->PauseLeaderOnlyAdmission(true);
+    admin_impl_->PauseLeaderOnlyAdmission(true);
+    const char *pending = "active leader requests";
+    ErrorCode result = EC_TIMEOUT;
+    try {
+        if (meta_impl_->DrainLeaderOnlyRequestsUntil(deadline) && admin_impl_->DrainLeaderOnlyRequestsUntil(deadline) &&
+            wait_until([&] { return background_lock.try_lock(); }) && still_leader() && Clock::now() < deadline) {
+            metadata_background_paused_->store(true, std::memory_order_release);
+            indexers = indexer_manager->GetIndexers();
+            for (const auto &[_, indexer] : indexers) {
+                indexer->SetMutationsPaused(true);
+            }
+            pending = "metadata mutations and encoding";
+            const bool drained = !indexers.empty() && wait_until([&] {
+                return std::all_of(indexers.begin(), indexers.end(), [](const auto &entry) {
+                    return entry.second->MutationsDrained() && entry.second->ReplicationEncodingDrained();
+                });
+            });
+            if (drained) {
+                pending = "standby memory progress";
+                ErrorCode capture = EC_NOENT;
+                if (wait_until([&] {
+                        capture = metadata_replication_->CaptureHandoffTarget(epoch, target);
+                        return capture != EC_NOENT;
+                    }) &&
+                    capture == EC_OK) {
+                    target_captured = true;
+                    ErrorCode applied = EC_NOENT;
+                    if (wait_until([&] {
+                            applied = metadata_replication_->CheckHandoffTarget(target);
+                            return applied != EC_NOENT;
+                        }) &&
+                        applied == EC_OK && Clock::now() < deadline) {
+                        release_started = true;
+                        result = leader_elector_->HandoffRelease(epoch);
+                    }
+                }
+            }
+        }
+    } catch (const std::exception &error) {
+        KVCM_LOG_ERROR("metadata handoff failed: %s", error.what());
+        result = EC_ERROR;
+    }
+    if (target_captured) {
+        metadata_replication_->CancelHandoffTarget(target);
+    }
+
+    if (release_started) {
+        message = result == EC_OK ? "Metadata leadership released after standby caught up"
+                                  : "Metadata leadership release was not confirmed; check the current Ready leader";
+        if (result == EC_OK) {
+            return EC_OK;
+        }
+        return result == EC_SERVICE_NOT_LEADER || result == EC_NOENT || result == EC_MISMATCH ? EC_SERVICE_NOT_LEADER
+                                                                                              : EC_IO_ERROR;
+    }
+    const bool reopened = leader_elector_->RunIfServingEpoch(epoch, [&] {
+        if (stop_.load()) {
+            return;
+        }
+        for (const auto &[_, indexer] : indexers) {
+            indexer->SetMutationsPaused(false);
+        }
+        metadata_background_paused_->store(false, std::memory_order_release);
+        meta_impl_->PauseLeaderOnlyAdmission(false);
+        admin_impl_->PauseLeaderOnlyAdmission(false);
+    });
+    if (!reopened || stop_.load()) {
+        message = "Metadata leadership changed during handoff";
+        return EC_SERVICE_NOT_LEADER;
+    }
+    message = result == EC_TIMEOUT ? std::string("Metadata handoff did not complete while waiting for ") + pending
+                                   : "Metadata handoff failed before releasing leadership";
+    return result;
+}
+
+void Server::ReleaseRestartedMetadataLease(const std::string &lock_key) {
+    std::string key, owner;
+    uint64_t epoch = 0;
+    if (!restart_lease_file_.Read(key, owner, epoch) || owner == leader_elector_->GetSelfNodeID()) {
+        return;
+    }
+    if (key != lock_key) {
+        return;
+    }
+    const auto released =
+        coordination_backend_->UpdateEpochLease(key, owner, CoordinationBackend::LeaseAction::Release, 0, epoch);
+    if (released == EC_OK) {
+        const auto now = leader_elector_->GetLeaseClockTimeUs();
+        if (now >= 0) {
+            // Give the hot standby a few election cycles before a recovered local baseline can compete.
+            const auto poll_ms = std::clamp<int64_t>(config_.GetLeaderElectorLoopIntervalMs(), 1, 1000);
+            restart_campaign_after_us_.store(now + 3 * poll_ms * 1000);
+        }
+        KVCM_LOG_INFO("released previous metadata lease after local process restart, epoch=%" PRIu64, epoch);
+    } else if (released != EC_NOENT && released != EC_MISMATCH) {
+        KVCM_LOG_WARN("could not release previous metadata lease after local process restart, ec=%d", released);
+    }
+}
+
+} // namespace kv_cache_manager

@@ -24,6 +24,71 @@ uint16_t RedisSlot(std::string_view value) {
     }
     return crc % 16384;
 }
+ErrorCode DecodeEpochRecord(const std::string &record, std::string &owner, uint64_t &epoch, std::string &payload) {
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (record == "absent") {
+        return EC_NOENT;
+    }
+    if (record.rfind("ok\n", 0) != 0) {
+        return EC_ERROR;
+    }
+    const auto size_end = record.find('\n', 3);
+    if (size_end == std::string::npos) {
+        return EC_ERROR;
+    }
+    size_t size = 0;
+    const auto length = std::from_chars(record.data() + 3, record.data() + size_end, size);
+    const auto owner_begin = size_end + 1;
+    if (length.ec != std::errc{} || length.ptr != record.data() + size_end || size == 0 ||
+        size > record.size() - owner_begin) {
+        return EC_ERROR;
+    }
+    const auto epoch_begin = owner_begin + size;
+    const auto epoch_end = record.find('\n', epoch_begin);
+    if (epoch_end == std::string::npos) {
+        return EC_ERROR;
+    }
+    uint64_t parsed_epoch = 0;
+    const auto parsed = std::from_chars(record.data() + epoch_begin, record.data() + epoch_end, parsed_epoch);
+    if (parsed.ec != std::errc{} || parsed.ptr != record.data() + epoch_end || parsed_epoch == 0) {
+        return EC_ERROR;
+    }
+    owner.assign(record, owner_begin, size);
+    epoch = parsed_epoch;
+    payload.assign(record, epoch_end + 1, std::string::npos);
+    return EC_OK;
+}
+
+ErrorCode DecodeReadyRecord(const std::string &record,
+                            std::string &owner,
+                            uint64_t &epoch,
+                            std::string &payload,
+                            std::string *standby_generation) {
+    if (record == "absent") {
+        return EC_NOENT;
+    }
+    const auto end = record.find('\n');
+    if (end == std::string::npos || end > 128) {
+        return EC_ERROR;
+    }
+    const auto ec = DecodeEpochRecord(record.substr(end + 1), owner, epoch, payload);
+    if (ec == EC_OK && standby_generation) {
+        standby_generation->assign(record, 0, end);
+    }
+    return ec;
+}
+
+ErrorCode EpochMutationResult(const std::string &result) {
+    if (result == "ok") {
+        return EC_OK;
+    }
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    return result == "stale" || result == "conflict" ? EC_MISMATCH : EC_ERROR;
+}
 } // namespace
 
 CoordinationRedisBackend::CoordinationRedisBackend() = default;
@@ -417,6 +482,309 @@ ErrorCode CoordinationRedisBackend::UpdateEpochLease(
         return EC_ERROR;
     epoch = value;
     return EC_OK;
+}
+
+ErrorCode
+CoordinationRedisBackend::ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) {
+    if (key.empty() || owner.empty() || epoch == 0) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:validate_epoch_lease
+        local holder = redis.call('GET', KEYS[1])
+        if not holder then return 'absent' end
+        if holder ~= ARGV[1] then return 'stale' end
+        if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        if redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(validate_epoch_lease_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script, {GetRedisLockKey(key), GetRedisEpochKey(key)}, {owner, std::to_string(epoch)}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(validate_epoch_lease_sha1_, sha);
+    if (result == "ok") {
+        return EC_OK;
+    }
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    return result == "stale" ? EC_MISMATCH : EC_ERROR;
+}
+
+ErrorCode CoordinationRedisBackend::PublishEpochReady(const std::string &key,
+                                                      const std::string &owner,
+                                                      uint64_t epoch,
+                                                      const std::string &payload) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || payload.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:publish_epoch_ready
+        local holder = redis.call('GET', KEYS[1])
+        if not holder or redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if holder ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        if redis.call('HGET', KEYS[3], 'owner') == ARGV[1]
+           and redis.call('HGET', KEYS[3], 'epoch') == ARGV[2] then
+            if redis.call('HGET', KEYS[3], 'payload') == ARGV[3] then return 'ok' end
+            return 'conflict'
+        end
+        redis.call('HDEL', KEYS[3], 'standby')
+        redis.call('HSET', KEYS[3], 'owner', ARGV[1], 'epoch', ARGV[2], 'payload', ARGV[3])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(publish_epoch_ready_sha1_);
+    std::string result;
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), payload},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(publish_epoch_ready_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::SelectEpochStandby(const std::string &key,
+                                                       const std::string &owner,
+                                                       uint64_t epoch,
+                                                       const std::string &generation) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || generation.empty() ||
+        generation.size() > 128 || generation.find('\n') != std::string::npos) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:select_epoch_standby
+        if redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2]
+           or redis.call('HGET', KEYS[3], 'owner') ~= ARGV[1]
+           or redis.call('HGET', KEYS[3], 'epoch') ~= ARGV[2] then return 'stale' end
+        redis.call('HSET', KEYS[3], 'standby', ARGV[3])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    const auto epoch_key = GetRedisEpochKey(key);
+    auto sha = GetCachedScriptSha1(select_epoch_standby_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), generation},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(select_epoch_standby_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::GetEpochReady(const std::string &key,
+                                                  std::string &owner,
+                                                  uint64_t &epoch,
+                                                  std::string &payload,
+                                                  int64_t *remaining_ttl_ms,
+                                                  std::string *standby_generation) {
+    if (standby_generation) {
+        standby_generation->clear();
+    }
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (remaining_ttl_ms) {
+        *remaining_ttl_ms = 0;
+    }
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_epoch_ready
+        local holder = redis.call('GET', KEYS[1])
+        local epoch = redis.call('GET', KEYS[2])
+        local ttl = redis.call('PTTL', KEYS[1])
+        if not holder or not epoch or ttl <= 0 then return 'absent' end
+        if redis.call('HGET', KEYS[3], 'owner') ~= holder
+           or redis.call('HGET', KEYS[3], 'epoch') ~= epoch then return 'absent' end
+        local payload = redis.call('HGET', KEYS[3], 'payload')
+        if not payload then return 'absent' end
+        local standby = redis.call('HGET', KEYS[3], 'standby') or ''
+        return ttl .. '\n' .. standby .. '\n' .. 'ok\n' .. string.len(holder) .. '\n' .. holder .. epoch .. '\n' .. payload
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_epoch_ready_sha1_);
+    const auto epoch_key = GetRedisEpochKey(key);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script, {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"}, {}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_epoch_ready_sha1_, sha);
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    const auto end = result.find('\n');
+    if (end == std::string::npos) {
+        return EC_ERROR;
+    }
+    int64_t ttl = 0;
+    const auto parsed = std::from_chars(result.data(), result.data() + end, ttl);
+    if (parsed.ec != std::errc{} || parsed.ptr != result.data() + end || ttl <= 0) {
+        return EC_ERROR;
+    }
+    const auto decoded = DecodeReadyRecord(result.substr(end + 1), owner, epoch, payload, standby_generation);
+    if (decoded == EC_OK && remaining_ttl_ms) {
+        *remaining_ttl_ms = ttl;
+    }
+    return decoded;
+}
+
+ErrorCode CoordinationRedisBackend::GetLastEpochReady(const std::string &key,
+                                                      std::string &owner,
+                                                      uint64_t &epoch,
+                                                      std::string &payload,
+                                                      std::string *standby_generation) {
+    if (standby_generation) {
+        standby_generation->clear();
+    }
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_last_epoch_ready
+        local owner = redis.call('HGET', KEYS[1], 'owner')
+        local epoch = redis.call('HGET', KEYS[1], 'epoch')
+        local payload = redis.call('HGET', KEYS[1], 'payload')
+        if not owner or not epoch or not payload then return 'absent' end
+        local standby = redis.call('HGET', KEYS[1], 'standby') or ''
+        return standby .. '\n' .. 'ok\n' .. string.len(owner) .. '\n' .. owner .. epoch .. '\n' .. payload
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_last_epoch_ready_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script, {GetRedisEpochKey(key) + ".ready"}, {}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_last_epoch_ready_sha1_, sha);
+    return DecodeReadyRecord(result, owner, epoch, payload, standby_generation);
+}
+
+ErrorCode CoordinationRedisBackend::ClaimEpochBootstrap(const std::string &key,
+                                                        const std::string &owner,
+                                                        uint64_t epoch,
+                                                        const std::string &baseline) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || baseline.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:claim_epoch_bootstrap
+        local holder = redis.call('GET', KEYS[1])
+        if not holder or redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if holder ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        local baseline = redis.call('GET', KEYS[4])
+        if baseline and baseline ~= ARGV[3] then return 'conflict' end
+        local previous = redis.call('HGET', KEYS[3], 'owner')
+        if previous then
+            if previous ~= ARGV[1] or redis.call('HGET', KEYS[3], 'epoch') ~= ARGV[2] then return 'conflict' end
+        elseif baseline or redis.call('EXISTS', KEYS[5]) == 1 then
+            return 'conflict'
+        end
+        redis.call('SET', KEYS[4], ARGV[3])
+        redis.call('HSET', KEYS[3], 'owner', ARGV[1], 'epoch', ARGV[2])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(claim_epoch_bootstrap_sha1_);
+    const auto epoch_key = GetRedisEpochKey(key);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key),
+                                                       epoch_key,
+                                                       epoch_key + ".bootstrap/" + baseline,
+                                                       epoch_key + ".bootstrap",
+                                                       epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), baseline},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(claim_epoch_bootstrap_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::GetEpochBootstrap(const std::string &key,
+                                                      const std::string &baseline,
+                                                      std::string &owner,
+                                                      uint64_t &epoch) {
+    owner.clear();
+    epoch = 0;
+    if (!initialized_.load() || key.empty() || baseline.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_epoch_bootstrap
+        local baseline = redis.call('GET', KEYS[2])
+        if baseline and baseline ~= ARGV[1] then return 'conflict' end
+        local owner = redis.call('HGET', KEYS[1], 'owner')
+        local epoch = redis.call('HGET', KEYS[1], 'epoch')
+        if not owner or not epoch then
+            if baseline or owner or epoch or redis.call('EXISTS', KEYS[3]) == 1 then return 'conflict' end
+            return 'absent'
+        end
+        return 'ok\n' .. string.len(owner) .. '\n' .. owner .. epoch .. '\n'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_epoch_bootstrap_sha1_);
+    std::string result;
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script,
+        {epoch_key + ".bootstrap/" + baseline, epoch_key + ".bootstrap", epoch_key + ".ready"},
+        {baseline},
+        sha,
+        result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_epoch_bootstrap_sha1_, sha);
+    if (result == "conflict") {
+        return EC_MISMATCH;
+    }
+    std::string ignored;
+    return DecodeEpochRecord(result, owner, epoch, ignored);
 }
 
 ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,

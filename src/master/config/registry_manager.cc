@@ -913,6 +913,87 @@ ErrorCode RegistryManager::DoRecoverOnce() {
     return error_count > 0 ? EC_ERROR : EC_OK;
 }
 
+ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instances,
+                                                         GroupCatalog &groups,
+                                                         std::map<std::string, StorageConfig> *storages) const {
+    instances.clear();
+    groups.clear();
+    if (storages) {
+        storages->clear();
+    }
+    std::shared_lock lock(mutex_);
+    if (!storage_) {
+        return EC_ERROR;
+    }
+    const auto load = [this](const std::string &key, std::map<std::string, std::string> &fields) {
+        const auto ec = storage_->Load(key, fields);
+        if (ec == EC_NOENT) {
+            fields.clear();
+            return EC_OK;
+        }
+        return ec;
+    };
+    InstanceCatalog fresh_instances;
+    GroupCatalog fresh_groups;
+    std::map<std::string, StorageConfig> fresh_storages;
+    std::map<std::string, std::string> fields;
+    auto ec = load(kRegistryGroupKey, fields);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    for (const auto &[id, json] : fields) {
+        auto group = std::make_shared<InstanceGroup>();
+        if (!group->FromJsonString(json) || group->name() != id) {
+            return EC_CORRUPTION;
+        }
+        fresh_groups.emplace(id, std::move(group));
+    }
+    fields.clear();
+    ec = load(kRegistryInstanceKey, fields);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    for (const auto &[id, value] : fields) {
+        // A retiring entry requires recovery; observation must never complete its deletion.
+        if (value != id) {
+            return EC_MISMATCH;
+        }
+        std::map<std::string, std::string> record;
+        ec = load(id, record);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        const auto found = record.find(id);
+        auto instance = std::make_shared<InstanceInfo>();
+        if (found == record.end() || !instance->FromJsonString(found->second) || instance->instance_id() != id ||
+            instance->state() != InstanceInfo::State::kServing ||
+            fresh_groups.find(instance->instance_group_name()) == fresh_groups.end()) {
+            return EC_MISMATCH;
+        }
+        fresh_instances.emplace(id, std::move(instance));
+    }
+    if (storages) {
+        fields.clear();
+        ec = load(kRegistryStorageKey, fields);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        for (const auto &[id, json] : fields) {
+            StorageConfig config;
+            if (!config.FromJsonString(json) || config.global_unique_name() != id) {
+                return EC_CORRUPTION;
+            }
+            fresh_storages.emplace(id, std::move(config));
+        }
+    }
+    instances.swap(fresh_instances);
+    groups.swap(fresh_groups);
+    if (storages) {
+        storages->swap(fresh_storages);
+    }
+    return EC_OK;
+}
+
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
 
 ErrorCode RegistryManager::DoRecover() {

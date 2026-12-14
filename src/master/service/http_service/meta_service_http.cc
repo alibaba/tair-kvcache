@@ -4,10 +4,12 @@
 #include <charconv>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "async_simple/Promise.h"
 #include "async_simple/coro/FutureAwaiter.h"
+#include "rapidjson/document.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
@@ -17,7 +19,6 @@
 #include "src/master/service/util/common.h"
 #include "src/master/service/util/report_event_body_budget.h"
 #include "src/master/service/util/report_event_json_parser.h"
-#include "rapidjson/document.h"
 
 namespace kv_cache_manager {
 
@@ -209,7 +210,20 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> MetaServiceHttp::D
     context->set_client_ip(GetHttpClientIp(http_conn));
     return DispatchHttpRequest(
         *executor_,
-        [context, run = std::move(prepare_and_run)] { return run(context.get()); },
+        [this, context, response, run = std::move(prepare_and_run)]() -> CachedJsonResponse {
+            if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
+                if (leader_guard_before_registry_binding_ &&
+                    (!meta_service_impl_ || !meta_service_impl_->AcceptingLeaderRequests())) {
+                    auto *header = response->mutable_header();
+                    header->set_request_id(context->request_id());
+                    auto *status = header->mutable_status();
+                    status->set_code(proto::meta::SERVER_NOT_LEADER);
+                    status->set_message("Server is not leader");
+                    return std::nullopt;
+                }
+            }
+            return run(context.get());
+        },
         [context, response](ServiceRequestExecutor::SubmitResult reason, const char *message) {
             auto *header = response->mutable_header();
             header->set_request_id(context->request_id());

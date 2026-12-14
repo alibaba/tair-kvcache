@@ -25,6 +25,7 @@ cc_test(
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
         "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 

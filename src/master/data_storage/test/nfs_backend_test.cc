@@ -1,3 +1,5 @@
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -14,42 +16,133 @@ public:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 };
 
-// TestSimple参考版，使用Open(StorageConfig)初始化，其他测试用例都调整如下：
-TEST_F(NfsBackendTest, TestSimple) {
-    // 一个key是一个文件的形式
-    {
-        NfsBackend backend(metrics_registry_);
-        std::shared_ptr<NfsStorageSpec> spec(new NfsStorageSpec);
-        spec->set_key_count_per_file(1);
-        spec->set_root_path("/data/");
-        StorageConfig storage_config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
-        ASSERT_EQ(EC_OK, backend.Open(storage_config, "fake_trace_id_1"));
-        std::vector<std::string> keys = {"key1", "key2", "key3", "key4", "key5"};
-        auto results = backend.Create(keys, 128, "fake_trace_id_2", []() {});
-        ASSERT_EQ(results.size(), keys.size());
-        ASSERT_EQ("file:///data/key1?size=128", results[0].second.ToUriString());
-        ASSERT_EQ("file:///data/key2?size=128", results[1].second.ToUriString());
-        ASSERT_EQ("file:///data/key3?size=128", results[2].second.ToUriString());
-        ASSERT_EQ("file:///data/key4?size=128", results[3].second.ToUriString());
-        ASSERT_EQ("file:///data/key5?size=128", results[4].second.ToUriString());
+namespace {
+
+void CheckFileUri(const DataStorageUri &uri, const std::string &key_path, size_t size, int block = -1) {
+    EXPECT_EQ("file", uri.GetProtocol());
+    EXPECT_EQ(0u, uri.GetPath().find(key_path + ".kvcm-"));
+    EXPECT_EQ(std::to_string(size), uri.GetParam("size"));
+    EXPECT_EQ(block >= 0, uri.HasParam("blkid"));
+    if (block >= 0) {
+        EXPECT_EQ(std::to_string(block), uri.GetParam("blkid"));
     }
-    // 多个key一个文件的形式
-    {
+    EXPECT_EQ(uri.GetPath(), DataStorageUri(uri.ToUriString()).GetPath());
+}
+
+} // namespace
+
+TEST_F(NfsBackendTest, TestRepeatedAllocationsNeverShareFiles) {
+    for (int batch_size : {1, 2}) {
         NfsBackend backend(metrics_registry_);
-        std::shared_ptr<NfsStorageSpec> spec(new NfsStorageSpec);
-        spec->set_key_count_per_file(2);
-        spec->set_root_path("/data/");
-        StorageConfig storage_config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
-        ASSERT_EQ(EC_OK, backend.Open(storage_config, "fake_trace_id_3"));
-        std::vector<std::string> keys = {"key1", "key2", "key3", "key4", "key5"};
-        auto results = backend.Create(keys, 128, "fake_trace_id_4", []() {});
-        ASSERT_EQ(results.size(), keys.size());
-        EXPECT_EQ("file:///data/key1_5a560a3d977cc6f2?blkid=0&size=128", results[0].second.ToUriString());
-        EXPECT_EQ("file:///data/key1_5a560a3d977cc6f2?blkid=1&size=128", results[1].second.ToUriString());
-        EXPECT_EQ("file:///data/key3_1184f2d3fc112241?blkid=0&size=128", results[2].second.ToUriString());
-        EXPECT_EQ("file:///data/key3_1184f2d3fc112241?blkid=1&size=128", results[3].second.ToUriString());
-        EXPECT_EQ("file:///data/key5?blkid=0&size=128", results[4].second.ToUriString());
+        auto spec = std::make_shared<NfsStorageSpec>();
+        spec->set_key_count_per_file(batch_size);
+        spec->set_root_path("/data");
+        StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
+        ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+        const std::vector<std::string> keys = {"key1", "key2", "key3", "key4", "key5"};
+        const auto first = backend.Create(keys, 128, "test", nullptr);
+        const auto second = backend.Create(keys, 128, "test", nullptr);
+        ASSERT_EQ(keys.size(), first.size());
+        ASSERT_EQ(keys.size(), second.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const size_t start = i / batch_size * batch_size;
+            const int block = batch_size == 1 ? -1 : static_cast<int>(i - start);
+            CheckFileUri(first[i].second, "/data/" + keys[start], 128, block);
+            EXPECT_EQ(first[start].second.GetPath(), first[i].second.GetPath());
+            EXPECT_NE(first[i].second.GetPath(), second[i].second.GetPath());
+        }
     }
+}
+
+TEST_F(NfsBackendTest, TestCreateRejectsAmbiguousFilePaths) {
+    NfsBackend backend(metrics_registry_);
+    auto spec = std::make_shared<NfsStorageSpec>();
+    spec->set_root_path("/data/");
+    spec->set_key_count_per_file(2);
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    const std::vector<std::string> invalid_keys = {
+        "instance?/spec/key", "instance/spec#name/key", std::string("key\0tail", 8), "instance/../key", "/key"};
+    for (const auto &key : invalid_keys) {
+        bool called = false;
+        auto batch = backend.Create({"peer", key, "normal/with..dots/key"}, 128, "test", [&] { called = true; });
+        ASSERT_TRUE(called);
+        ASSERT_EQ(3u, batch.size());
+        EXPECT_EQ(EC_BADARGS, batch[0].first);
+        EXPECT_EQ(EC_BADARGS, batch[1].first);
+        EXPECT_FALSE(batch[0].second.Valid());
+        EXPECT_FALSE(batch[1].second.Valid());
+        ASSERT_EQ(EC_OK, batch[2].first);
+        CheckFileUri(batch[2].second, "/data/normal/with..dots/key", 128, 0);
+    }
+    for (const auto *root : {"relative", "/data/../outside", "/data?query"}) {
+        NfsBackend invalid(metrics_registry_);
+        spec->set_root_path(root);
+        ASSERT_EQ(EC_OK, invalid.Open(config, "test"));
+        const auto batch = invalid.Create({"key"}, 128, "test", nullptr);
+        ASSERT_EQ(1u, batch.size());
+        EXPECT_EQ(EC_BADARGS, batch.front().first);
+        EXPECT_FALSE(batch.front().second.Valid());
+    }
+}
+
+TEST_F(NfsBackendTest, TestDeleteOnlyReclaimsCompleteNewFiles) {
+    NfsBackend backend(metrics_registry_);
+    auto spec = std::make_shared<NfsStorageSpec>();
+    spec->set_key_count_per_file(2);
+    const auto root = GetPrivateTestRuntimeDataPath() + "/shared/";
+    std::filesystem::create_directories(root);
+    spec->set_root_path(root);
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    const auto batch = backend.Create({"same", "next", "last"}, 128, "test", nullptr);
+    ASSERT_EQ(3u, batch.size());
+    const auto &first = batch[0].second;
+    const auto &second = batch[1].second;
+    const auto &last = batch[2].second;
+    const DataStorageUri legacy("file://" + root + "same?size=128");
+    std::ofstream(first.GetPath()) << "shared";
+    std::ofstream(last.GetPath()) << "last";
+    std::ofstream(legacy.GetPath()) << "legacy";
+    ASSERT_TRUE(std::filesystem::exists(last.GetPath()));
+    backend.Delete({first, first, last, legacy}, "test", nullptr);
+    EXPECT_TRUE(std::filesystem::exists(first.GetPath()));
+    EXPECT_TRUE(std::filesystem::exists(legacy.GetPath()));
+    EXPECT_FALSE(std::filesystem::exists(last.GetPath()));
+    backend.Delete({second, first}, "test", nullptr);
+    EXPECT_FALSE(std::filesystem::exists(first.GetPath()));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({last}, "test", nullptr));
+}
+
+TEST_F(NfsBackendTest, TestDeleteStaysWithinMountedRoot) {
+    NfsBackend backend(metrics_registry_);
+    auto spec = std::make_shared<NfsStorageSpec>();
+    const std::filesystem::path base(GetPrivateTestRuntimeDataPath());
+    const auto root = base / "shared";
+    const auto outside = base / "elsewhere";
+    spec->set_root_path(root.string());
+    spec->set_key_count_per_file(1);
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    const auto batch = backend.Create({"key"}, 128, "test", nullptr);
+    ASSERT_EQ(1u, batch.size());
+    const auto &uri = batch.front().second;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({uri}, "test", nullptr));
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directories(outside);
+    std::filesystem::create_directory_symlink(outside, root / "link");
+    const auto name = std::filesystem::path(uri.GetPath()).filename();
+    std::ofstream(outside / name) << "outside";
+    std::ofstream(uri.GetPath()) << "inside";
+    auto forged = uri;
+    forged.SetPath((root / "link" / name).string());
+    EXPECT_NE(EC_OK, backend.Delete({forged}, "test", nullptr).at(0));
+    forged.SetPath((root / ".." / "elsewhere" / name).string());
+    EXPECT_NE(EC_OK, backend.Delete({forged}, "test", nullptr).at(0));
+    EXPECT_TRUE(std::filesystem::exists(outside / name));
+    ASSERT_TRUE(std::filesystem::exists(uri.GetPath()));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({uri}, "test", nullptr));
+    EXPECT_FALSE(std::filesystem::exists(uri.GetPath()));
 }
 
 TEST_F(NfsBackendTest, TestGetTypeAndAvailableStatus) {
@@ -78,11 +171,11 @@ TEST_F(NfsBackendTest, TestCreateWithBatchingAndCallbackInvocation) {
     auto results = backend.Create(keys, 100, "fake_trace_id_2", callback);
     ASSERT_TRUE(callback_called);
     ASSERT_EQ(results.size(), keys.size());
-    EXPECT_EQ(results[0].second.ToUriString(), "file:///data/key1_5a560a3d977cc6f2?blkid=0&size=100");
-    EXPECT_EQ(results[1].second.ToUriString(), "file:///data/key1_5a560a3d977cc6f2?blkid=1&size=100");
-    EXPECT_EQ(results[2].second.ToUriString(), "file:///data/key3_1184f2d3fc112241?blkid=0&size=100");
-    EXPECT_EQ(results[3].second.ToUriString(), "file:///data/key3_1184f2d3fc112241?blkid=1&size=100");
-    EXPECT_EQ(results[4].second.ToUriString(), "file:///data/key5?blkid=0&size=100");
+    CheckFileUri(results[0].second, "/data/key1", 100, 0);
+    CheckFileUri(results[1].second, "/data/key1", 100, 1);
+    CheckFileUri(results[2].second, "/data/key3", 100, 0);
+    CheckFileUri(results[3].second, "/data/key3", 100, 1);
+    CheckFileUri(results[4].second, "/data/key5", 100, 0);
     for (size_t i = 0; i < results.size(); ++i) {
         ASSERT_EQ(results[i].first, EC_OK);
     }
@@ -106,8 +199,8 @@ TEST_F(NfsBackendTest, TestCreateWithBatchSizeOneAndEmptyKeys) {
     auto results = backend.Create(keys, 100, "fake_trace_id_3", [&callback_called]() { callback_called = true; });
     ASSERT_TRUE(callback_called);
     ASSERT_EQ(results.size(), keys.size());
-    ASSERT_EQ(results[0].second.ToUriString(), "file:///data/a?size=100");
-    ASSERT_EQ(results[1].second.ToUriString(), "file:///data/b?size=100");
+    CheckFileUri(results[0].second, "/data/a", 100);
+    CheckFileUri(results[1].second, "/data/b", 100);
 }
 
 TEST_F(NfsBackendTest, TestDeleteReturnsOkAndSameSize) {
@@ -173,8 +266,8 @@ TEST_F(NfsBackendTest, TestCreateHandlesInvalidBatchSize) {
     auto results = backend.Create(keys, 50, "fake_trace_id_2", [&cb_called]() { cb_called = true; });
     ASSERT_TRUE(cb_called);
     ASSERT_EQ(results.size(), keys.size());
-    ASSERT_EQ(results[0].second.ToUriString(), "file:///root/k1?size=50");
-    ASSERT_EQ(results[1].second.ToUriString(), "file:///root/k2?size=50");
+    CheckFileUri(results[0].second, "/root/k1", 50);
+    CheckFileUri(results[1].second, "/root/k2", 50);
 }
 
 TEST_F(NfsBackendTest, TestCreateSingleKeyBatch) {
@@ -189,5 +282,5 @@ TEST_F(NfsBackendTest, TestCreateSingleKeyBatch) {
     auto results = backend.Create(keys, 10, "fake_trace_id_2", [&cb_called]() { cb_called = true; });
     ASSERT_TRUE(cb_called);
     ASSERT_EQ(results.size(), keys.size());
-    ASSERT_EQ(results[0].second.ToUriString(), "file:///root/singlekey?blkid=0&size=10");
+    CheckFileUri(results[0].second, "/root/singlekey", 10, 0);
 }

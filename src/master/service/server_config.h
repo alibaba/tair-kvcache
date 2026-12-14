@@ -26,6 +26,27 @@ public:
     DeleteLimits GetDeleteLimits() const;
     void AddWorkerSetting(const std::string &key) { worker_settings_.emplace(key, ""); }
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
+    bool MetaReplicationEnabled() const { return meta_replication_enabled_; }
+    const std::string &MetaReplicationPeerEndpoint() const { return meta_replication_peer_endpoint_; }
+    const std::string &MetaReplicationGroupId() const { return meta_replication_group_id_; }
+    const std::string &MetaReplicationBaselineId() const { return meta_replication_baseline_id_; }
+    const std::string &MetaReplicationStorageUri() const { return meta_replication_storage_uri_; }
+    uint64_t MetaReplicationBufferBytes() const { return meta_replication_buffer_bytes_; }
+    uint32_t MetaReplicationMaxBatchBytes() const { return meta_replication_max_batch_bytes_; }
+    uint32_t MetaReplicationMaxBatchRecords() const { return meta_replication_max_batch_records_; }
+    uint32_t MetaReplicationRpcTimeoutMs() const { return meta_replication_rpc_timeout_ms_; }
+    uint32_t MetaHandoffTimeoutMs() const { return meta_handoff_timeout_ms_; }
+    const std::string &MetaRestartLeaseFile() const { return meta_restart_lease_file_; }
+    uint32_t MetaReplicationRetryIntervalMs() const { return meta_replication_retry_interval_ms_; }
+    uint32_t MetaReplicationWorkerCount() const { return meta_replication_worker_count_; }
+    bool MetaRecoveryEnabled() const { return meta_recovery_enabled_; }
+    uint64_t MetaRecoveryInboxBytes() const { return meta_recovery_inbox_bytes_; }
+    uint32_t MetaRecoveryTimeoutMs() const { return meta_recovery_timeout_ms_; }
+    uint32_t MetaRecoveryRetryIntervalMs() const { return meta_recovery_retry_interval_ms_; }
+    uint64_t MetaRecoveryMaxSnapshotBytes() const { return meta_recovery_max_snapshot_bytes_; }
+    uint32_t MetaRecoveryChunkBytes() const { return meta_recovery_chunk_bytes_; }
+    uint64_t MetaRecoveryBytesPerSecond() const { return meta_recovery_bytes_per_second_; }
+    uint32_t MetaRecoveryScanBatchSize() const { return meta_recovery_scan_batch_size_; }
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
@@ -136,6 +157,27 @@ private:
     std::string registry_storage_uri_;
     std::pair<int, int> default_service_ports_{0, 0};
     EnvironMap worker_settings_;
+    bool meta_replication_enabled_ = false;
+    std::string meta_replication_peer_endpoint_;
+    std::string meta_replication_group_id_;
+    std::string meta_replication_baseline_id_;
+    std::string meta_replication_storage_uri_;
+    uint64_t meta_replication_buffer_bytes_ = 64ULL * 1024 * 1024;
+    uint32_t meta_replication_max_batch_bytes_ = 4 * 1024 * 1024;
+    uint32_t meta_replication_max_batch_records_ = 4096;
+    uint32_t meta_replication_rpc_timeout_ms_ = 1000;
+    uint32_t meta_handoff_timeout_ms_ = 2000;
+    std::string meta_restart_lease_file_;
+    uint32_t meta_replication_retry_interval_ms_ = 100;
+    uint32_t meta_replication_worker_count_ = 2;
+    bool meta_recovery_enabled_ = true;
+    uint64_t meta_recovery_inbox_bytes_ = 256ULL * 1024 * 1024;
+    uint32_t meta_recovery_timeout_ms_ = 300000;
+    uint32_t meta_recovery_retry_interval_ms_ = 1000;
+    uint64_t meta_recovery_max_snapshot_bytes_ = 1ULL << 40;
+    uint32_t meta_recovery_chunk_bytes_ = 1u << 20;
+    uint64_t meta_recovery_bytes_per_second_ = 64ULL * 1024 * 1024;
+    uint32_t meta_recovery_scan_batch_size_ = 1000;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
     int64_t leader_elector_lease_ms_ = 0;
