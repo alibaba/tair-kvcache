@@ -43,7 +43,7 @@ class CacheManagerMetricsRecorder;
 class EventReportBackend;
 struct MetricsLifecycle;
 class MigrationManager;
-constexpr unsigned int DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT = 2;
+constexpr unsigned int DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT = 64;
 constexpr unsigned int DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET = 1;
 constexpr unsigned int DEFAULT_META_QUERY_WORKER_COUNT = 4;
 constexpr std::size_t DEFAULT_META_QUERY_PARALLEL_THRESHOLD = 256;
@@ -102,8 +102,8 @@ public:
 
     bool Init(int32_t schedule_plan_executor_thread_count = DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT,
               uint64_t cache_reclaimer_key_sampling_size_total = 100,
-              uint64_t cache_reclaimer_key_sampling_size_per_task = 100,
-              uint64_t cache_reclaimer_del_batch_size = 100,
+              uint64_t cache_reclaimer_key_sampling_size_per_task = 1000,
+              uint64_t cache_reclaimer_del_batch_size = 1000,
               uint32_t cache_reclaimer_idle_interval_ms = 100,
               uint32_t cache_reclaimer_worker_size = 16,
               CacheReclaimerAsyncDeleteConfig cache_reclaimer_async_delete_config = {},
@@ -304,6 +304,7 @@ public:
     std::shared_ptr<CacheReclaimer> cache_reclaimer() { return cache_reclaimer_; }
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector() { return cache_garbage_collector_; }
     std::shared_ptr<EventManager> event_manager() { return event_manager_; }
+    const std::shared_ptr<MetricsRegistry> &metrics_registry() const noexcept { return metrics_registry_; }
 
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder() { return metrics_recorder_; }
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
@@ -314,6 +315,7 @@ public:
 
 private:
     class ReportEventProcessor;
+    ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,

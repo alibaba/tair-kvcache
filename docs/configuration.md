@@ -102,6 +102,10 @@ kvcm.logger.log_level=4
 # 指定Metaservice主服务的RPC监听端口
 kvcm.service.rpc_port=6381
 
+# 是否在主 gRPC 端口上启用通用对象（embedding 等）MetaService。
+# 默认 false；启用后与固定 block MetaService 共用 kvcm.service.rpc_port。
+kvcm.kv_meta.enabled=false
+
 # 指定Metaservice主服务的HTTP监听端口
 kvcm.service.http_port=6382
 
@@ -115,7 +119,7 @@ kvcm.service.admin_http_port=6492
 # 正数指定每个 HTTP 服务的 I/O 线程数。gRPC 线程数单独配置。
 kvcm.service.io_thread_num=2
 
-# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(2, 硬件并行数)，计算方式参照 HTTP。
+# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(2, 硬件并行数)。启用 KVMeta 的主监听端口取 max(32, 硬件并行数)，为同步 IO 留出并发余量。
 # Manager 开启 optimizer 事件发布时，主 Meta Server 的自动上限额外加上 max_subscribers，
 # 为长期订阅预留线程；独立 Admin Server 不增加。显式设置正数时仍作为总上限，不额外增加。
 # -1 沿用 gRPC 框架默认，不额外设限；显式上限必须 >= 2。
@@ -189,6 +193,10 @@ kvcm.meta_query.chunk_size=128
 # CacheReclaimer 基础采样量，默认 100。GROUP_LRU 按有效 Instance 数计算 Group 预算后重新分配，
 # 该模式下此值不是单个 Instance 的硬上限；各模式的预算规则见下文。
 kvcm.cache_reclaimer.key_sampling_size_total=100
+
+# 单个采样任务的 key 数和单次删除请求的批大小。
+kvcm.cache_reclaimer.key_sampling_size_per_task=1000
+kvcm.cache_reclaimer.del_batch_size=1000
 
 # CacheReclaimer 删除 Future 在 delay 结束后可继续抵扣水位的最长时间；到期只关闭 credit，
 # 不取消底层删除。默认 60000ms。
@@ -291,6 +299,21 @@ Prometheus 公共 tag 名称转换后发生重名时，启动解析会输出 ERR
 打印被覆盖的值和最终生效的值，服务继续启动。配置者应避免重名，不依赖冲突时的覆盖顺序。
 Prometheus 的名称转换、冲突和保留 label 处理规则见
 [Prometheus 文档](prometheus-zh_CN.md#公共环境变量-tag)。
+
+### KVMeta 通用对象服务
+
+`kvcm.kv_meta.enabled` 默认是 `false`。此时不会创建 KVMeta manager、写会话/Reclaimer 线程或 service adapter，主 gRPC
+ServerBuilder 的注册集合也保持不变。设为 `true` 后，KVMeta 与固定 block MetaService 共用
+`kvcm.service.rpc_port`，依靠不同的 protobuf service 全名路由，不创建第二个 listener。升主时主服务先完成原有
+恢复并放流；KVMeta maintenance worker 在首轮 GC 前完成自身恢复，完成前仅 KVMeta 请求返回 not-ready。
+
+KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim_strategy`、合法的
+`used_percentage` 和单一 PACE storage tier；非 fallback 的 `CPS_ALWAYS_*` 必须匹配该 tier。
+`used_percentage` 是异步回收目标，不是写入硬门槛；
+`PutStart` 不锁容量或预留请求字节。KVMeta 按已提交对象的真实字节维护 usage，并由独立 Reclaimer 回收到目标水位。
+普通 CacheReclaimer 和 Cache GC 只跳过带完整 KVMeta schema marker 的 instance，不改变普通注册、Admin 或
+固定 block KVCache 写入逻辑。完整语义见
+[KVMeta EMB Cache 设计](design/kv_meta_object_storage.md)。
 
 ### SchedulePlanExecutor 线程与迁移预算
 
@@ -464,6 +487,8 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 }
 ```
 
+`cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
+
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
 `local` 元数据后端可在 `storage_uri` 中单独设置 `num_item_mutex_shard_bits`（默认 16，最大 24）；
@@ -505,7 +530,7 @@ Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式�
 | 参数 | 默认值 | 含义 |
 |---|---|---|
 | `kvcm.cache_reclaimer.group_lru_max_sampling_size` | `65536` | 单个 Group 一轮的总采样名额上限；不足以覆盖全部 Instance 时按队列轮转采样子集 |
-| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `10` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
+| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
 采样总量受限、部分 Instance 收集失败，或去重及 Location 过滤后有效候选不足时，Group batch 同步缩小以保持采样 / 删除比例；非空候选至少保留一个删除名额，避免小尾部因取整无法清空。单次 Instance 采样仍小于 `65536`。纯 Local 或 cached 恢复完成且实际采样后端为 Local 时，同一 Instance 使用一个采样任务，不因提高采样预算而并行拆分；纯 Redis、恢复中的 cached 保留有界任务拆分，不同 Instance 仍可并行。采样按“一半基础份额、一半按 key 数分配”扩大冷候选覆盖，不是严格全量 LRU。详见 [Group LRU 设计](design/cache_reclaimer_group_lru.md)。

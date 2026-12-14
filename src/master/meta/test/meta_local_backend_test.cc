@@ -2093,6 +2093,22 @@ TEST_F(MetaLocalBackendTest, TestSampleReclaimKeysSelectsOldestShard) {
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
 
+TEST_F(MetaLocalBackendTest, SparseShardsFillTheRequestedReclaimSample) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=8&sample_times=1");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("sparse-reclaim", meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Open());
+    for (int64_t key = 1; key <= 32; ++key) {
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+                  PutWithFieldMaps(meta_storage_backend_.get(), {key}, {{{PROPERTY_URI, "uri"}}}));
+    }
+    for (int64_t count : {7, 32, 100}) {
+        KeyTypeVec keys;
+        ASSERT_EQ(EC_OK, meta_storage_backend_->SampleReclaimKeys(nullptr, count, keys));
+        EXPECT_EQ(static_cast<size_t>(std::min<int64_t>(count, 32)), keys.size());
+        EXPECT_EQ(keys.size(), std::set<KeyType>(keys.begin(), keys.end()).size());
+    }
+}
+
 TEST_F(MetaLocalBackendTest, TestSampleReclaimKeysEmptyCache) {
     meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=2&sample_times=4");
     ASSERT_EQ(EC_OK, meta_storage_backend_->Init("test_empty_sample", meta_storage_backend_config_));
@@ -2418,11 +2434,11 @@ TEST_F(MetaLocalBackendTest, TestConcurrentReadWrite) {
     std::atomic<bool> stop{false};
     std::atomic<int> write_count{0};
 
-    // Writer threads: Upsert + DeleteFields on rotating location fields.
+    // Each writer inserts and removes its own location IDs on the same key.
     auto writer_fn = [&](int writer_id) {
         for (int i = 0; i < kIterations && !stop.load(std::memory_order_relaxed); ++i) {
-            std::string field_name =
-                PROPERTY_LOCATION_PREFIX + "w" + std::to_string(writer_id) + "_" + std::to_string(i);
+            std::string location_id = "w" + std::to_string(writer_id) + "_" + std::to_string(i);
+            std::string field_name = PROPERTY_LOCATION_PREFIX + location_id;
             std::string field_value = "value_" + std::to_string(i);
 
             auto update_ec =
@@ -2430,7 +2446,7 @@ TEST_F(MetaLocalBackendTest, TestConcurrentReadWrite) {
             ASSERT_EQ(1u, update_ec.size());
             ASSERT_EQ(EC_OK, update_ec[0]);
 
-            auto delete_ec = meta_storage_backend_->DeleteLocations(nullptr, {kTestKey}, {{field_name}});
+            auto delete_ec = meta_storage_backend_->DeleteLocations(nullptr, {kTestKey}, {{location_id}});
             ASSERT_EQ(1u, delete_ec.size());
             ASSERT_EQ(EC_OK, delete_ec[0]);
 
@@ -2494,6 +2510,12 @@ TEST_F(MetaLocalBackendTest, TestConcurrentReadWrite) {
 
     // Sanity: all writer iterations completed without crash.
     ASSERT_EQ(kNumWriters * kIterations, write_count.load());
+
+    LocationIdsPerKey remaining_ids;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              meta_storage_backend_->GetLocationIds(nullptr, {kTestKey}, remaining_ids));
+    ASSERT_EQ(1u, remaining_ids.size());
+    EXPECT_TRUE(remaining_ids.front().empty());
 
     // The initial PROPERTY_URI field should still be intact.
     PropertyMapVector final_maps;

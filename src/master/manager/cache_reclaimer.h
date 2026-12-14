@@ -78,7 +78,7 @@ struct CacheReclaimerGroupLruConfig {
     std::size_t max_delete_requests_per_round{128};
     // Group LRU needs more candidates than victims, even when the shared
     // per-Instance sampling and deletion baselines are configured equally.
-    std::size_t min_sampling_ratio{10};
+    std::size_t min_sampling_ratio{4};
 };
 
 /**
@@ -255,6 +255,9 @@ public:
      * @return std::size_t Number of keys sampled per instance in a
      * single reclaiming round
      */
+    const CacheReclaimerAsyncDeleteConfig &async_delete_config() const noexcept { return async_delete_config_; }
+    const CacheReclaimerGroupLruConfig &group_lru_config() const noexcept { return group_lru_config_; }
+
     [[nodiscard]] std::size_t GetSamplingSize(const RequestContext *request_context) const noexcept;
 
     /**

@@ -189,6 +189,11 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_admin_http_port_ = std::stoi(value);
          return true;
      }},
+    {"kvcm.kv_meta.enabled",
+     [](const std::string &value, ServerConfig *config) {
+         config->kv_meta_enabled_ = value == "true";
+         return value == "true" || value == "false";
+     }},
     {"kvcm.service.enable_debug_service",
      [](const std::string &value, ServerConfig *config) {
          config->enable_debug_service_ = value == "true";
@@ -499,6 +504,7 @@ void ServerConfig::UpdateDefaultConfig() {
     include_access_log_payload_ = false;
     report_event_full_access_log_ = false;
     get_host_cache_state_full_access_log_ = false;
+    kv_meta_enabled_ = false;
     metrics_reporter_type_ = "local";
     metrics_env_tag_mappings_.clear();
     metrics_common_tags_.clear();
@@ -513,8 +519,8 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
     cache_reclaimer_key_sampling_size_total_ = 100;
-    cache_reclaimer_key_sampling_size_per_task_ = 100;
-    cache_reclaimer_del_batch_size_ = 100;
+    cache_reclaimer_key_sampling_size_per_task_ = 1000;
+    cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
     cache_reclaimer_inflight_delete_timeout_ms_ = 60000;
@@ -523,7 +529,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_pending_delete_handler_limit_ = 1024;
     cache_reclaimer_pending_bytes_limit_ = 4ULL * 1024 * 1024 * 1024 * 1024;
     cache_reclaimer_group_lru_max_sampling_size_ = 65536;
-    cache_reclaimer_group_lru_min_sampling_ratio_ = 10;
+    cache_reclaimer_group_lru_min_sampling_ratio_ = 4;
     cache_reclaimer_group_lru_max_delete_requests_per_round_ = 128;
     cache_gc_enabled_ = true;
     cache_gc_scan_interval_ms_ = 100;

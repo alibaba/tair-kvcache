@@ -46,7 +46,7 @@ std::optional<std::string> RedisHealthMetrics::RedisUri(const std::string &stora
     if (type == "cached") {
         type = StandardUri::FromUri(storage_uri).GetParam("persistent_type");
         if (type.empty()) {
-            type = "redis"; // same default as MetaStorageBackendManager
+            type = "async_redis"; // same default as MetaStorageBackendManager
         }
     }
     if (type == "redis" || type == "async_redis") {

@@ -107,6 +107,7 @@ META_STORAGE_URI_DEFAULTS = (
 )
 
 CACHED_META_STORAGE_URI_DEFAULTS = (
+    ("capacity", "65536"),
     ("num_shard_bits", "15"),
     ("sample_times", "1024"),
     ("persistent_type", "async_redis"),
@@ -114,7 +115,7 @@ CACHED_META_STORAGE_URI_DEFAULTS = (
 )
 
 ASYNC_REDIS_URI_DEFAULTS = (
-    ("async_queue_count", "32"),
+    ("async_queue_count", "16"),
     ("async_max_batch", "204800"),
     ("async_max_size", "204800"),
     ("async_enqueue_timeout_ms", "10"),

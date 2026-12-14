@@ -154,18 +154,18 @@ private:
     std::string instance_id_;
     std::string cache_key_prefix_;
     std::string metadata_key_;
-    int64_t timeout_ms_ = 2000;
+    int64_t timeout_ms_ = 1000;
     const RedisLocationCodec codec_;
     LocationIdInterner id_interner_;
     LocationSpecNameInterner name_interner_;
 
     // Async config
-    int32_t queue_count_ = 8;
+    int32_t queue_count_ = 16;
     int32_t open_concurrency_ = 8;
-    int64_t max_batch_size_ = 102400;
+    int64_t max_batch_size_ = 204800;
     int64_t batch_wait_timeout_us_ = 1000000;
-    int64_t queue_max_size_ = 102400;
-    int64_t enqueue_timeout_ms_ = 100;
+    int64_t queue_max_size_ = 204800;
+    int64_t enqueue_timeout_ms_ = 10;
     int64_t sync_timeout_ms_ = 1000;
     int64_t drain_timeout_ms_ = 30000;
     bool memory_primary_ = false;

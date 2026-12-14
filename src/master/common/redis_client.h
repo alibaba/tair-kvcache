@@ -15,7 +15,8 @@ class RedisClient {
 public:
     enum class ConnectionType {
         kDefault,
-        kCoordination
+        kCoordination,
+        kMetaStorage
     };
 
     RedisClient(const StandardUri &storage_uri, ConnectionType connection_type = ConnectionType::kDefault);

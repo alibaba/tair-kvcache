@@ -42,6 +42,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupEnabled());
         ASSERT_TRUE(config.IsCacheGcEventReportCleanupDuringRecoverEnabled());
         ASSERT_EQ(256, config.GetCacheGcEventReportActionBatchSize());
+        ASSERT_FALSE(config.IsKvMetaEnabled());
     }
     // config_file not exist
     {
@@ -460,10 +461,10 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     ASSERT_TRUE(defaults.Parse("", {}));
     EXPECT_EQ(65536, defaults.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(128, defaults.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
-    EXPECT_EQ(10, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
-    // Group LRU's larger sample pool must not change the shared legacy defaults.
+    EXPECT_EQ(4, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
     EXPECT_EQ(100, defaults.GetCacheReclaimerKeySamplingSizeTotal());
-    EXPECT_EQ(100, defaults.GetCacheReclaimerDelBatchSize());
+    EXPECT_EQ(1000, defaults.GetCacheReclaimerKeySamplingSizePerTask());
+    EXPECT_EQ(1000, defaults.GetCacheReclaimerDelBatchSize());
     ServerConfig configured;
     ASSERT_TRUE(configured.Parse("",
                                  {{"kvcm.cache_reclaimer.group_lru_max_sampling_size", "131072"},
@@ -481,6 +482,26 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
             EXPECT_FALSE(invalid.Parse("", {{key, value}})) << key << "=" << value;
         }
     }
+}
+
+TEST_F(ServerConfigTest, TestKvMetaIsOptInOnPrimaryRpcListener) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {{"kvcm.kv_meta.enabled", "true"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_TRUE(config.IsKvMetaEnabled());
+
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_FALSE(config.IsKvMetaEnabled());
+
+    for (const auto *value : {"", "TRUE", "1", "yes", "falsex"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.kv_meta.enabled", value}})) << value;
+    }
+
+    ASSERT_TRUE(config.Parse("", {{"kvcm.kv_meta.enabled", "false"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_FALSE(config.IsKvMetaEnabled());
 }
 
 TEST_F(ServerConfigTest, TestMetricsReporterType) {
