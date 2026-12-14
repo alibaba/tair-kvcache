@@ -130,6 +130,16 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_grpc_max_threads_ = static_cast<int32_t>(parsed);
          return true;
      }},
+    {"kvcm.service.grpc_max_receive_message_bytes",
+     [](const std::string &value, ServerConfig *config) {
+         uint32_t bytes = 0;
+         if (value.find_first_not_of("0123456789") != std::string::npos || !ParseUint32Setting(value, bytes) ||
+             bytes == 0 || bytes > std::numeric_limits<int32_t>::max()) {
+             return false;
+         }
+         config->service_grpc_max_receive_message_bytes_ = static_cast<int32_t>(bytes);
+         return true;
+     }},
     {"kvcm.service.grpc_memory_quota_bytes",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
@@ -501,6 +511,7 @@ void ServerConfig::UpdateDefaultConfig() {
     proxy_discovery_uri_.clear();
     advertised_host_.clear();
     service_grpc_max_threads_ = 0;
+    service_grpc_max_receive_message_bytes_ = kDefaultGrpcMaxReceiveMessageBytes;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;
     service_grpc_cq_thread_num_ = 0;

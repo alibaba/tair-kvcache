@@ -131,6 +131,12 @@ kvcm.service.io_thread_num=2
 # 环境变量形式：kvcm_service_grpc_max_threads。
 kvcm.service.grpc_max_threads=0
 
+# 主 Meta 和 Proxy gRPC 端口接收的单条消息大小上限（字节），默认 16 MiB。
+# 取值范围为 1 到 2147483647。独立 Admin 端口不受影响。修改后需要重启。
+# 通过 Proxy 转发时，建议在 Proxy 和后端使用相同的上限。
+# 环境变量 kvcm_service_grpc_max_receive_message_bytes 可覆盖此配置。
+kvcm.service.grpc_max_receive_message_bytes=16777216
+
 # 每个 gRPC Server 的内存配额（字节）。0 表示不设置，沿用框架默认。
 # 仅约束 gRPC 纳入配额管理的内存，不是进程 RSS 上限；Meta/Admin 分端口时配额各自独立。
 # 与线程上限独立配置，修改后需要重启。环境变量形式：kvcm_service_grpc_memory_quota_bytes。
