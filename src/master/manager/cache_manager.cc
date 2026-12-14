@@ -109,14 +109,7 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     for (const CacheLocation *location : locations) {
         total_uris += location->location_specs().size();
     }
-
-    // Fast path for the dominant single-storage case: avoid constructing and
-    // probing an unordered_map and pre-reserve vectors once for the batch.
-    StorageBatch primary_batch;
-    primary_batch.uris.reserve(total_uris);
-    primary_batch.location_ends.reserve(locations.size());
-    std::string_view primary_host;
-    std::unordered_map<std::string_view, StorageBatch> extra_batches;
+    std::unordered_map<std::string_view, StorageBatch> batches;
     // Fast path for consecutive URIs targeting the same storage host.
     std::string_view last_authority_prefix;
     StorageBatch *last_batch = nullptr;
@@ -131,19 +124,12 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                     continue;
                 }
                 if (!batch) {
-                    if (primary_host.empty() || host == primary_host) {
-                        primary_host = host;
-                        last_batch = &primary_batch;
-                    } else {
-                        auto [it, inserted] = extra_batches.try_emplace(host);
-                        if (inserted) {
-                            const size_t remaining_uris =
-                                total_uris > primary_batch.uris.size() ? total_uris - primary_batch.uris.size() : 0;
-                            it->second.uris.reserve(remaining_uris);
-                            it->second.location_ends.reserve(locations.size());
-                        }
-                        last_batch = &it->second;
+                    auto [it, inserted] = batches.try_emplace(host);
+                    if (inserted) {
+                        it->second.uris.reserve(total_uris);
+                        it->second.location_ends.reserve(locations.size());
                     }
+                    last_batch = &it->second;
                     // Include the path or query delimiter so a longer hostname or malformed port cannot match.
                     const size_t host_end = host.data() + host.size() - uri.data();
                     const size_t delimiter = uri.find_first_of("/?", host_end);
@@ -161,19 +147,20 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     }
 
     MetaSearcher::StorageLocationExistResult probe_result;
-    auto probe_batch = [&](std::string_view host, const StorageBatch &batch) {
-        const std::vector<bool> result = storage_manager.MightExist(host, batch.uris);
+    for (const decltype(batches)::value_type &entry : batches) {
+        const StorageBatch &batch = entry.second;
+        const std::vector<bool> result = storage_manager.MightExist(entry.first, batch.uris);
         if (result.size() != batch.uris.size()) {
             KVCM_INTERVAL_LOG_WARN(10,
                                    "storage MightExist shape mismatch, storage[%.*s] uris[%zu] results[%zu]",
-                                   static_cast<int>(host.size()),
-                                   host.data(),
+                                   static_cast<int>(entry.first.size()),
+                                   entry.first.data(),
                                    batch.uris.size(),
                                    result.size());
             for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
                 probe_result.unknown.insert(range.first);
             }
-            return;
+            continue;
         }
         size_t begin = 0;
         for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
@@ -183,12 +170,6 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
             }
             begin = end;
         }
-    };
-    if (!primary_host.empty()) {
-        probe_batch(primary_host, primary_batch);
-    }
-    for (const decltype(extra_batches)::value_type &entry : extra_batches) {
-        probe_batch(entry.first, entry.second);
     }
     return probe_result;
 }
