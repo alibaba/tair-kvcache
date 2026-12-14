@@ -9,15 +9,6 @@ namespace kv_cache_manager {
 
 namespace {
 constexpr int kDefaultExpireLoopSleepTimeUs = 5 * 1000 * 1000; // us
-
-size_t ClampShardCount(size_t count, const char *name) {
-    if (count >= 1 && count <= WriteLocationManager::kMaxShardCount) {
-        return count;
-    }
-    const size_t clamped = std::clamp<size_t>(count, 1, WriteLocationManager::kMaxShardCount);
-    KVCM_LOG_WARN("Invalid WriteLocationManager %s=%zu, clamping to %zu", name, count, clamped);
-    return clamped;
-}
 } // namespace
 
 WriteLocationManager::SessionIdMap::SessionIdMap(size_t session_shard_count, size_t location_shard_count) {
@@ -25,9 +16,16 @@ WriteLocationManager::SessionIdMap::SessionIdMap(size_t session_shard_count, siz
 }
 
 void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_t location_shard_count) {
-    session_shard_count_ = RoundUpToPowerOfTwo(ClampShardCount(session_shard_count, "session_shard_count"));
+    auto normalize_and_warn = [](size_t count, const char *name) {
+        const size_t normalized = NormalizeShardCount(count);
+        if (count < 1 || count > kMaxShardCount) {
+            KVCM_LOG_WARN("Invalid WriteLocationManager %s=%zu, normalizing to %zu", name, count, normalized);
+        }
+        return normalized;
+    };
+    session_shard_count_ = normalize_and_warn(session_shard_count, "session_shard_count");
     session_shard_mask_ = session_shard_count_ - 1;
-    location_shard_count_ = RoundUpToPowerOfTwo(ClampShardCount(location_shard_count, "location_shard_count"));
+    location_shard_count_ = normalize_and_warn(location_shard_count, "location_shard_count");
     location_shard_mask_ = location_shard_count_ - 1;
     session_shards_ = std::make_unique<SessionShard[]>(session_shard_count_);
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
@@ -234,8 +232,8 @@ bool WriteLocationManager::Configure(const Config &config) {
         KVCM_LOG_ERROR("Cannot configure WriteLocationManager while sessions are active");
         return false;
     }
-    const size_t effective_session = SessionIdMap::RoundUpToPowerOfTwo(config.session_shard_count);
-    const size_t effective_location = SessionIdMap::RoundUpToPowerOfTwo(config.location_shard_count);
+    const size_t effective_session = SessionIdMap::NormalizeShardCount(config.session_shard_count);
+    const size_t effective_location = SessionIdMap::NormalizeShardCount(config.location_shard_count);
     if (effective_session != session_id_map_.session_shard_count() ||
         effective_location != session_id_map_.location_shard_count()) {
         session_id_map_.Reset(config.session_shard_count, config.location_shard_count);

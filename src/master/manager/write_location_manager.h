@@ -104,15 +104,18 @@ private:
 
     class SessionIdMap {
     public:
-        static size_t RoundUpToPowerOfTwo(size_t n) noexcept {
-            if (n <= 1) {
+        static size_t NormalizeShardCount(size_t count) noexcept {
+            if (count <= 1) {
                 return 1;
             }
-            size_t p = 1;
-            while (p < n && p < kMaxShardCount) {
-                p <<= 1;
+            if (count >= kMaxShardCount) {
+                return kMaxShardCount;
             }
-            return p;
+            size_t power = 1;
+            while (power < count) {
+                power <<= 1;
+            }
+            return power;
         }
 
         explicit SessionIdMap(size_t session_shard_count = kDefaultSessionShardCount,
