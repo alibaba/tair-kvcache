@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kv_cache_manager/metrics/metrics_registry.h"
+#include "kv_cache_manager/service/grpc_service/grpc_server_options.h"
 
 namespace kv_cache_manager {
 
@@ -29,6 +30,7 @@ public:
     int32_t GetServiceIoThreadNum() const { return service_io_thread_num_; }
     int32_t GetServiceGrpcMaxThreads() const { return service_grpc_max_threads_; }
     uint64_t GetServiceGrpcMemoryQuotaBytes() const { return service_grpc_memory_quota_bytes_; }
+    int32_t GetServiceGrpcMaxReceiveMessageSizeBytes() const { return service_grpc_max_receive_message_size_bytes_; }
     int32_t GetServiceRpcPort() const { return service_rpc_port_; }
     int32_t GetServiceHttpPort() const { return service_http_port_; }
     int32_t GetServiceAdminRpcPort() const { return service_admin_rpc_port_; }
@@ -111,6 +113,7 @@ private:
     int32_t service_io_thread_num_ = 0;
     int32_t service_grpc_max_threads_ = 0;
     uint64_t service_grpc_memory_quota_bytes_ = 0;
+    int32_t service_grpc_max_receive_message_size_bytes_ = kDefaultGrpcMaxReceiveMessageSizeBytes;
     int32_t service_rpc_port_ = 0;
     int32_t service_http_port_ = 0;
     int32_t service_admin_rpc_port_ = 0;

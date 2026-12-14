@@ -103,6 +103,12 @@ kvcm.service.grpc_max_threads=0
 # 与线程上限独立配置，修改后需要重启。环境变量形式：kvcm_service_grpc_memory_quota_bytes。
 kvcm.service.grpc_memory_quota_bytes=0
 
+# 每个 gRPC Server 允许接收的单条消息最大字节数，默认 64 MiB（67108864）。
+# 正数为显式字节上限（最大 2147483647），-1 表示不限制；0 和小于 -1 为非法值。
+# Meta/Admin 分端口时都使用这个值；修改后需要重启。
+# 环境变量形式：kvcm_service_grpc_max_receive_message_size_bytes。
+kvcm.service.grpc_max_receive_message_size_bytes=67108864
+
 # 是否开启DebugService服务，可以通过DebugService直接操作集群内部状态
 kvcm.service.enable_debug_service=false
 

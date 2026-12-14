@@ -123,6 +123,15 @@ grpc::Status Query(proto::meta::MetaService::Stub &stub, const std::string &stat
     return stub.GetClusterInfo(&context, request, &response);
 }
 
+grpc::Status QueryCacheMetaWithPayload(proto::meta::MetaService::Stub &stub, std::size_t payload_bytes) {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+    proto::meta::GetCacheMetaRequest request;
+    request.set_trace_id(std::string(payload_bytes, 'x'));
+    proto::meta::GetCacheMetaResponse response;
+    return stub.GetCacheMeta(&context, request, &response);
+}
+
 } // namespace
 
 TEST(GrpcMaxThreadsTest, ResolvesConfiguredAndAutomaticLimits) {
@@ -171,10 +180,17 @@ protected:
     void StartServer(int max_threads,
                      std::size_t memory_quota_bytes = 0,
                      bool include_admin_service = false,
-                     std::size_t reserved_stream_threads = 0) {
+                     std::size_t reserved_stream_threads = 0,
+                     int max_receive_message_size_bytes = kDefaultGrpcMaxReceiveMessageSizeBytes) {
         grpc::ServerBuilder builder;
-        max_threads_ = ConfigureGrpcServer(
-            builder, max_threads, memory_quota_bytes, GetParam(), registry_, reporter_, reserved_stream_threads);
+        max_threads_ = ConfigureGrpcServer(builder,
+                                           max_threads,
+                                           memory_quota_bytes,
+                                           GetParam(),
+                                           registry_,
+                                           reporter_,
+                                           reserved_stream_threads,
+                                           max_receive_message_size_bytes);
         int port = 0;
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
         builder.RegisterService(&service_);
@@ -364,6 +380,32 @@ TEST_P(GrpcServerOptionsTest, MemoryQuotaAppliesWithoutThreadLimit) {
     EXPECT_EQ(-1, max_threads_);
     EXPECT_FALSE(Query(*stub_).ok());
     EXPECT_EQ(0, service_.query_calls.load());
+}
+
+TEST_P(GrpcServerOptionsTest, DefaultMaxReceiveMessageSizeAcceptsLargePayload) {
+    StartServer(-1);
+    ASSERT_NE(nullptr, stub_);
+    // Strictly larger than gRPC's 4 MiB default.
+    EXPECT_TRUE(QueryCacheMetaWithPayload(*stub_, 9 * 1024 * 1024).ok());
+}
+
+TEST_P(GrpcServerOptionsTest, MaxReceiveMessageSizeRejectsOversizedRequests) {
+    StartServer(-1, 0, false, 0, 64 * 1024);
+    ASSERT_NE(nullptr, stub_);
+    EXPECT_TRUE(QueryCacheMetaWithPayload(*stub_, 16 * 1024).ok());
+    EXPECT_EQ(grpc::StatusCode::RESOURCE_EXHAUSTED, QueryCacheMetaWithPayload(*stub_, 128 * 1024).error_code());
+}
+
+TEST_P(GrpcServerOptionsTest, UnlimitedMaxReceiveMessageSizeAcceptsLargePayload) {
+    StartServer(-1, 0, false, 0, -1);
+    ASSERT_NE(nullptr, stub_);
+    EXPECT_TRUE(QueryCacheMetaWithPayload(*stub_, 9 * 1024 * 1024).ok());
+}
+
+TEST_P(GrpcServerOptionsTest, InvalidMaxReceiveMessageSizeFallsBackToDefault) {
+    StartServer(-1, 0, false, 0, 0);
+    ASSERT_NE(nullptr, stub_);
+    EXPECT_TRUE(QueryCacheMetaWithPayload(*stub_, 9 * 1024 * 1024).ok());
 }
 
 INSTANTIATE_TEST_SUITE_P(ServerRoles, GrpcServerOptionsTest, testing::Values("meta", "admin"));

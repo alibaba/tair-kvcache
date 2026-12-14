@@ -156,7 +156,18 @@ int ConfigureGrpcServer(grpc::ServerBuilder &builder,
                         const std::string &server_name,
                         const std::shared_ptr<MetricsRegistry> &metrics_registry,
                         const std::shared_ptr<MetricsReporter> &metrics_reporter,
-                        std::size_t reserved_stream_threads) {
+                        std::size_t reserved_stream_threads,
+                        int max_receive_message_size_bytes) {
+    int effective_max_receive_bytes = max_receive_message_size_bytes;
+    if (effective_max_receive_bytes == 0 || effective_max_receive_bytes < -1) {
+        KVCM_LOG_WARN("gRPC server[%s] received invalid max_receive_message_size_bytes %d; falling back to default %d",
+                      server_name.c_str(),
+                      max_receive_message_size_bytes,
+                      kDefaultGrpcMaxReceiveMessageSizeBytes);
+        effective_max_receive_bytes = kDefaultGrpcMaxReceiveMessageSizeBytes;
+    }
+    builder.SetMaxReceiveMessageSize(effective_max_receive_bytes);
+
     const int max_threads =
         ResolveGrpcMaxThreads(configured_max_threads, std::thread::hardware_concurrency(), reserved_stream_threads);
     if (max_threads >= 2 && reserved_stream_threads > static_cast<std::size_t>(max_threads - 2)) {

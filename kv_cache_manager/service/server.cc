@@ -290,7 +290,8 @@ bool Server::StartRpcServer() {
                             "meta",
                             metrics_registry_,
                             metrics_reporter_,
-                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
+                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0,
+                            config_.GetServiceGrpcMaxReceiveMessageSizeBytes());
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(meta_service_.get());
     if (optimizer_event_service_) {
@@ -310,11 +311,13 @@ bool Server::StartRpcServer() {
     rpc_server_.reset(server.release());
     const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
     KVCM_LOG_INFO(
-        "Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64,
+        "Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64
+        ", grpc_max_receive_message_size_bytes=%d",
         server_address.c_str(),
         thread_limit.c_str(),
         config_.GetServiceGrpcMaxThreads(),
-        config_.GetServiceGrpcMemoryQuotaBytes());
+        config_.GetServiceGrpcMemoryQuotaBytes(),
+        config_.GetServiceGrpcMaxReceiveMessageSizeBytes());
     if (use_separate_admin_server) {
         return StartSeparateAdminRpcServer();
     }
@@ -330,7 +333,9 @@ bool Server::StartSeparateAdminRpcServer() {
                                                 config_.GetServiceGrpcMemoryQuotaBytes(),
                                                 "admin",
                                                 metrics_registry_,
-                                                metrics_reporter_);
+                                                metrics_reporter_,
+                                                0,
+                                                config_.GetServiceGrpcMaxReceiveMessageSizeBytes());
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
     builder.RegisterService(admin_service_.get());
     if (config_.IsEnableDebugService()) {
@@ -344,11 +349,13 @@ bool Server::StartSeparateAdminRpcServer() {
     admin_rpc_server_.reset(server.release());
     const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
     KVCM_LOG_INFO(
-        "Admin Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64,
+        "Admin Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64
+        ", grpc_max_receive_message_size_bytes=%d",
         server_address.c_str(),
         thread_limit.c_str(),
         config_.GetServiceGrpcMaxThreads(),
-        config_.GetServiceGrpcMemoryQuotaBytes());
+        config_.GetServiceGrpcMemoryQuotaBytes(),
+        config_.GetServiceGrpcMaxReceiveMessageSizeBytes());
     return true;
 }
 

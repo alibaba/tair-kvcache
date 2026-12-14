@@ -23,6 +23,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(64, config.GetSchedulePlanExecutorThreadCount());
         ASSERT_EQ(0, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(0u, config.GetServiceGrpcMemoryQuotaBytes());
+        ASSERT_EQ(67108864, config.GetServiceGrpcMaxReceiveMessageSizeBytes());
         ASSERT_EQ(1u, config.GetSchedulePlanMigrationWorkerBudget());
         ASSERT_EQ(4u, config.GetMetaQueryWorkerCount());
         ASSERT_EQ(256u, config.GetMetaQueryParallelThreshold());
@@ -62,6 +63,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(2, config.GetServiceIoThreadNum());
         ASSERT_EQ(16, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(134217728u, config.GetServiceGrpcMemoryQuotaBytes());
+        ASSERT_EQ(134217728, config.GetServiceGrpcMaxReceiveMessageSizeBytes());
         ASSERT_TRUE(config.IsEnableDebugService());
     }
     // from environ
@@ -91,6 +93,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         environ.insert({"kvcm.service.io_thread_num", "4"});
         environ.insert({"kvcm.service.grpc_max_threads", "32"});
         environ.insert({"kvcm.service.grpc_memory_quota_bytes", "268435456"});
+        environ.insert({"kvcm.service.grpc_max_receive_message_size_bytes", "268435456"});
         environ.insert({"kvcm.logger.log_level", "3"});
         ASSERT_TRUE(config.Parse(config_file, environ));
         ASSERT_TRUE(config.Check());
@@ -100,6 +103,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(4, config.GetServiceIoThreadNum());
         ASSERT_EQ(32, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(268435456u, config.GetServiceGrpcMemoryQuotaBytes());
+        ASSERT_EQ(268435456, config.GetServiceGrpcMaxReceiveMessageSizeBytes());
         ASSERT_TRUE(config.IsEnableDebugService());
         ASSERT_EQ(3, config.GetLogLevel());
     }
@@ -172,6 +176,47 @@ TEST_F(ServerConfigTest, GrpcMemoryQuotaEnvironmentOverride) {
     ASSERT_TRUE(config.Parse(GetPrivateTestDataPath() + "server_config_simple.conf",
                              {{"kvcm.service.grpc_memory_quota_bytes", "268435456"}}));
     EXPECT_EQ(67108864u, config.GetServiceGrpcMemoryQuotaBytes());
+    EXPECT_TRUE(config.Check());
+}
+
+TEST_F(ServerConfigTest, GrpcMaxReceiveMessageSizeValidation) {
+    for (const std::string value : {"-1", "1", "67108864", "2147483647"}) {
+        SCOPED_TRACE(value);
+        ServerConfig config;
+        ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_max_receive_message_size_bytes", value}}));
+        EXPECT_TRUE(config.Check());
+        EXPECT_EQ(std::stoi(value), config.GetServiceGrpcMaxReceiveMessageSizeBytes());
+    }
+    for (const std::string value : {"",
+                                    "0",
+                                    "-2",
+                                    "-2147483649",
+                                    "+1",
+                                    "+67108864",
+                                    "64junk",
+                                    "64MiB",
+                                    "1.5",
+                                    "abc",
+                                    "2147483648",
+                                    "4294967296",
+                                    "18446744073709551616"}) {
+        SCOPED_TRACE(value);
+        ServerConfig config;
+        EXPECT_FALSE(config.Parse("", {{"kvcm.service.grpc_max_receive_message_size_bytes", value}}));
+    }
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_max_receive_message_size_bytes", "134217728"}}));
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_EQ(67108864, config.GetServiceGrpcMaxReceiveMessageSizeBytes());
+    EXPECT_TRUE(config.Check());
+}
+
+TEST_F(ServerConfigTest, GrpcMaxReceiveMessageSizeEnvironmentOverride) {
+    ScopedEnv env("kvcm_service_grpc_max_receive_message_size_bytes", "33554432");
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse(GetPrivateTestDataPath() + "server_config_simple.conf",
+                             {{"kvcm.service.grpc_max_receive_message_size_bytes", "268435456"}}));
+    EXPECT_EQ(33554432, config.GetServiceGrpcMaxReceiveMessageSizeBytes());
     EXPECT_TRUE(config.Check());
 }
 

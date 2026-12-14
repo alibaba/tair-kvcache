@@ -109,6 +109,22 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_grpc_memory_quota_bytes_ = parsed;
          return true;
      }},
+    {"kvcm.service.grpc_max_receive_message_size_bytes",
+     [](const std::string &value, ServerConfig *config) {
+         if (value == "-1") {
+             config->service_grpc_max_receive_message_size_bytes_ = -1;
+             return true;
+         }
+         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+             return false;
+         }
+         const auto parsed = std::stoull(value);
+         if (parsed == 0 || parsed > static_cast<unsigned long long>(std::numeric_limits<int32_t>::max())) {
+             return false;
+         }
+         config->service_grpc_max_receive_message_size_bytes_ = static_cast<int32_t>(parsed);
+         return true;
+     }},
     {"kvcm.service.rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_rpc_port_ = std::stoi(value);
@@ -418,6 +434,7 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 void ServerConfig::UpdateDefaultConfig() {
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
+    service_grpc_max_receive_message_size_bytes_ = kDefaultGrpcMaxReceiveMessageSizeBytes;
     metrics_reporter_type_ = "local";
     metrics_env_tag_mappings_.clear();
     metrics_common_tags_.clear();
@@ -563,6 +580,13 @@ bool ServerConfig::Check() {
     // Zero derives the quota from hardware concurrency; -1 keeps the framework default.
     if (service_grpc_max_threads_ < -1 || service_grpc_max_threads_ == 1) {
         fprintf(stderr, "kvcm.service.grpc_max_threads must be -1 (framework default), 0 (auto), or at least 2\n");
+        return false;
+    }
+
+    if (service_grpc_max_receive_message_size_bytes_ == 0 || service_grpc_max_receive_message_size_bytes_ < -1) {
+        fprintf(stderr,
+                "kvcm.service.grpc_max_receive_message_size_bytes must be -1 (unlimited) or a positive 32-bit "
+                "integer\n");
         return false;
     }
 
