@@ -318,6 +318,20 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
                                int32_t min_replica_count,
                                const std::vector<std::string> &cache_key_metas,
                                std::optional<StorageReplicaRequirement> storage_replica_requirement) {
+    return StartWriteWithMeta(trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds,
+                              min_replica_count, cache_key_metas, storage_replica_requirement, {});
+}
+
+std::pair<ClientErrorCode, WriteLocation>
+MetaClient::StartWriteWithMeta(const std::string &trace_id,
+                               const std::vector<int64_t> &keys,
+                               const std::vector<int64_t> &tokens,
+                               const std::vector<std::string> &location_spec_group_names,
+                               int64_t write_timeout_seconds,
+                               int32_t min_replica_count,
+                               const std::vector<std::string> &cache_key_metas,
+                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                               const std::string &refresh_existing_key_meta) {
     if (!keys.empty() && !cache_key_metas.empty() && keys.size() != cache_key_metas.size()) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -331,19 +345,8 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
         return {ec, {}};
     }
     return stub->StartWriteCache(trace_id, instance_id, keys, tokens, location_spec_group_names,
-                                 write_timeout_seconds, min_replica_count, storage_replica_requirement, cache_key_metas);
-}
-
-ClientErrorCode MetaClient::UpdateCacheKeyMeta(const std::string &trace_id,
-                                               const std::vector<int64_t> &keys,
-                                               const std::string &cache_key_meta) {
-    if (cache_key_meta.size() > 256) {
-        return ER_INVALID_PARAMS;
-    }
-    Stub *stub = nullptr;
-    std::string instance_id;
-    const auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
-    return ec == ER_OK ? stub->UpdateCacheKeyMeta(trace_id, instance_id, keys, cache_key_meta) : ec;
+                                 write_timeout_seconds, min_replica_count, storage_replica_requirement, cache_key_metas,
+                                 refresh_existing_key_meta);
 }
 
 std::pair<ClientErrorCode, Locations>

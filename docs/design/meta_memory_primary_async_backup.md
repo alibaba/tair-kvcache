@@ -340,23 +340,23 @@ MetaIndexer 继续在构造 upsert map 的现有遍历中记录实际写入 `DEL
 
 maintenance 读前策略按是否有 hot 副本区分：cached 路径直接校验 hot，single-backend 委托原 Sync；不得用本批次的写路由决定是否等待。single async Redis 的删后 barrier 仍在释放 shard 锁前完成；executor 物理删除前的锁外 Sync 不受此调整影响。
 
-### 8.3 Reconcile 恢复原链路，不为容量配置错误增加补偿
+### 8.3 新增 location 失败后的回滚与 URI 释放
 
-此前 memory_primary 专属修改针对“Recover Redis 写成功、local 因容量不足失败，跨到 Running 才回滚”。本方案明确 Recover 保持原 persistent-first；该时序与原 cached 模式相同，local 容量不足属于配置错误，复用原错误和 Reconcile 语义，不为 memory-primary 再增加一套补偿。
+原 cached 模式和 `memory_primary` 的 Recover 阶段都先写持久层，再写 local。如果 Redis 写入成功而 local 写入失败，即使回滚时已切到 Running，本地缺失的 location 在 Redis 中仍可能引用该 URI。`memory_primary` 的 Running 阶段先写 local，local 新增失败的项不会提交 Redis 备份。普通新增成功后单独发生的备份失败不会触发业务回滚。
 
-因此恢复 Reconcile 原来的 BatchDeleteLocations 调用、成功删除项 Sync 与 EC_NOENT 分支，撤销以下新增逻辑：
+`ReconcileAddLocationRollback` 按本次新增结果和生成的 location ID 处理每一项。
 
-- `memory_primary` 捕获和将读取 EC_NOENT 改成 EC_OK 的专属 modifier；
-- 为本次失败新增的缺失 location 强行发送 HDEL；
-- 将上述 EC_NOENT 项纳入 Sync，以及对其释放 URI 额外要求 Sync 成功。
+- 生成 ID 前失败的项可直接释放 URI。批次中新增成功的项沿用 `DELETING` → 锁外 `Sync` → 物理删除流程。
+- 已生成 ID 但新增失败或结果未知的项调用 `BatchDeleteLocations`，开启 `force_delete_on_noent=true`。即使本地缺少整个 key 或目标 location，也向持久层发起针对该 ID 的幂等 `HDEL`，保留同 key 的其他 location。
+- 逐项删除结果为 `EC_OK` 或 `EC_NOENT` 的 key 一起在 shard lock 外执行 `Sync`，成功后才能释放对应 URI。其他逐项错误或 `Sync` 失败时保留对应 URI。删除结果形状异常时保留本批所有待确认项的 URI。
 
-不新增 `delete_missing` 参数、写入阶段/来源字段、按容量错误分类的补偿分支。不单独保留为该改造引入的私有删除实现，优先恢复原函数链路。
+`memory_primary` 的 Running 阶段通过普通异步备份队列发送 `HDEL`。`Sync` 只等待屏障前已入队的操作，见 §8.1。
 
-撤销补偿不等于撤销所有回滚：生成 ID 前就失败的项仍按原方式直接清理；失败/未知项仍由原 Reconcile 查询并处理，不能仅看到新增错误码就跳过它。实际删除到引用的项仍需 Sync 才释放 URI；批次整体失败时，已经成功的成员仍走原 DELETING → Sync → 物理删除流水线。单纯 Redis 备份失败不会让普通新增返回失败，因此不会触发该业务回滚。
+**Known Issue（全新 key 回滚后的空壳 hash）**
 
-该结论只针对 Reconcile 已筛选出的本次失败新增及其新生成 ID，不推广为“任意 local NOENT 都证明 Redis 无引用”。普通显式删除的幂等 EC_NOENT 备份语义仍保留。Recover 直接复用原 persistent-first 和回滚链路，Running 的 local-first 失败项不会形成 Redis 新引用，两阶段均无需专属补偿。
+首次建 key 时，持久层会同时写入 `prev_block_key` 和 location。如果随后 local 写入失败，强删只对 location field 执行 `HDEL`。本地整键缺失时删除返回 `EC_NOENT`，`MaybeReclaimEmptyKeys` 只将 `EC_OK` 的 key 纳入整键回收。Redis 可能留下仅含 `prev_block_key`、没有 location 的 hash。该空壳不占用数据面 URI。
 
-新模式删除准入 Sync 失败时不执行物理删除；回滚 Sync 失败时保留 URI。不能把失败当成回收成功或扣减实际用量。pending credit 继续按既有成功/确定失败/结果未知的终态规则处理：确定未开始物理删除的失败可以释放任务占位，但不代表释放了物理容量。Redis 故障时允许物理回收暂不可用，不能承诺无限持续写入。
+新模式删除准入 Sync 失败时不执行物理删除。不能把失败当成回收成功或扣减实际用量。pending credit 继续按既有成功/确定失败/结果未知的终态规则处理：确定未开始物理删除的失败可以释放任务占位，但不代表释放了物理容量。Redis 故障时允许物理回收暂不可用，不能承诺无限持续写入。
 
 ## 9. 辅助元数据、备份观测与恢复边界
 
@@ -410,7 +410,7 @@ Redis 重新连通不会自动补齐丢写。需要恢复精确备份或关闭�
 | EventReport maintenance | 两种 cached 模式在 Recover/Running 均只校验 hot 且无读前/删后 Sync；hot 新值拒绝旧候选、缺失不回源；整 key tombstone、hot sibling 分组和批次固定写路由生效；single async Redis 原 barrier 保留 |
 | 普通 GC 目标校验与补齐 | 两种模式下已有 hot K 均不覆盖；Recover 缺 K 经 tombstone 过滤后完整补齐并重读校验；Running 缺失跳过且不新增 Sync；恢复切换与 EventReport 异步删除交错时旧值不复活 |
 | 物理删除 Sync | CAS 在 shard lock 内完成；`DELETING` 普通准入失败时按配置强制入队或返回 Secondary 错误；验证只强制失败严格项、开关关闭和部分批次；真实 Sync 在 executor 锁外执行且失败时不调度物理删除；验证 barrier 顺序和超时行为，不把它声明为逐写入确认 |
-| 回滚 | Recover 复用原 persistent-first 和 Reconcile；Running 的 local 失败新增不产生 Put 备份；Reconcile 不为缺失新 ID 增加专属 HDEL/Sync 分支；实际删到引用仍需锁外 Sync |
+| 回滚 | 覆盖 Recover 持久层新增成功但 local 失败，以及 Running 的 local 新增失败时不提交 Put 备份。验证 `ReconcileAddLocationRollback` 以 `force_delete_on_noent=true` 穿透本地缺失发起 `HDEL`，持久层执行后仅删除目标 location，保留其他 location。`EC_OK` 和 `EC_NOENT` 均须锁外 `Sync` 成功才释放 URI，失败时保留 URI。首次建 key 的空壳 hash 边界见 §8.3。 |
 | 辅助元数据与恢复 | 启动读 Redis 计数；运行时 PutMetaData 不同步访问 Redis；容量限制、序列化、失败可见；测试普通更新/逻辑删除回退和计数偏差的已声明边界 |
 | 隔离与发布 | 不同 Instance 数据与恢复互不串用；校准只改目标前缀；停止旧 writer 后再接管；旧程序/工具不能在开启状态下接管或改写配置 |
 | 原模式回归 | 默认/false 时 persistent-first、条件 cache 写、Sync、辅助 metadata、pure local 快路径和原队列策略继续回归；恢复期 GC 按本次补充验证 |

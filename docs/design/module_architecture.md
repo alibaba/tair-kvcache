@@ -81,10 +81,8 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 | 数据面（数据搬运） | `TransferClient` → `internal/sdk` | `data_storage`（URI/common_define）、`common` | 不经过 KVCM，直接读写存储后端 |
 | KVMeta 对象侧路 | `KvMetaObjectClient` → `KvMetaClient` + `KvMetaTransferClient` | `protocol`、`internal/stub`、`internal/sdk`、`data_storage` | 元数据经独立 KVMetaService；数据直接读写存储后端 |
 
-`UpdateCacheKeyMeta` 沿 `MetaClient` / Python HTTP → `MetaServiceImpl` → `CacheManager` →
-`MetaIndexer` 更新已有副本的 opaque metadata。Indexer 在分片锁内读取完整 location map，
-复制替换当前 SERVING/WRITING 值；Copy 迁移也在目标准入的同一锁内继承源的当前标记，
-因此不会把 admission 时的旧快照写回。该接口不经过数据面，详细契约见 [MetaService API](../api/meta_service.md#update-cache-key-metadata)。
+`StartWriteCache` 携带逐块标签和可选的刷新目标。`CacheManager` 在筛选写入位置时收集标签匹配且已有副本需要更新的 key。
+`MetaIndexer` 在当前实例的分片锁内重新检查副本，只替换 `SERVING`、`WRITING` 副本的标签。已有副本充足时跳写，需要补副本时新副本同时获得对应标签。此前返回的读快照保留原值，迁移在创建目标副本时继承源的当前标签。[StartWriteCache 接口说明](../api/meta_service.md#start-write-cache)
 
 **客户端侧提供多种等价的元数据面入口**，最终都落到服务端同一套 `*ServiceImpl`（`grpc_service`/`http_service` 只是传输适配层）：
 

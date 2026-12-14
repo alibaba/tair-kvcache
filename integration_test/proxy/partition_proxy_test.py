@@ -549,17 +549,25 @@ def run(binary, fault_binary, root, stack):
         return base64.b64decode(reply["locations"][0]["cache_key_meta"])
 
     assert origin() == b"D"
-    update = dict(key, block_keys=[123], cache_key_meta="UA==")
-    missing_route = dict(update)
+    refresh = dict(key, block_keys=[123], write_timeout_seconds=30,
+                   cache_key_metas=["UA=="], refresh_existing_key_meta="UA==")
+    missing_route = dict(refresh)
     missing_route.pop("session_id")
-    assert code(http(proxies[1][1], "updateCacheKeyMeta", missing_route)) == "INVALID_ARGUMENT"
-    # A key absent from the other partition is a successful no-op, not a broadcast.
-    assert code(http(proxies[1][1], "updateCacheKeyMeta", dict(update, session_id=sessions[1]))) == "OK"
+    assert code(http(proxies[1][1], "startWriteCache", missing_route)) == "INVALID_ARGUMENT"
+    # The same key on the other partition needs a new replica. It must not refresh this one.
+    other = dict(key, session_id=sessions[1])
+    started = http(proxies[1][1], "startWriteCache", dict(refresh, **other))
+    assert code(started) == "OK" and started["locations"], started
+    aborted = stub.FinishWriteCache(meta.FinishWriteCacheRequest(
+        **other, write_session_id=started["write_session_id"], success_blocks={"bool_masks": {"values": [False]}}), timeout=5)
+    assert aborted.header.status.code == meta.OK, aborted
     assert origin() == b"D"
-    assert code(http(proxies[1][1], "updateCacheKeyMeta", update)) == "OK"
+    skipped = http(proxies[1][1], "startWriteCache", refresh)
+    assert code(skipped) == "OK" and not skipped.get("locations"), skipped
     assert origin() == b"P"
-    updated = stub.UpdateCacheKeyMeta(meta.UpdateCacheKeyMetaRequest(**key, block_keys=[123], cache_key_meta=b"D"), timeout=5)
-    assert updated.header.status.code == meta.OK, updated
+    updated = stub.StartWriteCache(meta.StartWriteCacheRequest(
+        **key, block_keys=[123], write_timeout_seconds=30, cache_key_metas=[b"D"], refresh_existing_key_meta=b"D"), timeout=5)
+    assert updated.header.status.code == meta.OK and not updated.locations, updated
     assert origin() == b"D"
     # Partition failure cannot redirect to an unrelated healthy KVCM.
     masters[2].terminate()

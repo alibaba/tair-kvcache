@@ -62,10 +62,6 @@ public:
                  proto::meta::CommonResponse &response,
                  Deadline deadline,
                  Done done);
-    void Forward(const proto::meta::UpdateCacheKeyMetaRequest &request,
-                 proto::meta::CommonResponse &response,
-                 Deadline deadline,
-                 Done done);
     void Forward(const proto::meta::RemoveCacheRequest &request,
                  proto::meta::CommonResponse &response,
                  Deadline deadline,
