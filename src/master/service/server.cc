@@ -429,7 +429,8 @@ bool Server::StartRpcServer() {
     if (!use_separate_admin_server && config_.IsEnableDebugService()) {
         builder.RegisterService(debug_service_.get());
     }
-    if (!meta_service_->PrepareCompletionQueue(builder, config_.GetServiceGrpcCqThreadNum())) {
+    const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
+    if (!meta_service_->PrepareCompletionQueue(builder, grpc_cq_thread_num)) {
         KVCM_LOG_ERROR("Failed to start Meta RPC completion queue");
         return false;
     }
@@ -441,12 +442,14 @@ bool Server::StartRpcServer() {
     rpc_server_.reset(server.release());
     meta_service_->StartAccepting();
     const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
-    KVCM_LOG_INFO(
-        "Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64,
-        server_address.c_str(),
-        thread_limit.c_str(),
-        config_.GetServiceGrpcMaxThreads(),
-        config_.GetServiceGrpcMemoryQuotaBytes());
+    KVCM_LOG_INFO("Server listening on %s success, grpc_max_threads=%s (configured=%d), "
+                  "grpc_cq_thread_num=%u (configured=%u), grpc_memory_quota_bytes=%" PRIu64,
+                  server_address.c_str(),
+                  thread_limit.c_str(),
+                  config_.GetServiceGrpcMaxThreads(),
+                  grpc_cq_thread_num,
+                  config_.GetServiceGrpcCqThreadNum(),
+                  config_.GetServiceGrpcMemoryQuotaBytes());
     if (use_separate_admin_server) {
         return StartSeparateAdminRpcServer();
     }

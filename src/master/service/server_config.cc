@@ -42,6 +42,13 @@ uint32_t ServerConfig::ResolveServiceIoThreadNum(unsigned int hardware_threads) 
     return std::max(1u, hardware_threads);
 }
 
+uint32_t ServerConfig::ResolveServiceGrpcCqThreadNum(unsigned int hardware_threads) const {
+    if (service_grpc_cq_thread_num_ > 0) {
+        return service_grpc_cq_thread_num_;
+    }
+    return std::clamp(hardware_threads / 4, 2u, 32u);
+}
+
 uint32_t ServerConfig::ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const {
     if (service_worker_thread_num_ > 0) {
         return service_worker_thread_num_;
@@ -149,8 +156,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.service.grpc_cq_thread_num",
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
-                ParseUint32Setting(value, config->service_grpc_cq_thread_num_) &&
-                config->service_grpc_cq_thread_num_ > 0;
+                ParseUint32Setting(value, config->service_grpc_cq_thread_num_);
      }},
     {"kvcm.service.worker_thread_num",
      [](const std::string &value, ServerConfig *config) {
@@ -497,7 +503,7 @@ void ServerConfig::UpdateDefaultConfig() {
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;
-    service_grpc_cq_thread_num_ = 2;
+    service_grpc_cq_thread_num_ = 0;
     service_worker_thread_num_ = 0;
     service_worker_queue_capacity_ = 2048;
     service_worker_shutdown_mode_ = "discard_pending";

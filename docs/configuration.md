@@ -144,11 +144,12 @@ kvcm.service.grpc_memory_quota_bytes=0
 # 环境变量形式：kvcm_service_http_report_event_body_budget_bytes。
 kvcm.service.http_report_event_body_budget_bytes=0
 
-# Meta gRPC 默认 2 个轮询线程；必须是正整数。所有轮询线程共享一个 CQ。
+# Meta gRPC CompletionQueue 轮询线程数，每个 poller 独占 1 个 ServerCompletionQueue。
+# 0 表示自动取 clamp(hardware_concurrency() / 4, 2, 32)；正数使用固定值。
 # 承担网络推进、protobuf 请求解析和完成事件处理；不执行业务，不计入 grpc_max_threads。
 # 独立 Admin Server 保留同步框架，不创建这些轮询线程。修改后需要重启。
 # 环境变量形式：kvcm_service_grpc_cq_thread_num。
-kvcm.service.grpc_cq_thread_num=2
+kvcm.service.grpc_cq_thread_num=0
 
 # Meta HTTP/gRPC 共享业务池。Admin、健康检查、Debug、Optimizer 保留原执行路径。
 # 正数为显式 worker 数。0 优先沿用正数 grpc_max_threads，否则使用 max(2, hardware_concurrency())。
