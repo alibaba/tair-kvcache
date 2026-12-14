@@ -464,8 +464,8 @@ private:
                            CacheLocationMap *out_location_map,
                            PropertyMap *out_property_map,
                            std::vector<LocationId> *out_location_ids,
-                           std::vector<int64_t> *revisit_intervals = nullptr,
-                           int64_t access_time_us = 0);
+                           std::vector<int64_t> &revisit_intervals,
+                           int64_t access_time_us);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids);

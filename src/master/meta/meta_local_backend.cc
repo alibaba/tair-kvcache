@@ -1137,7 +1137,7 @@ ErrorCode MetaLocalBackend::GetForOneKey(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          PropertyMap *out_property_map,
                                          std::vector<LocationId> *out_location_ids,
-                                         std::vector<int64_t> *revisit_intervals,
+                                         std::vector<int64_t> &revisit_intervals,
                                          int64_t access_time_us) {
     std::string_view key_sv = KeyToView(key);
     Cache::Handle *handle = cache_->Lookup(key_sv);
@@ -1148,19 +1148,10 @@ ErrorCode MetaLocalBackend::GetForOneKey(KeyType key,
     int64_t stored_time = item->GetLastAccessTime();
 
     // Record revisit interval before updating access time
-    if (revisit_intervals != nullptr) {
-        if (revisit_histogram_ && stored_time > 0 && stored_time <= access_time_us) {
-            revisit_intervals->push_back(access_time_us - stored_time);
-        }
-        item->TouchAccessTime(access_time_us);
-    } else {
-        if (revisit_histogram_ && stored_time > 0) {
-            int64_t now = TimestampUtil::GetCurrentTimeUs();
-            int64_t interval_us = now - stored_time;
-            revisit_histogram_->Observe(interval_us);
-        }
-        item->TouchAccessTime();
+    if (revisit_histogram_ && stored_time > 0 && stored_time <= access_time_us) {
+        revisit_intervals.push_back(access_time_us - stored_time);
     }
+    item->TouchAccessTime(access_time_us);
     {
         std::shared_lock lock(ItemMutex(key));
         if (out_location_map || out_location_ids) {
@@ -1234,7 +1225,7 @@ std::vector<ErrorCode> MetaLocalBackend::Get(RequestContext * /*request_context*
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         results[i] = GetForOneKey(
-            keys[i], nullptr, &out_locations[i], &out_properties[i], nullptr, &revisit_intervals, access_time_us);
+            keys[i], nullptr, &out_locations[i], &out_properties[i], nullptr, revisit_intervals, access_time_us);
     }
     if (revisit_histogram_) {
         revisit_histogram_->ObserveBatch(revisit_intervals);
@@ -1636,7 +1627,7 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationIds(RequestContext * /*reque
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         results[i] =
-            GetForOneKey(keys[i], nullptr, nullptr, nullptr, &out_location_ids[i], &revisit_intervals, access_time_us);
+            GetForOneKey(keys[i], nullptr, nullptr, nullptr, &out_location_ids[i], revisit_intervals, access_time_us);
     }
     if (revisit_histogram_) {
         revisit_histogram_->ObserveBatch(revisit_intervals);
@@ -1737,7 +1728,7 @@ std::vector<ErrorCode> MetaLocalBackend::GetProperties(RequestContext * /*reques
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         results[i] = GetForOneKey(
-            keys[i], &field_names, nullptr, &out_properties[i], nullptr, &revisit_intervals, access_time_us);
+            keys[i], &field_names, nullptr, &out_properties[i], nullptr, revisit_intervals, access_time_us);
     }
     if (revisit_histogram_) {
         revisit_histogram_->ObserveBatch(revisit_intervals);
