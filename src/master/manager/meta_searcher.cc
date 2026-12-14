@@ -404,6 +404,10 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     result->set_id(winner->id() + "_merged");
     result->set_status(CacheLocationStatus::CLS_SERVING);
     result->set_type(winner->type());
+    // 聚合视图沿用 winner 的身份，create_time 也必须一并沿用：下游按 (id, create_time)
+    // 复核源 location 是否还是当初那一个（副本补齐的提升前检查），漏掉它就会把复用 id
+    // 的新 location 误判为原始源。
+    result->set_create_time(winner->create_time());
     result->set_cache_key_meta(contributor_meta.value_or(""));
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));

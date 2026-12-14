@@ -15724,6 +15724,8 @@ TEST_F(CacheManagerTopUpTest, GetCacheLocationEnqueuesDrainingHitsWithoutBlockin
     for (const auto &task : queued) {
         EXPECT_EQ("test_instance", task.instance_id);
         EXPECT_FALSE(task.src_location_id.empty());
+        // 提升前按 (id, create_time) 复核源身份，读路径必须把源的 create_time 一并带上。
+        EXPECT_GT(task.src_create_time, 0);
         EXPECT_EQ("nfs_01", task.storage_name);
         EXPECT_EQ(1893456000000ULL, task.draining_deadline_ms);
         // 整个 location 的全部 spec 一起补齐。

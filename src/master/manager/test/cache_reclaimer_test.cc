@@ -7023,7 +7023,8 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveTopUpDestination) {
 
     const auto ins_info = InstanceInfoFactory();
     // block 42 上有一个在途补齐目标，已回填精确 location_id。
-    top_up_worker->active_destinations_[ins_info->instance_id()][42] = "top_up_writing";
+    top_up_worker->active_destinations_[ins_info->instance_id()][42] =
+        ReplicaTopUpWorker::DestinationReservation{0, {"top_up_writing"}};
 
     auto make_writing_map = [](const std::string &loc_id) {
         CacheLocationMap m;

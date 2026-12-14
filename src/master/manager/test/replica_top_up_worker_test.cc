@@ -70,8 +70,10 @@ public:
         for (const auto &key : keys) {
             const int call_index = ++create_calls;
             created_keys.push_back(key);
-            // fail_create_after_calls 用来复现 CreateBatch 的「前若干项成功、之后失败」。
-            if (fail_create || (fail_create_after_calls >= 0 && call_index > fail_create_after_calls)) {
+            // fail_create_after_calls 用来复现 CreateBatch 的「前若干项成功、之后失败」，
+            // fail_create_on_calls 用来复现「失败点之后仍有成功分配」。
+            if (fail_create || fail_create_on_calls.count(call_index) > 0 ||
+                (fail_create_after_calls >= 0 && call_index > fail_create_after_calls)) {
                 results.emplace_back(EC_ERROR, DataStorageUri{});
                 continue;
             }
@@ -83,6 +85,26 @@ public:
             uri.SetHostName(kStorage);
             allocated.push_back(uri);
             results.emplace_back(EC_OK, uri);
+        }
+        if (cb) {
+            cb();
+        }
+        return results;
+    }
+
+    // 基类默认实现在首个失败处 break，之后的请求返回空结果，复现不出「失败点之后仍有成功
+    // 分配」这一形状。真实 backend 把分配派发到线程池，各请求互不阻塞，因此这里逐项执行、
+    // 保留全部返回，与接口契约「Keep returned allocations, including malformed responses,
+    // for caller rollback」一致。
+    DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
+                                             const std::string &trace_id,
+                                             std::function<void()> cb) override {
+        DataStorageBatchCreateResult results(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (requests[i].keys.empty()) {
+                continue;
+            }
+            results[i] = Create(requests[i].keys, requests[i].size_per_key, trace_id, nullptr);
         }
         if (cb) {
             cb();
@@ -138,6 +160,7 @@ public:
     std::unordered_map<std::uint16_t, uint64_t> draining_deadline_ms{{kDrainingNodeId, kDrainingDeadlineMs}};
     bool fail_create = false;
     int fail_create_after_calls = -1;
+    std::unordered_set<int> fail_create_on_calls;
     bool copy_results_override = false;
     std::vector<ErrorCode> copy_results;
     std::function<void()> on_copy;
@@ -350,6 +373,75 @@ public:
         return maps.front();
     }
 
+    // 生产上补齐任务的源一定在元数据里（读路径正是命中它才入队），而提升前会复核源仍是
+    // CLS_SERVING 且 create_time 未变。BatchAddLocation 只会生成随机 id、写入 CLS_WRITING
+    // 并把 create_time 设成当前时刻，因此先建再 CAS 到 SERVING，最后回读真实的 id 与
+    // create_time 填回任务：用例走的判定口径与生产完全一致。
+    void PublishServingSource(ReplicaTopUpWorker::TopUpTask &task) {
+        auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        ASSERT_NE(nullptr, indexer);
+        MetaSearcher searcher(indexer);
+        RequestContext request_context("publish_source");
+        auto src_location = std::make_shared<CacheLocation>();
+        src_location->set_type(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+        src_location->set_status(CLS_WRITING);
+        std::vector<LocationSpec> specs;
+        specs.reserve(task.specs.size());
+        for (const auto &spec : task.specs) {
+            specs.emplace_back(spec.name, spec.src_uri.ToUriString());
+        }
+        src_location->set_spec_size(specs.size());
+        src_location->set_location_specs(std::move(specs));
+        std::vector<MetaSearcher::AddLocationResult> add_results;
+        searcher.BatchAddLocation(&request_context, {task.block_key}, {src_location}, add_results);
+        ASSERT_EQ(1u, add_results.size());
+        ASSERT_EQ(EC_OK, add_results.front().ec);
+        ASSERT_FALSE(add_results.front().location_id.empty());
+        const std::string src_id = add_results.front().location_id;
+        std::vector<std::vector<ErrorCode>> cas_results;
+        searcher.BatchCASLocationStatus(
+            &request_context,
+            {task.block_key},
+            {{MetaSearcher::LocationCASTask{src_id, CLS_WRITING, CLS_SERVING}}},
+            cas_results);
+        ASSERT_EQ(1u, cas_results.size());
+        ASSERT_EQ(1u, cas_results.front().size());
+        ASSERT_EQ(EC_OK, cas_results.front().front());
+        const auto published = GetLocations(task.block_key);
+        const auto iter = published.find(src_id);
+        ASSERT_NE(published.end(), iter);
+        ASSERT_NE(nullptr, iter->second);
+        ASSERT_EQ(CLS_SERVING, iter->second->status());
+        task.src_location_id = src_id;
+        task.src_create_time = iter->second->create_time();
+        task.dedup_key = std::string(kInstance) + "/" + std::to_string(task.block_key) + "/" + src_id;
+    }
+
+    // 源与目标共存于同一 block，断言目标时须把源排除掉。
+    CacheLocationMap DestinationsOf(int64_t block_key, const ReplicaTopUpWorker::TopUpTask &task) {
+        auto locations = GetLocations(block_key);
+        locations.erase(task.src_location_id);
+        return locations;
+    }
+
+    // 复现删除流水线的第一步：RemoveCache / TrimCache 只选中它当时看到的 location 并置为
+    // CLS_DELETING，物理删除是另一步。补齐可能在这两步之间跑到提升。
+    void MarkSourceDeleting(const ReplicaTopUpWorker::TopUpTask &task) {
+        auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        ASSERT_NE(nullptr, indexer);
+        MetaSearcher searcher(indexer);
+        RequestContext request_context("prepare_delete");
+        std::vector<std::vector<ErrorCode>> cas_results;
+        searcher.BatchCASLocationStatus(
+            &request_context,
+            {task.block_key},
+            {{MetaSearcher::LocationCASTask{task.src_location_id, CLS_SERVING, CLS_DELETING}}},
+            cas_results);
+        ASSERT_EQ(1u, cas_results.size());
+        ASSERT_EQ(1u, cas_results.front().size());
+        ASSERT_EQ(EC_OK, cas_results.front().front());
+    }
+
     std::vector<std::string> TerminalKeys() {
         std::lock_guard<std::mutex> lock(terminal_mutex_);
         return terminal_keys_;
@@ -380,14 +472,15 @@ public:
 // checksum 逐 spec 继承（数据逐字节相同，而 CacheLocation 上没有 checksum）。
 TEST_F(ReplicaTopUpWorkerTest, SuccessPathInheritsPerSpecChecksums) {
     auto worker = MakeWorker();
-    const auto task = MakeTask(11, {"TP0", "PP1"});
+    auto task = MakeTask(11, {"TP0", "PP1"});
+    PublishServingSource(task);
     worker->ProcessBatch({task});
 
     ASSERT_EQ(2, backend_->create_calls.load());
     ASSERT_EQ(1, backend_->copy_calls.load());
     EXPECT_EQ(0, backend_->delete_calls.load());
 
-    const auto locations = GetLocations(11);
+    const auto locations = DestinationsOf(11, task);
     ASSERT_EQ(1u, locations.size());
     const auto &[location_id, location] = *locations.begin();
     ASSERT_NE(nullptr, location);
@@ -414,7 +507,13 @@ TEST_F(ReplicaTopUpWorkerTest, SuccessPathInheritsPerSpecChecksums) {
 // node_id 恒不在 draining 集合内，KVCM 侧无需二次校验。
 TEST_F(ReplicaTopUpWorkerTest, DestinationNeverLandsOnDrainingNode) {
     auto worker = MakeWorker();
-    worker->ProcessBatch({MakeTask(21, {"TP0"}), MakeTask(22, {"TP0"}), MakeTask(23, {"TP0", "PP1"})});
+    auto task_21 = MakeTask(21, {"TP0"});
+    auto task_22 = MakeTask(22, {"TP0"});
+    auto task_23 = MakeTask(23, {"TP0", "PP1"});
+    PublishServingSource(task_21);
+    PublishServingSource(task_22);
+    PublishServingSource(task_23);
+    worker->ProcessBatch({task_21, task_22, task_23});
 
     ASSERT_FALSE(backend_->allocated.empty());
     for (const auto &uri : backend_->allocated) {
@@ -465,16 +564,18 @@ TEST_F(ReplicaTopUpWorkerTest, PartialCopyFailureRollsBackWholeLocation) {
 // CAS 由 WRITING 推进至 SERVING 失败时不重试，直接转 DELETING 回收。
 TEST_F(ReplicaTopUpWorkerTest, CasFailureDoesNotRetry) {
     auto worker = MakeWorker();
+    auto task = MakeTask(41, {"TP0"});
+    // 源必须在装 CAS 存根之前发布：存根会让第一次 CAS 失败，而发布源本身就要用一次 CAS。
+    PublishServingSource(task);
     cas_stub::Reset();
     Stub stub;
     stub.set(ADDR(MetaSearcher, BatchCASLocationStatus), cas_stub::Stub);
-    const auto task = MakeTask(41, {"TP0"});
     worker->ProcessBatch({task});
 
     // 第一次 CAS（SERVING）失败，第二次 CAS（DELETING）成功并释放 URI。
     EXPECT_EQ(2, cas_stub::call_count.load());
     EXPECT_EQ(1, backend_->delete_calls.load());
-    EXPECT_TRUE(GetLocations(41).empty());
+    EXPECT_TRUE(DestinationsOf(41, task).empty());
     EXPECT_EQ(0u, worker->CompletedTotal());
     EXPECT_EQ((std::vector<std::string>{task.dedup_key}), TerminalKeys());
 }
@@ -505,6 +606,25 @@ TEST_F(ReplicaTopUpWorkerTest, MultiSpecCreateFailureReleasesPartialAllocations)
     ASSERT_EQ(1u, backend_->deleted.size());
     EXPECT_EQ(backend_->allocated.front().ToUriString(), backend_->deleted.front().ToUriString());
     EXPECT_TRUE(GetLocations(52).empty());
+    EXPECT_EQ(0, backend_->copy_calls.load());
+    EXPECT_EQ((std::vector<std::string>{task.dedup_key}), TerminalKeys());
+}
+
+// CreateBatch 部分失败时必须扫完整个响应再回滚：失败点之后的成功分配同样没有元数据引用，
+// 按元数据扫描的 GC 永远发现不了它们，漏掉即永久泄漏，而且每次重试都再泄漏一份。
+TEST_F(ReplicaTopUpWorkerTest, PartialCreateBatchFailureReleasesLaterSuccesses) {
+    auto worker = MakeWorker();
+    // 三个 spec：第 1、3 项分配成功，第 2 项失败。
+    backend_->fail_create_on_calls = {2};
+    const auto task = MakeTask(53, {"TP0", "PP1", "PP2"});
+    worker->ProcessBatch({task});
+
+    ASSERT_EQ(2u, backend_->allocated.size()) << "precondition: the allocations after the failure must succeed";
+    EXPECT_EQ(2u, backend_->deleted.size()) << "both successes must be released, not only the one before the failure";
+    for (const auto &uri : backend_->allocated) {
+        EXPECT_TRUE(ContainsUri(backend_->deleted, uri)) << uri.ToUriString();
+    }
+    EXPECT_TRUE(GetLocations(53).empty());
     EXPECT_EQ(0, backend_->copy_calls.load());
     EXPECT_EQ((std::vector<std::string>{task.dedup_key}), TerminalKeys());
 }
@@ -576,14 +696,15 @@ TEST_F(ReplicaTopUpWorkerTest, WindowExpiryDropsBeforeAllocating) {
     // 剩余 10ms < min_remaining_ms(1000ms)
     const auto expired = MakeTask(81, {"TP0"}, 4096, now_ms + 10);
     // deadline 为 0 时退回 fallback_grace_ms，窗口仍然可用。
-    const auto fallback = MakeTask(82, {"TP0"}, 4096, 0);
+    auto fallback = MakeTask(82, {"TP0"}, 4096, 0);
+    PublishServingSource(fallback);
     worker->ProcessBatch({expired, fallback});
 
     EXPECT_EQ(1u, worker->WindowExpiredTotal());
     // 只有 fallback 任务分配了 dst。
     EXPECT_EQ(1, backend_->create_calls.load());
     EXPECT_TRUE(GetLocations(81).empty());
-    const auto fallback_locations = GetLocations(82);
+    const auto fallback_locations = DestinationsOf(82, fallback);
     ASSERT_EQ(1u, fallback_locations.size());
     EXPECT_EQ(CLS_SERVING, fallback_locations.begin()->second->status());
     const auto keys = TerminalKeys();
@@ -666,10 +787,12 @@ TEST_F(ReplicaTopUpWorkerTest, LifecycleIsIdempotentAndGatedByConfig) {
     auto worker = MakeWorker();
     worker->Start();
     worker->Start(); // 幂等
-    EXPECT_TRUE(worker->Submit(MakeTask(122, {"TP0"})));
+    auto task = MakeTask(122, {"TP0"});
+    PublishServingSource(task);
+    EXPECT_TRUE(worker->Submit(task));
     // 端到端：worker 线程消费队列并把副本推到 SERVING。
-    ASSERT_TRUE(WaitFor([this]() {
-        const auto locations = GetLocations(122);
+    ASSERT_TRUE(WaitFor([this, &task]() {
+        const auto locations = DestinationsOf(122, task);
         return !locations.empty() && locations.begin()->second->status() == CLS_SERVING;
     }));
     worker->Stop();
@@ -695,6 +818,7 @@ TEST_F(ReplicaTopUpWorkerTest, TerminalCallbackReportsOutcomeAndReleasesOnlyOnFa
     // 成功路径：回报 succeeded=true，标记被保留，重复读不会再入队。
     marked.insert("k_ok");
     auto ok = MakeTask(131, {"TP0"});
+    PublishServingSource(ok);
     ok.dedup_key = "k_ok";
     worker->ProcessBatch({ok});
     EXPECT_EQ(1u, marked.count("k_ok"));
@@ -739,9 +863,60 @@ TEST_F(ReplicaTopUpWorkerTest, HasActiveTopUpDestinationScopesByInstanceBlockAnd
     EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 202, "loc_bound"));
     EXPECT_FALSE(worker->HasActiveTopUpDestination("other_instance", 201, "loc_bound"));
     EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 201, ""));
-    // 注销后不再保护。
-    worker->UnregisterDestination(kInstance, 201);
+    // 注销后不再保护，表项一并回收。
+    worker->UnregisterDestination(kInstance, ReplicaTopUpWorker::ReservedDestination{201, true, "loc_bound"});
     EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 201, "loc_bound"));
+    EXPECT_TRUE(worker->active_destinations_.empty());
+}
+
+// 同一 (instance, block) 上的两份在途预留互不干扰：读路径去重键含源 location id，加权选路
+// 可能为同一 block 选出不同的源，max_concurrency > 1 时两个补齐任务并发执行、各建自己的目标。
+// 若登记表每 block 只存一个 id，后绑定者会覆盖先绑定者，而任一方的注销又会整块删除表项，
+// 另一个仍在拷贝的目标随即被 reclaimer / GC 判为孤儿并物理删除。
+TEST_F(ReplicaTopUpWorkerTest, ConcurrentDestinationsForOneBlockAreBothProtected) {
+    auto worker = MakeWorker();
+    worker->RegisterPreparingDestination(kInstance, 301);
+    worker->RegisterPreparingDestination(kInstance, 301);
+    // 两份都还没回填 id：该 block 下任意 CLS_WRITING 都受保护。
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_a"));
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_b"));
+
+    worker->BindDestinationLocation(kInstance, 301, "dst_a");
+    worker->BindDestinationLocation(kInstance, 301, "dst_b");
+    // 两个目标同时受保护：绑定是追加，不是覆盖。
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_a"));
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_b"));
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_other"));
+
+    // 释放其中一份，另一份继续受保护。
+    worker->UnregisterDestination(kInstance, ReplicaTopUpWorker::ReservedDestination{301, true, "dst_a"});
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_a"));
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_b"))
+        << "releasing one reservation must not unprotect the other in-flight destination";
+    EXPECT_FALSE(worker->active_destinations_.empty());
+
+    // 两份都释放后表项归零回收，登记表不随 block 数量增长。
+    worker->UnregisterDestination(kInstance, ReplicaTopUpWorker::ReservedDestination{301, true, "dst_b"});
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 301, "dst_b"));
+    EXPECT_TRUE(worker->active_destinations_.empty());
+}
+
+// 一份预留始终没回填 id（BatchAddLocation 对该项失败）时，注销要退回的是 preparing 计数，
+// 不能顺手删掉同 block 上已经绑定的那份。
+TEST_F(ReplicaTopUpWorkerTest, UnboundReservationReleaseDoesNotTouchBoundSibling) {
+    auto worker = MakeWorker();
+    worker->RegisterPreparingDestination(kInstance, 311);
+    worker->RegisterPreparingDestination(kInstance, 311);
+    worker->BindDestinationLocation(kInstance, 311, "dst_bound");
+
+    // 未绑定的一份按 preparing 释放。
+    worker->UnregisterDestination(kInstance, ReplicaTopUpWorker::ReservedDestination{311, false, ""});
+    EXPECT_TRUE(worker->HasActiveTopUpDestination(kInstance, 311, "dst_bound"));
+    // 仍未绑定的份数已归零，保护范围收敛回精确 id。
+    EXPECT_FALSE(worker->HasActiveTopUpDestination(kInstance, 311, "any_id"));
+
+    worker->UnregisterDestination(kInstance, ReplicaTopUpWorker::ReservedDestination{311, true, "dst_bound"});
+    EXPECT_TRUE(worker->active_destinations_.empty());
 }
 
 // copy 进行期间目标已登记并绑定到精确 location id（reclaimer / GC 此刻 consult 会命中），
@@ -755,12 +930,16 @@ TEST_F(ReplicaTopUpWorkerTest, ReservationActiveDuringCopyAndReleasedAfter) {
             return;
         }
         const auto block_it = ins_it->second.find(241);
-        if (block_it != ins_it->second.end() && !block_it->second.empty() &&
-            worker->HasActiveTopUpDestination(kInstance, 241, block_it->second)) {
+        if (block_it == ins_it->second.end() || block_it->second.bound.empty()) {
+            return;
+        }
+        if (worker->HasActiveTopUpDestination(kInstance, 241, *block_it->second.bound.begin())) {
             saw_active_reservation = true;
         }
     };
-    worker->ProcessBatch({MakeTask(241, {"TP0"})});
+    auto task = MakeTask(241, {"TP0"});
+    PublishServingSource(task);
+    worker->ProcessBatch({task});
     EXPECT_TRUE(saw_active_reservation) << "destination must be registered while the copy is in flight";
     EXPECT_TRUE(worker->active_destinations_.empty()) << "registry must be cleared after the group completes";
 }
@@ -778,10 +957,13 @@ TEST_F(ReplicaTopUpWorkerTest, ReservationReleasedAfterCopyFailure) {
 // CAS 提升失败路径（转 DELETING 回收）也在组结束后注销登记。
 TEST_F(ReplicaTopUpWorkerTest, ReservationReleasedAfterCasFailure) {
     auto worker = MakeWorker();
+    auto task = MakeTask(243, {"TP0"});
+    // 源必须在装 CAS 存根之前发布：存根会让第一次 CAS 失败，而发布源本身就要用一次 CAS。
+    PublishServingSource(task);
     cas_stub::Reset();
     Stub stub;
     stub.set(ADDR(MetaSearcher, BatchCASLocationStatus), cas_stub::Stub);
-    worker->ProcessBatch({MakeTask(243, {"TP0"})});
+    worker->ProcessBatch({task});
     EXPECT_TRUE(worker->active_destinations_.empty());
 }
 
@@ -827,11 +1009,80 @@ TEST_F(ReplicaTopUpWorkerTest, PromotionSucceedsAfterConcurrentMetadataOnlyUpdat
         const auto result = indexer->UpdateCacheKeyMeta(&rc, {261}, "mutated_cache_key_meta");
         metadata_mutated = result.ec == EC_OK;
     };
-    worker->ProcessBatch({MakeTask(261, {"TP0"})});
+    auto task = MakeTask(261, {"TP0"});
+    PublishServingSource(task);
+    worker->ProcessBatch({task});
 
     EXPECT_TRUE(metadata_mutated) << "precondition: the metadata-only update must land during the copy";
-    const auto locations = GetLocations(261);
+    const auto locations = DestinationsOf(261, task);
     ASSERT_EQ(1u, locations.size());
     EXPECT_EQ(CLS_SERVING, locations.begin()->second->status())
         << "status-only CAS must promote despite the concurrent metadata-only update";
+}
+
+// 提升前必须复核源：读路径命中 draining 副本之后、目标发布之前，RemoveCache / TrimCache
+// 可能已经准入删除。删除只选中它当时看到的 location 并置为 CLS_DELETING，物理删除另起一步，
+// 因此字节照样能拷成功；不复核就会发布一份删除请求从未选中的 SERVING 副本，把用户已经删掉的
+// 缓存条目复活。与 MigrationManager 的 source_lost 同一口径。
+TEST_F(ReplicaTopUpWorkerTest, SourceNoLongerServingDiscardsDestination) {
+    auto worker = MakeWorker();
+    auto task = MakeTask(271, {"TP0"});
+    PublishServingSource(task);
+    MarkSourceDeleting(task);
+
+    worker->ProcessBatch({task});
+
+    // 字节确实搬成功了：这正是「不复核就会复活已删条目」的前提。
+    EXPECT_EQ(1, backend_->copy_calls.load());
+    EXPECT_EQ(0u, worker->CompletedTotal());
+    // 目标按 copy 失败的同一口径丢弃：URI 释放，不留 CLS_WRITING / CLS_DELETING 残骸。
+    ASSERT_EQ(1u, backend_->allocated.size());
+    ASSERT_EQ(1u, backend_->deleted.size());
+    EXPECT_TRUE(ContainsUri(backend_->deleted, backend_->allocated.front()));
+    EXPECT_TRUE(DestinationsOf(271, task).empty()) << "the destination must not be promoted";
+    // 源仍停在 CLS_DELETING：补齐既不提升目标，也不去动删除流水线选中的源。
+    const auto locations = GetLocations(271);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(CLS_DELETING, locations.begin()->second->status());
+    // 失败必须回报，去重标记才能释放。
+    EXPECT_EQ((std::vector<std::string>{task.dedup_key}), TerminalKeys());
+}
+
+// 源 id 被复用时 create_time 必然不同：只比 id + 状态会把新 location 误判为原始源并提升目标。
+TEST_F(ReplicaTopUpWorkerTest, SourceCreateTimeMismatchDiscardsDestination) {
+    auto worker = MakeWorker();
+    auto task = MakeTask(272, {"TP0"});
+    PublishServingSource(task);
+    ASSERT_NE(0, task.src_create_time);
+    // id 与状态都对得上，只有 create_time 不同 —— 即「原源已删、同一 id 被新 location 复用」。
+    task.src_create_time += 1;
+
+    worker->ProcessBatch({task});
+
+    EXPECT_EQ(1, backend_->copy_calls.load());
+    EXPECT_EQ(0u, worker->CompletedTotal());
+    EXPECT_TRUE(DestinationsOf(272, task).empty()) << "a reused source id must not promote the destination";
+    ASSERT_EQ(1u, backend_->allocated.size());
+    EXPECT_EQ(1u, backend_->deleted.size());
+    EXPECT_EQ((std::vector<std::string>{task.dedup_key}), TerminalKeys());
+}
+
+// 源仍是 CLS_SERVING 且 create_time 未变时照常提升：复核不能把正常补齐也挡掉。
+// 读路径命中多副本时交给 worker 的是聚合视图，id 形如 "<源 id>_merged"，元数据里没有这个
+// 实体，复核必须先还原出真实源 id，否则补齐永远不会提升。
+TEST_F(ReplicaTopUpWorkerTest, ServingSourceWithMergedIdStillPromotes) {
+    auto worker = MakeWorker();
+    auto task = MakeTask(273, {"TP0"});
+    PublishServingSource(task);
+    const std::string real_src_id = task.src_location_id;
+    task.src_location_id = real_src_id + "_merged";
+
+    worker->ProcessBatch({task});
+
+    EXPECT_EQ(1u, worker->CompletedTotal());
+    EXPECT_EQ(0, backend_->delete_calls.load());
+    auto locations = GetLocations(273);
+    locations.erase(real_src_id);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(CLS_SERVING, locations.begin()->second->status());
 }

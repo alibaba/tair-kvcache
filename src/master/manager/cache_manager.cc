@@ -1517,6 +1517,9 @@ void CacheManager::MarkDrainingHits(const std::string &instance_id,
         task.instance_id = instance_id;
         task.block_key = block_key;
         task.src_location_id = loc->id();
+        // create_time 与 id 一起交给 worker：提升前复核源身份时要靠它识别「原 location 已删、
+        // 随机 id 被新 location 复用」。聚合视图继承 winner 的 create_time，取不到时为 0。
+        task.src_create_time = loc->create_time();
         task.storage_name = storage_unique_name;
         task.dedup_key = dedup_key;
         // Submit 按值接收任务，失败分支需要一份未被 move 的键。

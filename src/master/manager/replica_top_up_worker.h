@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "src/master/common/error_code.h"
@@ -30,7 +31,9 @@ class RequestContext;
  * 读路径命中 draining 节点上的 SERVING location 时，CacheManager 只做「去重 + 入队」，
  * 真正的补齐由本 worker 在后台完成：
  *   分配 dst GA -> BatchAddLocation(CLS_WRITING) -> Copy 搬字节 ->
- *   CAS(CLS_WRITING -> CLS_SERVING)；任一步失败则 CAS 至 CLS_DELETING 并释放 dst GA。
+ *   复核源仍在 -> CAS(CLS_WRITING -> CLS_SERVING)；任一步失败则 CAS 至 CLS_DELETING 并释放
+ *   dst GA。提升前的复核不可省：删除请求只选中它当时看到的 location，补齐随后发布的新
+ *   副本不在其中，不复核就会把用户已经删掉的条目复活。
  *
  * 与 MigrationManager 的区别：MigrationManager 服务于跨层（热->冷）迁移，其准入按
  * storage hostname 匹配源与目标，同一 PACE storage 内的补齐会被 serving_covered
@@ -65,6 +68,10 @@ public:
         std::string instance_id;
         int64_t block_key = 0;
         std::string src_location_id;
+        // 源的 create_time，与 src_location_id 一起构成提升前复核源身份的判据：
+        // 只比 id 无法识别「原 location 已删除、随机 id 被新 location 复用」。0 表示提交方
+        // 没有携带（例如直接投递的任务），此时只按 id + 状态复核。
+        int64_t src_create_time = 0;
         // 执行 Create/Copy/Delete 的 backend unique name，同时也是 dst 落点。
         std::string storage_name;
         struct Spec {
@@ -126,7 +133,8 @@ public:
 
 private:
     // 失败阶段，用于 topup.tasks_completed_total{stage=...} 的标签选择。
-    enum class FailureStage { kNone, kCreate, kAddLocation, kCopy, kCas };
+    // kSourceLost 与 kCopy 分开记：前者是源在补齐途中被删除，字节其实搬成功了。
+    enum class FailureStage { kNone, kCreate, kAddLocation, kCopy, kCas, kSourceLost };
 
     // 一次出队的任务集合。同批任务必须同 instance、同 storage，且 block_key 互不相同，
     // 才能共享一次 BatchAddLocation / Copy / CAS。
@@ -177,14 +185,39 @@ private:
                                        const std::string &trace_id,
                                        const std::string &storage_name,
                                        const std::vector<DataStorageUri> &uris);
+    // 提升前复核源仍是读路径命中的那一个，返回与 promotable 同序的判定结果。
+    // 与 MigrationManager::IsSourceLocationServing 同构，但按批查询：同组内 block_key
+    // 互不相同，一次 BatchGetLocation 就能覆盖全部待提升项。
+    std::vector<bool> RevalidateSources(RequestContext *request_context,
+                                        MetaSearcher &meta_searcher,
+                                        const std::vector<PreparedTask> &prepared,
+                                        const std::vector<size_t> &promotable) const;
     void FinishTask(const TopUpTask &task, bool success, FailureStage stage);
     void UpdateQueueDepthLocked();
 
     // ---- 在途补齐目标登记（保护 CLS_WRITING 目标不被 reclaimer / GC 误判为孤儿）----
     // 各自加锁，调用方不得持有 destinations_mutex_。
+    //
+    // 一个 block 上可以同时有多份在途预留：读路径的去重键含源 location id，加权选路
+    // 可能为同一 block 选出不同的源，max_concurrency > 1 时两个补齐任务并发执行，各自
+    // 分配自己的目标。所以登记必须按「份」记账，注销只释放调用方自己登记的那一份 ——
+    // 整块注销会让另一个仍在拷贝的目标失去保护，被 reclaimer / GC 当作孤儿物理删除。
+    struct DestinationReservation {
+        // 已登记但 BatchAddLocation 尚未回填 id 的份数。
+        size_t preparing = 0;
+        // 已回填 id 的目标集合。
+        std::unordered_set<std::string> bound;
+    };
+    // 一份预留的归属记录，由登记方（ProcessGroup 的 scope guard）持有。
+    struct ReservedDestination {
+        int64_t block_key = 0;
+        // 是否已回填 id：决定注销时是删 bound 里的 id，还是退回一份 preparing。
+        bool bound = false;
+        std::string location_id;
+    };
     void RegisterPreparingDestination(const std::string &instance_id, int64_t block_key);
     void BindDestinationLocation(const std::string &instance_id, int64_t block_key, const std::string &location_id);
-    void UnregisterDestination(const std::string &instance_id, int64_t block_key);
+    void UnregisterDestination(const std::string &instance_id, const ReservedDestination &reserved);
 
     Config config_;
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
@@ -210,11 +243,12 @@ private:
     std::atomic<uint64_t> stat_dropped_total_{0};
     std::atomic<uint64_t> stat_bytes_total_{0};
 
-    // 在途补齐目标登记表。键为 (instance_id, block_key)，值为目标 location_id；值为空表示
-    // 已登记但 BatchAddLocation 尚未回填 id（preparing），此时保护该 block 下所有 CLS_WRITING。
+    // 在途补齐目标登记表。键为 (instance_id, block_key)，值为该 block 上全部在途预留：
+    // preparing 计数是已登记但 BatchAddLocation 尚未回填 id 的份数（此时保护该 block 下
+    // 所有 CLS_WRITING），bound 是已回填的精确 id 集合。
     // 与 MigrationManager::active_tasks_by_instance_ 同构，供 reclaimer / GC 的孤儿判定查询。
     mutable std::mutex destinations_mutex_;
-    std::unordered_map<std::string, std::unordered_map<int64_t, std::string>> active_destinations_;
+    std::unordered_map<std::string, std::unordered_map<int64_t, DestinationReservation>> active_destinations_;
 
     Counter m_marked_total_;
     Counter m_mark_dropped_total_;
@@ -224,6 +258,7 @@ private:
     Counter m_failed_addloc_;
     Counter m_failed_copy_;
     Counter m_failed_cas_;
+    Counter m_failed_source_lost_;
     Counter m_bytes_total_;
     Counter m_window_expired_total_;
     Gauge m_duration_ms_;

@@ -55,6 +55,21 @@ private:
     std::function<void()> fn_;
 };
 
+// 读路径命中多副本时拿到的是聚合视图，其 id 形如 "<winner id>_merged"，元数据里没有
+// 这个实体。location id 由 [a-z0-9] 随机串生成、不含下划线，因此后缀可以无歧义地剥离，
+// 还原出真正的源 location id。
+const std::string kMergedLocationSuffix = "_merged";
+
+std::string ResolveSourceLocationId(const std::string &src_location_id) {
+    if (src_location_id.size() > kMergedLocationSuffix.size() &&
+        src_location_id.compare(src_location_id.size() - kMergedLocationSuffix.size(),
+                                kMergedLocationSuffix.size(),
+                                kMergedLocationSuffix) == 0) {
+        return src_location_id.substr(0, src_location_id.size() - kMergedLocationSuffix.size());
+    }
+    return src_location_id;
+}
+
 } // namespace
 
 ReplicaTopUpWorker::ReplicaTopUpWorker(Config config,
@@ -84,6 +99,8 @@ ReplicaTopUpWorker::ReplicaTopUpWorker(Config config,
             metrics_registry_->GetCounter("topup.tasks_completed_total", {{"status", "failed"}, {"stage", "copy"}});
         m_failed_cas_ =
             metrics_registry_->GetCounter("topup.tasks_completed_total", {{"status", "failed"}, {"stage", "cas"}});
+        m_failed_source_lost_ = metrics_registry_->GetCounter(
+            "topup.tasks_completed_total", {{"status", "failed"}, {"stage", "source_lost"}});
         m_bytes_total_ = metrics_registry_->GetCounter("topup.bytes_total");
         m_window_expired_total_ = metrics_registry_->GetCounter("topup.window_expired_total");
         m_duration_ms_ = metrics_registry_->GetGauge("topup.duration_ms");
@@ -241,18 +258,19 @@ bool ReplicaTopUpWorker::HasActiveTopUpDestination(const std::string &instance_i
     if (dest_iter == instance_iter->second.end()) {
         return false;
     }
-    // id 尚未回填（BatchAddLocation 进行中）：临时保护该 block 下所有 CLS_WRITING，
-    // 与 MigrationManager 的 preparing 语义一致；回填后恢复精确匹配。
-    if (dest_iter->second.empty()) {
+    const auto &reservation = dest_iter->second;
+    // 还有预留没回填 id（BatchAddLocation 进行中）：临时保护该 block 下所有 CLS_WRITING，
+    // 与 MigrationManager 的 preparing 语义一致；全部回填后恢复精确匹配。
+    if (reservation.preparing > 0) {
         return true;
     }
-    return dest_iter->second == location_id;
+    return reservation.bound.count(location_id) > 0;
 }
 
 void ReplicaTopUpWorker::RegisterPreparingDestination(const std::string &instance_id, int64_t block_key) {
     std::lock_guard<std::mutex> lock(destinations_mutex_);
-    // operator[] 仅在缺失时默认构造空串（preparing），不会覆盖已回填的精确 id。
-    active_destinations_[instance_id][block_key];
+    // 计数而不是覆盖：同一 block 上的多份在途预留各自独立记账，后来者不能抹掉先来者。
+    ++active_destinations_[instance_id][block_key].preparing;
 }
 
 void ReplicaTopUpWorker::BindDestinationLocation(const std::string &instance_id,
@@ -270,16 +288,36 @@ void ReplicaTopUpWorker::BindDestinationLocation(const std::string &instance_id,
     if (dest_iter == instance_iter->second.end()) {
         return;
     }
-    dest_iter->second = location_id;
+    auto &reservation = dest_iter->second;
+    // 把一份 preparing 收敛成精确 id。计数以 0 为下界：Bind 与 Register 万一不成对，
+    // 宁可不减，也不能抵掉别的在途目标的 preparing。
+    if (reservation.preparing > 0) {
+        --reservation.preparing;
+    }
+    reservation.bound.insert(location_id);
 }
 
-void ReplicaTopUpWorker::UnregisterDestination(const std::string &instance_id, int64_t block_key) {
+void ReplicaTopUpWorker::UnregisterDestination(const std::string &instance_id, const ReservedDestination &reserved) {
     std::lock_guard<std::mutex> lock(destinations_mutex_);
     const auto instance_iter = active_destinations_.find(instance_id);
     if (instance_iter == active_destinations_.end()) {
         return;
     }
-    instance_iter->second.erase(block_key);
+    const auto dest_iter = instance_iter->second.find(reserved.block_key);
+    if (dest_iter == instance_iter->second.end()) {
+        return;
+    }
+    auto &reservation = dest_iter->second;
+    // 只释放调用方自己登记的那一份，同 block 的其他在途目标继续受保护。
+    if (reserved.bound) {
+        reservation.bound.erase(reserved.location_id);
+    } else if (reservation.preparing > 0) {
+        --reservation.preparing;
+    }
+    // 表项归零才回收，避免登记表随 block 数量无界增长。
+    if (reservation.preparing == 0 && reservation.bound.empty()) {
+        instance_iter->second.erase(dest_iter);
+    }
     if (instance_iter->second.empty()) {
         active_destinations_.erase(instance_iter);
     }
@@ -464,15 +502,19 @@ void ReplicaTopUpWorker::ProcessGroup(const std::string &instance_id,
     // 登记在途目标：BatchAddLocation 会把目标发布为 CLS_WRITING，登记必须先于发布，否则
     // reclaimer / GC 会在 copy 在途时把它判为孤儿并回收。ScopeExit 保证无论走到哪条 return
     // （形状不符、live 为空、CAS 失败……）都在组处理结束时注销，既不提前注销也不泄漏登记。
-    std::vector<int64_t> reserved_block_keys;
-    reserved_block_keys.reserve(prepared.size());
-    ScopeExit reservation_guard([this, &instance_id, &reserved_block_keys]() {
-        for (const int64_t block_key : reserved_block_keys) {
-            UnregisterDestination(instance_id, block_key);
+    // 每个目标各持一份预留，注销按份释放：同一 (instance, block) 上可能有另一个补齐在途
+    // （读路径去重键含源 location id，加权选路可能选出不同的源），整块注销会让它失去保护。
+    std::vector<ReservedDestination> reserved;
+    reserved.reserve(prepared.size());
+    ScopeExit reservation_guard([this, &instance_id, &reserved]() {
+        for (const auto &item : reserved) {
+            UnregisterDestination(instance_id, item);
         }
     });
     for (const auto &item : prepared) {
-        reserved_block_keys.push_back(item.task->block_key);
+        // 先记归属再登记：登记若抛出，归属记录已经存在，注销时按「未回填」退回一份
+        // preparing（计数以 0 为下界），不会留下永不清理的表项。
+        reserved.push_back(ReservedDestination{item.task->block_key, false, std::string()});
         RegisterPreparingDestination(instance_id, item.task->block_key);
     }
 
@@ -495,8 +537,13 @@ void ReplicaTopUpWorker::ProcessGroup(const std::string &instance_id,
         prepared[i].add_ec = add_results[i].ec;
         prepared[i].dst_location_id = add_results[i].location_id;
         prepared[i].added = add_ec == EC_OK && add_results[i].ec == EC_OK && !add_results[i].location_id.empty();
-        // id 回填后把 preparing 登记收敛为精确匹配；失败项 id 为空，保持 preparing 至组结束。
+        // id 回填后把这一份 preparing 登记收敛为精确匹配；失败项 id 为空，保持 preparing
+        // 至组结束。归属记录随之更新，注销时才知道该删 bound 里的哪个 id。
         BindDestinationLocation(instance_id, prepared[i].task->block_key, prepared[i].dst_location_id);
+        if (!prepared[i].dst_location_id.empty()) {
+            reserved[i].bound = true;
+            reserved[i].location_id = prepared[i].dst_location_id;
+        }
         if (!prepared[i].added) {
             failed_indices.push_back(i);
         }
@@ -555,20 +602,13 @@ void ReplicaTopUpWorker::ProcessGroup(const std::string &instance_id,
         }
     }
 
-    // 5. 提交：成功项 CAS(WRITING -> SERVING)；失败项回收 dst。
-    KeyVector cas_keys;
-    std::vector<std::vector<MetaSearcher::LocationCASTask>> cas_tasks;
-    std::vector<size_t> cas_owner;
+    // 5. 提交：copy 成功项先复核源，通过才 CAS(WRITING -> SERVING)；copy 失败项与源已丢失项
+    //    走同一条回收路径。
+    std::vector<size_t> promotable;
+    promotable.reserve(live.size());
     for (const size_t index : live) {
         if (task_copy_ok[index]) {
-            cas_keys.push_back(prepared[index].task->block_key);
-            // 提升 CAS 只比较状态（不带 expected_location_value），与 MigrationManager 的提升一致。
-            // MetaIndexer::UpdateCacheKeyMeta 会把 block 元数据同样写入 CLS_WRITING 目标，因此一次
-            // 合法的纯元数据更新就会让预拷贝快照失配，导致提升与回滚 CAS 双双失败、把已分配的
-            // 目标困在 CLS_WRITING。曾经担心的「清理扫描 -> 状态 CAS」窗口，已由在途目标登记从
-            // 结构上关闭：reclaimer 与 GC 选中孤儿前都会先查登记，不会命中在途目标。
-            cas_tasks.push_back({{prepared[index].dst_location_id, CLS_WRITING, CLS_SERVING}});
-            cas_owner.push_back(index);
+            promotable.push_back(index);
             continue;
         }
         ReleaseDestination(&request_context,
@@ -579,6 +619,44 @@ void ReplicaTopUpWorker::ProcessGroup(const std::string &instance_id,
                            prepared[index].dst_location_id,
                            prepared[index].dst_uris);
         FinishTask(*prepared[index].task, false, FailureStage::kCopy);
+    }
+    // 提升前复核源。读路径命中 draining 副本之后、目标发布之前，RemoveCache / TrimCache
+    // 可能已经准入删除：删除只选中当时存在的 location 并置为 CLS_DELETING，物理删除另起
+    // 一步，所以补齐此时照样能拷成功。不复核就会发布一份删除请求从未选中的 SERVING 副本，
+    // 把用户已经删掉的缓存条目复活。
+    const std::vector<bool> source_serving =
+        RevalidateSources(&request_context, meta_searcher, prepared, promotable);
+    KeyVector cas_keys;
+    std::vector<std::vector<MetaSearcher::LocationCASTask>> cas_tasks;
+    std::vector<size_t> cas_owner;
+    for (size_t j = 0; j < promotable.size(); ++j) {
+        const size_t index = promotable[j];
+        if (j >= source_serving.size() || !source_serving[j]) {
+            // 源已不是当初读到的那一个：字节虽然搬成功了，目标也不能提升。与 MigrationManager
+            // 的 source_lost 同一口径，单独记一个 stage，便于与 copy 失败区分。
+            KVCM_LOG_WARN("[%s] top-up source lost, block_key[%ld] src_location[%s] dst_location[%s], discard dst",
+                          trace_id.c_str(),
+                          prepared[index].task->block_key,
+                          prepared[index].task->src_location_id.c_str(),
+                          prepared[index].dst_location_id.c_str());
+            ReleaseDestination(&request_context,
+                               trace_id,
+                               instance_id,
+                               storage_name,
+                               prepared[index].task->block_key,
+                               prepared[index].dst_location_id,
+                               prepared[index].dst_uris);
+            FinishTask(*prepared[index].task, false, FailureStage::kSourceLost);
+            continue;
+        }
+        cas_keys.push_back(prepared[index].task->block_key);
+        // 提升 CAS 只比较状态（不带 expected_location_value），与 MigrationManager 的提升一致。
+        // MetaIndexer::UpdateCacheKeyMeta 会把 block 元数据同样写入 CLS_WRITING 目标，因此一次
+        // 合法的纯元数据更新就会让预拷贝快照失配，导致提升与回滚 CAS 双双失败、把已分配的
+        // 目标困在 CLS_WRITING。曾经担心的「清理扫描 -> 状态 CAS」窗口，已由在途目标登记从
+        // 结构上关闭：reclaimer 与 GC 选中孤儿前都会先查登记，不会命中在途目标。
+        cas_tasks.push_back({{prepared[index].dst_location_id, CLS_WRITING, CLS_SERVING}});
+        cas_owner.push_back(index);
     }
     if (cas_keys.empty()) {
         return;
@@ -625,6 +703,48 @@ void ReplicaTopUpWorker::ProcessGroup(const std::string &instance_id,
     }
 }
 
+std::vector<bool> ReplicaTopUpWorker::RevalidateSources(RequestContext *request_context,
+                                                        MetaSearcher &meta_searcher,
+                                                        const std::vector<PreparedTask> &prepared,
+                                                        const std::vector<size_t> &promotable) const {
+    std::vector<bool> source_serving(promotable.size(), false);
+    if (promotable.empty()) {
+        return source_serving;
+    }
+    // 同组内 block_key 互不相同（ProcessBatch 已按轮次拆分），一次查询即可覆盖全部待提升项。
+    KeyVector keys;
+    keys.reserve(promotable.size());
+    for (const size_t index : promotable) {
+        keys.push_back(prepared[index].task->block_key);
+    }
+    std::vector<CacheLocationMap> location_maps;
+    BlockMask empty_mask;
+    meta_searcher.BatchGetLocation(request_context, keys, empty_mask, location_maps);
+    if (location_maps.size() != promotable.size()) {
+        // 对不齐就无法把判定归属到具体任务，一律按「源已丢失」处理：不提升只浪费一份已经
+        // 拷好的副本，提升错了则会把用户删掉的条目复活。
+        KVCM_LOG_ERROR("[%s] top-up source revalidation shape mismatch, expected %zu got %zu; discarding destinations",
+                       request_context->trace_id().c_str(),
+                       promotable.size(),
+                       location_maps.size());
+        return source_serving;
+    }
+    for (size_t j = 0; j < promotable.size(); ++j) {
+        const auto &task = *prepared[promotable[j]].task;
+        const auto iter = location_maps[j].find(ResolveSourceLocationId(task.src_location_id));
+        if (iter == location_maps[j].end() || iter->second == nullptr) {
+            continue;
+        }
+        if (iter->second->status() != CLS_SERVING) {
+            continue;
+        }
+        // id + 状态 + create_time 三者同时匹配，防止 id 复用把新 location 误判为原始源。
+        // 提交方拿不到 create_time（值为 0）时无从比较，此时只按 id + 状态判定。
+        source_serving[j] = task.src_create_time == 0 || iter->second->create_time() == task.src_create_time;
+    }
+    return source_serving;
+}
+
 bool ReplicaTopUpWorker::AllocateDestinations(RequestContext *request_context,
                                              const std::string &trace_id,
                                              const std::string &storage_name,
@@ -669,21 +789,42 @@ bool ReplicaTopUpWorker::AllocateDestinations(RequestContext *request_context,
                        batch_results.size());
         return false;
     }
+    // 先扫完整个响应、收齐所有成功分配，再判定成败，与 CacheManager::CreateBySpec 同一口径。
+    // 逐项提前返回会漏掉失败点之后的成功分配（以及某项多返回的 URI）：它们此刻还没有任何
+    // 元数据引用，按元数据扫描的 GC 永远发现不了，即永久泄漏，而且每次重试都再泄漏一份。
+    bool failed = false;
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto &per_key = batch_results[i];
+        for (const auto &result : per_key) {
+            if (result.first == EC_OK) {
+                allocated.push_back(result.second);
+            }
+        }
         if (per_key.size() != 1 || per_key.front().first != EC_OK) {
-            KVCM_LOG_WARN("[%s] allocate dst space failed on %s for block_key %ld spec %s, release %zu uri(s)",
+            failed = true;
+            KVCM_LOG_WARN("[%s] allocate dst space failed on %s for block_key %ld spec %s, result_count %zu",
                           trace_id.c_str(),
                           storage_name.c_str(),
                           task.block_key,
                           task.specs[i].name.c_str(),
-                          allocated.size());
-            ReleaseUris(request_context, trace_id, storage_name, allocated);
-            out_dst_uris.clear();
-            return false;
+                          per_key.size());
+            continue;
         }
-        allocated.push_back(per_key.front().second);
         out_dst_uris.push_back(per_key.front().second);
+    }
+    if (failed) {
+        const auto release_results = ReleaseUris(request_context, trace_id, storage_name, allocated);
+        if (!AllUrisReleased(release_results, allocated.size())) {
+            // 此处没有任何元数据引用可保留，后端删除失败即意味着这些 GA 失去全部发现路径。
+            // 没有可重试的抓手，只显式记账，便于按日志定位泄漏。
+            KVCM_LOG_ERROR("[%s] top-up create rollback leaked uris, storage %s block_key %ld uri_count %zu",
+                           trace_id.c_str(),
+                           storage_name.c_str(),
+                           task.block_key,
+                           allocated.size());
+        }
+        out_dst_uris.clear();
+        return false;
     }
     return true;
 }
@@ -872,6 +1013,9 @@ void ReplicaTopUpWorker::FinishTask(const TopUpTask &task, bool success, Failure
             break;
         case FailureStage::kCas:
             ++m_failed_cas_;
+            break;
+        case FailureStage::kSourceLost:
+            ++m_failed_source_lost_;
             break;
         case FailureStage::kNone:
             break;

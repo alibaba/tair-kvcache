@@ -1694,7 +1694,8 @@ TEST_F(CacheGarbageCollectorTest, ActiveTopUpDestinationIsNotCollected) {
     PrepareForSingleStep(*gc);
 
     // 直接写入登记表（-fno-access-control）：instance_a 的 block 10 上有一个在途补齐目标。
-    replica_top_up_worker_->active_destinations_["instance_a"][10] = "top_up_target";
+    replica_top_up_worker_->active_destinations_["instance_a"][10] =
+        ReplicaTopUpWorker::DestinationReservation{0, {"top_up_target"}};
 
     const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
     const int64_t orphan_create_us = now_us - config.orphan_writing_grace_period_ms * 1000 - 1;
