@@ -314,30 +314,38 @@ TEST_F(WriteLocationManagerTest, DefaultAndCustomShardConfiguration) {
     EXPECT_EQ(WriteLocationManager::kDefaultSessionShardCount, manager_.session_shard_count());
     EXPECT_EQ(WriteLocationManager::kDefaultLocationShardCount, manager_.location_shard_count());
 
-    // Valid reconfigure before Start() with both power-of-2 and non-power-of-2 counts.
+    // Valid reconfigure before Start(): non-power-of-2 counts round up to the next power of 2.
     ASSERT_TRUE(manager_.Configure({37, 100}));
-    EXPECT_EQ(37u, manager_.session_shard_count());
-    EXPECT_EQ(100u, manager_.location_shard_count());
+    EXPECT_EQ(64u, manager_.session_shard_count());
+    EXPECT_EQ(128u, manager_.location_shard_count());
+
+    ASSERT_TRUE(manager_.Configure({3000, WriteLocationManager::kMaxShardCount}));
+    EXPECT_EQ(4096u, manager_.session_shard_count());
+    EXPECT_EQ(4096u, manager_.location_shard_count());
+
+    ASSERT_TRUE(manager_.Configure({37, 100}));
+    EXPECT_EQ(64u, manager_.session_shard_count());
+    EXPECT_EQ(128u, manager_.location_shard_count());
 
     // Reject invalid shard counts without mutating existing configuration.
     EXPECT_FALSE(manager_.Configure({0, 100}));
     EXPECT_FALSE(manager_.Configure({37, 0}));
     EXPECT_FALSE(manager_.Configure({WriteLocationManager::kMaxShardCount + 1, 100}));
     EXPECT_FALSE(manager_.Configure({37, WriteLocationManager::kMaxShardCount + 1}));
-    EXPECT_EQ(37u, manager_.session_shard_count());
-    EXPECT_EQ(100u, manager_.location_shard_count());
+    EXPECT_EQ(64u, manager_.session_shard_count());
+    EXPECT_EQ(128u, manager_.location_shard_count());
 
     // Active sessions must block Configure().
     manager_.Put("s1", {1}, {"loc1"}, 1000, [](WriteLocationInfoPtr) {});
     EXPECT_FALSE(manager_.Configure({16, 32}));
-    EXPECT_EQ(37u, manager_.session_shard_count());
-    EXPECT_EQ(100u, manager_.location_shard_count());
+    EXPECT_EQ(64u, manager_.session_shard_count());
+    EXPECT_EQ(128u, manager_.location_shard_count());
     EXPECT_TRUE(manager_.HasLocationId("loc1"));
     WriteLocationManager::WriteLocationInfo out;
     ASSERT_TRUE(manager_.GetAndDelete("s1", out));
     EXPECT_FALSE(manager_.HasLocationId("loc1"));
 
-    // Boundary shard counts {1, 1} and {kMaxShardCount, kMaxShardCount} work.
+    // Boundary shard counts {1, 1} work without rounding up.
     ASSERT_TRUE(manager_.Configure({1, 1}));
     EXPECT_EQ(1u, manager_.session_shard_count());
     EXPECT_EQ(1u, manager_.location_shard_count());
@@ -346,11 +354,13 @@ TEST_F(WriteLocationManagerTest, DefaultAndCustomShardConfiguration) {
     ASSERT_TRUE(manager_.GetAndDelete("s_single", out));
     EXPECT_FALSE(manager_.HasLocationId("loc_a"));
 
-    // Configure() after Start() must be rejected.
+    // Configure() after Start() (both while running and after Stop()) must be rejected.
     manager_.Start();
     EXPECT_FALSE(manager_.Configure({64, 256}));
     EXPECT_EQ(1u, manager_.session_shard_count());
     manager_.Stop();
+    EXPECT_FALSE(manager_.Configure({64, 256}));
+    EXPECT_EQ(1u, manager_.session_shard_count());
 
     // Direct constructor with out-of-range values clamps safely.
     WriteLocationManager clamped(WriteLocationManager::Config{0, WriteLocationManager::kMaxShardCount + 10});

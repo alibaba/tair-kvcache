@@ -191,7 +191,8 @@ kvcm.meta_query.parallel_threshold=256
 # 每个并行任务一次领取的连续元素数，必须不大于 parallel_threshold。
 kvcm.meta_query.chunk_size=128
 
-# WriteLocationManager 锁分片配置（合法范围 [1, 4096]，推荐 2 的幂，修改后需要重启）。
+# WriteLocationManager 锁分片配置（合法范围 [1, 4096]，修改后需要重启）。
+# 非 2 的幂会自动向上对齐到最近的 2 的幂（例如 37 -> 64、100 -> 128），以便热路径使用位掩码寻址。
 # 默认值 128（会话分片）/ 512（location 倒排索引分片）面向 32~128 核节点开箱即用，通常无需手动调整。
 # 环境变量形式：kvcm_write_location_manager_session_shard_count / kvcm_write_location_manager_location_shard_count。
 kvcm.write_location_manager.session_shard_count=128

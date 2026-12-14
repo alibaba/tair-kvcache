@@ -23,6 +23,8 @@ public:
     static constexpr size_t kDefaultLocationShardCount = 512;
     static constexpr size_t kMaxShardCount = 4096;
 
+    // Shard counts in [1, kMaxShardCount]; non-power-of-2 values are rounded up
+    // to the next power of 2 internally for bitmask indexing.
     struct Config {
         size_t session_shard_count = kDefaultSessionShardCount;
         size_t location_shard_count = kDefaultLocationShardCount;
@@ -133,25 +135,32 @@ private:
             std::unordered_map<std::string, std::size_t> location_id_index;
         };
 
-        static bool IsPowerOfTwo(size_t n) noexcept { return n > 0 && (n & (n - 1)) == 0; }
+        static size_t RoundUpToPowerOfTwo(size_t n) noexcept {
+            if (n <= 1) {
+                return 1;
+            }
+            size_t p = 1;
+            while (p < n && p < kMaxShardCount) {
+                p <<= 1;
+            }
+            return p;
+        }
 
         size_t SessionShardIndex(const std::string &write_session_id) const noexcept {
-            const size_t h = std::hash<std::string>{}(write_session_id);
-            return session_shard_pow2_ ? (h & (session_shard_count_ - 1)) : (h % session_shard_count_);
+            return std::hash<std::string>{}(write_session_id) & session_shard_mask_;
         }
 
         size_t LocationShardIndex(const std::string &location_id) const noexcept {
-            const size_t h = std::hash<std::string>{}(location_id);
-            return location_shard_pow2_ ? (h & (location_shard_count_ - 1)) : (h % location_shard_count_);
+            return std::hash<std::string>{}(location_id) & location_shard_mask_;
         }
 
         void AddToLocationIndex(const std::vector<std::string> &location_ids);
         void RemoveFromLocationIndex(const std::vector<std::string> &location_ids);
 
         size_t session_shard_count_ = 0;
-        bool session_shard_pow2_ = false;
+        size_t session_shard_mask_ = 0;
         size_t location_shard_count_ = 0;
-        bool location_shard_pow2_ = false;
+        size_t location_shard_mask_ = 0;
         std::unique_ptr<SessionShard[]> session_shards_;
         std::unique_ptr<LocationShard[]> location_shards_;
         std::atomic<size_t> total_size_{0};
@@ -159,6 +168,7 @@ private:
 
     SessionIdMap session_id_map_;
     std::thread expire_thread_;
+    bool started_ = false;
     std::atomic_bool stop_ = false;
     std::atomic_int64_t next_sleep_time_us_;
     std::mutex stop_mutex_;

@@ -25,10 +25,10 @@ WriteLocationManager::SessionIdMap::SessionIdMap(size_t session_shard_count, siz
 }
 
 void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_t location_shard_count) {
-    session_shard_count_ = ClampShardCount(session_shard_count, "session_shard_count");
-    session_shard_pow2_ = IsPowerOfTwo(session_shard_count_);
-    location_shard_count_ = ClampShardCount(location_shard_count, "location_shard_count");
-    location_shard_pow2_ = IsPowerOfTwo(location_shard_count_);
+    session_shard_count_ = RoundUpToPowerOfTwo(ClampShardCount(session_shard_count, "session_shard_count"));
+    session_shard_mask_ = session_shard_count_ - 1;
+    location_shard_count_ = RoundUpToPowerOfTwo(ClampShardCount(location_shard_count, "location_shard_count"));
+    location_shard_mask_ = location_shard_count_ - 1;
     session_shards_ = std::make_unique<SessionShard[]>(session_shard_count_);
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
     total_size_.store(0, std::memory_order_relaxed);
@@ -222,7 +222,7 @@ bool WriteLocationManager::Configure(const Config &config) {
                        kMaxShardCount);
         return false;
     }
-    if (expire_thread_.joinable()) {
+    if (started_ || expire_thread_.joinable()) {
         KVCM_LOG_ERROR("Cannot configure WriteLocationManager after Start()");
         return false;
     }
@@ -231,15 +231,19 @@ bool WriteLocationManager::Configure(const Config &config) {
         return false;
     }
     session_id_map_.Reset(config.session_shard_count, config.location_shard_count);
-    KVCM_LOG_INFO("WriteLocationManager configured with session_shard_count=%zu, location_shard_count=%zu",
+    KVCM_LOG_INFO("WriteLocationManager configured with session_shard_count=%zu (configured=%zu), "
+                  "location_shard_count=%zu (configured=%zu)",
                   session_id_map_.session_shard_count(),
-                  session_id_map_.location_shard_count());
+                  config.session_shard_count,
+                  session_id_map_.location_shard_count(),
+                  config.location_shard_count);
     return true;
 }
 
 WriteLocationManager::~WriteLocationManager() { Stop(); }
 
 void WriteLocationManager::Start() {
+    started_ = true;
     expire_thread_ = std::thread([this]() { this->ExpireLoop(); });
 }
 
