@@ -1233,16 +1233,15 @@ std::vector<ErrorCode> MetaLocalBackend::Get(RequestContext * /*request_context*
     return results;
 }
 
-std::vector<ErrorCode> MetaLocalBackend::GetLocations(RequestContext * /*request_context*/,
-                                                      const KeyTypeVec &keys,
-                                                      CacheLocationMapVector &out_locations) noexcept {
-    const size_t key_count = keys.size();
-    std::vector<ErrorCode> results(key_count, EC_OK);
-    out_locations.resize(key_count);
+template <typename OnHit, typename OnMiss>
+void MetaLocalBackend::BatchLookupItems(const KeyType *keys,
+                                        size_t key_count,
+                                        std::vector<ErrorCode> &results,
+                                        OnHit &&on_hit,
+                                        OnMiss &&on_miss) noexcept {
     if (key_count == 0) {
-        return results;
+        return;
     }
-
     CompactReadScratchLease scratch_lease(key_count);
     auto &scratch = scratch_lease.get();
     auto &revisit_intervals = scratch.revisit_intervals;
@@ -1265,6 +1264,7 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocations(RequestContext * /*request
         Cache::Handle *handle = handles[i];
         if (!handle) {
             results[i] = EC_NOENT;
+            on_miss(i);
             continue;
         }
         auto *item = static_cast<MetaMemCacheItem *>(cache_->Value(handle));
@@ -1275,15 +1275,28 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocations(RequestContext * /*request
             }
         }
         item->TouchAccessTime(access_time_us);
-        {
-            std::shared_lock lock(ItemMutex(keys[i]));
-            item->CopyLocations(out_locations[i]);
-        }
+        on_hit(i, item);
     }
     cache_->ReleaseBatchWithScratch(handles.data(), handles.size(), &scratch.cache_batch);
     if (revisit_histogram_) {
         revisit_histogram_->ObserveBatch(revisit_intervals);
     }
+}
+
+std::vector<ErrorCode> MetaLocalBackend::GetLocations(RequestContext * /*request_context*/,
+                                                      const KeyTypeVec &keys,
+                                                      CacheLocationMapVector &out_locations) noexcept {
+    std::vector<ErrorCode> results(keys.size(), EC_OK);
+    out_locations.resize(keys.size());
+    BatchLookupItems(
+        keys.data(),
+        keys.size(),
+        results,
+        [this, &keys, &out_locations](size_t i, MetaMemCacheItem *item) {
+            std::shared_lock lock(ItemMutex(keys[i]));
+            item->CopyLocations(out_locations[i]);
+        },
+        [](size_t) {});
     return results;
 }
 
@@ -1293,39 +1306,18 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValues(RequestContext * /*re
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     out_locations.clear();
     out_locations.resize(keys.size());
-    if (keys.empty()) {
-        return results;
-    }
-    const int64_t access_time_us = TimestampUtil::GetCurrentTimeUs();
-    std::vector<int64_t> revisit_intervals;
-    if (revisit_histogram_) {
-        revisit_intervals.reserve(keys.size());
-    }
-    for (size_t i = 0; i < keys.size(); ++i) {
-        std::string_view key_sv = KeyToView(keys[i]);
-        Cache::Handle *handle = cache_->Lookup(key_sv);
-        if (!handle) {
-            results[i] = EC_NOENT;
-            continue;
-        }
-        auto *item = static_cast<MetaMemCacheItem *>(cache_->Value(handle));
-        const int64_t stored_time = item->GetLastAccessTime();
-        if (revisit_histogram_ && stored_time > 0 && stored_time <= access_time_us) {
-            revisit_intervals.push_back(access_time_us - stored_time);
-        }
-        item->TouchAccessTime(access_time_us);
-        {
+    BatchLookupItems(
+        keys.data(),
+        keys.size(),
+        results,
+        [this, &keys, &out_locations](size_t i, MetaMemCacheItem *item) {
             std::shared_lock lock(ItemMutex(keys[i]));
             auto &values = out_locations[i];
             values.reserve(item->LocationCount());
             item->ForEachLocation(
                 [&values](const LocationId &, const CacheLocationConstPtr &location) { values.push_back(location); });
-        }
-        cache_->Release(handle);
-    }
-    if (revisit_histogram_) {
-        revisit_histogram_->ObserveBatch(revisit_intervals);
-    }
+        },
+        [](size_t) {});
     return results;
 }
 
@@ -1342,55 +1334,22 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext
         }
         return results;
     }
-
-    CompactReadScratchLease scratch_lease(key_count);
-    auto &scratch = scratch_lease.get();
-    auto &revisit_intervals = scratch.revisit_intervals;
-    revisit_intervals.clear();
-    if (revisit_histogram_) {
-        revisit_intervals.reserve(key_count);
-    }
-    auto &key_views = scratch.key_views;
-    key_views.resize(key_count);
-    for (size_t i = 0; i < key_count; ++i) {
-        key_views[i] = KeyToView(keys[i]);
-    }
-    auto &handles = scratch.handles;
-    handles.assign(key_count, nullptr);
-    cache_->PrepareBatchOperationScratch(key_count, &scratch.cache_batch);
-    cache_->LookupBatchWithScratch(key_views.data(), key_count, handles.data(), &scratch.cache_batch);
-
     const size_t location_capacity = key_count <= std::numeric_limits<size_t>::max() / 4 ? key_count * 4 : key_count;
     out_locations.Clear(key_count, location_capacity);
-    const int64_t access_time_us = TimestampUtil::GetCurrentTimeUs();
-    for (size_t i = 0; i < key_count; ++i) {
-        Cache::Handle *handle = handles[i];
-        if (!handle) {
-            results[i] = EC_NOENT;
-            out_locations.FinishKey();
-            continue;
-        }
-
-        auto *item = static_cast<MetaMemCacheItem *>(cache_->Value(handle));
-        if (revisit_histogram_) {
-            const int64_t stored_time = item->GetLastAccessTime();
-            if (stored_time > 0 && stored_time <= access_time_us) {
-                revisit_intervals.push_back(access_time_us - stored_time);
+    BatchLookupItems(
+        keys,
+        key_count,
+        results,
+        [this, keys, &out_locations](size_t i, MetaMemCacheItem *item) {
+            {
+                std::shared_lock lock(ItemMutex(keys[i]));
+                item->ForEachLocation([&out_locations](const LocationId &, const CacheLocationConstPtr &location) {
+                    out_locations.values.push_back(location);
+                });
             }
-        }
-        item->TouchAccessTime(access_time_us);
-        {
-            std::shared_lock lock(ItemMutex(keys[i]));
-            item->ForEachLocation([&out_locations](const LocationId &, const CacheLocationConstPtr &location) {
-                out_locations.values.push_back(location);
-            });
-        }
-        out_locations.FinishKey();
-    }
-    cache_->ReleaseBatchWithScratch(handles.data(), handles.size(), &scratch.cache_batch);
-    if (revisit_histogram_) {
-        revisit_histogram_->ObserveBatch(revisit_intervals);
-    }
+            out_locations.FinishKey();
+        },
+        [&out_locations](size_t) { out_locations.FinishKey(); });
     return results;
 }
 

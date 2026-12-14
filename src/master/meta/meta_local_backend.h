@@ -469,6 +469,12 @@ private:
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids);
+    template <typename OnHit, typename OnMiss>
+    void BatchLookupItems(const KeyType *keys,
+                          size_t key_count,
+                          std::vector<ErrorCode> &results,
+                          OnHit &&on_hit,
+                          OnMiss &&on_miss) noexcept;
 
     // The LRU maintenance callback holds its shard lock before taking this
     // lock. Normal paths must release it before AdjustCharge/Release/Erase.
