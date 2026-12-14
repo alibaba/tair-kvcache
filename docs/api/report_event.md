@@ -695,6 +695,7 @@ HTTP 接口为 `POST /api/getHostCacheState`：
 - 支持 `QT_PREFIX_MATCH`、`QT_PREFIX_MATCH_WITH_MAMBA` 和 `QT_PREFIX_MATCH_WITH_SWA`，其他类型返回参数错误；
 - Mamba 按 group 名称首字符识别 F/L，两类都必须存在；其余 group（包括 W）不参与匹配，也不会导致参数错误。仍按完整 F 连续前缀和恢复位置的完整 L 状态计算命中，不检查 SWA 窗口完整性；
 - SWA 只接受 F/W 两类 group，且两类都必须存在；group 名称首字符决定类别，同类所有 group 的全部 spec 齐全才算该 block 完整；
+- Mamba 和 SWA 都按 block 判断布局。若同时注册原组和以 `_N<digits>` 结尾的分片组，原组的全部 spec 齐全，或所有已注册分片组的全部 spec 齐全，即满足该逻辑组。相邻 block 可用不同布局。只注册分片时，每个分片组都必须满足；
 - SWA 从 `model_deployment.sliding_window_tokens` 读取窗口 token 数，按 instance 的 `block_size` 向上取整为窗口块数 `w`；两者必须为正；
 - SWA 返回最大的 `k`：Full 在 `[1,k]` 完整，W 在 `[max(1,k-w+1),k]` 完整；不足一整个窗口的起始前缀也可以命中。W 的缺口不终止后续窗口搜索；
 - Eagle 先将 Full 前缀上限减一，再寻找 Mamba 状态或 SWA 窗口，不能对最终结果直接减一；
@@ -706,7 +707,7 @@ HTTP 接口为 `POST /api/getHostCacheState`：
 - `backend_types` 仅支持 `ST_TAIRMEMPOOL`、`ST_EVENT_REPORT_L2`（P2P），可同时选择，顺序无关；
 - 入选 engine 合并本地与指定后端的缓存；空列表或 `top_k_host_count=0` 时仅计算本地；
 - `backend_types` 不影响 `local`，同机 Vineyard 仍按本地缓存计入；NFS/SSD 不参与本接口的补缺计算；
-- 普通模式最多选一个远端 peer；Mamba/SWA 各 Full group 分别选一个，所有 Linear/W 缺失组汇总做一次 Coverage 选择，共选一个 peer；Coverage 按新增 spec 覆盖数选 peer，不保证最终恢复位置最远；
+- 普通模式最多选一个远端 peer；Mamba/SWA 各物理 Full group 分别选一个，同一物理组缺失的 spec 共用该 peer，所有 Linear/W 缺失组汇总做一次 Coverage 选择，共选一个 peer；Coverage 按新增 spec 覆盖数选 peer，不保证最终恢复位置最远；
 - `global` 是本地与本次远端评估合并后的可复用前缀，未入选时等于 `local`；
 - `global - local` 是额外可复用块数，不等于实际传输块数；
 - 旧的请求/返回字段已移除并保留编号，调用方需同步升级；
