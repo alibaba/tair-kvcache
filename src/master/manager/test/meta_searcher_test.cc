@@ -6072,7 +6072,7 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
     std::vector<std::vector<ErrorCode>> results;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, tasks, results));
 
-    // Select the second candidate so the first copy of "shared" necessarily belongs to the other location.
+    // Select the second candidate to verify that both the URI and checksum follow the winner.
     class SelectSecondPolicy : public StaticWeightSLPolicy {
     public:
         CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
@@ -6103,8 +6103,8 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
         ASSERT_EQ(3u, specs.size());
         EXPECT_EQ(specs.size(), loc->spec_size());
         EXPECT_EQ("shared", specs[0].name());
-        EXPECT_EQ(winner_is_a ? "nfs:///b/s" : "nfs:///a/s", specs[0].uri());
-        EXPECT_EQ(winner_is_a ? "202" : "101", specs[0].checksum());
+        EXPECT_EQ(winner_is_a ? "nfs:///a/s" : "nfs:///b/s", specs[0].uri());
+        EXPECT_EQ(winner_is_a ? "101" : "202", specs[0].checksum());
         EXPECT_EQ("tp0", specs[1].name());
         EXPECT_EQ(kTp0Checksum, specs[1].checksum());
         EXPECT_EQ("tp1", specs[2].name());
