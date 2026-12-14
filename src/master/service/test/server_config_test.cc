@@ -390,6 +390,8 @@ TEST_F(ServerConfigTest, WriteLocationManagerShardConfig) {
         for (const char *invalid : {"0", "-1", "+64", "12x", "", "4097", "4294967296"}) {
             SCOPED_TRACE(std::string(key) + "=" + invalid);
             EXPECT_FALSE(config.Parse("", {{key, invalid}}));
+            EXPECT_EQ(128u, config.GetWriteLocationManagerSessionShardCount());
+            EXPECT_EQ(512u, config.GetWriteLocationManagerLocationShardCount());
         }
     }
 

@@ -31,7 +31,6 @@ void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_
     location_shard_mask_ = location_shard_count_ - 1;
     session_shards_ = std::make_unique<SessionShard[]>(session_shard_count_);
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
-    total_size_.store(0, std::memory_order_relaxed);
 }
 
 void WriteLocationManager::SessionIdMap::AddToLocationIndex(const std::vector<std::string> &location_ids) {
@@ -52,25 +51,34 @@ void WriteLocationManager::SessionIdMap::RemoveFromLocationIndex(const std::vect
     }
 }
 
-size_t WriteLocationManager::SessionIdMap::Size() const { return total_size_.load(std::memory_order_acquire); }
+size_t WriteLocationManager::SessionIdMap::Size() const {
+    size_t total = 0;
+    for (size_t i = 0; i < session_shard_count_; ++i) {
+        total += session_shards_[i].size.load(std::memory_order_acquire);
+    }
+    return total;
+}
 
-bool WriteLocationManager::SessionIdMap::Empty() const { return total_size_.load(std::memory_order_acquire) == 0; }
+bool WriteLocationManager::SessionIdMap::Empty() const {
+    for (size_t i = 0; i < session_shard_count_; ++i) {
+        if (session_shards_[i].size.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
 int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point) {
     std::vector<ExpireUnitPtr> prepare_to_expire_units;
     for (size_t i = 0; i < session_shard_count_; ++i) {
         auto &shard = session_shards_[i];
         std::lock_guard<std::mutex> lock(shard.mux);
-        size_t removed = 0;
         for (auto it = shard.unit_map.begin(); (it != shard.unit_map.end()) && (it->first <= cur_point);) {
             shard.session_id_map_impl.erase(it->second->write_session_id);
             prepare_to_expire_units.push_back(std::move(it->second));
             it = shard.unit_map.erase(it);
-            ++removed;
         }
-        if (removed > 0) {
-            total_size_.fetch_sub(removed, std::memory_order_release);
-        }
+        shard.size.store(shard.unit_map.size(), std::memory_order_release);
     }
     if (prepare_to_expire_units.empty()) {
         return 0;
@@ -103,16 +111,12 @@ void WriteLocationManager::SessionIdMap::DropAll() {
     for (size_t i = 0; i < session_shard_count_; ++i) {
         auto &shard = session_shards_[i];
         std::lock_guard<std::mutex> lock(shard.mux);
-        size_t removed = 0;
         for (auto it = shard.unit_map.begin(); it != shard.unit_map.end();) {
             shard.session_id_map_impl.erase(it->second->write_session_id);
             prepare_to_expire_units.push_back(std::move(it->second));
             it = shard.unit_map.erase(it);
-            ++removed;
         }
-        if (removed > 0) {
-            total_size_.fetch_sub(removed, std::memory_order_release);
-        }
+        shard.size.store(0, std::memory_order_release);
     }
     for (auto &unit : prepare_to_expire_units) {
         RemoveFromLocationIndex(unit->write_location_info.location_ids);
@@ -139,7 +143,7 @@ void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
         const int64_t expire_point = unit->expire_point;
         shard.session_id_map_impl[unit->write_session_id] = expire_point;
         shard.unit_map[expire_point] = std::move(unit);
-        total_size_.fetch_add(1, std::memory_order_release);
+        shard.size.store(shard.unit_map.size(), std::memory_order_release);
     }
 }
 
@@ -177,7 +181,7 @@ WriteLocationManager::SessionIdMap::GetAndDeleteForFinish(const std::string &wri
         location_info = std::move(unit_it->second->write_location_info);
         shard.unit_map.erase(unit_it);
         shard.session_id_map_impl.erase(session_it);
-        total_size_.fetch_sub(1, std::memory_order_release);
+        shard.size.store(shard.unit_map.size(), std::memory_order_release);
     }
     RemoveFromLocationIndex(location_info.location_ids);
     return TakeResult::SUCCESS;
@@ -197,7 +201,7 @@ bool WriteLocationManager::SessionIdMap::GetAndDelete(const std::string &write_s
         location_info = std::move(it_u->second->write_location_info);
         shard.unit_map.erase(it_u);
         shard.session_id_map_impl.erase(it_s);
-        total_size_.fetch_sub(1, std::memory_order_release);
+        shard.size.store(shard.unit_map.size(), std::memory_order_release);
     }
     RemoveFromLocationIndex(location_info.location_ids);
     return true;
@@ -230,7 +234,12 @@ bool WriteLocationManager::Configure(const Config &config) {
         KVCM_LOG_ERROR("Cannot configure WriteLocationManager while sessions are active");
         return false;
     }
-    session_id_map_.Reset(config.session_shard_count, config.location_shard_count);
+    const size_t effective_session = SessionIdMap::RoundUpToPowerOfTwo(config.session_shard_count);
+    const size_t effective_location = SessionIdMap::RoundUpToPowerOfTwo(config.location_shard_count);
+    if (effective_session != session_id_map_.session_shard_count() ||
+        effective_location != session_id_map_.location_shard_count()) {
+        session_id_map_.Reset(config.session_shard_count, config.location_shard_count);
+    }
     KVCM_LOG_INFO("WriteLocationManager configured with session_shard_count=%zu (configured=%zu), "
                   "location_shard_count=%zu (configured=%zu)",
                   session_id_map_.session_shard_count(),
@@ -267,9 +276,8 @@ void WriteLocationManager::DoCleanup() {
 
 void WriteLocationManager::StoreMinNextSleepTimeUs(int64_t next_sleep_time_us) {
     int64_t expected = next_sleep_time_us_.load(std::memory_order_relaxed);
-    int64_t desired = std::min(expected, next_sleep_time_us);
-    while (!next_sleep_time_us_.compare_exchange_weak(expected, desired, std::memory_order_relaxed)) {
-        desired = std::min(expected, desired);
+    while (next_sleep_time_us < expected &&
+           !next_sleep_time_us_.compare_exchange_weak(expected, next_sleep_time_us, std::memory_order_relaxed)) {
     }
 }
 

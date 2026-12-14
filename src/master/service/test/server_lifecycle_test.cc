@@ -2,6 +2,8 @@
 
 #include "src/master/common/unittest.h"
 #include "src/master/config/leader_elector.h"
+#include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
 #include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/server.h"
 #include "src/master/service/service_request_executor.h"
@@ -63,4 +65,26 @@ TEST_F(ServerLifecycleTest, LeadershipLossImmediatelyClosesKvMetaAdmission) {
     server_.leader_elector_->leadership_lost_handler_();
 
     EXPECT_FALSE(server_.kv_meta_impl_->is_accepting_leader_only_requests_.load());
+}
+
+TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.service.rpc_port", "0"},
+                              {"kvcm.service.admin_rpc_port", "0"},
+                              {"kvcm.write_location_manager.session_shard_count", "37"},
+                              {"kvcm.write_location_manager.location_shard_count", "100"}}));
+    ASSERT_TRUE(server_.Init(config));
+    server_initialized_ = true;
+    ASSERT_NE(nullptr, server_.cache_manager_);
+    ASSERT_NE(nullptr, server_.cache_manager_->write_location_manager_);
+    EXPECT_EQ(64u, server_.cache_manager_->write_location_manager_->session_shard_count());
+    EXPECT_EQ(128u, server_.cache_manager_->write_location_manager_->location_shard_count());
+
+    // CacheManager::Init rejects out-of-range WriteLocationManager::Config directly.
+    auto metrics = std::make_shared<MetricsRegistry>();
+    auto registry = std::make_shared<RegistryManager>("", metrics);
+    ASSERT_TRUE(registry->Init());
+    CacheManager invalid_cm(metrics, registry);
+    EXPECT_FALSE(invalid_cm.Init(8, 100, 1000, 1000, 100, 16, {}, 3, 4, 256, 128, {}, {}, WriteLocationManager::Config{0, 128}));
 }

@@ -258,21 +258,23 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.write_location_manager.session_shard_count",
      [](const std::string &value, ServerConfig *config) {
+         uint32_t parsed = 0;
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
-             !ParseUint32Setting(value, config->write_location_manager_session_shard_count_)) {
+             !ParseUint32Setting(value, parsed) || parsed < 1 || parsed > WriteLocationManager::kMaxShardCount) {
              return false;
          }
-         return config->write_location_manager_session_shard_count_ >= 1 &&
-                config->write_location_manager_session_shard_count_ <= WriteLocationManager::kMaxShardCount;
+         config->write_location_manager_session_shard_count_ = parsed;
+         return true;
      }},
     {"kvcm.write_location_manager.location_shard_count",
      [](const std::string &value, ServerConfig *config) {
+         uint32_t parsed = 0;
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
-             !ParseUint32Setting(value, config->write_location_manager_location_shard_count_)) {
+             !ParseUint32Setting(value, parsed) || parsed < 1 || parsed > WriteLocationManager::kMaxShardCount) {
              return false;
          }
-         return config->write_location_manager_location_shard_count_ >= 1 &&
-                config->write_location_manager_location_shard_count_ <= WriteLocationManager::kMaxShardCount;
+         config->write_location_manager_location_shard_count_ = parsed;
+         return true;
      }},
     {"kvcm.cache_reclaimer.key_sampling_size_total",
      [](const std::string &value, ServerConfig *config) {

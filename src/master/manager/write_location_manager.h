@@ -38,6 +38,8 @@ public:
     WriteLocationManager();
     explicit WriteLocationManager(const Config &config);
     ~WriteLocationManager();
+    // Must be called on a single thread before Start() and before any
+    // concurrent Put/GetAndDelete/HasLocationId access.
     bool Configure(const Config &config);
     size_t session_shard_count() const noexcept { return session_id_map_.session_shard_count(); }
     size_t location_shard_count() const noexcept { return session_id_map_.location_shard_count(); }
@@ -102,6 +104,17 @@ private:
 
     class SessionIdMap {
     public:
+        static size_t RoundUpToPowerOfTwo(size_t n) noexcept {
+            if (n <= 1) {
+                return 1;
+            }
+            size_t p = 1;
+            while (p < n && p < kMaxShardCount) {
+                p <<= 1;
+            }
+            return p;
+        }
+
         explicit SessionIdMap(size_t session_shard_count = kDefaultSessionShardCount,
                               size_t location_shard_count = kDefaultLocationShardCount);
         void Reset(size_t session_shard_count, size_t location_shard_count);
@@ -126,6 +139,9 @@ private:
             mutable std::mutex mux;
             std::unordered_map<std::string, int64_t> session_id_map_impl;
             std::map<int64_t, ExpireUnitPtr> unit_map;
+            // Updated only under mux with release store; read lock-free by Size()/Empty().
+            // Fits in the existing 64B alignment padding with zero extra memory.
+            std::atomic<size_t> size{0};
         };
 
         struct alignas(64) LocationShard {
@@ -135,23 +151,14 @@ private:
             std::unordered_map<std::string, std::size_t> location_id_index;
         };
 
-        static size_t RoundUpToPowerOfTwo(size_t n) noexcept {
-            if (n <= 1) {
-                return 1;
-            }
-            size_t p = 1;
-            while (p < n && p < kMaxShardCount) {
-                p <<= 1;
-            }
-            return p;
-        }
+        static size_t MixHash(size_t h) noexcept { return h ^ (h >> 32); }
 
         size_t SessionShardIndex(const std::string &write_session_id) const noexcept {
-            return std::hash<std::string>{}(write_session_id) & session_shard_mask_;
+            return MixHash(std::hash<std::string>{}(write_session_id)) & session_shard_mask_;
         }
 
         size_t LocationShardIndex(const std::string &location_id) const noexcept {
-            return std::hash<std::string>{}(location_id) & location_shard_mask_;
+            return MixHash(std::hash<std::string>{}(location_id)) & location_shard_mask_;
         }
 
         void AddToLocationIndex(const std::vector<std::string> &location_ids);
@@ -163,14 +170,13 @@ private:
         size_t location_shard_mask_ = 0;
         std::unique_ptr<SessionShard[]> session_shards_;
         std::unique_ptr<LocationShard[]> location_shards_;
-        std::atomic<size_t> total_size_{0};
     };
 
     SessionIdMap session_id_map_;
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;
-    std::atomic_int64_t next_sleep_time_us_;
+    alignas(64) std::atomic_int64_t next_sleep_time_us_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
 };
