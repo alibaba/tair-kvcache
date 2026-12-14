@@ -220,6 +220,11 @@ kvcm.metrics.reporter_type=local
 # 传递给metrics reporter的配置值
 kvcm.metrics.reporter_config
 
+# 统一监控指标名称前缀（独立于具体监控后端，对应环境变量 kvcm_metrics_prefix）；默认空。
+# 未显式配置各后端专用前缀（如 kvcm.metrics.prometheus_prefix 或扩展后端自有前缀）时生效；
+# 专用配置优先级高于该统一前缀。
+kvcm.metrics.prefix=
+
 # 公共环境变量 tag 映射，格式为 tag名=环境变量名，多个映射用逗号分隔；默认空
 kvcm.metrics.env_tag_mappings=
 
@@ -232,7 +237,7 @@ kvcm.metrics.redis_health_probe_enabled=true
 # 是否开启Prometheus metrics端点（GET /metrics），默认true
 kvcm.metrics.enable_prometheus=true
 
-# Prometheus metrics名称前缀，默认kvcm
+# Prometheus metrics名称前缀；未配置时优先使用 kvcm.metrics.prefix，均未配置时默认 kvcm
 kvcm.metrics.prometheus_prefix=kvcm
 
 # Event publisher 配置。log 和 optimizer 默认开启；optimizer.enable=false 可禁用。

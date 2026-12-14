@@ -19,8 +19,10 @@ public:
     static const char *SupportedTypes();
 
     bool Init(std::shared_ptr<CacheManager> cache_manager, std::shared_ptr<MetricsRegistry> metrics_registry);
-    [[nodiscard]] std::shared_ptr<MetricsReporter>
-    Create(const std::string &type, const std::string &config, const MetricsTags &common_tags = {}) const;
+    [[nodiscard]] std::shared_ptr<MetricsReporter> Create(const std::string &type,
+                                                          const std::string &config,
+                                                          const MetricsTags &common_tags = {},
+                                                          const std::string &metrics_prefix = "") const;
 
 private:
     std::shared_ptr<CacheManager> cache_manager_;

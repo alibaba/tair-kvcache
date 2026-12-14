@@ -93,6 +93,7 @@ public:
     uint64_t GetCacheGcEventReportActionBatchSize() const { return cache_gc_event_report_action_batch_size_; }
     const std::string &metrics_reporter_type() { return metrics_reporter_type_; }
     const std::string &metrics_reporter_config() { return metrics_reporter_config_; }
+    const std::string &metrics_prefix() const { return metrics_prefix_; }
     const MetricsTags &metrics_common_tags() const { return metrics_common_tags_; }
     const MetricsTags &prometheus_common_tags() const { return prometheus_common_tags_; }
     int64_t metrics_report_interval_ms() { return metrics_report_interval_ms_; }
@@ -120,6 +121,7 @@ private:
     bool ParseFromEnviron(const EnvironMap &environ);
     void UpdateEnviron(EnvironMap &environ);
     bool ResolveMetricsEnvTags();
+    void ResolveMetricsPrefix();
 
 private:
     static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
@@ -182,12 +184,14 @@ private:
     uint64_t cache_gc_event_report_action_batch_size_ = 0;
     std::string metrics_reporter_type_ = "local";
     std::string metrics_reporter_config_;
+    std::string metrics_prefix_;
     std::string metrics_env_tag_mappings_;
     MetricsTags metrics_common_tags_;
     MetricsTags prometheus_common_tags_;
     int64_t metrics_report_interval_ms_ = 0;
     bool redis_health_probe_enabled_ = true;
     bool enable_prometheus_ = true;
+    std::string prometheus_prefix_override_;
     std::string prometheus_prefix_ = "kvcm";
     std::string event_publishers_configs_;
     std::string advertised_host_;

@@ -545,8 +545,8 @@ void Server::CreateMetricsReporter() {
     metrics_reporter_factory_->Init(cache_manager_, metrics_registry_);
     auto reporter_type = config_.metrics_reporter_type();
     auto reporter_config = config_.metrics_reporter_config();
-    metrics_reporter_ =
-        metrics_reporter_factory_->Create(reporter_type, reporter_config, config_.metrics_common_tags());
+    metrics_reporter_ = metrics_reporter_factory_->Create(
+        reporter_type, reporter_config, config_.metrics_common_tags(), config_.metrics_prefix());
     if (metrics_reporter_ && leader_elector_) {
         // Hold the elector weakly: the metrics loop thread can still run one
         // last ReportInterval() while the server tears its members down.

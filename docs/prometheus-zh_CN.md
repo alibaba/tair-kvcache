@@ -37,12 +37,13 @@ kvcm_data_storage_storage_usage_ratio
 
 ## 配置
 
-以下两个配置项控制 Prometheus 端点：
+以下配置项控制 Prometheus 端点及指标前缀：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `kvcm.metrics.enable_prometheus` | `true` | 启用/禁用 `GET /metrics` 端点 |
-| `kvcm.metrics.prometheus_prefix` | `kvcm` | 所有指标名称的前缀 |
+| `kvcm.metrics.prefix` | 空 | 统一监控指标前缀（环境变量 `kvcm_metrics_prefix`），同时提供给 Prometheus 和各 MetricsReporter（含扩展后端） |
+| `kvcm.metrics.prometheus_prefix` | `kvcm` | Prometheus 专用指标名称前缀；优先级高于 `kvcm.metrics.prefix`，未配置时回退到 `kvcm.metrics.prefix`（均未配置时为 `kvcm`） |
 
 可通过配置文件、`--env` 启动参数或环境变量进行设置：
 
@@ -50,7 +51,10 @@ kvcm_data_storage_storage_usage_ratio
 # 禁用端点
 kv_cache_manager_bin -e 'kvcm.metrics.enable_prometheus=false'
 
-# 修改指标名称前缀
+# 统一设置所有监控后端的指标前缀（也可以用环境变量 kvcm_metrics_prefix=myapp）
+kv_cache_manager_bin -e 'kvcm.metrics.prefix=myapp'
+
+# 仅覆盖 Prometheus 指标名称前缀
 kv_cache_manager_bin -e 'kvcm.metrics.prometheus_prefix=myapp'
 ```
 

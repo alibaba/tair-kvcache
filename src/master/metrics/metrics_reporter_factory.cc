@@ -63,7 +63,8 @@ bool MetricsReporterFactory::Init(std::shared_ptr<CacheManager> cache_manager,
 
 std::shared_ptr<MetricsReporter> MetricsReporterFactory::Create(const std::string &type,
                                                                 const std::string &config,
-                                                                const MetricsTags &common_tags) const {
+                                                                const MetricsTags &common_tags,
+                                                                const std::string &metrics_prefix) const {
     const auto reporter_type = ParseMetricsReporterType(type);
     if (reporter_type == MetricsReporterType::kUnsupported) {
         KVCM_LOG_ERROR("unsupported metrics reporter type [%s], supported types: %s", type.c_str(), SupportedTypes());
@@ -71,24 +72,22 @@ std::shared_ptr<MetricsReporter> MetricsReporterFactory::Create(const std::strin
     }
 
     KVCM_LOG_INFO("creating metrics reporter with type: %s", type.empty() ? "local (default)" : type.c_str());
+    std::shared_ptr<MetricsReporter> reporter;
     if (reporter_type == MetricsReporterType::kExtension) {
-        auto reporter = CreateExtensionReporter();
-        reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
-        return reporter;
+        reporter = CreateExtensionReporter();
     } else if (reporter_type == MetricsReporterType::kLocal) {
-        auto reporter = std::make_shared<LocalMetricsReporter>();
-        reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
-        return reporter;
+        reporter = std::make_shared<LocalMetricsReporter>();
     } else if (reporter_type == MetricsReporterType::kLogging) {
-        auto reporter = std::make_shared<LoggingMetricsReporter>();
-        reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
-        return reporter;
+        reporter = std::make_shared<LoggingMetricsReporter>();
     } else if (reporter_type == MetricsReporterType::kDummy) {
-        auto reporter = std::make_shared<DummyMetricsReporter>();
-        reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
-        return reporter;
+        reporter = std::make_shared<DummyMetricsReporter>();
     }
-    return nullptr;
+    if (!reporter) {
+        return nullptr;
+    }
+    reporter->SetMetricsPrefix(metrics_prefix);
+    reporter->Init(cache_manager_, metrics_registry_, config, common_tags);
+    return reporter;
 }
 
 } // namespace kv_cache_manager

@@ -1,3 +1,5 @@
+#include <fstream>
+
 #include "src/master/common/env_util.h"
 #include "src/master/common/unittest.h"
 #include "src/master/service/server_config.h"
@@ -476,6 +478,78 @@ TEST_F(ServerConfigTest, MetricsEnvTagsRejectMalformedAndDuplicateMappings) {
         ServerConfig config;
         EXPECT_FALSE(config.Parse("", {{"kvcm.metrics.env_tag_mappings", mappings}})) << mappings;
         EXPECT_TRUE(config.metrics_common_tags().empty());
+    }
+}
+
+TEST_F(ServerConfigTest, MetricsPrefixResolvesWithBackendOverridePrecedence) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.metrics_prefix().empty());
+    EXPECT_EQ("kvcm", config.prometheus_prefix());
+
+    // Unified prefix applies to metrics_prefix() and Prometheus when no override is set.
+    ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", "kvs_master"}}));
+    EXPECT_EQ("kvs_master", config.metrics_prefix());
+    EXPECT_EQ("kvs_master", config.prometheus_prefix());
+
+    // Explicit prometheus_prefix takes precedence over unified prefix.
+    ASSERT_TRUE(
+        config.Parse("", {{"kvcm.metrics.prefix", "kvs_master"}, {"kvcm.metrics.prometheus_prefix", "custom_prom"}}));
+    EXPECT_EQ("kvs_master", config.metrics_prefix());
+    EXPECT_EQ("custom_prom", config.prometheus_prefix());
+
+    // Explicit prometheus_prefix="kvcm" still overrides unified prefix.
+    ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", "kvs_master"}, {"kvcm.metrics.prometheus_prefix", "kvcm"}}));
+    EXPECT_EQ("kvs_master", config.metrics_prefix());
+    EXPECT_EQ("kvcm", config.prometheus_prefix());
+
+    // Empty unified prefix falls back to default "kvcm" for Prometheus.
+    ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", ""}}));
+    EXPECT_TRUE(config.metrics_prefix().empty());
+    EXPECT_EQ("kvcm", config.prometheus_prefix());
+
+    // Clearing a file-level prometheus_prefix override falls back to unified prefix.
+    const std::string config_file = GetPrivateTestRuntimeDataPath() + "/metrics_prefix_override.conf";
+    {
+        std::ofstream out(config_file);
+        ASSERT_TRUE(out.is_open());
+        out << "kvcm.metrics.prefix=from_file\n";
+        out << "kvcm.metrics.prometheus_prefix=file_prom\n";
+    }
+    ASSERT_TRUE(config.Parse(config_file, {}));
+    EXPECT_EQ("from_file", config.metrics_prefix());
+    EXPECT_EQ("file_prom", config.prometheus_prefix());
+
+    ASSERT_TRUE(config.Parse(config_file, {{"kvcm.metrics.prometheus_prefix", ""}}));
+    EXPECT_EQ("from_file", config.metrics_prefix());
+    EXPECT_EQ("from_file", config.prometheus_prefix());
+
+    // Re-parsing without prefix must not retain state from earlier Parse calls.
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.metrics_prefix().empty());
+    EXPECT_EQ("kvcm", config.prometheus_prefix());
+}
+
+TEST_F(ServerConfigTest, MetricsPrefixUsesEnvironmentPrecedence) {
+    ServerConfig config;
+    {
+        ScopedEnv underscore("kvcm_metrics_prefix", "kvs_master");
+        ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", "from_arg"}}));
+        EXPECT_EQ("kvs_master", config.metrics_prefix());
+        EXPECT_EQ("kvs_master", config.prometheus_prefix());
+
+        // Backend-specific env overrides Prometheus while keeping unified prefix for reporters.
+        ScopedEnv prom_override("kvcm_metrics_prometheus_prefix", "prom_only");
+        ASSERT_TRUE(config.Parse("", {}));
+        EXPECT_EQ("kvs_master", config.metrics_prefix());
+        EXPECT_EQ("prom_only", config.prometheus_prefix());
+    }
+    {
+        ScopedEnv underscore("kvcm_metrics_prefix", "from_underscore");
+        ScopedEnv dotted("kvcm.metrics.prefix", "from_dotted");
+        ASSERT_TRUE(config.Parse("", {}));
+        EXPECT_EQ("from_dotted", config.metrics_prefix());
+        EXPECT_EQ("from_dotted", config.prometheus_prefix());
     }
 }
 

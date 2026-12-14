@@ -380,6 +380,11 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->metrics_reporter_config_ = value;
          return true;
      }},
+    {"kvcm.metrics.prefix",
+     [](const std::string &value, ServerConfig *config) {
+         config->metrics_prefix_ = value;
+         return true;
+     }},
     {"kvcm.metrics.env_tag_mappings",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_env_tag_mappings_ = value;
@@ -416,7 +421,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.metrics.prometheus_prefix",
      [](const std::string &value, ServerConfig *config) {
-         config->prometheus_prefix_ = value;
+         config->prometheus_prefix_override_ = value;
          return true;
      }},
     {"kvcm.metrics.revisit_interval_buckets",
@@ -439,7 +444,18 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         fprintf(stderr, "Parse config from environ failed\n");
         return false;
     }
+    ResolveMetricsPrefix();
     return ResolveMetricsEnvTags();
+}
+
+void ServerConfig::ResolveMetricsPrefix() {
+    if (!prometheus_prefix_override_.empty()) {
+        prometheus_prefix_ = prometheus_prefix_override_;
+    } else if (!metrics_prefix_.empty()) {
+        prometheus_prefix_ = metrics_prefix_;
+    } else {
+        prometheus_prefix_ = "kvcm";
+    }
 }
 
 bool ServerConfig::ResolveMetricsEnvTags() {
@@ -509,9 +525,13 @@ void ServerConfig::UpdateDefaultConfig() {
     get_host_cache_state_full_access_log_ = false;
     kv_meta_enabled_ = false;
     metrics_reporter_type_ = "local";
+    metrics_prefix_.clear();
     metrics_env_tag_mappings_.clear();
     metrics_common_tags_.clear();
     prometheus_common_tags_.clear();
+    enable_prometheus_ = true;
+    prometheus_prefix_override_.clear();
+    prometheus_prefix_ = "kvcm";
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
     leader_elector_lease_ms_ = 10000;

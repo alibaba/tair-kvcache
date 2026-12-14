@@ -89,3 +89,23 @@ TEST_F(MetricsReporterFactoryTest, CommonTagsAreProvidedToEveryBackend) {
         }
     }
 }
+
+TEST_F(MetricsReporterFactoryTest, MetricsPrefixIsProvidedToEveryBackend) {
+    auto metrics_registry = std::make_shared<MetricsRegistry>();
+    auto registry_manager = std::make_shared<RegistryManager>("", metrics_registry);
+    auto cache_manager = std::make_shared<CacheManager>(metrics_registry, registry_manager);
+    ASSERT_TRUE(factory_->Init(cache_manager, metrics_registry));
+    std::vector<std::string> types{"", "dummy", "local", "logging"};
+    if (*ExtensionReporterName()) {
+        types.emplace_back(ExtensionReporterName());
+    }
+    for (const auto &type : types) {
+        auto default_reporter = factory_->Create(type, "");
+        ASSERT_NE(nullptr, default_reporter) << type;
+        EXPECT_TRUE(default_reporter->GetMetricsPrefix().empty()) << type;
+
+        auto prefixed_reporter = factory_->Create(type, "", {}, "kvs_master");
+        ASSERT_NE(nullptr, prefixed_reporter) << type;
+        EXPECT_EQ("kvs_master", prefixed_reporter->GetMetricsPrefix()) << type;
+    }
+}

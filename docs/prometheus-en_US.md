@@ -38,12 +38,13 @@ kvcm_data_storage_storage_usage_ratio
 
 ## Configuration
 
-Two config keys control the Prometheus endpoint:
+The following config keys control the Prometheus endpoint and metric prefix:
 
 | Key | Default | Description |
 |---|---|---|
 | `kvcm.metrics.enable_prometheus` | `true` | Enable/disable the `GET /metrics` endpoint |
-| `kvcm.metrics.prometheus_prefix` | `kvcm` | Prefix prepended to all metric names |
+| `kvcm.metrics.prefix` | empty | Unified metric prefix (env `kvcm_metrics_prefix`) shared across Prometheus and MetricsReporter backends (including extensions) |
+| `kvcm.metrics.prometheus_prefix` | `kvcm` | Prometheus-specific prefix; overrides `kvcm.metrics.prefix` when set, otherwise falls back to `kvcm.metrics.prefix` (or `kvcm` if both are unset) |
 
 Set via config file, `--env` flag, or environment variable:
 
@@ -51,7 +52,10 @@ Set via config file, `--env` flag, or environment variable:
 # Disable the endpoint
 kv_cache_manager_bin -e 'kvcm.metrics.enable_prometheus=false'
 
-# Change the metric name prefix
+# Set a unified prefix across metrics backends (or export kvcm_metrics_prefix=myapp)
+kv_cache_manager_bin -e 'kvcm.metrics.prefix=myapp'
+
+# Override the Prometheus metric name prefix only
 kv_cache_manager_bin -e 'kvcm.metrics.prometheus_prefix=myapp'
 ```
 
