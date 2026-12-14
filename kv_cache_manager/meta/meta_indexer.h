@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kv_cache_manager/config/meta_indexer_config.h"
@@ -103,6 +104,12 @@ public:
     Result ReadModifyWriteBlock(RequestContext *request_context,
                                 const KeyVector &keys,
                                 const BlockIdsOnlyModifierFunc &modifier) noexcept;
+    Result ReadModifyWriteAllLocations(RequestContext *request_context,
+                                       const KeyVector &keys,
+                                       const AllLocationsModifierFunc &modifier) noexcept;
+    Result UpdateCacheKeyMeta(RequestContext *request_context,
+                              const KeyVector &keys,
+                              std::string_view cache_key_meta) noexcept;
     // Location-level RMW for updates and deletes of existing keys.
     // Use targeted RMW for upserts that can create keys.
     // Simple DELETING transitions remove metadata immediately; explicit
@@ -239,6 +246,11 @@ public:
 
 private:
     class ScopedBatchLock;
+
+    Result ReadModifyWriteBlockImpl(RequestContext *request_context,
+                                    const KeyVector &keys,
+                                    const BlockIdsOnlyModifierFunc &ids_modifier,
+                                    const AllLocationsModifierFunc &all_modifier) noexcept;
 
     ErrorCode ValidateSimpleLocation(const CacheLocationReadView &location, bool validate_uri) const noexcept;
     void ValidateSimpleReadResults(size_t key_count,

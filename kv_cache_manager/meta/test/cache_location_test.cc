@@ -7,6 +7,26 @@ using namespace kv_cache_manager;
 
 class CacheLocationTest : public TESTBASE {};
 
+TEST_F(CacheLocationTest, OpaqueKeyMetaSurvivesCopyAndStorageRecovery) {
+    CacheLocation loc;
+    const auto legacy_json = loc.ToJsonString();
+    for (const auto &meta : {std::string("P"), std::string("\0", 1), std::string("\xff\0D", 3), std::string(256, 'm')}) {
+        loc.set_cache_key_meta(meta);
+        CacheLocation copy(loc);
+        loc.set_cache_key_meta("");
+        ASSERT_EQ(meta, copy.cache_key_meta());
+        CacheLocation moved(std::move(copy));
+        EXPECT_EQ(meta, moved.cache_key_meta());
+        const auto json = moved.ToJsonString();
+        EXPECT_EQ(std::string::npos, json.find('\xff'));
+        LocationIdInterner interner;
+        ASSERT_TRUE(loc.FromJsonStringInterned(json, interner));
+        EXPECT_EQ(meta, loc.cache_key_meta());
+        ASSERT_TRUE(loc.FromJsonString(legacy_json));
+        EXPECT_TRUE(loc.cache_key_meta().empty());
+    }
+}
+
 TEST_F(CacheLocationTest, DefaultLocationSpecChecksumIsAbsent) {
     LocationSpec spec("tp0", "file://x/y?offset=0&size=1024");
     EXPECT_EQ(spec.checksum(), "");

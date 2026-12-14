@@ -144,7 +144,8 @@ public:
                           CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy,
                           const CheckLocDataExistFunc &check_loc_data_exist,
-                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
@@ -159,7 +160,8 @@ public:
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
                                    const CheckLocDataExistFunc &check_loc_data_exist,
-                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                   const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const KeyVector &keys,
                                             LocationsPerKey &out_locations,
@@ -215,7 +217,8 @@ public:
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -289,7 +292,8 @@ public:
     ErrorCode BatchAddLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
-                               std::vector<AddLocationResult> &out_results);
+                               std::vector<AddLocationResult> &out_results,
+                               const LocationIdVector &metadata_source_ids = {});
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.
@@ -612,7 +616,8 @@ private:
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                          const std::vector<std::string> &requested_specs) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
