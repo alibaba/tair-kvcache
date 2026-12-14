@@ -48,7 +48,7 @@ HTTP/gRPC 接入层，使用 `routing/` 按业务键选列、广播所有列、�
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
 | **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 KVMeta 默认关闭，启用时将 KVMetaService 注册到主 gRPC listener。 |
-| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`SchedulePlanExecutor`、`StartupConfigLoader` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
+| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC、分层迁移与副本补齐等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicaTopUpWorker`、`SchedulePlanExecutor`、`StartupConfigLoader` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
 | **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 维护 cache key → `CacheLocation` 的索引，提供 Get/Put/CAS/Sample 与分片锁；`MetaStorageBackendManager` 组合 local、Redis、memory-primary + async Redis 等后端并负责恢复/备份。`CacheLocation` 是被广泛共享的核心类型。 |
 | **config** | `config/` | 配置模型 + 注册表 + HA 协调层。定义 Instance Group/Instance/Storage/Quota/回收/迁移等配置对象；`RegistryManager` 持久化实例注册信息（local/Redis registry backend）；`CoordinationBackend`（memory/file/redis）+ `LeaderElector` 提供一主多备的分布式选主。 |
 | **data_storage** | `data_storage/` | 可插拔的 KVCache 数据存储后端。`DataStorageManager` 管理后端集合、URI、健康探测与水位；`DataStorageBackend` 抽象物理存储；`EventReportBackend` 维护 EventReport 类型的 Reporter/Snapshot 状态与 GC 清理判定；`DataStorageUri` 统一位置描述。内置/可选后端：HF3FS、NFS、TairMemPool（DRAM/SSD）、Mooncake（构建开关）、VCNS HF3FS（构建开关）、EventReport（L1.5/L2）与 Dummy。 |
@@ -346,7 +346,7 @@ sequenceDiagram
 
 Reclaim、系统任务和 Migration 共用进程级 `SchedulePlanExecutor`。ready task 按 `Reclaim → System → Migration Continuation → Migration Prepare` 的顺序选择；Prepare、Copy 和迁移 cleanup 共同受 migration worker budget 约束。budget 必须小于线程池总大小，以保证长时间 Backend Create/Copy 不能占满所有 worker，至少有一个 worker 不会被 Migration 占用。任务优先级只影响尚未运行的任务，不能抢占已经执行的任务。参数约束和默认值见[配置指南](../configuration.md#scheduleplanexecutor-线程与迁移预算)。
 
-Migration 的背压分两层：活跃 Copy 数与 queued/running Prepare 数用于 Reclaimer 的跨轮提前剪枝，`MigrationManager::BatchSubmit` 再对 Instance Group Copy 并发做原子硬准入。同一 `generation + instance group + instance + source + target` 最多存在一个 queued/running Prepare，避免 Backend Create 变慢时 cron 重复堆积同一路由。Copy 路径还会在目标 `CLS_WRITING` 对 Reclaimer 可见前写入 active-task reservation，防止孤儿清理误删正在准备或执行的目标。
+Migration 的背压分两层：活跃 Copy 数与 queued/running Prepare 数用于 Reclaimer 的跨轮提前剪枝，`MigrationManager::BatchSubmit` 再对 Instance Group Copy 并发做原子硬准入。同一 `generation + instance group + instance + source + target` 最多存在一个 queued/running Prepare，避免 Backend Create 变慢时 cron 重复堆积同一路由。Copy 路径还会在目标 `CLS_WRITING` 对 Reclaimer 可见前写入 active-task reservation，防止孤儿清理误删正在准备或执行的目标。副本补齐走另一条独立的投递与预留通道，不复用本节的两层背压、活跃任务表和 Instance Group Copy 并发硬限制，边界见 4.11。
 
 ```mermaid
 flowchart LR
@@ -402,7 +402,7 @@ flowchart LR
 
 ### 4.9 HA 故障转移
 
-`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、启动 MigrationManager，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再 join GC、停止 MigrationManager，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
+`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、启动 MigrationManager 与副本补齐 worker，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再 join GC、停止 MigrationManager，随后停止副本补齐 worker，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。副本补齐 worker 的停止位置受两条约束：其投递方 `GetCacheLocation` 属 leader-only，排空之后不再有读线程投递；而 `DoCleanup` 会清空读路径的去重标记，因此停止必须早于它。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
 
 `CacheManager` 使用独立的有界 worker 恢复 Instance，每任务持有自己的 `RequestContext`，执行前在 CacheManager 的
 `metrics_lifecycle` 共享锁内重新读取 Registry；已删除的快照条目直接跳过，不重新注册。
@@ -430,8 +430,35 @@ Optimizer 作为客户端通过 `ServiceDiscoveryFactory` 获取 KVCM seed endpo
 Cache GC 跳过带完整 KVMeta schema marker 的 instance，固定 block 分配和 `TransferClient` 不变。详见
 [KVMeta EMB Cache 设计](kv_meta_object_storage.md)。
 
+### 4.11 副本补齐（draining 节点上的读命中触发）
+
+存储节点进入 draining 后仍保持 `healthy=true` 并继续服务已有数据，但不再接受新分配。读路径若命中 draining 节点上的 `CLS_SERVING` Location，该副本会随节点下线而消失。`ReplicaTopUpWorker` 在健康节点上补出第二份副本，使数据在下线窗口内平滑迁移。该能力由 `kvcm.top_up.enabled` 控制，默认关闭。
+
+**归属与生命周期。** worker 由 `CacheManager` 持有，只在 Leader 上运行，不接入共享的 `SchedulePlanExecutor`。启停位置与其约束见 4.9。
+
+**触发与 draining 判定。** `CacheManager::MarkDrainingHits` 在读路径上、`FilterLocationSpecByName` 之前扫描结果，对每个 `CLS_SERVING` Location 解析 spec URI，并按位置取回 block key。`CacheLocation` 不携带 block key，只能依赖下标对齐：`QT_PREFIX_MATCH` 会按 `block_mask` 过滤 key，因此传入的是过滤后的列表，`QT_BATCH_GET` 与 `QT_REVERSE_ROLL_SW_MATCH` 本身即与结果同序。无法归属的项跳过，宁漏勿错。draining 状态经 `DataStorageManager` 转发到 `DataStorageBackend` 的 `IsOnDrainingNode` 与 `GetDrainingDeadline`；两者是带默认实现的虚接口，默认分别返回「无节点在下线」与 0，因此未适配的后端行为不变，节点级 draining 信息由部署侧后端自行上报。
+
+**准入与背压。** 并发闸门就是 worker 线程数：`max_concurrency` 个线程即最大在途 copy 批数，`backend->Copy` 是同步的，不再另设字节限流。队列有界（`queue_capacity`），`Submit` 在队列满或已停止接单时立即返回 false，读路径不因此阻塞。单次出队上限为 `batch_size`，同一批共享一次 `BatchAddLocation` 与一次 Copy。若剩余下线窗口不足 `min_remaining_ms`，任务被丢弃并停止接单，避免产生「dst 已分配但 copy 未完成」的悬挂态；Meta 未上报 deadline 时以 `fallback_grace_ms` 作为本地兜底窗口，起点即本次读到的时刻。
+
+**去重标记。** `CacheManager` 侧维护 `top_up_marked_keys_`，键为 `instance_id/block_key/源 location id`，容量上限 `mark_dedup_capacity`。查表与插入必须在同一临界区内完成，否则并发读线程会为同一 block 补出多份副本。集合满即停止接受新标记并计数，既不驱逐已有标记，也不为让出槽位而拖慢读路径。标记只在任务失败时由终结回调释放；成功则保留，避免热点 block 被反复补齐。`DoCleanup` 统一清空。
+
+**目标预留与回收边界。** worker 按 `(instance_id, block_key)` 维护 `active_destinations_`，每个条目记录 `preparing` 计数与已回填的 `bound` id 集合。同一 block 的多个并发目标各自独立持有一份预留，注销时只释放自己那一份，归零才擦除条目；若每个 block 只存一个目标 id，绑定会被后来者覆盖，而任一 scope guard 先跑就会擦掉共享条目，回收路径随即把仍在 copy 的另一个目标判为孤儿。`CacheReclaimer`（两处）与 `CacheGarbageCollector`（一处）在把 `CLS_WRITING` 判为孤儿之前先查 `HasActiveTopUpDestination`。该机制与 4.6 中 Migration 的 active-task reservation 是两套独立通道：补齐不复用 Migration 的两层背压、活跃任务表与 Instance Group Copy 并发硬限制，任务也不携带 instance group。
+
+**执行流程。** 一个 Location 的全部 spec 一起补齐，即使只有部分 spec 落在 draining 节点上：这样目标副本的 spec 集合与源一致，也不破坏选路策略只看 `location_specs().front().uri()` 的既有假设。
+
+1. 在目标存储上分配 dst，得到 URI。分配部分失败时先扫完整个响应、收集全部成功项再判定，否则失败点之后的成功分配既不会被收集也不会被释放，而此时尚无元数据，按元数据扫描的 GC 也发现不了。
+2. 先登记目标预留，再由 `BatchAddLocation` 把 dst 发布为 `CLS_WRITING`。登记必须先于发布，否则回收路径可能在预留生效前就看到该 `CLS_WRITING`。
+3. `Copy` 搬运字节。
+4. 提升前复核源身份：要求源 location id 与 `CLS_SERVING` 状态匹配，提交方携带 `create_time` 时一并比对，用于识别「原 location 已删除、随机 id 被新 location 复用」；未携带（值为 0）则只按 id 与状态复核。读路径返回的是 `SelectAndMergeValidLocations` 合成的聚合视图，其 id 形如 `<源 id>_merged` 并继承 winner 的 `create_time`，而 location id 取自不含下划线的字符集，故剥离后缀无歧义。复核不通过即按 source lost 丢弃目标而不提升，否则并发的 `RemoveCache`/`TrimCache` 会被复活。
+5. 复核通过后由 `BatchCASLocationStatus` 提升到 `CLS_SERVING`。
+6. 任一步失败：CAS 到 `CLS_DELETING`，删除 URI，再删除元数据。URI 未全部删除成功时保留 `CLS_DELETING` 元数据，让按元数据扫描的 GC 重新发现并重试；若此时删掉元数据，GA 将永久失去引用、任何清理路径都无法再发现它。状态未推进到 `CLS_DELETING` 时不删 URI，因为并发者可能已接管或删除该 location，而删除流水线会连带回收 URI。
+
+**依赖方向。** 上述调用沿 manager → config（Registry / DataStorageManager）→ data_storage 与 meta 的既有链路进行，与 4.6 的 Migration Copy 一致，不新增模块或依赖边。
+
+**已知边界。** 补齐产生的副本对 `RemoveInstance` 的实例排空不可见：该路径只选中排空时已存在的 Location，而在途目标尚未发布或刚刚发布。因此在会执行实例移除的环境中不应开启 `kvcm.top_up.enabled`。参数、默认值与取值范围见[配置指南](../configuration.md)。
+
 ---
 
 ## 5. 修改功能前的提示
 
-修改某个模块前，先对照第 3 节的依赖关系图与第 4 节的运行时流程，确认它的上游（谁依赖它、会被它影响）和下游（它依赖谁、受谁约束），不要遗漏被依赖方带来的约束。尤其注意 3.2 的两条反向边、`CacheLocation` 的生命周期与状态流转约束，以及改动 `protocol` proto 时需遵循 [proto 修改指南](../develop/proto_modification_guide.md)。涉及元数据面行为时，同时检查 C++ `MetaClient`、Python `KvCacheManagerClient`/`manager_client` 与 Java `client_java` 的语义一致性；涉及 EventReport 时，先确认 reporter lifecycle、snapshot generation 与 Leader-only 约束。
+修改某个模块前，先对照第 3 节的依赖关系图与第 4 节的运行时流程，确认它的上游（谁依赖它、会被它影响）和下游（它依赖谁、受谁约束），不要遗漏被依赖方带来的约束。尤其注意 3.2 的两条反向边、`CacheLocation` 的生命周期与状态流转约束，以及改动 `protocol` proto 时需遵循 [proto 修改指南](../develop/proto_modification_guide.md)。涉及元数据面行为时，同时检查 C++ `MetaClient`、Python `KvCacheManagerClient`/`manager_client` 与 Java `client_java` 的语义一致性；涉及 EventReport 时，先确认 reporter lifecycle、snapshot generation 与 Leader-only 约束。改动容量回收、后台 GC、实例移除或 `DoCleanup` 的清理顺序时，先对照 4.11 确认副本补齐的目标预留与去重标记：`CacheReclaimer` 与 `CacheGarbageCollector` 在把 `CLS_WRITING` 判为孤儿前会查询 `HasActiveTopUpDestination`，该判定点与去重标记的清空时机共同决定在途补齐目标的生命周期。
