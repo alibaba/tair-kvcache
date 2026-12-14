@@ -217,7 +217,7 @@ excess   = group_usage - target
 
 回收指标分别记录提交对象/字节、实际成功删除 metadata 的对象/字节和物理删除成功的对象/字节；任务完成批数不能当作对象回收 QPS。pending 最老时长、额度超时及限额跳过可用于定位停滞。当前没有长期 DELETING 的自动修复或物理失败持久化重试队列，失败或取消仍可能留下孤儿 allocation。读取安全要求 grace 覆盖完整读取时间及调度抖动。
 
-Registry 前缀为 `kv_meta.`，SG52 KMonitor 完整前缀为 `kvcm_service.kv_meta.`。
+Registry 前缀为 `kv_meta.`。
 
 - `reclaim.capacity_bytes` / `reclaim.usage_bytes` / `reclaim.target_bytes` 分别是配额、当前用量和 LRU 回收目标。
 - `reclaim.rejected_keys_total{reason}` 对每个已检查且未选中的 key 计一次。`pending` 表示已有任务，`metadata_unavailable` 涵盖缺失和读取失败，`no_serving_location` 表示没有可选 KVMeta SERVING location，`invalid_location` 表示 location 校验失败，`uncertain_commit` 表示尚未确认提交。
@@ -230,7 +230,7 @@ Registry 前缀为 `kv_meta.`，SG52 KMonitor 完整前缀为 `kvcm_service.kv_m
 - `active_write_sessions`、`write_session_capacity`、`write_session_rejected_total`：会话容量和拒绝。
 - `mutation_lock_wait_us` / `mutation_lock_hold_us` / `mutation_lock_count`：累计等待/持有微秒与次数，窗口增量相除得到平均耗时。
 
-累计计数在 KMonitor 中按累计 Gauge 上报，应在查询侧计算窗口增量/时间；Prometheus 使用 counter 的 rate。例如对象回收速度为 `rate(kvcm_kv_meta_reclaim_deleted_objects_total[1m])`。旧 `reclaim.deleted_count` / `reclaim.deleted_bytes` 是最后完成批次的 Gauge，不代表每秒速度。
+Prometheus 累计计数使用 counter 的 rate。例如对象回收速度为 `rate(kvcm_kv_meta_reclaim_deleted_objects_total[1m])`。旧 `reclaim.deleted_count` / `reclaim.deleted_bytes` 是最后完成批次的 Gauge，不代表每秒速度。
 
 ### 6.1 吞吐和容量预算
 
