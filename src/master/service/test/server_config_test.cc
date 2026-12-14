@@ -314,17 +314,33 @@ TEST_F(ServerConfigTest, HttpReportEventBodyBudgetValidation) {
 TEST_F(ServerConfigTest, GrpcCompletionQueueThreads) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(2u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(0u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(2u, config.ResolveServiceGrpcCqThreadNum(0));
+    EXPECT_EQ(2u, config.ResolveServiceGrpcCqThreadNum(1));
+    EXPECT_EQ(2u, config.ResolveServiceGrpcCqThreadNum(8));
+    EXPECT_EQ(4u, config.ResolveServiceGrpcCqThreadNum(16));
+    EXPECT_EQ(8u, config.ResolveServiceGrpcCqThreadNum(32));
+    EXPECT_EQ(16u, config.ResolveServiceGrpcCqThreadNum(64));
+    EXPECT_EQ(32u, config.ResolveServiceGrpcCqThreadNum(128));
+    EXPECT_EQ(32u, config.ResolveServiceGrpcCqThreadNum(256));
     ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_cq_thread_num", "4"}}));
     EXPECT_EQ(4u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(4u, config.ResolveServiceGrpcCqThreadNum(32));
+    ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_cq_thread_num", "48"}}));
+    EXPECT_EQ(48u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(48u, config.ResolveServiceGrpcCqThreadNum(8));
+    ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_cq_thread_num", "0"}}));
+    EXPECT_EQ(0u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(8u, config.ResolveServiceGrpcCqThreadNum(32));
     ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(2u, config.GetServiceGrpcCqThreadNum());
-    for (const auto *value : {"0", "-1", "12x", "", "4294967296"}) {
+    EXPECT_EQ(0u, config.GetServiceGrpcCqThreadNum());
+    for (const auto *value : {"-1", "12x", "", "4294967296"}) {
         EXPECT_FALSE(config.Parse("", {{"kvcm.service.grpc_cq_thread_num", value}}));
     }
     ScopedEnv env("kvcm_service_grpc_cq_thread_num", "3");
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_EQ(3u, config.GetServiceGrpcCqThreadNum());
+    EXPECT_EQ(3u, config.ResolveServiceGrpcCqThreadNum(32));
 }
 
 TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {

@@ -216,7 +216,11 @@ bool ProxyWorker::Start() {
                              grpc::InsecureServerCredentials());
     builder.RegisterService(r.control.get());
     builder.RegisterService(r.grpc_meta.get());
-    if (!r.grpc_meta->PrepareCompletionQueue(builder, r.config.GetServiceGrpcCqThreadNum())) {
+    const auto grpc_cq_thread_num = r.config.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
+    KVCM_LOG_INFO("Proxy gRPC server grpc_cq_thread_num=%u (configured=%u)",
+                  grpc_cq_thread_num,
+                  r.config.GetServiceGrpcCqThreadNum());
+    if (!r.grpc_meta->PrepareCompletionQueue(builder, grpc_cq_thread_num)) {
         return false;
     }
     r.public_server = builder.BuildAndStart();

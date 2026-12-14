@@ -331,16 +331,31 @@ protected:
         }
     }
 
-    RpcResult GetClusterInfo(grpc::ClientContext *context = nullptr, const std::string &instance_id = "") {
+    std::shared_ptr<grpc::Channel> CreateIndependentChannel() {
+        grpc::ChannelArguments args;
+        args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+        auto ch = grpc::CreateCustomChannel(
+            "127.0.0.1:" + std::to_string(port_), grpc::InsecureChannelCredentials(), args);
+        EXPECT_TRUE(ch->WaitForConnected(std::chrono::system_clock::now() + 5s));
+        return ch;
+    }
+
+    RpcResult GetClusterInfoOnChannel(const std::shared_ptr<grpc::Channel> &channel,
+                                      grpc::ClientContext *context = nullptr,
+                                      const std::string &instance_id = "") {
         grpc::ClientContext default_context;
         default_context.set_deadline(std::chrono::system_clock::now() + 5s);
-        auto stub = proto::meta::MetaService::NewStub(channel_);
+        auto stub = proto::meta::MetaService::NewStub(channel);
         proto::meta::GetClusterInfoRequest request;
         request.set_trace_id("dispatch-test");
         request.set_instance_id(instance_id);
         RpcResult result;
         result.status = stub->GetClusterInfo(context ? context : &default_context, request, &result.response);
         return result;
+    }
+
+    RpcResult GetClusterInfo(grpc::ClientContext *context = nullptr, const std::string &instance_id = "") {
+        return GetClusterInfoOnChannel(channel_, context, instance_id);
     }
 
     std::future<RpcResult> BeginGetClusterInfo() {
@@ -702,6 +717,7 @@ TEST_P(MetaServiceGrpcDispatchTest, SlowDecodeDoesNotSerializeAllReceivesForOneM
         GTEST_SKIP() << "A single CQ poller cannot decode two requests concurrently";
     }
     Start();
+    auto other_channel = CreateIndependentChannel();
     std::promise<void> release;
     release_decode = release.get_future().share();
     decode_entered.store(false);
@@ -713,7 +729,7 @@ TEST_P(MetaServiceGrpcDispatchTest, SlowDecodeDoesNotSerializeAllReceivesForOneM
     const bool entered = WaitUntil([] { return decode_entered.load(); });
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 2s);
-    const auto other = GetClusterInfo(&context);
+    const auto other = GetClusterInfoOnChannel(other_channel, &context);
     // Release before assertions or future destruction, including failure paths.
     release.set_value();
     EXPECT_TRUE(entered);
@@ -727,6 +743,7 @@ TEST_P(MetaServiceGrpcDispatchTest, SlowReceiveRegistrationDoesNotSerializeOther
         GTEST_SKIP() << "A single poller cannot register two receives concurrently";
     }
     Start();
+    auto other_channel = CreateIndependentChannel();
     std::promise<void> release;
     release_receive_post = release.get_future().share();
     receive_post_entered.store(false);
@@ -737,7 +754,7 @@ TEST_P(MetaServiceGrpcDispatchTest, SlowReceiveRegistrationDoesNotSerializeOther
     const bool entered = WaitUntil([] { return receive_post_entered.load(); });
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 200ms);
-    const auto second = GetClusterInfo(&context);
+    const auto second = GetClusterInfoOnChannel(other_channel, &context);
     stub.reset(ADDR(RegisteredRequest, IssueRequest));
     release.set_value();
     EXPECT_TRUE(entered);
