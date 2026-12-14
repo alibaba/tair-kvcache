@@ -6023,6 +6023,20 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
         EXPECT_EQ(loc->spec_size(), loc->location_specs().size())
             << "spec_size must equal location_specs count after merge";
         EXPECT_EQ(loc->type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
+        // 聚合视图沿用 winner 的身份，create_time 必须一并沿用：副本补齐在提升前按
+        // (id, create_time) 复核源是否仍是读路径命中的那一个，漏掉 create_time 就识别不出
+        // 「原源已删、随机 id 被新 location 复用」。
+        const std::string merged_suffix = "_merged";
+        ASSERT_GT(loc->id().size(), merged_suffix.size());
+        ASSERT_EQ(merged_suffix, loc->id().substr(loc->id().size() - merged_suffix.size()));
+        std::vector<CacheLocationMap> raw_maps;
+        BlockMask no_mask;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(&query, {60000}, no_mask, raw_maps));
+        ASSERT_EQ(1u, raw_maps.size());
+        const auto winner = raw_maps.front().at(loc->id().substr(0, loc->id().size() - merged_suffix.size()));
+        ASSERT_NE(nullptr, winner);
+        EXPECT_NE(0, winner->create_time());
+        EXPECT_EQ(winner->create_time(), loc->create_time());
     }
 
     // Key 60001: single location → 1 spec

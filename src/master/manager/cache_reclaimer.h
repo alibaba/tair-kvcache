@@ -60,6 +60,7 @@ class MigrationManager;
 class MigrationStrategy;
 class RegistryManager;
 class RequestContext;
+class ReplicaTopUpWorker;
 class SchedulePlanExecutor;
 class WriteLocationManager;
 struct CacheLocationDelRequest;
@@ -173,7 +174,8 @@ public:
                    std::shared_ptr<WriteLocationManager> write_location_manager,
                    CacheReclaimerAsyncDeleteConfig async_delete_config = {},
                    std::shared_ptr<MigrationManager> migration_manager = nullptr,
-                   CacheReclaimerGroupLruConfig group_lru_config = {});
+                   CacheReclaimerGroupLruConfig group_lru_config = {},
+                   std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker = nullptr);
 
     /**
      * @brief Delete copy constructor
@@ -336,6 +338,8 @@ private:
     const std::shared_ptr<WriteLocationManager> write_location_manager_;
     // to query active migration tasks for source-side protection（可为空：未启用迁移时）
     const std::shared_ptr<MigrationManager> migration_manager_;
+    // to protect in-flight replica top-up destinations from orphan reclamation（可为空：未启用补齐时）
+    const std::shared_ptr<ReplicaTopUpWorker> replica_top_up_worker_;
     // Startup-only configuration; no public mutation API.
     CacheReclaimerGroupLruConfig group_lru_config_;
 
