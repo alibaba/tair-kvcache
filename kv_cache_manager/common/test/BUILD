@@ -292,3 +292,12 @@ cc_test(
         "//kv_cache_manager/common:unittest",
     ],
 )
+
+cc_test(
+    name = "TimestampUtilTest",
+    srcs = ["timestamp_util_test.cc"],
+    deps = [
+        "//kv_cache_manager/common:timestamp_util",
+        "//kv_cache_manager/common:unittest",
+    ],
+)

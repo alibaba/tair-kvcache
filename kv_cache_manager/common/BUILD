@@ -190,6 +190,7 @@ cc_library(
         "timestamp_util.h",
     ],
     deps = [
+        "@com_google_absl//absl/time:time",
     ],
 )
 

@@ -474,5 +474,54 @@ TEST(ServiceRequestExecutorTest, UninitializedAndInvalidInitializationUseReturnV
     executor.Drain();
 }
 
+TEST(ServiceRequestExecutorTest, ConcurrentSubmitAndDrainWithDeferredTokensNeverMissesWakeup) {
+    for (int round = 0; round < 20; ++round) {
+        Executor executor;
+        ASSERT_TRUE(executor.Init(4, 256));
+        std::atomic<int> executed{0};
+        std::mutex tokens_mutex;
+        std::vector<Token> deferred_tokens;
+        std::vector<std::thread> producers;
+        for (int p = 0; p < 4; ++p) {
+            producers.emplace_back([&] {
+                for (int i = 0; i < 40; ++i) {
+                    const bool defer = (i & 7) == 0;
+                    const Result result = executor.TrySubmit(MakeTask([&, defer](Token token) {
+                        executed.fetch_add(1, std::memory_order_relaxed);
+                        if (defer) {
+                            std::lock_guard<std::mutex> lock(tokens_mutex);
+                            deferred_tokens.push_back(std::move(token));
+                        }
+                    }));
+                    EXPECT_EQ(Result::kAccepted, result);
+                }
+            });
+        }
+        for (std::thread &producer : producers) {
+            producer.join();
+        }
+        executor.CloseAdmission(Mode::kDrain);
+        std::future<void> draining = std::async(std::launch::async, [&] { executor.Drain(); });
+        const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 5s;
+        bool drained = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(tokens_mutex);
+                deferred_tokens.clear();
+            }
+            if (draining.wait_for(2ms) == std::future_status::ready) {
+                drained = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(drained);
+        draining.get();
+        executor.Join();
+        EXPECT_EQ(160, executed.load());
+        EXPECT_EQ(0u, executor.GetSnapshot().completion_tokens);
+        EXPECT_EQ(0u, executor.GetSnapshot().running);
+    }
+}
+
 } // namespace
 } // namespace kv_cache_manager
