@@ -150,6 +150,7 @@ using ins_group_ptr_vec = std::vector<std::shared_ptr<const InstanceGroup>>;
 ErrorCode list_ins_group_result;
 ins_group_ptr_vec instance_groups;
 int list_ins_group_call_counter;
+std::vector<std::chrono::steady_clock::time_point> list_ins_group_call_times;
 std::mutex list_ins_group_mut;
 
 std::shared_ptr<InstanceGroup> InstanceGroupFactory() {
@@ -217,6 +218,7 @@ std::shared_ptr<InstanceGroup> InstanceGroupFactory() {
 std::pair<ErrorCode, ins_group_ptr_vec> RegistryManager_ListInstanceGroup_stub(void *obj, RequestContext *rc) {
     std::lock_guard<std::mutex> lock(list_ins_group_mut);
     ++list_ins_group_call_counter;
+    list_ins_group_call_times.push_back(std::chrono::steady_clock::now());
     return std::make_pair(list_ins_group_result, instance_groups);
 }
 
@@ -290,6 +292,7 @@ bool spe_submit_invalid_future;
 std::map<std::string, bool> spe_submit_accepted_by_instance;
 std::function<void(const CacheLocationDelRequest &)> spe_submit_accepted_callback;
 std::vector<CacheLocationDelRequest> submitted_del_requests;
+std::vector<std::chrono::steady_clock::time_point> rejected_del_request_times;
 std::vector<std::shared_ptr<std::promise<PlanExecuteResult>>> submitted_del_promises;
 std::mutex submitted_del_requests_mutex;
 using spe_submit_async_loc = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &);
@@ -312,6 +315,8 @@ AsyncDeleteSubmitResult SchedulePlanExecutor_SubmitAsync_stub(void *obj, const C
     }
     std::this_thread::sleep_for(spe_submit_delay);
     if (!accepted) {
+        std::lock_guard<std::mutex> lock(submitted_del_requests_mutex);
+        rejected_del_request_times.push_back(std::chrono::steady_clock::now());
         return {};
     }
     if (accepted_callback) {
@@ -629,6 +634,7 @@ public:
         // set up the global testing facilities
         list_ins_group_result = ErrorCode::EC_OK;
         list_ins_group_call_counter = 0;
+        list_ins_group_call_times.clear();
         instance_groups.emplace_back(InstanceGroupFactory());
 
         list_ins_info_result = ErrorCode::EC_OK;
@@ -857,6 +863,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(submitted_del_requests_mutex);
             submitted_del_requests.clear();
+            rejected_del_request_times.clear();
             submitted_del_promises.clear();
             spe_submit_accepted_by_instance.clear();
             spe_submit_accepted_callback = {};
@@ -5090,12 +5097,17 @@ TEST_F(CacheReclaimerTest, TestGroupLruDeadlineRetainsCompleteInstancesAndRealIn
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
     cache_reclaimer_->future_timeout_ms_ = 100;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(300);
+    // Keep the sampler in flight until the assertions finish, even if the
+    // collecting thread is descheduled past the sampling deadline.
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"b", 2}}), GroupLruSubmittedBlocks());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
     EXPECT_GE(cache_reclaimer_->in_flight_sampling_tasks_.load(), 1);
     EXPECT_LE(cache_reclaimer_->in_flight_sampling_tasks_.load(), cache_reclaimer_->workers_.size());
+    release_sampling.set_value();
     EXPECT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
 }
 
@@ -6366,13 +6378,20 @@ TEST_F(CacheReclaimerTest, TestReclaimCronBacksOffWhenExecutorRejects) {
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetBatchingSize(request_context_.get(), 1));
 
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
-    ASSERT_TRUE(WaitUntilSubmittedDelRequests(std::chrono::seconds(1)));
-    const auto submit_count_after_first_round = SubmittedDelRequestCount();
-    const auto list_count_after_first_round = ListInstanceGroupCallCount();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT_EQ(submit_count_after_first_round, SubmittedDelRequestCount());
-    EXPECT_EQ(list_count_after_first_round, ListInstanceGroupCallCount());
+    ASSERT_TRUE(WaitUntil([this] {
+        // Notifications without a state change must not shorten the backoff.
+        cache_reclaimer_->cv_job_state_.notify_one();
+        return SubmittedDelRequestCount() >= 2;
+    }));
     cache_reclaimer_->Stop();
+
+    // Observe the interval on the cron thread itself. The test thread can be
+    // descheduled across several rounds without changing the assertion.
+    ASSERT_GE(list_ins_group_call_times.size(), 2);
+    ASSERT_GE(rejected_del_request_times.size(), list_ins_group_call_times.size() - 1);
+    for (std::size_t i = 1; i < list_ins_group_call_times.size(); ++i) {
+        EXPECT_GE(list_ins_group_call_times[i] - rejected_del_request_times[i - 1], polling_interval);
+    }
     EXPECT_GT(cache_reclaimer_->get_cache_reclaimer_reclaim_no_progress_backoff_count_metrics(), 0);
 }
 

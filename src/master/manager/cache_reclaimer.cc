@@ -1141,7 +1141,8 @@ void CacheReclaimer::ReclaimCron() noexcept {
                 break;
             }
 
-            cv_job_state_.wait_for(lock, std::chrono::milliseconds(sleep_interval_ms));
+            cv_job_state_.wait_for(
+                lock, std::chrono::milliseconds(sleep_interval_ms), [this] { return !job_state_flag_; });
             if (!job_state_flag_) {
                 break;
             }
