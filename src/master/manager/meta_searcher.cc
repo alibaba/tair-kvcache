@@ -368,13 +368,16 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Stable sort + unique keeps the first seen spec for each name in O(N log N).
-    std::stable_sort(unique_specs.begin(),
-                     unique_specs.end(),
-                     [](const std::pair<const LocationSpec *, const CacheLocation *> &lhs,
-                        const std::pair<const LocationSpec *, const CacheLocation *> &rhs) {
-                         return lhs.first->name() < rhs.first->name();
-                     });
+    // Prefer the selected replica for each spec. Break ties for missing specs by location ID.
+    std::stable_sort(unique_specs.begin(), unique_specs.end(), [&winner](const auto &lhs, const auto &rhs) {
+        if (lhs.first->name() != rhs.first->name()) {
+            return lhs.first->name() < rhs.first->name();
+        }
+        if (lhs.second == winner.get() || rhs.second == winner.get()) {
+            return lhs.second == winner.get() && rhs.second != winner.get();
+        }
+        return lhs.second->id() < rhs.second->id();
+    });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),
