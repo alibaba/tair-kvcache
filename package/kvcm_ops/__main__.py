@@ -27,6 +27,7 @@ COMMANDS = {
 
     "trace_key": "kvcm_ops.trace.trace_key",
     "trace_uri": "kvcm_ops.trace.trace_uri",
+    "dump_events": "kvcm_ops.trace.dump_events",
 
     "config_server": "kvcm_ops.config_server",
 }
@@ -86,6 +87,7 @@ def main():
   trace:
     trace_key
     trace_uri
+    dump_events
   config_server:           (use: python3 -m kvcm_ops config_server <sub> ...)
     create-zone              create a new zone
     delete-zone              delete an existing zone

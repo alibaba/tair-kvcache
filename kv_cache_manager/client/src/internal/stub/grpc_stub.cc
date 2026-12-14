@@ -5,11 +5,13 @@
 #include <chrono>
 #include <grpcpp/grpcpp.h>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/service/util/manager_message_proto_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/config/instance_info.h"
+#include "src/master/service/util/manager_message_proto_util.h"
 
 #define CAT(a, b) CAT_IMPL(a, b)
 #define CAT_IMPL(a, b) a##b
@@ -62,6 +64,8 @@
 #define GET_AND_CHECK_STUB_WITH_TYPE() GET_AND_CHECK_STUB_BASE({})
 
 namespace {
+
+kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::ErrorCode service_error);
 
 kv_cache_manager::Locations GenLocations(
     const google::protobuf::RepeatedPtrField<::kv_cache_manager::proto::meta::CacheLocation> &proto_locations,
@@ -134,7 +138,8 @@ kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::E
                   {proto::meta::INVALID_ARGUMENT, ER_SERVICE_INVALID_ARGUMENT},
                   {proto::meta::DUPLICATE_ENTITY, ER_SERVICE_DUPLICATE_ENTITY},
                   {proto::meta::INSTANCE_NOT_EXIST, ER_SERVICE_INSTANCE_NOT_EXIST},
-                  {proto::meta::SERVER_NOT_LEADER, ER_SERVICE_NOT_LEADER}};
+                  {proto::meta::SERVER_NOT_LEADER, ER_SERVICE_NOT_LEADER},
+                  {proto::meta::SERVICE_BUSY, ER_SERVICE_BUSY}};
     if (auto iter = error_map.find(service_error); iter != error_map.end()) {
         return iter->second;
     }

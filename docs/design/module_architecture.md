@@ -34,16 +34,22 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
 ### 服务端核心（自上而下的调用链）
 
+服务进程支持两种 Worker。默认的 KVCM Worker 装配 CacheManager 和选主，ProxyWorker 复用 Meta 的
+HTTP/gRPC 接入层，使用 `routing/` 按业务键选列、广播所有列、固定 role 0 或随机选择就绪列；每列只向 Leader 转发。
+部署示例、角色目标和扩展入口见[分区代理](partition_proxy.md)。
+
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
-| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
-| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`SchedulePlanExecutor`、`StartupConfigLoader` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 |
-| **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 维护 cache key → `CacheLocation` 的索引，提供 Get/Put/CAS/Sample、查询缓存与分片锁；`MetaStorageBackendManager` 组合 local、Redis、memory-primary + async Redis 等后端并负责恢复/备份。`CacheLocation` 是被广泛共享的核心类型。 |
+| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 KVMeta 默认关闭，启用时将 KVMetaService 注册到主 gRPC listener。 |
+| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`SchedulePlanExecutor`、`StartupConfigLoader` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
+| **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 维护 cache key → `CacheLocation` 的索引，提供 Get/Put/CAS/Sample 与分片锁；`MetaStorageBackendManager` 组合 local、Redis、memory-primary + async Redis 等后端并负责恢复/备份。`CacheLocation` 是被广泛共享的核心类型。 |
 | **config** | `config/` | 配置模型 + 注册表 + HA 协调层。定义 Instance Group/Instance/Storage/Quota/回收/迁移等配置对象；`RegistryManager` 持久化实例注册信息（local/Redis registry backend）；`CoordinationBackend`（memory/file/redis）+ `LeaderElector` 提供一主多备的分布式选主。 |
 | **data_storage** | `data_storage/` | 可插拔的 KVCache 数据存储后端。`DataStorageManager` 管理后端集合、URI、健康探测与水位；`DataStorageBackend` 抽象物理存储；`EventReportBackend` 维护 EventReport 类型的 Reporter/Snapshot 状态与 GC 清理判定；`DataStorageUri` 统一位置描述。内置/可选后端：HF3FS、NFS、TairMemPool（DRAM/SSD）、Mooncake（构建开关）、VCNS HF3FS（构建开关）、EventReport（L1.5/L2）与 Dummy。 |
 
@@ -52,7 +58,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **common** | `common/` | 基础设施层：日志、JSON、错误码、Redis 客户端、`RequestContext`（逐请求追踪上下文）、`concurrent_hash_map`、`lru_cache`、`loop_thread`、SDK 与存储后端共用的 `LockFreeThreadPool`、服务发现、崩溃处理等。几乎所有 C++ 模块都依赖它。 |
-| **metrics** | `metrics/` | 可观测性。`MetricsRegistry`/`MetricsCollector` 收集指标，多种 reporter（kmonitor/local/logging/dummy）上报，`PrometheusExporter` 通过 HTTP 暴露。 |
+| **metrics** | `metrics/` | 可观测性。`MetricsRegistry`/`MetricsCollector` 收集指标，多种 reporter（local/logging/dummy）上报，`PrometheusExporter` 通过 HTTP 暴露。 |
 | **event** | `event/` | 轻量事件总线。`EventManager` 将领域事件分发给注册的 `EventPublisher`；除默认日志发布器外，`OptimizerEventPublisher` 会将缓存读取事件转换为 protocol 中的 `TraceQueryRequest`，再经 `SubscriptionEventSink` 交给 service 层的 gRPC 流。 |
 | **protocol** | `protocol/protobuf/` | gRPC/proto 契约。定义 meta/admin/debug/kv_meta 以及 optimizer 事件流服务，生成 C++ 与 Python 桩。 |
 
@@ -60,7 +66,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 | 模块 | 目录 | 职责 |
 |---|---|---|
-| **client** | `client/` | C++ 客户端 SDK（含 pybind），是推理引擎与 KVCM 之间的桥梁。对外提供 `ManagerClient`/`RTPLLMClient` 门面，内部由两条链路组成（见下）：**元数据面** `MetaClient`（经 gRPC 桩 `internal/stub` 调用 KVCM 服务）与**数据面** `TransferClient`（经 `internal/sdk` 在推理引擎显存/内存与存储后端之间搬运 KVCache 数据）。通过 `InitParams.role_type` 支持 SCHEDULER/WORKER/HYBRID。面向外部，不被服务端核心调用。 |
+| **client** | `client/` | C++ 客户端 SDK（含 pybind），是推理引擎与 KVCM 之间的桥梁。对外提供 `ManagerClient`/`RTPLLMClient` 门面，内部由两条链路组成（见下）：**元数据面** `MetaClient`（经 gRPC 桩 `internal/stub` 调用 KVCM 服务）与**数据面** `TransferClient`（经 `internal/sdk` 在推理引擎显存/内存与存储后端之间搬运 KVCache 数据）。通过 `InitParams.role_type` 支持 SCHEDULER/WORKER/HYBRID。面向外部，不被服务端核心调用。 变长对象使用独立的 `KvMetaClient` 和 `KvMetaTransferClient`，由 `KvMetaObjectClient` 组合。 |
 | **py_connector** | `py_connector/` | 推理框架集成（Python）。将 client 接入 vLLM/SGLang/TRT-LLM，含 CUDA kernel 辅助，负责在引擎的推理流程中按正确顺序调用元数据面与数据面接口。此外自带一个纯 Python 的 HTTP 元数据面客户端 `KvCacheManagerClient`（`common/manager_client.py`），可通过统一服务发现 URL 获取 Manager 入口，并作为 C++ `MetaClient` 之外的另一条元数据面通路。位于 Python 侧栈顶。 |
 | **client_java** | `client_java/` | Java 元数据客户端。`MetaClient` 接口覆盖 MetaService 的主要元数据 RPC；`AutoFailoverClient` 组合 gRPC 主链路、HTTP 兜底、服务发现和 Leader 自动发现/故障转移。只覆盖元数据面，不含数据搬运。 |
 | **manager_client** | `manager_client/` | 轻量 Python HTTP 客户端独立 wheel（`tair-kvcache-manager-client`）。复用 `py_connector/common/manager_client.py`，仅依赖 `requests`，不打包传输 SDK、推理连接器、PyTorch 或原生扩展。 |
@@ -73,6 +79,7 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 |---|---|---|---|
 | 元数据面 | `MetaClient` → `internal/stub:grpc_stub` | `protocol`、`config`、`service/util:manager_message_proto_util` | MetaService：`GetCacheLocation` / `StartWriteCache` / `FinishWriteCache` / `GetCacheMeta` / `RemoveCache` 等 |
 | 数据面（数据搬运） | `TransferClient` → `internal/sdk` | `data_storage`（URI/common_define）、`common` | 不经过 KVCM，直接读写存储后端 |
+| KVMeta 对象侧路 | `KvMetaObjectClient` → `KvMetaClient` + `KvMetaTransferClient` | `protocol`、`internal/stub`、`internal/sdk`、`data_storage` | 元数据经独立 KVMetaService；数据直接读写存储后端 |
 
 `StartWriteCache` 携带逐块标签和可选的刷新目标。`CacheManager` 在筛选写入位置时收集标签匹配且已有副本需要更新的 key。
 `MetaIndexer` 在当前实例的分片锁内重新检查副本，只替换 `SERVING`、`WRITING` 副本的标签。已有副本充足时跳写，需要补副本时新副本同时获得对应标签。此前返回的读快照保留原值，迁移在创建目标副本时继承源的当前标签。[StartWriteCache 接口说明](../api/meta_service.md#start-write-cache)
@@ -83,7 +90,8 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 2. **Python `KvCacheManagerClient`（HTTP）**：位于 `py_connector/common/manager_client.py`，用 `requests` 覆盖除 `getHostCacheState` 外的元数据 `/api/*` 端点（`registerInstance`/`getInstanceInfo`/`getCacheMeta`/`getCacheLocation`/`getCacheLocationLen`/`getCacheLocationsByBackend`/`startWriteCache`/`finishWriteCache`/`removeCache`/`trimCache`/`getClusterInfo`/`reportEvent`）。`manager_uri` 可直接使用 HTTP(S) 地址，也可使用通用服务发现 URL；启用 Leader 发现后，客户端以动态发现的 Manager 端点调用 `/api/getClusterInfo`，再根据 `leader_endpoint.meta_http_port` 直连 Leader，并处理 `SERVER_NOT_LEADER` 重试。普通 API 请求使用可配置的 `request_timeout_seconds`（默认 1 秒），Leader 查询保留独立的 5 秒超时。独立 wheel `manager_client` 复用该实现。
 3. **Java `client_java`（gRPC + HTTP）**：`MetaClient` 覆盖 MetaService 的主要元数据 RPC；`AutoFailoverClient` 以 gRPC 为主链路、HTTP 为兜底，并结合服务发现与 Leader 自动发现做故障转移。只覆盖元数据面。
 
-数据面则统一走 C++ `TransferClient`（经 pybind），与元数据面选哪条通路无关。
+普通 KVCache 数据面统一走 C++ `TransferClient`（经 pybind），与元数据面选哪条通路无关。KVMeta 只有显式创建
+`KvMetaObjectClient` 时才启用变长对象路径。
 
 client 通过 `InitParams.role_type` 区分角色：**SCHEDULER**（调度节点）只创建 `MetaClient` 做元数据匹配与写地址申请；**WORKER**（推理节点）只创建 `TransferClient` 做数据搬运；**HYBRID** 两者都有。WORKER 的存储配置由 `MetaClient::GetStorageConfig()` 从 KVCM 下发获得，保证与服务端一致。
 
@@ -138,13 +146,16 @@ service → manager → meta → config → data_storage → common
 ```mermaid
 flowchart TD
     main["main.cpp（入口）"]
+    main --> command["CommandLine（进程生命周期）"]
+    command --> process_extension["ProcessExtension（可选进程扩展）"]
+    process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
 
     subgraph access["接入层"]
-        service["service<br/>Server / *ServiceImpl · 请求门禁<br/>grpc · http · util"]
+        service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]
     end
 
     subgraph core["编排与业务核心"]
-        manager["manager<br/>CacheManager + 子组件"]
+        manager["manager<br/>CacheManager / KvMetaManager + 子组件"]
     end
 
     subgraph dataplane["元数据 / 存储 / 配置"]
@@ -204,6 +215,7 @@ flowchart TD
 
     %% 运维工具
     ops -. AdminService .-> service
+    client -. KvMetaClient / 主 gRPC listener .-> service
 
     %% optimizer 的关联
     optimizer -. cache_location 类型 .-> meta
@@ -231,6 +243,9 @@ flowchart TD
 
 ### 4.1 服务端请求的通用路径
 
+Meta HTTP/gRPC 业务请求经 `Request` / `ServiceRequestExecutor` 分发到共享有界 FIFO 工作池，默认等待队列容量2048。gRPC 使用独立 CompletionQueue，HTTP 以协程挂起释放 IO 线程；业务与 Leader 门禁在 worker 执行。Admin、Debug、健康检查和 Optimizer stream 保持原路径。指标与停机顺序见 [MetaService Reactor 请求分发](service_request_dispatch.md)。
+
+
 一次元数据面请求进入 KVCM 后（C++ gRPC、Python HTTP、Java gRPC/HTTP 入口等价）：
 
 ```
@@ -244,7 +259,12 @@ client（MetaClient/gRPC 或 HTTP）→ service（grpc/http 适配 → *ServiceI
 
 推理引擎启动时经 client 注册实例，`CacheManager::RegisterInstance` 校验并落库实例配置（block_size、location spec、模型部署等）到 `RegistryManager`（config），并在 `MetaIndexerManager` 中为该 `instance_id` 建立索引。**约束**：KVCache 仅在同一 `instance_id` 内复用，跨 Instance 不匹配。
 
-MetaIndexer/Searcher 的创建流程不变，Indexer Init 完成后即可服务，Redis 全量回填仍异步执行。
+QueryExecutor 和指标等 Manager 配置在生产启动阶段完成；IndexerManager 通过内部栅栏串行化配置更新与创建，QueryExecutor 配置还要求索引表为空。
+`MetaSearcherManager` 用同 ID 锁协调 Searcher 创建、提取和归还，不同 Instance 的慢 `Init/Open` 在全局 map 锁外并行，
+成功后才发布。`MetaIndexerManager` 自身也以同 ID 锁协调 Create/Extract/Restore，并以生命周期栅栏隔离配置、创建和 Cleanup。
+Searcher 构造异常后，下一次尝试可复用同一 Registry 注册对象、配置和有效直方图边界下已初始化的 Indexer，补建 Searcher。
+Registry 增量恢复保留已加载的 active/pending 对象身份，Cleanup 后重载或删除再注册仍会生成新身份。
+两个 Manager 的 Cleanup 在上层排空后调用；IndexerManager 另有内部生命周期栅栏。Indexer Init 完成后即可服务，Redis 全量回填仍异步执行。
 删除 Instance 时，Registry 先持久化删除意图并使该 ID 对普通请求不可见；CacheManager 排空 Searcher 持有者，沿原有 TrimCache/Executor 链路删除缓存数据。全量 Trim 后排空 Indexer 持有者并复扫残留，必要时继续 Trim；确认无残留后同步异步写入、删除独立的持久化 metadata 记录（计数、用量），随后释放后端资源并清除删除意图。失败时保留删除意图供重试，同 ID 注册被拒绝；主备切换或重启后的 Recover 只恢复删除中状态并打印告警，不执行 Trim，需后续重试 RemoveInstance 才能完成清理。
 配置 `meta_storage_backend_config.memory_primary=true` 时仅支持 `cached + local + async_redis`：
 Recover 保持原有 Redis-first 条件双写和队列反压，Redis 写未接受时不更新 local；全量回填完成并进入 Running 后，
@@ -260,7 +280,7 @@ Recover 保留未回填 key 的回源、写前补齐与 tombstone；并发读允
 
 从完整视角看，读取由推理引擎驱动，client 的两条链路依次参与：
 
-1. **匹配**：引擎经 `ManagerClient::MatchLocation`（元数据面）调用 KVCM `CacheManager::GetCacheLocation(sByBackend)`。KVCM 内部由 `MetaSearcher` 经 `meta_search_cache` 与 `MetaIndexer` 查得 `CacheLocation`，`DataStorageSelector` 依据后端可用性/水位选出返回哪个存储位置，返回一组存储位置 URI（`Locations`）。支持前缀匹配、反向滚动滑动窗口匹配、混合注意力（Mamba/SWA）和按 block key 批量查询等类型。
+1. **匹配**：引擎经 `ManagerClient::MatchLocation`（元数据面）调用 KVCM `CacheManager::GetCacheLocation(sByBackend)`。KVCM 内部由 `MetaSearcher` 经 `MetaIndexer` 查得 `CacheLocation`，`DataStorageSelector` 依据后端可用性/水位选出返回哪个存储位置，返回一组存储位置 URI（`Locations`）。支持前缀匹配、反向滚动滑动窗口匹配、混合注意力（Mamba/SWA）和按 block key 批量查询等类型。
 2. **加载**：引擎拿到 URI 后，经 `ManagerClient::LoadKvCaches`（数据面 `TransferClient`）由对应 SDK 从存储后端把 KVCache 数据读入引擎显存/内存。此步**不经过 KVCM**。
 
 ### 4.4 两阶段写入（申请地址 → 写入 → 确认）
@@ -384,11 +404,31 @@ flowchart LR
 
 `LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、启动 MigrationManager，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再 join GC、停止 MigrationManager，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
 
+`CacheManager` 使用独立的有界 worker 恢复 Instance，每任务持有自己的 `RequestContext`，执行前在 CacheManager 的
+`metrics_lifecycle` 共享锁内重新读取 Registry；已删除的快照条目直接跳过，不重新注册。
+每个 `MetaAsyncRedisBackend` 使用另一组有界 worker 创建专属 consumer 连接；普通 RedisClient 的首次连接、
+读池懒建和重连共用默认 64 的进程级握手预算，协调 RedisClient 使用独立的固定 4 个许可；
+主动健康探测直接使用 hiredis，不占用任一预算。
+两层 worker 不共用父子等待的线程池；连接任务全部结束后才发布 backend，首轮 Instance 任务全部结束后
+恢复回调才返回。Cleanup 前由 Server 关闭并排空业务请求，CacheManager 停止并 join 恢复重试，再通过
+`recover_run_mutex_` 等待整轮恢复结束，随后调用两个 Manager 的 Cleanup。部分失败沿用原有后台重试，
+每个 Instance 的异常独立记录且不阻断其他实例；线程准备和 backend Open 的异常会等待已启动线程结束后清理。
+这些异常边界不改变底层既有 `noexcept` 函数的终止行为。Server 的租约校验与业务门禁保持原语义。
+上述变化不新增模块或依赖边；参数和失败处理见 [HA 设计](ha_leader_elector.md#43-有界并行恢复)。
+
 ### 4.10 KVCM 到在线 Optimizer 的事件流
 
-`CacheManager` 在读取路径产生 `CacheGetEvent`，`EventManager` 将其同时交给各 publisher。启用 optimizer publisher 后，单 worker 按事件顺序转换为 `TraceQueryRequest`，再写入每个 gRPC 订阅者的独立有界队列。KVCM 的 `OptimizerEventStreamService` 注册在现有 Meta gRPC server 上，不新增端口。
+`CacheManager` 在有活跃 optimizer 订阅的 `GetHostCacheState` 路径采集查询，并携带该请求配置中的 block size；普通缓存读取事件不重复送入 optimizer。启用 optimizer publisher 后，单 worker 按事件顺序转换为 `TraceQueryRequest`，保留原始 instance ID 和采集时的 block size，再写入每个 gRPC 订阅者的独立有界队列。KVCM 的 `OptimizerEventStreamService` 注册在现有 Meta gRPC server 上，不新增端口。
 
-Optimizer 作为客户端通过 `ServiceDiscoveryFactory` 获取 KVCM seed endpoint，再调用 `MetaService.GetClusterInfo` 定位当前 Leader；任意时刻只向 Leader 保持一条 `SubscribeEvents` response stream。supervisor 周期刷新服务发现和 Leader，并通过同一 Meta gRPC 端口上的 `OptimizerEventStreamService.GetConfiguration` 拉取 Instance Group / Instance 快照，按 Group 后 Instance 的顺序自动注册新增配置；未知 `instance_id` 会立即触发一次额外刷新。切主时先同步配置，再迁移 stream。stream 收到事件后直接调用 `OnlineOptimizerManager::TraceQuery`，Optimizer 侧不再增加业务队列。
+Optimizer 作为客户端通过 `ServiceDiscoveryFactory` 获取 KVCM seed endpoint，再调用 `MetaService.GetClusterInfo` 定位当前 Leader；任意时刻只向 Leader 保持一条 `SubscribeEvents` response stream。supervisor 周期刷新服务发现和 Leader，并通过同一 Meta gRPC 端口上的 `OptimizerEventStreamService.GetConfiguration` 拉取 Instance Group / Instance 快照，按 Group 后 Instance 的顺序自动注册新增配置；分析 ID 为 `<原 instance_id>_bs<block_size>`，事件必须与已注册的 block size 匹配，未知实例或尺寸不匹配会触发额外刷新，不将事件投递给另一尺寸的状态。单实例冲突单独跳过，其他实例继续同步；Group 级冲突仍会阻断同步。block size 切换成功后清理旧分析状态和指标。切主时先同步配置，再迁移 stream。配置替换与事件回放在订阅器内串行，stream 收到有效事件后直接调用 `OnlineOptimizerManager::TraceQuery`，Optimizer 侧不再增加业务队列。
+
+### 4.10 KVMeta 变长通用对象侧路
+
+配置 `kvcm.kv_meta.enabled=true` 后，`KvMetaClient` 通过主 gRPC 端口上的独立 service 调用 `KvMetaManager`。
+每个 miss 按真实 value size 向 PACE 分配对象；`KvMetaObjectClient` 负责元数据事务和数据搬运。KVMeta 按已提交
+对象的真实字节统计 usage，并用独立 LRU worker 回收到 group 的 `used_percentage` 水位。普通 Reclaimer 和
+Cache GC 跳过带完整 KVMeta schema marker 的 instance，固定 block 分配和 `TransferClient` 不变。详见
+[KVMeta EMB Cache 设计](kv_meta_object_storage.md)。
 
 ---
 

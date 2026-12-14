@@ -32,10 +32,10 @@ jobs:
       matrix:
         include:
           - name: normal_test
-            test_target: "//kv_cache_manager/... //integration_test/... //package/kvcm_ops/..."
+            test_target: "//src/master/... //kv_cache_manager/... //integration_test/... //package/kvcm_ops/..."
             test_args: "--test_env=KVCM_TEST_REDIS_HOST=valkey"
           - name: asan_test
-            test_target: "//kv_cache_manager/... //integration_test/..."
+            test_target: "//src/master/... //kv_cache_manager/... //integration_test/..."
             test_args: "--config=debug --config=asan --test_env=KVCM_TEST_REDIS_HOST=valkey"
     name: ${{ matrix.name }}
     runs-on: ${{ inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest' }}
@@ -108,7 +108,7 @@ jobs:
           set -e
           ulimit -c unlimited
           # Wildcard target patterns exclude manual tests, so pass matching labels explicitly.
-          redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
+          redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
           test -n "${redis_test_targets}"
           bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors
       - &delete_old_disk_cache_step

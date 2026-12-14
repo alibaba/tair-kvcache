@@ -29,7 +29,9 @@ class WheelMetadataTest(unittest.TestCase):
             cls.metadata = email.message_from_bytes(archive.read(metadata_names[0]))
 
     def test_declares_shared_runtime_requirements(self):
-        self.assertEqual(["requests==2.32.5"], self.expected_requirements)
+        self.assertEqual(
+            ["requests==2.32.5", "protobuf==4.25.0"], self.expected_requirements
+        )
         self.assertEqual(
             self.expected_requirements,
             self.metadata.get_all("Requires-Dist", []),

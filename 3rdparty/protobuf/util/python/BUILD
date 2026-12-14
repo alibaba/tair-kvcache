@@ -1,7 +1,7 @@
 # This is a placeholder for python headers. Projects needing to use
 # fast cpp protos in protobuf's python interface should build with
 # --define=use_fast_cpp_protos=true, and in addition, provide
-# //external:python_headers dependency that in turn provides Python.h.
+# @local_config_python//:python_headers dependency that in turn provides Python.h.
 #
 # Projects that include protobuf using a Bazel external repository will need to
 # add a workspace rule to their WORKSPACE files to add an external workspace

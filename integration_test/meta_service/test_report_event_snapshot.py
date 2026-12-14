@@ -4,7 +4,7 @@ Integration tests for Event Report ReportEvent HTTP interface.
 
 Usage:
     # 1. Start KVCM service locally:
-    #    bazel-bin/kv_cache_manager/kv_cache_manager_bin \
+    #    bazel-bin/src/master/kv_cache_manager_bin \
     #        --env kvcm.service.rpc_port=56010 \
     #        --env kvcm.service.http_port=56020 \
     #        --env kvcm.service.admin_rpc_port=56030 \
@@ -508,7 +508,6 @@ class EventReportFunctionalTest(unittest.TestCase):
                             "storage_type": _meta_storage_type(META_STORAGE_URI),
                             "storage_uri": META_STORAGE_URI,
                         },
-                        "meta_cache_policy_config": {"type": "LRU", "capacity": 10000},
                     },
                 },
                 "event_report_storage_candidates": [cls.EVENT_REPORT_STORAGE_NAME],
@@ -633,10 +632,6 @@ class EventReportFunctionalTest(unittest.TestCase):
                                     META_STORAGE_URI
                                 ),
                                 "storage_uri": META_STORAGE_URI,
-                            },
-                            "meta_cache_policy_config": {
-                                "type": "LRU",
-                                "capacity": 10000,
                             },
                         },
                     },

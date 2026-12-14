@@ -1,6 +1,15 @@
 # KVCacheManager MetaService API curl Examples
 
 ## Register Instance
+
+`disable_write_session` is an optional boolean. Omitted on a new instance, it defaults to false.
+Set it to true for single-spec EventReport metadata with local storage or cached Redis/async Redis.
+Both modes require `memory_primary=false`. Ordinary write sessions and migration are unsupported.
+RemoveCache/TrimCache delete metadata only.
+The setting is persisted per instance: omission on re-registration preserves it, and an explicit different
+value is rejected. InstanceGroup configuration is unchanged.
+Simple metadata instances reject non-empty EventReport checksums with `UNSUPPORTED`; empty checksums remain supported.
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/registerInstance \
   -H "Content-Type: application/json" \
@@ -123,6 +132,8 @@ curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
 在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；Group 总配额已满或分配失败返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
 
 `cache_key_metas` 可与 `storage_replica_requirement` 同时使用：服务端按原始 key 顺序对齐 metadata，为本次实际补写的副本设置对应值。已有副本的可选刷新遵循上面的规则。C++ `StartWriteWithMeta` 在 metadata 之后接受可选的 `StorageReplicaRequirement`。协议保留已发布的 `storage_replica_requirement = 8`，使用 `cache_key_metas = 9`；此前开发分支使用字段 8 的实验版 SDK 与服务端须一起重新构建，不能与此版本混用。
+
+In a partitioned deployment, use the same `session_id` or `emb_key` for the write and the refresh. The proxy routes `StartWriteCache` to that partition only.
 
 ## Finish Write Cache
 ```bash

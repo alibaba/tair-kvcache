@@ -24,13 +24,14 @@ py_package(
     ],
     packages = [
         "kv_cache_manager",
-        "_solib_k8/_U_S_S3rdparty_S3fs_Chf3fs___U3rdparty_S3fs"
-        # Do not include cuda library & libnuma, use the system-installed dynamic libraries.
+        "tair_kvcache_plugins",
+        "open_source.tair_kvcache_plugins",
     ]
 )
 
 py_wheel(
     name = "kvcm_vllm_connector_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",
@@ -47,9 +48,11 @@ py_wheel(
         "orjson>=3",
     ],
     stamp = 1,
+    strip_path_prefixes = ["open_source/"],
     version = "{STABLE_KVCM_VERSION}+{STABLE_BUILD_TIMESTAMP}.{STABLE_GIT_COMMIT}",
     deps = [
         ":vllm_connector_pkg",
+        "//kv_cache_manager/client/pybind:hf3fs_runtime_libraries",
     ],
     platform = select({
         "@bazel_tools//src/conditions:windows_x64": "win_amd64",

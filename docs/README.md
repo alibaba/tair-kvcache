@@ -5,6 +5,7 @@
 - [Checksum 元数据存储](design/checksum_metadata.md) - 接收调用方计算的 checksum，按 block/spec 持久化与查询，支持 v6d 自有 CRC
 - [模块架构与关联关系](design/module_architecture.md) - 各模块职责、依赖方向、控制流与数据流，附 Mermaid 图
 - [基本概念](design/basic_concepts.md) - Storage、Instance Group、Instance、Block、CacheLocation 等核心概念
+- [HTTP/gRPC 业务线程池设计](design/service_request_dispatch.md) - 仅 Meta 入池，Admin/健康检查保留；含 gRPC 异步适配、配置与停机设计
 - [分层存储设计](design/tiered_storage.md) - 多层缓存读写、Copy / Mark 迁移、回收协同，以及完整配置与 Admin 操作示例
 - [StartWriteCache 按存储类型补写副本](design/start_write_storage_replica.md) - 请求级副本目标、与 min-replica/Mark 的关系、实现范围及验证记录
 - [Client SDK I/O 契约](design/client_sdk_io_contract.md) - deadline 语义、buffer 生命周期、各后端取消能力矩阵
@@ -22,8 +23,10 @@
 - [Recover 期间允许 EventReport GC 清理](design/event_report_gc_during_recover.md) - 复用删除标记保护整 key 回收与在线重建，逐 key 处理恢复期清理边界
 - [Meta 内存主存储与 Redis 异步备份](design/meta_memory_primary_async_backup.md) - Recover 保持持久化优先，Running 切换内存优先异步备份并复用原锁外 Sync
 - [元数据内存紧凑化设计与实现](design/meta_location_item_memory_compaction.md) - Location、spec name、item 与分段锁的实现及容量验收边界
+- [KVMeta 通用对象存储](design/kv_meta_object_storage.md) - 面向 EPD embedding 的变长 exact-key 元数据、事务、主链路隔离与 RTP 接入
 
 ### 开发文档
+- [仓库多组件架构重构与开发者迁移指南](develop/repository_restructure.md)（[English](develop/repository_restructure_en.md)） - `src/` 多组件布局、依赖与扩展机制升级、兼容性及新旧构建命令对照
 - [开发指南](develop/README.md) - 开发者入门指南和开发环境配置
 - [Group LRU 持续流量验证](../integration_test/reclaimer/group_lru_validation.md) - 多 Instance 持续写入、停止访问后的清零、采样比例对照、结果口径与复现方法
 - [Commit 要求](develop/commit_requirements.md) - 提交前检查和 commit message 格式约定
@@ -31,6 +34,7 @@
 - [构建版本信息](develop/version_stamping.md) - Version Stamping 机制原理与使用方式
 - [API 文档](api/) - API 接口说明和使用示例
 - [ReportEvent 与查询接口行为](api/report_event.md) - 面向调用方的事件上报、全量对账、查询、错误处理和测试覆盖清单
+- [KVMeta 通用对象 API](api/kv_meta_service.md) - embedding 等变长对象的独立 gRPC 接口契约
 
 ### 部署文档
 - [镜像文档](../open_source/docker/README.md) - Docker镜像构建和使用说明

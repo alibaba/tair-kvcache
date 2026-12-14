@@ -1,1 +1,1 @@
-./stub_source/.bazeliskrc
+BAZELISK_BASE_URL=https://mirrors.huaweicloud.com/bazel/

@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package kv_cache_manager.proto.proxy;
+
+// The controller gives all replicas of a partition the same activated target.
+// PartitionId is a logical identity, independent of a process or address.
+message PartitionTarget {
+    reserved 1, 2, 3;
+    oneof role { uint32 partition = 4; } // distinguishes an explicit role zero from an empty target
+}
+
+message ReplicaReport {
+    PartitionTarget target = 1;
+    string process_id = 2;
+    uint64 sequence = 3;
+    string grpc_endpoint = 4;
+    bool serving_leader = 5;
+    reserved 6, 7;
+    reserved "cluster", "version";
+    uint32 partition_count = 8;
+    uint64 leader_epoch = 9; // zero for a replica that does not hold a lease
+}
+
+message ReportAck {}
+
+// Shares the proxy RPC listener with MetaService and is independent of
+// the public MetaService and of its legacy leader-discovery contract.
+service ProxyControlService {
+    rpc ReportReplica(ReplicaReport) returns (ReportAck);
+}

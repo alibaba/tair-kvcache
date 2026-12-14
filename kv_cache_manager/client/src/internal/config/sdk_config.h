@@ -3,8 +3,8 @@
 #include <unordered_map>
 
 #include "common.h"
-#include "kv_cache_manager/common/jsonizable.h"
-#include "kv_cache_manager/data_storage/storage_config.h"
+#include "src/master/common/jsonizable.h"
+#include "src/master/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 class SdkTimeoutConfig : public Jsonizable {
@@ -66,11 +66,23 @@ public:
     const SdkTimeoutConfig &timeout_config() const { return timeout_config_; }
     void set_timeout_config(const SdkTimeoutConfig &value) { timeout_config_ = value; }
 
+    // Registered-buffer clients retain memory until transfer completion. This
+    // runtime policy is injected by SdkWrapper, not read from user JSON.
+    // Set once before SDK creation. Exact objects validate URI/IOV sizes per
+    // request instead of changing the shared fixed-spec table during I/O.
+    bool exact_object_sizes() const { return exact_object_sizes_; }
+    void set_exact_object_sizes(bool value) { exact_object_sizes_ = value; }
+
+    int completion_wait_timeout_ms() const { return completion_wait_timeout_ms_; }
+    void set_completion_wait_timeout_ms(int value) { completion_wait_timeout_ms_ = value; }
+
 private:
     DataStorageType type_;
     std::string sdk_log_file_path_;
     std::string sdk_log_level_;
     std::map<std::string, int64_t> spec_byte_sizes_per_block_;
+    int completion_wait_timeout_ms_{0};
+    bool exact_object_sizes_{false};
     SdkTimeoutConfig timeout_config_;
 };
 
@@ -169,18 +181,25 @@ public:
     int shm_fd() const { return shm_fd_; }
     size_t shm_size() const { return shm_size_; }
     void *client_base() const { return client_base_; }
+    const std::vector<SharedMemoryRegistration> &host_memory_spans() const { return host_memory_spans_; }
     const std::vector<GpuMemorySpan> &gpu_memory_spans() const { return gpu_memory_spans_; }
 
     void set_shm_fd(int fd) { shm_fd_ = fd; }
     void set_shm_size(size_t size) { shm_size_ = size; }
     void set_client_base(void *base) { client_base_ = base; }
+    void set_host_memory_spans(const std::vector<SharedMemoryRegistration> &spans) { host_memory_spans_ = spans; }
     void set_gpu_memory_spans(const std::vector<GpuMemorySpan> &spans) { gpu_memory_spans_ = spans; }
+    const std::shared_ptr<GpuMemoryReleaseState> &gpu_release_state() const { return gpu_release_state_; }
+    void set_gpu_release_state(const std::shared_ptr<GpuMemoryReleaseState> &state) { gpu_release_state_ = state; }
 
 private:
     int shm_fd_{-1};
     size_t shm_size_{0};
     void *client_base_{nullptr};
+    // Every registered host segment, in submission order; empty means none.
+    std::vector<SharedMemoryRegistration> host_memory_spans_;
     std::vector<GpuMemorySpan> gpu_memory_spans_;
+    std::shared_ptr<GpuMemoryReleaseState> gpu_release_state_;
 };
 
 class NfsSdkConfig : public SdkBackendConfig {

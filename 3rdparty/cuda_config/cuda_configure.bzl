@@ -1080,7 +1080,7 @@ def _create_local_cuda_repository(repository_ctx):
         outs = cuda_lib_outs,
     ))
 
-    # copy files mentioned in 3rdparty/nccl/build_defs.bzl.tpl
+    # copy files mentioned in thirdparty/nccl/build_defs.bzl.tpl
     file_ext = ".exe" if is_windows(repository_ctx) else ""
     copy_rules.append(make_copy_files_rule(
         repository_ctx,

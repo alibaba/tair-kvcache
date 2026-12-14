@@ -117,13 +117,13 @@ def find_repo_root() -> str:
 
 def find_manager_binary(repo_root: str) -> str:
     candidates = [
-        os.path.join(repo_root, "bazel-bin/kv_cache_manager/kv_cache_manager_bin"),
-        os.path.join(repo_root, "bazel-out/k8-opt/bin/kv_cache_manager/kv_cache_manager_bin"),
+        os.path.join(repo_root, "bazel-bin/src/master/kv_cache_manager_bin"),
+        os.path.join(repo_root, "bazel-out/k8-opt/bin/src/master/kv_cache_manager_bin"),
     ]
     runfiles = _runfiles_root()
     if runfiles:
         candidates.append(
-            os.path.join(runfiles, "kv_cache_manager", "kv_cache_manager",
+            os.path.join(runfiles, "kv_cache_manager", "src", "master",
                          "kv_cache_manager_bin")
         )
     for c in candidates:
@@ -131,7 +131,7 @@ def find_manager_binary(repo_root: str) -> str:
             return c
     raise RuntimeError(
         "kv_cache_manager_bin not found; build it with: "
-        "bazelisk build //kv_cache_manager:kv_cache_manager_bin"
+        "bazelisk build //src/master:kv_cache_manager_bin"
     )
 
 

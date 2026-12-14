@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cassert>
 
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/hash_util.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/hash_util.h"
 
 namespace kv_cache_manager {
 

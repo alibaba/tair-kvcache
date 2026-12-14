@@ -10,7 +10,7 @@
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/hf3fs_gpu_util_alias.h"
 #include "kv_cache_manager/client/src/internal/sdk/hf3fs_mempool.h"
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 
@@ -369,6 +369,8 @@ struct hf3fs_iov *Hf3fsSdk::CreateIov(const std::string &mountpoint, size_t iov_
         iov = nullptr;
         return nullptr;
     }
+    // Drop the shared memory name so the buffer can be reclaimed after an abnormal exit.
+    usrbio_api_->Hf3fsIovUnlink(iov);
     return iov;
 }
 

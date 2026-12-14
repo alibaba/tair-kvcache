@@ -4,15 +4,66 @@ load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 load("@python_abi//:abi.bzl", "python_abi")
 load("@python_platform//:platform.bzl", "python_platform")
+load("//bazel:shared_libraries.bzl", "cc_shared_libraries")
 
+cc_shared_libraries(
+    name = "hf3fs_runtime_libraries",
+    directory = "hf3fs.libs",
+    deps = select({
+        "//kv_cache_manager/client/src/internal/sdk:enable_hf3fs": ["//3rdparty/3fs:hf3fs"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "py_host_registration",
+    hdrs = ["py_host_registration.h"],
+    deps = [
+        "//kv_cache_manager/client:common",
+    ],
+)
 
 pybind_extension(
     name = "kvcm_py_client",
-    srcs = ["py_client_binding.cc"],
+    srcs = [
+        "kv_meta_object_native_api.h",
+        "py_client_binding.cc",
+        "python_client_owner.h",
+    ],
+    # Wheels strip the external-repository prefix, so Bazel's solib RPATH alone
+    # cannot locate packaged libraries in an embedded build.
+    linkopts = select({
+        "//kv_cache_manager/client/src/internal/sdk:enable_hf3fs": ["-Wl,-rpath,$$ORIGIN/hf3fs.libs"],
+        "//conditions:default": [],
+    }),
     deps = [
+        ":py_host_registration",
         "//kv_cache_manager/client:client",
+        "//src/master/common:logger",
     ],
     visibility = ["//visibility:public"],
+)
+
+cc_test(
+    name = "PyHostRegistrationTest",
+    srcs = ["py_host_registration_test.cc"],
+    deps = [
+        ":py_host_registration",
+        "//src/master/common:unittest",
+    ],
+)
+
+pybind_extension(
+    name = "kvcm_owner_lifetime_test",
+    srcs = ["owner_lifetime_test.cc", "python_client_owner.h"],
+)
+
+py_library(
+    name = "owner_lifetime_test_lib",
+    data = [":kvcm_owner_lifetime_test.so"],
+    imports = ["."],
+    visibility = ["//kv_cache_manager/client/test:__pkg__"],
 )
 
 py_library(
@@ -29,11 +80,13 @@ py_package(
     visibility = ["//visibility:private"],
     deps = [
         ":kvcm_py_client_lib",
+        "//kv_cache_manager/client:kv_meta_object_py_client",
     ],
 )
 
 py_wheel(
     name = "kvcm_py_client_lib_wheel",
+    visibility = ["//visibility:public"],
     abi = python_abi(),
     classifiers = [
         "Programming Language :: Python :: 3",
@@ -58,4 +111,13 @@ py_wheel(
         "@bazel_tools//src/conditions:linux_x86_64": python_platform() + "_x86_64",
         "@bazel_tools//src/conditions:linux_aarch64": python_platform() + "_aarch64",
     }),
+)
+
+py_test(
+    name = "KvMetaObjectPythonWheelTest",
+    size = "small",
+    srcs = ["kv_meta_object_client_wheel_test.py"],
+    args = ["$(location :kvcm_py_client_lib_wheel)"],
+    data = [":kvcm_py_client_lib_wheel"],
+    main = "kv_meta_object_client_wheel_test.py",
 )

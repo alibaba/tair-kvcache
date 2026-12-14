@@ -1,7 +1,7 @@
 #include "kv_cache_manager/client/src/rtp_llm_client_impl.h"
 
 #include "kv_cache_manager/client/src/manager_client_impl.h"
-#include "kv_cache_manager/common/logger.h"
+#include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
 

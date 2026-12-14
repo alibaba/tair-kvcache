@@ -1,0 +1,93 @@
+diff --git bazel/cc_grpc_library.bzl bazel/cc_grpc_library.bzl
+--- bazel/cc_grpc_library.bzl
++++ bazel/cc_grpc_library.bzl
+@@ -43,7 +43,7 @@
+   )
+ 
+   if not proto_only:
+-    plugin = "@com_github_grpc_grpc//:grpc_cpp_plugin"
++    plugin = "@grpc//:grpc_cpp_plugin"
+     generate_cc(
+         name = codegen_grpc_target,
+         srcs = [proto_target],
+@@ -52,8 +52,8 @@
+         generate_mocks = generate_mocks,
+         **kwargs
+     )
+-    grpc_deps  = ["@com_github_grpc_grpc//:grpc++_codegen_proto",
+-                  "//external:protobuf"]
++    grpc_deps  = ["@grpc//:grpc++_codegen_proto",
++                  "@com_google_protobuf//:protobuf"]
+     native.cc_library(
+         name = name,
+         srcs = [":" + codegen_grpc_target, ":" + codegen_target],
+@@ -66,6 +66,6 @@
+         name = name,
+         srcs = [":" + codegen_target],
+         hdrs = [":" + codegen_target],
+-        deps = deps + ["//external:protobuf"],
++        deps = deps + ["@com_google_protobuf//:protobuf"],
+         **kwargs
+     )
+diff --git bazel/generate_cc.bzl bazel/generate_cc.bzl
+--- bazel/generate_cc.bzl
++++ bazel/generate_cc.bzl
+@@ -103,7 +103,7 @@
+             mandatory = False,
+         ),
+         "_protoc": attr.label(
+-            default = Label("//external:protocol_compiler"),
++            default = Label("@com_google_protobuf//:protoc"),
+             executable = True,
+             cfg = "host",
+         ),
+diff --git bazel/grpc_build_system.bzl bazel/grpc_build_system.bzl
+--- bazel/grpc_build_system.bzl
++++ bazel/grpc_build_system.bzl
+@@ -34,6 +34,33 @@
+         "//:windows_msvc": [],
+         "//conditions:default": a,
+     })
++
++# Explicit labels work in both WORKSPACE and Bzlmod.
++_EXTERNAL_DEPS = {
++    "absl-base": "@com_google_absl//absl/base",
++    "absl-time": "@com_google_absl//absl/time:time",
++    "benchmark": "@com_github_google_benchmark//:benchmark",
++    "cares": "@com_github_cares_cares//:ares",
++    "gflags": "@com_github_gflags_gflags//:gflags",
++    "gmock": "@com_google_googletest//:gmock",
++    "grpc++_codegen_proto": "@grpc//:grpc++_codegen_proto",
++    "grpc_cpp_plugin": "@grpc//:grpc_cpp_plugin",
++    "gtest": "@com_google_googletest//:gtest",
++    "gtest_main": "@com_google_googletest//:gtest_main",
++    "libssl": "@boringssl//:ssl",
++    "nanopb": "@com_github_nanopb_nanopb//:nanopb",
++    "opencensus-stats": "@io_opencensus_cpp//opencensus/stats:stats",
++    "opencensus-stats-test": "@io_opencensus_cpp//opencensus/stats:test_utils",
++    "opencensus-trace": "@io_opencensus_cpp//opencensus/trace:trace",
++    "protobuf": "@com_google_protobuf//:protobuf",
++    "protobuf_clib": "@com_google_protobuf//:protoc_lib",
++    "protobuf_headers": "@com_google_protobuf//:protobuf_headers",
++    "protocol_compiler": "@com_google_protobuf//:protoc",
++    "twisted": "@com_github_twisted_twisted//:twisted",
++    "upblib": "@upb//:upb",
++    "yaml": "@com_github_yaml_pyyaml//:yaml",
++    "zlib": "@zlib_archive//:zlib",
++}
+ 
+ def _get_external_deps(external_deps):
+     ret = []
+@@ -43,10 +70,10 @@
+         elif dep == "cares":
+             ret += select({
+                 "//:grpc_no_ares": [],
+-                "//conditions:default": ["//external:cares"],
++                "//conditions:default": [_EXTERNAL_DEPS["cares"]],
+             })
+         else:
+-            ret += ["//external:" + dep]
++            ret += [_EXTERNAL_DEPS[dep]]
+     return ret
+ 
+ def _maybe_update_cc_library_hdrs(hdrs):

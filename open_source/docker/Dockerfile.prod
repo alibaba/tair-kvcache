@@ -10,7 +10,7 @@ USER root
 
 RUN sed -i.bak 's|http://mirrors\.cloud\.aliyuncs\.com|http://mirrors.aliyun.com|g' /etc/yum.repos.d/*.repo && \
     yum install -y --setopt=timeout=3 libibverbs-devel librdmacm-devel numactl-devel libaio-devel \
-    wget procps-ng iproute tar vim python3.11 python3.11-pip && \
+    wget procps-ng iproute tar vim zstd python3.11 python3.11-pip && \
     yum clean all && \
     rm -rf /var/cache/yum
 

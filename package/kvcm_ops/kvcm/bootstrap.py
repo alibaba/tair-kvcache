@@ -12,7 +12,6 @@ from .instance_group.util import (
     CacheConfig,
     InstanceGroup,
     InstanceGroupQuota,
-    MetaCachePolicyConfig,
     MetaIndexerConfig,
     MetaStorageBackendConfig,
     ReclaimStrategy,
@@ -71,6 +70,7 @@ INSTANCE_GROUP_KEYS = {
     "name",
     "user_data",
     "quota_capacity",
+    "quota_config",
     "max_instance_count",
     "reclaim_policy",
     "reclaim_used_percentage",
@@ -107,6 +107,7 @@ META_STORAGE_URI_DEFAULTS = (
 )
 
 CACHED_META_STORAGE_URI_DEFAULTS = (
+    ("capacity", "65536"),
     ("num_shard_bits", "15"),
     ("sample_times", "1024"),
     ("persistent_type", "async_redis"),
@@ -114,7 +115,7 @@ CACHED_META_STORAGE_URI_DEFAULTS = (
 )
 
 ASYNC_REDIS_URI_DEFAULTS = (
-    ("async_queue_count", "32"),
+    ("async_queue_count", "16"),
     ("async_max_batch", "204800"),
     ("async_max_size", "204800"),
     ("async_enqueue_timeout_ms", "10"),
@@ -153,6 +154,8 @@ class BootstrapConfig:
         self.metadata_backend_mode = None
         self.max_instance_count = DEFAULT_MAX_INSTANCE_COUNT
         self.quota_capacity = DEFAULT_QUOTA_CAPACITY
+        self.quota_capacity_explicit = False
+        self.storage_quotas = None
         self.reclaim_policy = DEFAULT_RECLAIM_POLICY
         self.reclaim_used_percentage = DEFAULT_RECLAIM_USED_PERCENTAGE
         self.max_key_count = DEFAULT_MAX_KEY_COUNT
@@ -186,6 +189,12 @@ class BootstrapConfig:
     @property
     def primary_storage_type(self):
         return self.primary_storage.storage_type
+
+    def new_group_quota(self):
+        quotas = self.storage_quotas
+        if quotas is None:
+            quotas = [] if self.quota_capacity == -1 else [StorageQuota(self.primary_storage_type, self.quota_capacity)]
+        return InstanceGroupQuota(self.quota_capacity, quotas)
 
     @property
     def event_report_storage_names(self):
@@ -237,14 +246,18 @@ def _optional_string(value, field, default, env_name):
     return result
 
 
-def _integer(value, field, default, env_name, allow_zero=False):
+def _integer(value, field, default, env_name, allow_zero=False, allow_unlimited=False):
     if field not in value:
         return default
     result = value[field]
     if type(result) is not int:
         raise BootstrapError("{}.{} must be an integer".format(env_name, field))
+    if allow_unlimited and result == -1:
+        return result
     if result < 0 or (result == 0 and not allow_zero):
         comparator = "non-negative" if allow_zero else "positive"
+        if allow_unlimited:
+            comparator += " or -1"
         raise BootstrapError("{}.{} must be {}".format(env_name, field, comparator))
     return result
 
@@ -256,6 +269,30 @@ def _number(value, field, default, env_name):
     if type(result) not in (int, float):
         raise BootstrapError("{}.{} must be a number".format(env_name, field))
     return float(result)
+
+
+def _parse_storage_quotas(items):
+    field = INSTANCE_GROUP_ENV + ".quota_config"
+    if not isinstance(items, list):
+        raise BootstrapError(f"{field} must be an array")
+    quotas = []
+    for index, item in enumerate(items):
+        path = f"{field}[{index}]"
+        if not isinstance(item, dict):
+            raise BootstrapError(f"{path} must be an object")
+        storage_type = _required_string(item, "storage_type", path)
+        mode = item.get("mode", "fixed")
+        if mode not in ("fixed", "auto"):
+            raise BootstrapError(f"{path}.mode must be fixed or auto")
+        required_field = "ratio" if mode == "auto" else "capacity"
+        if required_field not in item or set(item) - {"storage_type", "mode", required_field}:
+            raise BootstrapError(f"{path} in {mode} mode expects storage_type and {required_field}")
+        capacity = _integer(item, "capacity", 0, path, allow_zero=True)
+        try:
+            quotas.append(StorageQuota(storage_type, capacity, mode, item.get("ratio")))
+        except RuntimeError as exc:
+            raise BootstrapError(f"{path}: {exc}") from exc
+    return quotas
 
 
 def _single_query_value(query, name):
@@ -451,7 +488,10 @@ def parse_environment(environ=None):
     config.user_data = _optional_string(
         value, "user_data", config.instance_group_name, INSTANCE_GROUP_ENV)
     config.quota_capacity = _integer(
-        value, "quota_capacity", DEFAULT_QUOTA_CAPACITY, INSTANCE_GROUP_ENV)
+        value, "quota_capacity", DEFAULT_QUOTA_CAPACITY, INSTANCE_GROUP_ENV, allow_zero=True, allow_unlimited=True)
+    config.quota_capacity_explicit = "quota_capacity" in value
+    if "quota_config" in value:
+        config.storage_quotas = _parse_storage_quotas(value["quota_config"])
     config.max_instance_count = _integer(
         value, "max_instance_count", DEFAULT_MAX_INSTANCE_COUNT, INSTANCE_GROUP_ENV)
     config.max_key_count = _integer(
@@ -463,17 +503,9 @@ def parse_environment(environ=None):
     config.batch_key_size = _integer(
         value, "batch_key_size", DEFAULT_BATCH_KEY_SIZE, INSTANCE_GROUP_ENV)
     config.search_cache_capacity = _integer(
-        value, "search_cache_capacity", DEFAULT_SEARCH_CACHE_CAPACITY, INSTANCE_GROUP_ENV)
+        value, "search_cache_capacity", DEFAULT_SEARCH_CACHE_CAPACITY, INSTANCE_GROUP_ENV, allow_zero=True)
     config.search_cache_shard_bits = _integer(
-        value,
-        "search_cache_shard_bits",
-        DEFAULT_SEARCH_CACHE_SHARD_BITS,
-        INSTANCE_GROUP_ENV,
-        allow_zero=True,
-    )
-    if config.search_cache_shard_bits >= CACHE_SHARD_BITS_UPPER_BOUND:
-        raise BootstrapError("KVCM_INSTANCE_GROUP.search_cache_shard_bits must be less than 20")
-
+        value, "search_cache_shard_bits", DEFAULT_SEARCH_CACHE_SHARD_BITS, INSTANCE_GROUP_ENV, allow_zero=True)
     config.reclaim_policy = _optional_string(
         value, "reclaim_policy", DEFAULT_RECLAIM_POLICY, INSTANCE_GROUP_ENV).upper()
     if config.reclaim_policy not in ("POLICY_LRU", "POLICY_LFU", "POLICY_TTL"):
@@ -713,10 +745,6 @@ def ensure_storages(client, config, reconcile=True):
 
 
 def _build_new_instance_group(config):
-    quota = InstanceGroupQuota(
-        config.quota_capacity,
-        [StorageQuota(config.primary_storage_type, config.quota_capacity)],
-    )
     reclaim_strategy = ReclaimStrategy(
         storage_unique_name=config.primary_storage_name,
         reclaim_policy=config.reclaim_policy,
@@ -725,17 +753,14 @@ def _build_new_instance_group(config):
     meta_storage = MetaStorageBackendConfig(
         config.meta_storage_type, config.meta_storage_uri, config.memory_primary,
         config.force_deleting_async_enqueue)
-    meta_cache = MetaCachePolicyConfig(
-        capacity=config.search_cache_capacity,
-        cache_shard_bits=config.search_cache_shard_bits,
-    )
     meta_indexer = MetaIndexerConfig(
         max_key_count=config.max_key_count,
         mutex_shard_num=config.mutex_shard_num,
         batch_key_size=config.batch_key_size,
         meta_storage_backend_config=meta_storage,
-        meta_cache_policy_config=meta_cache,
     )
+    meta_indexer._legacy_search_cache_capacity = config.search_cache_capacity
+    meta_indexer._legacy_search_cache_shard_bits = config.search_cache_shard_bits
     cache_config = CacheConfig(
         data_storage_strategy=config.data_storage_strategy,
         reclaim_strategy=reclaim_strategy,
@@ -748,7 +773,7 @@ def _build_new_instance_group(config):
     return InstanceGroup(
         name=config.instance_group_name,
         storage_candidates=[config.primary_storage_name],
-        instance_group_quota=quota,
+        instance_group_quota=config.new_group_quota(),
         quota_group_name="default_quota_group",
         max_instance_count=config.max_instance_count,
         cache_config=cache_config,
@@ -786,15 +811,13 @@ def _apply_managed_group_fields(current, config):
     updated["storage_candidates"] = [config.primary_storage_name]
     updated["event_report_storage_candidates"] = config.event_report_storage_names
     updated["max_instance_count"] = config.max_instance_count
-    updated["quota"] = {
-        "capacity": config.quota_capacity,
-        "quota_config": [
-            {
-                "storage_type": config.primary_storage_type,
-                "capacity": config.quota_capacity,
-            }
-        ],
-    }
+    if "quota" not in updated or (config.quota_capacity_explicit and config.quota_capacity >= 0):
+        updated["quota"] = config.new_group_quota().to_json_data()
+    else:
+        if config.quota_capacity_explicit:
+            updated["quota"]["capacity"] = config.quota_capacity
+        if config.storage_quotas is not None:
+            updated["quota"]["quota_config"] = [entry.to_json_data() for entry in config.storage_quotas]
     cache_config = updated.setdefault("cache_config", {})
     cache_config["data_storage_strategy"] = config.data_storage_strategy
     reclaim_strategy = cache_config.setdefault("reclaim_strategy", {})
@@ -812,10 +835,10 @@ def _apply_managed_group_fields(current, config):
         "memory_primary": config.memory_primary,
         "force_deleting_async_enqueue": config.force_deleting_async_enqueue,
     }
-    meta_cache = meta_indexer.setdefault("meta_cache_policy_config", {})
-    meta_cache["capacity"] = config.search_cache_capacity
-    meta_cache["cache_shard_bits"] = config.search_cache_shard_bits
     extra_info = _extra_info_object(updated.get("extra_info", ""))
+    legacy = meta_indexer.setdefault("meta_cache_policy_config", {})
+    legacy["capacity"] = config.search_cache_capacity
+    legacy["cache_shard_bits"] = config.search_cache_shard_bits
     if config.metadata_backend_mode is not None:
         extra_info["metadata_backend_mode"] = config.metadata_backend_mode
     else:
@@ -828,20 +851,18 @@ def _meta_indexer_view(group):
     cache_config = group.get("cache_config", {})
     meta_indexer = cache_config.get("meta_indexer_config", {})
     meta_storage = meta_indexer.get("meta_storage_backend_config", {})
-    meta_cache = meta_indexer.get("meta_cache_policy_config", {})
     return {
         "max_key_count": _as_int(meta_indexer.get("max_key_count")),
         "mutex_shard_num": _as_int(meta_indexer.get("mutex_shard_num")),
         "batch_key_size": _as_int(meta_indexer.get("batch_key_size")),
         "meta_storage_type": meta_storage.get("storage_type"),
         "meta_storage_uri": meta_storage.get("storage_uri"),
-        "search_cache_capacity": _as_int(meta_cache.get("capacity")),
-        "search_cache_shard_bits": _as_int(meta_cache.get("cache_shard_bits")),
     }
 
 
 def _managed_group_view(group, config):
     cache_config = group.get("cache_config", {})
+    legacy = cache_config.get("meta_indexer_config", {}).get("meta_cache_policy_config", {})
     reclaim_strategy = cache_config.get("reclaim_strategy", {})
     trigger_strategy = reclaim_strategy.get("trigger_strategy", {})
     quota = group.get("quota", {})
@@ -849,7 +870,9 @@ def _managed_group_view(group, config):
     for item in quota.get("quota_config", []):
         normalized_quota.append({
             "storage_type": item.get("storage_type"),
-            "capacity": _as_int(item.get("capacity")),
+            "capacity": _as_int(item.get("capacity", 0)),
+            "mode": item.get("mode") or "fixed",
+            "ratio": item.get("ratio") if item.get("mode") == "auto" else None,
         })
     view = {
         "user_data": group.get("user_data"),
@@ -857,7 +880,7 @@ def _managed_group_view(group, config):
         "event_report_storage_candidates": group.get("event_report_storage_candidates", []),
         "max_instance_count": _as_int(group.get("max_instance_count")),
         "quota": {
-            "capacity": _as_int(quota.get("capacity")),
+            "capacity": _as_int(quota.get("capacity", 0)),
             "quota_config": normalized_quota,
         },
         "data_storage_strategy": cache_config.get("data_storage_strategy"),
@@ -866,6 +889,8 @@ def _managed_group_view(group, config):
         "reclaim_used_percentage": trigger_strategy.get("used_percentage"),
     }
     view.update(_meta_indexer_view(group))
+    view["search_cache_capacity"] = _as_int(legacy.get("capacity"))
+    view["search_cache_shard_bits"] = _as_int(legacy.get("cache_shard_bits"))
     view["metadata_backend_mode"] = _extra_info_object(
         group.get("extra_info", "")).get("metadata_backend_mode")
     return view
@@ -907,7 +932,7 @@ def ensure_instance_group(client, config):
             try:
                 client.create_instance_group(desired_new)
                 LOGGER.info("created managed instance group %s", config.instance_group_name)
-                return False
+                return False, desired_new
             except NotLeaderError:
                 raise
             except BootstrapError:
@@ -926,7 +951,7 @@ def ensure_instance_group(client, config):
                 restart_required
                 or bool(client.list_instance_info(config.instance_group_name)))
         if _managed_group_view(current, config) == _managed_group_view(updated, config):
-            return restart_required
+            return restart_required, updated
         current_version = _as_int(current.get("version"))
         if not isinstance(current_version, int):
             raise BootstrapError("existing instance group version is invalid")
@@ -934,7 +959,7 @@ def ensure_instance_group(client, config):
         try:
             client.update_instance_group(updated, current_version)
             LOGGER.info("updated managed instance group %s", config.instance_group_name)
-            return restart_required
+            return restart_required, updated
         except NotLeaderError:
             raise
         except BootstrapError:
@@ -945,7 +970,7 @@ def ensure_instance_group(client, config):
     raise BootstrapError("instance group update retries exhausted")
 
 
-def verify_bootstrap(client, config):
+def verify_bootstrap(client, config, desired_group):
     storage_by_name = {
         storage.get("global_unique_name"): storage
         for storage in client.list_storage()
@@ -960,8 +985,7 @@ def verify_bootstrap(client, config):
     current = _find_group(client.list_instance_groups(), config.instance_group_name)
     if current is None:
         raise BootstrapError("managed instance group verification failed: group is missing")
-    desired = _build_new_instance_group(config)
-    if _managed_group_view(current, config) != _managed_group_view(desired, config):
+    if _managed_group_view(current, config) != _managed_group_view(desired_group, config):
         raise BootstrapError("managed instance group verification failed: fields differ")
 
 
@@ -985,17 +1009,17 @@ def bootstrap_once(config, client, reconcile=False):
         ensure_storages(client, config, reconcile=False)
         if not create_instance_group_if_missing(client, config):
             return BootstrapOutcome.COMPLETE
-        verify_bootstrap(client, config)
+        verify_bootstrap(client, config, _build_new_instance_group(config))
     else:
         ensure_storages(client, config)
-        restart_required = ensure_instance_group(client, config)
+        restart_required, desired_group = ensure_instance_group(client, config)
         if restart_required:
             # Keep the restart instruction visible even if verification fails.
             LOGGER.warning(
                 "MetaIndexer configuration changed for group %s with existing instances; "
                 "restart KVCM to apply it",
                 config.instance_group_name)
-        verify_bootstrap(client, config)
+        verify_bootstrap(client, config, desired_group)
         if restart_required:
             return BootstrapOutcome.RESTART_REQUIRED
     if config.meta_storage_type == "local":

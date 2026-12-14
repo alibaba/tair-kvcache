@@ -196,10 +196,6 @@ class AdminServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
                     "meta_storage_backend_config": {
                         "storage_type": "local",
                         "storage_uri": "file:///tmp/meta_storage"
-                    },
-                    "meta_cache_policy_config": {
-                        "capacity": 1024 * 1024 * 1024,
-                        "type": "LRU"
                     }
                 }
             },
@@ -294,6 +290,95 @@ class AdminServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
         remove_req = {"trace_id": self._trace_id, "name": ig["name"]}
         remove_resp = self._client.remove_instance_group(remove_req)
         self.assertEqual(remove_resp["header"]["status"]["code"], "OK")
+
+    def test_dynamic_quota_config_and_runtime_are_separate(self):
+        group = self.make_sample_instance_group()
+        group["quota"] = {
+            "capacity": -1,
+            "quota_config": [
+                {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.5},
+                {"storage_type": "ST_TAIRMEMPOOL_SSD", "capacity": 160},
+            ],
+        }
+        self._client.create_instance_group({"trace_id": self._trace_id, "instance_group": group})
+        result = self._client.get_instance_group({"trace_id": self._trace_id, "name": group["name"]})["instance_group"]
+        self.assertEqual(-1, int(result["quota"]["capacity"]))
+        self.assertEqual("auto", result["quota"]["quota_config"][0]["mode"])
+        self.assertEqual(0.5, result["quota"]["quota_config"][0]["ratio"])
+        runtime = result["runtime_quota"]
+        self.assertFalse(runtime.get("total_bytes_limit_enabled", False))
+        self.assertEqual(-1, int(runtime["reference_capacity"]))
+        types = {item["storage_type"]: item for item in runtime["storage_types"]}
+        self.assertEqual(-1, int(types["ST_TAIRMEMPOOL"]["effective_capacity"]))
+        self.assertEqual(160, int(types["ST_TAIRMEMPOOL_SSD"]["effective_capacity"]))
+        # GET -> whole-object UPDATE must preserve auto configuration and
+        # ignore the read-only runtime object supplied by the client.
+        result["user_data"] = "updated"
+        result["runtime_quota"]["reference_capacity"] = 999999
+        current_version = int(result["version"])
+        result["version"] = current_version + 1
+        self._client.update_instance_group({"trace_id": self._trace_id, "instance_group": result,
+                                            "current_version": current_version})
+        restored = self._client.get_instance_group(
+            {"trace_id": self._trace_id, "name": group["name"]})["instance_group"]
+        self.assertEqual(-1, int(restored["runtime_quota"]["reference_capacity"]))
+        self.assertEqual(0.5, restored["quota"]["quota_config"][0]["ratio"])
+        listed = self._client.list_instance_group({"trace_id": self._trace_id})["instance_group"]
+        self.assertTrue(any(item["name"] == group["name"] and "runtime_quota" in item for item in listed))
+
+    def test_new_group_defaults_to_legacy_quota_and_rejects_invalid_values(self):
+        group = self.make_sample_instance_group()
+        del group["quota"]
+        self._client.create_instance_group({"trace_id": self._trace_id, "instance_group": group})
+        result = self._client.get_instance_group({"trace_id": self._trace_id, "name": group["name"]})["instance_group"]
+        self.assertEqual(0, int(result["quota"].get("capacity", 0)))
+        self.assertEqual([], result["runtime_quota"].get("storage_types", []))
+        for ratio in (0, -0.1, 1.1):
+            group["name"] = "invalid_quota_group"
+            group["quota"] = {"capacity": -1, "quota_config": [
+                {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": ratio}]}
+            response = self._client.create_instance_group(
+                {"trace_id": self._trace_id, "instance_group": group}, check_response=False)
+            self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"])
+        group["name"] = "negative_fixed_quota_group"
+        group["quota"] = {"capacity": -1, "quota_config": [
+            {"storage_type": "ST_NFS", "capacity": -1}]}
+        response = self._client.create_instance_group(
+            {"trace_id": self._trace_id, "instance_group": group}, check_response=False)
+        self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"])
+        self.assertIn("fixed quota capacity", response["header"]["status"]["message"])
+
+    def test_unsupported_capacity_rejects_auto_create_and_update_but_allows_fixed(self):
+        storage = self.make_sample_storage()
+        self._client.add_storage({"trace_id": self._trace_id, "storage": storage})
+        group = self.make_sample_instance_group()
+        group["storage_candidates"] = [storage["global_unique_name"]]
+        group["quota"] = {"capacity": -1, "quota_config": [
+            {"storage_type": "ST_NFS", "mode": "auto", "ratio": 1.0}]}
+        response = self._client.create_instance_group(
+            {"trace_id": self._trace_id, "instance_group": group}, check_response=False)
+        self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"])
+        self.assertIn(storage["global_unique_name"], response["header"]["status"]["message"])
+        self.assertIn("fixed", response["header"]["status"]["message"])
+        group["quota"] = {"capacity": -1}
+        self._client.create_instance_group({"trace_id": self._trace_id, "instance_group": group})
+        stored = self._client.get_instance_group(
+            {"trace_id": self._trace_id, "name": group["name"]})["instance_group"]
+        self.assertEqual([], stored["runtime_quota"].get("storage_types", []))
+        group["quota"] = {"capacity": -1, "quota_config": [
+            {"storage_type": "ST_NFS", "capacity": 1000}]}
+        group["version"] = 2
+        self._client.update_instance_group(
+            {"trace_id": self._trace_id, "instance_group": group, "current_version": 1})
+        group["version"] = 3
+        group["quota"]["quota_config"][0]["mode"] = "auto"
+        response = self._client.update_instance_group(
+            {"trace_id": self._trace_id, "instance_group": group, "current_version": 2}, check_response=False)
+        self.assertEqual("INVALID_ARGUMENT", response["header"]["status"]["code"])
+        stored = self._client.get_instance_group(
+            {"trace_id": self._trace_id, "name": group["name"]})["instance_group"]
+        self.assertEqual(2, int(stored["version"]))
+        self.assertIn(stored["quota"]["quota_config"][0].get("mode"), (None, "", "fixed"))
 
     def test_register_get_list_remove_instance(self):
         ig = self.make_sample_instance_group()
@@ -410,7 +495,7 @@ class AdminServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
         self.assertIn("admin_http_port", leader_ep)
         # 单节点场景下 leader_endpoint.node_id 应和 leader_node_id 一致
         self.assertEqual(leader_ep["node_id"], resp["leader_node_id"])
-        # host 不应为空（已通过 advertised_host 或 NetUtil 填充）
+        # host 不应为空（自动选取本机 IP）
         self.assertNotEqual(leader_ep["host"], "", "leader_endpoint.host should not be empty")
         # 端口号应为正整数
         self.assertGreater(leader_ep["meta_rpc_port"], 0)
@@ -612,7 +697,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
         # 配置文件分布式锁
         kwargs[f'kvcm.distributed_lock.uri'] = self._lock_uri
         kwargs[f'kvcm.leader_elector.lease_ms'] = 2000
-        kwargs[f'kvcm.service.advertised_host'] = '127.0.0.1'
+
         # 逐个启动 worker，为每个 worker 设置不同的 custom_info
         for i in range(len(self.worker_manager.workers)):
             worker_kwargs = dict(kwargs)
@@ -622,7 +707,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
     def start_worker_by_id(self, worker_id, **kwargs):
         kwargs[f'kvcm.distributed_lock.uri'] = self._lock_uri
         kwargs[f'kvcm.leader_elector.lease_ms'] = 2000
-        kwargs[f'kvcm.service.advertised_host'] = '127.0.0.1'
+
         kwargs[f'kvcm.service.custom_info'] = f'worker-{worker_id}'
         self.assertTrue(self.worker_manager.start_worker(worker_id, **kwargs))
 
@@ -705,10 +790,10 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
             self.assertIn("self_leader_expiration_time", cluster_resp, "集群信息应该包含leader租约过期时间")
             leader_node_id = cluster_resp["leader_node_id"]
 
-            # 验证 leader_endpoint（通过 advertised_host=127.0.0.1 保证确定性）
+            # 验证 leader_endpoint
             leader_ep = cluster_resp.get("leader_endpoint", {})
             self.assertEqual(leader_ep["node_id"], leader_node_id, "leader_endpoint.node_id 应和 leader_node_id 一致")
-            self.assertEqual(leader_ep["host"], "127.0.0.1", "leader_endpoint.host 应为 advertised_host")
+            self.assertTrue(leader_ep["host"])
             leader_worker = self.worker_manager.get_worker(leader_id)
             self.assertEqual(leader_ep["meta_rpc_port"], leader_worker.env.rpc_port)
             self.assertEqual(leader_ep["meta_http_port"], leader_worker.env.http_port)
@@ -728,7 +813,7 @@ class AdminServiceLeaderElectionTest(abc.ABC, TestBase, unittest.TestCase):
             # follower 查询到的 leader_endpoint 也应与 leader 的一致
             follower_leader_ep = non_leader_cluster_resp.get("leader_endpoint", {})
             self.assertEqual(follower_leader_ep["node_id"], leader_node_id)
-            self.assertEqual(follower_leader_ep["host"], "127.0.0.1")
+            self.assertEqual(follower_leader_ep["host"], leader_ep["host"])
             self.assertEqual(follower_leader_ep["admin_http_port"], leader_worker.env.admin_http_port)
             self.assertEqual(follower_leader_ep.get("custom_info", ""), f"worker-{leader_id}",
                              "follower 查询到的 custom_info 也应与 leader 配置一致")

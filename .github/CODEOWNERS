@@ -7,24 +7,24 @@
 # the repo. Unless a later match takes precedence,
 # @global-owner1 and @global-owner2 will be requested for
 # review when someone opens a pull request.
-* @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq @lucky-zzz @GrayXu
+* @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq @lucky-zzz @GrayXu @wangwang3210
 
 /.github/CODEOWNERS @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
 
 /hisim/ @LinSiyuan814 @littlefatfat
 
-/kv_cache_manager/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
+/src/master/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
+/src/master/common/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
+/src/master/config/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
+/src/master/data_storage/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
+/src/master/event/ @oldsharp @Tyndalllll
+/src/master/manager/ @charpty @MMeecatfish @oldsharp @Tyndalllll @wangxiyu191
+/src/master/meta/ @DWAE86 @PerryZZ @wangxiyu191 @YoungRX
+/src/master/metrics/ @oldsharp @wangxiyu191
+/src/master/optimizer/ @Tyndalllll @wangxiyu191
+/src/master/protocol/ @charpty @wangxiyu191
+/src/master/service/ @charpty @wangxiyu191
+/src/master/service/grpc_service/ @charpty @MMeecatfish
+/src/master/service/http_service/ @Tyndalllll @wangxiyu191
 /kv_cache_manager/client/ @charpty @lucky-zzz @MMeecatfish
-/kv_cache_manager/common/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
-/kv_cache_manager/config/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
-/kv_cache_manager/data_storage/ @charpty @oldsharp @PerryZZ @wangxiyu191 @xiqi-lq
-/kv_cache_manager/event/ @oldsharp @Tyndalllll
-/kv_cache_manager/manager/ @charpty @MMeecatfish @oldsharp @Tyndalllll @wangxiyu191
-/kv_cache_manager/meta/ @DWAE86 @PerryZZ @wangxiyu191 @YoungRX
-/kv_cache_manager/metrics/ @oldsharp @wangxiyu191
-/kv_cache_manager/optimizer/ @Tyndalllll @wangxiyu191
-/kv_cache_manager/protocol/ @charpty @wangxiyu191
 /kv_cache_manager/py_connector/ @charpty @wangxiyu191
-/kv_cache_manager/service/ @charpty @wangxiyu191
-/kv_cache_manager/service/grpc_service/ @charpty @MMeecatfish
-/kv_cache_manager/service/http_service/ @Tyndalllll @wangxiyu191

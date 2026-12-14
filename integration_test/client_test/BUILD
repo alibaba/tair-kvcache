@@ -11,8 +11,8 @@ cc_library(
         "service_process_controller.h",
     ],
     deps = [
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:logger",
+        "//src/master/common:unittest",
         "//kv_cache_manager/client",
     ],
 )

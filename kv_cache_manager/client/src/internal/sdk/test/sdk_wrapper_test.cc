@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -13,12 +14,12 @@
 
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
-#include "kv_cache_manager/common/lock_free_thread_pool.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
-#include "kv_cache_manager/common/unittest.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "src/master/common/lock_free_thread_pool.h"
+#include "src/master/common/unittest.h"
+#include "src/master/data_storage/data_storage_uri.h"
 
 using namespace kv_cache_manager;
 
@@ -111,9 +112,33 @@ private:
     std::string root_path_;
 };
 
+TEST_F(SdkWrapperTest, ExactObjectPolicyIsOnlyInjectedWhenRequested) {
+    for (const bool exact : {false, true}) {
+        auto config = CreateTestClientConfig();
+        SdkWrapper wrapper;
+        ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_, nullptr, true, exact));
+        const auto backend = config->sdk_wrapper_config()->GetSdkBackendConfig(DataStorageType::DATA_STORAGE_TYPE_NFS);
+        ASSERT_NE(nullptr, backend);
+        EXPECT_EQ(exact, backend->exact_object_sizes());
+        EXPECT_EQ(config->location_spec_infos(), backend->spec_byte_sizes_per_block());
+        EXPECT_EQ(std::string::npos, backend->ToJsonString().find("exact_object_sizes"));
+    }
+}
+
 TEST_F(SdkWrapperTest, TestInit) {
     SdkWrapper sdk_wrapper;
     ASSERT_EQ(ER_OK, sdk_wrapper.Init(client_config_, init_params_));
+}
+
+TEST_F(SdkWrapperTest, CompletionPolicyReachesBackendWithoutChangingOrdinaryClients) {
+    for (const bool wait : {false, true}) {
+        auto config = CreateTestClientConfig();
+        SdkWrapper wrapper;
+        ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_, nullptr, wait));
+        const auto backend = config->sdk_wrapper_config()->GetSdkBackendConfig(DataStorageType::DATA_STORAGE_TYPE_NFS);
+        ASSERT_NE(nullptr, backend);
+        EXPECT_EQ(wait ? 2000 : 0, backend->completion_wait_timeout_ms());
+    }
 }
 
 TEST_F(SdkWrapperTest, TestInitWithEmptyWrapperConfig) {
@@ -154,9 +179,40 @@ TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationOwnsFd) {
     EXPECT_NE(fd_flags & FD_CLOEXEC, 0);
 
     ASSERT_EQ(fclose(file), 0);
-    struct stat file_stat{};
+    struct stat file_stat {};
     EXPECT_EQ(fstat(prepared_registration.fd, &file_stat), 0);
 }
+
+#ifdef __linux__
+namespace {
+thread_local std::string erdma_fd_path;
+} // namespace
+
+extern "C" ssize_t __real_readlink(const char *path, char *target, size_t size);
+extern "C" ssize_t __wrap_readlink(const char *path, char *target, size_t size) {
+    if (!erdma_fd_path.empty() && erdma_fd_path == path) {
+        return std::string_view("anon_inode:[erdma_mem]").copy(target, size);
+    }
+    return __real_readlink(path, target, size);
+}
+
+TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsErdmaBuffer) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), &fclose);
+    ASSERT_NE(file, nullptr);
+    const auto &span = *init_params_.regist_span;
+    SharedMemoryRegistration registration{span.base, span.size, fileno(file.get())};
+    SdkWrapper wrapper;
+    SharedMemoryRegistration prepared;
+
+    // The empty file reports zero size. Simulate only its eRDMA procfs link.
+    erdma_fd_path = "/proc/self/fd/" + std::to_string(registration.fd);
+    auto ec = wrapper.PrepareSharedMemoryRegistration(registration, prepared);
+    erdma_fd_path.clear();
+
+    ASSERT_EQ(ER_OK, ec);
+    EXPECT_EQ(registration.size, prepared.size);
+}
+#endif
 
 TEST_F(SdkWrapperTest, TestDestructorKeepsSharedMemoryFdAliveForRunningTasks) {
     FILE *file = tmpfile();
@@ -184,7 +240,7 @@ TEST_F(SdkWrapperTest, TestDestructorKeepsSharedMemoryFdAliveForRunningTasks) {
     auto task_result = sdk_wrapper->wait_task_thread_pool_->async([&]() {
         task_started.set_value();
         allow_task_finish_future.wait();
-        struct stat file_stat{};
+        struct stat file_stat {};
         fd_valid_in_task.store(fstat(owned_fd, &file_stat) == 0);
         return ER_OK;
     });
@@ -242,25 +298,93 @@ TEST_F(SdkWrapperTest, TestUpdateTairMempoolSdkConfigWithSharedMemory) {
     SdkWrapper sdk_wrapper;
     SharedMemoryRegistration prepared_registration;
     ASSERT_EQ(ER_OK, sdk_wrapper.PrepareSharedMemoryRegistration(registration, prepared_registration));
-    ClientMemoryRegistrations memory_registrations;
-    memory_registrations.host = prepared_registration;
-    memory_registrations.gpu.push_back({reinterpret_cast<void *>(0x1000), 4096, 0});
+    std::vector<SharedMemoryRegistration> host_registrations{prepared_registration};
+    std::vector<GpuMemorySpan> gpu_registrations{{reinterpret_cast<void *>(0x1000), 4096, 0}};
 
-    for (const auto type : {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
-                            DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD}) {
+    for (const auto type :
+         {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD}) {
         SCOPED_TRACE(static_cast<int>(type));
         auto config = std::make_shared<TairMempoolSdkConfig>(type);
-        ASSERT_EQ(ER_OK, sdk_wrapper.UpdateTairMempoolSdkConfig(config, &memory_registrations));
+        const auto release_state = std::make_shared<GpuMemoryReleaseState>();
+        ASSERT_EQ(ER_OK, sdk_wrapper.UpdateTairMempoolSdkConfig(config, host_registrations, gpu_registrations, release_state));
         EXPECT_EQ(config->shm_fd(), prepared_registration.fd);
         EXPECT_EQ(config->shm_size(), registration.size);
         EXPECT_EQ(config->client_base(), registration.base);
+        ASSERT_EQ(config->host_memory_spans().size(), 1u);
+        EXPECT_EQ(config->host_memory_spans()[0].base, registration.base);
         ASSERT_EQ(config->gpu_memory_spans().size(), 1u);
         EXPECT_EQ(config->gpu_memory_spans()[0].base, reinterpret_cast<void *>(0x1000));
         EXPECT_EQ(config->gpu_memory_spans()[0].size, 4096u);
         EXPECT_EQ(config->gpu_memory_spans()[0].device_id, 0);
+        EXPECT_EQ(config->gpu_release_state(), release_state);
     }
 
     ASSERT_EQ(fclose(file), 0);
+}
+
+TEST_F(SdkWrapperTest, TestUpdateTairMempoolSdkConfigCarriesEveryHostSpanInOrder) {
+    std::vector<SharedMemoryRegistration> host_registrations;
+    for (size_t i = 0; i < 3; ++i) {
+        auto *base = static_cast<uint8_t *>(init_params_.regist_span->base) + 4096 * i;
+        host_registrations.push_back(SharedMemoryRegistration{base, 4096 * (i + 1), 100 + static_cast<int>(i)});
+    }
+
+    SdkWrapper sdk_wrapper;
+    auto config = std::make_shared<TairMempoolSdkConfig>(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    ASSERT_EQ(ER_OK, sdk_wrapper.UpdateTairMempoolSdkConfig(config, host_registrations, {}));
+
+    const auto &spans = config->host_memory_spans();
+    ASSERT_EQ(spans.size(), host_registrations.size());
+    for (size_t i = 0; i < spans.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(spans[i].base, host_registrations[i].base);
+        EXPECT_EQ(spans[i].size, host_registrations[i].size);
+        EXPECT_EQ(spans[i].fd, host_registrations[i].fd);
+    }
+    // The legacy single-segment fields mirror the first span.
+    EXPECT_EQ(config->shm_fd(), host_registrations.front().fd);
+    EXPECT_EQ(config->shm_size(), host_registrations.front().size);
+    EXPECT_EQ(config->client_base(), host_registrations.front().base);
+}
+
+TEST_F(SdkWrapperTest, TestUpdateTairMempoolSdkConfigWithoutHostSpansClearsLegacyFields) {
+    SdkWrapper sdk_wrapper;
+    auto config = std::make_shared<TairMempoolSdkConfig>(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    config->set_shm_fd(42);
+    config->set_shm_size(1024);
+    config->set_client_base(init_params_.regist_span->base);
+
+    ASSERT_EQ(ER_OK, sdk_wrapper.UpdateTairMempoolSdkConfig(config, {}, {}));
+    EXPECT_TRUE(config->host_memory_spans().empty());
+    EXPECT_EQ(config->shm_fd(), -1);
+    EXPECT_EQ(config->shm_size(), 0u);
+    EXPECT_EQ(config->client_base(), nullptr);
+}
+
+TEST_F(SdkWrapperTest, TestInitOwnsOneFdPerHostSpan) {
+    std::vector<FILE *> files;
+    std::vector<SharedMemoryRegistration> host_registrations;
+    for (size_t i = 0; i < 2; ++i) {
+        FILE *file = tmpfile();
+        ASSERT_NE(file, nullptr);
+        files.push_back(file);
+        ASSERT_EQ(ftruncate(fileno(file), 4096), 0);
+        auto *base = static_cast<uint8_t *>(init_params_.regist_span->base) + 4096 * i;
+        host_registrations.push_back(SharedMemoryRegistration{base, 4096, fileno(file)});
+    }
+
+    SdkWrapper sdk_wrapper;
+    ASSERT_EQ(ER_OK, sdk_wrapper.Init(client_config_, init_params_, host_registrations));
+    ASSERT_EQ(sdk_wrapper.owned_shm_fds_.size(), host_registrations.size());
+    for (size_t i = 0; i < host_registrations.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_NE(sdk_wrapper.owned_shm_fds_[i], host_registrations[i].fd);
+        struct stat file_stat{};
+        EXPECT_EQ(fstat(sdk_wrapper.owned_shm_fds_[i], &file_stat), 0);
+    }
+    for (FILE *file : files) {
+        ASSERT_EQ(fclose(file), 0);
+    }
 }
 
 // TODO: mock mooncake
@@ -332,19 +456,71 @@ TEST_F(SdkWrapperTest, TestGetSdk) {
 TEST_F(SdkWrapperTest, TestUpdateMooncakeSdkConfig) {
     SdkWrapper sdk_wrapper;
     RegistSpan span;
+    span.base = init_params_.regist_span->base;
+    span.size = init_params_.regist_span->size;
     auto sdk_backend_config =
         client_config_->sdk_wrapper_config()->GetSdkBackendConfig(DataStorageType::DATA_STORAGE_TYPE_NFS);
     ASSERT_TRUE(sdk_backend_config);
     ASSERT_EQ(ER_OK, sdk_wrapper.UpdateMooncakeSdkConfig(sdk_backend_config, nullptr, ""));
     ASSERT_EQ(ER_OK, sdk_wrapper.UpdateMooncakeSdkConfig(sdk_backend_config, &span, ""));
-#ifdef ENABLE_MOONCAKE
+
+    // Mooncake takes exactly the span it is handed: a caller that only fills the
+    // multi-segment host list leaves it null, and that must fail loudly instead of
+    // silently covering just the first segment.
     auto mooncake_config = std::make_shared<MooncakeSdkConfig>();
-    mooncake_config->set_type(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
     mooncake_config->set_location("*");
     mooncake_config->set_put_replica_num(2);
-    ASSERT_EQ(ER_INVALID_PARAMS, sdk_wrapper.UpdateMooncakeSdkConfig(mooncake_config, nullptr, ""));
-    ASSERT_EQ(ER_OK, sdk_wrapper.UpdateMooncakeSdkConfig(mooncake_config, &span, ""));
-#endif
+    ASSERT_EQ(ER_INVALID_PARAMS, sdk_wrapper.UpdateMooncakeSdkConfig(mooncake_config, nullptr, "tp0"));
+    EXPECT_EQ(nullptr, mooncake_config->local_mem_ptr());
+    EXPECT_EQ(0u, mooncake_config->local_buffer_size());
+
+    ASSERT_EQ(ER_OK, sdk_wrapper.UpdateMooncakeSdkConfig(mooncake_config, &span, "tp0"));
+    EXPECT_EQ(mooncake_config->local_mem_ptr(), span.base);
+    EXPECT_EQ(mooncake_config->local_buffer_size(), span.size);
+    EXPECT_EQ("tp0", mooncake_config->self_location_spec_name());
+}
+
+TEST_F(SdkWrapperTest, TestInitMooncakeRequiresOneHostRegion) {
+    auto client_config = std::make_unique<ClientConfig>();
+    ASSERT_TRUE(client_config->FromJsonString(R"({
+        "instance_group": "group",
+        "instance_id": "instance",
+        "address": ["127.0.0.1:8080"],
+        "block_size": 128,
+        "sdk_config": {
+            "thread_num": 8,
+            "queue_size": 2000,
+            "sdk_backend_configs": [{"type": "mooncake", "location": "*", "put_replica_num": 1}],
+            "timeout_config": {"put_timeout_ms": 2000, "get_timeout_ms": 2000}
+        },
+        "model_deployment": {
+            "model_name": "test_model",
+            "dtype": "FP8",
+            "use_mla": false,
+            "tp_size": 1,
+            "dp_size": 1,
+            "pp_size": 1
+        },
+        "location_spec_infos": {"tp0": 1024}
+    })"));
+    InitParams params = init_params_;
+    params.storage_configs = R"([{"type": "mooncake", "global_unique_name": "mooncake_test", "storage_spec": {}}])";
+
+    // No single host region (e.g. a caller that filled several segments): mooncake
+    // is rejected while configuring it, so the failure names the real cause and
+    // happens before the SDK is created.
+    params.regist_span = nullptr;
+    {
+        SdkWrapper sdk_wrapper;
+        EXPECT_EQ(ER_INVALID_PARAMS, sdk_wrapper.Init(client_config, params));
+    }
+    // With the single region present, configuration passes; creating the SDK is
+    // what fails next, and only because this build has no mooncake support.
+    params.regist_span = init_params_.regist_span;
+    {
+        SdkWrapper sdk_wrapper;
+        EXPECT_NE(ER_INVALID_PARAMS, sdk_wrapper.Init(client_config, params));
+    }
 }
 
 // ============================================================================
@@ -621,8 +797,10 @@ std::unique_ptr<ClientConfig> MakeClientConfigWithTimeouts(int put_timeout_ms, i
             "queue_size": 2000,
             "sdk_backend_configs": [{"type": "file"}],
             "timeout_config": {
-                "put_timeout_ms": )" + std::to_string(put_timeout_ms) + R"(,
-                "get_timeout_ms": )" + std::to_string(get_timeout_ms) + R"(
+                "put_timeout_ms": )" +
+                                    std::to_string(put_timeout_ms) + R"(,
+                "get_timeout_ms": )" +
+                                    std::to_string(get_timeout_ms) + R"(
             }
         },
         "model_deployment": {
@@ -775,6 +953,122 @@ TEST_F(SdkWrapperTest, TestNoUnboundedWaitOnTimeout) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1600));
 }
 
+TEST_F(SdkWrapperTest, CompletionWaitKeepsLateSuccessReusable) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    auto operation = std::async(std::launch::async, [&]() {
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET,
+                                              {[&]() {
+                                                  started.set_value();
+                                                  released.wait();
+                                                  return ER_OK;
+                                              }},
+                                              100);
+    });
+    const bool began = started_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    EXPECT_TRUE(began);
+    if (began) {
+        EXPECT_EQ(std::future_status::timeout, operation.wait_for(std::chrono::milliseconds(150)));
+    }
+    release.set_value();
+    EXPECT_EQ(ER_OK, operation.get());
+    EXPECT_EQ(ER_OK, wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 100));
+}
+
+TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> peer_started;
+    auto peer_ready = peer_started.get_future().share();
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    auto operation = std::async(std::launch::async, [&]() {
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT,
+                                              {[&]() {
+                                                   peer_ready.wait_for(std::chrono::seconds(2));
+                                                   return ER_SDK_ERROR_BUFFER_SAFE;
+                                               },
+                                               [&]() {
+                                                   peer_started.set_value();
+                                                   released.wait();
+                                                   return ER_OK;
+                                               }},
+                                              100);
+    });
+    const bool began = peer_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    EXPECT_TRUE(began);
+    if (began) {
+        EXPECT_EQ(std::future_status::timeout, operation.wait_for(std::chrono::milliseconds(150)));
+    }
+    release.set_value();
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, operation.get());
+    EXPECT_EQ(ER_SDK_TIMEOUT,
+              wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, {[]() { return ER_SDK_TIMEOUT; }}, 100));
+}
+
+TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
+    using namespace std::chrono_literals;
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> peer_started, release;
+    auto peer_ready = peer_started.get_future().share();
+    auto released = release.get_future().share();
+    auto operation = std::async(std::launch::async, [&]() {
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT,
+                                              {[peer_ready]() -> ClientErrorCode {
+                                                   peer_ready.wait();
+                                                   throw std::runtime_error("injected transfer exception");
+                                               },
+                                               [&]() {
+                                                   peer_started.set_value();
+                                                   released.wait();
+                                                   return ER_OK;
+                                               }},
+                                              1'000);
+    });
+    EXPECT_EQ(std::future_status::ready, operation.wait_for(14s));
+    EXPECT_TRUE(wrapper.CompletionUnconfirmed());
+    release.set_value();
+    EXPECT_THROW((void)operation.get(), std::runtime_error);
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE,
+              wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 1000));
+}
+
+TEST_F(SdkWrapperTest, SaturatedKvMetaQueueCannotBlockSubmissionPastCompletionDeadline) {
+    using namespace std::chrono_literals;
+    client_config_->sdk_wrapper_config()->set_thread_num(1);
+    client_config_->sdk_wrapper_config()->set_queue_size(1);
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    std::promise<void> worker_started, release;
+    auto started = worker_started.get_future();
+    auto released = release.get_future().share();
+    std::atomic<int> io_calls{0};
+    auto worker = wrapper.wait_task_thread_pool_->async([&] {
+        worker_started.set_value();
+        released.wait();
+    });
+    EXPECT_EQ(std::future_status::ready, started.wait_for(2s));
+    auto operation = std::async(std::launch::async, [&]() {
+        std::vector<std::function<ClientErrorCode()>> tasks(8, [&]() {
+            ++io_calls;
+            return ER_OK;
+        });
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, std::move(tasks), 1'000);
+    });
+    EXPECT_EQ(std::future_status::ready, operation.wait_for(14s));
+    EXPECT_TRUE(wrapper.CompletionUnconfirmed());
+    release.set_value();
+    worker.get();
+    EXPECT_EQ(ER_SDK_TIMEOUT, operation.get());
+    wrapper.wait_task_thread_pool_->waitFinish();
+    EXPECT_EQ(0, io_calls.load());
+}
+
 // 验证静态预算注入：wrapper 在 Init 阶段把自身 timeout_config 注入
 // SdkBackendConfig，后端（fake 观测面）读到的是同一份预算 —— 这是后端
 // "从自身任务起点起算 deadline 并自律"的数据来源。
@@ -891,4 +1185,31 @@ TEST_F(SdkWrapperTest, TestSplitByPathRecordsIndices) {
     ASSERT_EQ(other.indices[1], 3);
     ASSERT_EQ(other.remote_uris[0].ToUriString(), remote_uris[1].ToUriString());
     ASSERT_EQ(other.remote_uris[1].ToUriString(), remote_uris[3].ToUriString());
+}
+
+// Run in a subprocess: unsafe cleanup deliberately poisons registration for the
+// rest of the process, and must not affect unrelated tests.
+TEST_F(SdkWrapperTest, FailedGpuCleanupBlocksNewRegistrations) {
+    ASSERT_EXIT(
+        {
+            KvMetaMemoryRegistrations registrations;
+            registrations.gpu.push_back({reinterpret_cast<void *>(0x1000), 4096, 0});
+            SdkWrapper wrapper;
+            auto config = std::make_shared<TairMempoolSdkConfig>();
+            if (wrapper.UpdateTairMempoolSdkConfig(config, {}, registrations.gpu, registrations.gpu_release_state) != ER_OK)
+                _exit(1);
+            config->gpu_release_state()->MarkUnsafe();
+            if (registrations.gpu_release_state->release_safe.load())
+                _exit(2);
+            KvMetaMemoryRegistrations retry;
+            retry.gpu = registrations.gpu;
+            if (wrapper.UpdateTairMempoolSdkConfig(config, {}, retry.gpu, retry.gpu_release_state) != ER_INVALID_PARAMS)
+                _exit(3);
+            KvMetaMemoryRegistrations host_only;
+            if (wrapper.UpdateTairMempoolSdkConfig(config, {}, host_only.gpu, host_only.gpu_release_state) != ER_OK)
+                _exit(4);
+            _exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
 }

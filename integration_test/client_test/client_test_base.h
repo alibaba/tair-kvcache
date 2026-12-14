@@ -5,9 +5,9 @@
 
 #include "kv_cache_manager/client/include/manager_client.h"
 #include "kv_cache_manager/client/include/meta_client.h"
-#include "kv_cache_manager/common/env_util.h"
-#include "kv_cache_manager/common/logger.h"
-#include "kv_cache_manager/common/unittest.h"
+#include "src/master/common/env_util.h"
+#include "src/master/common/logger.h"
+#include "src/master/common/unittest.h"
 #include "service_process_controller.h"
 
 using namespace ::testing;

@@ -3,6 +3,19 @@ load("@rules_python//python:packaging.bzl", "py_wheel")
 
 package(default_visibility = ["//visibility:public"])
 
+py_test(
+    name = "dynamic_quota_test",
+    srcs = ["test/dynamic_quota_test.py"],
+    deps = [":kvcm_ops_lib"],
+)
+
+genrule(
+    name = "event_record_pb2_gen",
+    srcs = ["//src/master/protocol/protobuf:event_record_py"],
+    outs = ["trace/event_record_pb2.py"],
+    cmd = "for f in $(SRCS); do case \"$$f\" in *event_record_pb2.py) cp \"$$f\" $@; exit 0;; esac; done; exit 1",
+)
+
 py_library(
     name = "kvcm_ops_lib",
     srcs = glob([
@@ -11,8 +24,11 @@ py_library(
         "util/**/*.py",
         "config_server/**/*.py",
         "*.py",
-    ]),
-    deps = ["@pip_cpu//requests"],
+    ]) + [":event_record_pb2_gen"],
+    deps = [
+        "@pip_cpu//protobuf",
+        "@pip_cpu//requests",
+    ],
 )
 
 py_wheel(
@@ -84,4 +100,19 @@ py_test(
     name = "bootstrap_test",
     srcs = ["test/bootstrap_test.py"],
     deps = [":kvcm_ops_lib"],
+)
+
+py_test(
+    name = "legacy_search_cache_config_test",
+    srcs = ["test/legacy_search_cache_config_test.py"],
+    deps = [":kvcm_ops_lib"],
+)
+
+py_test(
+    name = "event_reader_test",
+    srcs = ["test/event_reader_test.py"],
+    deps = [
+        ":kvcm_ops_lib",
+        "@pip_cpu//protobuf",
+    ],
 )

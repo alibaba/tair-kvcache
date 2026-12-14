@@ -36,6 +36,32 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ## KVCacheManager Server Config
 
+### Proxy 启动方式
+
+打包入口 `start_server.sh` 默认只启动 KVCM。设置 `KVCM_ENABLE_PROXY=1`（或 `true`）后，
+在同一容器中额外启动 Proxy；默认 `0`（或 `false`）。初始化仍只访问 KVCM Admin。
+任一服务在运行阶段退出，入口终止并回收另一个服务后失败退出，由平台恢复容器。
+bootstrap 沿用现有同步流程，不新增其等待期间的并发监督。
+
+独立 Proxy 使用 `kvcm_service_worker_type=proxy`，或通过配置文件、
+`-e kvcm.service.worker_type=proxy` 指定；环境变量优先级与服务端配置一致。
+该模式忽略 `KVCM_ENABLE_PROXY`，跳过 KVCM Admin 等待、`kvcm_ops` 安装和 bootstrap。
+`start_server_spectrum.sh` 在独立 Proxy 模式下也跳过 KVCM 的 sidecar 探测。
+
+Proxy 使用 `etc/default_proxy_config.conf`，默认 gRPC 7381、HTTP 7382；KVCM 原端口不变。
+`KVCM_PROXY_CONFIG_FILE` 可指定 Proxy 配置文件；`KVCM_PROXY_RPC_PORT`、`KVCM_PROXY_HTTP_PORT`
+可覆盖 Proxy 端口。同容器 Proxy 不继承 KVCM 的公共端口环境变量或命令行参数；
+独立 Proxy 仍支持原来的 `-c`、`-e` 和服务端端口环境变量，显式 `KVCM_PROXY_*_PORT` 覆盖它们。
+
+Proxy 工作目录为 `/home/admin/logs/kvcm-proxy/`，使用独立 `proxy_logger_config.conf`；
+运行日志和访问日志位于此目录，路由快照位于其 `logs/proxy-routes-<rpc_port>/` 子目录。
+Proxy `GET /api/healthy` 只表示自身 HTTP/gRPC 已启动且未停止，不要求已有完整分区路由。
+KVCM 原健康接口及日志目录保持不变。
+
+KVCM 向 Proxy 上报继续使用 `kvcm_proxy_discovery_uri`，例如
+`vipserver://domain`。VipServer 直接使用发现结果中的注册端口；
+同容器部署时，将对应发现域的注册端口设置为 Proxy RPC 端口（默认 7381）。
+
 ### 通用服务配置
 
 KVCM server可识别的配置参数列表如下。可通过配置文件、启动参数--env、系统环境变量进行配置。
@@ -76,6 +102,10 @@ kvcm.logger.log_level=4
 # 指定Metaservice主服务的RPC监听端口
 kvcm.service.rpc_port=6381
 
+# 是否在主 gRPC 端口上启用通用对象（embedding 等）MetaService。
+# 默认 false；启用后与固定 block MetaService 共用 kvcm.service.rpc_port。
+kvcm.kv_meta.enabled=false
+
 # 指定Metaservice主服务的HTTP监听端口
 kvcm.service.http_port=6382
 
@@ -85,16 +115,19 @@ kvcm.service.admin_rpc_port=6491
 # 指定管控接口的RPC监听端口，如果不指定则和主服务一致
 kvcm.service.admin_http_port=6492
 
-# 指定 HTTP 服务 IO 线程数，默认为机器核数；不控制 gRPC 线程
+# Master 和 Proxy 各自决定 HTTP I/O 线程数。未配置或设为 0 时取硬件并行数，无法获取时使用 1。
+# 正数指定每个 HTTP 服务的 I/O 线程数。gRPC 线程数单独配置。
 kvcm.service.io_thread_num=2
 
-# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(2, 硬件并行数)，计算方式参照 HTTP。
+# 每个 gRPC Server 的同步线程上限（含 poller）。默认 0，自动取 max(2, 硬件并行数)。启用 KVMeta 的主监听端口取 max(32, 硬件并行数)，为同步 IO 留出并发余量。
 # Manager 开启 optimizer 事件发布时，主 Meta Server 的自动上限额外加上 max_subscribers，
 # 为长期订阅预留线程；独立 Admin Server 不增加。显式设置正数时仍作为总上限，不额外增加。
 # -1 沿用 gRPC 框架默认，不额外设限；显式上限必须 >= 2。
 # Meta/Admin 分端口时各有独立配额，都使用这个值；共用端口时只有一套配额。
-# 不限制 HTTP、后台任务及 gRPC 其他内部线程。同步流式 RPC 也会占用工作线程。
-# 配额耗尽时新 RPC 可能返回 RESOURCE_EXHAUSTED；修改后需要重启。
+# 不限制 HTTP、Meta 共享业务 worker、独立 CQ 轮询线程、后台任务及 gRPC 其他内部线程。
+# Admin/Debug 等同步 RPC 和 Optimizer 同步流式 RPC 仍占用该配额。
+# 同步 RPC 的线程配额耗尽时可能返回 RESOURCE_EXHAUSTED；异步 Meta 不再因该线程配额被拒绝。
+# Meta 默认使用最多 2048 个等待请求的业务队列；修改后需要重启。
 # 环境变量形式：kvcm_service_grpc_max_threads。
 kvcm.service.grpc_max_threads=0
 
@@ -103,6 +136,37 @@ kvcm.service.grpc_max_threads=0
 # 与线程上限独立配置，修改后需要重启。环境变量形式：kvcm_service_grpc_memory_quota_bytes。
 kvcm.service.grpc_memory_quota_bytes=0
 
+# HTTP ReportEvent 在途原始请求体总预算（字节），仅计入请求体达到 8 MiB 的请求。
+# 0 每 200 ms 读取 /proc/meminfo 计算预算，范围为 64 MiB 至 1 GiB。正数使用固定值，上限为 1 GiB。
+# 自动模式从 MemAvailable 扣除 max(512 MiB, MemTotal 的 1%) 后按 8 倍处理开销折算。
+# 无法读取有效样本或超过 1 秒未更新时，自动预算使用 64 MiB。
+# 在 HTTP 收完请求体后、JSON 解析前检查预算。超额返回 SERVICE_BUSY，小于 8 MiB 直接进入正常处理。修改后需要重启。
+# 环境变量形式：kvcm_service_http_report_event_body_budget_bytes。
+kvcm.service.http_report_event_body_budget_bytes=0
+
+# Meta gRPC 默认 2 个轮询线程；必须是正整数。所有轮询线程共享一个 CQ。
+# 承担网络推进、protobuf 请求解析和完成事件处理；不执行业务，不计入 grpc_max_threads。
+# 独立 Admin Server 保留同步框架，不创建这些轮询线程。修改后需要重启。
+# 环境变量形式：kvcm_service_grpc_cq_thread_num。
+kvcm.service.grpc_cq_thread_num=2
+
+# Meta HTTP/gRPC 共享业务池。Admin、健康检查、Debug、Optimizer 保留原执行路径。
+# 正数为显式 worker 数。0 优先沿用正数 grpc_max_threads，否则使用 max(2, hardware_concurrency())。
+# 在 CPU 配额低于宿主机核数的容器上，建议显式设置 worker 数。
+# 环境变量形式：kvcm_service_worker_thread_num。
+kvcm.service.worker_thread_num=0
+
+# 默认最多 2048 个等待请求，不包括正在执行的任务。0 显式不限制，正数满时快速返回 SERVICE_BUSY。
+# gRPC 拒绝仍是 transport OK + 业务 SERVICE_BUSY，不等价于原 RESOURCE_EXHAUSTED。
+# 环境变量形式：kvcm_service_worker_queue_capacity。
+kvcm.service.worker_queue_capacity=2048
+
+# discard_pending（默认）：停止提交，丢弃尚未被 worker 取出的任务并返回 SERVER_NOT_LEADER。
+# drain：停止提交，继续准备并检查已接收任务的业务门禁。两者都等待已领取任务及协议收尾。
+# 关闭队列前先停止 LeaderElector；其后 Leader-only 请求通常返回 SERVER_NOT_LEADER，不执行写入。
+# 环境变量形式：kvcm_service_worker_shutdown_mode。
+kvcm.service.worker_shutdown_mode=discard_pending
+
 # 是否开启DebugService服务，可以通过DebugService直接操作集群内部状态
 kvcm.service.enable_debug_service=false
 
@@ -110,7 +174,7 @@ kvcm.service.enable_debug_service=false
 kvcm.startup_config=package/etc/default_startup_config.json
 
 # 删除、系统任务与分层迁移共享的后台线程池总大小，必须大于 1
-kvcm.schedule_plan_executor_thread_count=8
+kvcm.schedule_plan_executor_thread_count=64
 
 # 分层迁移 Prepare/Copy/cleanup 最多同时占用的共享线程池 worker 数；必须满足
 # 0 < migration_worker_budget < executor_thread_count
@@ -130,13 +194,17 @@ kvcm.meta_query.chunk_size=128
 # 该模式下此值不是单个 Instance 的硬上限；各模式的预算规则见下文。
 kvcm.cache_reclaimer.key_sampling_size_total=100
 
+# 单个采样任务的 key 数和单次删除请求的批大小。
+kvcm.cache_reclaimer.key_sampling_size_per_task=1000
+kvcm.cache_reclaimer.del_batch_size=1000
+
 # CacheReclaimer 删除 Future 在 delay 结束后可继续抵扣水位的最长时间；到期只关闭 credit，
 # 不取消底层删除。默认 60000ms。
 kvcm.cache_reclaimer.inflight_delete_timeout_ms=60000
 
 # 单个 Instance Group × BaseStorageType 的未完成 Location 数和 bytes 上限。
-kvcm.cache_reclaimer.pending_location_limit_per_group_type=20000
-kvcm.cache_reclaimer.pending_bytes_limit_per_group_type=1099511627776
+kvcm.cache_reclaimer.pending_location_limit_per_group_type=40000
+kvcm.cache_reclaimer.pending_bytes_limit_per_group_type=2199023255552
 
 # 进程级未完成删除请求数和 bytes 上限。Future 终态前始终占用配额，credit 到期不返还。
 kvcm.cache_reclaimer.pending_delete_handler_limit=1024
@@ -153,9 +221,9 @@ kvcm.cache_gc.round_pause_ms=300000
 kvcm.cache_gc.scan_batch_size=256
 # orphan WRITING grace，最小 1 小时（3600000ms），默认 24 小时。
 kvcm.cache_gc.orphan_writing_grace_period_ms=86400000
-# 普通删除与 EventReport metadata action 共用的 GC 在途硬上限；默认 64。
+# 普通删除与 EventReport metadata action 共用的 GC 在途硬上限，默认 32。
 # 一个慢 action 只占一个槽位，全部槽位占满后暂停扫描。
-kvcm.cache_gc.max_inflight_delete_requests=64
+kvcm.cache_gc.max_inflight_delete_requests=32
 # 迁移期开关：由常规 GC round 基于 EventReportBackend 当前状态统一回收 metadata；
 # 默认开启，但仍受 kvcm.cache_gc.enabled 总开关控制；总开关关闭时保留 legacy 路径。
 kvcm.cache_gc.event_report_cleanup_enabled=true
@@ -165,7 +233,7 @@ kvcm.cache_gc.event_report_cleanup_during_recover_enabled=true
 # 每个 GC tick 最多提交的 EventReport metadata Block key 数；Location 总数仍受 scan_batch_size 限制。
 kvcm.cache_gc.event_report_action_batch_size=256
 
-# 可选值有dummy，local，logging，kmonitor；若不配置或配置为空，默认使用local
+# 可选值有dummy，local，logging；若不配置或配置为空，默认使用local
 kvcm.metrics.reporter_type=local
 
 # 传递给metrics reporter的配置值
@@ -186,11 +254,20 @@ kvcm.metrics.enable_prometheus=true
 # Prometheus metrics名称前缀，默认kvcm
 kvcm.metrics.prometheus_prefix=kvcm
 
-# Event publisher 配置。log 默认开启；optimizer.enable=true 时，会在现有
+# Event publisher 配置。log 和 optimizer 默认开启；optimizer.enable=false 可禁用。
+# log 默认使用 protobuf_zstd 二进制流式压缩落盘（event_publisher.pb.zst），
+# 目录、单文件轮转上限（max_file_size）、保留个数（log_keep_count）、刷盘间隔（flush_interval）
+# 与刷盘阈值（flush_threshold）直接复用 logger 配置中 alog.appender.publisherAppender.* 的通用参数；
+# 如需临时回退旧的 alog 明文 JSON 模式（COMPAT(legacy-json-event-log)），可将 log.format 设为 "json"。
+# - format: "protobuf_zstd"（默认）或 "json"（兼容回退）
+# - file_path: 二进制文件路径，为空时自动与 alog.appender.publisherAppender.fileName 同目录并命名为 event_publisher.pb.zst
+# - zstd_level: Zstd 压缩等级 1..19（默认 1，极低 CPU 开销）
+# - include_event_id: 二进制格式是否写入 32B 随机 event_id（默认 false）
+# optimizer.enable=true 时仍需活跃订阅者才采集查询事件，会在现有
 # kvcm.service.rpc_port 上注册 OptimizerEventStreamService，不新增监听端口。
 # 每个 publisher 的 queue_size 是它自己的发布队列上限；max_subscribers 是并发订阅数上限，
 # subscriber_queue_size 是每个订阅者的独立缓冲上限；字段省略时使用下列默认值。
-kvcm.event.event_publishers_configs={"log":{"enable":true,"queue_size":10000},"optimizer":{"enable":true,"queue_size":100000,"max_subscribers":4,"subscriber_queue_size":10000}}
+kvcm.event.event_publishers_configs={"log":{"enable":true,"queue_size":10000,"format":"protobuf_zstd","file_path":"","zstd_level":1,"include_event_id":false},"optimizer":{"enable":true,"queue_size":100000,"max_subscribers":4,"subscriber_queue_size":10000}}
 ```
 
 ### Metrics 公共环境变量 tag
@@ -223,12 +300,27 @@ Prometheus 公共 tag 名称转换后发生重名时，启动解析会输出 ERR
 Prometheus 的名称转换、冲突和保留 label 处理规则见
 [Prometheus 文档](prometheus-zh_CN.md#公共环境变量-tag)。
 
+### KVMeta 通用对象服务
+
+`kvcm.kv_meta.enabled` 默认是 `false`。此时不会创建 KVMeta manager、写会话/Reclaimer 线程或 service adapter，主 gRPC
+ServerBuilder 的注册集合也保持不变。设为 `true` 后，KVMeta 与固定 block MetaService 共用
+`kvcm.service.rpc_port`，依靠不同的 protobuf service 全名路由，不创建第二个 listener。升主时主服务先完成原有
+恢复并放流；KVMeta maintenance worker 在首轮 GC 前完成自身恢复，完成前仅 KVMeta 请求返回 not-ready。
+
+KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim_strategy`、合法的
+`used_percentage` 和单一 PACE storage tier；非 fallback 的 `CPS_ALWAYS_*` 必须匹配该 tier。
+`used_percentage` 是异步回收目标，不是写入硬门槛；
+`PutStart` 不锁容量或预留请求字节。KVMeta 按已提交对象的真实字节维护 usage，并由独立 Reclaimer 回收到目标水位。
+普通 CacheReclaimer 和 Cache GC 只跳过带完整 KVMeta schema marker 的 instance，不改变普通注册、Admin 或
+固定 block KVCache 写入逻辑。完整语义见
+[KVMeta EMB Cache 设计](design/kv_meta_object_storage.md)。
+
 ### SchedulePlanExecutor 线程与迁移预算
 
 `kvcm.schedule_plan_executor_thread_count` 是删除、系统任务和分层迁移共同使用的进程级线程池总大小；
 `kvcm.schedule_plan_migration_worker_budget` 是该线程池内同时运行的 Migration Prepare、Copy 和 cleanup
-任务上限，并不是额外创建的迁移线程数。随包提供的 `default_server_config.conf` 使用 `8/3`，未提供配置文件时
-代码级默认值为 `2/1`。
+任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。随包提供的 `default_server_config.conf`
+将迁移预算设为 `3`，代码级迁移预算默认为 `1`。
 
 两个参数必须满足：
 
@@ -269,6 +361,37 @@ p99、CPU 与 ReportEvent RT。设计、指标含义、测试命令见
 相同 source 迁移到不同 target、不同 source 迁移到相同 target，以及 `hot -> warm -> cold` 级联均可配置；只有
 完全相同的 source/target route 会被拒绝。重复 route 无法明确选择各自的 threshold、method、retention 和 Mark
 timeout，因此不会使用配置数组顺序作为隐式优先级。
+
+### Leader 并行恢复与 Redis 建连
+
+| 参数 | 默认值 | 范围 | 含义 |
+|---|---:|---|---|
+| `kvcm.cache_manager.recover_instance_concurrency` | `8` | `1..64` | 单轮同时恢复的 Instance 数，包含调用线程 |
+| `kvcm.meta_async_redis.open_concurrency` | `8` | `1..64` | 单个 async Redis backend 内 consumer 连接创建的并发数 |
+| `kvcm.redis_client.max_concurrent_connects` | `64` | `1..4096` | 普通 RedisClient 的进程级同时握手上限，包含首次建连、读池懒建及重连 |
+
+这些参数直接读取进程环境变量，超出范围的整数记录告警并回退表中默认值。
+下划线形式分别为 `kvcm_cache_manager_recover_instance_concurrency`、
+`kvcm_meta_async_redis_open_concurrency`、`kvcm_redis_client_max_concurrent_connects`；也可使用同名带点的
+环境变量，带点形式优先；带点形式未设置或无法解析时回退下划线形式，两者均未设置或无法解析时使用
+表中默认值。这三项不经过普通 Server 配置文件或 `--env` 解析。
+普通握手上限在首次普通 RedisClient 握手时固定，应在启动前配置；修改后重启。
+单轮恢复并发在恢复轮次开始时读取，backend 内并发在 `Init` 时读取。
+协调 RedisClient 使用独立的固定 4 个握手许可，不占用普通预算，也不受该参数调整。
+
+例如设置恢复并发 8、backend 内并发 8、普通握手上限 32，会使两层 worker 的真实网络握手合计不超过 32。
+握手许可等待最多该客户端 URI 的 `timeout_ms`，超时沿既有 Redis 重试策略处理；TCP 与各握手命令也使用
+此超时，握手后恢复原有普通命令 I/O 超时设置。排队超时、网络超时和重试分别计时，不是端到端 deadline。
+当前 hiredis 的同步 DNS 解析不受此超时限制，解析期间仍占用握手许可。
+两类许可都在握手尝试返回时释放，不会在连接建成后一直占用。
+主动健康探测直接使用 hiredis 独立连接，不经过 RedisClient，也不占用任一握手预算。
+
+设置两层并发为 `1` 可回退逐 Instance、逐 consumer 建连；两类进程预算仍生效。
+连接数与 `async_queue_count` 不因并行而减少，队列 FIFO、失败回收和服务就绪门禁沿用原语义。
+首轮部分失败后仍沿用后台恢复重试；单个 Instance 的可传播异常不会阻断其他实例，已启动 worker 会被 join。
+Searcher 构造异常后的重试可复用同一 Registry 注册对象、配置和有效直方图边界下已初始化的 Indexer，避免重复建连。
+不会把未初始化 backend 发布给请求；底层既有 `noexcept` 函数内部终止行为不在异常恢复保证范围内。
+详细顺序及故障边界见 [HA 恢复设计](design/ha_leader_elector.md#43-有界并行恢复)。
 
 ### 恢复阶段的 jemalloc arena 轮换（进程环境变量）
 
@@ -355,12 +478,6 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
                     "storage_type": "local",
                     "storage_uri": "",
                     "memory_primary": false # 默认关闭；仅 cached + local + async_redis 可开启
-                },
-                "meta_cache_policy_config": { # 控制 meta indexer数据cache的配置
-                    "type": "LRU",
-                    "capacity": 10000,
-                    "cache_shard_bits": 0,
-                    "high_pri_pool_ratio": 0.0
                 }
             }
         },
@@ -369,6 +486,8 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
     }
 }
 ```
+
+`cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
 
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
@@ -411,7 +530,7 @@ Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式�
 | 参数 | 默认值 | 含义 |
 |---|---|---|
 | `kvcm.cache_reclaimer.group_lru_max_sampling_size` | `65536` | 单个 Group 一轮的总采样名额上限；不足以覆盖全部 Instance 时按队列轮转采样子集 |
-| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `10` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
+| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
 采样总量受限、部分 Instance 收集失败，或去重及 Location 过滤后有效候选不足时，Group batch 同步缩小以保持采样 / 删除比例；非空候选至少保留一个删除名额，避免小尾部因取整无法清空。单次 Instance 采样仍小于 `65536`。纯 Local 或 cached 恢复完成且实际采样后端为 Local 时，同一 Instance 使用一个采样任务，不因提高采样预算而并行拆分；纯 Redis、恢复中的 cached 保留有界任务拆分，不同 Instance 仍可并行。采样按“一半基础份额、一半按 key 数分配”扩大冷候选覆盖，不是严格全量 LRU。详见 [Group LRU 设计](design/cache_reclaimer_group_lru.md)。
@@ -453,7 +572,8 @@ Registry JSON 的 `storage_spec.allocate_concurrency` 与 Admin API 的
 - 使用 `kvcm_ops add_storage ... pace_ssd` 创建一个新的、全局唯一的 Storage；不要把已有
   `pace` Storage 原地更新为 `pace_ssd`。Storage 类型会写入 CacheLocation 和用量账本，
   服务端会拒绝同名 Storage 的类型变更。
-- Instance Group 的 `quota.quota_config` 必须同时为 `pace` 和 `pace_ssd` 配置正容量。
+- 显式分层时，`pace` 和 `pace_ssd` 可以分别设置分类型额度。
+
   类型水位只遍历这里显式出现的类型；缺少 `pace_ssd` 时不会形成 SSD 类型水位和容量上限，
   缺少迁移源 `pace` 时迁移规则不会触发。
 - SSD 仅作为迁移目标时，不要求放入 `storage_candidates`；迁移规则按
@@ -465,12 +585,27 @@ Registry JSON 的 `storage_spec.allocate_concurrency` 与 Admin API 的
 
 详细升级顺序和回滚限制见 [Breaking Changes](BREAK_CHANGE.md#tairmempool-ssd-独立-storage-type)。
 
+### 按后端容量设置分类型额度
+
+每个存储类型默认按 `capacity`（字节）限额。开启自动额度时显式设置
+`mode: "auto"` 和 `ratio`（大于 0 且不超过 1），例如
+`{"storage_type": "pace_ssd", "mode": "auto", "ratio": 0.5}`。额度等于 Group
+关联的同类型后端总容量乘以该比例。后端需支持容量查询。透明分层取池内 DRAM 和 SSD
+总量的较大值，显式分层分别计算 DRAM 和 SSD。Group 总额度 `quota.capacity=-1`
+关闭总字节限制，各类型额度仍生效。
+
+计算时只计入已注册的关联存储。某个类型没有已注册的关联后端，或其中任一后端尚未取得容量时，
+该类型暂停新分配，并跳过按该类型额度触发的回收。
+取得容量后，刷新失败的后端保留最近的有效值。Admin Get/List 的 `runtime_quota`
+可查看当前有效额度，整对象回写时按 `quota` 更新配置。
+
 ## Logger Config
 
-服务端 `AccessLogWriter` 生成的 access log 仅保留 `request_begin_time`、`client_ip`、
-`trace_id`、`request_id`、`api_name`、`status_code` 和 `request_cost_time_us`，不再包含
-`request` / `response`。依赖完整请求和响应的日志回放工具无法使用这种精简日志。
-此调整仅精简日志构造和输出，上游请求 JSON 生成及响应序列化逻辑保持不变。
+服务启动时读取环境变量 `kvcm_logger_access_log_payload_mode`，默认 `metadata`，只记录时间、客户端 IP、trace ID、request ID、接口、状态码和耗时。
+设置为 `full` 时记录请求和响应，`ReportEvent` 和 `GetHostCacheState` 默认记录摘要。
+`KVCM_REPORT_EVENT_FULL_ACCESS_LOG=true` 和 `KVCM_GET_HOST_CACHE_STATE_FULL_ACCESS_LOG=true` 分别启用对应接口的完整日志，包括全局为 `metadata` 时。
+已有配置文件里的 `kvcm.logger.access_log_payload_mode` 仍可用，环境变量优先。
+HTTP 回包仍使用完整的 protobuf JSON。
 
 ```TEXT
 alog.rootLogger=INFO, rootAppender
@@ -480,8 +615,8 @@ alog.appender.rootAppender=FileAppender
 alog.appender.rootAppender.fileName=logs/kv_cache_manager.log
 alog.appender.rootAppender.layout=PatternLayout
 alog.appender.rootAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m
-alog.appender.rootAppender.async_flush=false
-alog.appender.rootAppender.flush=true
+alog.appender.rootAppender.async_flush=true
+alog.appender.rootAppender.flush=false
 alog.appender.rootAppender.compress=false
 
 alog.logger.access=INFO, accessAppender

@@ -12,6 +12,8 @@
 
 ## Tair KVCache Manager
 
+本仓库采用 `src/` 多组件目录结构（`src/master`，并预留 `src/common`、`src/server`、`src/client` 供后续跨组件共享库与服务端/客户端开源使用）。Master 主体源码直接位于 `src/master/`（在仓库根目录运行 `bazelisk build //src/master:main` 即可编译）；现有客户端与 Python 连接器（`client/`、`client_java/`、`manager_client/`、`py_connector/`）暂保留在 `kv_cache_manager/` 以维持下游 Python Wheel 与集成兼容，后续随 `src/client/` 演进统一迁移。详细说明及开发者迁移指南见[仓库多组件架构重构与开发者迁移指南](docs/develop/repository_restructure.md)。
+
 Tair KVCache Manager（KVCM）是面向大语言模型（LLM）推理的全局 KVCache 元数据管理服务。它把 KVCache 的位置、状态和容量从单个推理实例中抽离出来统一管理，使推理引擎可以在同一 Instance 内跨请求、跨节点复用 KVCache，减少重复计算，降低推理成本，并改善首 token 时延（TTFT）与吞吐表现。
 
 ### 核心能力
@@ -22,7 +24,7 @@ Tair KVCache Manager（KVCM）是面向大语言模型（LLM）推理的全局 K
 - **分层存储**：DRAM/SSD 等冷热分层，按水位触发后台 Copy 或 Mark 补写，在控制热层容量的同时扩大有效缓存。
 - **推理侧缓存状态纳管**：推理服务通过 ReportEvent 增量上报 + 可选 Snapshot 对账，把 L1.5/L2 缓存状态纳入全局索引；GetHostCacheState 支持主机级本地/全局命中评估。
 - **企业级高可用**：一主多备部署，基于 Redis/File/Memory 的分布式选主，故障自动切换，客户端自动发现 Leader。
-- **可观测与可运维**：Prometheus/KMonitor 指标、访问日志、RequestContext 全链路追踪、崩溃栈解析、kvcm_ops 运维 CLI。
+- **可观测与可运维**：Prometheus 指标、访问日志、RequestContext 全链路追踪、崩溃栈解析、kvcm_ops 运维 CLI。
 - **优化闭环**：离线 Trace 回放评估驱逐策略与容量配置，LiteHit 快速计算多容量命中率，在线 Optimizer 可通过 KVCM 事件流实时回放。
 
 ### 系统架构

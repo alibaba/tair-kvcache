@@ -8,7 +8,7 @@
 
 #include "kv_cache_manager/client/include/common.h"
 #include "kv_cache_manager/client/include/transfer_client.h"
-#include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "src/master/data_storage/data_storage_uri.h"
 
 namespace kv_cache_manager {
 class ClientConfig;
@@ -43,15 +43,10 @@ protected:
     ClientErrorCode Init(const std::string &client_config, const InitParams &init_params) override;
 
 private:
-    ClientErrorCode InitWithSharedMemory(const std::string &client_config,
-                                         const InitParams &init_params,
-                                         const SharedMemoryRegistration &shared_memory_registration);
-    ClientErrorCode InitWithMemoryRegistrations(const std::string &client_config,
-                                                const InitParams &init_params,
-                                                const ClientMemoryRegistrations &memory_registrations);
     ClientErrorCode InitInternal(const std::string &client_config,
                                  const InitParams &init_params,
-                                 const ClientMemoryRegistrations *memory_registrations);
+                                 const std::vector<SharedMemoryRegistration> &host_registrations,
+                                 const std::vector<GpuMemorySpan> &gpu_registrations);
     ClientErrorCode IsValid(const std::unique_ptr<ClientConfig> &client_config) const;
     std::vector<DataStorageUri> ParseLocations(const UriStrVec &uri_str_vec);
     UriStrVec ConstructLocations(const std::vector<DataStorageUri> &uris);

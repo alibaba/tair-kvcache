@@ -29,7 +29,7 @@ cc_test(
     ],
     deps = [
         ":mooncake_client_c",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
         "@mooncake//:mooncake_store",
         "@com_google_googletest//:gtest_main",
     ],
@@ -53,7 +53,7 @@ cc_test(
     ],
     deps = [
         ":mooncake_client_c",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
         "@mooncake//:mooncake_store",
         "@com_google_googletest//:gtest_main",
     ],

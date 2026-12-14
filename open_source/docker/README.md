@@ -236,10 +236,10 @@ docker run -d --name kv_cache_manager \
 
 ```bash
 # 需要先构建wheel包，建议使用上述基于推理引擎开发镜像构建的通用开发镜像作为构建环境。
-bazelisk build //kv_cache_manager/py_connector/vllm:kvcm_vllm_connector_wheel
+bazelisk build //src/master/kv_cache_manager/py_connector/vllm:kvcm_vllm_connector_wheel
 # 如果需要指定编译器和CUDA架构要求等可以添加相关编译参数
 # --action_env=CC=gcc-11 --action_env=CXX=g++-11 --@rules_cuda//cuda:archs="compute_75:sm_75;compute_80:sm_80;compute_86:sm_86;compute_89:sm_89;compute_90:sm_90,compute_90"
-cp bazel-bin/kv_cache_manager/py_connector/vllm/*.whl ./
+cp bazel-bin/src/master/kv_cache_manager/py_connector/vllm/*.whl ./
 # 然后构建包含Tair KVCache Manager Connector的推理容器镜像。
 docker build -f open_source/docker/Dockerfile.xxxx -t xxxx_with_tair_kvcm:latest .
 ```

@@ -3,6 +3,10 @@
 KVCacheManager 在 Admin HTTP 服务端口（默认 6492）上提供了兼容 Prometheus
 的指标抓取端点 `GET /metrics`。
 
+每个存储后端通过 `data_storage.total_capacity_bytes` 上报总字节数，首次取得有效容量前为 -1。按 Group 和存储类型查看 `cache_manager_group_storage.usage_bytes`、`effective_quota` 和 `usage_ratio`，分别为用量、当前有效额度和两者之比。自动额度还提供 `refresh_success` 和 `last_success_time_s`。Group 总额度不限时，总水位用各类型有效额度之和作分母。
+
+Group 和分类型的 quota 水位在分母为零或未知时都上报 `0`，即使已有用量。查看分类型的 `effective_quota` 或总额度不限时的 Group `reference_capacity` 可以区分这两种情况。其中 `0` 表示额度为零，`-1` 表示未知。
+
 ## 快速开始
 
 默认配置下该端点自动启用。将 Prometheus 实例指向 Admin HTTP 端口即可：
@@ -22,9 +26,6 @@ scrape_configs:
 ```promql
 # 服务 QPS（1 分钟速率）
 rate(kvcm_service_query_counter[1m])
-
-# 搜索缓存命中率
-kvcm_meta_indexer_search_cache_hit_ratio
 
 # GetCacheLocation Block 级命中率（5 分钟窗口）
 rate(kvcm_manager_get_cache_location_hit_block_counter[5m])
@@ -173,7 +174,6 @@ kvcm_data_storage_storage_usage_ratio{type="nfs",unique_name="store_02"} 0.3
 | `meta_indexer.get_io_time_us` | gauge | metadata backend 调用区间的墙钟并集；local 模式包含 LRU/锁/复制，不包含并行 projection，也不表示 Redis I/O |
 | `meta_searcher.host_projection_time_us` | gauge | GetHostCacheState location 可见性及 host/spec projection 回调区间的墙钟并集（微秒） |
 | `meta_searcher.host_prefix_reduce_time_us` | gauge | GetHostCacheState 普通/Mamba host 前缀归约时间（微秒） |
-| `meta_indexer.search_cache_hit_ratio` | gauge | 搜索缓存命中率 |
 | `data_storage.create_keys_counter` | counter | 已创建 key 总数 |
 | `cache_manager_instance.event_report_location_lifetime_min_us` | gauge | 最近有效 BLOCK_DELETE 批次中，成功删除的 Location 的最短存活时间（微秒） |
 | `cache_manager_instance.event_report_location_lifetime_max_us` | gauge | 同一批次的最长存活时间（微秒） |
@@ -186,6 +186,14 @@ kvcm_data_storage_storage_usage_ratio{type="nfs",unique_name="store_02"} 0.3
 
 ### 周期性指标
 
+Meta 工作池另提供 `service.request_queue_capacity`、`request_queue_length`、
+`request_queue_length_max`、`request_queue_length_avg`、`request_running`，以及
+`service.request_wait_time_us_max/avg`、`service.request_execution_time_us_max/avg`。
+MAX/AVG 按上报窗口计算，队列平均值按时间加权；无样本窗口为 0。
+`service.request_completed`、`request_rejected`、`request_discarded` 是累计计数；
+`service.request_queue_wait_seconds` 是累计 histogram。详见[请求分发指标口径](design/service_request_dispatch.md)。
+Prometheus 指标名将点替换为下划线，并添加配置的前缀。
+
 | 指标 | 类型 | 说明 |
 |---|---|---|
 | `is_leader` | gauge | 本节点是否持有 leader 租约（1/0），导出为 `kvcm_is_leader` |
@@ -194,11 +202,10 @@ kvcm_data_storage_storage_usage_ratio{type="nfs",unique_name="store_02"} 0.3
 | `meta_indexer.total_cache_usage` | gauge | 所有索引器的本地元数据估算内存总量（LRU charge，字节） |
 | `data_storage.healthy_status` | gauge | 存储后端读取可用状态（1/0） |
 | `data_storage.writable_status` | gauge | 存储后端写入可用状态（1/0）；只读降级时为 0 |
-| `data_storage.storage_usage_ratio` | gauge | 存储使用率。follower 不输出该指标，降级后的下一次上报周期移除之前发布的序列。leader（或未配置角色信息的调用方）沿用后端返回值，包括默认值 0；若后端返回负值则跳过更新。健康状态及可写状态独立上报，连接异常仍可告警 |
+| `data_storage.storage_usage_ratio` | gauge | 存储使用率，1 表示已满。TairMempool 上报缓存的水位，首次采样前或样本无法计算水位时为 -1。Meta 请求失败时保留最近一次水位。未实现容量查询的后端返回负值时跳过更新。follower 在降级后的下一次上报周期移除该指标。健康状态及可写状态独立上报 |
 | `cache_manager.write_location_expire_size` | gauge | 已过期的写入位置数量 |
 | `cache_manager_group.usage_ratio` | gauge | 实例组 KVCM 配额容量使用率（不含 EventReport） |
 | `cache_manager_instance.key_count` | gauge | 单实例 key 数量 |
-| `cache_manager_instance.local_key_count` | gauge | 单实例 local 元数据索引的驻留 key 数量，标签为 `instance_group`、`instance_id` |
 | `cache_manager_instance.byte_size` | gauge | 单实例 KVCM 配额字节大小（不含 EventReport） |
 | `cache_manager_instance.meta_cache_usage` | gauge | 单实例本地元数据估算内存（LRU charge，字节），标签为 `instance_group`、`instance_id` |
 
@@ -207,13 +214,6 @@ Prometheus 名称为 `kvcm_cache_manager_instance_meta_cache_usage`。local 模�
 cached 模式统计本地部分，纯 Redis 模式为 0。该口径与 `meta_indexer.total_cache_usage` 一致，
 但两者采样时刻不同，并发写入时不保证瞬时加总相等。charge 不代表 RSS 或容器实际内存，
 不包含完整的固定锁数组、分配器等开销；`byte_size` 则是 KVCache 数据的配额用量。
-
-`cache_manager_instance.local_key_count` 由同一 Recorder 约每 5 秒采集一次，Prometheus 名称为
-`kvcm_cache_manager_instance_local_key_count`。它读取 local LRU 各 shard 已维护的条目计数，不扫描 key，
-不访问 Redis，也不更新 LRU 访问顺序。每个驻留 key 只计一次，与其 Location 数量和状态无关。
-local 和 cached 模式均统计当前本地索引；恢复期间只反映已经加载到 local 的条目，没有 local 后端时为 0。
-各 shard 分别读取，属于并发采样值。原有 `cache_manager_instance.key_count` 和 `meta_indexer.total_key_count`
-继续使用 `MetaIndexer::GetKeyCount()` 的逻辑计数，含义和行为不变；新指标不参与配额或回收决策。
 
 `is_leader` 是无存储标签的节点级指标，表示是否持有 leader 租约（1/0），包含晋升恢复阶段，
 不代表业务 API 已就绪。采集只观察角色状态，不改变请求准入；未安装 leader 状态回调的离线工具不导出该指标。
@@ -254,27 +254,16 @@ and ignoring(state) (kvcm_role_state{state="leader"} == 1)
 
 存储卸载时同步移除带有其 unique_name 的所有指标序列，包括健康、可写和容量指标。Local 在途采样发布前校验后端身份，防止卸载后重新注册旧指标；已卸载后端的指标从本地注册表移除，不再用零值占位。follower 尚保留后端时，健康及可写指标继续反映实际状态，容量指标不输出。
 
-KMonitor 已知限制：Local 完成采样后、KMonitor 提交前发生降级、卸载或同名重建时，本轮仍可能提交旧样本（包括旧容量值）。下一轮 Local 采样刷新 collector 和容量输出控制；停止推送不撤回已经发送的数据，下游旧值何时不再影响告警取决于其过期策略和告警窗口。
-
-完整指标列表取决于当前使用的 `MetricsReporter` 类型。`kmonitor`
-类型的 reporter 会填充最完整的指标集。
+指标列表取决于启用的 reporter。
 
 上述 GetHostCacheState 分段指标是嵌套关系：`meta_indexer.get_io_time_us` 位于
 `meta_searcher.indexer_get_time_us` 内，后者与 projection/reduce 又位于
 `manager.prefix_match_time_us` 内。渐进 local 查询会流水化 backend read 与 projection，两者可能重叠，排障时
 不能把它们相加。`get_io_time_us` 是历史命名；当实例使用 `storage_type=local` 时没有 Redis 网络调用。
 
-## 与 KMonitor 指标对照
+## QPS 类指标
 
-KVCacheManager 同时通过 KMonitor 与 Prometheus `/metrics` 端点导出
-指标。两条管线写入不同的存储，因此部分 KMonitor 指标名在
-Prometheus 侧并不以**同名**输出 —— 最常见的是 `*.qps` 一族，由
-KMonitor agent 在上报时计算。Prometheus 侧请用 PromQL
-`rate(<counter>[Xm])` 等价获取。
-
-### QPS 类指标
-
-| KMonitor 指标 | Prometheus 等价 |
+| 速率 | Prometheus 等价 |
 |---|---|
 | `service.qps` | `rate(kvcm_service_query_counter[1m])` |
 | `service.error_qps` | `rate(kvcm_service_error_counter[1m])` |
@@ -284,9 +273,7 @@ KMonitor agent 在上报时计算。Prometheus 侧请用 PromQL
 | `data_storage.create_qps` | `rate(kvcm_data_storage_create_counter[1m])` |
 | `data_storage.create_keys_qps` | `rate(kvcm_data_storage_create_keys_counter[1m])` |
 
-Prometheus 侧存储的是底层 *counter*（单调递增），KMonitor 的
-`*.qps` 值由 agent 在上报时计算。两种视图反映的是同一事件流，
-查询 Prometheus 时直接用 counter + `rate` 即可。
+用 `rate` 查询底层 counter 的每秒速率。
 
 `event_report.*` 按固定标签 `instance_group`、`instance_id`、`type` 和
 `event_type` 拆分。其中 `type` 为 `event_report_l1p5` 或
@@ -320,7 +307,7 @@ Prometheus  --GET /metrics-->  AdminServiceHttp
                            text/plain 响应
 ```
 
-该端点与 `MetricsReporter` 管线正交。任何 reporter 类型（`kmonitor`、
+该端点与 `MetricsReporter` 管线正交。任何 reporter 类型（
 `local`、`logging`、`dummy`）都向同一个 `MetricsRegistry` 写入数据，
 Prometheus 端点从中读取。
 

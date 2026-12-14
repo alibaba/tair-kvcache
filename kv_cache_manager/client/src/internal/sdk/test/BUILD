@@ -24,7 +24,7 @@ cc_test(
     data = [],
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -38,7 +38,7 @@ cc_test(
     tags = ["manual"],
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -49,12 +49,18 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    # Wrap the SDK's readlink call for the Linux eRDMA registration test.
+    linkopts = select({
+        "@platforms//os:linux": ["-Wl,--wrap=readlink"],
+        "//conditions:default": [],
+    }),
+    linkstatic = True,
     deps = [
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:lock_free_thread_pool",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:lock_free_thread_pool",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -64,7 +70,7 @@ cc_test(
     copts = ["-fno-access-control"],
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -81,9 +87,9 @@ cc_test(
     deps = [
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:lock_free_thread_pool",
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/data_storage",
+        "//src/master/common:lock_free_thread_pool",
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
     ],
 )
 
@@ -107,7 +113,7 @@ cc_test(
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
         "//kv_cache_manager/client/src/internal/sdk/test/mock:mock_hf3fs",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -132,7 +138,7 @@ cc_test(
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
         "//kv_cache_manager/client/src/internal/sdk/test/mock:mock_hf3fs",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -149,7 +155,7 @@ cc_test(
     copts = ["-fno-access-control"],
     deps = [
         "//kv_cache_manager/client/src/internal/sdk",
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ],
 )
 
@@ -165,7 +171,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
-        "//kv_cache_manager/common:unittest",
+        "//src/master/common:unittest",
     ] + select({
         ":using_cuda": ["//kv_cache_manager/client/src/internal/sdk:sdk_buffer_check_util"],
         ":using_musa": ["//kv_cache_manager/client/src/internal/sdk:sdk_buffer_check_util_musa"],

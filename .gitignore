@@ -15,4 +15,5 @@ __pycache__/
 !.bazeliskrc
 !.aoneci
 compile_commands.json
-stub_source
+/user.bazelrc
+!.bazelversion

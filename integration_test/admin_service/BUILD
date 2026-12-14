@@ -6,7 +6,7 @@ py_library(
         "admin_interface_cases.py",
     ],
     data = [
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     imports = ["../testlib"],
     deps = [
@@ -49,7 +49,7 @@ py_test(
     deps = [
         ":admin_interface_cases",
         "//integration_test/testlib:test_base",
-        "//kv_cache_manager/protocol/protobuf:admin_service_py_proto",
+        "//src/master/protocol/protobuf:admin_service_py_proto",
         "@pip_cpu//grpcio",
         "@pip_cpu//protobuf",
     ],
@@ -59,7 +59,7 @@ py_test(
     name = "recover_test",
     srcs = ["recover_test.py"],
     data = [
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     tags = ["no-remote-exec"],
     deps = [

@@ -38,7 +38,7 @@ pkg_files(
 pkg_files(
     name = "rpm_bin",
     srcs = [
-        "//kv_cache_manager:kv_cache_manager_bin",
+        "//src/master:kv_cache_manager_bin",
     ],
     attributes = pkg_attributes(
         mode = "0755",

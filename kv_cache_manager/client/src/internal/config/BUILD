@@ -13,8 +13,8 @@ cc_library(
     ],
     deps = [
         "//kv_cache_manager/client:common",
-        "//kv_cache_manager/common:jsonizable",
-        "//kv_cache_manager/common:logger",
-        "//kv_cache_manager/config",
+        "//src/master/common:jsonizable",
+        "//src/master/common:logger",
+        "//src/master/config",
     ],
 )

@@ -20,7 +20,7 @@ config_setting(
 ################################################################################
 
 #ZLIB_DEPS = ["@zlib//:zlib"]
-ZLIB_DEPS = ["//external:zlib"]
+ZLIB_DEPS = ["@zlib_archive//:zlib"]
 
 ################################################################################
 # Protobuf Runtime Library
@@ -512,7 +512,7 @@ cc_binary(
     deps = [
         ":protobuf",
         ":protoc_lib",
-        "//external:gtest",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -521,7 +521,7 @@ cc_test(
     srcs = ["src/google/protobuf/io/io_win32_unittest.cc"],
     deps = [
         ":protobuf_lite",
-        "//external:gtest_main",
+        "@com_google_googletest//:gtest_main",
     ],
     tags = ["manual", "windows"],
 )
@@ -626,7 +626,7 @@ cc_test(
         ":cc_test_protos",
         ":protobuf",
         ":protoc_lib",
-        "//external:gtest_main",
+        "@com_google_googletest//:gtest_main",
     ] + PROTOBUF_DEPS,
 )
 
@@ -699,7 +699,7 @@ cc_binary(
     linkstatic = 1,
     deps = select({
         "//conditions:default": [],
-        ":use_fast_cpp_protos": ["//external:python_headers"],
+        ":use_fast_cpp_protos": ["@local_config_python//:python_headers"],
     }),
 )
 
@@ -726,7 +726,7 @@ cc_binary(
         ":proto_api",
     ] + select({
         "//conditions:default": [],
-        ":use_fast_cpp_protos": ["//external:python_headers"],
+        ":use_fast_cpp_protos": ["@local_config_python//:python_headers"],
     }),
 )
 
@@ -775,7 +775,7 @@ py_proto_library(
     protoc = ":protoc",
     py_libs = [
         ":python_srcs",
-        "//external:six",
+        "@six_archive//:six",
     ],
     py_extra_srcs = glob(["python/**/__init__.py"]),
     srcs_version = "PY2AND3",
@@ -870,7 +870,7 @@ cc_library(
     name = "proto_api",
     hdrs = ["python/google/protobuf/proto_api.h"],
     deps = [
-        "//external:python_headers",
+        "@local_config_python//:python_headers",
     ],
     visibility = ["//visibility:public"],
 )
