@@ -444,8 +444,15 @@ public:
                           meta_searcher_->BatchCADLocationStatus(request_context_.get(), keys, cad_tasks, results));
             } else {
                 ASSERT_EQ(EC_OK,
-                          meta_searcher_->BatchDeleteLocations(
-                              request_context_.get(), keys, location_ids, results, expected_values));
+                          meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                               keys,
+                                                               location_ids,
+                                                               results,
+                                                               expected_values,
+                                                               true,
+                                                               true,
+                                                               false,
+                                                               false));
             }
             const ErrorCode expected_ec = attempt == 0 ? EC_OK : EC_NOENT;
             const std::vector<std::vector<ErrorCode>> expected_results{
