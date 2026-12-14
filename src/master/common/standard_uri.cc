@@ -76,12 +76,8 @@ std::string FormatUri(const std::string &protocol,
     }
     result.append(hostname);
     if (port > 0) {
-        char port_buf[32];
-        const auto [ptr, ec] = std::to_chars(port_buf, port_buf + sizeof(port_buf), port);
-        if (ec == std::errc{}) {
-            result.push_back(':');
-            result.append(port_buf, static_cast<size_t>(ptr - port_buf));
-        }
+        result.push_back(':');
+        result.append(std::to_string(port));
     }
     if (!path.empty()) {
         result.append(path);
