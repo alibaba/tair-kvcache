@@ -172,9 +172,12 @@ TEST_F(RedisHealthMetricsTest, CoordinationUsesReadOnlyProbeAndReportsTimeout) {
     for (const bool stall : {false, true}) {
         ScriptedRedis server({"-NOAUTH required\r\n", "+OK\r\n", "+PONG\r\n", "+OK\r\n"}, stall);
         auto registry = std::make_shared<MetricsRegistry>();
-        CoordinationRedisHealthMetrics metrics(registry, server.Uri("test-token", "db=3"), [](const std::string &uri) {
-            return RedisHealthMetrics::ProbeRedis(uri, 50);
-        });
+        CoordinationRedisHealthMetrics metrics(
+            registry, server.Uri("test-token", "db=3"), [stall](const std::string &uri) {
+                // Keep the production timeout for the healthy TCP exchange; only the
+                // deliberately stalled peer needs a short timeout.
+                return stall ? RedisHealthMetrics::ProbeRedis(uri, 50) : RedisHealthMetrics::ProbeRedis(uri);
+            });
         metrics.Report();
         const auto output = PrometheusExporter::Expose(*registry);
         EXPECT_NE(std::string::npos, output.find(stall ? "} 0\n" : "} 1\n"));
