@@ -311,6 +311,7 @@ public:
     std::shared_ptr<CacheReclaimer> cache_reclaimer() { return cache_reclaimer_; }
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector() { return cache_garbage_collector_; }
     std::shared_ptr<EventManager> event_manager() { return event_manager_; }
+    const std::shared_ptr<MetricsRegistry> &metrics_registry() const noexcept { return metrics_registry_; }
 
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder() { return metrics_recorder_; }
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
@@ -322,6 +323,7 @@ public:
 
 private:
     class ReportEventProcessor;
+    ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,

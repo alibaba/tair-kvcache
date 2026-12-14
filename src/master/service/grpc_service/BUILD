@@ -19,11 +19,13 @@ cc_library(
     srcs = [
         "admin_service_grpc.cc",
         "debug_service_grpc.cc",
+        "kv_meta_service_grpc.cc",
         "meta_service_grpc.cc",
     ],
     hdrs = [
         "admin_service_grpc.h",
         "debug_service_grpc.h",
+        "kv_meta_service_grpc.h",
         "meta_service_grpc.h",
     ],
     deps = [
@@ -33,6 +35,7 @@ cc_library(
         "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/service:admin_service_impl",
         "//src/master/service:debug_service_impl",
+        "//src/master/service:kv_meta_service_impl",
         "//src/master/service:meta_service_impl",
         "//src/master/service/proxy:meta_forwarder",
         "//src/master/service/proxy:meta_route",

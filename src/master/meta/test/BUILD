@@ -9,6 +9,17 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "MetaDeleteConfirmationTest",
+    srcs = ["meta_delete_confirmation_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+    ],
+)
+
 cc_binary(
     name = "recovery_memory_probe",
     testonly = True,

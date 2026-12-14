@@ -26,7 +26,11 @@ cc_library(
 
 pybind_extension(
     name = "kvcm_py_client",
-    srcs = ["py_client_binding.cc"],
+    srcs = [
+        "kv_meta_object_native_api.h",
+        "py_client_binding.cc",
+        "python_client_owner.h",
+    ],
     # Wheels strip the external-repository prefix, so Bazel's solib RPATH alone
     # cannot locate packaged libraries in an embedded build.
     linkopts = select({
@@ -36,6 +40,7 @@ pybind_extension(
     deps = [
         ":py_host_registration",
         "//kv_cache_manager/client:client",
+        "//src/master/common:logger",
     ],
     visibility = ["//visibility:public"],
 )
@@ -47,6 +52,18 @@ cc_test(
         ":py_host_registration",
         "//src/master/common:unittest",
     ],
+)
+
+pybind_extension(
+    name = "kvcm_owner_lifetime_test",
+    srcs = ["owner_lifetime_test.cc", "python_client_owner.h"],
+)
+
+py_library(
+    name = "owner_lifetime_test_lib",
+    data = [":kvcm_owner_lifetime_test.so"],
+    imports = ["."],
+    visibility = ["//kv_cache_manager/client/test:__pkg__"],
 )
 
 py_library(
@@ -63,6 +80,7 @@ py_package(
     visibility = ["//visibility:private"],
     deps = [
         ":kvcm_py_client_lib",
+        "//kv_cache_manager/client:kv_meta_object_py_client",
     ],
 )
 
@@ -93,4 +111,13 @@ py_wheel(
         "@bazel_tools//src/conditions:linux_x86_64": python_platform() + "_x86_64",
         "@bazel_tools//src/conditions:linux_aarch64": python_platform() + "_aarch64",
     }),
+)
+
+py_test(
+    name = "KvMetaObjectPythonWheelTest",
+    size = "small",
+    srcs = ["kv_meta_object_client_wheel_test.py"],
+    args = ["$(location :kvcm_py_client_lib_wheel)"],
+    data = [":kvcm_py_client_lib_wheel"],
+    main = "kv_meta_object_client_wheel_test.py",
 )

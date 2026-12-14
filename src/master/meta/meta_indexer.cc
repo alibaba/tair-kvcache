@@ -184,6 +184,47 @@ ErrorCode MetaIndexer::Retire() noexcept {
     return EC_OK;
 }
 
+ErrorCode MetaIndexer::RetireKvMeta(RequestContext *request_context) noexcept {
+    if (!backend_manager_->SyncAll()) {
+        return EC_ERROR;
+    }
+    // Deleting keys during a Redis SCAN can change its next page. Repeat a
+    // complete scan until a pass observes no keys, including keys omitted by
+    // a concurrent hash-table resize. RemoveInstance has already drained
+    // indexer owners and fenced new requests for this registration.
+    constexpr std::size_t kMaxPurgePasses = 5;
+    for (std::size_t pass = 0; pass < kMaxPurgePasses; ++pass) {
+        bool found_keys = false;
+        std::string cursor = SCAN_BASE_CURSOR;
+        do {
+            std::string next_cursor;
+            KeyVector keys;
+            const ErrorCode ec = backend_manager_->ListPersistentKeys(request_context, cursor, 256, next_cursor, keys);
+            if (ec != EC_OK) {
+                return ec;
+            }
+            if (!keys.empty()) {
+                found_keys = true;
+                const auto result = Delete(request_context, keys);
+                if (result.ec != EC_OK) {
+                    return result.ec;
+                }
+            }
+            cursor = std::move(next_cursor);
+        } while (cursor != SCAN_BASE_CURSOR);
+        if (!backend_manager_->SyncAll()) {
+            return EC_ERROR;
+        }
+        if (!found_keys) {
+            return Retire();
+        }
+    }
+    KVCM_LOG_ERROR("instance[%s] KVMeta metadata purge did not converge after %zu passes",
+                   instance_id_.c_str(),
+                   kMaxPurgePasses);
+    return EC_ERROR;
+}
+
 ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_ptr<MetaIndexerConfig> &config) noexcept {
     if (!config || !config->GetMetaStorageBackendConfig()) {
         KVCM_LOG_ERROR("instance[%s] meta indexer init failed, config is invalid", instance_id.c_str());
@@ -967,14 +1008,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache) noexcept {
-    return ReadModifyWriteLocationImpl(request_context,
-                                       keys,
-                                       location_ids,
-                                       modifier,
-                                       adjust_reclaimed_key_count,
-                                       false,
-                                       fill_missing_cache,
-                                       false);
+    return ReadModifyWriteLocationImpl(
+        request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
 
 MetaIndexer::LocationResult
@@ -1584,6 +1619,11 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
 
 bool MetaIndexer::SupportsSingleLocationRmw() const noexcept {
     return backend_manager_ && backend_manager_->SupportsSingleLocationRmw();
+}
+
+bool MetaIndexer::TracksAccessTimeOnRead() const noexcept {
+    return backend_manager_ &&
+           (backend_manager_->HasCacheBackend() || backend_manager_->SupportsConcurrentLocationValueReads());
 }
 
 MetaIndexer::SingleLocationResult
@@ -2777,6 +2817,18 @@ ErrorCode MetaIndexer::ScanLocationsForMaintenance(RequestContext *request_conte
     return ec;
 }
 
+ErrorCode MetaIndexer::ScanPersistentLocationsForRecovery(RequestContext *request_context,
+                                                          const std::string &cursor,
+                                                          const size_t limit,
+                                                          MaintenanceScanBatch &out) noexcept {
+    out.Clear();
+    if (limit == 0 || limit > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+        return EC_BADARGS;
+    }
+    return backend_manager_->ScanPersistentLocationsForRecovery(
+        request_context, cursor, static_cast<int64_t>(limit), out);
+}
+
 ErrorCode
 MetaIndexer::RandomSample(RequestContext *request_context, const size_t count, KeyVector &out_keys) const noexcept {
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -2838,6 +2890,18 @@ ErrorCode MetaIndexer::SampleReclaimCandidates(RequestContext *request_context,
     return ec;
 }
 
+ErrorCode MetaIndexer::SamplePersistentReclaimCandidates(RequestContext *request_context,
+                                                         const int64_t count,
+                                                         ReclaimCandidateVector &out_candidates,
+                                                         bool require_read_success) const noexcept {
+    out_candidates.clear();
+    if (count > 0) {
+        out_candidates.reserve(static_cast<size_t>(count));
+    }
+    return backend_manager_->SamplePersistentReclaimCandidates(
+        request_context, count, out_candidates, require_read_success);
+}
+
 size_t MetaIndexer::GetKeyCount() const noexcept { return key_count_.load(); }
 
 size_t MetaIndexer::GetMaxKeyCount() const noexcept { return max_key_count_; }
@@ -2845,6 +2909,12 @@ size_t MetaIndexer::GetMaxKeyCount() const noexcept { return max_key_count_; }
 size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetMemUsage(); }
 
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
+
+bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
+                                       const KeyVector &keys,
+                                       const LocationIdsPerKey &location_ids) noexcept {
+    return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
+}
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
 

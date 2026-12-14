@@ -17,6 +17,12 @@ from kv_cache_manager.client.pybind import kvcm_py_client
 
 
 class ClientErrorCodePyTest(unittest.TestCase):
+    def test_read_execution_identity(self):
+        trace = kvcm_py_client.TransferTraceInfo()
+        self.assertEqual(trace.read_execution_id, "")
+        trace.read_execution_id = "read-attempt-unique-id"
+        self.assertEqual(trace.read_execution_id, "read-attempt-unique-id")
+
     def test_buffer_safe_error_codes(self):
         error_codes = kvcm_py_client.ClientErrorCode
         for name, value in (
@@ -419,6 +425,21 @@ class TransferClientPyTest(unittest.TestCase):
             gc.collect()
             for owner_ref in owner_refs:
                 self.assertIsNone(owner_ref())
+
+    def test_missing_read_proof_is_not_safe(self):
+        client = kvcm_py_client.TransferClient.Create(self.client_config, self.init_params)
+        self.assertIsNotNone(client)
+        self.assertFalse(client.QueryReadBufferSafety("missing", 1))
+        self.assertFalse(client.QueryReadBufferSafetyWithTimeout("missing", 100))
+        client.DiscardReadRecovery("missing")
+        self.assertFalse(client.QueryReadBufferSafetyWithTimeout("missing", 100))
+
+    def test_read_query_timeout_validation(self):
+        client = kvcm_py_client.TransferClient.Create(self.client_config, self.init_params)
+        self.assertIsNotNone(client)
+        for timeout in (0, -1, 60001):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                client.QueryReadBufferSafetyWithTimeout("missing", timeout)
 
     def tearDown(self):
         """测试后清理"""

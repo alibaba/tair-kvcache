@@ -41,6 +41,26 @@ cc_library(
 )
 
 cc_library(
+    name = "kv_meta_manager",
+    srcs = ["kv_meta_manager.cc"],
+    hdrs = ["kv_meta_manager.h"],
+    deps = [
+        ":cache_manager",
+        ":data_storage_selector",
+        "//src/master/config:instance_info",
+        ":meta_searcher",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/meta",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:types",
+        "//src/master/metrics:metrics_registry",
+    ],
+)
+
+cc_library(
     name = "cache_garbage_collector",
     srcs = [
         "cache_garbage_collector.cc",
@@ -52,6 +72,7 @@ cc_library(
     ],
     deps = [
         "//src/master/meta:meta_indexer",
+        "//src/master/config:instance_info",
         ":meta_searcher",
         ":migration_manager",
         ":replica_top_up_worker",
@@ -104,6 +125,7 @@ cc_library(
     hdrs = ["cache_reclaimer.h"],
     deps = [
         "//src/master/meta:meta_indexer",
+        "//src/master/config:instance_info",
         "//src/master/config",
         "//src/master/event:event_publisher",
         "//src/master/manager:meta_searcher",

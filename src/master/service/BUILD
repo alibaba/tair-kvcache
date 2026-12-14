@@ -56,6 +56,7 @@ cc_library(
         "//src/master/event:optimizer_event_publisher",
         "//src/master/manager:cache_location_view",
         "//src/master/manager:cache_manager",
+        "//src/master/manager:kv_meta_manager",
         "//src/master/manager:write_location_manager",
         "//src/master/metrics:metrics_lifecycle",
         "//src/master/metrics:metrics_registry",
@@ -116,6 +117,27 @@ cc_library(
         "//src/master/service/util:proto_message_json_util",
         "//src/master/service/util:service_call_guard",
         "@rapidjson",
+    ],
+)
+
+cc_library(
+    name = "kv_meta_service_impl",
+    srcs = [
+        "kv_meta_service_impl.cc",
+    ],
+    hdrs = [
+        "kv_meta_service_impl.h",
+    ],
+    deps = [
+        ":service_impl_base",
+        "//src/master/common",
+        "//src/master/config",
+        "//src/master/data_storage:common_define",
+        "//src/master/manager:cache_manager",
+        "//src/master/manager:kv_meta_manager",
+        "//src/master/metrics:metrics_reporter",
+        "//src/master/protocol/protobuf:service_cc_proto",
+        "//src/master/service/util:service_call_guard",
     ],
 )
 
