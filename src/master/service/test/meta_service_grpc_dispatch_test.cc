@@ -5,6 +5,8 @@
 #include <grpcpp/generic/generic_stub.h>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -178,6 +180,22 @@ bool BlockingReadBytes(google::protobuf::io::CodedInputStream *input, std::strin
     }
     uint32_t size = 0;
     return input->ReadVarint32(&size) && input->ReadString(value, size);
+}
+
+constexpr char kMultiCqProbeInstance[] = "multi-cq-probe-instance";
+std::mutex observed_pollers_mutex;
+std::set<std::thread::id> observed_poller_threads;
+
+bool ObservePollerThreadsOnReadBytes(google::protobuf::io::CodedInputStream *input, std::string *value) {
+    uint32_t size = 0;
+    if (!input->ReadVarint32(&size) || !input->ReadString(value, size)) {
+        return false;
+    }
+    if (*value == kMultiCqProbeInstance) {
+        std::lock_guard<std::mutex> lock(observed_pollers_mutex);
+        observed_poller_threads.insert(std::this_thread::get_id());
+    }
+    return true;
 }
 
 void CountClusterCall(MetaServiceImpl *,
@@ -1185,6 +1203,173 @@ TEST_P(MetaServiceGrpcDispatchTest, FailedBindCanStopPreparedPollerWithoutPostin
     second.WaitForCalls();
     second.ShutdownCompletionQueueAndJoin();
     EXPECT_TRUE(GetClusterInfo().status.ok());
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, ZeroTrafficShutdownDrainsAllCompletionQueuesCleanly) {
+    Start(0, false, /*worker_count=*/std::max<std::size_t>(2, GetParam()));
+    executor_->CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+    service_->StopAccepting();
+    server_->Shutdown();
+    executor_->Drain();
+    auto wait_done = std::async(std::launch::async, [this] {
+        service_->WaitForCalls();
+        service_->ShutdownCompletionQueueAndJoin();
+    });
+    ASSERT_EQ(std::future_status::ready, wait_done.wait_for(5s));
+    wait_done.get();
+    // Repeated StopAccepting / WaitForCalls after drain must remain idempotent.
+    service_->StopAccepting();
+    service_->WaitForCalls();
+    executor_->Join();
+    EXPECT_EQ(0u, GrpcResponseCount("OK"));
+    EXPECT_EQ(0u, executor_->GetSnapshot().completion_tokens);
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, MultiChannelTrafficFansOutAcrossIndependentCompletionQueues) {
+    const std::size_t poller_count = GetParam();
+    Start(0, false, /*worker_count=*/std::max<std::size_t>(2, poller_count));
+    {
+        std::lock_guard<std::mutex> lock(observed_pollers_mutex);
+        observed_poller_threads.clear();
+    }
+
+    const std::size_t channel_count = poller_count * 3;
+    std::vector<std::shared_ptr<grpc::Channel>> channels;
+    channels.reserve(channel_count);
+    for (std::size_t i = 0; i < channel_count; ++i) {
+        channels.push_back(CreateIndependentChannel());
+    }
+
+    Stub stub;
+    using ReadBytes = bool (*)(google::protobuf::io::CodedInputStream *, std::string *);
+    stub.set(static_cast<ReadBytes>(&google::protobuf::internal::WireFormatLite::ReadBytes),
+             ObservePollerThreadsOnReadBytes);
+
+    constexpr int kRpcsPerChannel = 12;
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> clients;
+    clients.reserve(channel_count);
+    for (std::size_t i = 0; i < channel_count; ++i) {
+        clients.emplace_back([this, ch = channels[i], &ok_count] {
+            for (int j = 0; j < kRpcsPerChannel; ++j) {
+                const auto result = GetClusterInfoOnChannel(ch, nullptr, kMultiCqProbeInstance);
+                if (result.status.ok()) {
+                    ++ok_count;
+                }
+            }
+        });
+    }
+    for (auto &client : clients) {
+        client.join();
+    }
+
+    const int expected_rpcs = static_cast<int>(channel_count) * kRpcsPerChannel;
+    EXPECT_EQ(expected_rpcs, ok_count.load());
+    EXPECT_EQ(static_cast<uint64_t>(expected_rpcs), GrpcResponseCount("OK"));
+
+    std::size_t distinct_pollers = 0;
+    {
+        std::lock_guard<std::mutex> lock(observed_pollers_mutex);
+        distinct_pollers = observed_poller_threads.size();
+    }
+    EXPECT_EQ(poller_count, distinct_pollers);
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, ConcurrentMultiChannelTrafficAndShutdownDrainsAtomicCallLeases) {
+    const std::size_t poller_count = GetParam();
+    const std::size_t channel_count = std::max<std::size_t>(poller_count * 2, 4);
+    constexpr int kRounds = 4;
+
+    for (int round = 0; round < kRounds; ++round) {
+        auto executor = std::make_shared<ServiceRequestExecutor>();
+        ASSERT_TRUE(executor->Init(std::max<std::size_t>(2, poller_count), /*queue_capacity=*/0));
+        auto metrics = std::make_shared<MetricsRegistry>();
+        auto metrics_lifecycle = std::make_shared<MetricsLifecycle>();
+        auto registry = std::make_shared<RegistryManager>("", metrics);
+        auto cache_manager = std::make_shared<CacheManager>(metrics, registry, metrics_lifecycle);
+        auto impl = std::make_shared<MetaServiceImpl>(
+            cache_manager, nullptr, nullptr, MetaServiceImpl::AccessLogOptions{});
+        auto service = std::make_shared<MetaServiceGRpc>(metrics, impl, registry, executor, metrics_lifecycle);
+        service->Init();
+        auto grpc_reporter = std::make_shared<LocalMetricsReporter>();
+        ASSERT_TRUE(grpc_reporter->Init(cache_manager, metrics, ""));
+
+        grpc::ServerBuilder builder;
+        int port = 0;
+        // Use framework default (-1) so repeated rapid shutdown under active
+        // client streams exercises MetaServiceGRpc drain without tripping the
+        // pinned gRPC ResourceQuota ru_unref_by(0) shutdown assertion.
+        ConfigureGrpcServer(builder, -1, 0, "multi-cq-stress", metrics, grpc_reporter);
+        builder.AddChannelArgument("grpc.so_reuseport", 0);
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(service.get());
+        ASSERT_TRUE(service->PrepareCompletionQueue(builder, poller_count));
+        auto server = builder.BuildAndStart();
+        ASSERT_NE(nullptr, server);
+        ASSERT_GT(port, 0);
+        service->StartAccepting();
+
+        std::vector<std::shared_ptr<grpc::Channel>> channels;
+        channels.reserve(channel_count);
+        for (std::size_t i = 0; i < channel_count; ++i) {
+            grpc::ChannelArguments args;
+            args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+            auto ch = grpc::CreateCustomChannel(
+                "127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials(), args);
+            ASSERT_TRUE(ch->WaitForConnected(std::chrono::system_clock::now() + 5s));
+            channels.push_back(std::move(ch));
+        }
+
+        std::atomic<bool> stop_clients{false};
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> clients;
+        clients.reserve(channel_count);
+        for (std::size_t i = 0; i < channel_count; ++i) {
+            clients.emplace_back([this, ch = channels[i], &stop_clients, &ok_count] {
+                while (!stop_clients.load(std::memory_order_acquire)) {
+                    grpc::ClientContext context;
+                    context.set_deadline(std::chrono::system_clock::now() + 1s);
+                    const auto result = GetClusterInfoOnChannel(ch, &context);
+                    if (result.status.ok()) {
+                        ++ok_count;
+                    } else if (stop_clients.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+            });
+        }
+
+        ASSERT_TRUE(WaitUntil([&] { return ok_count.load() >= static_cast<int>(channel_count * 4); }));
+
+        // Shut down while multi-channel clients are still hammering all CQs to
+        // exercise concurrent CallLease atomic transitions, per-CQ StopAccepting,
+        // and WaitForCalls drain wakeups in both shutdown modes.
+        const auto mode = (round % 2 == 0) ? ServiceRequestExecutor::ShutdownMode::kDiscardPending
+                                           : ServiceRequestExecutor::ShutdownMode::kDrain;
+        executor->CloseAdmission(mode);
+        service->StopAccepting();
+        server->Shutdown();
+        stop_clients.store(true, std::memory_order_release);
+        executor->Drain();
+        auto wait_done = std::async(std::launch::async, [&] {
+            service->WaitForCalls();
+            service->ShutdownCompletionQueueAndJoin();
+        });
+        ASSERT_EQ(std::future_status::ready, wait_done.wait_for(5s)) << "round=" << round;
+        wait_done.get();
+        executor->Join();
+        for (auto &client : clients) {
+            client.join();
+        }
+
+        EXPECT_GT(ok_count.load(), 0);
+        EXPECT_EQ(0u, executor->GetSnapshot().completion_tokens);
+        // Destroy service explicitly before round ends to exercise ~AsyncCalls()
+        // live_calls_ == 0 assertion every round.
+        service.reset();
+        server.reset();
+        executor.reset();
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(PollerCounts, MetaServiceGrpcDispatchTest, ::testing::Values(1u, 2u, 3u, 4u, 5u));

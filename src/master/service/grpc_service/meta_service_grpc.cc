@@ -421,6 +421,10 @@ private:
     std::vector<std::thread> pollers_;
     std::mutex calls_mutex_;
     std::condition_variable calls_drained_;
+    // Protected by calls_mutex_. Starts true for failed-bind shutdown before
+    // StartAccepting(), is cleared under startup_lease in StartAccepting(),
+    // and flips back to true on the final live_calls_ 1 -> 0 transition so
+    // WaitForCalls() never misses the terminal wakeup.
     bool drained_ = true;
     std::atomic<size_t> live_calls_{0};
     std::vector<std::unique_ptr<MethodBase>> methods_;
