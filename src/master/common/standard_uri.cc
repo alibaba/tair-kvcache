@@ -1,6 +1,6 @@
 #include "src/master/common/standard_uri.h"
 
-#include <sstream>
+#include <charconv>
 
 namespace kv_cache_manager {
 
@@ -139,29 +139,41 @@ std::string StandardUri::ToUriString() const {
     if (!Valid()) {
         return "";
     }
-    std::ostringstream ss;
-    ss << protocol_ << "://";
-    if (!user_info_.empty()) {
-        ss << user_info_ << "@";
+    size_t estimated_size = protocol_.size() + user_info_.size() + hostname_.size() + path_.size() + 24;
+    for (const auto &[param_key, param_value] : params_) {
+        estimated_size += param_key.size() + param_value.size() + 2;
     }
-    ss << hostname_;
+    std::string result;
+    result.reserve(estimated_size);
+    result.append(protocol_).append("://");
+    if (!user_info_.empty()) {
+        result.append(user_info_).push_back('@');
+    }
+    result.append(hostname_);
     if (port_ > 0) {
-        ss << ":" << port_;
+        char port_buf[32];
+        const auto [ptr, ec] = std::to_chars(port_buf, port_buf + sizeof(port_buf), port_);
+        if (ec == std::errc{}) {
+            result.push_back(':');
+            result.append(port_buf, static_cast<size_t>(ptr - port_buf));
+        }
     }
     if (!path_.empty()) {
-        ss << path_;
+        result.append(path_);
     }
     if (!params_.empty()) {
-        ss << '?';
+        result.push_back('?');
         bool first = true;
-        for (const auto &kv : params_) {
-            if (!first)
-                ss << '&';
-            ss << kv.first << '=' << kv.second;
+        for (const auto &[param_key, param_value] : params_) {
+            if (!first) {
+                result.push_back('&');
+            }
+            result.append(param_key).push_back('=');
+            result.append(param_value);
             first = false;
         }
     }
-    return ss.str();
+    return result;
 }
 
 std::string StandardUri::ToUriStringWithExtraParam(const std::string &key, const std::string &value) const {
