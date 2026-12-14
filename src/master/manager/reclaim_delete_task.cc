@@ -289,7 +289,15 @@ struct Batch : std::enable_shared_from_this<Batch> {
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
-        const auto ec = retry ? searcher.BatchDeleteLocations(&ctx, keys, ids, results, expected)
+        const auto ec = retry ? searcher.BatchDeleteLocations(&ctx,
+                                                              keys,
+                                                              ids,
+                                                              results,
+                                                              expected,
+                                                              /*adjust_storage_usage=*/true,
+                                                              /*adjust_reclaimed_key_count=*/true,
+                                                              /*maintenance_no_touch=*/false,
+                                                              /*force_delete_on_noent=*/false)
                               : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
         if (ec != EC_OK || results.size() != keys.size()) {
             return false;
