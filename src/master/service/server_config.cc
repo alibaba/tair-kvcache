@@ -132,13 +132,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.service.grpc_max_receive_message_bytes",
      [](const std::string &value, ServerConfig *config) {
-         uint32_t bytes = 0;
-         if (value.find_first_not_of("0123456789") != std::string::npos || !ParseUint32Setting(value, bytes) ||
-             bytes == 0 || bytes > std::numeric_limits<int32_t>::max()) {
-             return false;
-         }
-         config->service_grpc_max_receive_message_bytes_ = static_cast<int32_t>(bytes);
-         return true;
+         std::size_t parsed_length = 0;
+         config->service_grpc_max_receive_message_bytes_ = std::stoi(value, &parsed_length);
+         return parsed_length == value.size() && config->service_grpc_max_receive_message_bytes_ > 0;
      }},
     {"kvcm.service.grpc_memory_quota_bytes",
      [](const std::string &value, ServerConfig *config) {

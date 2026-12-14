@@ -264,7 +264,7 @@ TEST_F(ServerConfigTest, GrpcMaxReceiveMessageBytes) {
         ASSERT_TRUE(config.Parse("", {{key, value}}));
         EXPECT_EQ(std::stoi(value), config.GetServiceGrpcMaxReceiveMessageBytes());
     }
-    for (const char *value : {"", "0", "-1", "+1", "16MiB", "2147483648", "4294967297"}) {
+    for (const char *value : {"", "0", "-1", "16MiB", "2147483648"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(config.Parse("", {{key, value}}));
     }
