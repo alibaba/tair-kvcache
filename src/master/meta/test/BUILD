@@ -324,6 +324,16 @@ cc_test(
 )
 
 cc_test(
+    name = "meta_rocks_process_lifecycle_test",
+    srcs = ["meta_rocks_process_lifecycle_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_rocks_backend",
+    ],
+)
+
+cc_test(
     name = "meta_indexer_rocks_recovery_test",
     srcs = ["meta_indexer_rocks_recovery_test.cc"],
     copts = ["-fno-access-control"],

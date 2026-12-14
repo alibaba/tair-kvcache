@@ -13,6 +13,7 @@
 #include <openssl/sha.h>
 #include <random>
 #include <rocksdb/db.h>
+#include <rocksdb/env.h>
 #include <rocksdb/options.h>
 #include <rocksdb/write_batch.h>
 #include <shared_mutex>
@@ -355,6 +356,11 @@ struct MetaRocksBackend::Impl {
             return EC_BADARGS;
         }
         std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        // Complete both default Env and thread-pool joiner initialization before
+        // another instance constructs Options. Concurrent first use in RocksDB
+        // 9.10 can register their destructors in the wrong order under ASAN.
+        static std::once_flag initialize_environment;
+        std::call_once(initialize_environment, [] { (void)rocksdb::Env::Default(); });
         rocksdb::Options options;
         options.create_if_missing = true;
         options.compression = rocksdb::kNoCompression;
