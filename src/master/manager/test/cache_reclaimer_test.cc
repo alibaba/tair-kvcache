@@ -1039,6 +1039,16 @@ public:
         return list_ins_group_call_counter;
     }
 
+    void DelayGroupLruSamplingUntilPeerCollected(const std::string &instance_id) {
+        const auto sampled = cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sampled_key_count);
+        const auto sampled_before = sampled.Get();
+        group_lru_test_backends.at(instance_id).sampling_hook = [this, sampled, sampled_before] {
+            // This atomic counter advances only after the collector gets a
+            // peer's ready Future, not merely when that peer enters its stub.
+            EXPECT_TRUE(WaitUntil([sampled, sampled_before] { return sampled.Get() > sampled_before; }));
+        };
+    }
+
     std::shared_ptr<InstanceGroup> SetUpGroupLruScenario(const std::vector<std::string> &ids = {"a", "b"}) {
         // Existing scheduling/ordering cases specify their own small S/B
         // budgets. Default-ratio behavior is covered separately below.
@@ -5116,7 +5126,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruSlowInstanceDoesNotBlockHealthySamplingFr
     cache_reclaimer_->sampling_size_per_task_ = 1;
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetSamplingSize(request_context_.get(), 32));
     cache_reclaimer_->future_timeout_ms_ = 200;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(500);
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
     const auto slow_task_limit = cache_reclaimer_->workers_.size() / 2;
 
     // B needs more fragments than fit in one wave, while A's first fragment
@@ -5132,15 +5144,16 @@ TEST_F(CacheReclaimerTest, TestGroupLruSlowInstanceDoesNotBlockHealthySamplingFr
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
     EXPECT_EQ(slow_task_limit, cache_reclaimer_->in_flight_sampling_tasks_.load());
+    release_sampling.set_value();
     EXPECT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutRotatesBeforeFasterSampler) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto sampling_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
     group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
 
     // In the first round A must enter its slow Location read before B's
     // sample completes. Later rounds deliberately keep A's sampler faster.
@@ -5148,7 +5161,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutRotatesBeforeFasterSampler
     auto location_ready = location_started->get_future().share();
     auto signalled = std::make_shared<std::atomic<bool>>(false);
     group_lru_test_backends.at("b").sampling_hook = [location_ready] {
-        location_ready.wait_for(std::chrono::seconds(1));
+        EXPECT_EQ(std::future_status::ready, location_ready.wait_for(std::chrono::seconds(1)));
     };
     group_lru_location_read_hook = [location_started, signalled] {
         if (!signalled->exchange(true)) {
@@ -5164,10 +5177,16 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutRotatesBeforeFasterSampler
 
     group_lru_test_backends.at("b").sampling_hook = {};
     group_lru_location_read_hook = {};
+    // Only the first round injects a short Location deadline. Later rounds
+    // keep A unavailable without putting healthy B under that fault budget.
+    cache_reclaimer_->future_timeout_ms_ = sampling_timeout_ms;
+    group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(0);
+    group_lru_test_backends.at("a").location_error = ErrorCode::EC_ERROR;
     for (int round = 0; round < 3; ++round) {
         SCOPED_TRACE(round);
         group_lru_location_reads.clear();
         const auto before = SubmittedDelRequestCount();
+        DelayGroupLruSamplingUntilPeerCollected("b");
         EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
         ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
         ASSERT_FALSE(group_lru_location_reads.empty());
@@ -5194,23 +5213,30 @@ TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolDoesNotAdvanceSamplingQueue)
 TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingTimeoutYieldsNextRound) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto sampling_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"a", "b"};
     rotation.prioritize_location_waiter = true;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(200);
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
 
     // The protected waiter cannot complete this round. It must not retain
     // priority forever while B repeatedly completes sampling without a read.
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_GE(cache_reclaimer_->in_flight_sampling_tasks_.load(), 1);
+    release_sampling.set_value();
     ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
     EXPECT_TRUE(group_lru_location_reads.empty());
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_TRUE(rotation.prioritize_location_waiter);
 
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(0);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
+    cache_reclaimer_->future_timeout_ms_ = sampling_timeout_ms;
+    group_lru_test_backends.at("a").sampling_hook = {};
+    DelayGroupLruSamplingUntilPeerCollected("b");
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
     EXPECT_EQ("b", group_lru_location_reads.front());
@@ -5236,12 +5262,11 @@ TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingFailureReleasesRead
 TEST_F(CacheReclaimerTest, TestGroupLruRemovedWaiterPreservesNextLocationPriority) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
-    cache_reclaimer_->future_timeout_ms_ = 100;
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"removed", "b", "a"};
     rotation.prioritize_location_waiter = true;
-    group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
+    group_lru_test_backends.at("a").location_error = ErrorCode::EC_ERROR;
+    DelayGroupLruSamplingUntilPeerCollected("b");
 
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
