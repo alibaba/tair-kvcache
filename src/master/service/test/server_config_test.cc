@@ -258,7 +258,7 @@ TEST_F(ServerConfigTest, GrpcMaxReceiveMessageBytes) {
     const std::string key = "kvcm.service.grpc_max_receive_message_bytes";
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(16 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
+    EXPECT_EQ(64 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
     for (const char *value : {"1", "2147483647"}) {
         SCOPED_TRACE(value);
         ASSERT_TRUE(config.Parse("", {{key, value}}));
@@ -274,7 +274,7 @@ TEST_F(ServerConfigTest, GrpcMaxReceiveMessageBytes) {
         EXPECT_EQ(32 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
     }
     ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_EQ(16 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
+    EXPECT_EQ(64 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
 }
 
 TEST_F(ServerConfigTest, GrpcMemoryQuotaValidation) {

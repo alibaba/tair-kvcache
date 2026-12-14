@@ -122,7 +122,7 @@ private:
     bool ResolveMetricsEnvTags();
 
 private:
-    static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 16 * 1024 * 1024;
+    static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
 
     std::string registry_storage_uri_;
     std::string worker_type_ = "kvcm";
