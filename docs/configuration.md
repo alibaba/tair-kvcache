@@ -222,7 +222,7 @@ kvcm.metrics.reporter_config
 
 # 统一监控指标名称前缀（独立于具体监控后端，对应环境变量 kvcm_metrics_prefix）；默认空。
 # 未显式配置各后端专用前缀（如 kvcm.metrics.prometheus_prefix 或扩展后端自有前缀）时生效；
-# 专用配置优先级高于该统一前缀。
+# 专用配置优先级高于该统一前缀。logging reporter 配置非空前缀后会按 <prefix>.<name> 输出。
 kvcm.metrics.prefix=
 
 # 公共环境变量 tag 映射，格式为 tag名=环境变量名，多个映射用逗号分隔；默认空
