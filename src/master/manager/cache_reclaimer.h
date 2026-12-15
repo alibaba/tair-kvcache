@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -560,11 +561,39 @@ private:
         ReclaimCandidateVector candidates;
     };
 
+    struct GroupLruInstanceState {
+        std::size_t remaining{0};
+        std::size_t outstanding{0};
+        bool started{false};
+        bool failed{false};
+        bool collected{false};
+        std::shared_ptr<std::atomic<bool>> cancelled{std::make_shared<std::atomic<bool>>(false)};
+        std::map<std::int64_t, std::int64_t> times;
+
+        std::size_t sampled{0};
+        std::size_t checked{0};
+        std::size_t eligible{0};
+        // Unread positions for this Instance in the current global window.
+        std::vector<std::size_t> positions;
+    };
+
+    // Retain the current window so a quota deferral can resume the same cold scan.
+    struct GroupLruCandidatePool {
+        std::vector<GroupLruInstanceState> states;
+        std::vector<GroupLruCandidate> samples;
+        std::vector<GroupLruCandidate> selected;
+        std::chrono::steady_clock::time_point deadline;
+        std::size_t next{0};
+        std::size_t window_end{0};
+        std::vector<uint8_t> eligible;
+    };
+
     struct GroupLruRotationState {
         std::deque<std::string> instance_ids;
-        // After partial collection, the first waiter gets the next Location
-        // attempt even if another Instance finishes sampling earlier.
+        // Prefer the first waiter when it is in the required cold prefix.
         bool prioritize_location_waiter{false};
+        // Only consumed by the next sampling round, never by a saturated pool.
+        std::optional<std::string> timed_out_instance;
     };
 
     std::map<std::string, GroupLruRotationState> group_lru_rotation_by_group_;
@@ -725,15 +754,13 @@ private:
     bool CollectGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                    const WaterLevelExceed &scope,
                                    GroupLruPlan &plan,
-                                   std::vector<GroupLruCandidate> &out_candidates,
+                                   GroupLruCandidatePool &pool,
                                    std::size_t &out_successful_sampling_size) noexcept;
     bool FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
-                                  std::size_t instance_index,
-                                  const std::map<std::int64_t, std::int64_t> &times,
-                                  std::chrono::steady_clock::time_point deadline,
-                                  std::vector<GroupLruCandidate> &out_candidates) noexcept;
+                                  GroupLruCandidatePool &pool,
+                                  std::size_t refill = 0) noexcept;
 
     struct SamplingNotifier;
 
