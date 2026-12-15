@@ -27,6 +27,7 @@ cc_binary(
     copts = ["-fno-access-control"],
     linkopts = ["-rdynamic"],
     deps = [
+        "//src/master/common:env_util",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:utils",
@@ -215,6 +216,7 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
+        "//src/master/common:env_util",
         "//src/master/common:unittest",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
@@ -268,6 +270,7 @@ cc_test(
         "redis",
     ],
     deps = [
+        "//src/master/common:env_util",
         "//src/master/common:redis_client",
         "//src/master/common:unittest",
         "//src/master/common/test:redis_test_environment",

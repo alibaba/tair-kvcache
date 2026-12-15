@@ -13,24 +13,21 @@
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
-#include "src/master/common/scoped_jemalloc_arena_rotation.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/meta_storage_backend_factory.h"
+#include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
 
 namespace {
-constexpr int64_t kRecoverScanBatchSize = 1000;
 constexpr int64_t kRecoverMaxLocationsPerKey = 2048;
 constexpr int64_t kRecoverMaxKeyShardPercent = 33;
 constexpr size_t kRecoverMinShardPercentEntryBytes = 16 * 1024;
-constexpr int kRecoverMaxConsecutiveFailures = 3;
-constexpr int64_t kRecoverProgressLogIntervalUs = 30LL * 1000 * 1000;
 constexpr std::string_view kCacheScanCursorPrefix = "c:";
 constexpr std::string_view kPersistentScanCursorPrefix = "p:";
 
@@ -135,8 +132,9 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         assert((config->GetStorageType() == META_CACHED_BACKEND_TYPE_STR));
         std::string persistent_type;
         std::string cache_type;
+        StandardUri uri;
         if (!storage_uri.empty()) {
-            StandardUri uri = StandardUri::FromUri(storage_uri);
+            uri = StandardUri::FromUri(storage_uri);
             if (!uri.Valid()) {
                 KVCM_LOG_ERROR("invalid storage uri[%s]", storage_uri.c_str());
                 return EC_BADARGS;
@@ -184,6 +182,9 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         instance_id_ = instance_id;
         persistent_backend_ = std::move(persistent_backend);
         cache_backend_ = std::move(cache_backend);
+        if (persistent_type == META_REDIS_BACKEND_TYPE_STR || persistent_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
+            recover_pool_cap_ = GetRedisClientMaxPoolSize(uri);
+        }
         memory_primary_ = config->GetMemoryPrimary();
         force_deleting_async_enqueue_ = config->GetForceDeletingAsyncEnqueue();
         KVCM_LOG_INFO("meta storage backend manager init ok, instance[%s] cache[%s] persistent[%s]",
@@ -216,13 +217,11 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
         // Open implementations may have allocated resources before reporting
         // failure. Roll them back even though the manager never publishes an
         // opened state.
-        is_closed_.store(true, std::memory_order_release);
         const ErrorCode close_ec = persistent_backend_->Close();
         KVCM_LOG_ERROR(
             "open persistent failed, instance[%s] ec[%d] rollback_close_ec[%d]", instance_id_.c_str(), ec, close_ec);
         return ec;
     }
-    is_closed_.store(false, std::memory_order_release);
 
     if (!cache_backend_) {
         recover_state_.store(RecoverState::kRunning, std::memory_order_release);
@@ -238,7 +237,6 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
         // leave the persistent side live when the cache side cannot serve.
         // Also close the cache defensively in case its Open partially
         // initialized resources before returning an error.
-        is_closed_.store(true, std::memory_order_release);
         ErrorCode cache_close_ec = cache_backend_->Close();
         ErrorCode persistent_close_ec = persistent_backend_->Close();
         if (cache_close_ec != EC_OK || persistent_close_ec != EC_OK) {
@@ -252,27 +250,17 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
     }
     recover_state_.store(RecoverState::kRecover, std::memory_order_release);
     try {
-        recover_thread_ = std::thread(&MetaStorageBackendManager::AsyncRecoverTask, this);
+        recoverer_ = CreateRecoverer();
     } catch (const std::exception &e) {
-        // Open is noexcept, so thread construction must not escape. Roll both
-        // backends back to a closed state instead of publishing a manager that
-        // can never finish recovery.
-        is_closed_.store(true, std::memory_order_release);
-        ErrorCode cache_close_ec = cache_backend_->Close();
-        ErrorCode persistent_close_ec = persistent_backend_->Close();
-        KVCM_LOG_ERROR("start async recover failed, instance[%s] error[%s] "
-                       "cache_close_ec[%d] persistent_close_ec[%d]",
-                       instance_id_.c_str(),
-                       e.what(),
-                       cache_close_ec,
-                       persistent_close_ec);
-        return EC_ERROR;
+        KVCM_LOG_ERROR("create async recoverer failed, instance[%s] error[%s]", instance_id_.c_str(), e.what());
     } catch (...) {
-        is_closed_.store(true, std::memory_order_release);
-        ErrorCode cache_close_ec = cache_backend_->Close();
-        ErrorCode persistent_close_ec = persistent_backend_->Close();
-        KVCM_LOG_ERROR("start async recover failed with unknown exception, instance[%s] "
-                       "cache_close_ec[%d] persistent_close_ec[%d]",
+        KVCM_LOG_ERROR("create async recoverer failed, instance[%s]", instance_id_.c_str());
+    }
+    if (!recoverer_ || !recoverer_->Start()) {
+        recoverer_.reset();
+        const ErrorCode cache_close_ec = cache_backend_->Close();
+        const ErrorCode persistent_close_ec = persistent_backend_->Close();
+        KVCM_LOG_ERROR("start async recover failed, instance[%s] cache_close_ec[%d] persistent_close_ec[%d]",
                        instance_id_.c_str(),
                        cache_close_ec,
                        persistent_close_ec);
@@ -285,9 +273,9 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
 
 ErrorCode MetaStorageBackendManager::Close() noexcept {
     std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
-    is_closed_.store(true, std::memory_order_release);
-    if (recover_thread_.joinable()) {
-        recover_thread_.join();
+    if (recoverer_) {
+        recoverer_->Stop();
+        recoverer_.reset();
     }
     if (!opened_) {
         return EC_OK;
@@ -314,203 +302,36 @@ ErrorCode MetaStorageBackendManager::Close() noexcept {
     return EC_OK;
 }
 
-void MetaStorageBackendManager::AsyncRecoverTask() noexcept {
-    KVCM_LOG_INFO("meta storage backend manager async recover started, instance[%s]", instance_id_.c_str());
-    // TODO(recovery-executor): Arena rotation is a transitional workaround for
-    // single-threaded recovery. Introduce a bounded business worker pool shared
-    // by HTTP/gRPC request handling and recovery, separate from transport IO.
-    // Dispatch cache-object construction/deserialization AND insertion to those
-    // workers, rather than only enqueueing already-created objects. This aligns
-    // recovery and request allocations without arena switching and allows
-    // parallel recovery batches. Preserve retry/write/tombstone protections,
-    // bound in-flight work, and drain tasks before publishing recovery complete
-    // or closing the backend; retire rotation once this path is validated.
-    ScopedJemallocArenaRotation arena_rotation(EnvUtil::GetEnv("KVCM_RECOVER_ARENA_ROTATION_ENABLED", true));
+std::unique_ptr<MetaAsyncRecoverer> MetaStorageBackendManager::CreateRecoverer() {
     const int64_t max_locations_per_key =
         EnvUtil::GetEnv<int64_t>("KVCM_RECOVER_MAX_LOCATIONS_PER_KEY", kRecoverMaxLocationsPerKey);
     const int64_t max_key_shard_percent = std::min<int64_t>(
         100, EnvUtil::GetEnv<int64_t>("KVCM_RECOVER_MAX_KEY_SHARD_PERCENT", kRecoverMaxKeyShardPercent));
-    const int64_t recover_start_us = TimestampUtil::GetSteadyTimeUs();
-    int64_t last_progress_log_us = recover_start_us;
-    std::string cursor = SCAN_BASE_CURSOR;
-    int64_t total_scanned_keys = 0;
-    int64_t total_backfilled_keys = 0;
-    int64_t total_skipped_dirty_keys = 0;
-    int64_t batch_skipped_dirty_keys = 0;
-    int consecutive_failures = 0;
-    std::string next_cursor;
-    KeyTypeVec scanned_keys;
-    FieldMapVec field_maps;
-    bool has_pending_batch = false;
-    bool recovery_complete = false;
-    auto maybe_log_progress = [&]() {
-        const int64_t now_us = TimestampUtil::GetSteadyTimeUs();
-        if (now_us - last_progress_log_us < kRecoverProgressLogIntervalUs) {
-            return;
-        }
-        KVCM_LOG_INFO("async recover progress, instance[%s] scanned_keys[%ld] backfilled_keys[%ld] "
-                      "skipped_dirty_keys[%ld] cursor[%s] elapsed_ms[%ld]",
-                      instance_id_.c_str(),
-                      total_scanned_keys,
-                      total_backfilled_keys,
-                      total_skipped_dirty_keys,
-                      cursor.c_str(),
-                      (now_us - recover_start_us) / 1000);
-        last_progress_log_us = now_us;
+    auto backfill = [this, max_locations_per_key, max_key_shard_percent](const KeyTypeVec &keys,
+                                                                         const CacheLocationMapVector &locations,
+                                                                         const PropertyMapVector &properties,
+                                                                         const std::vector<ErrorCode> &results,
+                                                                         int64_t &skipped_dirty_keys,
+                                                                         bool &success) {
+        return BackfillKeysToCache(keys,
+                                   locations,
+                                   properties,
+                                   results,
+                                   max_locations_per_key,
+                                   max_key_shard_percent,
+                                   skipped_dirty_keys,
+                                   success);
     };
-    while (!recovery_complete) {
-        if (is_closed_.load(std::memory_order_acquire)) {
-            KVCM_LOG_INFO("async recover aborted due to close, instance[%s] backfilled_keys[%ld] "
-                          "skipped_dirty_keys[%ld] elapsed_ms[%ld]",
-                          instance_id_.c_str(),
-                          total_backfilled_keys,
-                          total_skipped_dirty_keys + batch_skipped_dirty_keys,
-                          (TimestampUtil::GetSteadyTimeUs() - recover_start_us) / 1000);
-            return;
-        }
+    return std::make_unique<MetaAsyncRecoverer>(
+        instance_id_, *persistent_backend_, recover_pool_cap_, backfill, [this] { OnRecoverComplete(); });
+}
 
-        if (!has_pending_batch) {
-            scanned_keys.clear();
-            field_maps.clear();
-            ErrorCode scan_ec =
-                persistent_backend_->ListKeys(nullptr, cursor, kRecoverScanBatchSize, next_cursor, scanned_keys);
-            if (scan_ec != EC_OK) {
-                ++consecutive_failures;
-                KVCM_LOG_ERROR("async recover scan failed, instance[%s] cursor[%s] ec[%d] attempt[%d/%d]",
-                               instance_id_.c_str(),
-                               cursor.c_str(),
-                               scan_ec,
-                               consecutive_failures,
-                               kRecoverMaxConsecutiveFailures);
-                if (consecutive_failures >= kRecoverMaxConsecutiveFailures) {
-                    KVCM_LOG_ERROR("async recover giving up after %d consecutive scan failures, "
-                                   "leaving backend in Recover, instance[%s]",
-                                   kRecoverMaxConsecutiveFailures,
-                                   instance_id_.c_str());
-                    break;
-                }
-                continue;
-            }
-
-            total_scanned_keys += static_cast<int64_t>(scanned_keys.size());
-            if (scanned_keys.empty()) {
-                consecutive_failures = 0;
-                cursor = next_cursor;
-                recovery_complete = (cursor == SCAN_BASE_CURSOR);
-                maybe_log_progress();
-                continue;
-            }
-            // Redis SCAN is not a stable snapshot.  Once a cursor yields a
-            // batch, retain those exact keys across Get/backfill retries;
-            // rescanning the cursor could return a different set and let the
-            // failed keys disappear before recovery is published complete.
-            // Bind before Get allocates/deserializes the cache objects. Retries
-            // keep this batch's arena; scope exit restores the original binding.
-            arena_rotation.Rotate();
-            has_pending_batch = true;
-        }
-        CacheLocationMapVector locations;
-        PropertyMapVector properties;
-        std::vector<ErrorCode> get_error_codes = persistent_backend_->Get(nullptr, scanned_keys, locations, properties);
-        if (get_error_codes.size() != scanned_keys.size() || locations.size() != scanned_keys.size() ||
-            properties.size() != scanned_keys.size()) {
-            KVCM_LOG_ERROR("async recover Get results[%lu] locations[%lu] properties[%lu] mismatch keys[%lu], "
-                           "skip batch",
-                           get_error_codes.size(),
-                           locations.size(),
-                           properties.size(),
-                           scanned_keys.size());
-            ++consecutive_failures;
-            if (consecutive_failures >= kRecoverMaxConsecutiveFailures) {
-                KVCM_LOG_ERROR("async recover giving up after %d malformed Get responses, "
-                               "leaving backend in Recover, instance[%s]",
-                               kRecoverMaxConsecutiveFailures,
-                               instance_id_.c_str());
-                break;
-            }
-            continue;
-        }
-        bool get_complete = true;
-        for (size_t i = 0; i < scanned_keys.size(); ++i) {
-            if (get_error_codes[i] != EC_OK && get_error_codes[i] != EC_NOENT) {
-                KVCM_LOG_WARN("async recover key[%ld] get failed ec[%d]", scanned_keys[i], get_error_codes[i]);
-                get_complete = false;
-            }
-        }
-        if (!get_complete) {
-            ++consecutive_failures;
-            if (consecutive_failures >= kRecoverMaxConsecutiveFailures) {
-                KVCM_LOG_ERROR("async recover giving up after %d incomplete Get responses, "
-                               "leaving backend in Recover, instance[%s]",
-                               kRecoverMaxConsecutiveFailures,
-                               instance_id_.c_str());
-                break;
-            }
-            continue;
-        }
-
-        bool backfill_success = false;
-        const int64_t backfilled_keys = BackfillKeysToCache(scanned_keys,
-                                                            locations,
-                                                            properties,
-                                                            get_error_codes,
-                                                            max_locations_per_key,
-                                                            max_key_shard_percent,
-                                                            batch_skipped_dirty_keys,
-                                                            backfill_success);
-        total_backfilled_keys += backfilled_keys;
-        if (!backfill_success) {
-            ++consecutive_failures;
-            KVCM_LOG_ERROR("async recover backfill failed, instance[%s] cursor[%s] attempt[%d/%d]",
-                           instance_id_.c_str(),
-                           cursor.c_str(),
-                           consecutive_failures,
-                           kRecoverMaxConsecutiveFailures);
-            if (consecutive_failures >= kRecoverMaxConsecutiveFailures) {
-                KVCM_LOG_ERROR("async recover giving up after %d consecutive backfill failures, "
-                               "leaving backend in Recover, instance[%s]",
-                               kRecoverMaxConsecutiveFailures,
-                               instance_id_.c_str());
-                break;
-            }
-            continue;
-        }
-
-        consecutive_failures = 0;
-        total_skipped_dirty_keys += batch_skipped_dirty_keys;
-        batch_skipped_dirty_keys = 0;
-        cursor = next_cursor;
-        recovery_complete = (cursor == SCAN_BASE_CURSOR);
-        has_pending_batch = false;
-        maybe_log_progress();
-    }
-
-    const int64_t elapsed_ms = (TimestampUtil::GetSteadyTimeUs() - recover_start_us) / 1000;
-    if (!recovery_complete) {
-        // Recover mode is deliberately retained. Reads can still fall back to
-        // persistent storage, and delete tombstones must remain live so a
-        // partial cache cannot resurrect keys through a late backfill.
-        KVCM_LOG_ERROR("async recover incomplete, instance[%s] total_backfilled_keys[%ld] skipped_dirty_keys[%ld] "
-                       "elapsed_ms[%ld], "
-                       "backend remains in Recover",
-                       instance_id_.c_str(),
-                       total_backfilled_keys,
-                       total_skipped_dirty_keys + batch_skipped_dirty_keys,
-                       elapsed_ms);
-        return;
-    }
-
-    KVCM_LOG_INFO(
-        "async recover completed instance[%s] total_backfilled_keys[%ld] skipped_dirty_keys[%ld] elapsed_ms[%ld]",
-        instance_id_.c_str(),
-        total_backfilled_keys,
-        total_skipped_dirty_keys,
-        elapsed_ms);
+void MetaStorageBackendManager::OnRecoverComplete() noexcept {
+    // Close holds lifecycle_mutex_ while waiting for the coordinator.
+    std::unordered_set<KeyType> deleted;
+    std::unique_lock<std::shared_mutex> lock(deleted_keys_mutex_);
+    deleted_keys_.swap(deleted);
     recover_state_.store(RecoverState::kRunning, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(deleted_keys_mutex_);
-        deleted_keys_.clear();
-    }
 }
 
 void MetaStorageBackendManager::FilterRecoverFallbackKeys(KeyTypeVec &keys,
@@ -519,7 +340,7 @@ void MetaStorageBackendManager::FilterRecoverFallbackKeys(KeyTypeVec &keys,
         return;
     }
     assert(keys.size() == indices.size());
-    std::lock_guard<std::mutex> lock(deleted_keys_mutex_);
+    std::shared_lock<std::shared_mutex> lock(deleted_keys_mutex_);
     size_t count = 0;
     // Read the phase under the same lock as tombstone cleanup. A caller that
     // saw Recover before cleanup must not fall back after the set is cleared.
@@ -541,7 +362,7 @@ void MetaStorageBackendManager::RecordRecoverDeletedKeys(const KeyVector &keys,
         return;
     }
     assert(keys.size() == results.size());
-    std::lock_guard<std::mutex> lock(deleted_keys_mutex_);
+    std::unique_lock<std::shared_mutex> lock(deleted_keys_mutex_);
     if (GetRecoverState() != RecoverState::kRecover) {
         return;
     }
@@ -654,13 +475,10 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
                                                        const std::vector<ErrorCode> &get_error_codes,
                                                        int64_t max_locations_per_key,
                                                        int64_t max_key_shard_percent,
-                                                       int64_t &skipped_dirty_keys,
+                                                       int64_t &out_skipped_dirty_keys,
                                                        bool &out_success) noexcept {
     out_success = false;
-    skipped_dirty_keys = 0;
-    std::lock_guard<std::mutex> lock(deleted_keys_mutex_);
-
-    // Merge get errors and deleted-key tombstones into a single error vector.
+    out_skipped_dirty_keys = 0;
     if (get_error_codes.size() != keys.size() || locations.size() != keys.size() || properties.size() != keys.size()) {
         KVCM_LOG_ERROR("backfill results[%lu] locations[%lu] properties[%lu] mismatch keys[%lu], skip batch",
                        get_error_codes.size(),
@@ -669,23 +487,66 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
                        keys.size());
         return 0;
     }
-    int64_t valid_count = 0;
-    const size_t max_entry_size = max_key_shard_percent > 0 ? cache_backend_->GetMaxEntrySize() : 0;
-    std::vector<ErrorCode> merged_error_codes = get_error_codes;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (merged_error_codes[i] != EC_OK && merged_error_codes[i] != EC_NOENT) {
-            KVCM_LOG_ERROR("backfill source read failed key[%ld] ec[%d], skip batch", keys[i], merged_error_codes[i]);
+        if (get_error_codes[i] != EC_OK && get_error_codes[i] != EC_NOENT) {
+            KVCM_LOG_ERROR("backfill source read failed key[%ld] ec[%d], skip batch", keys[i], get_error_codes[i]);
             return 0;
         }
-        if (merged_error_codes[i] == EC_OK && deleted_keys_.count(keys[i]) > 0) {
-            merged_error_codes[i] = EC_NOENT;
+    }
+
+    std::vector<ErrorCode> merged_error_codes = get_error_codes;
+    const size_t max_entry_size = max_key_shard_percent > 0 ? cache_backend_->GetMaxEntrySize() : 0;
+    std::vector<size_t> entry_bytes;
+    if (max_entry_size > 0) {
+        // Skip known tombstones before estimating. Deletes can still arrive during estimation.
+        {
+            std::shared_lock<std::shared_mutex> lock(deleted_keys_mutex_);
+            if (!deleted_keys_.empty()) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (deleted_keys_.count(keys[i]) > 0) {
+                        merged_error_codes[i] = EC_NOENT;
+                    }
+                }
+            }
         }
-        if (merged_error_codes[i] != EC_OK) {
-            continue;
+        entry_bytes.resize(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (merged_error_codes[i] == EC_OK &&
+                !ExceedsRecoverLocationLimit(locations[i].size(), max_locations_per_key) &&
+                !cache_backend_->EstimateEntrySize(locations[i], properties[i], entry_bytes[i])) {
+                entry_bytes[i] = 0;
+            }
         }
+    }
+
+    std::vector<ErrorCode> put_results;
+    std::vector<size_t> dirty_indices;
+    bool has_valid_key = false;
+    {
+        // Recheck tombstones before either counting a dirty key or inserting a live one.
+        std::shared_lock<std::shared_mutex> lock(deleted_keys_mutex_);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (merged_error_codes[i] != EC_OK) {
+                continue;
+            }
+            if (deleted_keys_.count(keys[i]) > 0) {
+                merged_error_codes[i] = EC_NOENT;
+            } else if (ExceedsRecoverLocationLimit(locations[i].size(), max_locations_per_key) ||
+                       (max_entry_size > 0 &&
+                        ExceedsRecoverShardLimit(entry_bytes[i], max_entry_size, max_key_shard_percent))) {
+                merged_error_codes[i] = EC_NOENT;
+                dirty_indices.push_back(i);
+            } else {
+                has_valid_key = true;
+            }
+        }
+        if (has_valid_key) {
+            put_results = cache_backend_->PutIfAbsent(nullptr, keys, locations, properties, merged_error_codes);
+        }
+    }
+    out_skipped_dirty_keys = dirty_indices.size();
+    for (size_t i : dirty_indices) {
         if (ExceedsRecoverLocationLimit(locations[i].size(), max_locations_per_key)) {
-            merged_error_codes[i] = EC_NOENT;
-            ++skipped_dirty_keys;
             KVCM_LOG_ERROR("recover skipping dirty key, instance_id[%s] key[%ld] location_count[%zu] "
                            "max_locations_per_key[%ld] reason[location_count]",
                            instance_id_.c_str(),
@@ -694,32 +555,21 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
                            max_locations_per_key);
             continue;
         }
-        size_t entry_bytes = 0;
-        if (max_entry_size > 0 && cache_backend_->EstimateEntrySize(locations[i], properties[i], entry_bytes) &&
-            ExceedsRecoverShardLimit(entry_bytes, max_entry_size, max_key_shard_percent)) {
-            merged_error_codes[i] = EC_NOENT;
-            ++skipped_dirty_keys;
-            KVCM_LOG_ERROR(
-                "recover skipping dirty key, instance_id[%s] key[%ld] location_count[%zu] estimated_bytes[%zu] "
-                "max_entry_size[%zu] max_locations_per_key[%ld] max_key_shard_percent[%ld] reason[shard_percent]",
-                instance_id_.c_str(),
-                keys[i],
-                locations[i].size(),
-                entry_bytes,
-                max_entry_size,
-                max_locations_per_key,
-                max_key_shard_percent);
-            continue;
-        }
-        ++valid_count;
+        KVCM_LOG_ERROR(
+            "recover skipping dirty key, instance_id[%s] key[%ld] location_count[%zu] estimated_bytes[%zu] "
+            "max_entry_size[%zu] max_locations_per_key[%ld] max_key_shard_percent[%ld] reason[shard_percent]",
+            instance_id_.c_str(),
+            keys[i],
+            locations[i].size(),
+            entry_bytes[i],
+            max_entry_size,
+            max_locations_per_key,
+            max_key_shard_percent);
     }
-    if (valid_count == 0) {
+    if (!has_valid_key) {
         out_success = true;
         return 0;
     }
-
-    std::vector<ErrorCode> put_results =
-        cache_backend_->PutIfAbsent(nullptr, keys, locations, properties, merged_error_codes);
     if (put_results.size() != keys.size()) {
         KVCM_LOG_ERROR(
             "backfill PutIfAbsent results[%lu] mismatch keys[%lu], skip accounting", put_results.size(), keys.size());
