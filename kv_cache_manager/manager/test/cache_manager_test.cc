@@ -1897,8 +1897,18 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
 TEST_F(CacheManagerTest, KeyMetaFollowsStoredBlocksThroughFilteredWritesAndQueries) {
     const std::string instance = "key_meta";
     auto *ctx = request_context_.get();
-    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
-                         ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(ctx,
+                                     "default",
+                                     instance,
+                                     64,
+                                     createLocationSpecInfos(),
+                                     createModelDeployment(),
+                                     {},
+                                     CacheManager::QueryType::QT_UNSPECIFIED,
+                                     std::nullopt)
+                  .first);
     const KeyVector keys{1, 2, 3};
     EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P"}).first);
     EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(
@@ -1936,8 +1946,18 @@ TEST_F(CacheManagerTest, KeyMetaFollowsStoredBlocksThroughFilteredWritesAndQueri
 TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSkip) {
     const std::string instance = "refresh_replica_threshold";
     auto *ctx = request_context_.get();
-    ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
-                         ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(ctx,
+                                     "default",
+                                     instance,
+                                     64,
+                                     createLocationSpecInfos(),
+                                     createModelDeployment(),
+                                     {},
+                                     CacheManager::QueryType::QT_UNSPECIFIED,
+                                     std::nullopt)
+                  .first);
     auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
     ASSERT_NE(nullptr, searcher);
     auto [seed_ec, seed] = cache_manager_->StartWriteCache(ctx, instance, {42}, {}, {}, 1000, 1, std::nullopt, {"D"});
@@ -1979,8 +1999,18 @@ TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSki
 TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnapshots) {
     auto *ctx = request_context_.get();
     for (const auto &instance : {"consume_meta", "other_meta"}) {
-        ASSERT_EQ(EC_OK, cache_manager_->RegisterInstance(
-                             ctx, "default", instance, 64, createLocationSpecInfos(), createModelDeployment(), {}).first);
+        ASSERT_EQ(EC_OK,
+                  cache_manager_
+                      ->RegisterInstance(ctx,
+                                         "default",
+                                         instance,
+                                         64,
+                                         createLocationSpecInfos(),
+                                         createModelDeployment(),
+                                         {},
+                                         CacheManager::QueryType::QT_UNSPECIFIED,
+                                         std::nullopt)
+                      .first);
         auto [ec, write] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
         ASSERT_EQ(EC_OK, ec);
         ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, write.write_session_id(), BlockMaskOffset{1}));
