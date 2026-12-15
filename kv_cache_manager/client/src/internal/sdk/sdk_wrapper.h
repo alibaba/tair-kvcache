@@ -39,10 +39,12 @@ public:
     bool WaitsForCompletion() const { return wait_for_completion_; }
     bool CompletionUnconfirmed() const { return completion_unconfirmed_.load(std::memory_order_acquire); }
 
+    int64_t GetDeadline(int64_t parent_deadline_ms) const;
     ClientErrorCode Get(const std::vector<DataStorageUri> &remote_uris,
                         const BlockBuffers &local_buffers,
                         int64_t parent_deadline_ms = 0,
-                        const TransferTraceInfo *trace_info = nullptr);
+                        const TransferTraceInfo *trace_info = nullptr,
+                        int64_t host_entry_deadline_ms = 0);
     bool QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms);
     void DiscardReadRecovery(const std::string &read_execution_id);
     ClientErrorCode Put(const std::vector<DataStorageUri> &remote_uris,
@@ -74,6 +76,9 @@ private:
                                const BlockBuffers &local_buffers,
                                std::vector<SdkGroup> &groups);
 
+    ClientErrorCode RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t deadline_ms,
+                                          const std::shared_ptr<const std::atomic<bool>> &cancelled,
+                                          ReadRecovery *recovery) const;
     std::string getOpTypeString(OpType op_type) const;
     ClientErrorCode RunWithTimeoutParallel(OpType op_type,
                                            std::vector<std::function<ClientErrorCode()>> &&tasks,
