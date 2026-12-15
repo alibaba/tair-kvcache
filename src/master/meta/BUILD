@@ -78,6 +78,22 @@ cc_library(
 )
 
 cc_library(
+    name = "meta_async_recoverer",
+    srcs = ["meta_async_recoverer.cc"],
+    hdrs = ["meta_async_recoverer.h"],
+    deps = [
+        ":common",
+        ":meta_storage_backend",
+        ":types",
+        "//src/master/common",
+        "//src/master/common:env_util",
+        "//src/master/common:logger",
+        "//src/master/common:scoped_jemalloc_arena_rotation",
+        "//src/master/common:timestamp_util",
+    ],
+)
+
+cc_library(
     name = "meta_storage_backend_manager",
     srcs = [
         "meta_storage_backend_factory.cc",
@@ -90,6 +106,7 @@ cc_library(
     deps = [
         ":cache_location",
         ":common",
+        ":meta_async_recoverer",
         ":meta_async_redis_backend",
         ":meta_dummy_backend",
         ":meta_local_backend",
@@ -97,9 +114,9 @@ cc_library(
         ":meta_rocks_backend",
         ":meta_storage_backend",
         ":types",
+        ":utils",
         "//src/master/common",
         "//src/master/common:env_util",
-        "//src/master/common:scoped_jemalloc_arena_rotation",
         "//src/master/common:standard_uri",
         "//src/master/common:timestamp_util",
         "//src/master/config",
@@ -133,6 +150,7 @@ cc_library(
         ":types",
         "//src/master/common",
         "//src/master/common/hash",
+        "//src/master/common:standard_uri",
         "//src/master/data_storage:snapshot_uri_utils",
     ],
 )

@@ -488,7 +488,7 @@ TEST_F(MetaStorageBackendManagerRealRedisTest, TestRecoverWriteDualWriteAndDelet
     // Delete in Recover -> tombstone recorded.
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.Delete(nullptr, keys));
     {
-        std::lock_guard<std::mutex> lock(mgr.deleted_keys_mutex_);
+        std::shared_lock<std::shared_mutex> lock(mgr.deleted_keys_mutex_);
         ASSERT_EQ(1u, mgr.deleted_keys_.count(40042));
     }
 
