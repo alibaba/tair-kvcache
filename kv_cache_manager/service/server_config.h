@@ -28,6 +28,7 @@ public:
     int64_t GetLeaderElectorLoopIntervalMs() const { return leader_elector_loop_interval_ms_; }
     int32_t GetServiceIoThreadNum() const { return service_io_thread_num_; }
     int32_t GetServiceGrpcMaxThreads() const { return service_grpc_max_threads_; }
+    int32_t GetServiceGrpcMaxReceiveMessageBytes() const { return service_grpc_max_receive_message_bytes_; }
     uint64_t GetServiceGrpcMemoryQuotaBytes() const { return service_grpc_memory_quota_bytes_; }
     int32_t GetServiceRpcPort() const { return service_rpc_port_; }
     int32_t GetServiceHttpPort() const { return service_http_port_; }
@@ -103,6 +104,8 @@ private:
     bool ResolveMetricsEnvTags();
 
 private:
+    static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
+
     std::string registry_storage_uri_;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
@@ -110,6 +113,7 @@ private:
     int64_t leader_elector_loop_interval_ms_ = 0;
     int32_t service_io_thread_num_ = 0;
     int32_t service_grpc_max_threads_ = 0;
+    int32_t service_grpc_max_receive_message_bytes_ = kDefaultGrpcMaxReceiveMessageBytes;
     uint64_t service_grpc_memory_quota_bytes_ = 0;
     int32_t service_rpc_port_ = 0;
     int32_t service_http_port_ = 0;

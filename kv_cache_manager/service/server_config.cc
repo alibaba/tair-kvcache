@@ -96,6 +96,12 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_grpc_max_threads_ = static_cast<int32_t>(parsed);
          return true;
      }},
+    {"kvcm.service.grpc_max_receive_message_bytes",
+     [](const std::string &value, ServerConfig *config) {
+         std::size_t parsed_length = 0;
+         config->service_grpc_max_receive_message_bytes_ = std::stoi(value, &parsed_length);
+         return parsed_length == value.size() && config->service_grpc_max_receive_message_bytes_ > 0;
+     }},
     {"kvcm.service.grpc_memory_quota_bytes",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
@@ -417,6 +423,7 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 
 void ServerConfig::UpdateDefaultConfig() {
     service_grpc_max_threads_ = 0;
+    service_grpc_max_receive_message_bytes_ = kDefaultGrpcMaxReceiveMessageBytes;
     service_grpc_memory_quota_bytes_ = 0;
     metrics_reporter_type_ = "local";
     metrics_env_tag_mappings_.clear();
