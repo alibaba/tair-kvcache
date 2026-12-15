@@ -1010,23 +1010,33 @@ public:
         return {ec, std::move(response)};
     }
 
-    static void AppendEventReportUris(const CacheLocationView &location, std::vector<std::string> &uris) {
-        for (size_t i = 0; i < location.SpecCount(); ++i) {
-            std::string uri = location.SpecUriString(i);
-            if (uri.rfind("event_report://", 0) == 0) {
-                uris.push_back(std::move(uri));
+    BatchLocationsView QueryEventReportLocations(const std::vector<int64_t> &keys,
+                                                 const std::vector<std::string> &spec_names = {}) {
+        RequestContext context("query_report_event_ordering");
+        const auto qt = CacheManager::QueryType::QT_BATCH_GET;
+        const std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(
+            &context, "test_instance", qt, keys, {}, BlockMask{}, 0, spec_names, selectors);
+        EXPECT_EQ(EC_OK, ec);
+        return std::move(locations);
+    }
+
+    static void AppendEventReportUris(const CacheLocationViewVecWrapper &locations, std::vector<std::string> &uris) {
+        for (const CacheLocationView &location : locations.cache_locations_view()) {
+            for (size_t i = 0; i < location.SpecCount(); ++i) {
+                std::string uri = location.SpecUriString(i);
+                if (uri.rfind("event_report://", 0) == 0) {
+                    uris.push_back(std::move(uri));
+                }
             }
         }
     }
 
     std::vector<std::string> QueryEventReportUris(const std::vector<int64_t> &keys) {
-        RequestContext context("query_report_event_ordering");
-        auto [ec, locations] = cache_manager_->GetCacheLocation(
-            &context, "test_instance", CacheManager::QueryType::QT_BATCH_GET, keys, {}, BlockMask{}, 0, {});
-        EXPECT_EQ(EC_OK, ec);
         std::vector<std::string> uris;
-        for (const CacheLocationView &location : locations.cache_locations_view()) {
-            AppendEventReportUris(location, uris);
+        for (const auto &entry : QueryEventReportLocations(keys)) {
+            AppendEventReportUris(entry, uris);
         }
         return uris;
     }
@@ -7029,11 +7039,11 @@ TEST_F(CacheManagerTest, TestReportEventSnapshotReplacesCompleteSpecSetPerBlock)
 
     const auto instance_info = registry_manager_->GetInstanceInfo(request_context_.get(), "test_instance");
     ASSERT_NE(nullptr, instance_info);
-    const auto [query_ec, snapshot_locations] = cache_manager_->GetCacheLocation(
-        request_context_.get(), "test_instance", CacheManager::QueryType::QT_BATCH_GET, {key}, {}, BlockMask{}, 0, {});
-    ASSERT_EQ(EC_OK, query_ec);
+    const auto snapshot_locations = QueryEventReportLocations({key});
+    ASSERT_EQ(1u, snapshot_locations.size());
+    ASSERT_EQ(1u, snapshot_locations[0].cache_locations_view().size());
     const std::vector<LocationSpecInfo> &spec_infos = instance_info->location_spec_infos();
-    for (const CacheLocationView &location : snapshot_locations.cache_locations_view()) {
+    for (const CacheLocationView &location : snapshot_locations[0].cache_locations_view()) {
         for (size_t i = 0; i < location.SpecCount(); ++i) {
             const std::string &name = location.SpecName(i);
             const std::vector<LocationSpecInfo>::const_iterator it =
@@ -8023,7 +8033,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFuncEventReportUriValidationMat
     EXPECT_FALSE(check(location));
 }
 
-TEST_F(CacheManagerTest, TestGetCacheLocationEnforcesReporterLifecycleAndBatchOrdering) {
+TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendEnforcesReporterLifecycleAndBatchOrdering) {
     const std::string host_a = "192.168.10.41:8080";
     const std::string host_b = "192.168.10.42:8080";
     const int64_t current_key = 94'410;
@@ -8045,19 +8055,15 @@ TEST_F(CacheManagerTest, TestGetCacheLocationEnforcesReporterLifecycleAndBatchOr
     const std::string first_b_token = first_b.committed_snapshot_version();
 
     auto query_visibility = [&](const std::vector<int64_t> &keys) {
-        RequestContext context("query_reporter_lifecycle");
-        auto [ec, locations] = cache_manager_->GetCacheLocation(
-            &context, "test_instance", CacheManager::QueryType::QT_BATCH_GET, keys, {}, BlockMask{}, 0, {});
-        EXPECT_EQ(EC_OK, ec);
         std::vector<std::vector<std::string>> uris_by_key;
-        for (const CacheLocationView &location : locations.cache_locations_view()) {
-            AppendEventReportUris(location, uris_by_key.emplace_back());
+        for (const auto &entry : QueryEventReportLocations(keys)) {
+            AppendEventReportUris(entry, uris_by_key.emplace_back());
         }
         return uris_by_key;
     };
 
     // Positive baseline first: all three committed-token locations are
-    // visible through the real GetCacheLocation entry point.
+    // visible through the real GetCacheLocationsByBackend entry point.
     auto visible = query_visibility({current_key, old_key, down_key, missing_key});
     ASSERT_EQ(4u, visible.size());
     ASSERT_EQ(1u, visible[0].size());
@@ -9553,10 +9559,9 @@ TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromCustomSpec) {
 
     const KeyVector keys{valid_key};
     const auto expect_custom_spec = [&](const std::string &source) {
-        const std::pair<ErrorCode, CacheLocationViewVecWrapper> query = cache_manager_->GetCacheLocation(
-            request_context_.get(), "test_instance", CacheManager::QueryType::QT_BATCH_GET, keys, {}, {}, 0, {"F"});
-        ASSERT_EQ(EC_OK, query.first);
-        const CacheLocationViewVec &locations = query.second.cache_locations_view();
+        const auto rows = QueryEventReportLocations(keys, {"F"});
+        ASSERT_EQ(1u, rows.size());
+        const CacheLocationViewVec &locations = rows.front().cache_locations_view();
         ASSERT_EQ(1u, locations.size());
         ASSERT_EQ(1u, locations.front().SpecCount());
         EXPECT_EQ("F", locations.front().SpecName(0));
@@ -11738,6 +11743,55 @@ protected:
     }
 };
 
+TEST_F(HostCacheStateWithoutP2PTest, GetCacheLocationExcludesReportedReplicasBeforeSelection) {
+    Prepare(CacheManager::QueryType::QT_UNSPECIFIED, createLocationSpecInfos());
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+    AddTair(101, "tp0");
+    Report(101, {"tp0", "tp1"});
+    Report(101, {"tp0", "tp2"}, /*peer=*/true);
+    Report(102, {"tp0"});
+    Report(103, {"tp0"}, /*peer=*/true);
+
+    using QueryType = CacheManager::QueryType;
+    const KeyVector keys = {101, 102, 103};
+    for (const auto qt : {QueryType::QT_BATCH_GET, QueryType::QT_PREFIX_MATCH, QueryType::QT_REVERSE_ROLL_SW_MATCH}) {
+        const int32_t sw_size = qt == QueryType::QT_REVERSE_ROLL_SW_MATCH ? 1 : 0;
+        auto [ec, result] = cache_manager_->GetCacheLocation(
+            request_context_.get(), instance_id_, qt, keys, {}, size_t{0}, sw_size, {});
+        ASSERT_EQ(EC_OK, ec);
+        const auto &locations = result.cache_locations_view();
+        ASSERT_EQ(qt == QueryType::QT_PREFIX_MATCH ? 1u : keys.size(), locations.size());
+        EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, locations[0].type());
+        ASSERT_EQ(1u, locations[0].SpecCount());
+        EXPECT_EQ("tair://" + tair_name_ + "/101/tp0", locations[0].SpecUriString(0));
+        for (size_t i = 1; i < locations.size(); ++i) {
+            for (size_t j = 0; j < locations[i].SpecCount(); ++j) {
+                EXPECT_TRUE(locations[i].SpecUriString(j).empty());
+            }
+        }
+        auto [len_ec, len] =
+            cache_manager_->GetCacheLocationLen(request_context_.get(), instance_id_, qt, keys, {}, sw_size);
+        ASSERT_EQ(EC_OK, len_ec);
+        EXPECT_EQ(1, len);
+    }
+
+    // Ordinary misses must not prune the reported locations.
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+    auto [ec, rows] = cache_manager_->GetCacheLocationsByBackend(
+        request_context_.get(), instance_id_, QueryType::QT_BATCH_GET, keys, {}, size_t{0}, 0, {}, selectors);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(3u, rows.size());
+    EXPECT_EQ(2u, rows[0].cache_locations_view().size());
+    ASSERT_EQ(1u, rows[1].cache_locations_view().size());
+    EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, rows[1].cache_locations_view()[0].type());
+    ASSERT_EQ(1u, rows[2].cache_locations_view().size());
+    EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, rows[2].cache_locations_view()[0].type());
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, GetLocationsChecksTairOncePerStorage) {
     Prepare(CacheManager::QueryType::QT_UNSPECIFIED, createLocationSpecInfos());
     const std::string second_store = "second_tair";
@@ -12072,7 +12126,7 @@ TEST_F(HostCacheStateWithoutP2PTest, WriteFilterAndCacheLocationUseRequestScoped
         ASSERT_EQ(EC_OK, ec);
         ASSERT_EQ(3u, locs.cache_locations_view().size());
         EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
-        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::snapshot_calls.load());
     }
 
     event_report_visibility_snapshot_stub::Reset();
@@ -12082,25 +12136,23 @@ TEST_F(HostCacheStateWithoutP2PTest, WriteFilterAndCacheLocationUseRequestScoped
         ASSERT_EQ(EC_OK, ec);
         EXPECT_EQ(3, len);
         EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
-        EXPECT_EQ(1u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+        EXPECT_EQ(0u, event_report_visibility_snapshot_stub::snapshot_calls.load());
     }
 
-    // 5. Encountering BOTH L1P5 and L2 within the same request snapshots each tier independently once (2 total).
+    // 5. Explicitly selecting both tiers still captures one snapshot per tier.
     for (int64_t key : {101, 102, 103}) {
         ReportFrom(worker_, proto::meta::ST_EVENT_REPORT_L1P5, key, {"tp0"});
     }
     event_report_visibility_snapshot_stub::Reset();
     {
-        auto [ec, locs] = cache_manager_->GetCacheLocation(request_context_.get(),
-                                                           instance_id_,
-                                                           CacheManager::QueryType::QT_BATCH_GET,
-                                                           {101, 102, 103},
-                                                           {},
-                                                           size_t{0},
-                                                           0,
-                                                           {});
+        const std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+        const auto qt = CacheManager::QueryType::QT_BATCH_GET;
+        auto [ec, rows] = cache_manager_->GetCacheLocationsByBackend(
+            request_context_.get(), instance_id_, qt, {101, 102, 103}, {}, size_t{0}, 0, {}, selectors);
         ASSERT_EQ(EC_OK, ec);
-        ASSERT_EQ(3u, locs.cache_locations_view().size());
+        ASSERT_EQ(3u, rows.size());
         EXPECT_EQ(0u, event_report_visibility_snapshot_stub::per_loc_state_calls.load());
         EXPECT_EQ(2u, event_report_visibility_snapshot_stub::snapshot_calls.load());
     }
