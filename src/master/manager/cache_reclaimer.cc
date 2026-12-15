@@ -2190,7 +2190,8 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                    predicted_deleted_keys,
                                    submitted_at,
                                    credit_deadline,
-                                   std::move(submit_result.future));
+                                   std::move(submit_result.future),
+                                   std::move(submit_result.ready));
     AddDeleteHandlerState(delete_handlers_.front());
 
     METRICS_(cache_reclaimer, block_submit_count) += blk_count;
@@ -2260,6 +2261,7 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
 }
 
 void CacheReclaimer::HandleDelRes() noexcept {
+    const auto now = std::chrono::steady_clock::now();
     auto it_pre = delete_handlers_.before_begin();
     auto it = delete_handlers_.begin();
     while (it != delete_handlers_.end()) {
@@ -2279,7 +2281,7 @@ void CacheReclaimer::HandleDelRes() noexcept {
             continue;
         }
 
-        const auto future_status = it->fut_.wait_for(std::chrono::seconds::zero());
+        const auto future_status = PollAsyncDeleteStatus(it->fut_, it->ready_);
         if (future_status == std::future_status::ready) {
             bool terminal = false;
             ErrorCode result_code = ErrorCode::EC_ERROR;
@@ -2340,7 +2342,7 @@ void CacheReclaimer::HandleDelRes() noexcept {
                 it->outcome_unknown_reported_ = true;
             }
             DisableCredit(*it, "deferred future");
-        } else if (it->credit_enabled_ && std::chrono::steady_clock::now() >= it->credit_deadline_) {
+        } else if (it->credit_enabled_ && now >= it->credit_deadline_) {
             METRICS_(cache_reclaimer, credit_timeout_count) += 1;
             DisableCredit(*it, "credit deadline exceeded");
         }
@@ -3103,7 +3105,8 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
                                              const std::uint64_t predicted_deleted_keys,
                                              const std::chrono::steady_clock::time_point submitted_at,
                                              const std::chrono::steady_clock::time_point credit_deadline,
-                                             std::future<PlanExecuteResult> fut)
+                                             std::future<PlanExecuteResult> fut,
+                                             std::shared_ptr<std::atomic<bool>> ready)
     : req_ctx_(std::move(req_ctx))
     , ins_id_(std::move(ins_id))
     , ins_gr_(std::move(ins_gr))
@@ -3117,7 +3120,8 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
     , credit_deadline_(credit_deadline)
     , credit_enabled_(true)
     , outcome_unknown_reported_(false)
-    , fut_(std::move(fut)) {}
+    , fut_(std::move(fut))
+    , ready_(std::move(ready)) {}
 
 void CacheReclaimer::WorkerRoutine() {
     while (!worker_stop_) {

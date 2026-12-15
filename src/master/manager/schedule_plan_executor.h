@@ -66,7 +66,20 @@ struct PlanExecuteResult {
 struct AsyncDeleteSubmitResult {
     bool accepted{false};
     std::future<PlanExecuteResult> future;
+    // Lock-free readiness signal set after promise_->set_value(...) (or after
+    // PromiseCompletion drops the promise). Allows non-blocking polling without
+    // hitting libstdc++ (GCC <= 10) futex_wait_until + timer_slack stalls on
+    // std::future::wait_for(0).
+    std::shared_ptr<std::atomic<bool>> ready;
 };
+
+inline std::future_status PollAsyncDeleteStatus(const std::future<PlanExecuteResult> &future,
+                                                const std::shared_ptr<std::atomic<bool>> &ready) {
+    if (ready != nullptr) {
+        return ready->load(std::memory_order_acquire) ? std::future_status::ready : std::future_status::timeout;
+    }
+    return future.wait_for(std::chrono::seconds::zero());
+}
 
 struct CacheLocationDelRequest {
     std::string instance_id;

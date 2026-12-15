@@ -142,6 +142,7 @@ private:
         Clock::time_point submitted_at;
         std::vector<PendingLocationKey> pending_locations;
         std::future<PlanExecuteResult> future;
+        std::shared_ptr<std::atomic<bool>> ready;
     };
 
     enum class EventReportBackendRouteStatus {

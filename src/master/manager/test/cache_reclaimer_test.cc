@@ -8665,3 +8665,110 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDWritingColdDoesNotProtectHot) {
     stub_.reset(ADDR(RegistryManager, GetInstanceGroup));
     g_cold_ig.reset();
 }
+
+TEST_F(CacheReclaimerTest, TestHandleDelResUsesReadySignalAndHandlesBrokenPromise) {
+    // 1. Handler with an explicit lock-free ready signal transitions pending -> reaped.
+    {
+        auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
+        auto fut = promise->get_future();
+        auto ready = std::make_shared<std::atomic<bool>>(false);
+
+        cache_reclaimer_->delete_handlers_.clear();
+        const auto now = std::chrono::steady_clock::now();
+        cache_reclaimer_->delete_handlers_.emplace_front(request_context_,
+                                                         "test_instance",
+                                                         "test_instance_group",
+                                                         4,
+                                                         5,
+                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         CacheReclaimer::BytesByStorageType{},
+                                                         CacheReclaimer::CountsByStorageType{},
+                                                         0,
+                                                         now,
+                                                         now + std::chrono::hours(1),
+                                                         std::move(fut),
+                                                         ready);
+
+        // Even if promise were not ready, ready=false keeps the handler pending without wait_for(0).
+        cache_reclaimer_->HandleDelRes();
+        ASSERT_EQ(1, GetFwdListSize(cache_reclaimer_->delete_handlers_));
+
+        promise->set_value(PlanExecuteResult{ErrorCode::EC_OK, "ok"});
+        ready->store(true, std::memory_order_release);
+
+        cache_reclaimer_->HandleDelRes();
+        ASSERT_TRUE(cache_reclaimer_->delete_handlers_.empty());
+        ASSERT_EQ(4, mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, block_del_count)).Get());
+        ASSERT_EQ(5, mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, location_del_count)).Get());
+    }
+
+    // 2. Broken promise with ready=true is handled safely without erasing pending state.
+    {
+        std::future<PlanExecuteResult> fut;
+        auto ready = std::make_shared<std::atomic<bool>>(false);
+        {
+            std::promise<PlanExecuteResult> broken_promise;
+            fut = broken_promise.get_future();
+        }
+        ready->store(true, std::memory_order_release);
+
+        const auto now = std::chrono::steady_clock::now();
+        cache_reclaimer_->delete_handlers_.emplace_front(request_context_,
+                                                         "test_instance_broken",
+                                                         "test_instance_group",
+                                                         1,
+                                                         1,
+                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         CacheReclaimer::BytesByStorageType{},
+                                                         CacheReclaimer::CountsByStorageType{},
+                                                         0,
+                                                         now,
+                                                         now + std::chrono::hours(1),
+                                                         std::move(fut),
+                                                         ready);
+
+        cache_reclaimer_->HandleDelRes();
+        ASSERT_EQ(1, GetFwdListSize(cache_reclaimer_->delete_handlers_));
+        EXPECT_FALSE(cache_reclaimer_->delete_handlers_.front().credit_enabled_);
+        EXPECT_TRUE(cache_reclaimer_->delete_handlers_.front().outcome_unknown_reported_);
+        cache_reclaimer_->delete_handlers_.clear();
+    }
+}
+
+TEST_F(CacheReclaimerTest, TestSubmitSamplingTaskSignalsReadyOnCompletionAndDrop) {
+    // 1. Normal completion signals ready after promise value is published.
+    {
+        auto ready = std::make_shared<std::atomic<bool>>(false);
+        auto fut = cache_reclaimer_->SubmitSamplingTask(
+            []() {
+                CacheReclaimer::SamplingResult result;
+                result.ec = ErrorCode::EC_OK;
+                result.candidates.push_back({42, 100});
+                return result;
+            },
+            ready);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ready->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(ready->load(std::memory_order_acquire));
+        const auto sampled = fut.get();
+        EXPECT_EQ(ErrorCode::EC_OK, sampled.ec);
+        ASSERT_EQ(1u, sampled.candidates.size());
+        EXPECT_EQ(42, sampled.candidates[0].key);
+    }
+
+    // 2. Dropped task (worker_stop_ == true) still releases promise and signals ready.
+    {
+        const bool prev_stop = cache_reclaimer_->worker_stop_.exchange(true);
+        auto ready = std::make_shared<std::atomic<bool>>(false);
+        auto fut = cache_reclaimer_->SubmitSamplingTask([]() { return CacheReclaimer::SamplingResult{}; }, ready);
+        cache_reclaimer_->worker_stop_.store(prev_stop);
+
+        EXPECT_TRUE(ready->load(std::memory_order_acquire));
+        EXPECT_THROW(fut.get(), std::future_error);
+        // Compensate the in_flight_sampling_tasks_ increment for the dropped task.
+        cache_reclaimer_->in_flight_sampling_tasks_.fetch_sub(1);
+    }
+}
