@@ -497,7 +497,13 @@ TEST_F(MetaStorageBackendManagerRealRedisTest, TestRecoverWriteDualWriteAndDelet
     CacheLocationMapVector stale_locs(1);
     PropertyMapVector stale_props(1);
     stale_props[0]["p0"] = "stale";
-    ASSERT_EQ(0, mgr.BackfillKeysToCache(keys, stale_locs, stale_props, {EC_OK}));
+    int64_t skipped_dirty_keys = 0;
+    bool backfill_success = false;
+    ASSERT_EQ(
+        0,
+        mgr.BackfillKeysToCache(keys, stale_locs, stale_props, {EC_OK}, 256, 33, skipped_dirty_keys, backfill_success));
+    EXPECT_TRUE(backfill_success);
+    EXPECT_EQ(0, skipped_dirty_keys);
     std::vector<bool> exists_vec;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.cache_backend_->Exists(nullptr, keys, exists_vec));
     ASSERT_FALSE(exists_vec[0]);

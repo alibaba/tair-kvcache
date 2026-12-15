@@ -7415,6 +7415,93 @@ TEST_F(HostCacheRemoteTest, BaseSelectionIsSharedAcrossHostsAndHonorsPolicy) {
     EXPECT_EQ(1, matches[1].global);
 }
 
+TEST_F(HostCacheRemoteTest, BaseSelectionCachesEligibilityByTairAuthority) {
+    const DataStorageType tair = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    Add(0, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker:80");
+    for (size_t i = 1; i <= 4; ++i) {
+        Add(i, tair, i <= 2 ? "storage:90" : "storage:901");
+    }
+    Store();
+    class CountingPolicy : public NamedStorageWeightedSLPolicy {
+    public:
+        using NamedStorageWeightedSLPolicy::NamedStorageWeightedSLPolicy;
+        mutable std::vector<std::string> calls;
+        CacheLocationConstPtr SelectForMatch(CacheLocationValueView locs,
+                                             CheckLocDataExistFunc check,
+                                             std::vector<std::string> &prune_ids) const override {
+            calls.push_back((*locs.begin())->id());
+            return NamedStorageWeightedSLPolicy::SelectForMatch(locs, std::move(check), prune_ids);
+        }
+    } policy({{"storage:90", 1}, {"storage:901", 0}});
+    std::vector<MetaSearcher::HostCacheMatch> matches;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatchByHost(
+                  request_context_.get(), keys_, false, {"mem"}, matches, nullptr, 1, {tair}, &policy));
+    EXPECT_EQ((std::vector<std::string>{"storage:90", "storage:901"}), policy.calls);
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ(std::make_pair(1L, 3L), std::make_pair(matches[0].local, matches[0].global));
+}
+
+TEST_F(HostCacheRemoteTest, FallbackHostViewAndCandidateWithoutKey0PreserveSpecs) {
+    locations_[0]["fallback-loc-0"] = std::make_shared<CacheLocation>(
+        "fallback-loc-0",
+        CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+        1,
+        std::vector<LocationSpec>{{"tp0", "event_report://fallback-worker:8080/mem"}});
+    Add(0, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90");
+    Add(1, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker_b:80");
+    Add(1, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90");
+    Add(2, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker_b:80");
+    Store();
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.list_candidate_hosts = [](const std::vector<std::string> &) {
+        return std::vector<std::string>{"worker_b:80"};
+    };
+    std::vector<MetaSearcher::HostCacheMatch> matches;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatchByHost(request_context_.get(),
+                                                keys_,
+                                                false,
+                                                {"mem"},
+                                                matches,
+                                                &callbacks,
+                                                2,
+                                                {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                &policy_));
+    ASSERT_EQ(2u, matches.size());
+    EXPECT_EQ("fallback-worker:8080", matches[0].host_ip_port);
+    EXPECT_EQ(std::make_pair(1L, 2L), std::make_pair(matches[0].local, matches[0].global));
+    EXPECT_EQ("worker_b:80", matches[1].host_ip_port);
+    EXPECT_EQ(std::make_pair(0L, 3L), std::make_pair(matches[1].local, matches[1].global));
+}
+
+TEST_F(HostCacheRemoteTest, GroupedPrefixSupportsMoreThan64Specs) {
+    std::vector<std::string> full_specs, state_specs, all_specs;
+    for (int i = 0; i < 33; ++i) {
+        full_specs.push_back("f" + std::to_string(i));
+        state_specs.push_back("l" + std::to_string(i));
+    }
+    all_specs = full_specs;
+    all_specs.insert(all_specs.end(), state_specs.begin(), state_specs.end());
+    Add(0, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker:80", all_specs);
+    Add(1,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+        "worker:80",
+        {full_specs.begin(), full_specs.end() - 1});
+    Add(1, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90", {full_specs.back()});
+    Add(1, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, "peer:80", state_specs);
+    Add(2,
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+        "worker:80",
+        {all_specs.begin(), all_specs.end() - 1});
+    Store();
+    const std::map<std::string, std::pair<int64_t, int64_t>> matches =
+        Query(1, true, {LocationSpecGroup("F0", full_specs), LocationSpecGroup("L0", state_specs)});
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ(std::make_pair(1L, 2L), matches.at("worker:80"));
+}
+
 class LocationLifetimeTest : public MetaSearcherTest {
 public:
     void SetUp() override {

@@ -398,6 +398,10 @@ public:
                                  const CacheLocationMap &locations,
                                  const PropertyMap &properties,
                                  bool replace) noexcept override;
+    size_t GetMaxEntrySize() const noexcept override;
+    bool EstimateEntrySize(const CacheLocationMap &locations,
+                           const PropertyMap &properties,
+                           size_t &out_entry_bytes) const noexcept override;
     int64_t GetOldestAccessTime() const noexcept override;
     bool GetCacheHashSeed(uint32_t &out_hash_seed) const noexcept;
 

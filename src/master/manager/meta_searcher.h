@@ -85,6 +85,9 @@ public:
         std::unordered_set<const CacheLocation *> unknown;
 
         StorageLocationExistState GetState(const CacheLocation *loc) const {
+            if (missing.empty() && unknown.empty()) {
+                return StorageLocationExistState::PRESENT;
+            }
             if (missing.count(loc) != 0) {
                 return StorageLocationExistState::MISSING;
             }
@@ -95,8 +98,8 @@ public:
         }
 
         bool IsPresent(const CacheLocation *loc) const { return GetState(loc) == StorageLocationExistState::PRESENT; }
-        bool IsMissing(const CacheLocation *loc) const { return missing.count(loc) != 0; }
-        bool IsUnknown(const CacheLocation *loc) const { return unknown.count(loc) != 0; }
+        bool IsMissing(const CacheLocation *loc) const { return !missing.empty() && missing.count(loc) != 0; }
+        bool IsUnknown(const CacheLocation *loc) const { return !unknown.empty() && unknown.count(loc) != 0; }
 
         void Merge(const StorageLocationExistResult &other) {
             missing.insert(other.missing.begin(), other.missing.end());

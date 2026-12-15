@@ -105,11 +105,16 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     if (locations.empty()) {
         return {};
     }
-    size_t total_uris = 0;
+    size_t total_specs = 0;
     for (const CacheLocation *location : locations) {
-        total_uris += location->location_specs().size();
+        total_specs += location->location_specs().size();
     }
-    std::unordered_map<std::string_view, StorageBatch> batches;
+    std::string_view single_storage_name;
+    StorageBatch single_batch;
+    single_batch.uris.reserve(total_specs);
+    single_batch.location_ends.reserve(locations.size());
+    using StorageBatches = std::unordered_map<std::string_view, StorageBatch>;
+    std::optional<StorageBatches> multi_batches;
     // Fast path for consecutive URIs targeting the same storage host.
     std::string_view last_authority_prefix;
     StorageBatch *last_batch = nullptr;
@@ -124,15 +129,25 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                     continue;
                 }
                 if (!batch) {
-                    auto [it, inserted] = batches.try_emplace(host);
-                    if (inserted) {
-                        it->second.uris.reserve(total_uris);
-                        it->second.location_ends.reserve(locations.size());
+                    if (!last_batch) {
+                        single_storage_name = host;
+                        last_batch = &single_batch;
+                    } else if (!multi_batches && host == single_storage_name) {
+                        last_batch = &single_batch;
+                    } else {
+                        if (!multi_batches) {
+                            multi_batches.emplace();
+                            multi_batches->emplace(single_storage_name, std::move(single_batch));
+                        }
+                        const std::pair<StorageBatches::iterator, bool> inserted = multi_batches->try_emplace(host);
+                        if (inserted.second) {
+                            inserted.first->second.uris.reserve(total_specs);
+                            inserted.first->second.location_ends.reserve(locations.size());
+                        }
+                        last_batch = &inserted.first->second;
                     }
-                    last_batch = &it->second;
                     // Include the path or query delimiter so a longer hostname or malformed port cannot match.
-                    const size_t host_end = host.data() + host.size() - uri.data();
-                    const size_t delimiter = uri.find_first_of("/?", host_end);
+                    const size_t delimiter = uri.find_first_of("/?", uri.find("://") + 3);
                     last_authority_prefix =
                         delimiter == std::string_view::npos ? std::string_view{} : uri.substr(0, delimiter + 1);
                 }
@@ -147,20 +162,19 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     }
 
     MetaSearcher::StorageLocationExistResult probe_result;
-    for (const decltype(batches)::value_type &entry : batches) {
-        const StorageBatch &batch = entry.second;
-        const std::vector<bool> result = storage_manager.MightExist(entry.first, batch.uris);
+    const auto probe = [&](std::string_view storage_name, const StorageBatch &batch) {
+        const std::vector<bool> result = storage_manager.MightExist(storage_name, batch.uris);
         if (result.size() != batch.uris.size()) {
             KVCM_INTERVAL_LOG_WARN(10,
                                    "storage MightExist shape mismatch, storage[%.*s] uris[%zu] results[%zu]",
-                                   static_cast<int>(entry.first.size()),
-                                   entry.first.data(),
+                                   static_cast<int>(storage_name.size()),
+                                   storage_name.data(),
                                    batch.uris.size(),
                                    result.size());
             for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
                 probe_result.unknown.insert(range.first);
             }
-            continue;
+            return;
         }
         size_t begin = 0;
         for (const std::pair<const CacheLocation *, size_t> &range : batch.location_ends) {
@@ -170,6 +184,13 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
             }
             begin = end;
         }
+    };
+    if (multi_batches) {
+        for (const StorageBatches::value_type &entry : *multi_batches) {
+            probe(entry.first, entry.second);
+        }
+    } else if (!single_batch.uris.empty()) {
+        probe(single_storage_name, single_batch);
     }
     return probe_result;
 }
@@ -6087,14 +6108,18 @@ MetaSearcher::CheckStorageLocationsExistFunc CacheManager::GetCheckStorageLocati
 
 MetaSearcher::HostCacheQueryCallbacks
 CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) const {
+    struct ReporterVisibilityEntry {
+        std::string reporter;
+        EventReportBackend::QueryVisibilityState state;
+        std::vector<std::string> logical_hosts;
+    };
     struct EventVisibilitySnapshot {
         std::shared_ptr<EventReportBackend> backend;
-        EventReportBackend::QueryVisibilitySnapshot reporters;
-        std::map<std::string, std::vector<std::string>, std::less<>> logical_hosts_by_reporter;
+        std::vector<ReporterVisibilityEntry> reporters;
     };
     struct EventVisibilitySnapshots {
         std::once_flag initialize_once;
-        std::map<DataStorageType, EventVisibilitySnapshot> by_storage_type;
+        std::array<EventVisibilitySnapshot, static_cast<size_t>(DataStorageType::COUNT)> by_storage_type;
     };
     auto event_snapshots = std::make_shared<EventVisibilitySnapshots>();
     auto initialize_event_snapshots = [registry_manager = registry_manager_, instance_id, event_snapshots] {
@@ -6107,54 +6132,51 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
         if (!instance_group || !storage_manager) {
             return;
         }
-        for (const auto &candidate_name : instance_group->event_report_storage_candidates()) {
-            auto event_backend =
+        for (const std::string &candidate_name : instance_group->event_report_storage_candidates()) {
+            std::shared_ptr<EventReportBackend> event_backend =
                 std::dynamic_pointer_cast<EventReportBackend>(storage_manager->GetDataStorageBackend(candidate_name));
             if (!event_backend) {
                 continue;
             }
-            const DataStorageType storage_type = event_backend->GetStorageType();
-            if (event_snapshots->by_storage_type.find(storage_type) != event_snapshots->by_storage_type.end()) {
+            const size_t type_index = ToIndex(event_backend->GetStorageType());
+            if (type_index >= event_snapshots->by_storage_type.size() ||
+                event_snapshots->by_storage_type[type_index].backend) {
                 continue;
             }
-            EventVisibilitySnapshot snapshot;
+            EventVisibilitySnapshot &snapshot = event_snapshots->by_storage_type[type_index];
             snapshot.backend = std::move(event_backend);
-            snapshot.backend->GetQueryVisibilitySnapshot(instance_id, snapshot.reporters);
-            event_snapshots->by_storage_type.emplace(storage_type, std::move(snapshot));
-        }
-
-        std::map<std::string, std::vector<std::string>, std::less<>> ranked_hosts_by_base;
-        const auto l1p5_it =
-            event_snapshots->by_storage_type.find(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5);
-        if (l1p5_it != event_snapshots->by_storage_type.end()) {
-            for (const auto &[reporter, state] : l1p5_it->second.reporters) {
-                (void)state;
-                ReporterIdentityView identity;
-                if (ParseReporterIdentity(reporter, identity) && identity.engine_rank.has_value()) {
-                    ranked_hosts_by_base[std::string(identity.base_host)].push_back(reporter);
-                }
+            EventReportBackend::QueryVisibilitySnapshot reporters;
+            snapshot.backend->GetQueryVisibilitySnapshot(instance_id, reporters);
+            snapshot.reporters.reserve(reporters.size());
+            // Preserve the map's sorted, unique reporter order for lower_bound and ranked hosts.
+            while (!reporters.empty()) {
+                EventReportBackend::QueryVisibilitySnapshot::node_type node = reporters.extract(reporters.begin());
+                snapshot.reporters.push_back({std::move(node.key()), std::move(node.mapped()), {}});
             }
         }
-        for (auto &[base, ranked_hosts] : ranked_hosts_by_base) {
-            (void)base;
-            std::sort(ranked_hosts.begin(), ranked_hosts.end());
-            ranked_hosts.erase(std::unique(ranked_hosts.begin(), ranked_hosts.end()), ranked_hosts.end());
+
+        std::unordered_map<std::string_view, std::vector<std::string>> ranked_hosts_by_base;
+        const EventVisibilitySnapshot &l1p5 =
+            event_snapshots->by_storage_type[ToIndex(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5)];
+        for (const ReporterVisibilityEntry &entry : l1p5.reporters) {
+            ReporterIdentityView identity;
+            if (ParseReporterIdentity(entry.reporter, identity) && identity.engine_rank.has_value()) {
+                ranked_hosts_by_base[identity.base_host].push_back(entry.reporter);
+            }
         }
-        for (auto &[storage_type, snapshot] : event_snapshots->by_storage_type) {
-            for (const auto &[reporter, state] : snapshot.reporters) {
-                (void)state;
-                auto &logical_hosts = snapshot.logical_hosts_by_reporter[reporter];
+        for (size_t i = 0; i < event_snapshots->by_storage_type.size(); ++i) {
+            for (ReporterVisibilityEntry &entry : event_snapshots->by_storage_type[i].reporters) {
                 ReporterIdentityView identity;
-                const bool parsed = ParseReporterIdentity(reporter, identity);
-                if (parsed && storage_type == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 &&
-                    !identity.engine_rank.has_value()) {
-                    const auto ranked_it = ranked_hosts_by_base.find(identity.base_host);
+                if (i == ToIndex(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2) &&
+                    ParseReporterIdentity(entry.reporter, identity) && !identity.engine_rank.has_value()) {
+                    const decltype(ranked_hosts_by_base)::const_iterator ranked_it =
+                        ranked_hosts_by_base.find(identity.base_host);
                     if (ranked_it != ranked_hosts_by_base.end()) {
-                        logical_hosts = ranked_it->second;
+                        entry.logical_hosts = ranked_it->second;
                     }
                 }
-                if (logical_hosts.empty()) {
-                    logical_hosts.push_back(reporter);
+                if (entry.logical_hosts.empty()) {
+                    entry.logical_hosts.push_back(entry.reporter);
                 }
             }
         }
@@ -6166,51 +6188,51 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
         [event_snapshots, initialize_event_snapshots](const CacheLocationReadView &location,
                                                       MetaSearcher::HostCacheLocationInfo &out_info) -> bool {
         out_info = {};
-        // Initialization is intentionally lazy: MetaSearcher reads metadata
-        // before invoking this callback, so the request-level liveness/version
-        // snapshot is taken after the potentially expensive metadata I/O.
+        // Capture visibility after metadata I/O. Reporter vectors stay read-only after call_once,
+        // so logical_hosts pointers remain stable for the entire query.
         std::call_once(event_snapshots->initialize_once, initialize_event_snapshots);
-        const auto snapshot_it = event_snapshots->by_storage_type.find(location.type());
-        if (snapshot_it == event_snapshots->by_storage_type.end() || !snapshot_it->second.backend) {
+        const size_t type_index = ToIndex(location.type());
+        if (type_index >= event_snapshots->by_storage_type.size()) {
             return false;
         }
+        const EventVisibilitySnapshot &snapshot = event_snapshots->by_storage_type[type_index];
         std::string_view reporter_medium;
         std::string_view reporter_host;
-        if (!snapshot_it->second.backend->ParseLocationIdView(location.id(), reporter_medium, reporter_host)) {
+        if (!snapshot.backend ||
+            !snapshot.backend->ParseLocationIdView(location.id(), reporter_medium, reporter_host)) {
             return false;
         }
-        const auto reporter_it = snapshot_it->second.reporters.find(reporter_host);
-        if (reporter_it == snapshot_it->second.reporters.end()) {
+        const std::vector<ReporterVisibilityEntry>::const_iterator reporter_it = std::lower_bound(
+            snapshot.reporters.begin(),
+            snapshot.reporters.end(),
+            reporter_host,
+            [](const ReporterVisibilityEntry &entry, std::string_view host) { return entry.reporter < host; });
+        if (reporter_it == snapshot.reporters.end() || reporter_it->reporter != reporter_host) {
             return false;
         }
-        if (!IsEventReportLocationReadable(
-                location, reporter_it->second.strict, reporter_it->second.committed_version)) {
+        if (!IsEventReportLocationReadable(location, reporter_it->state.strict, reporter_it->state.committed_version)) {
             return false;
         }
         out_info.has_reporter_identity = true;
         out_info.reporter_medium = reporter_medium;
         out_info.reporter_host = reporter_host;
-        const auto logical_hosts_it = snapshot_it->second.logical_hosts_by_reporter.find(reporter_host);
-        if (logical_hosts_it != snapshot_it->second.logical_hosts_by_reporter.end()) {
-            out_info.logical_hosts = &logical_hosts_it->second;
-        }
+        out_info.logical_hosts = &reporter_it->logical_hosts;
         return true;
     };
     callbacks.list_candidate_hosts = [event_snapshots,
                                       initialize_event_snapshots](const std::vector<std::string> &medium_filter) {
         std::call_once(event_snapshots->initialize_once, initialize_event_snapshots);
         std::set<std::string> hosts;
-        for (const auto &[storage_type, snapshot] : event_snapshots->by_storage_type) {
-            (void)storage_type;
-            for (const auto &[reporter, state] : snapshot.reporters) {
+        for (const EventVisibilitySnapshot &snapshot : event_snapshots->by_storage_type) {
+            for (const ReporterVisibilityEntry &entry : snapshot.reporters) {
+                const EventReportBackend::QueryVisibilityState &state = entry.state;
                 if (!medium_filter.empty() && std::find_first_of(state.mediums.begin(),
                                                                  state.mediums.end(),
                                                                  medium_filter.begin(),
                                                                  medium_filter.end()) == state.mediums.end()) {
                     continue;
                 }
-                const auto &logical_hosts = snapshot.logical_hosts_by_reporter.at(reporter);
-                hosts.insert(logical_hosts.begin(), logical_hosts.end());
+                hosts.insert(entry.logical_hosts.begin(), entry.logical_hosts.end());
             }
         }
         return std::vector<std::string>(hosts.begin(), hosts.end());
