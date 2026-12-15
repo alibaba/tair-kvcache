@@ -715,12 +715,19 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                         std::size_t meta_query_parallel_threshold,
                         std::size_t meta_query_chunk_size,
                         CacheGarbageCollector::Config cache_gc_config,
-                        CacheReclaimerGroupLruConfig group_lru_config) {
+                        CacheReclaimerGroupLruConfig group_lru_config,
+                        WriteLocationManager::Config write_location_manager_config) {
     if (schedule_plan_executor_thread_count <= 1 || schedule_plan_migration_worker_budget == 0 ||
         schedule_plan_migration_worker_budget >= static_cast<uint32_t>(schedule_plan_executor_thread_count)) {
         KVCM_LOG_ERROR("invalid schedule executor budget: worker_count=%d migration_worker_budget=%u",
                        schedule_plan_executor_thread_count,
                        schedule_plan_migration_worker_budget);
+        return false;
+    }
+    if (!write_location_manager_->Configure(write_location_manager_config)) {
+        KVCM_LOG_ERROR("failed to configure write location manager: session_shard_count=%zu location_shard_count=%zu",
+                       write_location_manager_config.session_shard_count,
+                       write_location_manager_config.location_shard_count);
         return false;
     }
     if (meta_query_worker_count == 0 || meta_query_worker_count > 64 || meta_query_parallel_threshold == 0 ||

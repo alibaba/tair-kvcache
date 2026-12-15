@@ -1,5 +1,9 @@
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/unittest.h"
+#include "kv_cache_manager/config/registry_manager.h"
+#include "kv_cache_manager/manager/cache_manager.h"
+#include "kv_cache_manager/metrics/metrics_registry.h"
+#include "kv_cache_manager/service/server.h"
 #include "kv_cache_manager/service/server_config.h"
 
 using namespace kv_cache_manager;
@@ -286,6 +290,79 @@ TEST_F(ServerConfigTest, GrpcCompletionQueueThreads) {
         EXPECT_EQ(0u, config.GetServiceGrpcCqThreadNum());
         EXPECT_EQ(8u, config.ResolveServiceGrpcCqThreadNum(32));
     }
+}
+
+TEST_F(ServerConfigTest, WriteLocationManagerShardConfig) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(128u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(512u, config.GetWriteLocationManagerLocationShardCount());
+
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "64"},
+                              {"kvcm.write_location_manager.location_shard_count", "256"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(64u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(256u, config.GetWriteLocationManagerLocationShardCount());
+
+    // Non-power-of-2 and boundary values [1, 4096] are accepted.
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "37"},
+                              {"kvcm.write_location_manager.location_shard_count", "100"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(37u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(100u, config.GetWriteLocationManagerLocationShardCount());
+
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "1"},
+                              {"kvcm.write_location_manager.location_shard_count", "4096"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(1u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(4096u, config.GetWriteLocationManagerLocationShardCount());
+
+    for (const char *key :
+         {"kvcm.write_location_manager.session_shard_count", "kvcm.write_location_manager.location_shard_count"}) {
+        for (const char *invalid : {"0", "-1", "+64", "12x", "", "4097", "4294967296"}) {
+            SCOPED_TRACE(std::string(key) + "=" + invalid);
+            EXPECT_FALSE(config.Parse("", {{key, invalid}}));
+            EXPECT_EQ(128u, config.GetWriteLocationManagerSessionShardCount());
+            EXPECT_EQ(512u, config.GetWriteLocationManagerLocationShardCount());
+        }
+    }
+
+    ScopedEnv env_session("kvcm_write_location_manager_session_shard_count", "256");
+    ScopedEnv env_location("kvcm_write_location_manager_location_shard_count", "1024");
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.write_location_manager.session_shard_count", "32"},
+                              {"kvcm.write_location_manager.location_shard_count", "64"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(256u, config.GetWriteLocationManagerSessionShardCount());
+    EXPECT_EQ(1024u, config.GetWriteLocationManagerLocationShardCount());
+}
+
+TEST_F(ServerConfigTest, ServerInitPropagatesWriteLocationManagerShardConfig) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.service.rpc_port", "0"},
+                              {"kvcm.service.admin_rpc_port", "0"},
+                              {"kvcm.write_location_manager.session_shard_count", "37"},
+                              {"kvcm.write_location_manager.location_shard_count", "100"}}));
+    Server server;
+    ASSERT_TRUE(server.Init(config));
+    ASSERT_NE(nullptr, server.cache_manager_);
+    ASSERT_NE(nullptr, server.cache_manager_->write_location_manager_);
+    EXPECT_EQ(64u, server.cache_manager_->write_location_manager_->session_shard_count());
+    EXPECT_EQ(128u, server.cache_manager_->write_location_manager_->location_shard_count());
+    server.Stop();
+
+    // CacheManager::Init rejects out-of-range WriteLocationManager::Config directly.
+    auto metrics = std::make_shared<MetricsRegistry>();
+    auto registry = std::make_shared<RegistryManager>("", metrics);
+    ASSERT_TRUE(registry->Init());
+    CacheManager invalid_cm(metrics, registry);
+    EXPECT_FALSE(
+        invalid_cm.Init(8, 100, 1000, 1000, 100, 16, {}, 3, 4, 256, 128, {}, {}, WriteLocationManager::Config{0, 128}));
 }
 
 TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {
