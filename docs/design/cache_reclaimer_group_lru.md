@@ -339,6 +339,7 @@ B_request = min(B_cfg, kSizeLimit - 1)
 | `group_lru_plan_count` / `group_lru_partial_plan_count` | 成功计划与因局部失败、deadline 等造成的不完整计划 |
 | 有效、已开始采样、收集成功的 Instance 累计数 | 选满后免读仍计成功，临时跳过记 partial，不重复记失败 |
 | 采样 key、可删除候选、选中 victim、accepted block 累计数 | `group_lru_sampled_key_count` 含重复项。`group_lru_candidate_count` 仅统计保留的 Instance 中已检查合格的 key，含末批未入选项，不能用两者相除估算全池合格率 |
+| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含失败和超时，不含提交复核 |
 | 采样失败 / LRU 属性缺失或非法计数 | 识别近似排序质量退化；批量 I/O 失败不能伪装成属性缺失 |
 | 提前停止原因计数 | 区分水位恢复、范围变化、request 上限、deadline 和全局反压 |
 | 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和按需初筛。中间的全局排序仅计入排序耗时 |
@@ -346,7 +347,7 @@ B_request = min(B_cfg, kSizeLimit - 1)
 
 `cache_reclaimer.maintenance_touch_key_count` 是不带 Instance 标签的进程级 counter，直接累加 `TouchKeysForMaintenance` 返回的实际 touch 数，不把名单中的缺失 key 或不支持该操作的后端算作成功。同一 key 多次成功 touch 会重复计数；它不是去重 key 数、删除量或业务命中数。
 
-复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、Top B 数量和请求尝试数；单请求沿用现有提交日志。暂停和停止由运行状态检查保护，未增加独立的暂停计数。上述信息不能被表述为全量 keyspace 的冷热分布。
+复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、去重样本数、最终目标、初筛读取 key 数和批次、选中数及请求尝试数。初筛读取跨过截止时间时，同一个 Reclaimer 每 30 秒最多输出一条 WARN。单请求沿用现有提交日志。具体口径见[按需资格检查](cache_reclaimer_group_lru_lazy_eligibility.md#7-指标和日志)。
 
 Group LRU 同时更新已有的 `reclaim_batch_lru_age_{min,max,avg}_us` 和 `reclaim_batch_create_age_{min,max,avg}_us`。这六个 gauge 表示最近一个 accepted 删除请求的年龄：LRU 年龄按最终仍有待删 Location 的 block 统计，创建年龄按最终待删 Location 统计，不把整个候选池或被反压过滤的项算进去。复用已读取的时间和 Location 统计，不增加 I/O。无效或缺失时间不参与年龄统计；该请求没有有效时间时对应三项置 0。本轮没有 accepted 请求时保留最近一批的值，异步删除是否实际成功仍需结合完成 / 失败指标判断。原容量策略和固定策略的上报时机不变。
 

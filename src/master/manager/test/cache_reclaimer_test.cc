@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "src/master/common/error_code.h"
+#include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
@@ -534,6 +535,13 @@ std::function<void()> group_lru_location_read_hook;
 std::vector<std::string> group_lru_location_reads;
 std::vector<KeyVector> group_lru_read_keys;
 
+std::atomic<std::size_t> group_lru_eligibility_warnings{0};
+void CountGroupLruEligibilityWarnings(int level, const char *, int, const char *func, const char *, ...) {
+    if (level == Logger::LEVEL_WARN && std::string(func) == "FilterGroupLruCandidates") {
+        ++group_lru_eligibility_warnings;
+    }
+}
+
 ErrorCode GroupLruSample_stub(void *obj,
                               RequestContext *request_context,
                               std::int64_t count,
@@ -779,6 +787,12 @@ public:
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_failed_instance_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sampled_key_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_sampled_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_unique_sampled_key_count) =
+            mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_unique_sampled_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_eligibility_read_key_count) = mr_->GetCounter(
+            SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_eligibility_read_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_eligibility_read_batch_count) = mr_->GetCounter(
+            SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_eligibility_read_batch_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_candidate_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_candidate_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_selected_block_count) =
@@ -1110,6 +1124,12 @@ public:
         }
     }
 
+    void ExpectGroupLruReadMetrics(std::size_t unique_keys, std::size_t read_keys, std::size_t batches) {
+        EXPECT_EQ(unique_keys, cache_reclaimer_->get_cache_reclaimer_group_lru_unique_sampled_key_count_metrics());
+        EXPECT_EQ(read_keys, cache_reclaimer_->get_cache_reclaimer_group_lru_eligibility_read_key_count_metrics());
+        EXPECT_EQ(batches, cache_reclaimer_->get_cache_reclaimer_group_lru_eligibility_read_batch_count_metrics());
+    }
+
     void CheckGroupLruReads(std::size_t rejected, std::size_t screened, std::size_t selected) {
         const auto group = SetUpGroupLruScenario({"a"});
         cache_reclaimer_->group_lru_config_.min_sampling_ratio = 4;
@@ -1128,6 +1148,7 @@ public:
             }
         }
         EXPECT_EQ(4000, cache_reclaimer_->get_cache_reclaimer_group_lru_sampled_key_count_metrics());
+        ExpectGroupLruReadMetrics(4000, screened, batches);
         EXPECT_EQ(screened - rejected, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
         EXPECT_EQ(selected, cache_reclaimer_->get_cache_reclaimer_group_lru_selected_block_count_metrics());
         EXPECT_EQ(selected, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
@@ -4792,6 +4813,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruUsesActualDistinctSamplesForBudget) {
     }
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(3600, cache_reclaimer_->get_cache_reclaimer_group_lru_sampled_key_count_metrics());
+    ExpectGroupLruReadMetrics(3200, 1024, 4);
     ASSERT_EQ(5, group_lru_read_keys.size());
     EXPECT_EQ(800, group_lru_read_keys.back().size());
     EXPECT_EQ(800, GroupLruSubmittedBlocks().size());
@@ -4812,6 +4834,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruStopsWithinInterleavedWindow) {
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::string>{"a", "b", "b", "a"}), group_lru_location_reads);
     EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {1}, {1}, {2}}), group_lru_read_keys);
+    ExpectGroupLruReadMetrics(4, 3, 2);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"a", 2}}), GroupLruSubmittedBlocks());
     EXPECT_EQ(3, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
     EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
@@ -4848,8 +4871,10 @@ TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
     ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
         request_context_.get(), group->name(), scope, instance_infos, 400, 200, plan));
     std::vector<CacheReclaimer::GroupLruCandidate> selected;
-    std::size_t budget = 0;
-    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, selected, budget));
+    CacheReclaimer::GroupLruCollectionStats stats;
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, selected, stats));
+    EXPECT_EQ(400, stats.target);
+    ExpectGroupLruReadMetrics(800, 512, 4);
     EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b"}), group_lru_location_reads);
     ASSERT_EQ(400, selected.size());
     // Timestamp equals key. Resolve ties by Instance, then skip the protected prefixes.
@@ -4877,6 +4902,8 @@ TEST_F(CacheReclaimerTest, TestGroupLruLateReadFailureDropsOnlyFailedInstance) {
     group_lru_location_read_hook = [] { group_lru_test_backends.at("a").short_location_result = true; };
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b", "b"}), group_lru_location_reads);
+    // Count both reads for A, even though its failed second batch invalidates its first.
+    ExpectGroupLruReadMetrics(800, 512, 4);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
     EXPECT_EQ(256, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
     const auto blocks = GroupLruSubmittedBlocks();
@@ -5290,6 +5317,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruSamplingDeadlineStopsReadsAndRetainsRealI
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(-1, cache_reclaimer_->get_cache_reclaimer_group_lru_sort_duration_us_metrics());
     EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    ExpectGroupLruReadMetrics(0, 0, 0);
     EXPECT_TRUE(group_lru_location_reads.empty());
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_FALSE(cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
@@ -5330,6 +5358,8 @@ TEST_F(CacheReclaimerTest, TestGroupLruSlowInstanceDoesNotBlockHealthySamplingFr
 
 TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     const auto group = SetUpGroupLruScenario();
+    group_lru_eligibility_warnings = 0;
+    stub_.set(ADDR(LoggerBroker, Log), CountGroupLruEligibilityWarnings);
     cache_reclaimer_->sampling_size_per_task_ = 0;
     const auto sampling_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
@@ -5342,6 +5372,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_EQ("a", rotation.timed_out_instance);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
+    ExpectGroupLruReadMetrics(20, 10, 1);
+    const auto expected_warnings = LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN) ? 1u : 0u;
+    EXPECT_EQ(expected_warnings, group_lru_eligibility_warnings.load());
 
     // A is still coldest. Skipping its eligibility read (not its sampling)
     // allows B to make progress with its own two-key budget.
@@ -5350,6 +5383,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     group_lru_location_reads.clear();
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(2, a.sampling_calls);
+    ExpectGroupLruReadMetrics(30, 20, 2);
     EXPECT_EQ((std::vector<std::string>{"b", "b"}), group_lru_location_reads);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 11}, {"b", 12}}), GroupLruSubmittedBlocks());
     EXPECT_FALSE(rotation.timed_out_instance);
@@ -5363,6 +5397,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::string>{"a"}), group_lru_location_reads);
     EXPECT_EQ("a", rotation.timed_out_instance);
+    ExpectGroupLruReadMetrics(50, 30, 3);
+    EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_EQ(expected_warnings, group_lru_eligibility_warnings.load());
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruTimeoutDoesNotExcludeOnlyNonemptySample) {
@@ -5409,6 +5446,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruTimeoutRetainsOnlyFullyCheckedInstances) 
     };
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a", "b"}), group_lru_location_reads);
+    ExpectGroupLruReadMetrics(850, 384, 4);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
@@ -5543,6 +5581,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruStopDuringEligibilityRead) {
     group_lru_location_read_hook = [this] { cache_reclaimer_->job_state_flag_ = false; };
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(1, group_lru_read_keys.size());
+    ExpectGroupLruReadMetrics(20, 10, 1);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());

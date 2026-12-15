@@ -554,6 +554,14 @@ private:
 
     struct GroupLruInstanceState;
 
+    struct GroupLruCollectionStats {
+        std::size_t successful_sampling_size{0};
+        std::size_t unique_sampled_keys{0};
+        std::size_t eligibility_read_keys{0};
+        std::size_t eligibility_read_batches{0};
+        std::size_t target{0};
+    };
+
     struct GroupLruRotationState {
         std::deque<std::string> instance_ids;
         // Prefer the first waiter when it is in the required cold prefix.
@@ -563,6 +571,8 @@ private:
     };
 
     std::map<std::string, GroupLruRotationState> group_lru_rotation_by_group_;
+    // The cron thread shares one warning interval across all Groups.
+    std::chrono::steady_clock::time_point next_group_lru_timeout_warning_{};
 
     InstanceGroupQuota GetReclaimQuota(const InstanceGroup &group) const;
 
@@ -721,14 +731,15 @@ private:
                                    const WaterLevelExceed &scope,
                                    GroupLruPlan &plan,
                                    std::vector<GroupLruCandidate> &out_candidates,
-                                   std::size_t &out_successful_sampling_size) noexcept;
+                                   GroupLruCollectionStats &stats) noexcept;
     bool FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
                                   std::chrono::steady_clock::time_point deadline,
                                   GroupLruRotationState &rotation,
                                   std::vector<GroupLruInstanceState> &states,
-                                  std::vector<GroupLruCandidate> &candidates) noexcept;
+                                  std::vector<GroupLruCandidate> &candidates,
+                                  GroupLruCollectionStats &stats) noexcept;
 
     // The sole task-submission primitive for bounded sampling. Each task owns
     // its results/cancellation token and keeps its in-flight slot until it exits.
@@ -872,6 +883,9 @@ private:
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_skipped_instance_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_failed_instance_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_sampled_key_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_unique_sampled_key_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_eligibility_read_key_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_eligibility_read_batch_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_candidate_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_selected_block_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(group_lru_submitted_block_count)
