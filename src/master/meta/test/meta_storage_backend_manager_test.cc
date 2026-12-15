@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -1633,13 +1634,21 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverFillMalformedShapesFailClosed) 
     const CacheLocationMapVector locations(keys.size());
     const PropertyMapVector properties(keys.size());
     bool backfill_success = true;
-    EXPECT_EQ(0, malformed_put.BackfillKeysToCache(keys, locations, properties, {EC_OK, EC_OK}, &backfill_success));
+    int64_t skipped_dirty_keys = 0;
+    EXPECT_EQ(0,
+              malformed_put.BackfillKeysToCache(
+                  keys, locations, properties, {EC_OK, EC_OK}, 256, 33, skipped_dirty_keys, backfill_success));
     EXPECT_FALSE(backfill_success);
     backfill_success = true;
-    EXPECT_EQ(
-        0,
-        malformed_put.BackfillKeysToCache(
-            keys, CacheLocationMapVector(1), properties, std::vector<ErrorCode>{EC_OK, EC_OK}, &backfill_success));
+    EXPECT_EQ(0,
+              malformed_put.BackfillKeysToCache(keys,
+                                                CacheLocationMapVector(1),
+                                                properties,
+                                                std::vector<ErrorCode>{EC_OK, EC_OK},
+                                                256,
+                                                33,
+                                                skipped_dirty_keys,
+                                                backfill_success));
     EXPECT_FALSE(backfill_success);
 }
 
@@ -1675,6 +1684,86 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMalformedGetDoesNotPublishParti
 
     EXPECT_EQ(3, persistent_ptr->get_calls());
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoverSkipsOnlyKeysExceedingEnabledLimits) {
+    const std::string path = GetPrivateTestRuntimeDataPath() + "recover_limits";
+    const std::string instance = "recover_limits";
+    const KeyVector keys{1, 2, 3};
+    BatchMetaData seed = MakeBatch(keys);
+    for (int i = 0; i < 256; ++i) {
+        const std::string id = std::to_string(i);
+        seed.batch_locations[1][id] = MakeLocation(id, "uri");
+    }
+    seed.batch_properties[2]["large"] = std::string(400 * 1024, 'x');
+    MetaDummyBackend persistent;
+    ASSERT_EQ(EC_OK, persistent.Init(instance, MakeSingleConfig(path)));
+    ASSERT_EQ(EC_OK, persistent.Open());
+    ASSERT_EQ(std::vector<ErrorCode>(3, EC_OK),
+              persistent.Put(nullptr, keys, seed.batch_locations, seed.batch_properties));
+    ASSERT_EQ(EC_OK, persistent.Close());
+
+    for (const std::pair<bool, bool> &limits : {std::pair{true, true}, {false, true}, {true, false}, {false, false}}) {
+        const bool check_locations = limits.first;
+        const bool check_shard = limits.second;
+        SCOPED_TRACE(testing::PrintToString(limits));
+        ScopedEnv location_limit("KVCM_RECOVER_MAX_LOCATIONS_PER_KEY", check_locations ? "256" : "0");
+        ScopedEnv shard_limit("KVCM_RECOVER_MAX_KEY_SHARD_PERCENT", check_shard ? "33" : "0");
+        std::shared_ptr<MetaStorageBackendConfig> config = MakeDualConfig(path);
+        config->SetStorageUri(config->GetStorageUri() + "&capacity=4&num_shard_bits=2");
+        MetaStorageBackendManager mgr;
+        ASSERT_EQ(EC_OK, mgr.Init(instance, config));
+        ASSERT_EQ(EC_OK, mgr.Open());
+        mgr.recover_thread_.join();
+        ASSERT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
+
+        CacheLocationMapVector locations;
+        PropertyMapVector properties;
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK, check_locations ? EC_NOENT : EC_OK, check_shard ? EC_NOENT : EC_OK}),
+                  mgr.cache_backend_->Get(nullptr, keys, locations, properties));
+        EXPECT_EQ(1u, locations[0].count("loc_1"));
+        ASSERT_EQ(std::vector<ErrorCode>(3, EC_OK), mgr.persistent_backend_->Get(nullptr, keys, locations, properties));
+        EXPECT_EQ(257u, locations[1].size());
+        EXPECT_EQ(seed.batch_properties[2].at("large"), properties[2].at("large"));
+        ASSERT_EQ(EC_OK, mgr.Close());
+    }
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoverRetriesNormalKeyWhenLocalShardIsFull) {
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    config->SetStorageUri("local://?capacity=1&num_shard_bits=0");
+    auto cache = std::make_unique<MetaLocalBackend>();
+    auto persistent = std::make_unique<DeferredRecoverPersistentBackend>();
+    ASSERT_EQ(EC_OK, cache->Init("recover_full", config));
+    ASSERT_EQ(EC_OK, cache->Open());
+    ASSERT_EQ(EC_OK, persistent->Init("recover_full", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    BatchMetaData seed = MakeBatch({1});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              persistent->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+    BatchMetaData occupied = MakeBatch({2});
+    occupied.batch_locations[0]["second"] = MakeLocation("second", "uri");
+    occupied.batch_properties[0]["occupied"] = std::string(8192, 'x');
+    size_t entry_bytes = 0;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              cache->PutIfAbsent(nullptr, occupied.batch_keys, occupied.batch_locations, occupied.batch_properties));
+    ASSERT_GT(cache->GetMemUsage(), 0u);
+    cache->cache_->SetCapacity(cache->GetMemUsage());
+    ASSERT_TRUE(cache->EstimateEntrySize(seed.batch_locations[0], seed.batch_properties[0], entry_bytes));
+    ASSERT_LE(entry_bytes * 100, cache->GetMaxEntrySize() * 33);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOSPC},
+              cache->PutIfAbsent(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+
+    MetaStorageBackendManager mgr;
+    DeferredRecoverPersistentBackend &source = *persistent;
+    mgr.persistent_backend_ = std::move(persistent);
+    mgr.cache_backend_ = std::move(cache);
+    mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    mgr.AsyncRecoverTask();
+    EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+    EXPECT_EQ(std::vector<KeyTypeVec>(3, seed.batch_keys), source.full_get_keys);
+    CacheLocationMapVector locations;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, mgr.cache_backend_->GetLocations(nullptr, seed.batch_keys, locations));
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestRecoverRetriesSameBatchUntilFullyBackfilled) {
@@ -2408,7 +2497,19 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT, EC_OK}}),
                   mgr.GetLocationsWithKeyStatus(nullptr, {889}, {{"loc_889", "new_location"}}, values, key_ecs));
         EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, key_ecs); // new hot key wins over its tombstone
-        EXPECT_EQ(0, mgr.BackfillKeysToCache(old.batch_keys, old.batch_locations, old.batch_properties, {EC_OK}));
+        int64_t skipped_dirty_keys = 0;
+        bool backfill_success = false;
+        EXPECT_EQ(0,
+                  mgr.BackfillKeysToCache(old.batch_keys,
+                                          old.batch_locations,
+                                          old.batch_properties,
+                                          {EC_OK},
+                                          256,
+                                          33,
+                                          skipped_dirty_keys,
+                                          backfill_success));
+        EXPECT_TRUE(backfill_success);
+        EXPECT_EQ(0, skipped_dirty_keys);
         EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.EnsureCacheForGc(nullptr, {889}));
 
         backup->Drain();
@@ -2437,11 +2538,19 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenancePartialDeleteDefersO
                   mgr.persistent_backend_->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
         // Backfill runs before the GC for the last two keys. The first key
         // has disappeared from hot between discovery and execution.
+        int64_t skipped_dirty_keys = 0;
+        bool backfill_success = false;
         ASSERT_EQ(2,
                   mgr.BackfillKeysToCache({892, 893},
                                           {seed.batch_locations[1], seed.batch_locations[2]},
                                           {seed.batch_properties[1], seed.batch_properties[2]},
-                                          {EC_OK, EC_OK}));
+                                          {EC_OK, EC_OK},
+                                          256,
+                                          33,
+                                          skipped_dirty_keys,
+                                          backfill_success));
+        EXPECT_TRUE(backfill_success);
+        EXPECT_EQ(0, skipped_dirty_keys);
         std::vector<int64_t> before;
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
                   mgr.cache_backend_->GetLastAccessTimesForMaintenance(nullptr, {892}, before));
@@ -2466,7 +2575,17 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenancePartialDeleteDefersO
         EXPECT_EQ(2u, maps[0].size());
         EXPECT_EQ(1u, maps[1].size());
         EXPECT_EQ(1u, maps[1].count("sibling"));
-        EXPECT_EQ(0, mgr.BackfillKeysToCache({892}, {seed.batch_locations[1]}, {seed.batch_properties[1]}, {EC_OK}));
+        EXPECT_EQ(0,
+                  mgr.BackfillKeysToCache({892},
+                                          {seed.batch_locations[1]},
+                                          {seed.batch_properties[1]},
+                                          {EC_OK},
+                                          256,
+                                          33,
+                                          skipped_dirty_keys,
+                                          backfill_success));
+        EXPECT_TRUE(backfill_success);
+        EXPECT_EQ(0, skipped_dirty_keys);
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->GetLocations(nullptr, {892}, maps));
         EXPECT_EQ(1u, maps[0].size());
         EXPECT_EQ(1u, maps[0].count("sibling"));
@@ -2983,7 +3102,13 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverWriteDualWriteAndDeleteTombston
     CacheLocationMapVector stale_locs(1);
     PropertyMapVector stale_props(1);
     stale_props[0]["p0"] = "stale";
-    ASSERT_EQ(0, mgr.BackfillKeysToCache(keys, stale_locs, stale_props, {EC_OK}));
+    int64_t skipped_dirty_keys = 0;
+    bool backfill_success = false;
+    ASSERT_EQ(
+        0,
+        mgr.BackfillKeysToCache(keys, stale_locs, stale_props, {EC_OK}, 256, 33, skipped_dirty_keys, backfill_success));
+    EXPECT_TRUE(backfill_success);
+    EXPECT_EQ(0, skipped_dirty_keys);
     std::vector<bool> exists_vec;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.cache_backend_->Exists(nullptr, keys, exists_vec));
     ASSERT_FALSE(exists_vec[0]);

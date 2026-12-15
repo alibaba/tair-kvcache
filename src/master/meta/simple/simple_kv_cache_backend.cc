@@ -129,9 +129,33 @@ ErrorCode SimpleKVCacheBackend::CheckWriteCapacity(KeyType key,
         return ec;
     }
     if (!current) {
-        growth += EstimateEntryOverhead() + sizeof(LRUHandle) - 1 + sizeof(KeyType);
+        growth = NewEntryBytes(growth);
     }
     return growth <= cache_->GetAvailableCapacity(KeyToView(key)) ? EC_OK : EC_NOSPC;
+}
+
+size_t SimpleKVCacheBackend::GetMaxEntrySize() const noexcept {
+    if (!cache_) {
+        return 0;
+    }
+    return PerShardCapacity(cache_->GetCapacity(), cache_->GetNumShards());
+}
+
+bool SimpleKVCacheBackend::EstimateEntrySize(const CacheLocationMap &locations,
+                                             const PropertyMap &properties,
+                                             size_t &out_entry_bytes) const noexcept {
+    out_entry_bytes = 0;
+    size_t item_size = 0;
+    if (locations.empty() || !properties.empty() ||
+        SimpleKVCacheItem::EstimateWriteGrowth(nullptr, locations, true, item_size) != EC_OK) {
+        return false;
+    }
+    out_entry_bytes = NewEntryBytes(item_size);
+    return true;
+}
+
+size_t SimpleKVCacheBackend::NewEntryBytes(size_t item_size) noexcept {
+    return item_size + EstimateEntryOverhead() + sizeof(LRUHandle) - 1 + sizeof(KeyType);
 }
 
 size_t SimpleKVCacheBackend::EstimateEntryOverhead() noexcept {

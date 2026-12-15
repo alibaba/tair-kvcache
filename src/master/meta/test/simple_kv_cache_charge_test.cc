@@ -64,6 +64,12 @@ TEST_F(SimpleKVCacheChargeTest, ChargeIncludesBucketReserveWithoutAllocationMarg
     EXPECT_EQ(173u, item->Size());
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend_->Put(nullptr, {1}, {single}, PropertyMapVector(1)));
     EXPECT_EQ(300u, backend_->GetMemUsage());
+    size_t entry_bytes = 0;
+    ASSERT_TRUE(backend_->EstimateEntrySize(single, {}, entry_bytes));
+    EXPECT_EQ(backend_->GetMemUsage(), entry_bytes);
+    EXPECT_EQ(1024u * 1024, backend_->GetMaxEntrySize());
+    EXPECT_FALSE(backend_->EstimateEntrySize({}, {}, entry_bytes));
+    EXPECT_EQ(0u, entry_bytes);
 
     Create(Locations(60, 60), item);
     ASSERT_NE(nullptr, item);
