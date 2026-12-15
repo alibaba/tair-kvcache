@@ -277,12 +277,8 @@ std::uint64_t CacheReclaimer::SaturatingAdd(const std::uint64_t lhs, const std::
 std::uint64_t CacheReclaimer::GetLocationBytes(const CacheLocation &location) noexcept {
     std::uint64_t total = 0;
     for (const auto &location_spec : location.location_specs()) {
-        DataStorageUri uri(location_spec.uri());
-        if (!uri.Valid()) {
-            continue;
-        }
         std::uint64_t size = 0;
-        uri.GetParamAs<std::uint64_t>("size", size);
+        StandardUri::ExtractValidParamAs<std::uint64_t>(location_spec.uri(), "size", size);
         total = SaturatingAdd(total, size);
     }
     return total;
@@ -1620,8 +1616,11 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         if (cold_storages.empty() || loc.location_specs().empty()) {
             return false;
         }
-        const DataStorageUri uri(loc.location_specs().front().uri());
-        return cold_storages.count(uri.GetHostName()) > 0;
+        std::string_view hostname;
+        if (!StandardUri::ExtractHostName(loc.location_specs().front().uri(), hostname)) {
+            return false;
+        }
+        return cold_storages.count(std::string(hostname)) > 0;
     };
     const auto is_pending_location = [this, &ins_id](const std::int64_t block_key,
                                                      const std::string &location_id) -> bool {
