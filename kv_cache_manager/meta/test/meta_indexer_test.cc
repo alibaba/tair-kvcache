@@ -1135,7 +1135,13 @@ TEST_F(MetaIndexerTest, TestRecoverGcAllowsOnlineRmwRecreationBeforeDeleteConsum
             ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, keys, current));
             EXPECT_EQ(1u, current[0].size());
             EXPECT_EQ(1u, current[0].count("L2"));
-            EXPECT_EQ(0, manager.BackfillKeysToCache(keys, old_locations, properties, {EC_OK}));
+            int64_t skipped_dirty_keys = 0;
+            bool backfill_success = false;
+            EXPECT_EQ(0,
+                      manager.BackfillKeysToCache(
+                          keys, old_locations, properties, {EC_OK}, 256, 33, skipped_dirty_keys, backfill_success));
+            EXPECT_TRUE(backfill_success);
+            EXPECT_EQ(0, skipped_dirty_keys);
             ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.GetLocations(nullptr, keys, current));
             EXPECT_EQ(1u, current[0].size());
             EXPECT_EQ(1u, current[0].count("L2"));

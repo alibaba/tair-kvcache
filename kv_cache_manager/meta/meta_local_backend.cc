@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <new>
 #include <optional>
 #include <random>
@@ -572,6 +573,21 @@ ErrorCode MetaLocalBackend::CheckWriteCapacity(KeyType key,
         growth += sizeof(LRUHandle) - 1 + sizeof(KeyType);
     }
     return growth <= cache_->GetAvailableCapacity(KeyToView(key)) ? EC_OK : EC_NOSPC;
+}
+
+size_t MetaLocalBackend::GetMaxEntrySize() const noexcept {
+    if (!cache_) {
+        return 0;
+    }
+    return PerShardCapacity(cache_->GetCapacity(), static_cast<size_t>(shard_mask_) + 1);
+}
+
+bool MetaLocalBackend::EstimateEntrySize(const CacheLocationMap &locations,
+                                         const PropertyMap &properties,
+                                         size_t &out_entry_bytes) const noexcept {
+    out_entry_bytes = sizeof(LRUHandle) - 1 + sizeof(KeyType) + sizeof(MetaMemCacheItem) +
+                      MetaMemCacheItem().EstimateMergeGrowth(locations, properties);
+    return true;
 }
 
 ErrorCode MetaLocalBackend::CreateAndInsert(std::string_view key_sv,
@@ -1263,8 +1279,8 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext
                                                                   size_t key_count,
                                                                   CompactLocationsPerKey &out_locations) noexcept {
     std::vector<ErrorCode> results(key_count, EC_OK);
-    out_locations.Clear(key_count, key_count);
     if (key_count != 0 && keys == nullptr) {
+        out_locations.Clear(key_count, key_count);
         results.assign(key_count, EC_BADARGS);
         for (size_t i = 0; i < key_count; ++i) {
             out_locations.FinishKey();
@@ -1289,6 +1305,8 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext
     cache_->PrepareBatchOperationScratch(key_count, &scratch.cache_batch);
     cache_->LookupBatchWithScratch(key_views.data(), key_count, handles.data(), &scratch.cache_batch);
 
+    const size_t location_capacity = key_count <= std::numeric_limits<size_t>::max() / 4 ? key_count * 4 : key_count;
+    out_locations.Clear(key_count, location_capacity);
     const int64_t access_time_us = TimestampUtil::GetCurrentTimeUs();
     for (size_t i = 0; i < key_count; ++i) {
         Cache::Handle *handle = handles[i];

@@ -4,10 +4,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
-#include <set>
 #include <sstream>
 #include <string_view>
 #include <tuple>
@@ -812,9 +813,19 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
                              const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                              const MediumViewSet &medium_set,
                              bool visit_spec_names,
+                             size_t value_base_offset,
+                             std::vector<size_t> *tair_value_indices,
                              Visitor &&visitor) {
+    size_t value_index = value_base_offset;
     for (const CacheLocationReadView loc : locations) {
-        if (!loc || !IsEventReportStorageType(loc.type()) || loc.status() != CLS_SERVING || loc.SpecCount() == 0) {
+        const size_t index = value_index++;
+        if (!loc || loc.status() != CLS_SERVING || loc.SpecCount() == 0) {
+            continue;
+        }
+        if (!IsEventReportStorageType(loc.type())) {
+            if (tair_value_indices && loc.type() == DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {
+                tair_value_indices->push_back(index);
+            }
             continue;
         }
 
@@ -845,12 +856,12 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
             const bool specs_already_validated = check_event_report && location_info.has_reporter_identity;
             const auto visit_logical_hosts = [&](std::string_view spec_name) {
                 if (location_info.logical_hosts && !location_info.logical_hosts->empty()) {
-                    for (const auto &logical_host : *location_info.logical_hosts) {
-                        visitor(std::string_view(logical_host), spec_name, is_vineyard, location_info.reporter_host);
+                    for (const std::string &logical_host : *location_info.logical_hosts) {
+                        visitor(logical_host, spec_name, is_vineyard, location_info.reporter_host, false);
                     }
                     return;
                 }
-                visitor(location_info.reporter_host, spec_name, is_vineyard, location_info.reporter_host);
+                visitor(location_info.reporter_host, spec_name, is_vineyard, location_info.reporter_host, false);
             };
             if (!visit_spec_names) {
                 if (specs_already_validated) {
@@ -881,7 +892,7 @@ void VisitHostSpecsForOneKey(const LocationRange &locations,
             }
             const std::string host = uri.GetHostPort();
             if (!host.empty()) {
-                visitor(std::string_view(host), std::string_view(loc.SpecName(i)), false, std::string_view(host));
+                visitor(host, loc.SpecName(i), false, host, true);
             }
         }
     }
@@ -899,7 +910,9 @@ void BuildHostsForOneKey(const LocationRange &locations,
         callbacks,
         medium_set,
         false,
-        [&hosts](std::string_view host, std::string_view, bool, std::string_view) { hosts.emplace_back(host); });
+        0,
+        nullptr,
+        [&hosts](std::string_view host, std::string_view, bool, std::string_view, bool) { hosts.emplace_back(host); });
     std::sort(hosts.begin(), hosts.end());
     hosts.erase(std::unique(hosts.begin(), hosts.end()), hosts.end());
 }
@@ -917,7 +930,9 @@ void BuildCandidatePresenceForOneKey(const LocationRange &locations,
         callbacks,
         medium_set,
         false,
-        [&candidate_hosts, presence_words](std::string_view host, std::string_view, bool, std::string_view) {
+        0,
+        nullptr,
+        [&candidate_hosts, presence_words](std::string_view host, std::string_view, bool, std::string_view, bool) {
             const auto it = std::lower_bound(candidate_hosts.begin(),
                                              candidate_hosts.end(),
                                              host,
@@ -931,7 +946,107 @@ void BuildCandidatePresenceForOneKey(const LocationRange &locations,
         });
 }
 
-using HostToSpecNames = std::map<std::string, std::set<std::string>>;
+class SpecBits {
+public:
+    void Set(size_t bit) {
+        const size_t word = bit / 64;
+        const std::uint64_t mask = std::uint64_t{1} << (bit % 64);
+        if (word == 0) {
+            low_ |= mask;
+        } else {
+            if (extra_.size() < word) {
+                extra_.resize(word);
+            }
+            extra_[word - 1] |= mask;
+        }
+    }
+
+    void OrWith(const SpecBits &other) {
+        low_ |= other.low_;
+        if (extra_.size() < other.extra_.size()) {
+            extra_.resize(other.extra_.size());
+        }
+        for (size_t i = 0; i < other.extra_.size(); ++i) {
+            extra_[i] |= other.extra_[i];
+        }
+    }
+
+    // The last extra word always contains a set bit.
+    bool Any() const { return low_ != 0 || !extra_.empty(); }
+
+    bool ContainsBit(size_t bit) const {
+        const size_t word = bit / 64;
+        const std::uint64_t mask = std::uint64_t{1} << (bit % 64);
+        return word == 0 ? (low_ & mask) != 0 : word <= extra_.size() && (extra_[word - 1] & mask) != 0;
+    }
+
+    bool ContainsAll(const SpecBits &required) const {
+        if ((low_ & required.low_) != required.low_ || extra_.size() < required.extra_.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < required.extra_.size(); ++i) {
+            if ((extra_[i] & required.extra_[i]) != required.extra_[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void Reset() {
+        low_ = 0;
+        extra_.clear();
+    }
+
+private:
+    std::uint64_t low_ = 0;
+    std::vector<std::uint64_t> extra_;
+};
+
+struct SpecCodec {
+    SpecCodec(const std::vector<const LocationSpecGroup *> &full_groups,
+              const std::vector<const LocationSpecGroup *> &state_groups)
+        : grouped(!full_groups.empty()) {
+        if (!grouped) {
+            return;
+        }
+        for (const std::vector<const LocationSpecGroup *> *groups : {&full_groups, &state_groups}) {
+            for (const LocationSpecGroup *group : *groups) {
+                names.insert(names.end(), group->spec_names().begin(), group->spec_names().end());
+            }
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        const auto encode_required = [this](const std::vector<const LocationSpecGroup *> &groups, SpecBits &required) {
+            for (const LocationSpecGroup *group : groups) {
+                for (const std::string &name : group->spec_names()) {
+                    size_t bit = 0;
+                    TryEncode(name, bit);
+                    required.Set(bit);
+                }
+            }
+        };
+        encode_required(full_groups, full_required);
+        encode_required(state_groups, state_required);
+    }
+
+    bool TryEncode(std::string_view name, size_t &out_bit) const {
+        if (!grouped) {
+            out_bit = 0;
+            return true;
+        }
+        const std::vector<std::string_view>::const_iterator it = std::lower_bound(names.begin(), names.end(), name);
+        if (it == names.end() || *it != name) {
+            return false;
+        }
+        out_bit = static_cast<size_t>(it - names.begin());
+        return true;
+    }
+
+    bool grouped;
+    std::vector<std::string_view> names;
+    SpecBits full_required;
+    SpecBits state_required;
+};
 
 std::vector<size_t> SelectTopHostIndicesByLocal(const std::vector<MetaSearcher::HostCacheMatch> &host_matches,
                                                 size_t top_k_host_count) {
@@ -957,38 +1072,113 @@ std::vector<size_t> SelectTopHostIndicesByLocal(const std::vector<MetaSearcher::
     return host_indices;
 }
 
-template <typename LocationRange>
-void BuildHostSpecNamesForOneKey(const LocationRange &locations,
-                                 const CheckLocDataExistFunc &check_location,
-                                 const MetaSearcher::HostCacheQueryCallbacks *callbacks,
-                                 const MediumViewSet &medium_set,
-                                 HostToSpecNames &host_specs,
-                                 HostToSpecNames &vineyard_host_specs,
-                                 HostToSpecNames *local_peers = nullptr) {
+template <typename Value>
+using HostValues = std::vector<std::pair<std::string_view, Value>>;
+
+struct HostKeyProjection {
+    // Views borrow from compact or the request callbacks; GetHostPort() results live in the deque.
+    HostValues<SpecBits> hosts;
+    std::unique_ptr<std::deque<std::string>> owned_fallback_hosts;
+    std::vector<size_t> tair_value_indices;
+};
+
+struct PeerKeyProjection {
+    HostValues<SpecBits> peers;
+    HostValues<std::vector<std::string_view>> local_peers;
+};
+
+template <typename Value>
+Value &AppendHostValue(HostValues<Value> &entries, std::string_view host) {
+    if (entries.empty() || entries.back().first != host) {
+        entries.emplace_back(host, Value{});
+    }
+    return entries.back().second;
+}
+
+template <typename Value, typename Merge>
+void SortAndMergeHosts(HostValues<Value> &entries, Merge merge) {
+    using Entry = typename HostValues<Value>::value_type;
+    std::sort(entries.begin(), entries.end(), [](const Entry &lhs, const Entry &rhs) { return lhs.first < rhs.first; });
+    size_t count = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (count > 0 && entries[count - 1].first == entries[i].first) {
+            merge(entries[count - 1].second, entries[i].second);
+        } else {
+            if (count != i) {
+                entries[count] = std::move(entries[i]);
+            }
+            ++count;
+        }
+    }
+    entries.resize(count);
+}
+
+template <typename Value>
+const Value *FindHostValue(const HostValues<Value> &entries, std::string_view host) {
+    using Entry = typename HostValues<Value>::value_type;
+    const typename HostValues<Value>::const_iterator it =
+        std::lower_bound(entries.begin(), entries.end(), host, [](const Entry &entry, std::string_view value) {
+            return entry.first < value;
+        });
+    return it != entries.end() && it->first == host ? &it->second : nullptr;
+}
+
+void BuildHostProjection(const CompactLocationsPerKey &compact,
+                         size_t key,
+                         const CheckLocDataExistFunc &check_location,
+                         const MetaSearcher::HostCacheQueryCallbacks *callbacks,
+                         const MediumViewSet &medium_set,
+                         const SpecCodec &codec,
+                         bool collect_tair,
+                         HostKeyProjection &projection,
+                         PeerKeyProjection *peer_projection) {
     VisitHostSpecsForOneKey(
-        locations,
+        compact.ReadViews(key),
         check_location,
         callbacks,
         medium_set,
-        true,
-        [&host_specs, &vineyard_host_specs, local_peers](
-            std::string_view host, std::string_view spec_name, bool is_vineyard, std::string_view physical_reporter) {
-            auto &local_names = host_specs[std::string(host)];
-            local_names.emplace(spec_name);
-            if (is_vineyard && local_peers) {
-                // Keep one P2P candidate per physical EventReport reporter.
-                // A shared L2 reporter may project onto several logical ranks,
-                // but must not become several Vineyard peers.
-                vineyard_host_specs[std::string(physical_reporter)].emplace(spec_name);
-                (*local_peers)[std::string(host)].emplace(physical_reporter);
+        codec.grouped,
+        compact.offsets[key],
+        collect_tair ? &projection.tair_value_indices : nullptr,
+        [&](std::string_view host, std::string_view name, bool is_vineyard, std::string_view reporter, bool temporary) {
+            if (temporary) {
+                if (!projection.owned_fallback_hosts) {
+                    projection.owned_fallback_hosts = std::make_unique<std::deque<std::string>>();
+                }
+                host = projection.owned_fallback_hosts->emplace_back(host);
+                reporter = host;
+            }
+            SpecBits &host_specs = AppendHostValue(projection.hosts, host);
+            size_t bit = 0;
+            const bool relevant = codec.TryEncode(name, bit);
+            if (relevant) {
+                host_specs.Set(bit);
+            }
+            if (is_vineyard && peer_projection) {
+                if (relevant) {
+                    AppendHostValue(peer_projection->peers, reporter).Set(bit);
+                }
+                std::vector<std::string_view> &local = AppendHostValue(peer_projection->local_peers, host);
+                if (local.empty() || local.back() != reporter) {
+                    local.push_back(reporter);
+                }
             }
         });
+    const auto merge_specs = [](SpecBits &lhs, const SpecBits &rhs) { lhs.OrWith(rhs); };
+    SortAndMergeHosts(projection.hosts, merge_specs);
+    if (peer_projection) {
+        SortAndMergeHosts(peer_projection->peers, merge_specs);
+        SortAndMergeHosts(peer_projection->local_peers,
+                          [](std::vector<std::string_view> &lhs, const std::vector<std::string_view> &rhs) {
+                              lhs.insert(lhs.end(), rhs.begin(), rhs.end());
+                          });
+    }
 }
 
-int64_t ComputePrefixMatchBlocks(const std::vector<std::set<std::string>> &specs_by_key, bool use_eagle_pop) {
+int64_t ComputePrefixMatchBlocks(const std::vector<SpecBits> &specs_by_key, bool use_eagle_pop) {
     int64_t prefix_len = 0;
-    for (const auto &specs : specs_by_key) {
-        if (specs.empty()) {
+    for (const SpecBits &specs : specs_by_key) {
+        if (!specs.Any()) {
             break;
         }
         ++prefix_len;
@@ -1035,18 +1225,6 @@ ErrorCode ClassifySpecGroups(RequestContext *request_context,
     return EC_OK;
 }
 
-bool HasAllLocationSpecGroups(const std::set<std::string> &spec_names,
-                              const std::vector<const LocationSpecGroup *> &groups) {
-    for (const auto *group : groups) {
-        for (const auto &spec_name : group->spec_names()) {
-            if (spec_names.find(spec_name) == spec_names.end()) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 // Mamba requires one complete state at the resume point; SWA requires a
 // complete trailing window. Near the prompt start, all available history
 // suffices. Scan each position at most once, even when windows overlap.
@@ -1065,14 +1243,13 @@ int64_t FindLastCompleteWindow(size_t prefix_len, size_t window_blocks, HasState
     return 0;
 }
 
-int64_t ComputeGroupedPrefixMatchBlocks(const std::vector<std::set<std::string>> &specs_by_key,
+int64_t ComputeGroupedPrefixMatchBlocks(const std::vector<SpecBits> &specs_by_key,
                                         bool use_eagle_pop,
-                                        const std::vector<const LocationSpecGroup *> &full_groups,
-                                        const std::vector<const LocationSpecGroup *> &state_groups,
+                                        const SpecCodec &codec,
                                         size_t window_blocks) {
     size_t full_prefix_len = 0;
     for (; full_prefix_len < specs_by_key.size(); ++full_prefix_len) {
-        if (!HasAllLocationSpecGroups(specs_by_key[full_prefix_len], full_groups)) {
+        if (!specs_by_key[full_prefix_len].ContainsAll(codec.full_required)) {
             break;
         }
     }
@@ -1080,80 +1257,37 @@ int64_t ComputeGroupedPrefixMatchBlocks(const std::vector<std::set<std::string>>
         --full_prefix_len;
     }
     return FindLastCompleteWindow(full_prefix_len, window_blocks, [&](size_t index) {
-        return HasAllLocationSpecGroups(specs_by_key[index], state_groups);
+        return specs_by_key[index].ContainsAll(codec.state_required);
     });
 }
 
-struct HostCacheProjection {
-    HostToSpecNames hosts;
-    HostToSpecNames peers;
-    HostToSpecNames local_peers;
-};
-
-using SpecsByKey = std::vector<std::set<std::string>>;
-
-SpecsByKey CollectHostSpecs(const std::string &host, const std::vector<HostCacheProjection> &projection) {
-    SpecsByKey specs(projection.size());
+void CollectHostSpecs(std::string_view host,
+                      const std::vector<HostKeyProjection> &projection,
+                      std::vector<SpecBits> &specs) {
     for (size_t i = 0; i < projection.size(); ++i) {
-        const auto it = projection[i].hosts.find(host);
-        if (it != projection[i].hosts.end()) {
-            specs[i] = it->second;
-        }
-    }
-    return specs;
-}
-
-void SelectBaseSpecs(CacheLocationValueView valid_locations,
-                     const std::set<std::string> &requested_specs,
-                     SelectLocationPolicy *policy,
-                     std::set<std::string> &out_specs) {
-    // A Tair URI path is not a medium. Share the selection across logical hosts.
-    CacheLocationVector scratch;
-    for (const std::string &name : requested_specs) {
-        const CacheLocationConstPtr selected = SelectBackendLocation(
-            valid_locations, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, name, policy, scratch);
-        if (!selected) {
-            continue;
-        }
-        for (const LocationSpec &spec : selected->location_specs()) {
-            if (name.empty() || spec.name() == name) {
-                out_specs.insert(spec.name());
-            }
+        const SpecBits *local = FindHostValue(projection[i].hosts, host);
+        if (local) {
+            specs[i] = *local;
+        } else {
+            specs[i].Reset();
         }
     }
 }
 
-bool IsTairBaseCandidate(const CacheLocationConstPtr &loc) {
-    return loc && loc->status() == CLS_SERVING && !loc->location_specs().empty() &&
-           loc->type() == DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
-}
-
-SpecsByKey BuildBaseSpecs(const LocationsPerKey &locations,
-                          size_t key_count,
-                          const CheckLocDataExistFunc &check_location,
-                          const MetaSearcher::HostCacheQueryCallbacks *callbacks,
-                          const std::vector<const LocationSpecGroup *> &full_groups,
-                          const std::vector<const LocationSpecGroup *> &state_groups,
-                          SelectLocationPolicy *policy) {
-    std::set<std::string> requested_specs;
-    for (const auto &groups : {full_groups, state_groups}) {
-        for (const auto *group : groups) {
-            requested_specs.insert(group->spec_names().begin(), group->spec_names().end());
-        }
-    }
-    if (requested_specs.empty()) {
-        requested_specs.emplace(); // Ordinary prefix: any selected block spec is sufficient.
-    }
+std::vector<SpecBits> BuildBaseSpecs(const CompactLocationsPerKey &compact,
+                                     const std::vector<HostKeyProjection> &projection,
+                                     const CheckLocDataExistFunc &check_location,
+                                     const MetaSearcher::HostCacheQueryCallbacks *callbacks,
+                                     const SpecCodec &codec,
+                                     SelectLocationPolicy *policy) {
     const bool use_batch =
         callbacks && (callbacks->check_storage_locations_exist || callbacks->find_missing_storage_locations);
     MetaSearcher::StorageLocationExistResult storage_exist_result;
     if (use_batch) {
         std::vector<const CacheLocation *> candidates;
-        for (size_t i = 0; i < key_count; ++i) {
-            for (const CacheLocationConstPtr &loc : locations[i]) {
-                if (IsTairBaseCandidate(loc)) {
-                    candidates.push_back(loc.get());
-                }
+        for (const HostKeyProjection &key : projection) {
+            for (size_t idx : key.tair_value_indices) {
+                candidates.push_back(compact.values[idx].get());
             }
         }
         if (!candidates.empty()) {
@@ -1165,17 +1299,52 @@ SpecsByKey BuildBaseSpecs(const LocationsPerKey &locations,
         }
     }
 
-    SpecsByKey base_specs(key_count);
-    CacheLocationVector scratch;
-    for (size_t i = 0; i < key_count; ++i) {
-        const CacheLocationValueView valid = FilterLocations(
-            {locations[i].begin(), locations[i].end()},
-            [&](const CacheLocationConstPtr &loc) {
-                return IsTairBaseCandidate(loc) &&
-                       (use_batch ? storage_exist_result.IsPresent(loc.get()) : !check_location || check_location(*loc));
-            },
-            scratch);
-        SelectBaseSpecs(valid, requested_specs, policy, base_specs[i]);
+    SpecBits all_required = codec.full_required;
+    all_required.OrWith(codec.state_required);
+    std::vector<SpecBits> base_specs(projection.size());
+    std::vector<std::string> unused_prune_ids;
+    // Eligibility depends only on single-location type/authority in shipped policies.
+    std::string_view last_authority_prefix;
+    bool last_eligible = false;
+    for (size_t i = 0; i < projection.size(); ++i) {
+        for (size_t idx : projection[i].tair_value_indices) {
+            if (codec.grouped ? base_specs[i].ContainsAll(all_required) : base_specs[i].Any()) {
+                break;
+            }
+            const CacheLocationConstPtr &loc = compact.values[idx];
+            if (!(use_batch ? storage_exist_result.IsPresent(loc.get()) : !check_location || check_location(*loc))) {
+                continue;
+            }
+            if (loc->id().empty()) {
+                continue;
+            }
+            const std::string_view first_uri = loc->location_specs().front().uri();
+            bool eligible = last_eligible;
+            if (last_authority_prefix.empty() || first_uri.size() < last_authority_prefix.size() ||
+                first_uri.compare(0, last_authority_prefix.size(), last_authority_prefix) != 0) {
+                const CacheLocationValueView single(compact.values.begin() + static_cast<ptrdiff_t>(idx),
+                                                    compact.values.begin() + static_cast<ptrdiff_t>(idx + 1));
+                const CacheLocationConstPtr winner = policy->SelectForMatch(single, nullptr, unused_prune_ids);
+                eligible = winner && !winner->id().empty();
+                std::string_view host;
+                if (StandardUri::ExtractHostName(first_uri, host)) {
+                    const size_t delimiter = first_uri.find_first_of("/?", first_uri.find("://") + 3);
+                    if (delimiter != std::string_view::npos) {
+                        last_authority_prefix = first_uri.substr(0, delimiter + 1);
+                        last_eligible = eligible;
+                    }
+                }
+            }
+            if (!eligible) {
+                continue;
+            }
+            for (const LocationSpec &spec : loc->location_specs()) {
+                size_t bit = 0;
+                if (codec.TryEncode(spec.name(), bit)) {
+                    base_specs[i].Set(bit);
+                }
+            }
+        }
     }
     return base_specs;
 }
@@ -1183,125 +1352,114 @@ SpecsByKey BuildBaseSpecs(const LocationsPerKey &locations,
 // Keep the block/spec mapping explicit, just as requested_spec_names does in
 // GetCacheLocationsByBackend. Full groups each use one PREFIX selection;
 // all missing Linear/SWA spec positions share one COVERAGE selection.
-void AddPeerSpecs(const std::string &host,
-                  const std::vector<HostCacheProjection> &projection,
-                  const std::set<std::string> &local_peers,
+void AddPeerSpecs(std::string_view host,
+                  const std::vector<HostKeyProjection> &projection,
+                  const std::vector<PeerKeyProjection> &peer_projection,
+                  const std::unordered_set<std::string_view> &local_peers,
                   const std::vector<const LocationSpecGroup *> &groups,
+                  const SpecCodec &codec,
                   size_t block_count,
                   LocationSelectStrategy strategy,
-                  SpecsByKey &combined) {
+                  std::vector<SpecBits> &combined) {
     struct QueryPosition {
         size_t block;
-        std::string_view spec;
+        size_t bit;
     };
     std::vector<QueryPosition> positions;
     std::vector<bool> base_hits;
     std::unordered_map<size_t, std::vector<std::string>> candidates;
-    const auto add_position = [&](size_t block, std::string_view name) {
-        const auto contains = [name](const std::set<std::string> &specs) {
-            return name.empty() ? !specs.empty() : specs.find(std::string(name)) != specs.end();
-        };
-        const auto local = projection[block].hosts.find(host);
-        if (local != projection[block].hosts.end() && contains(local->second)) {
+    const auto add_position = [&](size_t block, size_t bit, const SpecBits *local) {
+        if (local && local->ContainsBit(bit)) {
             return;
         }
         const size_t index = positions.size();
-        positions.push_back({block, name});
-        base_hits.push_back(contains(combined[block]));
-        for (const auto &[peer, specs] : projection[block].peers) {
-            if (local_peers.find(peer) == local_peers.end() && contains(specs)) {
-                candidates[index].push_back(peer);
+        positions.push_back({block, bit});
+        base_hits.push_back(combined[block].ContainsBit(bit));
+        for (const std::pair<std::string_view, SpecBits> &peer : peer_projection[block].peers) {
+            if (local_peers.find(peer.first) == local_peers.end() && peer.second.ContainsBit(bit)) {
+                candidates[index].emplace_back(peer.first);
             }
         }
     };
-    for (const auto *group : groups) {
+    for (const LocationSpecGroup *group : groups) {
+        std::vector<size_t> bits;
+        if (group) {
+            for (const std::string &name : group->spec_names()) {
+                size_t bit = 0;
+                if (codec.TryEncode(name, bit)) {
+                    bits.push_back(bit);
+                }
+            }
+        }
         for (size_t block = 0; block < block_count; ++block) {
+            const SpecBits *local = FindHostValue(projection[block].hosts, host);
             if (!group) {
-                add_position(block, {});
+                add_position(block, 0, local);
                 continue;
             }
-            for (const auto &name : group->spec_names()) {
-                add_position(block, name);
+            for (size_t bit : bits) {
+                add_position(block, bit, local);
             }
         }
     }
-    const auto selection = strategy == LocationSelectStrategy::LSS_V6D_PREFIX
-                               ? SelectV6DByCombinedPrefix(base_hits, candidates)
-                               : SelectV6DByIncrementalCoverage(base_hits, candidates);
+    const V6DPeerSelection selection = strategy == LocationSelectStrategy::LSS_V6D_PREFIX
+                                           ? SelectV6DByCombinedPrefix(base_hits, candidates)
+                                           : SelectV6DByIncrementalCoverage(base_hits, candidates);
     for (size_t index : selection.covered_indices) {
-        const auto &position = positions[index];
-        if (position.spec.empty()) {
-            const auto &specs = projection[position.block].peers.at(selection.peer_addr);
-            combined[position.block].insert(specs.begin(), specs.end());
-        } else {
-            combined[position.block].emplace(position.spec);
-        }
+        const QueryPosition &position = positions[index];
+        combined[position.block].Set(position.bit);
     }
 }
 
-int64_t ComputeHostMatch(const SpecsByKey &specs,
-                         bool use_eagle_pop,
-                         const std::vector<const LocationSpecGroup *> &full_groups,
-                         const std::vector<const LocationSpecGroup *> &state_groups,
-                         size_t window_blocks) {
-    return full_groups.empty()
-               ? ComputePrefixMatchBlocks(specs, use_eagle_pop)
-               : ComputeGroupedPrefixMatchBlocks(specs, use_eagle_pop, full_groups, state_groups, window_blocks);
+int64_t
+ComputeHostMatch(const std::vector<SpecBits> &specs, bool use_eagle_pop, const SpecCodec &codec, size_t window_blocks) {
+    return codec.grouped ? ComputeGroupedPrefixMatchBlocks(specs, use_eagle_pop, codec, window_blocks)
+                         : ComputePrefixMatchBlocks(specs, use_eagle_pop);
 }
 
-int64_t ComputeRemoteHostMatch(const std::string &host,
-                               const std::vector<HostCacheProjection> &projection,
-                               const SpecsByKey &base_specs,
-                               bool enable_p2p,
+int64_t ComputeRemoteHostMatch(std::string_view host,
+                               const std::vector<HostKeyProjection> &projection,
+                               const std::vector<PeerKeyProjection> &peer_projection,
+                               const std::vector<SpecBits> &base_specs,
                                bool use_eagle_pop,
                                const std::vector<const LocationSpecGroup *> &full_groups,
                                const std::vector<const LocationSpecGroup *> &state_groups,
-                               size_t window_blocks) {
-    auto combined = CollectHostSpecs(host, projection);
-    std::set<std::string> local_peers;
+                               const SpecCodec &codec,
+                               size_t window_blocks,
+                               std::vector<SpecBits> &combined) {
+    CollectHostSpecs(host, projection, combined);
     for (size_t i = 0; i < combined.size(); ++i) {
-        combined[i].insert(base_specs[i].begin(), base_specs[i].end());
-        const auto it = projection[i].local_peers.find(host);
-        if (it != projection[i].local_peers.end()) {
-            local_peers.insert(it->second.begin(), it->second.end());
-        }
+        combined[i].OrWith(base_specs[i]);
     }
-    if (enable_p2p) {
-        if (full_groups.empty()) {
-            AddPeerSpecs(host,
-                         projection,
-                         local_peers,
-                         {nullptr},
-                         combined.size(),
-                         LocationSelectStrategy::LSS_V6D_PREFIX,
-                         combined);
+    if (!peer_projection.empty()) {
+        std::unordered_set<std::string_view> local_peers;
+        for (const PeerKeyProjection &key : peer_projection) {
+            const std::vector<std::string_view> *peers = FindHostValue(key.local_peers, host);
+            if (peers) {
+                local_peers.insert(peers->begin(), peers->end());
+            }
+        }
+        const auto add_peers =
+            [&](const std::vector<const LocationSpecGroup *> &groups, size_t blocks, LocationSelectStrategy strategy) {
+                AddPeerSpecs(host, projection, peer_projection, local_peers, groups, codec, blocks, strategy, combined);
+            };
+        if (!codec.grouped) {
+            add_peers({nullptr}, combined.size(), LocationSelectStrategy::LSS_V6D_PREFIX);
         } else {
-            for (const auto *group : full_groups) {
-                AddPeerSpecs(host,
-                             projection,
-                             local_peers,
-                             {group},
-                             combined.size(),
-                             LocationSelectStrategy::LSS_V6D_PREFIX,
-                             combined);
+            for (const LocationSpecGroup *group : full_groups) {
+                add_peers({group}, combined.size(), LocationSelectStrategy::LSS_V6D_PREFIX);
             }
             size_t full_prefix = 0;
-            while (full_prefix < combined.size() && HasAllLocationSpecGroups(combined[full_prefix], full_groups)) {
+            while (full_prefix < combined.size() && combined[full_prefix].ContainsAll(codec.full_required)) {
                 ++full_prefix;
             }
             if (use_eagle_pop && full_prefix > 0) {
                 --full_prefix;
             }
-            AddPeerSpecs(host,
-                         projection,
-                         local_peers,
-                         state_groups,
-                         full_prefix,
-                         LocationSelectStrategy::LSS_V6D_COVERAGE,
-                         combined);
+            add_peers(state_groups, full_prefix, LocationSelectStrategy::LSS_V6D_COVERAGE);
         }
     }
-    return ComputeHostMatch(combined, use_eagle_pop, full_groups, state_groups, window_blocks);
+    return ComputeHostMatch(combined, use_eagle_pop, codec, window_blocks);
 }
 
 ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
@@ -1330,12 +1488,10 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     }
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
-    LocationsPerKey locations;
     const bool read_views =
         callbacks && callbacks->check_event_report_location && !meta_indexer->SupportsWriteSession();
     CompactLocationsPerKey compact(read_views);
-    const MetaIndexer::Result result = read_views ? meta_indexer->GetLocationValues(request_context, keys, compact)
-                                                  : meta_indexer->GetLocationValues(request_context, keys, locations);
+    const MetaIndexer::Result result = meta_indexer->GetLocationValues(request_context, keys, compact);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     LogErrorCodes("PrefixMatchByHostWithRemote", result.error_codes, keys);
     size_t key_count = 0;
@@ -1350,28 +1506,25 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
         return EC_OK;
     }
 
-    std::vector<HostCacheProjection> projection(key_count);
-    const auto mediums = BuildMediumViewSet(medium_filter);
+    const SpecCodec codec(full_groups, state_groups);
+    std::vector<HostKeyProjection> projection(key_count);
+    std::vector<PeerKeyProjection> peer_projection;
+    if (enable_p2p) {
+        peer_projection.resize(key_count);
+    }
+    const MediumViewSet mediums = BuildMediumViewSet(medium_filter);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostProjection);
     const bool projected = meta_indexer->ParallelForQuery(key_count, [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
-            if (read_views) {
-                BuildHostSpecNamesForOneKey(compact.ReadViews(i),
-                                            check_location,
-                                            callbacks,
-                                            mediums,
-                                            projection[i].hosts,
-                                            projection[i].peers,
-                                            enable_p2p ? &projection[i].local_peers : nullptr);
-            } else {
-                BuildHostSpecNamesForOneKey(locations[i],
-                                            check_location,
-                                            callbacks,
-                                            mediums,
-                                            projection[i].hosts,
-                                            projection[i].peers,
-                                            enable_p2p ? &projection[i].local_peers : nullptr);
-            }
+            BuildHostProjection(compact,
+                                i,
+                                check_location,
+                                callbacks,
+                                mediums,
+                                codec,
+                                use_tair && !read_views,
+                                projection[i],
+                                enable_p2p ? &peer_projection[i] : nullptr);
         }
     });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherHostProjection);
@@ -1381,17 +1534,15 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     }
 
     std::vector<MetaSearcher::HostCacheMatch> matches;
-    for (const auto &[host, specs] : projection.front().hosts) {
-        matches.push_back({host, 0, 0});
+    for (const std::pair<std::string_view, SpecBits> &entry : projection.front().hosts) {
+        matches.push_back({std::string(entry.first), 0, 0});
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostPrefixReduce);
     const bool reduced = meta_indexer->ParallelForQuery(matches.size(), [&](size_t begin, size_t end) {
+        std::vector<SpecBits> scratch(key_count);
         for (size_t i = begin; i < end; ++i) {
-            matches[i].local = ComputeHostMatch(CollectHostSpecs(matches[i].host_ip_port, projection),
-                                                use_eagle_pop,
-                                                full_groups,
-                                                state_groups,
-                                                window_blocks);
+            CollectHostSpecs(matches[i].host_ip_port, projection, scratch);
+            matches[i].local = ComputeHostMatch(scratch, use_eagle_pop, codec, window_blocks);
             matches[i].global = matches[i].local;
         }
     });
@@ -1405,22 +1556,27 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
     const bool needs_tair_candidates = use_tair && list_candidate_hosts && matches.size() < top_k_host_count;
     // Simple records only contain EventReport locations, so they have no Tair base specs.
     const bool use_base_specs = use_tair && !read_views && (!selected.empty() || needs_tair_candidates);
-    const auto base_specs =
-        use_base_specs
-            ? BuildBaseSpecs(locations, key_count, check_location, callbacks, full_groups, state_groups, policy)
-            : SpecsByKey(key_count);
+    const std::vector<SpecBits> base_specs =
+        use_base_specs ? BuildBaseSpecs(compact, projection, check_location, callbacks, codec, policy)
+                       : std::vector<SpecBits>(key_count);
+    const auto remote_match = [&](std::string_view host, std::vector<SpecBits> &scratch) {
+        return ComputeRemoteHostMatch(host,
+                                      projection,
+                                      peer_projection,
+                                      base_specs,
+                                      use_eagle_pop,
+                                      full_groups,
+                                      state_groups,
+                                      codec,
+                                      window_blocks,
+                                      scratch);
+    };
     if (!selected.empty()) {
         const bool evaluated = meta_indexer->ParallelForQuery(selected.size(), [&](size_t begin, size_t end) {
+            std::vector<SpecBits> scratch(key_count);
             for (size_t i = begin; i < end; ++i) {
-                auto &match = matches[selected[i]];
-                match.global = ComputeRemoteHostMatch(match.host_ip_port,
-                                                      projection,
-                                                      base_specs,
-                                                      enable_p2p,
-                                                      use_eagle_pop,
-                                                      full_groups,
-                                                      state_groups,
-                                                      window_blocks);
+                MetaSearcher::HostCacheMatch &match = matches[selected[i]];
+                match.global = remote_match(match.host_ip_port, scratch);
             }
         });
         if (!evaluated) {
@@ -1428,25 +1584,24 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
             return EC_ERROR;
         }
     }
-    if (needs_tair_candidates && !base_specs.front().empty()) {
-        auto candidates = (*list_candidate_hosts)(medium_filter);
+    if (needs_tair_candidates && base_specs.front().Any()) {
+        std::vector<std::string> candidates = (*list_candidate_hosts)(medium_filter);
         candidates.erase(std::remove_if(candidates.begin(),
                                         candidates.end(),
                                         [&projection](const std::string &host) {
-                                            return projection.front().hosts.find(host) !=
-                                                   projection.front().hosts.end();
+                                            return FindHostValue(projection.front().hosts, host) != nullptr;
                                         }),
                          candidates.end());
         std::mt19937_64 random(std::hash<std::string>{}(request_context->trace_id()));
         std::shuffle(candidates.begin(), candidates.end(), random);
         const size_t available_slots = top_k_host_count - matches.size();
         size_t added = 0;
-        for (const auto &host : candidates) {
+        std::vector<SpecBits> scratch(key_count);
+        for (const std::string &host : candidates) {
             if (added == available_slots) {
                 break;
             }
-            const auto global = ComputeRemoteHostMatch(
-                host, projection, base_specs, enable_p2p, use_eagle_pop, full_groups, state_groups, window_blocks);
+            const int64_t global = remote_match(host, scratch);
             if (global > 0) {
                 matches.push_back({host, 0, global});
                 ++added;
@@ -1704,8 +1859,10 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                 callbacks,
                 medium_set,
                 true,
+                0,
+                nullptr,
                 [&candidate_hosts, &required_spec_names, &seen_words, &host_present, spec_word_count](
-                    std::string_view host, std::string_view spec_name, bool, std::string_view) {
+                    std::string_view host, std::string_view spec_name, bool, std::string_view, bool) {
                     const auto host_it = std::lower_bound(candidate_hosts.begin(),
                                                           candidate_hosts.end(),
                                                           host,

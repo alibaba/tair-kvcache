@@ -19,6 +19,15 @@ public:
         return EC_OK;
     }
 
+    virtual size_t GetMaxEntrySize() const noexcept { return 0; }
+
+    virtual bool EstimateEntrySize(const CacheLocationMap & /*locations*/,
+                                   const PropertyMap & /*properties*/,
+                                   size_t &out_entry_bytes) const noexcept {
+        out_entry_bytes = 0;
+        return false;
+    }
+
     // Bring base-class write overloads into scope (without previous_error_codes).
     using MetaStorageBackend::Delete;
     using MetaStorageBackend::DeleteLocations;
@@ -62,6 +71,11 @@ public:
                                                const CacheLocationMapVector &locations,
                                                const PropertyMapVector &properties,
                                                const std::vector<ErrorCode> &previous_error_codes) noexcept = 0;
+
+protected:
+    static size_t PerShardCapacity(size_t capacity, size_t num_shards) noexcept {
+        return capacity / num_shards + (capacity % num_shards != 0);
+    }
 };
 
 } // namespace kv_cache_manager

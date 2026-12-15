@@ -250,9 +250,10 @@ private:
                                 const CacheLocationMapVector &locations,
                                 const PropertyMapVector &properties,
                                 const std::vector<ErrorCode> &get_error_codes,
-                                // Reports whether every source entry and
-                                // conditional cache write completed safely.
-                                bool *out_success = nullptr) noexcept;
+                                int64_t max_locations_per_key,
+                                int64_t max_key_shard_percent,
+                                int64_t &skipped_dirty_keys,
+                                bool &out_success) noexcept;
     // Fill missing keys from persistent into cache during Recover. Returns
     // false when a backend violates the positional response contract or the
     // full pre-update value cannot be made available safely.
