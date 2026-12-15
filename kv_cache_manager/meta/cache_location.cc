@@ -3,6 +3,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <google/protobuf/stubs/strutil.h>
+
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/meta/common.h"
 namespace kv_cache_manager {
@@ -125,6 +127,43 @@ bool IsBlockMaskValid(const BlockMask &mask, size_t size) {
 }
 
 CacheLocation::CacheLocation() = default;
+
+void CacheLocation::set_cache_key_meta(std::string_view value) {
+    const bool fits_inline = value.size() == 1 && value.front() != '\0';
+    inline_key_meta_ = fits_inline ? value.front() : '\0';
+    if (!value.empty() && !fits_inline) {
+        extended_key_meta_.Ensure().key_meta.assign(value);
+    } else if (extended_key_meta_.value) {
+        extended_key_meta_.value->key_meta.clear();
+        extended_key_meta_.DropIfEmpty();
+    }
+}
+
+void CacheLocation::WriteCacheKeyMeta(rapidjson::Writer<rapidjson::StringBuffer> &writer) const {
+    const auto meta = cache_key_meta();
+    if (!meta.empty()) {
+        std::string encoded;
+        google::protobuf::Base64Escape(google::protobuf::StringPiece(meta.data(), meta.size()), &encoded);
+        Put(writer, "cache_key_meta", encoded);
+    }
+}
+
+bool CacheLocation::ParseCacheKeyMeta(const rapidjson::Value &value) {
+    const auto member = value.FindMember("cache_key_meta");
+    if (member == value.MemberEnd()) {
+        set_cache_key_meta("");
+        return true;
+    }
+    std::string decoded;
+    if (!member->value.IsString() ||
+        member->value.GetStringLength() > 4 * ((kMaxCacheKeyMetaBytes + 2) / 3) ||
+        !google::protobuf::Base64Unescape({member->value.GetString(), member->value.GetStringLength()}, &decoded) ||
+        decoded.size() > kMaxCacheKeyMetaBytes) {
+        return false;
+    }
+    set_cache_key_meta(decoded);
+    return true;
+}
 
 bool CacheLocation::FromJsonStringInterned(const std::string &json,
                                            LocationIdInterner &id_interner,

@@ -118,11 +118,12 @@ kvcm.service.grpc_memory_quota_bytes=0
 # 环境变量形式：kvcm_service_http_report_event_body_budget_bytes。
 kvcm.service.http_report_event_body_budget_bytes=0
 
-# Meta gRPC 默认 2 个轮询线程；必须是正整数。所有轮询线程共享一个 CQ。
+# Meta gRPC CompletionQueue 轮询线程数，每个 poller 独占 1 个 ServerCompletionQueue。
+# 0 表示自动取 clamp(hardware_concurrency() / 4, 2, 32)；正数使用固定值。
 # 承担网络推进、protobuf 请求解析和完成事件处理；不执行业务，不计入 grpc_max_threads。
 # 独立 Admin Server 保留同步框架，不创建这些轮询线程。修改后需要重启。
 # 环境变量形式：kvcm_service_grpc_cq_thread_num。
-kvcm.service.grpc_cq_thread_num=2
+kvcm.service.grpc_cq_thread_num=0
 
 # Meta HTTP/gRPC 共享业务池。Admin、健康检查、Debug、Optimizer 保留原执行路径。
 # 正数为显式 worker 数。0 优先沿用正数 grpc_max_threads，否则使用 max(2, hardware_concurrency())。
@@ -168,6 +169,10 @@ kvcm.meta_query.chunk_size=128
 # CacheReclaimer 基础采样量，默认 100。GROUP_LRU 按有效 Instance 数计算 Group 预算后重新分配，
 # 该模式下此值不是单个 Instance 的硬上限；各模式的预算规则见下文。
 kvcm.cache_reclaimer.key_sampling_size_total=100
+
+# 单个采样任务的 key 数和单次删除请求的批大小。
+kvcm.cache_reclaimer.key_sampling_size_per_task=1000
+kvcm.cache_reclaimer.del_batch_size=1000
 
 # CacheReclaimer 删除 Future 在 delay 结束后可继续抵扣水位的最长时间；到期只关闭 credit，
 # 不取消底层删除。默认 60000ms。
@@ -458,6 +463,8 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 }
 ```
 
+`cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
+
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
 `local` 元数据后端可在 `storage_uri` 中单独设置 `num_item_mutex_shard_bits`（默认 16，最大 24）；
@@ -499,7 +506,7 @@ Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式�
 | 参数 | 默认值 | 含义 |
 |---|---|---|
 | `kvcm.cache_reclaimer.group_lru_max_sampling_size` | `65536` | 单个 Group 一轮的总采样名额上限；不足以覆盖全部 Instance 时按队列轮转采样子集 |
-| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `10` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
+| `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
 采样总量受限、部分 Instance 收集失败，或去重及 Location 过滤后有效候选不足时，Group batch 同步缩小以保持采样 / 删除比例；非空候选至少保留一个删除名额，避免小尾部因取整无法清空。单次 Instance 采样仍小于 `65536`。纯 Local 或 cached 恢复完成且实际采样后端为 Local 时，同一 Instance 使用一个采样任务，不因提高采样预算而并行拆分；纯 Redis、恢复中的 cached 保留有界任务拆分，不同 Instance 仍可并行。采样按“一半基础份额、一半按 key 数分配”扩大冷候选覆盖，不是严格全量 LRU。详见 [Group LRU 设计](design/cache_reclaimer_group_lru.md)。

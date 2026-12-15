@@ -34,6 +34,13 @@ bool ParseUint32Setting(const std::string &value, uint32_t &out) {
 
 } // namespace
 
+uint32_t ServerConfig::ResolveServiceGrpcCqThreadNum(unsigned int hardware_threads) const {
+    if (service_grpc_cq_thread_num_ > 0) {
+        return service_grpc_cq_thread_num_;
+    }
+    return std::clamp(hardware_threads / 4, 2u, 32u);
+}
+
 uint32_t ServerConfig::ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const {
     if (service_worker_thread_num_ > 0) {
         return service_worker_thread_num_;
@@ -133,8 +140,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.service.grpc_cq_thread_num",
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
-                ParseUint32Setting(value, config->service_grpc_cq_thread_num_) &&
-                config->service_grpc_cq_thread_num_ > 0;
+                ParseUint32Setting(value, config->service_grpc_cq_thread_num_);
      }},
     {"kvcm.service.worker_thread_num",
      [](const std::string &value, ServerConfig *config) {
@@ -474,7 +480,7 @@ void ServerConfig::UpdateDefaultConfig() {
     service_grpc_max_threads_ = 0;
     service_grpc_memory_quota_bytes_ = 0;
     http_report_event_body_budget_bytes_ = 0;
-    service_grpc_cq_thread_num_ = 2;
+    service_grpc_cq_thread_num_ = 0;
     service_worker_thread_num_ = 0;
     service_worker_queue_capacity_ = 2048;
     service_worker_shutdown_mode_ = "discard_pending";
@@ -496,8 +502,8 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
     cache_reclaimer_key_sampling_size_total_ = 100;
-    cache_reclaimer_key_sampling_size_per_task_ = 100;
-    cache_reclaimer_del_batch_size_ = 100;
+    cache_reclaimer_key_sampling_size_per_task_ = 1000;
+    cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
     cache_reclaimer_inflight_delete_timeout_ms_ = 60000;
@@ -506,7 +512,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_pending_delete_handler_limit_ = 1024;
     cache_reclaimer_pending_bytes_limit_ = 4ULL * 1024 * 1024 * 1024 * 1024;
     cache_reclaimer_group_lru_max_sampling_size_ = 65536;
-    cache_reclaimer_group_lru_min_sampling_ratio_ = 10;
+    cache_reclaimer_group_lru_min_sampling_ratio_ = 4;
     cache_reclaimer_group_lru_max_delete_requests_per_round_ = 128;
     cache_gc_enabled_ = true;
     cache_gc_scan_interval_ms_ = 100;

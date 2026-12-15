@@ -1,6 +1,6 @@
 #include "kv_cache_manager/common/standard_uri.h"
 
-#include <sstream>
+#include <charconv>
 
 namespace kv_cache_manager {
 
@@ -50,6 +50,62 @@ std::string_view ConsumeField(std::string_view &text, char delimiter) {
     const std::string_view field = text.substr(0, end);
     text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
     return field;
+}
+
+std::string FormatUri(const std::string &protocol,
+                      const std::string &user_info,
+                      const std::string &hostname,
+                      int64_t port,
+                      const std::string &path,
+                      const std::map<std::string, std::string> &params,
+                      const std::string *extra_key,
+                      const std::string *extra_value) {
+    const bool has_extra = extra_key != nullptr;
+    size_t estimated_size = protocol.size() + user_info.size() + hostname.size() + path.size() + 24;
+    if (has_extra) {
+        estimated_size += extra_key->size() + extra_value->size() + 2;
+    }
+    for (const auto &[param_key, param_value] : params) {
+        estimated_size += param_key.size() + param_value.size() + 2;
+    }
+    std::string result;
+    result.reserve(estimated_size);
+    result.append(protocol).append("://");
+    if (!user_info.empty()) {
+        result.append(user_info).push_back('@');
+    }
+    result.append(hostname);
+    if (port > 0) {
+        result.push_back(':');
+        result.append(std::to_string(port));
+    }
+    if (!path.empty()) {
+        result.append(path);
+    }
+    if (!params.empty() || has_extra) {
+        result.push_back('?');
+        bool first = true;
+        bool extra_written = !has_extra;
+        auto append_param = [&result, &first](const std::string &param_key, const std::string &param_value) {
+            if (!first) {
+                result.push_back('&');
+            }
+            result.append(param_key).push_back('=');
+            result.append(param_value);
+            first = false;
+        };
+        for (const auto &[param_key, param_value] : params) {
+            if (!extra_written && *extra_key < param_key) {
+                append_param(*extra_key, *extra_value);
+                extra_written = true;
+            }
+            append_param(param_key, param_value);
+        }
+        if (!extra_written) {
+            append_param(*extra_key, *extra_value);
+        }
+    }
+    return result;
 }
 
 } // namespace
@@ -139,76 +195,14 @@ std::string StandardUri::ToUriString() const {
     if (!Valid()) {
         return "";
     }
-    std::ostringstream ss;
-    ss << protocol_ << "://";
-    if (!user_info_.empty()) {
-        ss << user_info_ << "@";
-    }
-    ss << hostname_;
-    if (port_ > 0) {
-        ss << ":" << port_;
-    }
-    if (!path_.empty()) {
-        ss << path_;
-    }
-    if (!params_.empty()) {
-        ss << '?';
-        bool first = true;
-        for (const auto &kv : params_) {
-            if (!first)
-                ss << '&';
-            ss << kv.first << '=' << kv.second;
-            first = false;
-        }
-    }
-    return ss.str();
+    return FormatUri(protocol_, user_info_, hostname_, port_, path_, params_, nullptr, nullptr);
 }
 
 std::string StandardUri::ToUriStringWithExtraParam(const std::string &key, const std::string &value) const {
     if (!Valid() || key.empty() || HasParam(key)) {
         return "";
     }
-
-    size_t estimated_size =
-        protocol_.size() + user_info_.size() + hostname_.size() + path_.size() + key.size() + value.size() + 8;
-    for (const auto &[param_key, param_value] : params_) {
-        estimated_size += param_key.size() + param_value.size() + 2;
-    }
-    std::string result;
-    result.reserve(estimated_size);
-    result.append(protocol_).append("://");
-    if (!user_info_.empty()) {
-        result.append(user_info_).push_back('@');
-    }
-    result.append(hostname_);
-    if (port_ > 0) {
-        result.push_back(':');
-        result.append(std::to_string(port_));
-    }
-    result.append(path_);
-    result.push_back('?');
-
-    bool first = true;
-    bool extra_written = false;
-    auto append_param = [&result, &first](const std::string &param_key, const std::string &param_value) {
-        if (!first) {
-            result.push_back('&');
-        }
-        result.append(param_key).push_back('=');
-        result.append(param_value);
-        first = false;
-    };
-    for (const auto &[param_key, param_value] : params_) {
-        if (!extra_written && key < param_key) {
-            append_param(key, value);
-            extra_written = true;
-        }
-        append_param(param_key, param_value);
-    }
-    if (!extra_written) {
-        append_param(key, value);
-    }
-    return result;
+    return FormatUri(protocol_, user_info_, hostname_, port_, path_, params_, &key, &value);
 }
 
 StandardUri StandardUri::FromUri(const std::string &source) {

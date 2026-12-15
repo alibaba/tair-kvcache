@@ -7,6 +7,26 @@ using namespace kv_cache_manager;
 
 class CacheLocationTest : public TESTBASE {};
 
+TEST_F(CacheLocationTest, OpaqueKeyMetaSurvivesCopyAndStorageRecovery) {
+    CacheLocation loc;
+    const auto legacy_json = loc.ToJsonString();
+    for (const auto &meta : {std::string("P"), std::string("\0", 1), std::string("\xff\0D", 3), std::string(256, 'm')}) {
+        loc.set_cache_key_meta(meta);
+        CacheLocation copy(loc);
+        loc.set_cache_key_meta("");
+        ASSERT_EQ(meta, copy.cache_key_meta());
+        CacheLocation moved(std::move(copy));
+        EXPECT_EQ(meta, moved.cache_key_meta());
+        const auto json = moved.ToJsonString();
+        EXPECT_EQ(std::string::npos, json.find('\xff'));
+        LocationIdInterner interner;
+        ASSERT_TRUE(loc.FromJsonStringInterned(json, interner));
+        EXPECT_EQ(meta, loc.cache_key_meta());
+        ASSERT_TRUE(loc.FromJsonString(legacy_json));
+        EXPECT_TRUE(loc.cache_key_meta().empty());
+    }
+}
+
 TEST_F(CacheLocationTest, DefaultLocationSpecChecksumIsAbsent) {
     LocationSpec spec("tp0", "file://x/y?offset=0&size=1024");
     EXPECT_EQ(spec.checksum(), "");
@@ -70,6 +90,28 @@ TEST_F(CacheLocationTest, UserDataRoundTripsAndOldRecordsClearPresence) {
     EXPECT_EQ(user_data->userdata2, parsed.object_user_data()->userdata2);
     ASSERT_TRUE(parsed.FromJsonString(old.ToJsonString()));
     EXPECT_FALSE(parsed.object_user_data());
+}
+
+TEST_F(CacheLocationTest, KeyMetaAndObjectUserDataSurviveIndependentUpdates) {
+    CacheLocation original;
+    original.set_cache_key_meta("producer");
+    auto data = std::make_shared<KvMetaObjectUserData>();
+    data->userdata1 = 17;
+    original.set_object_user_data(data);
+
+    CacheLocation decoded;
+    ASSERT_TRUE(decoded.FromJsonString(original.ToJsonString()));
+    EXPECT_EQ("producer", decoded.cache_key_meta());
+    ASSERT_TRUE(decoded.object_user_data());
+    EXPECT_EQ(17, decoded.object_user_data()->userdata1);
+
+    CacheLocation copy = decoded;
+    copy.set_cache_key_meta("p");
+    copy.set_cache_key_meta("");
+    EXPECT_EQ(data->userdata1, copy.object_user_data()->userdata1);
+    decoded.set_object_user_data(nullptr);
+    EXPECT_EQ("producer", decoded.cache_key_meta());
+    EXPECT_FALSE(decoded.object_user_data());
 }
 
 TEST_F(CacheLocationTest, ObjectUserDataSurvivesIndependentLocationCopies) {

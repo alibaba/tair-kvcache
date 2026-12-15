@@ -89,6 +89,9 @@ public:
         std::unordered_set<const CacheLocation *> unknown;
 
         StorageLocationExistState GetState(const CacheLocation *loc) const {
+            if (missing.empty() && unknown.empty()) {
+                return StorageLocationExistState::PRESENT;
+            }
             if (missing.count(loc) != 0) {
                 return StorageLocationExistState::MISSING;
             }
@@ -99,8 +102,8 @@ public:
         }
 
         bool IsPresent(const CacheLocation *loc) const { return GetState(loc) == StorageLocationExistState::PRESENT; }
-        bool IsMissing(const CacheLocation *loc) const { return missing.count(loc) != 0; }
-        bool IsUnknown(const CacheLocation *loc) const { return unknown.count(loc) != 0; }
+        bool IsMissing(const CacheLocation *loc) const { return !missing.empty() && missing.count(loc) != 0; }
+        bool IsUnknown(const CacheLocation *loc) const { return !unknown.empty() && unknown.count(loc) != 0; }
 
         void Merge(const StorageLocationExistResult &other) {
             missing.insert(other.missing.begin(), other.missing.end());
@@ -144,7 +147,8 @@ public:
                           CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy,
                           const CheckLocDataExistFunc &check_loc_data_exist,
-                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
@@ -159,7 +163,8 @@ public:
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
                                    const CheckLocDataExistFunc &check_loc_data_exist,
-                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                   const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const KeyVector &keys,
                                             LocationsPerKey &out_locations,
@@ -215,7 +220,8 @@ public:
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                          const std::vector<std::string> &requested_specs = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -289,7 +295,8 @@ public:
     ErrorCode BatchAddLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
-                               std::vector<AddLocationResult> &out_results);
+                               std::vector<AddLocationResult> &out_results,
+                               const LocationIdVector &metadata_source_ids = {});
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.
@@ -543,10 +550,11 @@ public:
                                    const KeyVector &keys,
                                    const LocationIdsPerKey &location_ids_per_key,
                                    std::vector<std::vector<ErrorCode>> &out_per_location_ec,
-                                   const std::vector<std::vector<std::string>> &expected_location_values = {},
-                                   bool adjust_storage_usage = true,
-                                   bool adjust_reclaimed_key_count = true,
-                                   bool maintenance_no_touch = false);
+                                   const std::vector<std::vector<std::string>> &expected_location_values,
+                                   bool adjust_storage_usage,
+                                   bool adjust_reclaimed_key_count,
+                                   bool maintenance_no_touch,
+                                   bool force_delete_on_noent);
     using LocationVisitor =
         std::function<void(KeyType block_key, const std::string &location_id, const CacheLocation &location)>;
     ErrorCode VisitAllLocations(RequestContext *request_context, size_t scan_batch_size, LocationVisitor visitor);
@@ -612,7 +620,8 @@ private:
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                          const std::vector<std::string> &requested_specs) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;

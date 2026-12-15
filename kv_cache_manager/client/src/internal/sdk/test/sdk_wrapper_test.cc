@@ -199,14 +199,14 @@ extern "C" ssize_t __wrap_readlink(const char *path, char *target, size_t size) 
 TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsErdmaBuffer) {
     std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), &fclose);
     ASSERT_NE(file, nullptr);
-    const auto &span = *init_params_.regist_span;
+    const RegistSpan &span = *init_params_.regist_span;
     SharedMemoryRegistration registration{span.base, span.size, fileno(file.get())};
     SdkWrapper wrapper;
     SharedMemoryRegistration prepared;
 
     // The empty file reports zero size. Simulate only its eRDMA procfs link.
     erdma_fd_path = "/proc/self/fd/" + std::to_string(registration.fd);
-    auto ec = wrapper.PrepareSharedMemoryRegistration(registration, prepared);
+    const ClientErrorCode ec = wrapper.PrepareSharedMemoryRegistration(registration, prepared);
     erdma_fd_path.clear();
 
     ASSERT_EQ(ER_OK, ec);

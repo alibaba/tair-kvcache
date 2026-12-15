@@ -168,6 +168,7 @@ PutBlockMask(rapidjson::Writer<rapidjson::StringBuffer> &writer, const std::stri
 }
 class CacheLocation : public Jsonizable {
 public:
+    static constexpr size_t kMaxCacheKeyMetaBytes = 256;
     CacheLocation();
     CacheLocation(const CacheLocation &other) = default;
     CacheLocation &operator=(const CacheLocation &) = default;
@@ -205,7 +206,8 @@ public:
         Put(writer, "spec_size", spec_size());
         Put(writer, "create_time", create_time_);
         Put(writer, "location_specs", location_specs_);
-        const auto user_data = object_user_data();
+        WriteCacheKeyMeta(writer);
+        const auto &user_data = object_user_data();
         if (user_data && user_data->userdata1) {
             Put(writer, "userdata1", *user_data->userdata1);
         }
@@ -241,6 +243,13 @@ public:
         packed_sizes_ = (packed_sizes_ & kValidatedTotalSizeMask) | (stored << kSpecSizeShift);
     }
     void set_create_time(int64_t create_time) { create_time_ = create_time; }
+    void set_cache_key_meta(std::string_view value);
+    [[nodiscard]] std::string_view cache_key_meta() const {
+        if (inline_key_meta_ != '\0') {
+            return {&inline_key_meta_, 1};
+        }
+        return extended_key_meta_.value ? std::string_view(extended_key_meta_.value->key_meta) : std::string_view("");
+    }
     void push_location_spec(LocationSpec &&location_spec) {
         ClearValidatedTotalSize();
         location_specs_.push_back(std::move(location_spec));
@@ -277,16 +286,15 @@ public:
     }
 
     void set_object_user_data(std::shared_ptr<const KvMetaObjectUserData> value) {
-        if (!value) {
-            object_user_data_.value.reset();
-        } else if (object_user_data_.value) {
-            *object_user_data_.value = std::move(value);
-        } else {
-            object_user_data_.value = std::make_unique<ObjectUserData::Payload>(std::move(value));
+        if (value) {
+            extended_key_meta_.Ensure().user_data = std::move(value);
+        } else if (extended_key_meta_.value) {
+            extended_key_meta_.value->user_data.reset();
+            extended_key_meta_.DropIfEmpty();
         }
     }
     [[nodiscard]] std::shared_ptr<const KvMetaObjectUserData> object_user_data() const noexcept {
-        return object_user_data_.value ? *object_user_data_.value : nullptr;
+        return extended_key_meta_.value ? extended_key_meta_.value->user_data : nullptr;
     }
     [[nodiscard]] const std::vector<LocationSpec> &location_specs() const { return location_specs_; }
     [[nodiscard]] std::vector<LocationSpec> &mutable_location_specs() {
@@ -310,6 +318,9 @@ public:
         // Shared ID/name ownership can change after insertion; charge their
         // text per item so LRU accounting stays stable.
         size_t usage = sizeof(CacheLocation);
+        if (extended_key_meta_.value) {
+            usage += sizeof(ExtendedKeyMeta::Payload) + EstimateStringPayloadCharge(extended_key_meta_.value->key_meta);
+        }
         if (id_) {
             usage += id_is_interned_ ? id_->size()
                                      : sizeof(std::string) + sizeof(void *) * 2 + EstimateStringPayloadCharge(*id_);
@@ -321,9 +332,8 @@ public:
                 usage += spec.checksum().size() + 1;
             }
         }
-        if (object_user_data_.value) {
-            const auto &user_data = *object_user_data_.value;
-            usage += sizeof(ObjectUserData::Payload) + sizeof(KvMetaObjectUserData) + 2 * sizeof(void *);
+        if (const auto &user_data = object_user_data()) {
+            usage += sizeof(KvMetaObjectUserData) + 2 * sizeof(void *);
             if (user_data->userdata2) {
                 usage += EstimateStringPayloadCharge(*user_data->userdata2);
             }
@@ -332,20 +342,40 @@ public:
     }
 
 private:
-    // Ordinary cache locations have no userdata. Allocate a holder only when
-    // present, and keep its immutable payload shared across location copies.
-    struct ObjectUserData {
-        using Payload = std::shared_ptr<const KvMetaObjectUserData>;
-        std::unique_ptr<Payload> value;
+    void WriteCacheKeyMeta(rapidjson::Writer<rapidjson::StringBuffer> &writer) const;
+    bool ParseCacheKeyMeta(const rapidjson::Value &value);
 
-        ObjectUserData() = default;
-        ObjectUserData(const ObjectUserData &other) { *this = other; }
-        ObjectUserData &operator=(const ObjectUserData &other) {
+    // One-byte nonzero producer tags fit in the existing tail padding. Other
+    // opaque values have independent ownership when a location is copied.
+    struct ExtendedKeyMeta {
+        struct Payload {
+            std::string key_meta;
+            std::shared_ptr<const KvMetaObjectUserData> user_data;
+        };
+        std::unique_ptr<Payload> value;
+        Payload &Ensure() {
+            if (!value) {
+                value = std::make_unique<Payload>();
+            }
+            return *value;
+        }
+        void DropIfEmpty() {
+            if (value && value->key_meta.empty() && !value->user_data) {
+                value.reset();
+            }
+        }
+        ExtendedKeyMeta() = default;
+        ExtendedKeyMeta(const ExtendedKeyMeta &other) {
+            if (other.value) {
+                value = std::make_unique<Payload>(*other.value);
+            }
+        }
+        ExtendedKeyMeta &operator=(const ExtendedKeyMeta &other) {
             value = other.value ? std::make_unique<Payload>(*other.value) : nullptr;
             return *this;
         }
-        ObjectUserData(ObjectUserData &&) noexcept = default;
-        ObjectUserData &operator=(ObjectUserData &&) noexcept = default;
+        ExtendedKeyMeta(ExtendedKeyMeta &&) noexcept = default;
+        ExtendedKeyMeta &operator=(ExtendedKeyMeta &&) noexcept = default;
     };
 
     static size_t EstimateStringPayloadCharge(const std::string &value) noexcept {
@@ -407,7 +437,7 @@ private:
             user_data.userdata2.emplace(second->value.GetString(), second->value.GetStringLength());
         }
         set_object_user_data(user_data.empty() ? nullptr : std::make_shared<const KvMetaObjectUserData>(std::move(user_data)));
-        return true;
+        return ParseCacheKeyMeta(rapid_value);
     }
 
     static constexpr uint64_t kSpecSizeShift = 48;
@@ -417,7 +447,6 @@ private:
     void ClearValidatedTotalSize() { packed_sizes_ |= kValidatedTotalSizeMask; }
 
     InternedLocationId id_;
-    ObjectUserData object_user_data_;
     int64_t create_time_ = 0;
     std::vector<LocationSpec> location_specs_;
     // Pure-local ReportEvent has already validated every URI and summed its
@@ -427,10 +456,12 @@ private:
     // retained specs are also proven valid. It is intentionally not
     // serialized, so recovered values fail closed and validate again.
     uint64_t packed_sizes_ = kUnknownValidatedTotalSize;
+    ExtendedKeyMeta extended_key_meta_;
     CacheLocationStatus status_ = CacheLocationStatus::CLS_NEW;
     DataStorageType type_ = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
     bool id_is_interned_ = false;
     bool spec_size_overflow_ = false;
+    char inline_key_meta_ = '\0';
 };
 
 using CacheLocationConstPtr = std::shared_ptr<const CacheLocation>;

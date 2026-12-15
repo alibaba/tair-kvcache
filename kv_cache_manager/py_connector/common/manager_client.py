@@ -498,7 +498,7 @@ class KvCacheManagerClient:
     def start_write_cache(
         self, data: Mapping[str, Any], check_response: bool = True
     ) -> Dict[str, Any]:
-        """Start writing cache data"""
+        """Start writing cache data, optionally with Base64 block tags and a refresh target."""
         return self._make_api_request("/api/startWriteCache", data, check_response)
 
     def finish_write_cache(

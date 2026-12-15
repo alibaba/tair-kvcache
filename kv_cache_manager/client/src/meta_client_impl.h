@@ -81,6 +81,7 @@ private:
     const ClientConfig *GetClientConfig() const;
     const ClientConfig *GetClientConfigUnsafe() const;
     const std::string &GetInstanceId() const;
+    static ClientErrorCode GetMetadataStub(MetaClient &client, Stub *&stub, std::string &instance_id);
 
 private:
     friend class MetaClient;

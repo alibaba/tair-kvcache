@@ -163,6 +163,10 @@ public:
                                  const CacheLocationMap &locations,
                                  const PropertyMap &properties,
                                  bool replace) noexcept override;
+    size_t GetMaxEntrySize() const noexcept override;
+    bool EstimateEntrySize(const CacheLocationMap &locations,
+                           const PropertyMap &properties,
+                           size_t &out_entry_bytes) const noexcept override;
     int64_t GetOldestAccessTime() const noexcept override;
 
 private:
@@ -189,6 +193,7 @@ private:
     ErrorCode PublishItem(KeyType key, const std::shared_ptr<SimpleKVCacheItem> &item, bool replace);
     static void DeleteCacheValue(Cache::ObjectPtr value, MemoryAllocator *allocator);
     static size_t EstimateEntryOverhead() noexcept;
+    static size_t NewEntryBytes(size_t item_size) noexcept;
     uint32_t ShardIndex(KeyType key) const noexcept;
     std::vector<ErrorCode> ReadMaps(const KeyTypeVec &keys, CacheLocationMapVector &out_locations);
     std::vector<ErrorCode> ReadIds(const KeyTypeVec &keys, LocationIdsPerKey &out_location_ids);

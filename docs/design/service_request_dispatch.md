@@ -15,7 +15,7 @@ flowchart LR
     F --> I[网络响应]
 ```
 
-gRPC 使用 AsyncService，多个 poller 共享一个 CQ，避免接收注册在不同 pollset 间迁移；HTTP 先检查队列是否满/关闭，队满时直接返回
+gRPC 使用 AsyncService，每个 poller 独占一个 `ServerCompletionQueue` 及独立受理状态，消除多 poller 共享单 CQ 的锁争用；HTTP 先检查队列是否满/关闭，队满时直接返回
 SERVICE_BUSY，避免在 IO 线程解析最终会被拒绝的大 JSON。检查通过后仍由 TrySubmit
 原子决定入队，前置检查不预留槽位。非过载请求在 IO 解析 JSON 后挂起协程，Future 完成后回到原 IO executor 组装响应。
 过载响应使用服务端生成的 request_id；未解析的非法 JSON 同样优先返回过载状态。
@@ -46,7 +46,7 @@ gRPC Call 持有请求、响应、ServerContext 和 writer，最后 Finish CQ �
 |---|---|---|
 | `kvcm.service.worker_thread_num` | `0` | 正数指定 worker 数；0 沿用正数 `grpc_max_threads`，否则取 `max(2, hardware_concurrency())` |
 | `kvcm.service.worker_queue_capacity` | `2048` | 普通请求的入队上限，不含运行中请求。显式 0 不限制 |
-| `kvcm.service.grpc_cq_thread_num` | `2` | CQ poller 数，必须为正数 |
+| `kvcm.service.grpc_cq_thread_num` | `0` | CQ poller 数（每 poller 独立 1 个 CQ）；0 自动取 `clamp(hardware_concurrency() / 4, 2, 32)`，正数显式指定 |
 | `kvcm.service.worker_shutdown_mode` | `discard_pending` | 也支持 drain |
 
 支持配置文件、`-e key=value` 和将点替换为下划线的环境变量，重启生效。

@@ -543,19 +543,20 @@ PYBIND11_MODULE(kvcm_py_client, module) {
              py::arg("read_execution_id"),
              py::arg("deadline_ms"),
              py::call_guard<py::gil_scoped_release>())
-        .def("QueryReadBufferSafetyWithTimeout",
-             [](kvcm::TransferClient &client, const std::string &id, int64_t timeout_ms) {
-                 if (timeout_ms <= 0 || timeout_ms > 60000) {
-                     throw std::invalid_argument("timeout_ms must be between 1 and 60000");
-                 }
-                 const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now().time_since_epoch())
-                                      .count();
-                 return client.QueryReadBufferSafety(id, now + timeout_ms);
-             },
-             py::arg("read_execution_id"),
-             py::arg("timeout_ms") = 1000,
-             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "QueryReadBufferSafetyWithTimeout",
+            [](kvcm::TransferClient &client, const std::string &id, int64_t timeout_ms) {
+                if (timeout_ms <= 0 || timeout_ms > 60000) {
+                    throw std::invalid_argument("timeout_ms must be between 1 and 60000");
+                }
+                const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count();
+                return client.QueryReadBufferSafety(id, now + timeout_ms);
+            },
+            py::arg("read_execution_id"),
+            py::arg("timeout_ms") = 1000,
+            py::call_guard<py::gil_scoped_release>())
         .def("DiscardReadRecovery",
              &kvcm::TransferClient::DiscardReadRecovery,
              py::arg("read_execution_id"),
