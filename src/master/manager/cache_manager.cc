@@ -102,6 +102,13 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
         std::vector<std::string_view> uris;
         std::vector<std::pair<const CacheLocation *, size_t>> location_ends;
     };
+    if (locations.empty()) {
+        return {};
+    }
+    size_t total_uris = 0;
+    for (const CacheLocation *location : locations) {
+        total_uris += location->location_specs().size();
+    }
     std::unordered_map<std::string_view, StorageBatch> batches;
     // Fast path for consecutive URIs targeting the same storage host.
     std::string_view last_authority_prefix;
@@ -117,7 +124,12 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                     continue;
                 }
                 if (!batch) {
-                    last_batch = &batches[host];
+                    auto [it, inserted] = batches.try_emplace(host);
+                    if (inserted) {
+                        it->second.uris.reserve(total_uris);
+                        it->second.location_ends.reserve(locations.size());
+                    }
+                    last_batch = &it->second;
                     // Include the path or query delimiter so a longer hostname or malformed port cannot match.
                     const size_t host_end = host.data() + host.size() - uri.data();
                     const size_t delimiter = uri.find_first_of("/?", host_end);
