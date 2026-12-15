@@ -402,7 +402,7 @@ bool Server::StartRpcServer() {
     }
 
     grpc::ServerBuilder builder;
-    builder.SetMaxReceiveMessageSize(kMetaGrpcMaxReceiveMessageBytes);
+    builder.SetMaxReceiveMessageSize(config_.GetServiceGrpcMaxReceiveMessageBytes());
     const int max_threads =
         ConfigureGrpcServer(builder,
                             config_.GetServiceGrpcMaxThreads(),

@@ -254,6 +254,29 @@ TEST_F(ServerConfigTest, GrpcMaxThreadsEnvironmentOverride) {
     EXPECT_TRUE(config.Check());
 }
 
+TEST_F(ServerConfigTest, GrpcMaxReceiveMessageBytes) {
+    const std::string key = "kvcm.service.grpc_max_receive_message_bytes";
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_EQ(64 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
+    for (const char *value : {"1", "2147483647"}) {
+        SCOPED_TRACE(value);
+        ASSERT_TRUE(config.Parse("", {{key, value}}));
+        EXPECT_EQ(std::stoi(value), config.GetServiceGrpcMaxReceiveMessageBytes());
+    }
+    for (const char *value : {"", "0", "-1", "16MiB", "2147483648"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(config.Parse("", {{key, value}}));
+    }
+    {
+        ScopedEnv env("kvcm_service_grpc_max_receive_message_bytes", "33554432");
+        ASSERT_TRUE(config.Parse("", {{key, "1048576"}}));
+        EXPECT_EQ(32 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
+    }
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_EQ(64 * 1024 * 1024, config.GetServiceGrpcMaxReceiveMessageBytes());
+}
+
 TEST_F(ServerConfigTest, GrpcMemoryQuotaValidation) {
     for (const std::string value : {"0", "1", "134217728", "4294967296", "9223372036854775807"}) {
         SCOPED_TRACE(value);
