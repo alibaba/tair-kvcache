@@ -3,6 +3,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <utility>
 
@@ -78,6 +79,13 @@ public:
                        const int64_t limit,
                        std::string &out_next_cursor,
                        KeyTypeVec &out_keys) noexcept override;
+    ErrorCode GetScanShardCount(int32_t &out_shard_count) noexcept override;
+    ErrorCode ListKeysInShard(RequestContext *request_context,
+                              int32_t shard_idx,
+                              const std::string &cursor,
+                              int64_t limit,
+                              std::string &out_next_cursor,
+                              KeyTypeVec &out_keys) noexcept override;
     ErrorCode ScanLocationsForMaintenance(RequestContext *request_context,
                                           const std::string &cursor,
                                           int64_t limit,
@@ -97,6 +105,12 @@ public:
     ErrorCode DeleteMetaData() noexcept override;
 
 private:
+    ErrorCode ScanKeys(std::optional<int32_t> shard_idx,
+                       const std::string &cursor,
+                       int64_t limit,
+                       std::string &out_next_cursor,
+                       KeyTypeVec &out_keys) noexcept;
+
     // virtual for test
     virtual std::shared_ptr<RedisClient> CreateRedisClient() const;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace kv_cache_manager {
@@ -13,9 +14,30 @@ public:
 };
 
 struct ScopedEnv {
-    ScopedEnv(const char *name, const char *value) : name_(name) { setenv(name, value, 1); }
-    ~ScopedEnv() { unsetenv(name_); }
+    ScopedEnv(const char *name, const char *value) : name_(name) {
+        const char *previous = std::getenv(name_);
+        if (previous) {
+            has_previous_ = true;
+            previous_ = previous;
+        }
+        if (value) {
+            setenv(name_, value, 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+    ~ScopedEnv() {
+        if (has_previous_) {
+            setenv(name_, previous_.c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+    ScopedEnv(const ScopedEnv &) = delete;
+    ScopedEnv &operator=(const ScopedEnv &) = delete;
     const char *name_;
+    bool has_previous_ = false;
+    std::string previous_;
 };
 
 extern template int32_t EnvUtil::GetEnv<int32_t>(const std::string &, const int32_t &);

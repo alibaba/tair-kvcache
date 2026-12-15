@@ -8,6 +8,7 @@
 
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/common/hash/hash.h"
+#include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/meta/types.h"
 
 namespace kv_cache_manager {
@@ -29,6 +30,13 @@ inline int32_t GetShardIndex(KeyType key, size_t shard_mask, uint64_t hash_seed)
 
 inline int32_t GetShardIndex(KeyType key, size_t shard_mask) noexcept {
     return GetShardIndex(key, shard_mask, kDefaultMetaShardHashSeed);
+}
+
+inline int32_t GetRedisClientMaxPoolSize(const StandardUri &uri) {
+    constexpr int32_t kDefaultMaxPoolSize = 16;
+    int32_t size = 0;
+    uri.GetParamAs("client_max_pool_size", size);
+    return size > 0 ? size : kDefaultMaxPoolSize;
 }
 
 class RedisLocationCodec {

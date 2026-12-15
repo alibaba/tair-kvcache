@@ -16,6 +16,7 @@ cc_binary(
     copts = ["-fno-access-control"],
     linkopts = ["-rdynamic"],
     deps = [
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/meta:meta_local_backend",
         "//kv_cache_manager/meta:meta_storage_backend_manager",
         "//kv_cache_manager/meta:utils",
@@ -205,6 +206,7 @@ cc_test(
     deps = [
         "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
         ":meta_storage_backend_testlib",
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:unittest",
         "//kv_cache_manager/meta:cache_location",
         "//kv_cache_manager/meta:common",
@@ -257,6 +259,7 @@ cc_test(
         "redis",
     ],
     deps = [
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:redis_client",
         "//kv_cache_manager/common:unittest",
         "//kv_cache_manager/common/test:redis_test_environment",

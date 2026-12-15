@@ -487,6 +487,20 @@ public:
                                std::string &out_next_cursor,
                                KeyTypeVec &out_keys) noexcept = 0;
 
+    // Zero indicates that the backend only supports ListKeys.
+    virtual ErrorCode GetScanShardCount(int32_t &out_shard_count) noexcept {
+        out_shard_count = 0;
+        return EC_OK;
+    }
+    virtual ErrorCode ListKeysInShard(RequestContext *request_context,
+                                      int32_t shard_idx,
+                                      const std::string &cursor,
+                                      int64_t limit,
+                                      std::string &out_next_cursor,
+                                      KeyTypeVec &out_keys) noexcept {
+        return EC_UNIMPLEMENTED;
+    }
+
     // Scan keys and their full CacheLocationMap for background maintenance.
     // Unlike the online ListKeys/GetLocations path, this operation must not
     // update access/LRU/revisit state or populate another cache tier.

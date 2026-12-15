@@ -1,9 +1,15 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <dlfcn.h>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -82,15 +88,19 @@ public:
 
 class PausedRecoverBackend : public MetaLocalBackend {
 public:
-    explicit PausedRecoverBackend(std::shared_future<void> resume) : resume_(std::move(resume)) {}
+    PausedRecoverBackend(std::shared_future<void> resume, int snapshots)
+        : remaining_(snapshots), resume_(std::move(resume)) {}
 
     std::vector<ErrorCode> Get(RequestContext *ctx,
                                const KeyTypeVec &keys,
                                CacheLocationMapVector &locations,
                                PropertyMapVector &properties) noexcept override {
-        auto results = MetaLocalBackend::Get(ctx, keys, locations, properties);
-        if (pause_next_get_.exchange(false)) {
-            snapshot_ready.set_value();
+        std::vector<ErrorCode> results = MetaLocalBackend::Get(ctx, keys, locations, properties);
+        const int remaining = remaining_.fetch_sub(1);
+        if (remaining > 0) {
+            if (remaining == 1) {
+                snapshot_ready.set_value();
+            }
             resume_.wait();
         }
         return results;
@@ -99,7 +109,7 @@ public:
     std::promise<void> snapshot_ready;
 
 private:
-    std::atomic<bool> pause_next_get_{true};
+    std::atomic<int> remaining_;
     std::shared_future<void> resume_;
 };
 
@@ -237,12 +247,17 @@ public:
                        const int64_t,
                        std::string &out_next_cursor,
                        KeyTypeVec &out_keys) noexcept override {
+        scan_thread_ = std::this_thread::get_id();
+        EXPECT_TRUE(out_keys.empty());
+        EXPECT_TRUE(out_next_cursor.empty());
         ++list_calls_;
         if (list_calls_ <= scan_failures_) {
+            out_keys.push_back(-1);
+            out_next_cursor = "discard";
             return EC_ERROR;
         }
         out_next_cursor = SCAN_BASE_CURSOR;
-        out_keys = {101};
+        out_keys.push_back(101);
         return EC_OK;
     }
 
@@ -250,7 +265,11 @@ public:
                                const KeyTypeVec &keys,
                                CacheLocationMapVector &out_locations,
                                PropertyMapVector &out_properties) noexcept override {
+        get_thread_ = std::this_thread::get_id();
         ++get_calls_;
+        EXPECT_EQ(KeyTypeVec{101}, keys);
+        EXPECT_TRUE(out_locations.empty());
+        EXPECT_TRUE(out_properties.empty());
         if (malformed_get_) {
             out_locations.clear();
             out_properties.clear();
@@ -268,11 +287,62 @@ public:
     int get_calls() const { return get_calls_; }
 
 private:
+    std::thread::id scan_thread_;
+    std::thread::id get_thread_;
     int scan_failures_ = 0;
     int get_failures_ = 0;
     bool malformed_get_ = false;
     int list_calls_ = 0;
     int get_calls_ = 0;
+};
+
+class ShardedRecoverBackend : public MetaLocalBackend {
+public:
+    ErrorCode GetMetaData(FieldMap &metadata) noexcept override {
+        metadata[METADATA_PROPERTY_KEY_COUNT] = estimate_;
+        return estimate_.empty() ? EC_ERROR : EC_OK;
+    }
+    ErrorCode GetScanShardCount(int32_t &count) noexcept override {
+        count = shards_(++checks_);
+        return count < 0 ? EC_TIMEOUT : EC_OK;
+    }
+    ErrorCode ListKeysInShard(RequestContext *ctx,
+                              int32_t shard,
+                              const std::string &cursor,
+                              int64_t limit,
+                              std::string &next,
+                              KeyTypeVec &keys) noexcept override {
+        EXPECT_EQ(nullptr, ctx);
+        EXPECT_TRUE(next.empty() && keys.empty());
+        if (limit == 1) {
+            EXPECT_EQ(0, shard);
+            EXPECT_EQ(SCAN_BASE_CURSOR, cursor);
+            ++probes_;
+            return probe_ec_;
+        }
+        EXPECT_EQ(2, limit);
+        ++pages_;
+        next = SCAN_BASE_CURSOR;
+        keys = {shard + 1};
+        return page_ ? page_(shard, cursor, next, keys) : EC_OK;
+    }
+    std::vector<ErrorCode> Get(RequestContext *ctx,
+                               const KeyTypeVec &keys,
+                               CacheLocationMapVector &locations,
+                               PropertyMapVector &properties) noexcept override {
+        EXPECT_EQ(1u, keys.size());
+        std::vector<ErrorCode> results = MetaLocalBackend::Get(ctx, keys, locations, properties);
+        return read_ && !keys.empty() && !read_(keys.front()) ? std::vector<ErrorCode>{EC_ERROR} : std::move(results);
+    }
+
+private:
+    std::function<int32_t(int)> shards_ = [](int) { return 4; };
+    std::function<ErrorCode(int32_t, const std::string &, std::string &, KeyTypeVec &)> page_;
+    std::function<bool(KeyType)> read_;
+    std::string estimate_ = "8";
+    ErrorCode probe_ec_ = EC_OK;
+    int probes_ = 0;
+    std::atomic<int> checks_{0}, pages_{0};
 };
 
 class FlakyRecoverCacheBackend : public RecoverContractCacheBackend {
@@ -496,9 +566,8 @@ class RecoverFailureLocal : public MetaLocalBackend {
 public:
     using MetaLocalBackend::Delete;
 
-    std::vector<ErrorCode> Delete(RequestContext *ctx,
-                                   const KeyTypeVec &keys,
-                                   const std::vector<ErrorCode> &gate) noexcept override {
+    std::vector<ErrorCode>
+    Delete(RequestContext *ctx, const KeyTypeVec &keys, const std::vector<ErrorCode> &gate) noexcept override {
         if (fail_delete) {
             return std::vector<ErrorCode>(keys.size(), EC_ERROR);
         }
@@ -506,9 +575,9 @@ public:
     }
 
     std::vector<ErrorCode> Get(RequestContext *ctx,
-                                const KeyTypeVec &keys,
-                                CacheLocationMapVector &locations,
-                                PropertyMapVector &properties) noexcept override {
+                               const KeyTypeVec &keys,
+                               CacheLocationMapVector &locations,
+                               PropertyMapVector &properties) noexcept override {
         if (fail_reads) {
             locations.assign(keys.size(), {});
             properties.assign(keys.size(), {});
@@ -702,17 +771,10 @@ public:
         }
     }
 
-    // Spin until recover finishes (dual-backend only). The background thread
-    // scans the (tiny) persistent store and flips to kRunning; a 1 s budget is
-    // plenty under the dummy backend and keeps the test snappy.
     static void WaitRunning(MetaStorageBackendManager &mgr) {
-        for (int i = 0; i < 100; ++i) {
-            if (mgr.GetRecoverState() == MetaStorageBackendManager::RecoverState::kRunning) {
-                return;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        FAIL() << "recover did not finish in time";
+        ASSERT_NE(nullptr, mgr.recoverer_);
+        mgr.recoverer_->Wait();
+        ASSERT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
     }
 
 protected:
@@ -820,9 +882,9 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         BatchMetaData cache_batch = MakeBatch({12});
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
                   mgr.cache_backend_->Put(request_context_.get(),
-                                           cache_batch.batch_keys,
-                                           cache_batch.batch_locations,
-                                           cache_batch.batch_properties));
+                                          cache_batch.batch_keys,
+                                          cache_batch.batch_locations,
+                                          cache_batch.batch_properties));
         const size_t persistent_usage = mgr.persistent_backend_->GetMemUsage();
         const size_t cache_usage = mgr.cache_backend_->GetMemUsage();
         ASSERT_GT(persistent_usage, 0u);
@@ -863,8 +925,6 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         EXPECT_EQ(INT64_MAX, dummy.GetOldestAccessTime());
     }
 }
-
-
 
 TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
     const std::shared_ptr<MetaStorageBackendConfig> config =
@@ -1087,9 +1147,9 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryMaintenanceUsesLocalAndDo
         DeleteLocationsForMaintenance(_, KeyVector{11}, LocationIdsPerKey{{"loc_11"}}, std::vector<ErrorCode>{EC_OK}))
         .WillOnce(Return(std::vector<ErrorCode>{EC_ERROR}));
     int32_t reclaimed = 0;
-    EXPECT_EQ(std::vector<ErrorCode>{EC_OK},
-              mgr.DeleteLocationsForMaintenance(
-                  nullptr, {11}, {{"loc_11"}}, reclaimed, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        std::vector<ErrorCode>{EC_OK},
+        mgr.DeleteLocationsForMaintenance(nullptr, {11}, {{"loc_11"}}, reclaimed, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(0, reclaimed);
     EXPECT_EQ(oldest, mgr.GetOldestAccessTime());
     EXPECT_CALL(*backup, Delete(_, KeyVector{11}, std::vector<ErrorCode>{EC_OK}))
@@ -1111,18 +1171,19 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryOpenRetainsAsyncRecovery)
         ASSERT_EQ(EC_OK, scripted->Init("test", config));
         mgr.persistent_backend_ = std::move(scripted);
         EXPECT_EQ(EC_OK, mgr.Open());
-        ASSERT_TRUE(mgr.recover_thread_.joinable());
-        mgr.recover_thread_.join();
+        ASSERT_NE(nullptr, mgr.recoverer_);
+        mgr.recoverer_->Wait();
         EXPECT_EQ(failures == 0, mgr.GetRecoverState() == MetaStorageBackendManager::RecoverState::kRunning);
     }
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryRecoverUsesPersistentFirstAndKeepsBaseFallback) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "1");
     MetaStorageBackendManager mgr;
     // Destruction also releases the waiter if an assertion exits early.
     std::promise<void> resume;
     InitMemoryPrimary(mgr);
-    auto persistent = std::make_unique<PausedRecoverBackend>(resume.get_future().share());
+    auto persistent = std::make_unique<PausedRecoverBackend>(resume.get_future().share(), 1);
     auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
     ASSERT_EQ(EC_OK, persistent->Init("test", config));
     ASSERT_EQ(EC_OK, persistent->Open());
@@ -1171,7 +1232,7 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryRecoverUsesPersistentFirs
     EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.Delete(nullptr, {12}, {{"loc_12"}}, reclaimed));
     EXPECT_EQ(0, reclaimed);
     resume.set_value();
-    mgr.recover_thread_.join();
+    mgr.recoverer_->Wait();
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
     EXPECT_TRUE(mgr.deleted_keys_.empty());
     EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK, EC_OK}), mgr.GetLocations(nullptr, {11, 12, 13}, maps));
@@ -1418,12 +1479,12 @@ TEST_F(MetaStorageBackendManagerTest, TestCacheOpenFailureRollsBackBothBackends)
     mgr.cache_backend_ = std::make_unique<LifecycleMetaLocalBackend>(cache_calls);
 
     EXPECT_EQ(EC_ERROR, mgr.Open());
-    EXPECT_TRUE(mgr.is_closed_.load(std::memory_order_acquire));
+    EXPECT_FALSE(mgr.opened_);
     EXPECT_EQ(1, persistent_calls->open_calls);
     EXPECT_EQ(1, cache_calls->open_calls);
     EXPECT_EQ(1, persistent_calls->close_calls);
     EXPECT_EQ(1, cache_calls->close_calls);
-    EXPECT_FALSE(mgr.recover_thread_.joinable());
+    EXPECT_FALSE(mgr.recoverer_);
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestPersistentOpenFailureRollsBackBackend) {
@@ -1435,7 +1496,7 @@ TEST_F(MetaStorageBackendManagerTest, TestPersistentOpenFailureRollsBackBackend)
     mgr.persistent_backend_ = std::make_unique<LifecycleMetaLocalBackend>(persistent_calls);
 
     EXPECT_EQ(EC_ERROR, mgr.Open());
-    EXPECT_TRUE(mgr.is_closed_.load(std::memory_order_acquire));
+    EXPECT_FALSE(mgr.recoverer_);
     EXPECT_FALSE(mgr.opened_);
     EXPECT_EQ(1, persistent_calls->open_calls);
     EXPECT_EQ(1, persistent_calls->close_calls);
@@ -1655,9 +1716,688 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverFillMalformedShapesFailClosed) 
     EXPECT_FALSE(backfill_success);
 }
 
+TEST_F(MetaStorageBackendManagerTest, TestParallelRecoverDoesNotReviveDeletedKey) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "3");
+    ScopedEnv batch_size("KVCM_RECOVER_FETCH_BATCH_SIZE", "1");
+    ScopedEnv location_limit("KVCM_RECOVER_MAX_LOCATIONS_PER_KEY", "1");
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
+    config->SetStorageUri("redis://localhost:6379/?persistent_type=async_redis&client_max_pool_size=3");
+    MetaStorageBackendManager mgr;
+    ASSERT_EQ(EC_OK, mgr.Init("parallel", config));
+
+    std::promise<void> resume;
+    auto source = std::make_unique<PausedRecoverBackend>(resume.get_future().share(), 2);
+    std::future<void> both_read = source->snapshot_ready.get_future();
+    ASSERT_EQ(EC_OK, source->Init("parallel", config));
+    BatchMetaData seed = MakeBatch({11, 12});
+    seed.batch_locations[0]["extra"] = MakeLocation("extra", "uri");
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              source->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+    mgr.persistent_backend_ = std::move(source);
+    ASSERT_EQ(EC_OK, mgr.Open());
+    ASSERT_EQ(std::future_status::ready, both_read.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(3u, mgr.recoverer_->worker_count_);
+    EXPECT_EQ(2u, mgr.recoverer_->workers_.size());
+    EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, mgr.Delete(nullptr, {11}));
+    EXPECT_EQ(1u, mgr.deleted_keys_.count(11));
+
+    resume.set_value();
+    ASSERT_NO_FATAL_FAILURE(WaitRunning(mgr));
+    EXPECT_EQ(1, mgr.recoverer_->backfilled_keys_.load());
+    EXPECT_EQ(0, mgr.recoverer_->skipped_dirty_keys_.load()); // Tombstone takes precedence over the location limit.
+    EXPECT_TRUE(mgr.deleted_keys_.empty());
+    CacheLocationMapVector maps;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}), mgr.cache_backend_->GetLocations(nullptr, {11, 12}, maps));
+    ASSERT_EQ(2u, maps.size());
+    EXPECT_EQ(1u, maps[1].count("loc_12"));
+}
+
+class ShardedRecoverTest : public MetaStorageBackendManagerTest {
+protected:
+    void SetUp() override {
+        MetaStorageBackendManagerTest::SetUp();
+        auto source = std::make_unique<ShardedRecoverBackend>();
+        backend_ = source.get();
+        ASSERT_NO_FATAL_FAILURE(InitRecoveringPair(mgr_, std::move(source), false));
+        const BatchMetaData seed = MakeBatch({1, 2, 3, 4, 5, 6, 7, 8});
+        ASSERT_EQ(std::vector<ErrorCode>(8, EC_OK),
+                  backend_->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+        mgr_.deleted_keys_.insert(404);
+        mgr_.recoverer_ = mgr_.CreateRecoverer();
+    }
+
+    void OnBackfill(std::function<bool(KeyType)> check) {
+        auto backfill = [fill = mgr_.CreateRecoverer()->backfill_, check](const KeyTypeVec &keys,
+                                                                          const CacheLocationMapVector &locations,
+                                                                          const PropertyMapVector &properties,
+                                                                          const std::vector<ErrorCode> &results,
+                                                                          int64_t &skipped_dirty_keys,
+                                                                          bool &success) {
+            const int64_t count = fill(keys, locations, properties, results, skipped_dirty_keys, success);
+            success = success && check(keys.front());
+            return count;
+        };
+        mgr_.recoverer_ = std::make_unique<MetaAsyncRecoverer>(
+            "recover", *backend_, 2, backfill, [this] { mgr_.OnRecoverComplete(); });
+    }
+
+    void CheckCached(const KeyTypeVec &keys) {
+        EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr_.GetRecoverState());
+        EXPECT_TRUE(mgr_.deleted_keys_.empty());
+        CacheLocationMapVector maps;
+        ASSERT_EQ(std::vector<ErrorCode>(keys.size(), EC_OK), mgr_.cache_backend_->GetLocations(nullptr, keys, maps));
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(1u, maps.at(i).count("loc_" + std::to_string(keys[i])));
+        }
+    }
+
+    void CheckAborted() {
+        EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr_.GetRecoverState());
+        EXPECT_EQ(1u, mgr_.deleted_keys_.count(404));
+        if (mgr_.recoverer_) {
+            EXPECT_EQ(MetaAsyncRecoverer::State::kAborted, mgr_.recoverer_->state_.load());
+            EXPECT_TRUE(mgr_.recoverer_->workers_.empty() && !mgr_.recoverer_->coordinator_.joinable());
+        }
+    }
+
+    static constexpr std::chrono::seconds timeout{5};
+    ScopedEnv workers_{"KVCM_RECOVER_WORKER_COUNT", "2"};
+    ScopedEnv scan_{"KVCM_RECOVER_SCAN_COUNT", "2"};
+    ScopedEnv batch_{"KVCM_RECOVER_FETCH_BATCH_SIZE", "1"};
+    MetaStorageBackendManager mgr_;
+    ShardedRecoverBackend *backend_ = nullptr;
+};
+
+TEST_F(ShardedRecoverTest, ParallelScanAndRead) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::set<std::thread::id> scans, reads;
+    auto meet = [&](std::set<std::thread::id> &threads) {
+        std::unique_lock<std::mutex> lock(mutex);
+        threads.insert(std::this_thread::get_id());
+        cv.notify_all();
+        return cv.wait_for(lock, timeout, [&] { return threads.size() == 2; });
+    };
+    backend_->page_ = [&](int32_t shard, const std::string &, std::string &, KeyTypeVec &keys) {
+        EXPECT_EQ(1u, mgr_.recoverer_->workers_.size());
+        EXPECT_TRUE(meet(scans));
+        keys.push_back(shard + 5);
+        return EC_OK;
+    };
+    backend_->read_ = [&](KeyType) { return meet(reads); };
+    ASSERT_TRUE(mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(1u, scans.count(std::this_thread::get_id()));
+    EXPECT_EQ(scans, reads);
+    EXPECT_EQ(6, backend_->checks_.load());
+    EXPECT_EQ(8, mgr_.recoverer_->estimated_total_keys_);
+    CheckCached({1, 2, 3, 4, 5, 6, 7, 8});
+}
+
+class ScanFallbackTest : public ShardedRecoverTest, public testing::WithParamInterface<int32_t> {};
+
+TEST_P(ScanFallbackTest, FallsBackToScanPipeline) {
+    const int32_t count = GetParam();
+    backend_->shards_ = [count](int) { return count; };
+    backend_->probe_ec_ = EC_UNIMPLEMENTED;
+    backend_->estimate_.clear();
+    const std::thread::id coordinator = std::this_thread::get_id();
+    backend_->read_ = [&](KeyType) { return std::this_thread::get_id() != coordinator; };
+    ASSERT_TRUE(mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(0, mgr_.recoverer_->estimated_total_keys_);
+    EXPECT_TRUE(mgr_.recoverer_->scan_eof_);
+    EXPECT_EQ(count > 1 ? 1 : 0, backend_->probes_);
+    EXPECT_EQ(0, backend_->pages_.load());
+    CheckCached({1, 2, 3, 4, 5, 6, 7, 8});
+}
+INSTANTIATE_TEST_SUITE_P(ShardedRecover, ScanFallbackTest, testing::Values(-1, 0, 1, 4));
+
+TEST_F(ShardedRecoverTest, InlineScanSkipsShardProbe) {
+    ScopedEnv single("KVCM_RECOVER_WORKER_COUNT", "1");
+    ASSERT_TRUE(mgr_.CreateRecoverer()->TEST_RunSync());
+    EXPECT_EQ(0, backend_->checks_.load());
+    CheckCached({1, 2, 3, 4, 5, 6, 7, 8});
+}
+
+TEST_F(ShardedRecoverTest, LastBatchFailurePreservesGrowthRestart) {
+    mgr_.deleted_keys_.insert(3);
+    CacheLocationMapVector hot(1);
+    hot[0].emplace("new", MakeLocation("new", "current"));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr_.cache_backend_->Put(nullptr, {4}, hot, PropertyMapVector(1)));
+
+    std::promise<void> last_attempt;
+    backend_->shards_ = [&](int check) {
+        if (check == 2) {
+            EXPECT_EQ(std::future_status::ready, last_attempt.get_future().wait_for(timeout));
+        }
+        return check == 1 ? 4 : 6;
+    };
+    int attempts = 0;
+    OnBackfill([&](KeyType key) {
+        if (key == 1 && ++attempts == 10) {
+            MetaAsyncRecoverer &recoverer = *mgr_.recoverer_;
+            std::unique_lock<std::mutex> lock(recoverer.mutex_);
+            last_attempt.set_value();
+            EXPECT_TRUE(
+                recoverer.not_empty_.wait_for(lock, timeout, [&] { return recoverer.changed_shard_count_ == 6; }));
+        }
+        return key != 1 || attempts > 10;
+    });
+    ASSERT_TRUE(mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(11, attempts);
+    EXPECT_EQ(6, mgr_.recoverer_->completed_shards_.load());
+    EXPECT_EQ(4, mgr_.recoverer_->backfilled_keys_.load());
+    CheckCached({1, 2, 5, 6});
+    CacheLocationMapVector maps;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}), mgr_.cache_backend_->GetLocations(nullptr, {3, 4}, maps));
+    ASSERT_EQ(1u, maps.at(1).size());
+    EXPECT_EQ(1u, maps[1].count("new"));
+}
+
+TEST_F(ShardedRecoverTest, ShrinkToOneRestartsWithScan) {
+    backend_->shards_ = [](int check) { return check <= 5 ? 4 : 1; };
+    ASSERT_TRUE(mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(4, backend_->pages_.load());
+    EXPECT_TRUE(mgr_.recoverer_->scan_eof_);
+    EXPECT_EQ(7, backend_->checks_.load());
+    CheckCached({1, 2, 3, 4, 5, 6, 7, 8});
+}
+
+TEST_F(ShardedRecoverTest, TopologyChangesAtFinalCheckExhaustRetries) {
+    int32_t current = 4;
+    backend_->shards_ = [&](int) {
+        if (mgr_.recoverer_->completed_shards_ == current) {
+            ++current;
+        }
+        return current;
+    };
+    EXPECT_FALSE(mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(8, current);
+    EXPECT_EQ(4 + 5 + 6 + 7, backend_->pages_.load());
+    CheckAborted();
+}
+
+class ShardedControlTest : public ShardedRecoverTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(ShardedControlTest, StopDuringProbeOrCloseDuringRetry) {
+    const bool probe = GetParam();
+    MetaAsyncRecoverer &recoverer = *mgr_.recoverer_;
+    std::promise<void> entered;
+    const std::thread::id caller = std::this_thread::get_id();
+    std::once_flag pause;
+    backend_->shards_ = [&](int check) {
+        EXPECT_NE(caller, std::this_thread::get_id());
+        if (probe || recoverer.shard_count_ == 6) {
+            std::call_once(pause, [&] {
+                std::unique_lock<std::mutex> lock(recoverer.mutex_);
+                entered.set_value();
+                EXPECT_TRUE(recoverer.not_empty_.wait_for(lock, timeout, [&] { return !recoverer.IsRunning(); }));
+            });
+        }
+        return check == 1 ? 4 : 6;
+    };
+    ASSERT_TRUE(recoverer.Start());
+    EXPECT_EQ(std::future_status::ready, entered.get_future().wait_for(timeout));
+    if (probe) {
+        recoverer.Stop();
+        EXPECT_EQ(0, backend_->probes_);
+    } else {
+        ASSERT_EQ(EC_OK, mgr_.Close());
+        EXPECT_EQ(nullptr, mgr_.recoverer_);
+    }
+    CheckAborted();
+}
+
+class ShardedRetryTest : public ShardedRecoverTest, public testing::WithParamInterface<std::string> {};
+
+TEST_P(ShardedRetryTest, PageBatchAndFinalCheckHaveIndependentBudgets) {
+    const std::string &failure = GetParam();
+    int pages = 0, reads = 0, final_checks = 0;
+    backend_->page_ = [&](int32_t shard, const std::string &cursor, std::string &next, KeyTypeVec &keys) {
+        if (failure == "page") {
+            return EC_ERROR;
+        }
+        if (shard == 0 && cursor == SCAN_BASE_CURSOR) {
+            keys.clear();
+            next = "second";
+        } else if (shard == 0 && ++pages < 10) {
+            EXPECT_EQ("second", cursor);
+            return EC_ERROR;
+        }
+        return EC_OK;
+    };
+    backend_->read_ = [&](KeyType key) { return key != 1 || (++reads == 10 && failure != "batch"); };
+    backend_->shards_ = [&](int check) {
+        if (mgr_.recoverer_->completed_shards_ == 4) {
+            return ++final_checks < 10 || failure == "final" ? -1 : 4;
+        }
+        return check > 1 && failure == "page" ? -1 : 4;
+    };
+    backend_->estimate_ = "invalid";
+    EXPECT_EQ(failure.empty(), mgr_.recoverer_->TEST_RunSync());
+    EXPECT_EQ(0, mgr_.recoverer_->estimated_total_keys_);
+    EXPECT_GE(backend_->pages_.load(), 10);
+    EXPECT_EQ(failure == "page" ? 0 : 10, reads);
+    EXPECT_EQ(failure.empty() || failure == "final" ? 10 : 0, final_checks);
+    if (failure.empty()) {
+        CheckCached({1, 2, 3, 4});
+    } else {
+        CheckAborted();
+    }
+}
+INSTANTIATE_TEST_SUITE_P(ShardedRecover, ShardedRetryTest, testing::Values("", "page", "batch", "final"));
+
+TEST_F(MetaStorageBackendManagerTest, TestRecoverProgress) {
+    using State = MetaAsyncRecoverer::State;
+    for (State state : {State::kRunning, State::kAborted}) {
+        EXPECT_EQ("12.5%", MetaAsyncRecoverer::FormatProgress(state, 1, 8, 2, 4));
+        EXPECT_EQ("99.9%", MetaAsyncRecoverer::FormatProgress(state, 9, 8, 0, 0));
+        EXPECT_EQ("33.3%", MetaAsyncRecoverer::FormatProgress(state, 7, 0, 1, 3));
+        EXPECT_EQ("99.9%", MetaAsyncRecoverer::FormatProgress(state, 0, 0, 4, 4));
+        EXPECT_EQ("N/A", MetaAsyncRecoverer::FormatProgress(state, 7, 0, 0, 0));
+    }
+    EXPECT_EQ("100.0%", MetaAsyncRecoverer::FormatProgress(State::kCompleted, 0, 0, 0, 0));
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestInlineRecoveryUsesOnlyCoordinator) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "4");
+    auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
+    config->SetStorageUri("redis://localhost:6379/?persistent_type=redis&client_max_pool_size=1");
+    for (bool async : {false, true}) {
+        SCOPED_TRACE(async);
+        MetaStorageBackendManager mgr;
+        ASSERT_EQ(EC_OK, mgr.Init("inline", config));
+        auto source = std::make_unique<ScriptedRecoverPersistentBackend>(0, 1, false);
+        ScriptedRecoverPersistentBackend *backend = source.get();
+        mgr.persistent_backend_ = std::move(source);
+        mgr.cache_backend_ = std::make_unique<RecoverContractCacheBackend>();
+        const std::unique_ptr<MetaAsyncRecoverer> recoverer = mgr.CreateRecoverer();
+        if (async) {
+            ASSERT_TRUE(recoverer->Start());
+            recoverer->Wait();
+            EXPECT_NE(std::this_thread::get_id(), backend->scan_thread_);
+        } else {
+            ASSERT_TRUE(recoverer->TEST_RunSync());
+            EXPECT_EQ(std::this_thread::get_id(), backend->scan_thread_);
+        }
+        EXPECT_EQ(backend->scan_thread_, backend->get_thread_);
+        EXPECT_EQ(1, backend->list_calls());
+        EXPECT_EQ(2, backend->get_calls());
+        EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
+    }
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestRecoverConfigurationBounds) {
+    auto check = [](const char *type,
+                    const char *pool,
+                    const char *worker_count,
+                    const char *scan_count,
+                    const char *batch_size,
+                    const char *shard_mb,
+                    size_t expected_workers,
+                    int64_t expected_scan,
+                    size_t expected_batch,
+                    int64_t expected_mb) {
+        ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", worker_count);
+        ScopedEnv scan("KVCM_RECOVER_SCAN_COUNT", scan_count);
+        ScopedEnv batch("KVCM_RECOVER_FETCH_BATCH_SIZE", batch_size);
+        ScopedEnv bandwidth("KVCM_RECOVER_SHARD_MAX_MB_PER_SEC", shard_mb);
+        auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
+        config->SetStorageUri(std::string("redis://localhost:6379/?persistent_type=") + type + pool);
+        MetaStorageBackendManager mgr;
+        ASSERT_EQ(EC_OK, mgr.Init("bounds", config));
+        const std::unique_ptr<MetaAsyncRecoverer> recoverer = mgr.CreateRecoverer();
+        EXPECT_EQ(expected_workers, recoverer->worker_count_);
+        EXPECT_EQ(expected_scan, recoverer->scan_count_);
+        EXPECT_EQ(expected_batch, recoverer->fetch_batch_size_);
+        EXPECT_EQ(expected_mb * 1024 * 1024, recoverer->max_bytes_per_sec_);
+    };
+    check("async_redis", "", nullptr, nullptr, nullptr, nullptr, 16, 4096, 256, 48);
+    check("redis", "&client_max_pool_size=2147483647", nullptr, nullptr, nullptr, nullptr, 16, 4096, 256, 48);
+    check("redis", "&client_max_pool_size=2147483647", "100", "20000", "4096", "10241", 32, 16384, 2048, 10240);
+    check("async_redis", "&client_max_pool_size=2", "0", "-1", "0", "-1", 1, 1, 1, 0);
+    check("redis", "&client_max_pool_size=1", "8", "7", "3", "0", 1, 7, 3, 0);
+    check("redis", "&client_max_pool_size=2", "8", "7", "3", "1", 2, 7, 3, 1);
+    check("async_redis", "&client_max_pool_size=4", "8", "7", "3", "48", 4, 7, 3, 48);
+    check("async_redis", "&client_max_pool_size=16", "32", "bad", "bad", "bad", 16, 4096, 256, 48);
+    check("redis", "&client_max_pool_size=0", "32", "7", "3", nullptr, 16, 7, 3, 48);
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestRecoverEstimateBatchBytes) {
+    auto loc = std::make_shared<CacheLocation>();
+    loc->mutable_location_specs().resize(2);
+    const CacheLocationMapVector locations{{{"id", loc}, {"empty", nullptr}}};
+    PropertyMapVector properties{{{"p", ""}}};
+    auto bytes = [&] { return MetaAsyncRecoverer::EstimateBatchBytes({1}, locations, properties); };
+    EXPECT_EQ(0, MetaAsyncRecoverer::EstimateBatchBytes({}, {}, {}));
+    const int64_t base = bytes();
+    loc->set_cache_key_meta("meta");
+    EXPECT_EQ(base + 8, bytes());
+    loc->set_id("id");
+    loc->mutable_location_specs()[1].set_name("name");
+    loc->mutable_location_specs()[1].set_uri(std::string(4096, 'u'));
+    properties[0]["p"] = std::string(2048, 'v');
+    EXPECT_EQ(base + 8 + 2 + 4 + 4096 + 2048, bytes());
+}
+
+TEST_F(ShardedRecoverTest, BandwidthReservations) {
+    ScopedEnv bandwidth("KVCM_RECOVER_SHARD_MAX_MB_PER_SEC", "1");
+    const std::unique_ptr<MetaAsyncRecoverer> recoverer = mgr_.CreateRecoverer();
+    constexpr int64_t mb = 1024 * 1024;
+    int64_t first = 0, second = 0;
+    EXPECT_EQ(1000100, recoverer->ReserveBatchTime(100, mb, &first));
+    EXPECT_EQ(1500100, recoverer->ReserveBatchTime(200, mb / 2, &first));
+    EXPECT_EQ(1000200, recoverer->ReserveBatchTime(200, mb, &second));
+    EXPECT_EQ(1000100, recoverer->ReserveBatchTime(100, mb, nullptr));
+    EXPECT_EQ(2000100, recoverer->ReserveBatchTime(200, mb, nullptr));
+    EXPECT_EQ(3000001, recoverer->ReserveBatchTime(3000000, 1, nullptr));
+    EXPECT_EQ(INT64_MAX, recoverer->ReserveBatchTime(INT64_MAX - 10, INT64_MAX, nullptr));
+    ScopedEnv unlimited("KVCM_RECOVER_SHARD_MAX_MB_PER_SEC", "0");
+    EXPECT_EQ(0, mgr_.CreateRecoverer()->ReserveBatchTime(100, mb, nullptr));
+}
+
+TEST_P(ShardedControlTest, StopScanOrShrinkOnIscanErrorInterruptsBandwidthWait) {
+    ScopedEnv bandwidth("KVCM_RECOVER_SHARD_MAX_MB_PER_SEC", "1");
+    // Keep the 1.5 MiB pacing payload admissible on the 2 MiB test shard.
+    ScopedEnv shard_limit("KVCM_RECOVER_MAX_KEY_SHARD_PERCENT", "80");
+    const bool sharded = GetParam();
+    BatchMetaData large = MakeBatch({9});
+    large.batch_locations[0]["loc_9"] = MakeLocation("loc_9", std::string(1024 * 1024, 'u'));
+    large.batch_properties[0]["p0"] = std::string(512 * 1024, 'v');
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              backend_->Put(nullptr, large.batch_keys, large.batch_locations, large.batch_properties));
+
+    std::promise<void> last_shard, shrink, backfilled;
+    std::atomic<int> failures{0};
+    backend_->shards_ = [&](int) { return !sharded ? 0 : (failures == 0 ? 4 : 2); };
+    // Shard 0 waits on its large batch while the other worker reaches the removed shard.
+    backend_->page_ = [&](int32_t shard, const std::string &, std::string &, KeyTypeVec &keys) {
+        if (mgr_.recoverer_->shard_count_ == 2) {
+            keys = {shard + 5};
+        } else if (shard == 0) {
+            keys = {9};
+        } else if (shard == 3) {
+            if (failures == 0) {
+                last_shard.set_value();
+                EXPECT_EQ(std::future_status::ready, shrink.get_future().wait_for(timeout));
+            }
+            ++failures;
+            return EC_ERROR;
+        }
+        return EC_OK;
+    };
+    OnBackfill([&](KeyType key) {
+        if (key == 9) {
+            backfilled.set_value();
+        }
+        return true;
+    });
+    MetaAsyncRecoverer &recoverer = *mgr_.recoverer_;
+    ASSERT_TRUE(recoverer.Start());
+    EXPECT_EQ(std::future_status::ready, backfilled.get_future().wait_for(timeout));
+    if (sharded) {
+        EXPECT_EQ(std::future_status::ready, last_shard.get_future().wait_for(timeout));
+    }
+    std::future<void> done = std::async(std::launch::async, [&] { recoverer.Wait(); });
+    EXPECT_EQ(std::future_status::timeout, done.wait_for(std::chrono::milliseconds(50)));
+    EXPECT_EQ(sharded, recoverer.scan_next_allowed_us_ == 0);
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    if (sharded) {
+        EXPECT_EQ(3, backend_->checks_.load());
+        shrink.set_value();
+    } else {
+        recoverer.Stop();
+    }
+    done.get();
+    EXPECT_EQ(0, recoverer.skipped_dirty_keys_.load());
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(750));
+    if (sharded) {
+        EXPECT_EQ(1, failures.load());
+        EXPECT_EQ(2, recoverer.completed_shards_.load());
+        CheckCached({2, 3, 5, 6, 9});
+    } else {
+        CheckAborted();
+    }
+}
+INSTANTIATE_TEST_SUITE_P(ShardedRecover, ShardedControlTest, testing::Bool());
+
+TEST_F(MetaStorageBackendManagerTest, TestBatchFailureWakesFullRecoverQueue) {
+    class PagedBackend : public MetaLocalBackend {
+    public:
+        PagedBackend(std::shared_future<void> fail, std::shared_future<void> resume)
+            : fail_(std::move(fail)), resume_(std::move(resume)) {}
+
+        ErrorCode ListKeys(RequestContext *,
+                           const std::string &cursor,
+                           int64_t limit,
+                           std::string &next,
+                           KeyTypeVec &keys) noexcept override {
+            EXPECT_EQ(1, limit);
+            EXPECT_EQ(std::to_string(scans_), cursor);
+            keys.push_back(++scans_);
+            next = scans_ == 8 ? SCAN_BASE_CURSOR : std::to_string(scans_);
+            if (scans_ == 7) {
+                seventh_scan_.set_value();
+            }
+            return EC_OK;
+        }
+
+        std::vector<ErrorCode> Get(RequestContext *,
+                                   const KeyTypeVec &keys,
+                                   CacheLocationMapVector &locations,
+                                   PropertyMapVector &properties) noexcept override {
+            EXPECT_TRUE(locations.empty());
+            EXPECT_TRUE(properties.empty());
+            locations.resize(keys.size());
+            properties.resize(keys.size());
+            if (keys == KeyTypeVec{1}) {
+                ++attempts_;
+                fail_.wait();
+                return {EC_ERROR};
+            }
+            if (keys == KeyTypeVec{2}) {
+                second_read_.set_value();
+                resume_.wait();
+            } else {
+                ADD_FAILURE() << "consumed a queued batch after failure";
+            }
+            return {EC_OK};
+        }
+
+        bool WaitForBackpressure() {
+            const std::chrono::seconds timeout(5);
+            return second_read_.get_future().wait_for(timeout) == std::future_status::ready &&
+                   seventh_scan_.get_future().wait_for(timeout) == std::future_status::ready;
+        }
+
+    private:
+        std::promise<void> seventh_scan_;
+        std::promise<void> second_read_;
+        std::shared_future<void> fail_;
+        std::shared_future<void> resume_;
+        int scans_ = 0;
+        int attempts_ = 0;
+    };
+
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "3");
+    ScopedEnv scan("KVCM_RECOVER_SCAN_COUNT", "1");
+    MetaStorageBackendManager mgr;
+    std::promise<void> fail;
+    std::promise<void> resume;
+    auto source = std::make_unique<PagedBackend>(fail.get_future().share(), resume.get_future().share());
+    PagedBackend *backend = source.get();
+    ASSERT_NO_FATAL_FAILURE(InitRecoveringPair(mgr, std::move(source), false));
+    mgr.deleted_keys_.insert(404);
+    mgr.recoverer_ = mgr.CreateRecoverer();
+    MetaAsyncRecoverer &recoverer = *mgr.recoverer_;
+    ASSERT_TRUE(recoverer.Start());
+    ASSERT_TRUE(backend->WaitForBackpressure());
+    {
+        // Two reads are in flight, four pages are queued and page seven cannot be enqueued.
+        std::unique_lock<std::mutex> lock(recoverer.mutex_);
+        EXPECT_EQ(2u, recoverer.workers_.size());
+        EXPECT_EQ(4u, recoverer.batches_.size());
+        fail.set_value();
+        EXPECT_TRUE(recoverer.not_empty_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return recoverer.state_ == MetaAsyncRecoverer::State::kAborted; }));
+    }
+    resume.set_value();
+    recoverer.Wait();
+    EXPECT_EQ(10, backend->attempts_);
+    EXPECT_EQ(7, backend->scans_);
+    EXPECT_FALSE(recoverer.scan_eof_);
+    EXPECT_EQ(0, recoverer.backfilled_keys_.load());
+    EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+    EXPECT_EQ(1u, mgr.deleted_keys_.count(404));
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestCloseCancelsRecoveryAfterScanEof) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "2");
+    MetaStorageBackendManager mgr;
+    std::promise<void> resume;
+    auto source = std::make_unique<PausedRecoverBackend>(resume.get_future().share(), 1);
+    std::future<void> snapshot = source->snapshot_ready.get_future();
+    ASSERT_NO_FATAL_FAILURE(InitRecoveringPair(mgr, std::move(source), false));
+    const BatchMetaData seed = MakeBatch({11});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              mgr.persistent_backend_->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+    mgr.deleted_keys_.insert(404);
+    mgr.recoverer_ = mgr.CreateRecoverer();
+    MetaAsyncRecoverer &recoverer = *mgr.recoverer_;
+    ASSERT_TRUE(recoverer.Start());
+    ASSERT_EQ(std::future_status::ready, snapshot.wait_for(std::chrono::seconds(5)));
+    {
+        std::unique_lock<std::mutex> lock(recoverer.mutex_);
+        ASSERT_TRUE(recoverer.not_empty_.wait_for(lock, std::chrono::seconds(5), [&] { return recoverer.scan_eof_; }));
+    }
+    std::future<ErrorCode> close = std::async(std::launch::async, [&] { return mgr.Close(); });
+    {
+        std::unique_lock<std::mutex> lock(recoverer.mutex_);
+        EXPECT_TRUE(recoverer.not_empty_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return recoverer.state_ == MetaAsyncRecoverer::State::kAborted; }));
+    }
+    resume.set_value();
+    EXPECT_EQ(EC_OK, close.get());
+    EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+    EXPECT_EQ(1u, mgr.deleted_keys_.count(404));
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestStopWaitsForStartedCompletionCallback) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "2");
+    ScriptedRecoverPersistentBackend source(0, 0, false);
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::future<void> resume = release.get_future();
+    std::atomic<bool> finished{false};
+    auto backfill = [](const KeyTypeVec &keys,
+                       const CacheLocationMapVector &,
+                       const PropertyMapVector &,
+                       const std::vector<ErrorCode> &,
+                       int64_t &,
+                       bool &success) {
+        success = true;
+        return keys.size();
+    };
+    MetaAsyncRecoverer recoverer("stop", source, 3, backfill, [&] {
+        entered.set_value();
+        EXPECT_EQ(std::future_status::ready, resume.wait_for(std::chrono::seconds(5)));
+        finished.store(true);
+    });
+    ASSERT_TRUE(recoverer.Start());
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(5)));
+    {
+        std::lock_guard<std::mutex> lock(recoverer.mutex_);
+        EXPECT_EQ(MetaAsyncRecoverer::State::kCompleted, recoverer.state_.load());
+    }
+    std::promise<void> stopping;
+    std::future<bool> stopped = std::async(std::launch::async, [&] {
+        stopping.set_value();
+        recoverer.Stop();
+        return finished.load();
+    });
+    stopping.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::seconds(0)));
+    release.set_value();
+    EXPECT_TRUE(stopped.get());
+    EXPECT_EQ(MetaAsyncRecoverer::State::kCompleted, recoverer.state_.load());
+    EXPECT_FALSE(recoverer.coordinator_.joinable());
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestRecoverCallbackExceptionsJoinThreads) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "2");
+    for (bool fail_backfill : {true, false}) {
+        SCOPED_TRACE(fail_backfill);
+        MetaStorageBackendManager mgr;
+        ScriptedRecoverPersistentBackend source(0, 0, false);
+        bool completion_called = false;
+        auto backfill = [fail_backfill](const KeyTypeVec &keys,
+                                        const CacheLocationMapVector &,
+                                        const PropertyMapVector &,
+                                        const std::vector<ErrorCode> &,
+                                        int64_t &,
+                                        bool &success) {
+            if (fail_backfill) {
+                throw std::runtime_error("backfill");
+            }
+            success = true;
+            return keys.size();
+        };
+        MetaAsyncRecoverer recoverer("exception", source, 3, backfill, [&] {
+            completion_called = true;
+            if (!fail_backfill) {
+                throw std::runtime_error("on_complete");
+            }
+            mgr.OnRecoverComplete();
+        });
+        ASSERT_TRUE(recoverer.Start());
+        recoverer.Wait();
+        EXPECT_EQ(1, source.get_calls());
+        EXPECT_EQ(!fail_backfill, completion_called);
+        EXPECT_EQ(MetaAsyncRecoverer::State::kAborted, recoverer.state_.load());
+        EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
+        EXPECT_FALSE(recoverer.coordinator_.joinable());
+        EXPECT_TRUE(recoverer.workers_.empty());
+    }
+}
+
+TEST_F(MetaStorageBackendManagerTest, TestRecoverRetriesNonInitialCursor) {
+    class CursorBackend : public ScriptedRecoverPersistentBackend {
+    public:
+        using ScriptedRecoverPersistentBackend::ScriptedRecoverPersistentBackend;
+
+        ErrorCode ListKeys(RequestContext *ctx,
+                           const std::string &cursor,
+                           int64_t limit,
+                           std::string &next,
+                           KeyTypeVec &keys) noexcept override {
+            if (!advanced_) {
+                EXPECT_EQ(SCAN_BASE_CURSOR, cursor);
+                advanced_ = true;
+                next = "42";
+                return EC_OK;
+            }
+            EXPECT_EQ("42", cursor);
+            return ScriptedRecoverPersistentBackend::ListKeys(ctx, cursor, limit, next, keys);
+        }
+
+    private:
+        bool advanced_ = false;
+    };
+
+    MetaStorageBackendManager mgr;
+    auto source = std::make_unique<CursorBackend>(1, 0, false);
+    CursorBackend *backend = source.get();
+    mgr.persistent_backend_ = std::move(source);
+    mgr.cache_backend_ = std::make_unique<RecoverContractCacheBackend>();
+    ASSERT_TRUE(mgr.CreateRecoverer()->TEST_RunSync());
+    EXPECT_EQ(2, backend->list_calls());
+    EXPECT_EQ(1, backend->get_calls());
+    EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
+}
+
 TEST_F(MetaStorageBackendManagerTest, TestRecoverFailureKeepsFallbackAndTombstones) {
     MetaStorageBackendManager mgr;
-    auto persistent = std::make_unique<ScriptedRecoverPersistentBackend>(/*scan_failures*/ 3,
+    auto persistent = std::make_unique<ScriptedRecoverPersistentBackend>(/*scan_failures*/ 10,
                                                                          /*get_failures*/ 0,
                                                                          /*malformed_get*/ false);
     auto *persistent_ptr = persistent.get();
@@ -1666,9 +2406,9 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverFailureKeepsFallbackAndTombston
     mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
     mgr.deleted_keys_.insert(404);
 
-    mgr.AsyncRecoverTask();
+    EXPECT_FALSE(mgr.CreateRecoverer()->TEST_RunSync());
 
-    EXPECT_EQ(3, persistent_ptr->list_calls());
+    EXPECT_EQ(10, persistent_ptr->list_calls());
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
     EXPECT_EQ(1u, mgr.deleted_keys_.count(404));
 }
@@ -1683,13 +2423,14 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMalformedGetDoesNotPublishParti
     mgr.cache_backend_ = std::make_unique<RecoverContractCacheBackend>();
     mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
 
-    mgr.AsyncRecoverTask();
+    EXPECT_FALSE(mgr.CreateRecoverer()->TEST_RunSync());
 
-    EXPECT_EQ(3, persistent_ptr->get_calls());
+    EXPECT_EQ(10, persistent_ptr->get_calls());
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
 }
 
 TEST_F(MetaStorageBackendManagerTest, RecoverSkipsOnlyKeysExceedingEnabledLimits) {
+    ScopedEnv batch_size("KVCM_RECOVER_FETCH_BATCH_SIZE", "1");
     const std::string path = GetPrivateTestRuntimeDataPath() + "recover_limits";
     const std::string instance = "recover_limits";
     const KeyVector keys{1, 2, 3};
@@ -1717,8 +2458,8 @@ TEST_F(MetaStorageBackendManagerTest, RecoverSkipsOnlyKeysExceedingEnabledLimits
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(instance, config));
         ASSERT_EQ(EC_OK, mgr.Open());
-        mgr.recover_thread_.join();
-        ASSERT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
+        ASSERT_NO_FATAL_FAILURE(WaitRunning(mgr));
+        EXPECT_EQ(check_locations + check_shard, mgr.recoverer_->skipped_dirty_keys_.load());
 
         CacheLocationMapVector locations;
         PropertyMapVector properties;
@@ -1763,16 +2504,19 @@ TEST_F(MetaStorageBackendManagerTest, RecoverRetriesNormalKeyWhenLocalShardIsFul
     mgr.persistent_backend_ = std::move(persistent);
     mgr.cache_backend_ = std::move(cache);
     mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
-    mgr.AsyncRecoverTask();
+    auto recoverer = mgr.CreateRecoverer();
+    EXPECT_FALSE(recoverer->TEST_RunSync());
+    EXPECT_EQ(0, recoverer->skipped_dirty_keys_.load());
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRecover, mgr.GetRecoverState());
-    EXPECT_EQ(std::vector<KeyTypeVec>(3, seed.batch_keys), source.full_get_keys);
+    EXPECT_EQ(std::vector<KeyTypeVec>(10, seed.batch_keys), source.full_get_keys);
     CacheLocationMapVector locations;
     EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, mgr.cache_backend_->GetLocations(nullptr, seed.batch_keys, locations));
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestRecoverRetriesSameBatchUntilFullyBackfilled) {
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "2");
     MetaStorageBackendManager mgr;
-    auto persistent = std::make_unique<ScriptedRecoverPersistentBackend>(/*scan_failures*/ 0,
+    auto persistent = std::make_unique<ScriptedRecoverPersistentBackend>(/*scan_failures*/ 2,
                                                                          /*get_failures*/ 1,
                                                                          /*malformed_get*/ false);
     auto *persistent_ptr = persistent.get();
@@ -1783,12 +2527,12 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverRetriesSameBatchUntilFullyBackf
     mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
     mgr.deleted_keys_.insert(404);
 
-    mgr.AsyncRecoverTask();
+    ASSERT_TRUE(mgr.CreateRecoverer()->TEST_RunSync());
 
     // First Get fails, then the first cache fill fails. Neither attempt may
     // rescan or advance the cursor; only the third complete attempt publishes
     // the retained batch and clears Recover-time tombstones.
-    EXPECT_EQ(1, persistent_ptr->list_calls());
+    EXPECT_EQ(3, persistent_ptr->list_calls());
     EXPECT_EQ(3, persistent_ptr->get_calls());
     EXPECT_EQ(2, cache_ptr->put_calls());
     EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
@@ -1845,6 +2589,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverArenaRotationAndRetryWithJemall
         std::vector<unsigned> observed;
     };
 
+    ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "1");
     for (bool enabled : {true, false}) {
         ScopedEnv env("KVCM_RECOVER_ARENA_ROTATION_ENABLED", enabled ? "true" : "false");
         MetaStorageBackendManager mgr;
@@ -1853,7 +2598,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverArenaRotationAndRetryWithJemall
         mgr.persistent_backend_ = std::move(backend);
         mgr.cache_backend_ = std::make_unique<RecoverContractCacheBackend>();
         mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
-        mgr.AsyncRecoverTask();
+        ASSERT_TRUE(mgr.CreateRecoverer()->TEST_RunSync());
         EXPECT_EQ(3, record->scans);
         const unsigned first = enabled && original >= count ? 0 : original;
         EXPECT_EQ(record->observed, (std::vector<unsigned>{first, first, enabled ? (first + 1) % count : first}));
@@ -2383,9 +3128,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteMirrorsPersistentAndH
     EXPECT_EQ(1u, hot_locations[0].count("loc_second"));
     EXPECT_EQ(1u, persistent_locations[0].count("loc_second"));
 
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {888}, {{"loc_second"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    ASSERT_EQ(
+        (std::vector<ErrorCode>{EC_OK}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {888}, {{"loc_second"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(1, reclaimed_count);
     ASSERT_EQ(EC_OK, mgr.Close());
 }
@@ -2396,7 +3142,7 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteBlocksPausedRecoveryS
         MetaStorageBackendManager mgr;
         // Releasing the promise on early exit also unblocks the recovery thread.
         std::promise<void> resume;
-        auto persistent = std::make_unique<PausedRecoverBackend>(resume.get_future().share());
+        auto persistent = std::make_unique<PausedRecoverBackend>(resume.get_future().share(), 1);
         auto ready = persistent->snapshot_ready.get_future();
         InitRecoveringPair(mgr, std::move(persistent), memory_primary);
         const auto old = MakeBatch({889});
@@ -2404,7 +3150,8 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteBlocksPausedRecoveryS
                   mgr.persistent_backend_->Put(nullptr, old.batch_keys, old.batch_locations, old.batch_properties));
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
                   mgr.cache_backend_->Put(nullptr, old.batch_keys, old.batch_locations, old.batch_properties));
-        mgr.recover_thread_ = std::thread([&mgr] { mgr.AsyncRecoverTask(); });
+        mgr.recoverer_ = mgr.CreateRecoverer();
+        ASSERT_TRUE(mgr.recoverer_->Start());
         ASSERT_EQ(std::future_status::ready, ready.wait_for(std::chrono::seconds(2)));
 
         int32_t reclaimed_count = 0;
@@ -2414,7 +3161,7 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteBlocksPausedRecoveryS
         EXPECT_EQ(1, reclaimed_count);
         EXPECT_EQ(1u, mgr.deleted_keys_.count(889));
         resume.set_value();
-        mgr.recover_thread_.join();
+        mgr.recoverer_->Wait();
 
         EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
         EXPECT_TRUE(mgr.deleted_keys_.empty());
@@ -2473,8 +3220,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
                   mgr.GetLocations(nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values));
         std::vector<ErrorCode> key_ecs;
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT}, {EC_OK}}),
-                  mgr.GetLocationsWithKeyStatus(
-                      nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values, key_ecs));
+                  mgr.GetLocationsWithKeyStatus(nullptr, {889, 890}, {{"loc_889"}, {"loc_890"}}, values, key_ecs));
         EXPECT_EQ(expected, key_ecs);
 
         auto replacement = MakeBatch({889});
@@ -2492,8 +3238,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
         EXPECT_EQ(0u, properties[0].count("p0"));
         EXPECT_EQ("new_value", properties[0].at("new_property"));
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT, EC_OK}}),
-                  mgr.GetLocationsWithKeyStatus(
-                      nullptr, {889}, {{"loc_889", "new_location"}}, values, key_ecs));
+                  mgr.GetLocationsWithKeyStatus(nullptr, {889}, {{"loc_889", "new_location"}}, values, key_ecs));
         EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, key_ecs); // new hot key wins over its tombstone
         int64_t skipped_dirty_keys = 0;
         bool backfill_success = false;
@@ -2514,7 +3259,8 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenanceAllowsOnlineRecreate
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backup->MetaLocalBackend::GetLocations(nullptr, {889}, maps));
         EXPECT_EQ(1u, maps[0].size());
         EXPECT_EQ(1u, maps[0].count("new_location"));
-        mgr.AsyncRecoverTask();
+        ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "1");
+        ASSERT_TRUE(mgr.CreateRecoverer()->TEST_RunSync());
         EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, mgr.GetRecoverState());
         EXPECT_TRUE(mgr.deleted_keys_.empty());
         EXPECT_EQ(memory_primary, mgr.UseLocalPrimaryForMaintenance());
@@ -2554,12 +3300,11 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverMaintenancePartialDeleteDefersO
                   mgr.cache_backend_->GetLastAccessTimesForMaintenance(nullptr, {892}, before));
         int32_t reclaimed = 0;
         EXPECT_EQ((std::vector<ErrorCode>{EC_OUT_OF_LIMIT, EC_OK, EC_OK}),
-                  mgr.DeleteLocationsForMaintenance(
-                      nullptr,
-                      {891, 892, 893},
-                      {{"loc_891"}, {"loc_892"}, {"loc_893"}},
-                      reclaimed,
-                      mgr.UseLocalPrimaryForMaintenance()));
+                  mgr.DeleteLocationsForMaintenance(nullptr,
+                                                    {891, 892, 893},
+                                                    {{"loc_891"}, {"loc_892"}, {"loc_893"}},
+                                                    reclaimed,
+                                                    mgr.UseLocalPrimaryForMaintenance()));
         EXPECT_EQ(1, reclaimed);
         EXPECT_EQ(0u, mgr.deleted_keys_.count(891));
         EXPECT_EQ(0u, mgr.deleted_keys_.count(892));
@@ -2706,8 +3451,7 @@ TEST_F(MetaStorageBackendManagerTest, TestGcFillsOnlyUnmarkedMissingKeysDuringRe
         // An empty hot key still exists and must not regain its old Location.
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->Put(nullptr, {901}, {{}}, {{{"new", "value"}}}));
         mgr.deleted_keys_.insert(902);
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
-                  mgr.EnsureCacheForGc(nullptr, {901, 902, 903}));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.EnsureCacheForGc(nullptr, {901, 902, 903}));
         EXPECT_EQ((std::vector<KeyTypeVec>{{903}}), backup->full_get_keys);
         CacheLocationMapVector maps;
         PropertyMapVector properties;
@@ -2742,8 +3486,7 @@ TEST_F(MetaStorageBackendManagerTest, TestGcFillFailureDoesNotBlockOtherKeys) {
               backup->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
               mgr.cache_backend_->Put(nullptr, {904}, {seed.batch_locations[0]}, {seed.batch_properties[0]}));
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_TIMEOUT, EC_OK}),
-              mgr.EnsureCacheForGc(nullptr, {904, 905, 906}));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_TIMEOUT, EC_OK}), mgr.EnsureCacheForGc(nullptr, {904, 905, 906}));
     EXPECT_EQ((std::vector<KeyTypeVec>{{905, 906}}), backup->full_get_keys);
     CacheLocationMapVector maps;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
@@ -2759,7 +3502,7 @@ TEST_F(MetaStorageBackendManagerTest, TestGcFillRechecksRunningAfterTombstoneCle
     auto hot = std::make_unique<FinishRecoveryDuringExistsLocal>();
     hot->finish_recovery = [&mgr] {
         mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
-        std::lock_guard<std::mutex> lock(mgr.deleted_keys_mutex_);
+        std::unique_lock<std::shared_mutex> lock(mgr.deleted_keys_mutex_);
         mgr.deleted_keys_.clear();
     };
     InitRecoveringPair(mgr, std::move(persistent), false, std::move(hot));
@@ -2820,9 +3563,9 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceReadUsesHotWithoutRedisFall
                           nullptr, current.batch_keys, current.batch_locations, current.batch_properties));
 
             LocationsPerKey values;
-            EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}, {EC_NOENT}}),
-                      mgr.GetLocationsForMaintenance(
-                          nullptr, {1000, 1001}, {{"loc_1000", "removed"}, {"loc_1001"}}, values));
+            EXPECT_EQ(
+                (std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}, {EC_NOENT}}),
+                mgr.GetLocationsForMaintenance(nullptr, {1000, 1001}, {{"loc_1000", "removed"}, {"loc_1001"}}, values));
             ASSERT_TRUE(values[0][0]);
             EXPECT_EQ(current.batch_locations[0].at("loc_1000")->ToJsonString(), values[0][0]->ToJsonString());
             EXPECT_FALSE(values[0][1]);
@@ -2858,10 +3601,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteUsesHotSiblingsAndSki
         int32_t reclaimed = 0;
         EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT, EC_OUT_OF_LIMIT}),
                   mgr.DeleteLocationsForMaintenance(nullptr,
-                                                     {1001, 1002, 1003, 1004},
-                                                     {{"loc_1001"}, {"loc_1002"}, {"loc_1003"}, {"loc_1004"}},
-                                                     reclaimed,
-                                                     mgr.UseLocalPrimaryForMaintenance()));
+                                                    {1001, 1002, 1003, 1004},
+                                                    {{"loc_1001"}, {"loc_1002"}, {"loc_1003"}, {"loc_1004"}},
+                                                    reclaimed,
+                                                    mgr.UseLocalPrimaryForMaintenance()));
         EXPECT_EQ(1, reclaimed);
         EXPECT_EQ(1u, mgr.deleted_keys_.count(1002));
         EXPECT_EQ(1u, mgr.deleted_keys_.size());
@@ -2877,8 +3620,7 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceDeleteUsesHotSiblingsAndSki
         ASSERT_EQ(1u, backup->writes.size());
         EXPECT_EQ((KeyTypeVec{1002}), backup->writes[0].keys);
         backup->Drain();
-        EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}),
-                  backup->GetLocations(nullptr, {1002, 1004}, maps));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}), backup->GetLocations(nullptr, {1002, 1004}, maps));
     }
 }
 
@@ -2902,9 +3644,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceWholeKeyDeleteFailureRemain
     failing_backend_ptr->FailNextDelete();
 
     int32_t reclaimed_count = 0;
-    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        (std::vector<ErrorCode>{EC_ERROR}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(0, reclaimed_count);
     CacheLocationMapVector hot_locations;
     CacheLocationMapVector persistent_locations;
@@ -2914,9 +3657,10 @@ TEST_F(MetaStorageBackendManagerTest, TestMaintenanceWholeKeyDeleteFailureRemain
     EXPECT_EQ(1u, hot_locations[0].count("loc_1003"));
     EXPECT_EQ(1u, persistent_locations[0].count("loc_1003"));
 
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}),
-              mgr.DeleteLocationsForMaintenance(
-                  request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
+    EXPECT_EQ(
+        (std::vector<ErrorCode>{EC_OK}),
+        mgr.DeleteLocationsForMaintenance(
+            request_context_.get(), {1003}, {{"loc_1003"}}, reclaimed_count, mgr.UseLocalPrimaryForMaintenance()));
     EXPECT_EQ(1, reclaimed_count);
     std::vector<bool> exists;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.cache_backend_->Exists(nullptr, {1003}, exists));
@@ -3093,7 +3837,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverWriteDualWriteAndDeleteTombston
 
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.Delete(nullptr, keys));
     {
-        std::lock_guard<std::mutex> lock(mgr.deleted_keys_mutex_);
+        std::shared_lock<std::shared_mutex> lock(mgr.deleted_keys_mutex_);
         ASSERT_EQ(1u, mgr.deleted_keys_.count(42));
     }
 

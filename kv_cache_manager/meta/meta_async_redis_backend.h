@@ -4,6 +4,7 @@
 #include <autil/Thread.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,6 +98,13 @@ public:
                        const int64_t limit,
                        std::string &out_next_cursor,
                        KeyTypeVec &out_keys) noexcept override;
+    ErrorCode GetScanShardCount(int32_t &out_shard_count) noexcept override;
+    ErrorCode ListKeysInShard(RequestContext *request_context,
+                              int32_t shard_idx,
+                              const std::string &cursor,
+                              int64_t limit,
+                              std::string &out_next_cursor,
+                              KeyTypeVec &out_keys) noexcept override;
     ErrorCode ScanLocationsForMaintenance(RequestContext *request_context,
                                           const std::string &cursor,
                                           int64_t limit,
@@ -123,6 +131,12 @@ public:
     AsyncWriteStats GetAsyncWriteStats() noexcept override;
 
 private:
+    ErrorCode ScanKeys(std::optional<int32_t> shard_idx,
+                       const std::string &cursor,
+                       int64_t limit,
+                       std::string &out_next_cursor,
+                       KeyTypeVec &out_keys) noexcept;
+
     std::vector<ErrorCode> EnqueueWriteOp(RequestContext *request_context,
                                           WriteOpType type,
                                           const KeyTypeVec &keys,
