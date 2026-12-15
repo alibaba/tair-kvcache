@@ -2674,6 +2674,9 @@ TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandl
     PropertyMapVector props;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->Get(nullptr, {1, 999, 2}, locs, props));
     EXPECT_EQ(2u, histogram->GetCount());
+    EXPECT_TRUE(props[0].count(PROPERTY_LRU_TIME) > 0);
+    EXPECT_TRUE(props[1].empty());
+    EXPECT_TRUE(props[2].count(PROPERTY_LRU_TIME) > 0);
 
     usleep(1000);
     locs.clear();
@@ -2690,12 +2693,24 @@ TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandl
     LocationIdsPerKey loc_ids;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->GetLocationIds(nullptr, {1, 999, 2}, loc_ids));
     EXPECT_EQ(8u, histogram->GetCount());
+    EXPECT_TRUE(loc_ids[1].empty());
+
+    usleep(1000);
+    props.clear();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
+              backend->GetProperties(nullptr, {1, 999, 2}, {PROPERTY_URI, PROPERTY_LRU_TIME}, props));
+    EXPECT_EQ(10u, histogram->GetCount());
+    EXPECT_TRUE(props[0].count(PROPERTY_LRU_TIME) > 0);
+    EXPECT_TRUE(props[1].empty());
+    EXPECT_TRUE(props[2].count(PROPERTY_LRU_TIME) > 0);
 
     usleep(1000);
     props.clear();
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
               backend->GetProperties(nullptr, {1, 999, 2}, {PROPERTY_URI}, props));
-    EXPECT_EQ(10u, histogram->GetCount());
+    EXPECT_EQ(12u, histogram->GetCount());
+    EXPECT_EQ(0u, props[0].count(PROPERTY_LRU_TIME));
+    EXPECT_EQ(0u, props[2].count(PROPERTY_LRU_TIME));
 
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
