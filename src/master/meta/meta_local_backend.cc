@@ -1804,63 +1804,186 @@ ErrorCode MetaLocalBackend::SampleReclaimKeys(RequestContext * /*request_context
         return EC_OK;
     }
 
-    size_t num_shards = shard_mask_ + 1;
+    const size_t num_shards = shard_mask_ + 1;
     size_t num_rounds = std::min(sample_times_, num_shards);
     num_rounds = std::min(num_rounds, static_cast<size_t>(count));
-    int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
-    std::vector<std::pair<int64_t, uint32_t>> shard_times;
-    shard_times.reserve(num_shards);
+    const int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
+
+    // Select the coldest `num_rounds` shards in a single O(num_shards) pass using
+    // a bounded max-heap instead of allocating and sorting all shards every round.
+    std::vector<std::pair<int64_t, uint32_t>> heap;
+    heap.reserve(num_rounds);
+    int64_t cutoff = INT64_MAX;
     for (uint32_t s = 0; s < num_shards; ++s) {
-        int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
-        if (access_time < INT64_MAX) {
-            shard_times.emplace_back(access_time, s);
+        if (s + 64 < num_shards) {
+            __builtin_prefetch(&shard_oldest_access_time_[s + 64], 0, 0);
+        }
+        const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+        if (access_time >= cutoff) {
+            continue;
+        }
+        if (heap.size() < num_rounds) {
+            heap.emplace_back(access_time, s);
+            if (heap.size() == num_rounds) {
+                std::make_heap(heap.begin(), heap.end());
+                cutoff = heap.front().first;
+            }
+        } else {
+            std::pop_heap(heap.begin(), heap.end());
+            heap.back() = {access_time, s};
+            std::push_heap(heap.begin(), heap.end());
+            cutoff = heap.front().first;
         }
     }
-    if (shard_times.empty()) {
+    if (heap.empty()) {
         return EC_OK;
     }
 
-    // Sparse shards may contain fewer keys than their share of the budget.
-    // Continue into the next cold shard rather than silently truncating the
-    // requested sample to sample_times_ * sparse-shard occupancy.
-    std::sort(shard_times.begin(), shard_times.end());
+    std::sort(heap.begin(), heap.end());
+    out_keys.reserve(static_cast<size_t>(count));
     int64_t remaining = count;
-    for (size_t i = 0; i < shard_times.size() && remaining > 0; ++i) {
-        size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
-        size_t collected = CollectOldestKeysFromShard(shard_times[i].second, batch, out_keys);
+    for (size_t i = 0; i < heap.size() && remaining > 0; ++i) {
+        const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+        const size_t collected = CollectOldestKeysFromShard(heap[i].second, batch, out_keys);
         remaining -= static_cast<int64_t>(collected);
+    }
+
+    // Sparse-shard fallback: only when the coldest `num_rounds` shards hold fewer
+    // than `count` keys in total, fall back to scanning remaining non-empty shards.
+    if (remaining > 0 && heap.size() == num_rounds && num_rounds < num_shards) {
+        std::unordered_set<uint32_t> visited_shards;
+        visited_shards.reserve(heap.size() * 2);
+        for (const auto &entry : heap) {
+            visited_shards.insert(entry.second);
+        }
+        std::vector<std::pair<int64_t, uint32_t>> extra_shards;
+        for (uint32_t s = 0; s < num_shards; ++s) {
+            if (visited_shards.count(s) > 0) {
+                continue;
+            }
+            const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+            if (access_time < INT64_MAX) {
+                extra_shards.emplace_back(access_time, s);
+            }
+        }
+        std::sort(extra_shards.begin(), extra_shards.end());
+        for (size_t i = 0; i < extra_shards.size() && remaining > 0; ++i) {
+            const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+            const size_t collected = CollectOldestKeysFromShard(extra_shards[i].second, batch, out_keys);
+            remaining -= static_cast<int64_t>(collected);
+        }
     }
     return EC_OK;
 }
 
-ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext *request_context,
+ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_context*/,
                                                     const int64_t count,
                                                     ReclaimCandidateVector &out_candidates,
                                                     bool require_read_success) noexcept {
     out_candidates.clear();
-    KeyTypeVec keys;
-    const ErrorCode sample_ec = SampleReclaimKeys(request_context, count, keys);
-    if (sample_ec != EC_OK || keys.empty()) {
-        return sample_ec;
-    }
-
-    // Reuse the cold-shard key selection, but never read timestamps through
-    // GetProperties(): that path treats maintenance sampling as business hits.
-    std::vector<int64_t> last_access_times;
-    const auto results = GetLastAccessTimesForMaintenance(request_context, keys, last_access_times);
-    if (results.size() != keys.size() || last_access_times.size() != keys.size()) {
+    if (!cache_) {
+        KVCM_LOG_ERROR("local backend not inited");
         return EC_ERROR;
     }
-    out_candidates.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (results[i] == EC_NOENT) {
+    if (count <= 0) {
+        return EC_OK;
+    }
+
+    const size_t num_shards = shard_mask_ + 1;
+    size_t num_rounds = std::min(sample_times_, num_shards);
+    num_rounds = std::min(num_rounds, static_cast<size_t>(count));
+    const int64_t per_round_count = (count + num_rounds - 1) / num_rounds;
+
+    std::vector<std::pair<int64_t, uint32_t>> heap;
+    heap.reserve(num_rounds);
+    int64_t cutoff = INT64_MAX;
+    for (uint32_t s = 0; s < num_shards; ++s) {
+        if (s + 64 < num_shards) {
+            __builtin_prefetch(&shard_oldest_access_time_[s + 64], 0, 0);
+        }
+        const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+        if (access_time >= cutoff) {
             continue;
         }
-        if (results[i] != EC_OK && require_read_success) {
-            out_candidates.clear();
-            return results[i];
+        if (heap.size() < num_rounds) {
+            heap.emplace_back(access_time, s);
+            if (heap.size() == num_rounds) {
+                std::make_heap(heap.begin(), heap.end());
+                cutoff = heap.front().first;
+            }
+        } else {
+            std::pop_heap(heap.begin(), heap.end());
+            heap.back() = {access_time, s};
+            std::push_heap(heap.begin(), heap.end());
+            cutoff = heap.front().first;
         }
-        out_candidates.push_back({keys[i], results[i] == EC_OK ? last_access_times[i] : 0});
+    }
+    if (heap.empty()) {
+        return EC_OK;
+    }
+
+    std::sort(heap.begin(), heap.end());
+    out_candidates.reserve(static_cast<size_t>(count));
+    int64_t remaining = count;
+    bool read_error = false;
+    auto collect_from_shard = [&](uint32_t shard_id, size_t batch) -> size_t {
+        return cache_->ApplyToOldestKeyValuesInShard(
+            shard_id,
+            batch,
+            [&out_candidates, &read_error, require_read_success](const std::string_view &key_sv,
+                                                                 Cache::ObjectPtr value) {
+                if (read_error || key_sv.size() != sizeof(KeyType)) {
+                    return;
+                }
+                if (value == nullptr) {
+                    if (require_read_success) {
+                        read_error = true;
+                        return;
+                    }
+                    out_candidates.push_back({ViewToKey(key_sv), 0});
+                    return;
+                }
+                const auto *item = static_cast<const MetaMemCacheItem *>(value);
+                out_candidates.push_back({ViewToKey(key_sv), item->GetLastAccessTime()});
+            });
+    };
+
+    for (size_t i = 0; i < heap.size() && remaining > 0; ++i) {
+        const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+        const size_t visited = collect_from_shard(heap[i].second, batch);
+        if (read_error) {
+            out_candidates.clear();
+            return EC_ERROR;
+        }
+        remaining -= static_cast<int64_t>(visited);
+    }
+
+    if (remaining > 0 && heap.size() == num_rounds && num_rounds < num_shards) {
+        std::unordered_set<uint32_t> visited_shards;
+        visited_shards.reserve(heap.size() * 2);
+        for (const auto &entry : heap) {
+            visited_shards.insert(entry.second);
+        }
+        std::vector<std::pair<int64_t, uint32_t>> extra_shards;
+        for (uint32_t s = 0; s < num_shards; ++s) {
+            if (visited_shards.count(s) > 0) {
+                continue;
+            }
+            const int64_t access_time = shard_oldest_access_time_[s].load(std::memory_order_relaxed);
+            if (access_time < INT64_MAX) {
+                extra_shards.emplace_back(access_time, s);
+            }
+        }
+        std::sort(extra_shards.begin(), extra_shards.end());
+        for (size_t i = 0; i < extra_shards.size() && remaining > 0; ++i) {
+            const size_t batch = static_cast<size_t>(std::min(per_round_count, remaining));
+            const size_t visited = collect_from_shard(extra_shards[i].second, batch);
+            if (read_error) {
+                out_candidates.clear();
+                return EC_ERROR;
+            }
+            remaining -= static_cast<int64_t>(visited);
+        }
     }
     return EC_OK;
 }
@@ -1948,15 +2071,12 @@ int64_t MetaLocalBackend::GetOldestAccessTime() const noexcept {
 }
 
 size_t MetaLocalBackend::CollectOldestKeysFromShard(uint32_t shard_id, size_t count, std::vector<KeyType> &out_keys) {
-    std::vector<std::string> string_keys;
-    string_keys.reserve(count);
-    cache_->GetOldestKeysInShard(shard_id, count, string_keys);
-    for (const auto &key_str : string_keys) {
-        if (key_str.size() == sizeof(KeyType)) {
-            out_keys.push_back(ViewToKey(key_str));
-        }
-    }
-    return string_keys.size();
+    return cache_->ApplyToOldestKeyValuesInShard(
+        shard_id, count, [&out_keys](const std::string_view &key_sv, Cache::ObjectPtr /*value*/) {
+            if (key_sv.size() == sizeof(KeyType)) {
+                out_keys.push_back(ViewToKey(key_sv));
+            }
+        });
 }
 
 
