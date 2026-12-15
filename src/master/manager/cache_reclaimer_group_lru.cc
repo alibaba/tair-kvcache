@@ -291,16 +291,11 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
         const auto end = pool.window_end;
         const auto begin = end - eligible.size();
 
-        // The first waiter can run ahead only within the required prefix.
         // Read in batches, but advance pos strictly in global LRU order.
         const auto &waiter = states.front();
-        bool prefer_waiter = !refill && rotation.prioritize_location_waiter && waiter.checked == 0 && !waiter.positions.empty() &&
-                             waiter.positions.front() - begin < target - selected.size();
         while (pos < end && selected.size() < target) {
-            const auto index = prefer_waiter ? 0 : candidates[pos].instance_index;
-            prefer_waiter = false;
-            auto &state = states[index];
-            if (state.positions.empty()) {
+            auto index = candidates[pos].instance_index;
+            if (states[index].positions.empty()) {
                 if (eligible[pos - begin]) {
                     selected.push_back(candidates[pos]);
                 }
@@ -308,6 +303,12 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 continue;
             }
 
+            // Rejected keys can bring the waiter into the required prefix between reads.
+            if (!refill && rotation.prioritize_location_waiter && waiter.checked == 0 && !waiter.positions.empty() &&
+                waiter.positions.front() - pos < target - selected.size()) {
+                index = 0;
+            }
+            auto &state = states[index];
             keys.clear();
             for (auto i : state.positions) {
                 keys.push_back(candidates[i].block_key);
@@ -570,26 +571,29 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         skip = states.size();
     }
 
-    out_candidates.reserve(sampled);
-    for (std::size_t i = 0; i < states.size(); ++i) {
-        auto &state = states[i];
-        if (state.collected) {
-            for (const auto &[key, time] : state.times) {
-                out_candidates.push_back({i, key, time});
+    std::int64_t sort_us = 0;
+    bool active = IsRunning() && !IsPaused() && std::chrono::steady_clock::now() < deadline;
+    if (active && sampled > 0) {
+        out_candidates.reserve(sampled);
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            auto &state = states[i];
+            if (state.collected) {
+                for (const auto &[key, time] : state.times) {
+                    out_candidates.push_back({i, key, time});
+                }
             }
+            state.times.clear();
         }
-        state.times.clear();
-    }
 
-    const auto sort_begin = TimestampUtil::GetSteadyTimeUs();
-    std::sort(out_candidates.begin(), out_candidates.end(), [&](const auto &a, const auto &b) {
-        return std::tie(a.lru_time_us, plan.items[a.instance_index].instance_info->instance_id(), a.block_key) <
-               std::tie(b.lru_time_us, plan.items[b.instance_index].instance_info->instance_id(), b.block_key);
-    });
-    const auto sort_us = TimestampUtil::GetSteadyTimeUs() - sort_begin;
-    METRICS_(cache_reclaimer, group_lru_sort_duration_us) = sort_us;
-    const bool active =
-        FilterGroupLruCandidates(request_context, scope, plan, pool);
+        const auto sort_begin = TimestampUtil::GetSteadyTimeUs();
+        std::sort(out_candidates.begin(), out_candidates.end(), [&](const auto &a, const auto &b) {
+            return std::tie(a.lru_time_us, plan.items[a.instance_index].instance_info->instance_id(), a.block_key) <
+                   std::tie(b.lru_time_us, plan.items[b.instance_index].instance_info->instance_id(), b.block_key);
+        });
+        sort_us = TimestampUtil::GetSteadyTimeUs() - sort_begin;
+        METRICS_(cache_reclaimer, group_lru_sort_duration_us) = sort_us;
+        active = FilterGroupLruCandidates(request_context, scope, plan, pool);
+    }
 
     std::size_t collected = 0, failed = 0, eligible = 0;
     for (std::size_t i = 0; i < states.size(); ++i) {
