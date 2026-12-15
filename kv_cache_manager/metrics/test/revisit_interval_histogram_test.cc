@@ -257,6 +257,37 @@ TEST_F(RevisitIntervalHistogramTest, ObserveBatchIgnoresEmptyAndNonPositiveBatch
     EXPECT_EQ(std::vector<uint64_t>({0, 0, 0, 0}), hist.GetBucketCounts());
 }
 
+TEST_F(RevisitIntervalHistogramTest, ObserveBatchHeapFallbackMatchesIndividualObservations) {
+    std::vector<double> boundaries;
+    boundaries.reserve(80);
+    for (int i = 1; i <= 80; ++i) {
+        boundaries.push_back(static_cast<double>(i));
+    }
+    RevisitIntervalHistogram individual;
+    RevisitIntervalHistogram batched;
+    ASSERT_TRUE(individual.Init(registry_, boundaries, "heap_individual"));
+    ASSERT_TRUE(batched.Init(registry_, boundaries, "heap_batched"));
+
+    const std::vector<int64_t> intervals = {
+        -5,
+        0,
+        500000,    // 0.5s -> bucket 0 (<= 1)
+        1000000,   // 1.0s -> bucket 0 (<= 1)
+        1000001,   // 1.000001s -> bucket 1 (<= 2)
+        40000000,  // 40s -> bucket 39 (<= 40)
+        80000000,  // 80s -> bucket 79 (<= 80)
+        95000000,  // 95s -> bucket 80 (+Inf)
+    };
+    for (const int64_t interval : intervals) {
+        individual.Observe(interval);
+    }
+    batched.ObserveBatch(intervals);
+
+    EXPECT_EQ(individual.GetBucketCounts(), batched.GetBucketCounts());
+    EXPECT_EQ(individual.GetSum(), batched.GetSum());
+    EXPECT_EQ(individual.GetCount(), batched.GetCount());
+}
+
 // 测试 le 标签格式化（整数边界不含多余零）
 TEST_F(RevisitIntervalHistogramTest, LeLabelFormatting) {
     RevisitIntervalHistogram hist;
