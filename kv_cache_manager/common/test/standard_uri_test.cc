@@ -545,4 +545,28 @@ TEST_F(StandardUriTest, TestInvalidPort) {
         EXPECT_TRUE(directly_constructed.ToUriStringWithExtraParam("key", "value").empty());
     }
 }
+
+TEST_F(StandardUriTest, TestToUriStringFormattingEdgeCases) {
+    // Full components: protocol, user_info, hostname, large port, path, sorted params.
+    StandardUri uri;
+    uri.SetProtocol("tairmempool");
+    uri.SetUserInfo("user:secret");
+    uri.SetHostName("pool-01");
+    uri.SetPort(9223372036854775807LL);
+    uri.SetPath("/block/42");
+    uri.SetParam("z", "last");
+    uri.SetParam("a", "first");
+    uri.SetParam("empty", "");
+    EXPECT_EQ("tairmempool://user:secret@pool-01:9223372036854775807/block/42?a=first&empty=&z=last",
+              uri.ToUriString());
+
+    // Port 0 is omitted.
+    uri.SetPort(0);
+    EXPECT_EQ("tairmempool://user:secret@pool-01/block/42?a=first&empty=&z=last", uri.ToUriString());
+
+    // Minimal valid URI (protocol only, no host/path/params).
+    StandardUri minimal("file://");
+    ASSERT_TRUE(minimal.Valid());
+    EXPECT_EQ("file://", minimal.ToUriString());
+}
 } // namespace kv_cache_manager

@@ -4687,6 +4687,28 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
     EXPECT_TRUE(result.IsPresent(&second_store));
     EXPECT_TRUE(result.unknown.empty());
 
+    // Empty input returns empty result without probing backends.
+    const MetaSearcher::StorageLocationExistResult empty_result =
+        cache_manager_->GetCheckStorageLocationsExistFunc()({});
+    EXPECT_TRUE(empty_result.missing.empty());
+    EXPECT_TRUE(empty_result.unknown.empty());
+
+    // Interleaved hosts (primary -> extra -> primary) merge into their respective host batches,
+    // and a shape mismatch on one host marks only that host's locations unknown.
+    EXPECT_CALL(*mock_backend,
+                MightExist(testing::ElementsAre("file://user@mock_store:0/path_a?b=2&a=1",
+                                                "file://other/path_b",
+                                                "file://user@mock_store:0/path_c")))
+        .WillOnce(testing::Return(std::vector<bool>{true, true, false}));
+    EXPECT_CALL(
+        *second_backend,
+        MightExist(testing::ElementsAre("file://user@mock_store2:0/path_d", "file://user@mock_store2:0/path_e")))
+        .WillOnce(testing::Return(std::vector<bool>{true}));
+    const MetaSearcher::StorageLocationExistResult interleaved =
+        cache_manager_->GetCheckStorageLocationsExistFunc()({&loc, &second_store, &same_store});
+    EXPECT_THAT(interleaved.missing, testing::UnorderedElementsAre(&same_store));
+    EXPECT_THAT(interleaved.unknown, testing::UnorderedElementsAre(&second_store));
+
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store"));
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
 }
