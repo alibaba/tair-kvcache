@@ -31,6 +31,7 @@ public:
     int32_t GetServiceIoThreadNum() const { return service_io_thread_num_; }
     uint32_t ResolveServiceIoThreadNum(unsigned int hardware_threads) const;
     int32_t GetServiceGrpcMaxThreads() const { return service_grpc_max_threads_; }
+    int32_t GetServiceGrpcMaxReceiveMessageBytes() const { return service_grpc_max_receive_message_bytes_; }
     uint64_t GetServiceGrpcMemoryQuotaBytes() const { return service_grpc_memory_quota_bytes_; }
     uint32_t GetHttpReportEventBodyBudgetBytes() const { return http_report_event_body_budget_bytes_; }
     uint32_t GetServiceGrpcCqThreadNum() const { return service_grpc_cq_thread_num_; }
@@ -121,6 +122,8 @@ private:
     bool ResolveMetricsEnvTags();
 
 private:
+    static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
+
     std::string registry_storage_uri_;
     std::string worker_type_ = "kvcm";
     std::string proxy_discovery_uri_;
@@ -130,6 +133,7 @@ private:
     int64_t leader_elector_loop_interval_ms_ = 0;
     int32_t service_io_thread_num_ = 0;
     int32_t service_grpc_max_threads_ = 0;
+    int32_t service_grpc_max_receive_message_bytes_ = kDefaultGrpcMaxReceiveMessageBytes;
     uint64_t service_grpc_memory_quota_bytes_ = 0;
     uint32_t http_report_event_body_budget_bytes_ = 0;
     uint32_t service_grpc_cq_thread_num_ = 0;

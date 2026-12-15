@@ -13,8 +13,6 @@ namespace kv_cache_manager {
 class MetricsRegistry;
 class MetricsReporter;
 
-inline constexpr int kMetaGrpcMaxReceiveMessageBytes = 8 * 1024 * 1024;
-
 // Automatic limits allow one poller and two concurrent unary calls (e.g. a slow
 // request and a health check), plus one thread per long-lived stream.
 // -1 keeps the framework default; positive values are explicit limits.

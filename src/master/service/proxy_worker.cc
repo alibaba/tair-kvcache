@@ -204,7 +204,7 @@ bool ProxyWorker::Start() {
         return false;
     }
     grpc::ServerBuilder builder;
-    builder.SetMaxReceiveMessageSize(kMetaGrpcMaxReceiveMessageBytes);
+    builder.SetMaxReceiveMessageSize(r.config.GetServiceGrpcMaxReceiveMessageBytes());
     builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     ConfigureGrpcServer(builder,
                         r.config.GetServiceGrpcMaxThreads(),
