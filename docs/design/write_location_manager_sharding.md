@@ -55,7 +55,7 @@ flowchart LR
 
 ## 3. 实测性能数据
 
-测试环境：Intel Xeon 6982P-C，单 Socket，16 物理核 / 32 超线程，每核 48 KiB L1d / 2 MiB L2，504 MiB 共享 L3，`-c opt` / `g++ -O3 -std=c++20`。
+测试环境：x86_64 Linux，单 Socket，16 物理核 / 32 超线程，每核 48 KiB L1d / 2 MiB L2，`-c opt` / `g++ -O3 -std=c++20`。
 
 ### 3.1 端到端 `bench_meta_service` 压测（`origin/main` vs PR `#518`）
 
