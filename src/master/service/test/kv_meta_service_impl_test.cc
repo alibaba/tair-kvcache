@@ -1,8 +1,14 @@
-#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
+#include <grpcpp/grpcpp.h>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,11 +24,18 @@
 #include "src/master/manager/kv_meta_manager.h"
 #include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/metrics_registry.h"
-#include "src/master/protocol/protobuf/kv_meta_service.pb.h"
+#include "src/master/protocol/protobuf/kv_meta_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
+#include "src/master/service/grpc_service/kv_meta_service_grpc.h"
+#include "src/master/service/grpc_service/meta_service_grpc.h"
 #include "src/master/service/kv_meta_service_impl.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/service_request_executor.h"
 
 namespace kv_cache_manager {
 namespace {
+
+using namespace std::chrono_literals;
 
 class TestPaceBackend : public DataStorageBackend {
 public:
@@ -48,15 +61,19 @@ public:
                                                              std::function<void()> cb) override {
         std::vector<std::pair<ErrorCode, DataStorageUri>> result;
         result.reserve(keys.size());
-        for (std::size_t i = 0; i < keys.size(); ++i) {
-            DataStorageUri uri;
-            uri.SetProtocol(kTairMempoolUriScheme);
-            uri.SetPath("/" + std::to_string(next_offset_.fetch_add(1)));
-            uri.SetParam("media_type", "0");
-            uri.SetParam("node_id", "1");
-            uri.SetParam("range_id", "0");
-            uri.SetParam("size", std::to_string(size));
-            result.emplace_back(EC_OK, std::move(uri));
+        {
+            std::lock_guard lock(mutex_);
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                DataStorageUri uri;
+                uri.SetProtocol(kTairMempoolUriScheme);
+                uri.SetPath("/" + std::to_string(next_offset_++));
+                uri.SetParam("media_type", "0");
+                uri.SetParam("node_id", "1");
+                uri.SetParam("range_id", "0");
+                uri.SetParam("size", std::to_string(size));
+                values_.try_emplace(uri.GetPath(), size, '\0');
+                result.emplace_back(EC_OK, std::move(uri));
+            }
         }
         if (cb) {
             cb();
@@ -66,13 +83,36 @@ public:
 
     std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &, std::function<void()> cb) override {
+        std::vector<ErrorCode> results;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto &uri : storage_uris) {
+                results.push_back(values_.erase(uri.GetPath()) ? EC_OK : EC_NOENT);
+            }
+        }
         if (cb) {
             cb();
         }
-        return std::vector<ErrorCode>(storage_uris.size(), EC_OK);
+        return results;
     }
     std::vector<bool> Exist(const std::vector<DataStorageUri> &uris) override {
-        return std::vector<bool>(uris.size(), true);
+        std::lock_guard lock(mutex_);
+        std::vector<bool> exists;
+        for (const auto &uri : uris) {
+            exists.push_back(values_.count(uri.GetPath()) != 0);
+        }
+        return exists;
+    }
+
+    void Write(const DataStorageUri &uri, const std::string &bytes) {
+        std::lock_guard lock(mutex_);
+        values_.at(uri.GetPath()) = bytes;
+    }
+
+    std::optional<std::string> Read(const DataStorageUri &uri) {
+        std::lock_guard lock(mutex_);
+        const auto it = values_.find(uri.GetPath());
+        return it == values_.end() ? std::nullopt : std::optional(it->second);
     }
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {
         return std::vector<ErrorCode>(uris.size(), EC_OK);
@@ -82,7 +122,9 @@ public:
     }
 
 private:
-    std::atomic<std::uint64_t> next_offset_{1};
+    std::mutex mutex_;
+    std::uint64_t next_offset_ = 1;
+    std::unordered_map<std::string, std::string> values_;
 };
 
 class KvMetaServiceImplTest : public TESTBASE {
@@ -102,11 +144,11 @@ protected:
 
         auto pace_spec = std::make_shared<TairMemPoolStorageSpec>();
         pace_spec->set_domain("test-pace");
-        auto pace = std::make_shared<TestPaceBackend>(metrics_registry_);
+        pace_ = std::make_shared<TestPaceBackend>(metrics_registry_);
         ASSERT_EQ(EC_OK,
-                  pace->Open(StorageConfig(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, kStorageName, pace_spec),
-                             setup_context_.trace_id()));
-        registry_manager_->data_storage_manager()->storage_map_[kStorageName] = std::move(pace);
+                  pace_->Open(StorageConfig(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, kStorageName, pace_spec),
+                              setup_context_.trace_id()));
+        registry_manager_->data_storage_manager()->storage_map_[kStorageName] = pace_;
         const auto [group_ec, group] = registry_manager_->GetInstanceGroup(&setup_context_, "default");
         ASSERT_EQ(EC_OK, group_ec);
         ASSERT_TRUE(group);
@@ -120,12 +162,14 @@ protected:
         ASSERT_EQ(EC_OK, kv_meta_manager_->DoRecover());
         ASSERT_EQ(EC_OK,
                   kv_meta_manager_->RegisterInstance(&setup_context_, "default", kInstanceId, "service-test").first);
-        service_ = std::make_unique<KvMetaServiceImpl>(cache_manager_, kv_meta_manager_, nullptr);
+        service_ = std::make_shared<KvMetaServiceImpl>(cache_manager_, kv_meta_manager_, nullptr);
     }
 
     void TearDown() override {
         service_.reset();
-        kv_meta_manager_->Shutdown();
+        if (kv_meta_manager_) {
+            kv_meta_manager_->Shutdown();
+        }
         kv_meta_manager_.reset();
         cache_manager_.reset();
         registry_manager_.reset();
@@ -139,8 +183,244 @@ protected:
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<KvMetaManager> kv_meta_manager_;
-    std::unique_ptr<KvMetaServiceImpl> service_;
+    std::shared_ptr<TestPaceBackend> pace_;
+    std::shared_ptr<KvMetaServiceImpl> service_;
 };
+
+class KvMetaFinalizerDispatchTest : public KvMetaServiceImplTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(KvMetaServiceImplTest::SetUp());
+        executor_ = std::make_shared<ServiceRequestExecutor>();
+        ASSERT_TRUE(executor_->Init(1, 1));
+        auto meta_impl =
+            std::make_shared<MetaServiceImpl>(cache_manager_, nullptr, nullptr, MetaServiceImpl::AccessLogOptions{});
+        meta_ = std::make_unique<MetaServiceGRpc>(metrics_registry_, meta_impl, registry_manager_, executor_);
+        kv_meta_ = std::make_unique<KvMetaServiceGRpc>(metrics_registry_, service_);
+        meta_->Init();
+        kv_meta_->Init();
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        ASSERT_TRUE(meta_->RegisterAsyncServices(builder, 1, kv_meta_.get()));
+        server_ = builder.BuildAndStart();
+        ASSERT_NE(nullptr, server_);
+        meta_->StartAccepting();
+        auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
+        regular_ = proto::meta::MetaService::NewStub(channel);
+        objects_ = proto::kv_meta::MetaService::NewStub(channel);
+    }
+
+    void TearDown() override {
+        ReleaseWorker();
+        if (meta_) {
+            meta_->StopAccepting();
+        }
+        if (server_) {
+            server_->Shutdown();
+        }
+        if (executor_) {
+            executor_->CloseAdmission();
+            executor_->Drain();
+        }
+        if (meta_) {
+            meta_->WaitForCalls();
+            meta_->ShutdownCompletionQueueAndJoin();
+        }
+        server_.reset();
+        meta_.reset();
+        kv_meta_.reset();
+        KvMetaServiceImplTest::TearDown();
+    }
+
+    struct Session {
+        std::string key;
+        DataStorageUri allocated;
+        proto::kv_meta::PutFinishRequest finish;
+    };
+
+    static constexpr const char *kBytes = "exact-dispatch-test-payload";
+
+    void StartSession(Session &session, const std::string &key, bool commit) {
+        namespace api = proto::kv_meta;
+        session.key = key;
+        const std::string bytes = kBytes;
+        api::PutStartRequest start;
+        start.set_trace_id("put-start");
+        start.set_instance_id(kInstanceId);
+        start.set_write_timeout_seconds(30);
+        start.add_keys(key);
+        start.add_value_sizes(bytes.size());
+        api::PutStartResponse started;
+        ASSERT_TRUE(Call(*objects_, &api::MetaService::Stub::PutStart, start, started).ok());
+        ASSERT_EQ(api::OK, started.header().status().code());
+        ASSERT_FALSE(started.write_session_id().empty());
+        ASSERT_EQ(1, started.locations_size());
+        ASSERT_EQ(1, started.locations(0).location_specs_size());
+        session.allocated = DataStorageUri(started.locations(0).location_specs(0).uri());
+        ASSERT_TRUE(pace_->Read(session.allocated).has_value());
+        if (commit) {
+            pace_->Write(session.allocated, bytes);
+        }
+        session.finish.set_trace_id("put-finish-" + key);
+        session.finish.set_instance_id(kInstanceId);
+        session.finish.set_write_session_id(started.write_session_id());
+        session.finish.mutable_success_keys()->add_values(commit);
+    }
+
+    void CheckResult(const Session &session, bool commit) {
+        namespace api = proto::kv_meta;
+        api::GetRequest get;
+        get.set_trace_id("get");
+        get.set_instance_id(kInstanceId);
+        get.set_query_type(api::QT_BATCH_GET);
+        get.add_keys(session.key);
+        api::GetResponse read;
+        ASSERT_TRUE(Call(*objects_, &api::MetaService::Stub::Get, get, read).ok());
+        ASSERT_EQ(api::OK, read.header().status().code());
+        ASSERT_EQ(1, read.hit_mask().values_size());
+        EXPECT_EQ(commit, read.hit_mask().values(0));
+        if (commit) {
+            ASSERT_EQ(1, read.locations_size());
+            ASSERT_EQ(1, read.locations(0).location_specs_size());
+            EXPECT_EQ(std::string(kBytes), pace_->Read(DataStorageUri(read.locations(0).location_specs(0).uri())));
+        } else {
+            EXPECT_FALSE(pace_->Read(session.allocated).has_value());
+        }
+    }
+
+    void BlockWorker() {
+        auto entered = std::make_shared<std::promise<void>>();
+        auto entered_future = entered->get_future();
+        auto release = release_worker_.get_future().share();
+        const auto prime_worker = executor_->TrySubmit({
+            [entered, release](auto) {
+                entered->set_value();
+                release.wait();
+            },
+            [](auto) {},
+        });
+        ASSERT_EQ(ServiceRequestExecutor::SubmitResult::kAccepted, prime_worker);
+        ASSERT_EQ(std::future_status::ready, entered_future.wait_for(5s));
+    }
+
+    void CheckFinishWithFullQueue(bool commit) {
+        namespace api = proto::kv_meta;
+        Session reserved, retry;
+        ASSERT_NO_FATAL_FAILURE(StartSession(reserved, "reserved", !commit));
+        ASSERT_NO_FATAL_FAILURE(StartSession(retry, "retry", commit));
+        ASSERT_NE(reserved.finish.write_session_id(), retry.finish.write_session_id());
+        ASSERT_NO_FATAL_FAILURE(BlockWorker());
+
+        using MetaStub = proto::meta::MetaService::Stub;
+        proto::meta::GetClusterInfoRequest cluster;
+        cluster.set_trace_id("fill-regular-queue");
+        auto ordinary = std::async(std::launch::async, [this, &cluster] {
+            proto::meta::GetClusterInfoResponse response;
+            return Call(*regular_, &MetaStub::GetClusterInfo, cluster, response, 10s);
+        });
+        EXPECT_TRUE(WaitForQueueDepth(1));
+        proto::meta::GetClusterInfoResponse rejected;
+        EXPECT_TRUE(Call(*regular_, &MetaStub::GetClusterInfo, cluster, rejected).ok());
+        EXPECT_EQ(proto::meta::SERVICE_BUSY, rejected.header().status().code());
+
+        api::CommonResponse finished;
+        auto finalizer = std::async(std::launch::async, [this, &reserved, &finished] {
+            return Call(*objects_, &api::MetaService::Stub::PutFinish, reserved.finish, finished, 10s);
+        });
+        EXPECT_TRUE(WaitForQueueDepth(2));
+        api::CommonResponse rejected_finish;
+        EXPECT_TRUE(Call(*objects_, &api::MetaService::Stub::PutFinish, retry.finish, rejected_finish).ok());
+        EXPECT_EQ(api::SERVICE_BUSY, rejected_finish.header().status().code());
+        EXPECT_EQ(2u, executor_->GetSnapshot().queued);
+
+        ReleaseWorker();
+        EXPECT_TRUE(ordinary.get().ok());
+        ASSERT_TRUE(finalizer.get().ok());
+        ASSERT_EQ(api::OK, finished.header().status().code());
+
+        ASSERT_NO_FATAL_FAILURE(CheckResult(reserved, !commit));
+        EXPECT_TRUE(pace_->Read(retry.allocated).has_value());
+        api::CommonResponse retried;
+        ASSERT_TRUE(Call(*objects_, &api::MetaService::Stub::PutFinish, retry.finish, retried).ok());
+        ASSERT_EQ(api::OK, retried.header().status().code());
+        CheckResult(retry, commit);
+    }
+
+    void CheckFinishAfterDisconnect(bool commit, bool cancel) {
+        Session session;
+        ASSERT_NO_FATAL_FAILURE(StartSession(session, "queued", commit));
+        ASSERT_NO_FATAL_FAILURE(BlockWorker());
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + (cancel ? 10s : 750ms));
+        auto result = std::async(std::launch::async, [&] {
+            proto::kv_meta::CommonResponse response;
+            return objects_->PutFinish(&context, session.finish, &response);
+        });
+        EXPECT_TRUE(WaitForQueueDepth(1));
+        if (cancel) {
+            context.TryCancel();
+        }
+        const auto expected = cancel ? grpc::StatusCode::CANCELLED : grpc::StatusCode::DEADLINE_EXCEEDED;
+        EXPECT_EQ(expected, result.get().error_code());
+        EXPECT_EQ(1u, executor_->GetSnapshot().queued);
+        EXPECT_TRUE(pace_->Read(session.allocated).has_value());
+        ReleaseWorker();
+        executor_->Drain();
+        CheckResult(session, commit);
+    }
+
+private:
+    template <typename Stub, typename Request, typename Response>
+    static grpc::Status Call(Stub &stub,
+                             grpc::Status (Stub::*method)(grpc::ClientContext *, const Request &, Response *),
+                             const Request &request,
+                             Response &response,
+                             std::chrono::milliseconds timeout = 2s) {
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + timeout);
+        return (stub.*method)(&context, request, &response);
+    }
+
+    bool WaitForQueueDepth(std::size_t depth) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        do {
+            if (executor_->GetSnapshot().queued == depth) {
+                return true;
+            }
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    }
+
+    void ReleaseWorker() {
+        if (!worker_released_) {
+            release_worker_.set_value();
+            worker_released_ = true;
+        }
+    }
+
+    std::promise<void> release_worker_;
+    bool worker_released_ = false;
+    std::shared_ptr<ServiceRequestExecutor> executor_;
+    std::unique_ptr<KvMetaServiceGRpc> kv_meta_;
+    std::unique_ptr<MetaServiceGRpc> meta_;
+    std::unique_ptr<grpc::Server> server_;
+    std::unique_ptr<proto::meta::MetaService::Stub> regular_;
+    std::unique_ptr<proto::kv_meta::MetaService::Stub> objects_;
+};
+
+TEST_F(KvMetaFinalizerDispatchTest, CommitsRealSessionOverFullRegularQueue) { CheckFinishWithFullQueue(true); }
+
+TEST_F(KvMetaFinalizerDispatchTest, RollsBackRealSessionOverFullRegularQueue) { CheckFinishWithFullQueue(false); }
+
+TEST_F(KvMetaFinalizerDispatchTest, CommitsAfterQueuedRpcDeadline) { CheckFinishAfterDisconnect(true, false); }
+
+TEST_F(KvMetaFinalizerDispatchTest, RollsBackAfterQueuedRpcDeadline) { CheckFinishAfterDisconnect(false, false); }
+
+TEST_F(KvMetaFinalizerDispatchTest, CommitsAfterQueuedRpcCancellation) { CheckFinishAfterDisconnect(true, true); }
+
+TEST_F(KvMetaFinalizerDispatchTest, RollsBackAfterQueuedRpcCancellation) { CheckFinishAfterDisconnect(false, true); }
 
 TEST_F(KvMetaServiceImplTest, DynamicSizeProtocolIsAlignedAndFinishFailsClosed) {
     proto::kv_meta::PutStartRequest start_request;

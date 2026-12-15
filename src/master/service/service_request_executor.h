@@ -49,6 +49,13 @@ public:
         kClosed,
         kInvalid
     };
+    // Finalizers can use one additional waiting slot per worker in a bounded
+    // queue. All admitted requests retain FIFO ordering.
+    enum class Admission {
+        kRegular,
+        kFinalizer
+    };
+
     enum class ShutdownMode {
         kDiscardPending,
         kDrain
@@ -99,11 +106,12 @@ public:
 
     // Never waits for space. A rejected task invokes neither callback.
     // Invalid callbacks return kInvalid; an uninitialized executor is closed.
-    SubmitResult TrySubmit(Request request);
+    SubmitResult TrySubmit(Request request, Admission admission = Admission::kRegular);
 
     // Reject before expensive protocol parsing when already full/closed.
     // A successful check reserves nothing; TrySubmit still decides admission.
-    std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit = false);
+    std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit = false,
+                                                    Admission admission = Admission::kRegular);
 
     // First close wins. Pending discard callbacks run on the calling shutdown
     // coordinator, outside the queue mutex; already-dequeued tasks keep running.

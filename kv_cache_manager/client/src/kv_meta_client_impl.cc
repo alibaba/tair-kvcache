@@ -34,6 +34,8 @@ ClientErrorCode ToClientError(proto::kv_meta::ErrorCode error) {
         return ER_SERVICE_INSTANCE_NOT_EXIST;
     case proto::kv_meta::SERVER_NOT_LEADER:
         return ER_SERVICE_NOT_LEADER;
+    case proto::kv_meta::SERVICE_BUSY:
+        return ER_SERVICE_BUSY;
     case proto::kv_meta::RESOURCE_EXHAUSTED:
         return ER_SERVICE_RESOURCE_EXHAUSTED;
     case proto::kv_meta::NOT_FOUND:

@@ -89,10 +89,6 @@ private:
     static ClientErrorCode ExtractUris(const std::vector<KvMetaValueLocation> &locations,
                                        const std::vector<std::uint64_t> &value_sizes,
                                        UriStrVec &uris);
-    ClientErrorCode AbortWrite(const std::string &trace_id,
-                               const std::string &write_session_id,
-                               std::size_t location_count,
-                               ClientErrorCode original_error);
     [[nodiscard]] bool TryBeginOperation(bool require_transfer);
     void EndOperation() noexcept;
 

@@ -67,19 +67,14 @@ public:
                     int64_t write_timeout_seconds,
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
-                    const std::vector<std::string> &cache_key_metas = {}) = 0;
+                    const std::vector<std::string> &cache_key_metas = {},
+                    const std::string &refresh_existing_key_meta = {}) = 0;
     virtual ClientErrorCode FinishWriteCache(const std::string &trace_id,
                                              const std::string &instance_id,
                                              const std::string write_session_id,
                                              const BlockMask &success_block,
                                              const Locations &locations) = 0;
 
-    virtual ClientErrorCode UpdateCacheKeyMeta(const std::string &trace_id,
-                                               const std::string &instance_id,
-                                               const KeyVector &keys,
-                                               const std::string &cache_key_meta) {
-        return ER_SERVICE_UNSUPPORTED;
-    }
     virtual ClientErrorCode RemoveCache(const std::string &trace_id,
                                         const std::string &instance_id,
                                         const KeyVector &keys,

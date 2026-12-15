@@ -3141,7 +3141,8 @@ TEST_F(MetaSearcherTest, TestMaintenanceDeleteSyncsPendingWriteBeforeExpectedVal
                                                    {{old_location->ToJsonString()}},
                                                    false,
                                                    false,
-                                                   true));
+                                                   true,
+                                                   false));
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_MISMATCH}}), delete_results);
     EXPECT_EQ((std::vector<std::string>{"sync", "read"}), backend->Events());
 
@@ -3183,7 +3184,8 @@ TEST_F(MetaSearcherTest, TestMaintenanceDeleteSyncsAcceptedDeleteBeforeShardFenc
                                                    {{location->ToJsonString()}},
                                                    false,
                                                    false,
-                                                   true));
+                                                   true,
+                                                   false));
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), delete_results);
     EXPECT_EQ((std::vector<std::string>{"sync", "read", "delete_key", "sync"}), backend->Events());
 }
@@ -3216,7 +3218,8 @@ TEST_F(MetaSearcherTest, TestCachedMaintenanceDeleteUsesHotMutationInsteadOfPost
                                                    {{location->ToJsonString()}},
                                                    false,
                                                    false,
-                                                   true));
+                                                   true,
+                                                   false));
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), delete_results);
     EXPECT_EQ((std::vector<std::string>{"delete_key"}), backend->Events());
 }
@@ -3249,10 +3252,16 @@ TEST_F(MetaSearcherTest, TestMaintenanceDeleteAccountsAcceptedMutationWhenPostSy
     backend->ResetEvents();
     backend->FailSyncCall(2);
     std::vector<std::vector<ErrorCode>> delete_results;
-    EXPECT_EQ(
-        EC_ERROR,
-        meta_searcher_->BatchDeleteLocations(
-            request_context_.get(), {key}, {{location_id}}, delete_results, {{expected_value}}, true, true, true));
+    EXPECT_EQ(EC_ERROR,
+              meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                   {key},
+                                                   {{location_id}},
+                                                   delete_results,
+                                                   {{expected_value}},
+                                                   true,
+                                                   true,
+                                                   true,
+                                                   false));
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), delete_results);
     EXPECT_EQ((std::vector<std::string>{"sync", "read", "delete_key", "sync"}), backend->Events());
     EXPECT_EQ(0u, meta_indexer_->GetKeyCount());
@@ -3262,10 +3271,16 @@ TEST_F(MetaSearcherTest, TestMaintenanceDeleteAccountsAcceptedMutationWhenPostSy
     // is visible, that retry converges as NOENT and must not account twice.
     backend->FailSyncCall(0);
     backend->ResetEvents();
-    EXPECT_EQ(
-        EC_OK,
-        meta_searcher_->BatchDeleteLocations(
-            request_context_.get(), {key}, {{location_id}}, delete_results, {{expected_value}}, true, true, true));
+    EXPECT_EQ(EC_OK,
+              meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                   {key},
+                                                   {{location_id}},
+                                                   delete_results,
+                                                   {{expected_value}},
+                                                   true,
+                                                   true,
+                                                   true,
+                                                   false));
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT}}), delete_results);
     EXPECT_EQ(0u, meta_indexer_->GetKeyCount());
     EXPECT_EQ(0u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
@@ -3299,10 +3314,16 @@ TEST_F(MetaSearcherTest, TestConditionalDeleteDoesNotRemoveRefreshedStableLocati
 
     LocationIdsPerKey location_ids = {{location_id}};
     std::vector<std::vector<ErrorCode>> delete_results;
-    ASSERT_EQ(
-        EC_OK,
-        meta_searcher_->BatchDeleteLocations(
-            request_context_.get(), keys, location_ids, delete_results, {{stale_expected_value}}, true, true, true));
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                   keys,
+                                                   location_ids,
+                                                   delete_results,
+                                                   {{stale_expected_value}},
+                                                   true,
+                                                   true,
+                                                   true,
+                                                   false));
     ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_MISMATCH}}), delete_results);
 
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
@@ -3311,6 +3332,26 @@ TEST_F(MetaSearcherTest, TestConditionalDeleteDoesNotRemoveRefreshedStableLocati
     EXPECT_EQ(13u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 
     const std::string current_expected_value = location_maps[0].at(location_id)->ToJsonString();
+    const auto expect_force_delete_rejected = [&](const std::vector<std::vector<std::string>> &expected_values,
+                                                  bool adjust_storage_usage,
+                                                  bool maintenance_no_touch) {
+        std::vector<std::vector<ErrorCode>> results;
+        const ErrorCode ec = meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                                  keys,
+                                                                  location_ids,
+                                                                  results,
+                                                                  expected_values,
+                                                                  adjust_storage_usage,
+                                                                  false,
+                                                                  maintenance_no_touch,
+                                                                  true);
+        EXPECT_EQ(EC_BADARGS, ec);
+        EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_BADARGS}}), results);
+    };
+    expect_force_delete_rejected({{current_expected_value}}, false, false);
+    expect_force_delete_rejected({}, false, /*maintenance_no_touch=*/true);
+    expect_force_delete_rejected({}, /*adjust_storage_usage=*/true, false);
+
     ASSERT_EQ(EC_BADARGS,
               meta_searcher_->BatchDeleteLocations(request_context_.get(),
                                                    keys,
@@ -3319,11 +3360,18 @@ TEST_F(MetaSearcherTest, TestConditionalDeleteDoesNotRemoveRefreshedStableLocati
                                                    {{current_expected_value}, {}},
                                                    true,
                                                    true,
-                                                   true));
-    ASSERT_EQ(
-        EC_OK,
-        meta_searcher_->BatchDeleteLocations(
-            request_context_.get(), keys, location_ids, delete_results, {{current_expected_value}}, true, true, true));
+                                                   true,
+                                                   false));
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                   keys,
+                                                   location_ids,
+                                                   delete_results,
+                                                   {{current_expected_value}},
+                                                   true,
+                                                   true,
+                                                   true,
+                                                   false));
     ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), delete_results);
 
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
@@ -4493,7 +4541,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocations) {
 
     // 调用BatchDeleteLocations
     std::vector<std::vector<ErrorCode>> delete_results;
-    ec = meta_searcher_->BatchDeleteLocations(request_context_.get(), delete_keys, delete_location_ids, delete_results);
+    ec = meta_searcher_->BatchDeleteLocations(
+        request_context_.get(), delete_keys, delete_location_ids, delete_results, {}, true, true, false, false);
 
     // 验证结果
     EXPECT_EQ(ec, ErrorCode::EC_OK);
@@ -4538,8 +4587,14 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocations) {
         {out_location_ids[0]}, {out_location_ids[1]}, {out_location_ids[2]}}; // 三个
 
     ec = meta_searcher_->BatchDeleteLocations(
-        request_context_.get(), mismatched_keys, mismatched_location_ids, delete_results);
+        request_context_.get(), mismatched_keys, mismatched_location_ids, delete_results, {}, true, true, false, false);
     EXPECT_EQ(ec, ErrorCode::EC_BADARGS);
+
+    delete_results = {{EC_OK}};
+    ec = meta_searcher_->BatchDeleteLocations(
+        request_context_.get(), mismatched_keys, mismatched_location_ids, delete_results, {}, false, false, true, true);
+    EXPECT_EQ(EC_BADARGS, ec);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_BADARGS}, {EC_BADARGS}, {EC_BADARGS}}), delete_results);
 }
 
 TEST_F(MetaSearcherTest, TestBatchDeleteLocationsTracksStorageUsage) {
@@ -4578,7 +4633,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationsTracksStorageUsage) {
 
     // 调用BatchDeleteLocations
     std::vector<std::vector<ErrorCode>> delete_results;
-    ec = meta_searcher_->BatchDeleteLocations(request_context_.get(), delete_keys, delete_location_ids, delete_results);
+    ec = meta_searcher_->BatchDeleteLocations(
+        request_context_.get(), delete_keys, delete_location_ids, delete_results, {}, true, true, false, false);
 
     // 验证结果
     EXPECT_EQ(0, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_NFS));
@@ -4616,7 +4672,8 @@ public:
                      const LocationIdsPerKey &ids,
                      std::vector<std::vector<ErrorCode>> &results) {
         if (!use_cad) {
-            return meta_searcher_->BatchDeleteLocations(request_context_.get(), keys, ids, results);
+            return meta_searcher_->BatchDeleteLocations(
+                request_context_.get(), keys, ids, results, {}, true, true, false, false);
         }
         std::vector<std::vector<MetaSearcher::LocationCADTask>> tasks(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -4703,13 +4760,17 @@ TEST_F(DuplicateLocationDeletesTest, DistinguishesKeysAndPreservesPerLocationMis
         if (use_cad) {
             ASSERT_EQ(EC_OK, Delete(true, keys, ids, results));
         } else {
-            ASSERT_EQ(EC_OK,
-                      meta_searcher_->BatchDeleteLocations(
-                          request_context_.get(),
-                          keys,
-                          ids,
-                          results,
-                          {{first_value}, {second_value}, {"stale", first_value}, {"stale"}}));
+            ASSERT_EQ(
+                EC_OK,
+                meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                     keys,
+                                                     ids,
+                                                     results,
+                                                     {{first_value}, {second_value}, {"stale", first_value}, {"stale"}},
+                                                     true,
+                                                     true,
+                                                     false,
+                                                     false));
         }
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}, {EC_OK}, {EC_MISMATCH, EC_OK}, {EC_MISMATCH}}),
                   results);
@@ -4768,9 +4829,9 @@ TEST_F(DuplicateLocationDeletesTest, ConflictingConditionsRejectTheEntireBatchBe
                 EXPECT_EQ(EC_BADARGS,
                           meta_searcher_->BatchCADLocationStatus(request_context_.get(), keys, tasks, results));
             } else {
-                EXPECT_EQ(
-                    EC_BADARGS,
-                    meta_searcher_->BatchDeleteLocations(request_context_.get(), keys, ids, results, expected_values));
+                EXPECT_EQ(EC_BADARGS,
+                          meta_searcher_->BatchDeleteLocations(
+                              request_context_.get(), keys, ids, results, expected_values, true, true, false, false));
             }
             EXPECT_EQ(expected_results, results);
             EXPECT_EQ(initial_usage + 118, meta_indexer_->GetStorageUsageByType(kStorageType));
@@ -4817,7 +4878,8 @@ TEST_F(DuplicateLocationDeletesTest, DeleteFlagsAndMaintenanceReclaimFinalLocati
                                                          {{first_value, second_value}, {first_value}, {second_value}},
                                                          adjust_usage,
                                                          adjust_key_count,
-                                                         maintenance));
+                                                         maintenance,
+                                                         false));
                 EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_OK}, {EC_OK}, {EC_OK}}), results);
                 EXPECT_EQ(initial_usage + (adjust_usage ? 101 : 137),
                           meta_indexer_->GetStorageUsageByType(kStorageType));
@@ -4901,8 +4963,15 @@ TEST_F(DuplicateLocationDeletesTest, EmptyIdsAndRowsKeepTheirExistingResults) {
                           results));
         } else {
             ASSERT_EQ(EC_OK,
-                      meta_searcher_->BatchDeleteLocations(
-                          request_context_.get(), keys, ids, results, {{}, {"first", expected_value}, {"second"}}));
+                      meta_searcher_->BatchDeleteLocations(request_context_.get(),
+                                                           keys,
+                                                           ids,
+                                                           results,
+                                                           {{}, {"first", expected_value}, {"second"}},
+                                                           true,
+                                                           true,
+                                                           false,
+                                                           false));
         }
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{}, {EC_NOENT, EC_OK}, {EC_NOENT}}), results);
         EXPECT_EQ(initial_usage + 101, meta_indexer_->GetStorageUsageByType(kStorageType));
@@ -4954,6 +5023,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationsCanPreserveKeyCountForUncertain
                                                    {{uncertain_results[0].location_id}},
                                                    delete_results,
                                                    {},
+                                                   false,
+                                                   false,
                                                    false,
                                                    false));
     ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), delete_results);
@@ -5020,6 +5091,54 @@ TEST_F(MetaSearcherTest, TestReconcileAddLocationRollbackClassifiesStates) {
     EXPECT_TRUE(location_maps[1].empty());
 }
 
+TEST_F(MetaSearcherTest, TestCachedRollbackDeletesOnlyFailedLocationOnLocalMiss) {
+    MaintenanceBarrierBackend *persistent = ReplaceWithCachedMaintenanceBarrierBackend();
+    ASSERT_NE(nullptr, persistent);
+    MetaStorageBackendManager &manager = *meta_indexer_->backend_manager_;
+    ASSERT_FALSE(manager.IsMemoryPrimary());
+    MetaLocalBackend &local = static_cast<MetaLocalBackend &>(*manager.cache_backend_);
+
+    const KeyType key = 7305;
+    const std::vector<LocationSpec> specs = MetaSearcherTestHelper::CreateDefaultLocationSpecs();
+    auto serving =
+        std::make_shared<CacheLocation>("serving", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    auto writing =
+        std::make_shared<CacheLocation>("writing", CLS_WRITING, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    const CacheLocationMapVector new_location{{{writing->id(), writing}}};
+    const PropertyMapVector properties(1);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              persistent->Upsert(nullptr, {key}, {{{serving->id(), serving}}}, properties));
+    const std::vector<ErrorCode> written = persistent->Upsert(nullptr, {key}, new_location, properties);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, written);
+    // Model capacity running out between the persistent write and the conditional cache insert.
+    local.cache_->SetCapacity(0);
+    const std::vector<ErrorCode> cached = local.Upsert(nullptr, {key}, new_location, properties, written);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOSPC}, cached);
+
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchDeleteLocations(
+                  request_context_.get(), {key}, {{writing->id()}}, results, {}, true, true, false, false));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT}}), results);
+    const LocationIdsPerKey ids{{writing->id(), serving->id()}};
+    LocationsPerKey locations;
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_OK}}),
+              persistent->GetLocations(nullptr, {key}, ids, locations));
+
+    const MetaSearcher::AddLocationResult failed{cached.front(), writing->id()};
+    MetaSearcher::AddLocationRollbackPlan plan;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->ReconcileAddLocationRollback(request_context_.get(), {key, key}, {failed, failed}, plan));
+    EXPECT_EQ((std::vector<size_t>{0, 1}), plan.direct_delete_indices);
+    EXPECT_EQ(std::vector<std::string>{"sync"}, persistent->Events());
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_NOENT, EC_OK}}),
+              persistent->GetLocations(nullptr, {key}, ids, locations));
+    ASSERT_EQ(1u, locations.size());
+    ASSERT_EQ(2u, locations.front().size());
+    ASSERT_NE(nullptr, locations.front()[1]);
+    EXPECT_EQ(CLS_SERVING, locations.front()[1]->status());
+}
+
 TEST_F(MetaSearcherTest, TestMemoryPrimaryFailedAddFollowsPhaseWriteOrder) {
     auto *backup = ReplaceWithRollbackFaultBackend();
     auto local = std::make_unique<MetaLocalBackend>();
@@ -5055,9 +5174,8 @@ TEST_F(MetaSearcherTest, TestMemoryPrimaryFailedAddFollowsPhaseWriteOrder) {
     running_added.push_back({EC_ERROR, ""});
     ASSERT_EQ(EC_OK,
               meta_searcher_->ReconcileAddLocationRollback(request_context_.get(), {43, 44}, running_added, plan));
-    // The Running failure never created a metadata reference, so the original
-    // Reconcile path can release both URIs without a persistence barrier.
-    EXPECT_THAT(plan.direct_delete_indices, testing::UnorderedElementsAre(0, 1));
+    // The delete returned EC_NOENT. Only the result without an id can release its URI when Sync fails.
+    EXPECT_THAT(plan.direct_delete_indices, testing::ElementsAre(1));
     EXPECT_EQ(0, meta_indexer_->GetKeyCount());
 }
 
@@ -5990,6 +6108,61 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     EXPECT_EQ("producer", sorted->cache_key_meta());
 }
 
+TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
+    class WinnerPolicy : public StaticWeightSLPolicy {
+        uint32_t GetWeight(const CacheLocation &replica) const override {
+            return replica.id() == "winner" ? 1 : 0;
+        }
+    } policy;
+
+    const auto replica = [](const std::string &id, std::string_view meta, const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            specs.emplace_back(name, "nfs://storage/" + id + "/" + name);
+        }
+        auto location = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, names.size(), specs);
+        location->set_cache_key_meta(meta);
+        return location;
+    };
+    const MetaSearcher::KeyVector keys{62000, 62001, 62002, 62003};
+    CacheLocationMapVector maps(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // Two insertion orders for each pair of matching/conflicting contributors.
+        CacheLocationVector replicas{replica("winner", "P", {"tp0"}),
+                                     replica("a", i < 2 ? "P" : "D", {"tp0", "tp1"}),
+                                     replica("b", "other", {"tp0", "tp1", "tp2"})};
+        if (i % 2 != 0) {
+            std::reverse(replicas.begin(), replicas.end());
+        }
+        for (const auto &location : replicas) {
+            maps[i].emplace(location->id(), location);
+        }
+    }
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+
+    const auto check = [&](const std::vector<std::string> &requested, const std::vector<std::string> &expected_metas) {
+        CacheLocationVector result;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, result, &policy, requested));
+        ASSERT_EQ(keys.size(), result.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            SCOPED_TRACE(keys[i]);
+            ASSERT_TRUE(result[i]);
+            const auto &specs = result[i]->location_specs();
+            ASSERT_EQ(3u, specs.size());
+            EXPECT_EQ("nfs://storage/winner/tp0", specs[0].uri());
+            EXPECT_EQ("nfs://storage/a/tp1", specs[1].uri());
+            EXPECT_EQ("nfs://storage/b/tp2", specs[2].uri());
+            EXPECT_EQ(expected_metas[i], result[i]->cache_key_meta());
+        }
+    };
+    check({"tp0"}, {"P", "P", "P", "P"});
+    check({"tp1"}, {"P", "P", "D", "D"});
+    check({"tp0", "tp1"}, {"P", "P", "", ""});
+    check({}, {"", "", "", ""});
+}
+
 // Specs merged from distinct locations keep their own independent checksum.
 TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
     MetaSearcher::KeyVector keys = {61000};
@@ -6017,7 +6190,7 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
     std::vector<std::vector<ErrorCode>> results;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, tasks, results));
 
-    // Select the second candidate so the first copy of "shared" necessarily belongs to the other location.
+    // Select the second candidate to verify that both the URI and checksum follow the winner.
     class SelectSecondPolicy : public StaticWeightSLPolicy {
     public:
         CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
@@ -6048,8 +6221,8 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
         ASSERT_EQ(3u, specs.size());
         EXPECT_EQ(specs.size(), loc->spec_size());
         EXPECT_EQ("shared", specs[0].name());
-        EXPECT_EQ(winner_is_a ? "nfs:///b/s" : "nfs:///a/s", specs[0].uri());
-        EXPECT_EQ(winner_is_a ? "202" : "101", specs[0].checksum());
+        EXPECT_EQ(winner_is_a ? "nfs:///a/s" : "nfs:///b/s", specs[0].uri());
+        EXPECT_EQ(winner_is_a ? "101" : "202", specs[0].checksum());
         EXPECT_EQ("tp0", specs[1].name());
         EXPECT_EQ(kTp0Checksum, specs[1].checksum());
         EXPECT_EQ("tp1", specs[2].name());

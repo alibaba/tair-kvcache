@@ -28,6 +28,7 @@ class _Code(IntEnum):
     ER_CLIENT_NOT_EXISTS = 15
     ER_SERVICE_NO_STATUS = 50
     ER_FAILED = 51
+    ER_SERVICE_BUSY = 57
     ER_SERVICE_WRITE_IN_PROGRESS = 61
     ER_SERVICE_IO_ERROR = 64
     ER_SDK_TIMEOUT = 100
@@ -941,6 +942,25 @@ class KvMetaObjectClientTest(unittest.TestCase):
                         client.remove(["key"])
                     self.assertFalse(raised.exception.unknown_outcome)
                     self.assertEqual(raised.exception.completed_items, 0)
+
+    def test_remove_busy_reports_unexecuted_batch_and_stops(self):
+        keys = [f"key-{index}" for index in range(129)]
+        for result in (_Code.ER_SERVICE_BUSY, int(_Code.ER_SERVICE_BUSY)):
+            with self.subTest(result_type=type(result)):
+                client, native, _ = _client()
+                self.addCleanup(client.close)
+                native.results["Remove"] = [_Code.ER_OK, result]
+                with self.assertRaises(KvMetaObjectClientError) as raised:
+                    client.remove(keys)
+
+                error = raised.exception
+                self.assertFalse(error.unknown_outcome)
+                self.assertEqual(error.completed_items, 64)
+                self.assertEqual(error.batch_index, 1)
+                self.assertEqual(error.batch_count, 3)
+                self.assertEqual(error.batch_start, 64)
+                self.assertEqual(error.batch_size, 64)
+                self.assertEqual([call[2] for call in native.calls], [keys[:64], keys[64:128]])
 
     def test_partial_remove_keeps_failed_batch_unknown_and_stops(self):
         client, native, _ = _client()

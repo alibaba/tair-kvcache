@@ -34,6 +34,7 @@ public:
     uint64_t GetServiceGrpcMemoryQuotaBytes() const { return service_grpc_memory_quota_bytes_; }
     uint32_t GetHttpReportEventBodyBudgetBytes() const { return http_report_event_body_budget_bytes_; }
     uint32_t GetServiceGrpcCqThreadNum() const { return service_grpc_cq_thread_num_; }
+    uint32_t ResolveServiceGrpcCqThreadNum(unsigned int hardware_threads) const;
     uint32_t GetServiceWorkerThreadNum() const { return service_worker_thread_num_; }
     uint32_t ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const;
     uint32_t GetServiceWorkerQueueCapacity() const { return service_worker_queue_capacity_; }
@@ -131,7 +132,7 @@ private:
     int32_t service_grpc_max_threads_ = 0;
     uint64_t service_grpc_memory_quota_bytes_ = 0;
     uint32_t http_report_event_body_budget_bytes_ = 0;
-    uint32_t service_grpc_cq_thread_num_ = 2;
+    uint32_t service_grpc_cq_thread_num_ = 0;
     uint32_t service_worker_thread_num_ = 0;
     uint32_t service_worker_queue_capacity_ = 2048;
     std::string service_worker_shutdown_mode_ = "discard_pending";

@@ -165,6 +165,7 @@ kvcm_data_storage_storage_usage_ratio{type="nfs",unique_name="store_02"} 0.3
 | `service.query_rt_us` | gauge | 最近一次查询响应时间（微秒） |
 | `service.request_queue_size` | gauge | 预留指标，当前未采集队列深度 |
 | `grpc.response_counter` | counter | gRPC 响应总数，按 `server`（`meta`/`admin`）、`method`（`Service/Method`）和 `grpc_code`（标准状态码名称）区分，每个 RPC 计一次 |
+| `grpc.request_queue_full` | counter | 共享工作池队满而拒绝的 gRPC 请求总数，按 `rpc_service`（`meta`/`kv_meta`）区分 |
 | `manager.request_key_count` | gauge | 每次请求的 key 数量 |
 | `manager.prefix_match_len` | gauge | 前缀匹配长度 |
 | `manager.get_cache_location_query_block_counter` | counter | GetCacheLocation 查询的 Block 总数（累计） |

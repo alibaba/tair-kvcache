@@ -291,3 +291,12 @@ cc_test(
         "//src/master/common:unittest",
     ],
 )
+
+cc_test(
+    name = "TimestampUtilTest",
+    srcs = ["timestamp_util_test.cc"],
+    deps = [
+        "//src/master/common:timestamp_util",
+        "//src/master/common:unittest",
+    ],
+)

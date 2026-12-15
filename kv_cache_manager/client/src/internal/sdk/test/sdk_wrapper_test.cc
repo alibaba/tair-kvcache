@@ -1036,6 +1036,8 @@ TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
     EXPECT_THROW((void)operation.get(), std::runtime_error);
     EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE,
               wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 1000));
+    // After the deadline the peer can still reference the test's release gate.
+    wrapper.wait_task_thread_pool_->waitFinish();
 }
 
 TEST_F(SdkWrapperTest, SaturatedKvMetaQueueCannotBlockSubmissionPastCompletionDeadline) {

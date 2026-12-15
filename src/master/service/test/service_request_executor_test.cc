@@ -70,6 +70,29 @@ TEST(ServiceRequestExecutorTest, EarlyRejectionCountsOnceAndDoesNotReserveQueueS
     executor.Drain();
 }
 
+TEST(ServiceRequestExecutorTest, FinalizerReserveIsBoundedEvenAfterSuccessfulPreflight) {
+    Gate gate;
+    Executor executor;
+    ASSERT_TRUE(executor.Init(2, 1));
+    for (int i = 1; i <= 2; ++i) {
+        ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { gate.Enter(); })));
+        ASSERT_TRUE(gate.WaitForArrivals(i));
+    }
+    const auto task = MakeTask([](Token) {});
+    constexpr auto finalizer = Executor::Admission::kFinalizer;
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task));
+    EXPECT_EQ(Result::kFull, executor.TrySubmit(task));
+    EXPECT_FALSE(executor.RejectIfUnavailable(false, finalizer));
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(Result::kAccepted, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(Result::kFull, executor.TrySubmit(task, finalizer));
+    EXPECT_EQ(3u, executor.GetSnapshot().queued);
+    executor.CloseAdmission(Mode::kDrain);
+    EXPECT_EQ(Result::kClosed, executor.TrySubmit(task, finalizer));
+    gate.Open();
+    executor.Drain();
+}
+
 TEST(ServiceRequestExecutorTest, QueueWaitEndsWhenWorkerClaimsTask) {
     Gate gate;
     Executor executor;
@@ -472,6 +495,55 @@ TEST(ServiceRequestExecutorTest, UninitializedAndInvalidInitializationUseReturnV
     EXPECT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([](Token) {})));
     executor.CloseAdmission(Mode::kDrain);
     executor.Drain();
+}
+
+TEST(ServiceRequestExecutorTest, ConcurrentSubmitAndDrainWithDeferredTokensNeverMissesWakeup) {
+    for (int round = 0; round < 20; ++round) {
+        Executor executor;
+        ASSERT_TRUE(executor.Init(4, 256));
+        std::atomic<int> executed{0};
+        std::mutex tokens_mutex;
+        std::vector<Token> deferred_tokens;
+        std::vector<std::thread> producers;
+        for (int p = 0; p < 4; ++p) {
+            producers.emplace_back([&] {
+                for (int i = 0; i < 40; ++i) {
+                    const bool defer = (i & 7) == 0;
+                    const auto result = executor.TrySubmit(MakeTask([&, defer](Token token) {
+                        executed.fetch_add(1, std::memory_order_relaxed);
+                        if (defer) {
+                            std::lock_guard<std::mutex> lock(tokens_mutex);
+                            deferred_tokens.push_back(std::move(token));
+                        }
+                    }));
+                    EXPECT_EQ(Result::kAccepted, result);
+                }
+            });
+        }
+        for (auto &producer : producers) {
+            producer.join();
+        }
+        executor.CloseAdmission(Mode::kDrain);
+        auto draining = std::async(std::launch::async, [&] { executor.Drain(); });
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        bool drained = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(tokens_mutex);
+                deferred_tokens.clear();
+            }
+            if (draining.wait_for(2ms) == std::future_status::ready) {
+                drained = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(drained);
+        draining.get();
+        executor.Join();
+        EXPECT_EQ(160, executed.load());
+        EXPECT_EQ(0u, executor.GetSnapshot().completion_tokens);
+        EXPECT_EQ(0u, executor.GetSnapshot().running);
+    }
 }
 
 } // namespace

@@ -410,18 +410,10 @@ bool Server::StartRpcServer() {
                             "meta",
                             metrics_registry_,
                             metrics_reporter_,
-                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0,
-                            kv_meta_service_ != nullptr);
+                            optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
-    builder.RegisterService(meta_service_.get());
     if (optimizer_event_service_) {
         builder.RegisterService(optimizer_event_service_.get());
-    }
-    if (kv_meta_service_) {
-        // The protobuf packages are distinct, so KVMeta and the fixed-block
-        // MetaService have different fully qualified RPC method names even
-        // though both proto services are named MetaService.
-        builder.RegisterService(kv_meta_service_.get());
     }
     if (!use_separate_admin_server) {
         builder.RegisterService(admin_service_.get());
@@ -429,8 +421,9 @@ bool Server::StartRpcServer() {
     if (!use_separate_admin_server && config_.IsEnableDebugService()) {
         builder.RegisterService(debug_service_.get());
     }
-    if (!meta_service_->PrepareCompletionQueue(builder, config_.GetServiceGrpcCqThreadNum())) {
-        KVCM_LOG_ERROR("Failed to start Meta RPC completion queue");
+    const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
+    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
+        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
         return false;
     }
     auto server = builder.BuildAndStart();
@@ -441,12 +434,14 @@ bool Server::StartRpcServer() {
     rpc_server_.reset(server.release());
     meta_service_->StartAccepting();
     const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
-    KVCM_LOG_INFO(
-        "Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64,
-        server_address.c_str(),
-        thread_limit.c_str(),
-        config_.GetServiceGrpcMaxThreads(),
-        config_.GetServiceGrpcMemoryQuotaBytes());
+    KVCM_LOG_INFO("Server listening on %s success, grpc_max_threads=%s (configured=%d), "
+                  "grpc_cq_thread_num=%u (configured=%u), grpc_memory_quota_bytes=%" PRIu64,
+                  server_address.c_str(),
+                  thread_limit.c_str(),
+                  config_.GetServiceGrpcMaxThreads(),
+                  grpc_cq_thread_num,
+                  config_.GetServiceGrpcCqThreadNum(),
+                  config_.GetServiceGrpcMemoryQuotaBytes());
     if (use_separate_admin_server) {
         return StartSeparateAdminRpcServer();
     }
@@ -924,9 +919,7 @@ void Server::Stop() {
         kv_meta_manager_->CancelMaintenance();
     }
 
-    // Close KVMeta admission before shutting down the shared primary listener.
-    // In-flight KVMeta and fixed-block calls then follow the same existing
-    // graceful gRPC shutdown semantics.
+    // Keep the shared Meta completion queue alive until both services finish.
     if (rpc_server_) {
         rpc_server_->Shutdown();
     }
