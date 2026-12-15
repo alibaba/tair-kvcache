@@ -2642,5 +2642,77 @@ TEST_F(MetaLocalBackendTest, TestStrictCapacityInsertFails) {
     ASSERT_EQ(EC_OK, backend->Close());
 }
 
+TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandleEmptyKeys) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=2&sample_times=1");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("test_batched_get_revisit", meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Open());
+
+    auto *backend = GetLocalBackend();
+    auto registry = std::make_shared<MetricsRegistry>();
+    auto histogram = std::make_shared<RevisitIntervalHistogram>();
+    ASSERT_TRUE(histogram->Init(registry, {1.0, 10.0}, "test_batched_get_revisit"));
+    backend->SetRevisitHistogram(histogram);
+
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              PutWithFieldMaps(backend, {1, 2}, {{{PROPERTY_URI, "uri1"}}, {{PROPERTY_URI, "uri2"}}}));
+
+    // Empty key batches are safe no-ops and do not record observations.
+    CacheLocationMapVector empty_locs;
+    PropertyMapVector empty_props;
+    LocationsPerKey empty_loc_vals;
+    LocationIdsPerKey empty_loc_ids;
+    EXPECT_TRUE(backend->Get(nullptr, {}, empty_locs, empty_props).empty());
+    EXPECT_TRUE(backend->GetLocations(nullptr, {}, empty_locs).empty());
+    EXPECT_TRUE(backend->GetLocationValues(nullptr, {}, empty_loc_vals).empty());
+    EXPECT_TRUE(backend->GetLocationIds(nullptr, {}, empty_loc_ids).empty());
+    EXPECT_TRUE(backend->GetProperties(nullptr, {}, {PROPERTY_URI}, empty_props).empty());
+    EXPECT_EQ(0u, histogram->GetCount());
+
+    // Each Get* method records revisit intervals for hit keys and returns EC_NOENT for missing keys.
+    usleep(1000);
+    CacheLocationMapVector locs;
+    PropertyMapVector props;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->Get(nullptr, {1, 999, 2}, locs, props));
+    EXPECT_EQ(2u, histogram->GetCount());
+    EXPECT_TRUE(props[0].count(PROPERTY_LRU_TIME) > 0);
+    EXPECT_TRUE(props[1].empty());
+    EXPECT_TRUE(props[2].count(PROPERTY_LRU_TIME) > 0);
+
+    usleep(1000);
+    locs.clear();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->GetLocations(nullptr, {1, 999, 2}, locs));
+    EXPECT_EQ(4u, histogram->GetCount());
+
+    usleep(1000);
+    LocationsPerKey loc_vals;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
+              backend->GetLocationValues(nullptr, {1, 999, 2}, loc_vals));
+    EXPECT_EQ(6u, histogram->GetCount());
+
+    usleep(1000);
+    LocationIdsPerKey loc_ids;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->GetLocationIds(nullptr, {1, 999, 2}, loc_ids));
+    EXPECT_EQ(8u, histogram->GetCount());
+    EXPECT_TRUE(loc_ids[1].empty());
+
+    usleep(1000);
+    props.clear();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
+              backend->GetProperties(nullptr, {1, 999, 2}, {PROPERTY_URI, PROPERTY_LRU_TIME}, props));
+    EXPECT_EQ(10u, histogram->GetCount());
+    EXPECT_TRUE(props[0].count(PROPERTY_LRU_TIME) > 0);
+    EXPECT_TRUE(props[1].empty());
+    EXPECT_TRUE(props[2].count(PROPERTY_LRU_TIME) > 0);
+
+    usleep(1000);
+    props.clear();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}),
+              backend->GetProperties(nullptr, {1, 999, 2}, {PROPERTY_URI}, props));
+    EXPECT_EQ(12u, histogram->GetCount());
+    EXPECT_EQ(0u, props[0].count(PROPERTY_LRU_TIME));
+    EXPECT_EQ(0u, props[2].count(PROPERTY_LRU_TIME));
+
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
+}
 
 } // namespace kv_cache_manager

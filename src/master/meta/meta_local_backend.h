@@ -452,21 +452,15 @@ private:
     UpsertForOneKey(KeyType key, const CacheLocationMap &locations, const PropertyMap &properties, bool check_capacity);
     ErrorCode DeleteForOneKey(KeyType key);
     ErrorCode DeleteLocationsForOneKey(KeyType key, const std::vector<LocationId> &location_ids);
-    // Unified read helper. Fetches data from cache for a single key.
-    // Pass nullptr for any output you don't need.
-    // - field_names: if non-null, only these properties are returned; otherwise all properties
-    // - out_location_map: if non-null, copies the full CacheLocationMap
-    // - out_property_map: if non-null, copies properties
-    // - out_location_ids: if non-null, collects all location ids from the key
-    // Returns EC_OK if key found, EC_NOENT otherwise.
-    ErrorCode GetForOneKey(KeyType key,
-                           const std::vector<std::string> *field_names,
-                           CacheLocationMap *out_location_map,
-                           PropertyMap *out_property_map,
-                           std::vector<LocationId> *out_location_ids);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids);
+    template <bool kNeedStoredTime = false, typename OnHit, typename OnMiss>
+    void BatchLookupItems(const KeyType *keys,
+                          size_t key_count,
+                          std::vector<ErrorCode> &results,
+                          OnHit &&on_hit,
+                          OnMiss &&on_miss) noexcept;
 
     // The LRU maintenance callback holds its shard lock before taking this
     // lock. Normal paths must release it before AdjustCharge/Release/Erase.
