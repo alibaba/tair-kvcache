@@ -3037,3 +3037,89 @@ TEST_F(SchedulePlanExecutorTest, TestMemoryAsyncCopyAggregateFailureOverridesSuc
         EXPECT_EQ(status, submitted.future.get().status);
     }
 }
+
+TEST_F(SchedulePlanExecutorTest, TestSubmitAsyncSetsReadySignalOnCompletionAndCancellation) {
+    ASSERT_EQ(EC_OK, CreateMetaIndexer(kTestInstanceName, "local"));
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+
+    // 1. Normal completion transitions ready from false to true deterministically.
+    std::promise<void> first_blocker_started;
+    std::promise<void> release_first_blocker;
+    auto release_first_future = release_first_blocker.get_future().share();
+    ASSERT_TRUE(executor.SubmitTask([&first_blocker_started, release_first_future]() {
+        first_blocker_started.set_value();
+        release_first_future.wait();
+    }));
+    ASSERT_EQ(std::future_status::ready, first_blocker_started.get_future().wait_for(std::chrono::seconds(1)));
+
+    CacheLocationDelRequest request{
+        .instance_id = kTestInstanceName,
+        .block_keys = {10001},
+        .location_ids = {{"nonexistent_loc"}},
+    };
+    auto submitted = executor.SubmitAsync(request);
+    ASSERT_TRUE(submitted.accepted);
+    ASSERT_TRUE(submitted.future.valid());
+    ASSERT_NE(nullptr, submitted.ready);
+    EXPECT_FALSE(submitted.ready->load(std::memory_order_acquire));
+    EXPECT_EQ(std::future_status::timeout, PollAsyncDeleteStatus(submitted.future, submitted.ready));
+
+    release_first_blocker.set_value();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (PollAsyncDeleteStatus(submitted.future, submitted.ready) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(submitted.ready->load(std::memory_order_acquire));
+    ASSERT_EQ(std::future_status::ready, PollAsyncDeleteStatus(submitted.future, submitted.ready));
+    const auto result = submitted.future.get();
+    EXPECT_EQ(EC_OK, result.status) << result.error_message;
+
+    // 2. Stopping the executor cancels a queued task and still signals ready.
+    std::promise<void> second_blocker_started;
+    std::promise<void> release_second_blocker;
+    auto release_second_future = release_second_blocker.get_future().share();
+    ASSERT_TRUE(executor.SubmitTask([&second_blocker_started, release_second_future]() {
+        second_blocker_started.set_value();
+        release_second_future.wait();
+    }));
+    ASSERT_EQ(std::future_status::ready, second_blocker_started.get_future().wait_for(std::chrono::seconds(1)));
+
+    CacheMetaDelRequest queued_meta_request{
+        .instance_id = kTestInstanceName,
+        .block_keys = {10002},
+    };
+    auto cancelled = executor.SubmitAsync(queued_meta_request);
+    ASSERT_TRUE(cancelled.accepted);
+    ASSERT_TRUE(cancelled.future.valid());
+    ASSERT_NE(nullptr, cancelled.ready);
+    EXPECT_FALSE(cancelled.ready->load(std::memory_order_acquire));
+    EXPECT_EQ(std::future_status::timeout, PollAsyncDeleteStatus(cancelled.future, cancelled.ready));
+
+    std::thread stop_thread([&executor]() { executor.Stop(); });
+    const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (PollAsyncDeleteStatus(cancelled.future, cancelled.ready) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < cancel_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    release_second_blocker.set_value();
+    stop_thread.join();
+
+    ASSERT_TRUE(cancelled.ready->load(std::memory_order_acquire));
+    ASSERT_EQ(std::future_status::ready, PollAsyncDeleteStatus(cancelled.future, cancelled.ready));
+    EXPECT_EQ(EC_ERROR, cancelled.future.get().status);
+}
+
+TEST_F(SchedulePlanExecutorTest, TestPollAsyncDeleteStatusNullReadyFallback) {
+    // Pending -> ready transition when ready pointer is null.
+    std::promise<PlanExecuteResult> promise;
+    auto future = promise.get_future();
+    EXPECT_EQ(std::future_status::timeout, PollAsyncDeleteStatus(future, nullptr));
+    promise.set_value(PlanExecuteResult{EC_OK, "ok"});
+    EXPECT_EQ(std::future_status::ready, PollAsyncDeleteStatus(future, nullptr));
+    EXPECT_EQ(EC_OK, future.get().status);
+
+    // Deferred future still reports deferred when ready pointer is null.
+    auto deferred = std::async(std::launch::deferred, []() { return PlanExecuteResult{EC_OK, "deferred"}; });
+    EXPECT_EQ(std::future_status::deferred, PollAsyncDeleteStatus(deferred, nullptr));
+}

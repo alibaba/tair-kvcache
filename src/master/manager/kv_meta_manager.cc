@@ -569,6 +569,7 @@ private:
         std::vector<PendingLocationKey> ids;
         std::uint64_t bytes = 0;
         std::future<PlanExecuteResult> future;
+        std::shared_ptr<std::atomic<bool>> ready;
         std::chrono::steady_clock::time_point submitted_at;
         std::chrono::steady_clock::time_point credit_deadline;
         bool credit_enabled = true;
@@ -586,9 +587,10 @@ private:
     }
 
     void PollDeletes() {
+        const auto now = std::chrono::steady_clock::now();
         for (auto it = pending_deletes_.begin(); it != pending_deletes_.end();) {
-            if (it->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                if (it->credit_enabled && std::chrono::steady_clock::now() >= it->credit_deadline) {
+            if (PollAsyncDeleteStatus(it->future, it->ready) != std::future_status::ready) {
+                if (it->credit_enabled && now >= it->credit_deadline) {
                     it->credit_enabled = false;
                     owner_->ObserveReclaimStage(it->group, "delete_timeout", "error");
                     KVCM_LOG_ERROR("KVMeta reclaim pending beyond credit deadline, group[%s] objects[%zu] bytes[%lu]",
@@ -1005,6 +1007,7 @@ private:
                      std::move(ids),
                      bytes,
                      std::move(result.future),
+                     std::move(result.ready),
                      now,
                      now + request.delay + std::chrono::milliseconds(DeleteConfig().inflight_delete_timeout_ms)});
                 ++requests;
