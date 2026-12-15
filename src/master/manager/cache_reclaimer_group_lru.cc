@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -254,6 +253,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     auto &rotation = group_lru_rotation_by_group_[plan.items.front().instance_info->instance_group_name()];
     const auto deadline = pool.deadline;
     std::size_t sampled = candidates.size();
+    auto &stats = pool.stats;
     auto target = refill ? refill : GroupLruBatchSize(plan, sampled);
     selected.clear();
     selected.reserve(target);
@@ -325,6 +325,9 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 break;
             }
             const auto &info = plan.items[index].instance_info;
+            // Account for work attempted even if the read fails or its results are discarded.
+            stats.eligibility_read_keys += keys.size();
+            ++stats.eligibility_read_batches;
             const bool ok = FilterLocIDImpl(request_context.get(),
                                             info,
                                             keys,
@@ -340,9 +343,19 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 state.failed = true;
                 return false;
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
                 state.failed = true;
                 rotation.timed_out_instance = info->instance_id();
+                if (now >= next_group_lru_timeout_warning_) {
+                    next_group_lru_timeout_warning_ = now + std::chrono::seconds(30);
+                    KVCM_LOG_WARN("trace_id [%s] group [%s] instance [%s] Group LRU eligibility read exceeded "
+                                  "collection deadline, batch keys [%zu]",
+                                  request_context->trace_id().c_str(),
+                                  info->instance_group_name().c_str(),
+                                  info->instance_id().c_str(),
+                                  keys.size());
+                }
                 break;
             }
             if (!ok) {
@@ -380,16 +393,18 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
             break;
         }
     }
+    if (!refill) {
+        stats.target = target;
+    }
     return true;
 }
 
 bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                                const WaterLevelExceed &scope,
                                                GroupLruPlan &plan,
-                                               GroupLruCandidatePool &pool,
-                                               std::size_t &out_successful_sampling_size) noexcept {
+                                               GroupLruCandidatePool &pool) noexcept {
     auto &out_candidates = pool.samples;
-    out_successful_sampling_size = 0;
+    auto &stats = pool.stats;
     if (plan.items.empty()) {
         return false;
     }
@@ -592,7 +607,11 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         });
         sort_us = TimestampUtil::GetSteadyTimeUs() - sort_begin;
         METRICS_(cache_reclaimer, group_lru_sort_duration_us) = sort_us;
+        stats.unique_sampled_keys = out_candidates.size();
         active = FilterGroupLruCandidates(request_context, scope, plan, pool);
+        METRICS_(cache_reclaimer, group_lru_unique_sampled_key_count) += stats.unique_sampled_keys;
+        METRICS_(cache_reclaimer, group_lru_eligibility_read_key_count) += stats.eligibility_read_keys;
+        METRICS_(cache_reclaimer, group_lru_eligibility_read_batch_count) += stats.eligibility_read_batches;
     }
 
     std::size_t collected = 0, failed = 0, eligible = 0;
@@ -605,7 +624,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         if (state.collected) {
             ++collected;
             eligible += state.eligible;
-            out_successful_sampling_size += plan.items[i].sampling_size;
+            stats.successful_sampling_size += plan.items[i].sampling_size;
         }
     }
     plan.partial = collected < plan.eligible_instance_count;
@@ -695,9 +714,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     METRICS_(cache_reclaimer, group_lru_eligible_instance_count) += plan.eligible_instance_count;
     GroupLruCandidatePool pool;
     const auto &candidates = pool.selected;
-    std::size_t successful_sampling_size = 0;
-    const bool collected =
-        CollectGroupLruCandidates(request_context, *initial, plan, pool, successful_sampling_size);
+    const auto &stats = pool.stats;
+    const bool collected = CollectGroupLruCandidates(request_context, *initial, plan, pool);
     if (plan.partial) {
         METRICS_(cache_reclaimer, group_lru_partial_plan_count) += 1;
     }
@@ -741,11 +759,18 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         if (position == candidates.size()) {
             // Only whole keys deferred by Tair Mempool free a slot. Continue with the
             // same ordered sample, including results already read in the last window.
-            if (!FilterGroupLruCandidates(request_context, *initial, plan, pool, refill) || candidates.empty()) {
+            const auto before = stats;
+            const bool active = FilterGroupLruCandidates(request_context, *initial, plan, pool, refill);
+            METRICS_(cache_reclaimer, group_lru_eligibility_read_key_count) +=
+                stats.eligibility_read_keys - before.eligibility_read_keys;
+            METRICS_(cache_reclaimer, group_lru_eligibility_read_batch_count) +=
+                stats.eligibility_read_batches - before.eligibility_read_batches;
+            if (!active || candidates.empty()) {
                 break;
             }
             position = 0;
             refill = 0;
+            continue;
         }
         const auto index = candidates[position].instance_index;
         const auto &info = plan.items[index].instance_info;
@@ -829,16 +854,21 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     METRICS_(cache_reclaimer, group_lru_submit_duration_us) = TimestampUtil::GetSteadyTimeUs() - submit_begin;
     KVCM_LOG_DEBUG("trace_id [%s] group [%s] Group LRU: eligible [%zu] covered [%zu] partial [%d] "
-                   "sample budget [%zu] successful [%zu] top blocks [%zu] request attempts [%zu]",
+                   "sample budget [%zu] successful [%zu] top blocks [%zu] request attempts [%zu] "
+                   "unique samples [%zu] target [%zu] eligibility read keys [%zu] batches [%zu]",
                    request_context->trace_id().c_str(),
                    instance_group->name().c_str(),
                    plan.eligible_instance_count,
                    plan.items.size(),
                    plan.partial,
                    plan.sampling_size,
-                   successful_sampling_size,
+                   stats.successful_sampling_size,
                    top_count,
-                   attempted_requests);
+                   attempted_requests,
+                   stats.unique_sampled_keys,
+                   stats.target,
+                   stats.eligibility_read_keys,
+                   stats.eligibility_read_batches);
     return result;
 }
 

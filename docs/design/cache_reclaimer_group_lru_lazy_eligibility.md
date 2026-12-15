@@ -18,9 +18,9 @@
 
 ## 2. PR 边界
 
-- 生产代码集中在 [cache_reclaimer_group_lru.cc](../../src/master/manager/cache_reclaimer_group_lru.cc) 的候选收集、排序和初筛。[cache_reclaimer.h](../../src/master/manager/cache_reclaimer.h) 只调整相关私有声明，并在每个 Group 的轮转状态中增加一个可选的 Instance ID。提交循环保持原样。
+- 生产逻辑集中在 [cache_reclaimer_group_lru.cc](../../src/master/manager/cache_reclaimer_group_lru.cc) 的候选收集、排序和初筛。[cache_reclaimer.h](../../src/master/manager/cache_reclaimer.h) 定义相关私有状态和指标，每个 Group 的轮转状态增加一个可选的 Instance ID。提交循环保持原样。
 - 直接复用 [FilterLocIDImpl](../../src/master/manager/cache_reclaimer.cc)、采样 worker、轮转队列和现有指标。不修改公共过滤函数、MetaIndexer、存储后端、异步删除执行器或其他逐出策略。
-- 不新增配置、公共接口、指标、日志字段或性能探针。读取量通过单测桩和隔离实验验证。现有采样与批量参数见[配置说明](../configuration.md)。
+- 增加三个进程级计数器，扩充现有 DEBUG 汇总，初筛读取超时按时间限频告警。不新增配置、服务接口或性能探针。现有采样与批量参数见[配置说明](../configuration.md)。
 
 ## 3. 删除目标
 
@@ -37,7 +37,7 @@ T        = GroupLruBatchSize(plan, U)
          = min(B_theory, max(1, floor(U × B_cfg / S)))  当 U > 0
 ```
 
-用合池后的数组长度作为初始 `U`。采样失败或按第 5.4 节临时跳过的 Instance 不入池，其份额不转给其他 Instance。`out_successful_sampling_size` 是成功 Instance 的计划份额，不能直接用。保留原有宽整数乘法和非空小样本至少一个名额的规则。
+用合池后的数组长度作为初始 `U`。采样失败或按第 5.4 节临时跳过的 Instance 不入池，其份额不转给其他 Instance。DEBUG 中的 `successful` 是成功 Instance 的计划份额，不能直接用作 `U`。保留原有宽整数乘法和非空小样本至少一个名额的规则。
 
 单 Instance，`S=4,000`，`B_cfg=1,000`，下表假定水位和额度充足，状态不变。全池合格数仅用于解释和离线对照，线上无需提前知道。
 
@@ -130,7 +130,21 @@ T        = GroupLruBatchSize(plan, U)
 
 **初筛与复核的边界**　初筛决定谁能入选。提交复核只处理已选列表。按现有行为，某段复核读取失败会跳过该段，可能继续处理列表内较热的后续段，不从列表外补位。本次不改变该异常分支。
 
-## 7. 现有指标的口径
+## 7. 指标和日志
+
+以下三个 `cache_reclaimer` 计数器按轮累加，不带 Group 或 Instance 标签。初筛只统计 Reclaimer 发起的读取，提交前复核和后端内部拆分的请求均不计入。
+
+| 指标 | 统计口径 |
+|---|---|
+| `group_lru_unique_sampled_key_count` | 进入初筛时的唯一 key 数，即初始 `U`。后续排除失败或超时项时不回减 |
+| `group_lru_eligibility_read_key_count` | 已发起的初筛批次中请求的 key 数，含末批未入选项、失败批次和超时批次 |
+| `group_lru_eligibility_read_batch_count` | 初筛调用 `FilterLocIDImpl` 的次数，同一段中不同 Instance 分开计数 |
+
+在同一时间窗口内，用计数器增量计算初筛免读比例 `1 − 读取 key 数 / 唯一 key 数` 和平均批量 `读取 key 数 / 读取批次`，分母为零时不计算。例如全合格时，4,000 个样本读 4 批共 1,024 个 key，免读 74.4%，平均每批 256 个。失败或超时也会减少后续读取，需同时关注失败和超时计数。
+
+轮末 DEBUG 汇总记录初始唯一 key 数、重算后的最终目标、初筛读取 key 数和批次数。若某次初筛读取返回时已过收集截止时间，且未暂停或停止，WARN 记录 trace ID、Group、Instance 和本批 key 数。同一个 Reclaimer 下所有 Group 共用 30 秒告警间隔，限频不影响计数。
+
+其他指标沿用以下口径。
 
 - `group_lru_candidate_count` 从全池合格数变为已检查的合格数，含末批未选中的合格 key。按 Instance 暂存，交付时只汇总保留的 Instance。整轮失败、暂停或停止时不累加。最终选中数仍由 `group_lru_selected_block_count` 记录。
 - `group_lru_sampled_key_count` 仍按分片累计，含重复项和采样后临时跳过的样本。它不能直接用作 `U` 或已检查候选合格率的分母。
