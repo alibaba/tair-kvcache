@@ -23,6 +23,7 @@ struct DeleteSourceLimit {
 
 // Zero disables that source ceiling. Cluster and per-group/type ceilings are positive.
 struct DeleteLimits {
+    static constexpr DeleteSize kDefaultPerProvider{1800, 50ULL << 30};
     static constexpr uint32_t kDefaultMaxBackoffMs = 5000;
     static constexpr uint64_t kDefaultRetryMemoryLimitBytes = 512ULL << 20;
     DeleteSize cluster{24576, 2ULL << 40};

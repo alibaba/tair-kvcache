@@ -1561,6 +1561,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     const auto group =
         registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
     selected.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+    selected.per_provider = ReclaimWindowPerProvider(group.get());
     if (!eligibility_only &&
         !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer, selected.adaptive)) {
         RecordPendingLimitReject(ins_gr, "process");

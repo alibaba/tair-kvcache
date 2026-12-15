@@ -16,6 +16,7 @@
 
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -911,25 +912,25 @@ TEST_F(FreeBusyDeleteTest, ProviderWindowTracksLiveTopologyAndKeepsConfiguredCei
         demand.Add(cost);
         return controller.TryReserve(DeleteSource::GC, demand);
     };
-    EXPECT_TRUE(reserve(admission, {384, 20ULL << 30}));
-    EXPECT_FALSE(reserve(admission, {385, 1}));
+    EXPECT_TRUE(reserve(admission, {1800, 50ULL << 30}));
+    EXPECT_FALSE(reserve(admission, {1801, 1}));
     backend->providers = {4, Clock::now()};
-    auto first = reserve(admission, {1536, 80ULL << 30});
+    auto first = reserve(admission, {7200, 200ULL << 30});
     ASSERT_TRUE(first);
     EXPECT_FALSE(reserve(admission, {1, 1}));
     backend->providers = {40, Clock::now()};
-    auto more = reserve(admission, {15360 - 1536, 720ULL << 30});
+    auto more = reserve(admission, {24576 - 7200, 1800ULL << 30});
     ASSERT_TRUE(more);
     EXPECT_FALSE(reserve(admission, {1, 1}));
     backend->providers = {1, Clock::now()};
     more->Finish();
     EXPECT_FALSE(reserve(admission, {1, 1})); // Outstanding work survives a scale-in.
     first->Finish();
-    EXPECT_FALSE(reserve(admission, {2, (20ULL << 30) + 1}));
-    EXPECT_TRUE(reserve(admission, {1, (20ULL << 30) + 1})); // One indivisible Location fits the hard limit.
-    backend->providers = {102, Clock::now()};
+    EXPECT_FALSE(reserve(admission, {2, (50ULL << 30) + 1}));
+    EXPECT_TRUE(reserve(admission, {1, (50ULL << 30) + 1})); // One indivisible Location fits the hard limit.
+    backend->providers = {40, Clock::now()};
     EXPECT_FALSE(reserve(admission, {2, 2ULL << 40}));
-    backend->providers = {103, Clock::now()};
+    backend->providers = {41, Clock::now()};
     EXPECT_TRUE(reserve(admission, {2, 2ULL << 40}));
     EXPECT_FALSE(reserve(admission, {1, (2ULL << 40) + 1}));
     backend->providers = {UINT32_MAX, Clock::now()};
@@ -944,12 +945,66 @@ TEST_F(FreeBusyDeleteTest, ProviderWindowTracksLiveTopologyAndKeepsConfiguredCei
     DeleteLimits limits;
     auto cold = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
     backend->providers = {40, Clock::now() - std::chrono::minutes(1)};
-    EXPECT_FALSE(reserve(*cold, {385, 1}));
+    EXPECT_FALSE(reserve(*cold, {1801, 1}));
     limits.protocol = false;
     auto legacy = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
     auto ordinary = reserve(*legacy, {limits.cluster.locations + 1, limits.cluster.bytes + 1});
     ASSERT_TRUE(ordinary);
     EXPECT_FALSE(ordinary->protocol);
+}
+
+TEST_F(FreeBusyDeleteTest, PerGroupWindowsShareClusterUsageAndBusyRecovery) {
+    using Clock = std::chrono::steady_clock;
+    auto backend = Backend("pool", {});
+    backend->Endpoint("shared", "");
+    backend->providers = {2, Clock::now()};
+    auto &admission = executor->Deletes();
+    CacheLocation loc("loc", CLS_SERVING, type, 1, {LocationSpec("spec", "pace://pool/1?size=10")});
+    InstanceGroup group;
+    group.set_adaptive_reclaim_locations_per_provider(4);
+    DeleteDemand large;
+    large.per_provider = ReclaimWindowPerProvider(&group);
+    EXPECT_EQ(50ULL << 30, large.per_provider.bytes);
+    auto cost = admission.Describe(loc, 1, DeleteSource::Reclaimer, "g", large);
+    cost.size = {8, 80};
+    ASSERT_TRUE(admission.TryAppend(DeleteSource::Reclaimer, large, cost));
+    auto pending = admission.TryReserve(DeleteSource::Reclaimer, large);
+    ASSERT_TRUE(pending);
+
+    // A live update affects new batches only. Another group on the same endpoint
+    // uses the same pending count, even if its limits are different.
+    group.set_adaptive_reclaim_locations_per_provider(1);
+    group.set_adaptive_reclaim_bytes_per_provider(10);
+    DeleteDemand small;
+    small.per_provider = ReclaimWindowPerProvider(&group);
+    cost.size = {2, 20};
+    EXPECT_FALSE(admission.TryAppend(DeleteSource::GC, small, cost));
+    pending->RetainStorageBatches({"pool"});
+    pending->Feedback("pool", 100);
+    pending->Finish();
+    auto &bucket = admission.buckets_.at("endpoint/shared");
+    EXPECT_EQ(4u, bucket.effective.locations);
+    EXPECT_EQ(40u, bucket.effective.bytes);
+    EXPECT_FALSE(admission.TryAppend(DeleteSource::GC, small, cost));
+    bucket.cooldown = bucket.observe = Clock::now();
+    cost.size = {2, 21};
+    EXPECT_FALSE(admission.TryAppend(DeleteSource::GC, small, cost));
+    cost.size = {3, 1};
+    EXPECT_FALSE(admission.TryAppend(DeleteSource::GC, small, cost));
+    cost.size = {2, 20};
+    ASSERT_TRUE(admission.TryAppend(DeleteSource::GC, small, cost));
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, large));
+    auto accepted = admission.TryReserve(DeleteSource::GC, small);
+    ASSERT_TRUE(accepted);
+    accepted->Feedback("pool", 0);
+    accepted->Finish();
+    EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, large));
+
+    group.set_adaptive_reclaim_locations_per_provider(0);
+    EXPECT_EQ(1800u, ReclaimWindowPerProvider(&group).locations);
+    EXPECT_EQ(10u, ReclaimWindowPerProvider(&group).bytes);
+    group.set_adaptive_reclaim_bytes_per_provider(0);
+    EXPECT_EQ(50ULL << 30, ReclaimWindowPerProvider(&group).bytes);
 }
 
 TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClusterSample) {
@@ -967,7 +1022,7 @@ TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClu
         demand.Add(cost);
         return demand;
     };
-    auto work = demand_for("dram", {384, 20ULL << 30});
+    auto work = demand_for("dram", {1800, 50ULL << 30});
     auto small = demand_for("ssd", {1, 1});
     dram->providers = ssd->providers = {1, Clock::now()};
     auto first = admission.TryReserve(DeleteSource::Reclaimer, work);
@@ -977,10 +1032,10 @@ TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClu
     ssd->providers = {4, Clock::now()};
     EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, small));
     auto &bucket = admission.buckets_.at("endpoint/same");
-    EXPECT_EQ(192u, bucket.effective.locations);
-    EXPECT_EQ(1536u, bucket.baseline.locations);
+    EXPECT_EQ(900u, bucket.effective.locations);
+    EXPECT_EQ(7200u, bucket.baseline.locations);
     bucket.cooldown = bucket.observe = Clock::now();
-    for (size_t expected : {384u, 768u, 1536u}) {
+    for (size_t expected : {1800u, 3600u, 7200u}) {
         auto fresh = admission.TryReserve(DeleteSource::GC, small);
         ASSERT_TRUE(fresh);
         fresh->Feedback("ssd", 0);
@@ -989,10 +1044,10 @@ TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClu
         ASSERT_TRUE(admission.TryReserve(DeleteSource::Reclaimer, small));
         EXPECT_EQ(expected, bucket.effective.locations);
     }
-    EXPECT_EQ(80ULL << 30, bucket.effective.bytes);
+    EXPECT_EQ(200ULL << 30, bucket.effective.bytes);
     EXPECT_EQ(0, bucket.interval.count());
-    EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, demand_for("dram", {1536, 1})));
-    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand_for("dram", {1537, 1})));
+    EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, demand_for("dram", {7200, 1})));
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand_for("dram", {7201, 1})));
 }
 
 TEST_F(FreeBusyDeleteTest, DiscoveryClientOptionsShareCooldownWhileRoutingOptionsKeepClustersSeparate) {

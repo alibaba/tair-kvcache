@@ -1130,7 +1130,8 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
                                                const CacheMetaDelRequest &page,
                                                const std::shared_ptr<MetaIndexer> &indexer,
                                                uint64_t generation,
-                                               const std::function<bool(std::future<PlanExecuteResult>)> &on_submit) {
+                                               const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
+                                               DeleteSize per_provider) {
     MetaSearcher searcher(indexer);
     CacheLocationMapVector maps;
     auto ec = searcher.BatchGetLocation(ctx, page.block_keys, {}, maps);
@@ -1157,7 +1158,7 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
     for (size_t begin = 0; begin < targets.size();) {
         CacheLocationDelRequest batch{page.instance_id, {}, {}, page.delay};
         size_t end = begin;
-        auto status = Deletes().ReserveTrim(costs, begin, generation, end, batch.reservation);
+        auto status = Deletes().ReserveTrim(costs, begin, generation, end, batch.reservation, per_provider);
         if (status != DeleteAdmission::TrimResult::Accepted) {
             KVCM_LOG_WARN("Trim admission stopped instance[%s] key[%ld] location[%s] reason[%s]",
                           page.instance_id.c_str(),

@@ -210,7 +210,9 @@ kvcm.cache_reclaimer.pending_delete_handler_limit=1024
 kvcm.cache_reclaimer.pending_bytes_limit=4398046511104
 
 # 每个进程内，开启自适应回收的组三路删除按 mempool 接入地址共享硬上限，默认 24,576 个 Location、2 TiB 待删数据。
-# 协议开启时，每个健康 Provider 对应 384 个 Location、20 GiB 的起步额度，两项分别受以下配置封顶。
+# 每个健康 Provider 默认提供 1,800 个 Location、50 GiB 在途额度，仍受以下集群硬上限约束。
+# 可在线修改实例组的 adaptive_reclaim_locations_per_provider 和 adaptive_reclaim_bytes_per_provider。
+# 两项均为 InstanceGroup 顶层字段，省略或填 0 使用该项默认值。
 kvcm.delete_admission.cluster_locations=24576
 kvcm.delete_admission.cluster_bytes=2199023255552
 

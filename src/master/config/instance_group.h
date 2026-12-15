@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,6 +44,12 @@ public:
     void set_version(int64_t version) { version_ = version; }
     std::optional<bool> adaptive_reclaim_enabled() const { return adaptive_reclaim_enabled_; }
     void set_adaptive_reclaim_enabled(std::optional<bool> value) { adaptive_reclaim_enabled_ = value; }
+    uint64_t adaptive_reclaim_locations_per_provider() const { return adaptive_reclaim_locations_per_provider_; }
+    void set_adaptive_reclaim_locations_per_provider(uint64_t value) {
+        adaptive_reclaim_locations_per_provider_ = value;
+    }
+    uint64_t adaptive_reclaim_bytes_per_provider() const { return adaptive_reclaim_bytes_per_provider_; }
+    void set_adaptive_reclaim_bytes_per_provider(uint64_t value) { adaptive_reclaim_bytes_per_provider_ = value; }
     const std::string &extra_info() const { return extra_info_; }
     void set_extra_info(const std::string &extra_info) { extra_info_ = extra_info; }
     const std::vector<std::string> &event_report_storage_candidates() const { return event_report_storage_candidates_; }
@@ -71,6 +78,8 @@ private:
     std::string user_data_;
     int64_t version_;
     std::optional<bool> adaptive_reclaim_enabled_;
+    uint64_t adaptive_reclaim_locations_per_provider_{0};
+    uint64_t adaptive_reclaim_bytes_per_provider_{0};
     std::string extra_info_;
     std::vector<std::string> event_report_storage_candidates_;
     std::string revisit_interval_buckets_str_;            // raw string for JSON wire format

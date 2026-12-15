@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "src/master/config/instance_group.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/reclaim_storage.h"
@@ -11,11 +12,12 @@ namespace kv_cache_manager {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-// Each healthy provider contributes this much in-flight work, up to the configured cluster limits.
-constexpr DeleteSize kWindowPerProvider{384, 20ULL << 30};
 constexpr auto kTopologyMaxAge = std::chrono::seconds(30);
 
 uint64_t Sum(uint64_t a, uint64_t b) { return a + std::min(b, std::numeric_limits<uint64_t>::max() - a); }
+DeleteSize MinSize(DeleteSize a, DeleteSize b) {
+    return {std::min(a.locations, b.locations), std::min(a.bytes, b.bytes)};
+}
 void AddSize(DeleteSize &a, DeleteSize b) { a = {Sum(a.locations, b.locations), Sum(a.bytes, b.bytes)}; }
 void SubSize(DeleteSize &a, DeleteSize b) {
     a.locations -= b.locations;
@@ -30,6 +32,19 @@ bool Fits(DeleteSize used, DeleteSize next, DeleteSize limit) {
 size_t Index(DeleteSource s) { return static_cast<size_t>(s); }
 
 } // namespace
+
+DeleteSize ReclaimWindowPerProvider(const InstanceGroup *group) {
+    auto size = DeleteLimits::kDefaultPerProvider;
+    if (group) {
+        if (auto locations = group->adaptive_reclaim_locations_per_provider()) {
+            size.locations = locations;
+        }
+        if (auto bytes = group->adaptive_reclaim_bytes_per_provider()) {
+            size.bytes = bytes;
+        }
+    }
+    return size;
+}
 
 void DeleteDemand::Add(const DeleteTargetCost &target) {
     AddSize(size, target.size);
@@ -113,8 +128,10 @@ DeleteSize DeleteAdmission::Hard(const std::string &key) const {
     return key.compare(0, 6, "group/") == 0 ? limits.reclaimer_per_group_type : limits.cluster;
 }
 
-DeleteSize
-DeleteAdmission::Baseline(const std::string &key, ReclaimProviderCount providers, Clock::time_point now) const {
+DeleteSize DeleteAdmission::Baseline(const std::string &key,
+                                     ReclaimProviderCount providers,
+                                     DeleteSize per_provider,
+                                     Clock::time_point now) const {
     const auto hard = Hard(key);
     if (key.compare(0, 6, "group/") == 0) {
         return hard;
@@ -123,10 +140,10 @@ DeleteAdmission::Baseline(const std::string &key, ReclaimProviderCount providers
     // Cold start and stale topology use one provider. A confirmed empty cluster admits just one probe Location.
     const uint64_t count = fresh ? providers.count : 1;
     if (count == 0) {
-        return {1, std::min(hard.bytes, kWindowPerProvider.bytes)};
+        return {1, std::min(hard.bytes, per_provider.bytes)};
     }
     const auto scaled = [count](uint64_t unit, uint64_t limit) { return count > limit / unit ? limit : count * unit; };
-    return {scaled(kWindowPerProvider.locations, hard.locations), scaled(kWindowPerProvider.bytes, hard.bytes)};
+    return {scaled(per_provider.locations, hard.locations), scaled(per_provider.bytes, hard.bytes)};
 }
 
 const DeleteSourceLimit &DeleteAdmission::SourceLimit(DeleteSource source, std::optional<bool> adaptive) const {
@@ -216,13 +233,20 @@ void DeleteAdmission::ObserveProvidersLocked(const DeleteTargetCost &target, Clo
     }
 }
 
-void DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, Clock::time_point now) {
-    const auto base = b.adaptive ? Baseline(key, b.providers, now) : Hard(key);
+DeleteSize
+DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, DeleteSize per_provider, Clock::time_point now) {
+    const auto group_limit = b.adaptive ? Baseline(key, b.providers, per_provider, now) : Hard(key);
+    auto base = group_limit;
+    if (b.adaptive && b.interval.count() != 0) {
+        // A smaller group must not end cluster recovery early for a larger group.
+        auto &peak = b.recovery_per_provider;
+        peak.locations = std::max(peak.locations, per_provider.locations);
+        peak.bytes = std::max(peak.bytes, per_provider.bytes);
+        base = Baseline(key, b.providers, peak, now);
+    }
     if (base.locations != b.baseline.locations || base.bytes != b.baseline.bytes) {
         b.baseline = base;
-        b.effective = b.interval.count() == 0 ? base
-                                              : DeleteSize{std::min(b.effective.locations, base.locations),
-                                                           std::min(b.effective.bytes, base.bytes)};
+        b.effective = b.interval.count() == 0 ? base : MinSize(b.effective, base);
         b.effective_gauges.Set(b.effective);
     }
     if (b.success && now >= b.observe) {
@@ -237,10 +261,15 @@ void DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, Clock::ti
         auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
         b.observe = now + std::min(b.interval, room);
     }
+    return MinSize(b.effective, group_limit);
 }
 
-bool DeleteAdmission::FitsBucketLocked(
-    const std::string &key, DeleteSize wanted, bool empty, Clock::time_point now, DeleteBlockReason *reason) {
+bool DeleteAdmission::FitsBucketLocked(const std::string &key,
+                                       DeleteSize wanted,
+                                       DeleteSize per_provider,
+                                       bool empty,
+                                       Clock::time_point now,
+                                       DeleteBlockReason *reason) {
     const auto it = buckets_.find(key);
     DeleteSize used{}, effective;
     bool cooling = false;
@@ -248,12 +277,11 @@ bool DeleteAdmission::FitsBucketLocked(
         effective = Hard(key);
     } else {
         auto &b = it->second;
-        RefreshWindow(key, b, now);
+        effective = RefreshWindow(key, b, per_provider, now);
         if (!empty) {
             used = b.used;
             cooling = now < b.cooldown;
         }
-        effective = b.effective;
     }
     if (!Fits(used, wanted, Hard(key))) {
         return false;
@@ -294,7 +322,7 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
     if (!next.storage.empty() && !selected.storages.count(next.storage)) {
         ObserveProvidersLocked(next, now);
     }
-    return FitsBucketLocked(next.bucket, wanted, empty, now, reason);
+    return FitsBucketLocked(next.bucket, wanted, selected.per_provider, empty, now, reason);
 }
 
 bool DeleteAdmission::TryAppend(DeleteSource source,
@@ -349,7 +377,7 @@ DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &deman
         ObserveProvidersLocked(part, now);
     }
     for (const auto &[key, size] : demand.buckets) {
-        if (!FitsBucketLocked(key, size, false, now, reason)) {
+        if (!FitsBucketLocked(key, size, demand.per_provider, false, now, reason)) {
             return {};
         }
     }
@@ -394,12 +422,14 @@ DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<Delet
                                                          size_t begin,
                                                          uint64_t generation,
                                                          size_t &end,
-                                                         std::shared_ptr<DeleteReservation> &lease) {
+                                                         std::shared_ptr<DeleteReservation> &lease,
+                                                         DeleteSize per_provider) {
     std::unique_lock<std::mutex> lock(mutex_);
     bool waited = false;
     while (!paused_ && Generation() == generation) {
         const auto now = Clock::now();
         DeleteDemand prefix;
+        prefix.per_provider = per_provider;
         prefix.adaptive = true; // Only adaptive Trim uses this path.
         end = begin;
         for (; end < targets.size(); ++end) {
@@ -486,6 +516,7 @@ void DeleteReservation::RetainStorageBatches(const std::set<std::string> &names)
         return;
     }
     DeleteDemand remaining;
+    remaining.per_provider = demand_.per_provider;
     for (const auto &name : names) {
         auto it = demand_.storages.find(name);
         if (it != demand_.storages.end()) {
@@ -564,8 +595,14 @@ void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
             bucket.success = true;
         }
     } else {
-        bucket.effective = {std::max<uint64_t>(1, std::min(bucket.effective.locations, bucket.used.locations) / 2),
-                            std::max<uint64_t>(1, std::min(bucket.effective.bytes, bucket.used.bytes) / 2)};
+        // Use this reservation's group settings even if another group checked the bucket after submission.
+        const auto group_limit = owner_->Baseline(key, bucket.providers, demand_.per_provider, now);
+        if (bucket.interval.count() == 0) {
+            bucket.recovery_per_provider = demand_.per_provider;
+            bucket.baseline = bucket.effective = group_limit;
+        }
+        const auto current = MinSize(MinSize(bucket.effective, group_limit), bucket.used);
+        bucket.effective = {std::max<uint64_t>(1, current.locations / 2), std::max<uint64_t>(1, current.bytes / 2)};
         bucket.effective_gauges.Set(bucket.effective);
         const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now).count();
         bucket.interval = std::chrono::milliseconds(std::min<uint64_t>(busy_ms, room / 2));

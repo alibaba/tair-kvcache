@@ -15,7 +15,9 @@ KVCM 的目标是让回收速度随目标 Tair Mempool（PACE）集群的处理�
 
 **按健康 Provider 数起步。** 支持自适应 Free 的 PACE 后端在协议开启时复用约每 10 秒一次的健康检查，从同一份 `GET /v1/api/memnode` 回包按节点 ID 去重，只计健康且承担 Provider 角色的节点。共享一个接入地址的存储使用最近一份有效观测，DRAM 和 SSD 上报同一集群时只计一次。Executor 在下次准入时读取缓存。[PACE 存储适配](../../src/master/data_storage/pace_reclaim_storage.cc)
 
-每个健康 Provider 给集群提供 **384 个 Location、20 GiB** 的基准在途额度，两项分别以 `cluster_locations`、`cluster_bytes` 为硬上限。在默认配置下，4 个 Provider 从 1,536 个 Location、80 GiB 起步，40 个从 15,360 个、800 GiB 起步。健康 Provider 数达到 64 个时，Location 额度封顶于 24,576 个。达到 103 个时，字节额度封顶于 2 TiB。实际每秒完成量还取决于批大小、Executor 并发和后端耗时。
+每个健康 Provider 默认提供 **1,800 个 Location、50 GiB** 的基准在途额度。Executor 将实例组的单机配置乘以健康 Provider 数，再分别以 `cluster_locations`、`cluster_bytes` 封顶。默认配置下，4 个 Provider 从 7,200 个 Location、200 GiB 起步，14 个时 Location 达到 24,576 个的上限，41 个时字节达到 2 TiB 的上限。集群规模和配置不变时，持续成功只会让已收紧的额度恢复到基准值。实际每秒完成量还取决于批大小、Executor 并发和后端耗时。
+
+多个组访问同一集群时，按提交组的基准额度检查**集群总在途量**。例如只有 1 个 Provider，A 组配置 1,800，B 组配置 1,000。集群已有 1,200 个 Location 在途时，A 最多还能提交 600 个，B 要等总量降到 1,000 以下。各组共享 busy 冷却和恢复进度。退避期间，恢复上限按本轮各组使用过的单机配置逐项取最大值，再按最新 Provider 数计算。每次准入仍受提交组自己的基准额度约束。
 
 首次尚无观测、观测超过 30 秒时，按 1 个 Provider 起步。短暂查询失败或旧 Meta 未提供完整角色时，沿用仍新鲜的观测。明确观测到 0 个健康 Provider 时，集群一次只放行 1 个 Location 探测。缩容后立即用较小的窗口控制新准入，已接纳任务继续执行。扩容时，正常集群可以立即使用新窗口，处于退避中的集群仍按下表逐轮恢复。
 
@@ -115,6 +117,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 |---|---|
 | 新公共代码配旧内源后端 | 组合构建通过。无身份 Location 按静态额度普通删除一次，重试预留为零。回滚遗留的带身份 Location 保留，混合任务中的可独立目标照常收尾 |
 | 运行中切换同一组的开关，另一组仍访问同一集群 | 开启组共享集群额度，关闭组按原有上限普通删除。关闭前已收到 busy 的批次仍按原协议重试。恢复继承后使用启动默认值 |
+| 同一接入地址的两个组分别调大、调小单机额度 | 三路按最新组配置检查共享占用，已有批次继续执行。单项恢复默认不改变另一项，小额度组不会提前结束共享退避 |
 | 健康 Provider 从 4 个增至 40 个再缩容，同一接入地址有两个 storage | 正常集群随最新观测扩缩窗口。缩容后占用超额时等待已有任务收尾。两个 storage 共用最新观测，较旧回包不能扩大或缩小窗口 |
 | 退避期间扩容，或健康节点数暂时未知 | 扩容保留当前冷却和已经收紧的额度，只有新轮次的成功反馈才能逐步放宽。超期观测退回单 Provider 基准，明确的空集群只允许一个 Location 探测 |
 | 调整起始退避和单次上限，连续返回 busy | 本地等待从起始值加抖动，增长到配置上限后仍可继续重试。Meta 建议更长等待时取建议值，若下一次重试无法在 30 秒总时限内启动，则停止该批重试 |
@@ -146,7 +149,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 原有协议联调用同一份水位驱逐负载对比开关前后的正常回收速度和过载超时数，再混入主动删除观察水位驱逐的让步。评估重试并发上限时，同时看首次 Free 从就绪到 worker 开始执行的排队时间，以及压力解除后积压批次的排空时间。只剩重试时也按同一上限执行，此时排空可能变慢。复用现有的 `pending_location_count`、`pending_delete_bytes` 和回收耗时。`free_busy_reject_count`、`free_busy_retry_attempt_count` 和 `free_busy_reserved_bytes` 分别观测 Meta 的明确拒收、重试尝试次数和进程预留字节数。
 
 - `free_busy_budget_skip_location_count` 统计 Reclaimer 筛选或提交时因内存预留不足被挡住的 Tair Mempool 候选次数。同一 Location 下轮再次被挡会再计一次，这些候选保留原状态。
-- `delete_admission.cluster_locations` 和 `delete_admission.cluster_bytes` 分别显示每个 mempool 的在途 Location 数和待删字节数。`cluster` 标签取记账用的 `endpoint/<接入地址>` 或 `storage/<存储名>`，`quota=used` 表示当前占用，`quota=effective` 表示当前有效上限。冷却期间暂停新准入，已接纳的工作仍计入占用。
+- `delete_admission.cluster_locations` 和 `delete_admission.cluster_bytes` 分别显示每个 mempool 的在途 Location 数和待删字节数。`cluster` 标签取记账用的 `endpoint/<接入地址>` 或 `storage/<存储名>`，`quota=used` 表示当前占用，`quota=effective` 在正常时显示最近检查的组对应的基准额度，退避时显示集群共享的收紧额度。单个组仍须满足自己的基准额度。冷却期间暂停新准入，已接纳的工作仍计入占用。
 - `delete_admission.trim_wait_count` 统计实际等待准入的 Trim 批次数，每批首次等待时加一。`delete_admission.trim_wait_us` 累计这些批次等待额度的微秒数，包括降主取消前的等待。两个计数均按进程汇总，观察一轮压测前后的增量，可估算每个受阻批次的平均等待时间。
 - `free_busy_retained_location_count{reason}` 统计专用删除路径停止处理、交由日志核对的目标个数。等本地名额到期记 `slot_deadline`，等 Meta busy 退避到期记 `busy_deadline`，准备发送时到期记 `dispatch_deadline`，主存储读失败记 `primary_read`，撤销记 `cancelled`。其余原因包括预算、URI、批次大小、实例或后端变化及本地执行失败。累计值按 Location 计算，当前仍在 `DELETING` 的数量可能随后变化。具体目标查终止日志。
 
@@ -156,7 +159,9 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 
 `InstanceGroup.adaptive_reclaim_enabled` 同时控制三路。显式 `true` 开启，`false` 恢复原有删除方式，未设置时继承启动参数 `kvcm.cache_reclaimer.free_busy_enabled`，默认开启。用 [UpdateInstanceGroup](../api/admin_service.md#update-instance-group) 更新组配置即可生效，无需重启。
 
-Reclaimer 筛选一批候选时读取开关，GC 在扫描下一批前读取，Trim 在调用开始时读取一次。切换前已接纳的任务保留原额度和重试规则，一次 Trim 的所有页沿用同一模式。切换不会撤销已经排队的 Free。
+实例组顶层的 `adaptive_reclaim_locations_per_provider` 和 `adaptive_reclaim_bytes_per_provider` 可独立调整，后者以字节计。省略或设为 `0` 时，该项使用第 2 节的默认值。关闭自适应回收时这两项不生效。
+
+Reclaimer 筛选一批候选时读取开关和额度，GC 在扫描下一批前读取，Trim 在调用开始时读取一次。更新前已接纳的任务继续执行，一次 Trim 的所有页沿用同一份配置。调大额度也要遵守集群当前的退避限制。
 
 关闭的组不占用集群共享额度，不预留重试内存，使用普通删除。访问同一集群时，普通 Free 仍会产生后端负载。
 

@@ -2394,11 +2394,13 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     // A Trim keeps its original submission window across all pages, even during a group update.
     const auto &admission = schedule_plan_executor_->Deletes();
     bool adaptive = false;
+    DeleteSize per_provider;
     if (!detached_indexer) {
         const auto group =
             registry_manager_->GetInstanceGroupConfig(registry_manager_->GetInstanceGroupName(instance_id));
         adaptive =
             group ? group->adaptive_reclaim_enabled().value_or(admission.limits.protocol) : admission.limits.protocol;
+        per_provider = ReclaimWindowPerProvider(group.get());
     }
     constexpr std::size_t limit = 256;
     const auto generation = admission.Generation();
@@ -2450,7 +2452,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
                     return keep_going;
                 };
                 if (schedule_plan_executor_->SubmitTrimPage(
-                        request_context, request, meta_indexer, generation, collect) != EC_OK) {
+                        request_context, request, meta_indexer, generation, collect, per_provider) != EC_OK) {
                     has_error = true;
                     stop_submit = true;
                 }

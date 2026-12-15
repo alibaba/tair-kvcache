@@ -190,7 +190,8 @@ public:
                              const CacheMetaDelRequest &page,
                              const std::shared_ptr<MetaIndexer> &indexer,
                              uint64_t generation,
-                             const std::function<bool(std::future<PlanExecuteResult>)> &on_submit);
+                             const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
+                             DeleteSize per_provider = DeleteLimits::kDefaultPerProvider);
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.

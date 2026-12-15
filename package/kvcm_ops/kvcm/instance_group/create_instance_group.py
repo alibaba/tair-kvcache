@@ -90,7 +90,11 @@ def create_instance_group(args) -> InstanceGroup:
                                    extra_info=args.extra_info,
                                    event_report_storage_candidates=args.event_report_storage_candidates,
                                    revisit_interval_buckets=args.revisit_interval_buckets,
-                                   adaptive_reclaim_enabled=getattr(args, "adaptive_reclaim_enabled", None))
+                                   adaptive_reclaim_enabled=getattr(args, "adaptive_reclaim_enabled", None),
+                                   adaptive_reclaim_locations_per_provider=getattr(
+                                       args, "adaptive_reclaim_locations_per_provider", 0),
+                                   adaptive_reclaim_bytes_per_provider=getattr(
+                                       args, "adaptive_reclaim_bytes_per_provider", 0))
     return instance_group
 
 

@@ -468,6 +468,10 @@ void ProtoConvert::InstanceGroupToProto(const InstanceGroup &instance_group_info
         proto_instance_group->add_event_report_storage_candidates(candidate);
     }
     proto_instance_group->set_revisit_interval_buckets(instance_group_info.revisit_interval_buckets_raw());
+    proto_instance_group->set_adaptive_reclaim_locations_per_provider(
+        instance_group_info.adaptive_reclaim_locations_per_provider());
+    proto_instance_group->set_adaptive_reclaim_bytes_per_provider(
+        instance_group_info.adaptive_reclaim_bytes_per_provider());
     if (const auto enabled = instance_group_info.adaptive_reclaim_enabled(); enabled.has_value()) {
         proto_instance_group->set_adaptive_reclaim_enabled(*enabled);
     } else {
@@ -518,6 +522,10 @@ void ProtoConvert::InstanceGroupFromProto(const proto::admin::InstanceGroup *pro
         proto_instance_group->event_report_storage_candidates().end());
     instance_group_info.set_event_report_storage_candidates(event_report_storage_candidates);
     instance_group_info.set_revisit_interval_buckets(proto_instance_group->revisit_interval_buckets());
+    instance_group_info.set_adaptive_reclaim_locations_per_provider(
+        proto_instance_group->adaptive_reclaim_locations_per_provider());
+    instance_group_info.set_adaptive_reclaim_bytes_per_provider(
+        proto_instance_group->adaptive_reclaim_bytes_per_provider());
     instance_group_info.set_adaptive_reclaim_enabled(
         proto_instance_group->adaptive_reclaim_enabled_presence_case() ==
                 proto::admin::InstanceGroup::kAdaptiveReclaimEnabled

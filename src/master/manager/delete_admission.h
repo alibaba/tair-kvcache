@@ -20,6 +20,9 @@ namespace kv_cache_manager {
 class DataStorageManager;
 class DataStorageBackend;
 class DeleteAdmission;
+class InstanceGroup;
+
+DeleteSize ReclaimWindowPerProvider(const InstanceGroup *group);
 
 struct DeleteTargetCost {
     std::string storage;
@@ -43,6 +46,7 @@ struct DeleteDemand {
     std::map<std::string, DeleteTargetCost> storages;
     // Snapshot once per batch so a live group update cannot change its accounting at submission.
     std::optional<bool> adaptive;
+    DeleteSize per_provider = DeleteLimits::kDefaultPerProvider;
     void Add(const DeleteTargetCost &target);
 };
 
@@ -105,7 +109,8 @@ public:
                            size_t begin,
                            uint64_t generation,
                            size_t &end,
-                           std::shared_ptr<DeleteReservation> &reservation);
+                           std::shared_ptr<DeleteReservation> &reservation,
+                           DeleteSize per_provider = DeleteLimits::kDefaultPerProvider);
     void SetPaused(bool value);
     bool Accepting(uint64_t generation) const;
     uint64_t Generation() const { return resources->generation.load(); }
@@ -126,6 +131,7 @@ private:
         DeleteSize used;
         ReclaimProviderCount providers;
         bool adaptive{false};
+        DeleteSize recovery_per_provider;
         DeleteSize baseline;
         DeleteSize effective;
         Clock::time_point changed{}, cooldown{}, observe{};
@@ -140,8 +146,12 @@ private:
                           uint64_t retry_bytes,
                           bool empty,
                           DeleteBlockReason *reason) const;
-    bool FitsBucketLocked(
-        const std::string &key, DeleteSize size, bool empty, Clock::time_point now, DeleteBlockReason *reason);
+    bool FitsBucketLocked(const std::string &key,
+                          DeleteSize size,
+                          DeleteSize per_provider,
+                          bool empty,
+                          Clock::time_point now,
+                          DeleteBlockReason *reason);
     bool FitsNextLocked(DeleteSource source,
                         const DeleteDemand &selected,
                         const DeleteTargetCost &next,
@@ -151,10 +161,13 @@ private:
     std::shared_ptr<DeleteReservation>
     TryReserveLocked(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason = nullptr);
     DeleteSize Hard(const std::string &bucket) const;
-    DeleteSize Baseline(const std::string &bucket, ReclaimProviderCount providers, Clock::time_point now) const;
+    DeleteSize Baseline(const std::string &bucket,
+                        ReclaimProviderCount providers,
+                        DeleteSize per_provider,
+                        Clock::time_point now) const;
     Bucket &GetBucketLocked(const std::string &key, Clock::time_point now);
     void ObserveProvidersLocked(const DeleteTargetCost &target, Clock::time_point now);
-    void RefreshWindow(const std::string &key, Bucket &bucket, Clock::time_point now);
+    DeleteSize RefreshWindow(const std::string &key, Bucket &bucket, DeleteSize per_provider, Clock::time_point now);
     void ReleaseLocked(DeleteReservation &reservation, const DeleteSize &size, const std::string &bucket);
     std::shared_ptr<DataStorageManager> storage_;
     mutable std::mutex mutex_;

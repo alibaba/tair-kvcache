@@ -195,6 +195,8 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndServerDefault)
     for (const std::optional<bool> enabled :
          {std::optional<bool>{false}, std::optional<bool>{true}, std::optional<bool>{}}) {
         group.set_adaptive_reclaim_enabled(enabled);
+        group.set_adaptive_reclaim_locations_per_provider(enabled.has_value() ? 123 : 0);
+        group.set_adaptive_reclaim_bytes_per_provider(enabled.has_value() ? 75ULL << 30 : 0);
         proto::admin::InstanceGroup message;
         ProtoConvert::InstanceGroupToProto(group, &message);
         auto *indexer = message.mutable_cache_config()->mutable_meta_indexer_config();
@@ -205,6 +207,8 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndServerDefault)
         InstanceGroup persisted;
         ASSERT_TRUE(persisted.FromJsonString(restored.ToJsonString())) << restored.ToJsonString();
         EXPECT_EQ(enabled, persisted.adaptive_reclaim_enabled());
+        EXPECT_EQ(group.adaptive_reclaim_locations_per_provider(), persisted.adaptive_reclaim_locations_per_provider());
+        EXPECT_EQ(group.adaptive_reclaim_bytes_per_provider(), persisted.adaptive_reclaim_bytes_per_provider());
     }
     std::string invalid = restored.ToJsonString();
     invalid.insert(1, R"("adaptive_reclaim_enabled":"false",)");

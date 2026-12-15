@@ -227,6 +227,15 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 
 使用 `kvcm_ops` 更新时，`--adaptive_reclaim_enabled` 支持 `true`、`false` 和 `inherit`。省略该参数会保留当前设置，传 `inherit` 恢复继承。
 
+开启自适应回收的组可以在线调整每个健康 Provider 的基准在途额度。
+
+| `instance_group` 顶层字段 | 默认值 | `kvcm_ops` 参数 |
+|---|---:|---|
+| `adaptive_reclaim_locations_per_provider` | 1,800 个 Location | `--adaptive_reclaim_locations_per_provider` |
+| `adaptive_reclaim_bytes_per_provider` | 53,687,091,200 字节（50 GiB） | `--adaptive_reclaim_bytes_per_provider` |
+
+两项独立生效。提交完整组配置时，省略字段或设为 `0` 恢复该项默认值。用 CLI 更新时，省略参数保留现值，传 `0` 恢复默认。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/updateInstanceGroup \
   -H "Content-Type: application/json" \

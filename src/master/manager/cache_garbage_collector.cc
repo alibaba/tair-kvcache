@@ -511,7 +511,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
             return;
         }
         ScanDeleteActions actions =
-            BuildDeleteActions(entry.instance_id, batch, TimestampUtil::GetCurrentTimeUs(), adaptive);
+            BuildDeleteActions(entry.instance_id, batch, TimestampUtil::GetCurrentTimeUs(), group.get());
         const std::string instance_id = entry.instance_id;
         const bool scan_completed = entry.cursor == SCAN_BASE_CURSOR && entry.buffered_scan.keys.empty();
 
@@ -915,10 +915,12 @@ void CacheGarbageCollector::AdvanceInstance(bool completed_current) noexcept {
 CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActions(const std::string &instance_id,
                                                                                    const MaintenanceScanBatch &batch,
                                                                                    const int64_t now_us,
-                                                                                   std::optional<bool> adaptive) {
+                                                                                   const InstanceGroup *group) {
     ScanDeleteActions actions;
-    actions.executor_request.demand.adaptive = adaptive;
-    actions.event_report_request.demand.adaptive = adaptive;
+    auto &demand = actions.executor_request.demand;
+    demand.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+    demand.per_provider = ReclaimWindowPerProvider(group);
+    actions.event_report_request.demand.adaptive = demand.adaptive;
     actions.executor_request.instance_id = instance_id;
     actions.executor_request.authoritative_read = true;
     actions.event_report_request.instance_id = instance_id;

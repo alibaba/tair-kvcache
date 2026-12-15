@@ -185,7 +185,7 @@ private:
     ScanDeleteActions BuildDeleteActions(const std::string &instance_id,
                                          const MaintenanceScanBatch &batch,
                                          int64_t now_us,
-                                         std::optional<bool> adaptive = std::nullopt);
+                                         const InstanceGroup *group = nullptr);
     bool
     IsOrphanWriting(const std::string &map_location_id, const CacheLocation &location, int64_t now_us) const noexcept;
     void ResetWorkerState() noexcept;
