@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -551,11 +552,14 @@ private:
         ReclaimCandidateVector candidates;
     };
 
+    struct GroupLruInstanceState;
+
     struct GroupLruRotationState {
         std::deque<std::string> instance_ids;
-        // After partial collection, the first waiter gets the next Location
-        // attempt even if another Instance finishes sampling earlier.
+        // Prefer the first waiter when it is in the required cold prefix.
         bool prioritize_location_waiter{false};
+        // Only consumed by the next sampling round, never by a saturated pool.
+        std::optional<std::string> timed_out_instance;
     };
 
     std::map<std::string, GroupLruRotationState> group_lru_rotation_by_group_;
@@ -721,10 +725,10 @@ private:
     bool FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
-                                  std::size_t instance_index,
-                                  const std::map<std::int64_t, std::int64_t> &times,
                                   std::chrono::steady_clock::time_point deadline,
-                                  std::vector<GroupLruCandidate> &out_candidates) noexcept;
+                                  GroupLruRotationState &rotation,
+                                  std::vector<GroupLruInstanceState> &states,
+                                  std::vector<GroupLruCandidate> &candidates) noexcept;
 
     // The sole task-submission primitive for bounded sampling. Each task owns
     // its results/cancellation token and keeps its in-flight slot until it exits.
