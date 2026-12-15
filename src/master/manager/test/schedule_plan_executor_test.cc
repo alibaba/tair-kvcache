@@ -164,7 +164,12 @@ public:
     }
     bool Available() override { return true; }
     bool Writable() override { return !read_only; }
-    bool InReadOnlyMode() override { return read_only; }
+    bool InReadOnlyMode() override {
+        if (on_read_only_check) {
+            on_read_only_check();
+        }
+        return read_only;
+    }
     double GetStorageUsageRatio(const std::string &) const override { return 0.0; }
     const StorageConfig &GetStorageConfig() override { return config_; }
     ErrorCode DoOpen(const StorageConfig &, const std::string &) override { return EC_OK; }
@@ -207,6 +212,7 @@ public:
     // Emulates a backend whose write path is down (meta-service unavailable):
     // reads keep working, but nothing can be allocated or reclaimed.
     bool read_only{false};
+    std::function<void()> on_read_only_check;
     ErrorCode delete_result{EC_OK};
     bool throw_on_delete{false};
     bool short_result{false};
@@ -543,6 +549,10 @@ TEST_F(FreeBusyDeleteTest, PaceFreeProtectsTheRegisteredBackendThroughFirstSendA
     ASSERT_TRUE(batch);
     auto backend = Backend("store", {{PaceReclaimFreeResult::kBusy, 1}, {PaceReclaimFreeResult::kBusy, 1}});
     auto check_lock = [&] {
+        auto reader = std::async(std::launch::async, [&] {
+            return std::shared_lock<std::shared_mutex>(data_storage_manager_->rw_lock_, std::try_to_lock).owns_lock();
+        });
+        EXPECT_TRUE(reader.get());
         auto writer = std::async(std::launch::async, [&] {
             return std::unique_lock<std::shared_mutex>(data_storage_manager_->rw_lock_, std::try_to_lock).owns_lock();
         });
@@ -615,6 +625,36 @@ TEST_F(FreeBusyDeleteTest, OrdinaryLocationsUseDeleteEvenWhenTheSameTaskRetriesA
     EXPECT_EQ((std::vector<std::string>{"nfs://files/1", "nfs://files/2"}), DeletedUris(*nfs));
     EXPECT_EQ((std::vector<std::vector<uint64_t>>{{17}, {17}}), pool->calls);
     EXPECT_EQ(0u, pool->ordinary_calls);
+}
+
+TEST_F(FreeBusyDeleteTest, ReclaimerKeepsStatusOnlyChecksForOrdinaryLocationsWhenKeyMetadataChanges) {
+    const auto nfs_type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto files = AddBackend("files", nfs_type);
+    auto pool = Backend("pool", {{PaceReclaimFreeResult::kSuccess}});
+    SetLocation(1, "file", nfs_type, {"nfs://files/1"});
+    SetLocation(1, "object", type, {"pace://pool/17"});
+    const auto locations = Locations(1);
+    CacheLocationDelRequest req{kTestInstanceName, {1}, {{"file", "object"}}};
+    req.expected_location_values = {{"", locations.at("object")->ToJsonString()}};
+    auto &admission = executor->Deletes();
+    for (const auto &id : req.location_ids.front()) {
+        req.demand.Add(
+            admission.Describe(*locations.at(id), kTestInstanceName.size(), DeleteSource::Reclaimer, "g", req.demand));
+    }
+    req.reservation = admission.TryReserve(DeleteSource::Reclaimer, req.demand);
+    ASSERT_TRUE(req.reservation);
+    req.free_busy = req.reservation->protocol;
+
+    // Refresh both locations after the executor's read but before the status CAS.
+    files->on_read_only_check = [&] { EXPECT_EQ(EC_OK, indexer->UpdateCacheKeyMeta(&context, {1}, "updated").ec); };
+    ASSERT_EQ(EC_OK, Run(req).status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/1"}), DeletedUris(*files));
+    EXPECT_TRUE(pool->calls.empty());
+    EXPECT_EQ(0u, pool->ordinary_calls);
+    const auto remaining = Locations(1);
+    ASSERT_EQ(1u, remaining.size());
+    EXPECT_EQ(CLS_SERVING, remaining.at("object")->status());
+    EXPECT_EQ("updated", remaining.at("object")->cache_key_meta());
 }
 
 TEST_F(FreeBusyDeleteTest, LegacyPaceUsesTheStaticClusterLimitWithoutReservingRetryMemory) {
@@ -1120,6 +1160,24 @@ TEST_F(FreeBusyDeleteTest, RepeatedBusyRetriesAtTheConfiguredCapAndHonorsLongerM
     EXPECT_EQ(15u, waits[3]);
     EXPECT_EQ(5u, backend->calls.size());
     EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, OversizedRetryHintExpiresBatchButBoundsClusterCooldown) {
+    auto backend = Backend("pool", {{PaceReclaimFreeResult::kBusy, UINT64_MAX}});
+    backend->Endpoint("cluster", "");
+    SetLocation(1, "loc", type, {"pace://pool/17"});
+    auto req = Request(1, {"loc"}, {});
+    auto &admission = executor->Deletes();
+    req.demand.Add(admission.Describe(*Locations(1).at("loc"), kTestInstanceName.size(), DeleteSource::GC, {}, {}));
+    req.reservation = admission.TryReserve(DeleteSource::GC, req.demand);
+    ASSERT_TRUE(req.reservation);
+    req.free_busy = req.reservation->protocol;
+    ASSERT_EQ(EC_PARTIAL_OK, Run(req).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("loc")->status());
+    const auto &bucket = admission.buckets_.at("endpoint/cluster");
+    EXPECT_EQ(std::chrono::seconds(30), bucket.cooldown - bucket.changed);
+    EXPECT_EQ(std::chrono::seconds(30), bucket.observe - bucket.cooldown);
 }
 
 TEST_F(FreeBusyDeleteTest, SuccessWithoutProviderAcknowledgementCompletesCadWithoutRecoveryFeedback) {

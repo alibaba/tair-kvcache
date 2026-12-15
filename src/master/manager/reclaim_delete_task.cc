@@ -18,7 +18,7 @@ namespace {
 using Clock = FreeBusyTask::Clock;
 using Millis = std::chrono::milliseconds;
 // Operational limit for starting another attempt, measured from the first physical Free.
-constexpr auto kRetryDeadline = std::chrono::seconds(30);
+constexpr Millis kRetryDeadline = std::chrono::seconds(30);
 
 // Use fixed reason labels. Location IDs and exception details belong in logs.
 void RecordRetained(const FreeBusyResources &resources, const char *reason, size_t count) {
@@ -350,7 +350,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         const uint64_t wait = reply.busy_replies ? std::max(Jitter(next_delay, task->max_ms), reply.retry_after_ms) : 0;
         if (reply.busy_replies || reply.recovery_confirmed) {
-            task->Record(name, wait);
+            // An oversized hint expires this batch, but must not freeze admission for the whole cluster.
+            task->Record(name, std::min<uint64_t>(wait, kRetryDeadline.count()));
         }
         if (reply.locations.size() != targets.size()) {
             Stop("local_error", "storage returned an inconsistent Location count");

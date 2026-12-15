@@ -42,6 +42,16 @@ PlanExecuteResult MakeErrorResult(ErrorCode error_code, std::string error_messag
     };
 }
 
+bool MatchesDeleteExpectation(const DeleteReservation *reservation,
+                              const CacheLocation &location,
+                              const std::string &expected) {
+    if (expected.empty()) {
+        return reservation && reservation->source == DeleteSource::Reclaimer &&
+               !UsesReclaimClusterQuota(location.type());
+    }
+    return location.ToJsonString() == expected;
+}
+
 template <typename ResultType, typename... Args>
 void HandleErrorPromise(const std::shared_ptr<std::promise<ResultType>> &promise,
                         ErrorCode error_code,
@@ -373,7 +383,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             }
             if (!task.expected_location_values.empty()) {
                 if (location_idx >= task.expected_location_values[i].size() ||
-                    iter->second->ToJsonString() != task.expected_location_values[i][location_idx]) {
+                    !MatchesDeleteExpectation(
+                        task.reservation.get(), *iter->second, task.expected_location_values[i][location_idx])) {
                     continue;
                 }
             }
@@ -731,8 +742,10 @@ bool SchedulePlanExecutor::FillActualTask(
     const std::vector<std::vector<MetaSearcher::LocationCASTask>> &batch_cas_tasks,
     const std::vector<std::vector<ErrorCode>> &batch_results,
     CacheLocationDelRequest &actual_task,
-    std::string &error_message) {
+    std::string &error_message,
+    const std::vector<const CacheLocationMap *> &batch_snapshots) {
 
+    assert(batch_snapshots.empty() || batch_snapshots.size() == batch_cas_tasks.size());
     if (batch_results.size() != batch_cas_block_keys.size() || batch_results.size() != batch_cas_tasks.size()) {
         error_message = StringUtil::FormatString(
             "Size mismatch between batch_results(%zu), batch_cas_block_keys(%zu) and batch_cas_tasks(%zu).",
@@ -755,6 +768,7 @@ bool SchedulePlanExecutor::FillActualTask(
             return false;
         }
         std::vector<std::string> location_ids;
+        std::vector<std::string> expected_values;
         for (size_t location_idx = 0; location_idx < results.size(); location_idx++) {
             if (results[location_idx] != EC_OK) {
                 KVCM_LOG_INFO("Location status CAS failed, block key: %ld, location_id: %s",
@@ -762,13 +776,27 @@ bool SchedulePlanExecutor::FillActualTask(
                               batch_cas_tasks[key_idx][location_idx].location_id.c_str());
                 continue;
             }
-            location_ids.push_back(batch_cas_tasks[key_idx][location_idx].location_id);
+            const auto &cas = batch_cas_tasks[key_idx][location_idx];
+            location_ids.push_back(cas.location_id);
+            if (!batch_snapshots.empty()) {
+                // Keep the CAS check mode for each admitted location, including mixed batches.
+                if (cas.expected_location_value.empty()) {
+                    expected_values.emplace_back();
+                } else {
+                    auto snapshot = *batch_snapshots[key_idx]->at(cas.location_id);
+                    snapshot.set_status(cas.new_status);
+                    expected_values.push_back(snapshot.ToJsonString());
+                }
+            }
         }
         if (location_ids.empty()) {
             continue;
         }
         actual_task.block_keys.push_back(batch_cas_block_keys[key_idx]);
         actual_task.location_ids.emplace_back(std::move(location_ids));
+        if (!batch_snapshots.empty()) {
+            actual_task.expected_location_values.emplace_back(std::move(expected_values));
+        }
     }
     return true;
 }
@@ -906,6 +934,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
 
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
+    std::vector<const CacheLocationMap *> batch_snapshots;
     size_t read_only_deferred_locations = 0;
     std::unordered_map<std::string, bool> read_only_by_storage;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
@@ -953,10 +982,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             } else if (expected_location_values != nullptr) {
                 const std::unordered_map<std::string, std::string>::const_iterator expected =
                     expected_values_by_location.find(location.id());
-                const bool status_only = reservation && reservation->source == DeleteSource::Reclaimer &&
-                                         expected != expected_values_by_location.end() && expected->second.empty();
-                if (!status_only &&
-                    (expected == expected_values_by_location.end() || location.ToJsonString() != expected->second)) {
+                if (expected == expected_values_by_location.end() ||
+                    !MatchesDeleteExpectation(reservation, location, expected->second)) {
                     continue; // stable location was refreshed after the cleanup scan
                 }
                 expected_location_value = expected->second;
@@ -971,6 +998,9 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         }
         batch_cas_block_keys.push_back(block_key);
         batch_cas_tasks.emplace_back(std::move(location_cas_tasks));
+        if (expected_location_values) {
+            batch_snapshots.push_back(&location_map);
+        }
     }
     if (read_only_deferred_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,
@@ -996,8 +1026,12 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::string error_message;
-    if (!FillActualTask(
-            batch_cas_block_keys, batch_cas_tasks, batch_results, admission_result.actual_task, error_message)) {
+    if (!FillActualTask(batch_cas_block_keys,
+                        batch_cas_tasks,
+                        batch_results,
+                        admission_result.actual_task,
+                        error_message,
+                        batch_snapshots)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_ERROR, StringUtil::FormatString("FillActualTask error: %s", error_message.c_str()));
         return admission_result;
@@ -1010,26 +1044,6 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                          instance_id.c_str()));
         }
         return admission_result;
-    }
-
-    if (expected_location_values) {
-        std::unordered_map<int64_t, size_t> original_indices;
-        original_indices.reserve(block_keys.size());
-        for (size_t i = 0; i < block_keys.size(); ++i) {
-            original_indices.emplace(block_keys[i], i);
-        }
-        admission_result.actual_task.expected_location_values.reserve(admission_result.actual_task.block_keys.size());
-        for (size_t i = 0; i < admission_result.actual_task.block_keys.size(); ++i) {
-            const auto key = admission_result.actual_task.block_keys[i];
-            const auto &locations = location_maps[original_indices.at(key)];
-            std::vector<std::string> values;
-            for (const auto &id : admission_result.actual_task.location_ids[i]) {
-                auto snapshot = *locations.at(id);
-                snapshot.set_status(CLS_DELETING);
-                values.push_back(snapshot.ToJsonString());
-            }
-            admission_result.actual_task.expected_location_values.push_back(std::move(values));
-        }
     }
 
     if (!indexer->Sync(admission_result.actual_task.block_keys)) {

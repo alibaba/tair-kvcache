@@ -91,8 +91,8 @@ struct CacheLocationDelRequest {
     std::vector<int64_t> block_keys;
     std::vector<std::vector<std::string>> location_ids;
     std::chrono::microseconds delay{std::chrono::seconds(0)};
-    // Optional serialized values observed by the submitter, parallel to
-    // location_ids. A location is reclaimed only if it is still unchanged.
+    // Optional exact snapshots parallel to location_ids. Only the Reclaimer
+    // may use an empty entry for status-only checks outside cluster quotas.
     std::vector<std::vector<std::string>> expected_location_values;
     // A demoted KVMeta leader must not run a delayed physical delete.
     std::shared_ptr<std::atomic<bool>> cancel_before_physical;
@@ -255,7 +255,8 @@ private:
                                const std::vector<std::vector<MetaSearcher::LocationCASTask>> &batch_cas_tasks,
                                const std::vector<std::vector<ErrorCode>> &batch_results,
                                CacheLocationDelRequest &actual_task,
-                               std::string &error_message);
+                               std::string &error_message,
+                               const std::vector<const CacheLocationMap *> &batch_snapshots = {});
     // True when at least one spec of \p location lives on a backend that is in
     // read-only degradation. Such a location must keep its current status: the
     // physical object cannot be reclaimed, so admitting the delete would hide
