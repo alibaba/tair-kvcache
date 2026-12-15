@@ -573,7 +573,7 @@ REGISTER 成功后重试该 ADD。
 
 ## 11. 查询行为
 
-### 11.1 所有查询共享的可见性规则
+### 11.1 上报位置的可见性规则
 
 Event-report location 只有同时满足以下条件才可参与业务查询：
 
@@ -600,7 +600,7 @@ committed generation，location 仍可见，以免按 spec 增量刷新时误隐
 location fail closed。查询不比较 `s_v` 的大小。
 
 `EventReportBackend::MightExist` 是底层无 instance/location-id 上下文的保守接口，只能对它
-能够反查 owner 的当前 generation 做判断。上述三个公共查询入口使用带 instance 和完整
+能够反查 owner 的当前 generation 做判断。`GetCacheLocationsByBackend` 和 `GetHostCacheState` 使用带 instance 和完整
 location 的查询检查器，不以 `MightExist` 的 token 规则代替本节业务可见性规则。
 
 ### 11.2 GetCacheLocation
@@ -618,6 +618,9 @@ HTTP 接口为 `POST /api/getCacheLocation`：
   }
 }
 ```
+
+`GetCacheLocation` 和 `GetCacheLocationLen` 在选择副本和合并 spec 前过滤 `ST_EVENT_REPORT_L1P5` 和 `ST_EVENT_REPORT_L2`。
+只有上报副本的 block 按未命中处理。以下 EventReport URI 说明适用于按后端查询。
 
 返回的 EventReport URI 会包含 KVCM 追加的 `s_v`。调用方应把 URI 交给相应 connector
 读取；真实读取失败按普通 cache miss 处理，不能把 metadata 命中当作数据一定存在。
@@ -870,12 +873,12 @@ heartbeat/grace 短时序测试使用独立 storage/instance group，不得缩�
 | Q-01 | soft 接受合法历史/legacy；strict 只接受至少含 committed spec 的 location，in-flight candidate 在 commit 前不单独可见 | `TestGetCheckLocDataExistFuncFencesVersionsAfterSuccessfulSnapshot`、`TestGetCheckLocDataExistFuncEventReportUriValidationMatrix` |
 | Q-02 | 空 spec、坏 URI、重复/畸形 s_v 整条 location fail closed | `TestGetCheckLocDataExistFuncEventReportUriValidationMatrix` |
 | Q-03 | malformed location id、错误 storage type、未知 host 不可见 | 同上；`TestGetCheckLocDataExistFunc_MissingEventReportBackendFailsClosed` |
-| Q-04 | 节点 available/unavailable/unregistered 控制真实查询入口 | `TestGetCacheLocationEnforcesReporterLifecycleAndBatchOrdering`；snapshot 集成 `test_16a/16b` |
+| Q-04 | 节点 available/unavailable/unregistered 控制真实查询入口 | `TestGetCacheLocationsByBackendEnforcesReporterLifecycleAndBatchOrdering`；snapshot 集成 `test_16a/16b` |
 | Q-05 | GetHostCacheState 的 prefix、medium、默认 query type | `TestGetHostCacheState`、`TestGetHostCacheStatePrefixMatchWithMamba`；snapshot 集成 `test_16` |
-| Q-06 | 纯增量模式同时通过 GetCacheLocation 和 GetHostCacheState 校验 | snapshot 集成 `test_11/26/28` |
+| Q-06 | 纯增量模式同时通过 GetCacheLocationsByBackend 和 GetHostCacheState 校验 | snapshot 集成 `test_11/26/28` |
 | Q-07 | GetCacheLocationsByBackend 同样执行 reporter liveness 过滤 | `TestGetCacheLocationsByBackendWithBackendSelectors`；snapshot 集成 `test_16a` |
-| Q-08 | 三个查询入口在 timeout 隐藏和 HEARTBEAT 恢复时结果一致 | snapshot 集成 `test_16a_heartbeat_timeout_then_recovery` |
-| Q-09 | snapshot 成功后即使异步 cleanup 尚未运行，遗漏的旧 version block 也立即不可见 | `TestSuccessfulSnapshotImmediatelyFencesOmittedOldVersionBeforeCleanup`、`TestGetCacheLocationEnforcesReporterLifecycleAndBatchOrdering` |
+| Q-08 | 按后端查询与主机查询在 timeout 隐藏和 HEARTBEAT 恢复时结果一致 | snapshot 集成 `test_16a_heartbeat_timeout_then_recovery` |
+| Q-09 | snapshot 成功后即使异步 cleanup 尚未运行，遗漏的旧 version block 也立即不可见 | `TestSuccessfulSnapshotImmediatelyFencesOmittedOldVersionBeforeCleanup`、`TestGetCacheLocationsByBackendEnforcesReporterLifecycleAndBatchOrdering` |
 | Q-10 | backend 查询在 peer 选择前按 spec 过滤，并对同覆盖率 peer 确定性择优 | `TestGetCacheLocationsByBackendWithBackendSelectors`；`EventReportPrefixFiltersRequestedSpecBeforePeerSelection`；`EventReportCoverageFiltersRequestedSpecBeforePeerSelection`；`EventReportPrefixTieBreaksByPeerAddress`；`EventReportCoverageTieBreaksByPeerAddress`；HTTP 集成 `test_event_report_requested_spec_filters_before_peer_selection` |
 | Q-11 | requested spec 不存在时 Prefix/Coverage 都返回与输入等长的空结果，不回退到其他 spec | `EventReportUnknownRequestedSpecReturnsNoCandidate`；HTTP 集成 `test_event_report_requested_spec_filters_before_peer_selection` |
 | Q-12 | requested spec 按 any-of 语义匹配，重复 name 不改变结果；匹配同一 location 的非首个 spec 时仍使用该 reporter endpoint | `EventReportRequestedSpecMatchesAnyNameIncludingNonFirstSpec` |

@@ -645,9 +645,11 @@ bool IsValidMatchLocation(const CacheLocationConstPtr &loc,
         return false;
     }
     const bool is_event_report = IsEventReportStorageType(loc->type());
-    if (is_event_report && selected_event_report_types != nullptr) {
+    if (is_event_report) {
         const size_t type_index = ToIndex(loc->type());
-        if (type_index >= selected_event_report_types->size() || !(*selected_event_report_types)[type_index]) {
+        // Only explicit backend selectors can match reported replicas.
+        if (!selected_event_report_types || type_index >= selected_event_report_types->size() ||
+            !(*selected_event_report_types)[type_index]) {
             return false;
         }
     }
