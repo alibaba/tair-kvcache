@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <unordered_set>
 
 #include "kv_cache_manager/common/logger.h"
@@ -17,11 +20,70 @@
 
 namespace kv_cache_manager {
 
-std::future<CacheReclaimer::SamplingResult> CacheReclaimer::SubmitSamplingTask(std::function<SamplingResult()> sample) {
+struct CacheReclaimer::SamplingNotifier {
+    std::mutex mux;
+    std::condition_variable cv;
+    std::atomic<std::uint64_t> completed_seq{0};
+
+    void Notify() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mux);
+            completed_seq.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_one();
+    }
+};
+
+std::future<CacheReclaimer::SamplingResult>
+CacheReclaimer::SubmitSamplingTask(std::function<SamplingResult()> sample,
+                                   std::shared_ptr<std::atomic<bool>> ready,
+                                   std::shared_ptr<SamplingNotifier> notifier) {
+    struct SamplingTaskCompletion {
+        SamplingTaskCompletion(std::shared_ptr<std::promise<SamplingResult>> p,
+                               std::shared_ptr<std::atomic<bool>> r,
+                               std::shared_ptr<SamplingNotifier> n)
+            : promise(std::move(p)), ready(std::move(r)), notifier(std::move(n)) {}
+
+        SamplingTaskCompletion(const SamplingTaskCompletion &) = delete;
+        SamplingTaskCompletion &operator=(const SamplingTaskCompletion &) = delete;
+        SamplingTaskCompletion(SamplingTaskCompletion &&) = delete;
+        SamplingTaskCompletion &operator=(SamplingTaskCompletion &&) = delete;
+
+        ~SamplingTaskCompletion() {
+            if (!completed) {
+                promise.reset();
+                if (ready) {
+                    ready->store(true, std::memory_order_release);
+                }
+                if (notifier) {
+                    notifier->Notify();
+                }
+            }
+        }
+
+        void Complete(SamplingResult result) noexcept {
+            completed = true;
+            promise->set_value(std::move(result));
+            if (ready) {
+                ready->store(true, std::memory_order_release);
+            }
+            if (notifier) {
+                notifier->Notify();
+            }
+        }
+
+        std::shared_ptr<std::promise<SamplingResult>> promise;
+        std::shared_ptr<std::atomic<bool>> ready;
+        std::shared_ptr<SamplingNotifier> notifier;
+        bool completed{false};
+    };
+
     auto promise = std::make_shared<std::promise<SamplingResult>>();
     auto future = promise->get_future();
+    auto completion =
+        std::make_shared<SamplingTaskCompletion>(std::move(promise), std::move(ready), std::move(notifier));
     in_flight_sampling_tasks_.fetch_add(1);
-    SubmitTask([this, sample = std::move(sample), promise]() {
+    SubmitTask([this, sample = std::move(sample), completion = std::move(completion)]() {
         SamplingResult result;
         try {
             result = sample();
@@ -30,7 +92,7 @@ std::future<CacheReclaimer::SamplingResult> CacheReclaimer::SubmitSamplingTask(s
             KVCM_LOG_WARN("key sampling task threw an exception");
         }
         in_flight_sampling_tasks_.fetch_sub(1);
-        promise->set_value(std::move(result));
+        completion->Complete(std::move(result));
     });
     return future;
 }
@@ -260,7 +322,9 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
     struct Task {
         std::size_t instance_index;
         std::future<SamplingResult> future;
+        std::shared_ptr<std::atomic<bool>> ready;
     };
+    auto notifier = std::make_shared<SamplingNotifier>();
     std::vector<State> states(plan.items.size());
     std::deque<std::size_t> ready;
     for (std::size_t i = 0; i < states.size(); ++i) {
@@ -328,30 +392,36 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             // A request-local collector must not be shared by parallel workers.
             auto task_context = std::make_shared<RequestContext>(request_context->trace_id());
             auto cancelled = state.cancelled;
-            tasks.push_back({index, SubmitSamplingTask([this, indexer, task_context, cancelled, count, deadline]() {
-                                 SamplingResult result;
-                                 const auto active = [&]() {
-                                     return !cancelled->load(std::memory_order_relaxed) && IsRunning() && !IsPaused() &&
-                                            std::chrono::steady_clock::now() < deadline;
-                                 };
-                                 if (!active()) {
+            auto ready_flag = std::make_shared<std::atomic<bool>>(false);
+            tasks.push_back({index,
+                             SubmitSamplingTask(
+                                 [this, indexer, task_context, cancelled, count, deadline]() {
+                                     SamplingResult result;
+                                     const auto active = [&]() {
+                                         return !cancelled->load(std::memory_order_relaxed) && IsRunning() &&
+                                                !IsPaused() && std::chrono::steady_clock::now() < deadline;
+                                     };
+                                     if (!active()) {
+                                         return result;
+                                     }
+                                     result.ec = indexer->SampleReclaimCandidates(
+                                         task_context.get(), count, result.candidates, true);
+                                     if (result.ec != ErrorCode::EC_OK) {
+                                         return result;
+                                     }
+                                     if (result.candidates.size() > count || !active()) {
+                                         return SamplingResult{};
+                                     }
                                      return result;
-                                 }
-                                 result.ec = indexer->SampleReclaimCandidates(
-                                     task_context.get(), count, result.candidates, true);
-                                 if (result.ec != ErrorCode::EC_OK) {
-                                     return result;
-                                 }
-                                 if (result.candidates.size() > count || !active()) {
-                                     return SamplingResult{};
-                                 }
-                                 return result;
-                             })});
+                                 },
+                                 ready_flag,
+                                 notifier),
+                             std::move(ready_flag)});
         }
+        const auto seq_before_poll = notifier->completed_seq.load(std::memory_order_acquire);
         bool received = false;
         for (auto &task : tasks) {
-            if (!task.future.valid() ||
-                task.future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            if (!task.future.valid() || !task.ready->load(std::memory_order_acquire)) {
                 continue;
             }
             auto sampled = task.future.get();
@@ -408,12 +478,16 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             break;
         }
         if (!received && !tasks.empty()) {
-            // Only a short wait before polling/refilling, never a whole-wave barrier.
-            const auto remaining = deadline - std::chrono::steady_clock::now();
-            if (remaining > std::chrono::steady_clock::duration::zero()) {
-                tasks.front().future.wait_for(std::min(
-                    remaining,
-                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(1))));
+            // Wake immediately when any sampling task finishes instead of
+            // blocking on tasks.front().future.wait_for(1ms).
+            const auto now = std::chrono::steady_clock::now();
+            if (now < deadline) {
+                const auto wait_until = std::min(deadline, now + std::chrono::milliseconds(1));
+                std::unique_lock<std::mutex> lock(notifier->mux);
+                notifier->cv.wait_until(lock, wait_until, [&]() {
+                    return notifier->completed_seq.load(std::memory_order_acquire) != seq_before_poll || !IsRunning() ||
+                           IsPaused();
+                });
             }
         }
     }

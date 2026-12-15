@@ -584,6 +584,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                 tracked_action.target_count = request_targets.size();
                 tracked_action.submitted_at = Clock::now();
                 tracked_action.future = std::move(submit_result.future);
+                tracked_action.ready = std::move(submit_result.ready);
                 inflight_deletes_.push_back(std::move(tracked_action));
             } catch (...) {
                 for (const auto &target : tracked_action.pending_locations) {
@@ -705,7 +706,7 @@ void CacheGarbageCollector::PollInflightDeletes() noexcept {
         const std::string action_name = it->action_name;
         const size_t target_count = it->target_count;
         try {
-            if (it->future.wait_for(std::chrono::microseconds::zero()) != std::future_status::ready) {
+            if (PollAsyncDeleteStatus(it->future, it->ready) != std::future_status::ready) {
                 ++it;
                 continue;
             }
