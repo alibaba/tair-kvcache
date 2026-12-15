@@ -817,6 +817,9 @@ TEST_F(ServerConfigTest, DeleteAdmissionUsesEquivalentLegacyLimitsAndExplicitSou
     EXPECT_EQ(5u, limits.sources[1].requests);
     EXPECT_EQ(32u, limits.sources[2].requests);
     EXPECT_EQ(99u, limits.sources[2].size.bytes);
+    EXPECT_EQ(config.GetCacheReclaimerPendingDeleteHandlerLimit(), limits.compatibility_sources[0].requests);
+    EXPECT_EQ(config.GetCacheReclaimerPendingBytesLimit(), limits.compatibility_sources[0].size.bytes);
+    EXPECT_EQ(config.GetCacheGcMaxInflightDeleteRequests(), limits.compatibility_sources[1].requests);
     ASSERT_TRUE(config.Parse("",
                              {{"kvcm.delete_admission.cluster_locations", "8"},
                               {"kvcm.delete_admission.cluster_bytes", "1099511627776"},

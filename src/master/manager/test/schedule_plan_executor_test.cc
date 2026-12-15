@@ -708,6 +708,50 @@ TEST_F(FreeBusyDeleteTest, LegacyPaceDeletesBareLocationsAndRetainsIdentityDurin
     EXPECT_EQ((std::vector<std::vector<uint64_t>>{{20}, {20}}), current->calls);
 }
 
+TEST_F(FreeBusyDeleteTest, GroupsCanSwitchModesWithoutChangingOutstandingReservations) {
+    DeleteLimits limits;
+    limits.protocol = false;
+    limits.cluster = {1, 10};
+    limits.reclaimer_per_group_type = {2, 20};
+    limits.sources[1].size.bytes = 1;
+    limits.compatibility_sources[1].requests = 2;
+    auto admission = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
+    auto backend = Backend("pool", {});
+    backend->Endpoint("same", "");
+    CacheLocation loc("loc", CLS_SERVING, type, 1, {LocationSpec("spec", "pace://pool/1?size=10")});
+    auto reserve = [&](DeleteSource source, const std::string &group, bool enabled) {
+        DeleteDemand demand;
+        demand.adaptive = enabled;
+        const auto cost = admission->Describe(loc, 1, source, group, demand);
+        if (!admission->TryAppend(source, demand, cost)) {
+            return std::shared_ptr<DeleteReservation>{};
+        }
+        return admission->TryReserve(source, demand);
+    };
+    auto pending = reserve(DeleteSource::Reclaimer, "g", true);
+    ASSERT_TRUE(pending && pending->protocol);
+    const auto bytes = admission->resources->reserved.load();
+    EXPECT_GT(bytes, 0u);
+    EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "other", true));
+    auto first = reserve(DeleteSource::Reclaimer, "g", false);
+    auto second = reserve(DeleteSource::Reclaimer, "g", false);
+    ASSERT_TRUE(first && second && !first->protocol && !second->protocol);
+    EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "g", false));
+    EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "other", false));
+    auto gc = reserve(DeleteSource::GC, "g", false);
+    auto gc2 = reserve(DeleteSource::GC, "other", false);
+    EXPECT_TRUE(gc && gc2);
+    EXPECT_FALSE(reserve(DeleteSource::GC, "g", false));
+    EXPECT_EQ(bytes, admission->resources->reserved.load());
+    pending->Finish();
+    EXPECT_EQ(0u, admission->resources->reserved.load());
+    EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "g", true));
+    EXPECT_FALSE(reserve(DeleteSource::GC, "g", true));
+    EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "g", false));
+    first->Finish();
+    EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "g", false));
+}
+
 TEST_F(FreeBusyDeleteTest, DisablingTheProtocolKeepsOrdinaryDeleteOnTheCapableBackend) {
     DeleteLimits limits;
     limits.protocol = false;
@@ -860,9 +904,8 @@ TEST_F(FreeBusyDeleteTest, ProviderWindowTracksLiveTopologyAndKeepsConfiguredCei
     backend->Endpoint("pool", "");
     auto &admission = executor->Deletes();
     CacheLocation loc("loc", CLS_SERVING, type, 1, {LocationSpec("spec", "pace://dram/1?size=1")});
-    auto target = admission.Describe(loc, 1, DeleteSource::GC, {}, {});
     const auto reserve = [&](DeleteAdmission &controller, DeleteSize size) {
-        auto cost = target;
+        auto cost = controller.Describe(loc, 1, DeleteSource::GC, {}, {});
         cost.size = size;
         DeleteDemand demand;
         demand.Add(cost);
@@ -904,7 +947,9 @@ TEST_F(FreeBusyDeleteTest, ProviderWindowTracksLiveTopologyAndKeepsConfiguredCei
     EXPECT_FALSE(reserve(*cold, {385, 1}));
     limits.protocol = false;
     auto legacy = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
-    EXPECT_TRUE(reserve(*legacy, limits.cluster));
+    auto ordinary = reserve(*legacy, {limits.cluster.locations + 1, limits.cluster.bytes + 1});
+    ASSERT_TRUE(ordinary);
+    EXPECT_FALSE(ordinary->protocol);
 }
 
 TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClusterSample) {
@@ -1007,6 +1052,23 @@ TEST_F(FreeBusyDeleteTest, TrimSplitsOversizedPageByLocationAndRetriesOnlyTheRef
         EXPECT_TRUE(Locations(key).empty());
     }
     EXPECT_EQ(1u, executor->Deletes().RemainingRequests(DeleteSource::Trim));
+}
+
+TEST_F(FreeBusyDeleteTest, BothTrimModesCanCleanUpAnAlreadyDeletingLocation) {
+    executor = std::make_unique<SchedulePlanExecutor>(
+        1, meta_manager_, data_storage_manager_, metrics_registry_, 1, DeleteLimits{});
+    auto backend = Backend("t", {{PaceReclaimFreeResult::kSuccess}});
+    // A previous task may have stopped before Free. No other task owns either target here.
+    SetLocation(1, "target", type, {"pace://t/1"}, CLS_DELETING);
+    SetLocation(2, "target", type, {"pace://t/2"}, CLS_DELETING);
+    EXPECT_EQ(EC_OK, executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get().status);
+    CacheMetaDelRequest page{kTestInstanceName, {2}};
+    auto collect = [](std::future<PlanExecuteResult> future) { return future.get().status == EC_OK; };
+    EXPECT_EQ(EC_OK, executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), collect));
+    EXPECT_EQ(1u, backend->ordinary_calls);
+    EXPECT_EQ((std::vector<std::vector<uint64_t>>{{2}}), backend->calls);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_TRUE(Locations(2).empty());
 }
 
 TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) {

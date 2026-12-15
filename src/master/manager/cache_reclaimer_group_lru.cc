@@ -555,7 +555,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     result.water_level_exceeded = true;
     const auto process_full = [&]() {
-        return !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer);
+        return !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer,
+                                                                  instance_group->adaptive_reclaim_enabled());
     };
     if (process_full()) {
         METRICS_(cache_reclaimer, group_lru_backpressure_stop_count) += 1;

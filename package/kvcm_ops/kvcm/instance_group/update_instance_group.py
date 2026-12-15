@@ -65,6 +65,8 @@ def main():
         current._event_report_storage_candidates = args.event_report_storage_candidates
     if hasattr(args, "revisit_interval_buckets"):
         current._revisit_interval_buckets = args.revisit_interval_buckets
+    if hasattr(args, "adaptive_reclaim_enabled"):
+        current._adaptive_reclaim_enabled = args.adaptive_reclaim_enabled
     current.check()
     current_version = current._version
     current._version += 1

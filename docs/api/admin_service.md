@@ -222,6 +222,11 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 ```
 
 ## Update Instance Group
+
+可在 `instance_group` 顶层设置布尔字段 `adaptive_reclaim_enabled`。设为 `true` 开启自适应回收，`false` 恢复原有删除上限，省略该字段则继承服务启动默认值。更新前先获取完整组配置，保留其余字段，`current_version` 填原版本，`version` 加一。已接纳的批次和执行中的 Trim 沿用原模式。[生效范围](../design/free_busy_backpressure.md#按实例组在线切换)
+
+使用 `kvcm_ops` 更新时，`--adaptive_reclaim_enabled` 支持 `true`、`false` 和 `inherit`。省略该参数会保留当前设置，传 `inherit` 恢复继承。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/updateInstanceGroup \
   -H "Content-Type: application/json" \

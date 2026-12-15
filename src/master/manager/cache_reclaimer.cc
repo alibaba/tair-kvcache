@@ -438,7 +438,7 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
     METRICS_(cache_reclaimer, credited_delete_bytes) = static_cast<double>(credited_bytes);
     METRICS_(cache_reclaimer, predicted_deleted_key_count) = static_cast<double>(predicted_keys);
     METRICS_(cache_reclaimer, oldest_pending_request_age_ms) = static_cast<double>(oldest_age_ms);
-    if (async_delete_config_.free_busy_enabled && free_busy_resources_) {
+    if (free_busy_resources_) {
         METRICS_(cache_reclaimer, free_busy_reject_count) += free_busy_resources_->busy_replies.exchange(0);
         METRICS_(cache_reclaimer, free_busy_retry_attempt_count) += free_busy_resources_->retry_attempts.exchange(0);
         METRICS_(cache_reclaimer, free_busy_reserved_bytes) =
@@ -1558,7 +1558,11 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         selected = {};
         output->expected_location_values.assign(batch.size(), {});
     }
-    if (!eligibility_only && !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer)) {
+    const auto group =
+        registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
+    selected.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+    if (!eligibility_only &&
+        !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer, selected.adaptive)) {
         RecordPendingLimitReject(ins_gr, "process");
         out_loc_ids.resize(batch.size());
         out_create_age_stats.Clear();
@@ -1612,13 +1616,10 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     // 在"总水位超限"分支下，对同时拥有冷/热副本的 block 优先淘汰热(源)副本、保留冷副本，
     // 避免 LRU 不分层导致先淘汰冷副本而使 keep_both 失去读加速收益。类型超限(硬驱逐)分支不参与。
     std::unordered_set<std::string> cold_storages;
-    if (!in_storage_type_eviction_zone && registry_manager_ != nullptr) {
-        if (auto [ig_ec, ig] = registry_manager_->GetInstanceGroup(request_context, ins_gr);
-            ig_ec == ErrorCode::EC_OK && ig != nullptr && ig->cache_config() != nullptr) {
-            for (const auto &s : ig->cache_config()->migration_strategies()) {
-                if (s != nullptr && !s->target_storage_name().empty()) {
-                    cold_storages.insert(s->target_storage_name());
-                }
+    if (!in_storage_type_eviction_zone && group && group->cache_config()) {
+        for (const auto &s : group->cache_config()->migration_strategies()) {
+            if (s != nullptr && !s->target_storage_name().empty()) {
+                cold_storages.insert(s->target_storage_name());
             }
         }
     }
@@ -1784,8 +1785,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 DeleteBlockReason reason = DeleteBlockReason::Limit;
                 bool fits_alone = false;
                 const bool uses_cluster_quota = UsesReclaimClusterQuota(base_type);
-                const bool check_empty_window =
-                    (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota && uses_cluster_quota;
+                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota &&
+                                                uses_cluster_quota &&
+                                                selected.adaptive.value_or(admission.limits.protocol);
                 if (!admission.TryAppend(
                         DeleteSource::Reclaimer, selected, cost, &reason, check_empty_window ? &fits_alone : nullptr)) {
                     deferred_by_quota = deferred_by_quota || fits_alone;

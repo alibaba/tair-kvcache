@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -40,6 +41,8 @@ struct DeleteDemand {
     uint64_t retry_bytes{0};
     std::map<std::string, DeleteSize> buckets;
     std::map<std::string, DeleteTargetCost> storages;
+    // Snapshot once per batch so a live group update cannot change its accounting at submission.
+    std::optional<bool> adaptive;
     void Add(const DeleteTargetCost &target);
 };
 
@@ -53,6 +56,7 @@ public:
     bool UsesLegacyBackend(const CacheLocation &location) const;
     bool Active() const;
     const DeleteSource source;
+    const bool adaptive;
     const uint64_t generation;
     const std::shared_ptr<FreeBusyTask> protocol;
 
@@ -87,7 +91,7 @@ public:
                    const DeleteTargetCost &target,
                    DeleteBlockReason *reason = nullptr,
                    bool *fits_alone = nullptr);
-    uint64_t RemainingRequests(DeleteSource source) const;
+    uint64_t RemainingRequests(DeleteSource source, std::optional<bool> adaptive = std::nullopt) const;
     std::shared_ptr<DeleteReservation>
     TryReserve(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason = nullptr);
     // Select by the empty-window size, then wait for that entire prefix. A transient
@@ -129,8 +133,13 @@ private:
         bool success{false};
         SizeGauges used_gauges, effective_gauges;
     };
-    bool FitsSourceLocked(
-        DeleteSource source, DeleteSize size, uint64_t retry_bytes, bool empty, DeleteBlockReason *reason) const;
+    const DeleteSourceLimit &SourceLimit(DeleteSource source, std::optional<bool> adaptive) const;
+    bool FitsSourceLocked(DeleteSource source,
+                          std::optional<bool> adaptive,
+                          DeleteSize size,
+                          uint64_t retry_bytes,
+                          bool empty,
+                          DeleteBlockReason *reason) const;
     bool FitsBucketLocked(
         const std::string &key, DeleteSize size, bool empty, Clock::time_point now, DeleteBlockReason *reason);
     bool FitsNextLocked(DeleteSource source,

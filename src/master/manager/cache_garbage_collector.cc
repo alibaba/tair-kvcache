@@ -351,7 +351,8 @@ void CacheGarbageCollector::ResetWorkerState() noexcept {
 
 ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
                                                          InstanceScanEntry &entry,
-                                                         MaintenanceScanBatch &out) {
+                                                         MaintenanceScanBatch &out,
+                                                         bool single_action) {
     out.Clear();
     auto &buffer = entry.buffered_scan;
     if (buffer.keys.empty()) {
@@ -379,7 +380,6 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
     std::set<KeyType> event_report_keys;
     // RunOneTick already checked the inflight limit. With only one free slot,
     // don't consume a slice that could need both kinds of delete action.
-    const bool single_action = schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC) == 1;
     std::optional<bool> event_report_action;
     while (entry.buffered_key_index < buffer.keys.size() && out.keys.size() < config_.scan_batch_size &&
            location_count < config_.scan_batch_size) {
@@ -437,12 +437,6 @@ void CacheGarbageCollector::RunOneTick() noexcept {
             return;
         }
         PollInflightDeletes();
-        if (!schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC)) {
-            if (round_active_ && instance_index_ < instances_.size()) {
-                ++instances_[instance_index_].inflight_throttled_tick_count;
-            }
-            return;
-        }
         if (stop_requested_.load(std::memory_order_acquire)) {
             return;
         }
@@ -463,6 +457,13 @@ void CacheGarbageCollector::RunOneTick() noexcept {
         }
 
         InstanceScanEntry &entry = instances_[instance_index_];
+        const auto group = registry_manager_->GetInstanceGroupConfig(entry.instance_group);
+        const auto adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+        const auto remaining = schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive);
+        if (!remaining) {
+            ++entry.inflight_throttled_tick_count;
+            return;
+        }
         if (stop_requested_.load(std::memory_order_acquire)) {
             return;
         }
@@ -479,7 +480,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
 
         MaintenanceScanBatch batch;
         const std::string scan_cursor = entry.cursor;
-        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch);
+        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch, remaining == 1);
         if (ec != EC_OK) {
             RecordOperationError("scan");
             ++entry.scan_failure_count;
@@ -509,7 +510,8 @@ void CacheGarbageCollector::RunOneTick() noexcept {
         if (stop_requested_.load(std::memory_order_acquire)) {
             return;
         }
-        ScanDeleteActions actions = BuildDeleteActions(entry.instance_id, batch, TimestampUtil::GetCurrentTimeUs());
+        ScanDeleteActions actions =
+            BuildDeleteActions(entry.instance_id, batch, TimestampUtil::GetCurrentTimeUs(), adaptive);
         const std::string instance_id = entry.instance_id;
         const bool scan_completed = entry.cursor == SCAN_BASE_CURSOR && entry.buffered_scan.keys.empty();
 
@@ -630,7 +632,8 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                     {instance_id, actions.event_report_request.block_keys[i], target.location_id});
             }
         }
-        if (!event_report_targets.empty() && !schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC)) {
+        if (!event_report_targets.empty() &&
+            !schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive)) {
             for (const auto &targets : actions.event_report_request.targets) {
                 for (const auto &target : targets) {
                     RecordCandidateDropped(
@@ -911,8 +914,11 @@ void CacheGarbageCollector::AdvanceInstance(bool completed_current) noexcept {
 
 CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActions(const std::string &instance_id,
                                                                                    const MaintenanceScanBatch &batch,
-                                                                                   const int64_t now_us) {
+                                                                                   const int64_t now_us,
+                                                                                   std::optional<bool> adaptive) {
     ScanDeleteActions actions;
+    actions.executor_request.demand.adaptive = adaptive;
+    actions.event_report_request.demand.adaptive = adaptive;
     actions.executor_request.instance_id = instance_id;
     actions.executor_request.authoritative_read = true;
     actions.event_report_request.instance_id = instance_id;

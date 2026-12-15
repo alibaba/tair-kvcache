@@ -398,7 +398,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 const auto &specs = iter->second->location_specs();
                 // If the name changed after admission, a protocol-enabled task still cannot
                 // send an identified Location down an unreserved ordinary path.
-                if ((legacy || (task.reservation && Deletes().limits.protocol)) &&
+                if ((legacy || (task.reservation && task.reservation->adaptive)) &&
                     std::any_of(specs.begin(), specs.end(), [](const auto &spec) {
                         return RequiresReclaimProtocol(spec.uri());
                     })) {
@@ -1141,6 +1141,7 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
     ReclaimDeleteLocations targets;
     std::vector<DeleteTargetCost> costs;
     DeleteDemand page_cost;
+    page_cost.adaptive = true;
     for (size_t i = 0; i < maps.size(); ++i) {
         for (const auto &[id, loc] : maps[i]) {
             if (loc) {

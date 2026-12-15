@@ -106,6 +106,13 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
             self._parse(True, "--instance_reclaim_budget_policy", "fixed_per_instance")
             .instance_reclaim_budget_policy)
 
+    def test_adaptive_reclaim_override(self):
+        self.assertIsNone(self._parse(True).adaptive_reclaim_enabled)
+        self.assertFalse(hasattr(self._parse(False), "adaptive_reclaim_enabled"))
+        for value, expected in (("true", True), ("false", False), ("inherit", None)):
+            args = self._parse(False, "--adaptive_reclaim_enabled", value)
+            self.assertIs(expected, args.adaptive_reclaim_enabled)
+
     def test_update_omitted_keeps_no_attribute(self):
         self.assertFalse(hasattr(self._parse(False), "instance_reclaim_budget_policy"))
 
@@ -129,6 +136,22 @@ class UpdateInstanceGroupTest(unittest.TestCase):
             request = mock_http_post.call_args_list[1].args[2]
             return request["instance_group"]["cache_config"]["reclaim_strategy"][
                 "instance_reclaim_budget_policy"]
+
+    def test_adaptive_reclaim_off_survives_unrelated_updates(self):
+        group = _make_instance_group().to_json_data()
+        group["adaptive_reclaim_enabled"] = False
+        for args, expected in ((["--user_data", "update"], False), (["--adaptive_reclaim_enabled", "true"], True),
+                               (["--adaptive_reclaim_enabled", "inherit"], None)):
+            with patch("sys.argv", ["prog", "--name", "g1", *args]), \
+                 patch.object(update_instance_group, "http_post") as post:
+                post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
+                                    {"header": {"status": {"code": "OK"}}}]
+                update_instance_group.main()
+                updated = post.call_args_list[1].args[2]["instance_group"]
+                if expected is None:
+                    self.assertNotIn("adaptive_reclaim_enabled", updated)
+                else:
+                    self.assertIs(expected, updated["adaptive_reclaim_enabled"])
 
     def test_omitted_preserves_fixed_per_instance_from_server(self):
         self.assertEqual(

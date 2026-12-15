@@ -748,6 +748,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.sources[0].requests = cache_reclaimer_async_delete_config.pending_delete_handler_limit;
         limits.sources[0].size.bytes = cache_reclaimer_async_delete_config.pending_bytes_limit;
         limits.sources[1].requests = cache_gc_config.max_inflight_delete_requests;
+        limits.compatibility_sources = limits.sources;
         limits.reclaimer_per_group_type = {cache_reclaimer_async_delete_config.pending_location_limit_per_group_type,
                                            cache_reclaimer_async_delete_config.pending_bytes_limit_per_group_type};
         limits.protocol = cache_reclaimer_async_delete_config.free_busy_enabled;
@@ -2390,14 +2391,23 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     const std::string &trace_id = request_context->trace_id();
     RETURN_IF_EC_NOT_OK(CheckFixedBlockInstance(request_context, instance_id));
 
+    // A Trim keeps its original submission window across all pages, even during a group update.
+    const auto &admission = schedule_plan_executor_->Deletes();
+    bool adaptive = false;
+    if (!detached_indexer) {
+        const auto group =
+            registry_manager_->GetInstanceGroupConfig(registry_manager_->GetInstanceGroupName(instance_id));
+        adaptive =
+            group ? group->adaptive_reclaim_enabled().value_or(admission.limits.protocol) : admission.limits.protocol;
+    }
     constexpr std::size_t limit = 256;
-    const auto generation = schedule_plan_executor_->Deletes().Generation();
+    const auto generation = admission.Generation();
     std::deque<std::future<PlanExecuteResult>> inflight;
     bool has_error = false;
     bool stop_submit = false;
     std::string cursor = SCAN_BASE_CURSOR;
     do {
-        if (!detached_indexer && !schedule_plan_executor_->Deletes().Accepting(generation)) {
+        if (!detached_indexer && !admission.Accepting(generation)) {
             has_error = true;
             break;
         }
@@ -2415,9 +2425,10 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
         }
 
         if (!request.block_keys.empty()) {
-            if (detached_indexer) {
-                // RemoveInstance owns the detached indexer and its original per-call window.
-                inflight.push_back(schedule_plan_executor_->Submit(request, meta_indexer));
+            if (!adaptive) {
+                // RemoveInstance owns the detached indexer. Ordinary Trim resolves the live indexer per page.
+                inflight.push_back(detached_indexer ? schedule_plan_executor_->Submit(request, meta_indexer)
+                                                    : schedule_plan_executor_->Submit(request));
                 if (inflight.size() >= 2 * schedule_plan_executor_->GetWorkerCount()) {
                     stop_submit = CollectTrimResult(std::move(inflight.front()), trace_id, instance_id, has_error);
                     inflight.pop_front();
@@ -2457,7 +2468,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     if (!synced) {
         PREFIX_LOG(WARN, "trim cache metadata sync failed");
     }
-    if (has_error || !synced || (!detached_indexer && !schedule_plan_executor_->Deletes().Accepting(generation))) {
+    if (has_error || !synced || (!detached_indexer && !admission.Accepting(generation))) {
         return EC_ERROR;
     }
 

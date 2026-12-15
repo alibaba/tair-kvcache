@@ -78,32 +78,32 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
             }
         }
     }
+    const bool adaptive = selected.adaptive.value_or(limits.protocol);
+    if ((!uses_cluster_quota || !adaptive) && source == DeleteSource::Reclaimer) {
+        cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
+    }
     if (!uses_cluster_quota) {
-        if (source == DeleteSource::Reclaimer) {
-            cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
-        }
         return cost;
     }
-    auto known = selected.storages.find(cost.storage);
+    const auto known = selected.storages.find(cost.storage);
     if (known != selected.storages.end()) {
         cost.bucket = known->second.bucket;
         cost.provider_source = known->second.provider_source;
         cost.legacy_backend = known->second.legacy_backend;
     } else {
-        cost.bucket = "storage/" + cost.storage;
-        if (const auto backend = storage_ ? storage_->GetDataStorageBackend(cost.storage) : nullptr) {
-            // Missing or mismatched registrations still fail as unsent on the protocol path.
-            cost.legacy_backend = UsesReclaimClusterQuota(backend->GetType()) && !SupportsAdaptiveDelete(*backend);
-            if (limits.protocol && !cost.legacy_backend) {
+        // Detect legacy backends even in compatibility mode to protect identified allocations.
+        const auto backend = storage_ ? storage_->GetDataStorageBackend(cost.storage) : nullptr;
+        cost.legacy_backend =
+            backend && UsesReclaimClusterQuota(backend->GetType()) && !SupportsAdaptiveDelete(*backend);
+        if (adaptive) {
+            const auto endpoint = backend ? GetReclaimClusterEndpoint(backend->GetStorageConfig()) : std::string{};
+            cost.bucket = endpoint.empty() ? "storage/" + cost.storage : "endpoint/" + endpoint;
+            if (!cost.legacy_backend) {
                 cost.provider_source = backend;
-            }
-            const auto endpoint = GetReclaimClusterEndpoint(backend->GetStorageConfig());
-            if (!endpoint.empty()) {
-                cost.bucket = "endpoint/" + endpoint;
             }
         }
     }
-    if (limits.protocol && !cost.legacy_backend) {
+    if (adaptive && !cost.legacy_backend) {
         cost.retry_bytes = FreeBusyTask::RecordBytes(loc, instance_length);
     }
     return cost;
@@ -116,7 +116,7 @@ DeleteSize DeleteAdmission::Hard(const std::string &key) const {
 DeleteSize
 DeleteAdmission::Baseline(const std::string &key, ReclaimProviderCount providers, Clock::time_point now) const {
     const auto hard = Hard(key);
-    if (!limits.protocol || key.compare(0, 6, "group/") == 0) {
+    if (key.compare(0, 6, "group/") == 0) {
         return hard;
     }
     const bool fresh = providers.observed_at != Clock::time_point{} && now - providers.observed_at <= kTopologyMaxAge;
@@ -129,9 +129,13 @@ DeleteAdmission::Baseline(const std::string &key, ReclaimProviderCount providers
     return {scaled(kWindowPerProvider.locations, hard.locations), scaled(kWindowPerProvider.bytes, hard.bytes)};
 }
 
-uint64_t DeleteAdmission::RemainingRequests(DeleteSource source) const {
+const DeleteSourceLimit &DeleteAdmission::SourceLimit(DeleteSource source, std::optional<bool> adaptive) const {
+    return (adaptive.value_or(limits.protocol) ? limits.sources : limits.compatibility_sources)[Index(source)];
+}
+
+uint64_t DeleteAdmission::RemainingRequests(DeleteSource source, std::optional<bool> adaptive) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto &limit = limits.sources[Index(source)];
+    const auto &limit = SourceLimit(source, adaptive);
     const auto &used = used_[Index(source)];
     if (paused_ || (limit.size.locations && used.size.locations >= limit.size.locations) ||
         (limit.size.bytes && used.size.bytes >= limit.size.bytes)) {
@@ -141,12 +145,16 @@ uint64_t DeleteAdmission::RemainingRequests(DeleteSource source) const {
                           : std::numeric_limits<uint64_t>::max();
 }
 
-bool DeleteAdmission::FitsSourceLocked(
-    DeleteSource source, DeleteSize size, uint64_t retry_bytes, bool empty, DeleteBlockReason *reason) const {
+bool DeleteAdmission::FitsSourceLocked(DeleteSource source,
+                                       std::optional<bool> adaptive,
+                                       DeleteSize size,
+                                       uint64_t retry_bytes,
+                                       bool empty,
+                                       DeleteBlockReason *reason) const {
     if (reason) {
         *reason = DeleteBlockReason::Limit;
     }
-    const auto &limit = limits.sources[Index(source)];
+    const auto &limit = SourceLimit(source, adaptive);
     const auto used = empty ? DeleteSourceLimit{} : used_[Index(source)];
     if (!Fits(used.requests, 1, limit.requests) || !Fits(used.size, size, limit.size)) {
         return false;
@@ -193,7 +201,7 @@ DeleteAdmission::Bucket &DeleteAdmission::GetBucketLocked(const std::string &key
 }
 
 void DeleteAdmission::ObserveProvidersLocked(const DeleteTargetCost &target, Clock::time_point now) {
-    if (!limits.protocol || target.legacy_backend) {
+    if (target.legacy_backend || target.bucket.empty() || target.bucket.compare(0, 6, "group/") == 0) {
         return;
     }
     auto &bucket = GetBucketLocked(target.bucket, now);
@@ -271,7 +279,8 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
                                      DeleteBlockReason *reason) {
     auto total = selected.size;
     AddSize(total, next.size);
-    if (!FitsSourceLocked(source, total, Sum(selected.retry_bytes, next.retry_bytes), empty, reason)) {
+    if (!FitsSourceLocked(
+            source, selected.adaptive, total, Sum(selected.retry_bytes, next.retry_bytes), empty, reason)) {
         return false;
     }
     if (next.bucket.empty()) {
@@ -297,7 +306,7 @@ bool DeleteAdmission::TryAppend(DeleteSource source,
     if (paused_ || !FitsNextLocked(source, selected, cost, false, Clock::now(), reason)) {
         if (fits_alone) {
             // A single Location may exceed the temporary byte ceiling once the bucket drains.
-            *fits_alone = FitsSourceLocked(source, cost.size, cost.retry_bytes, true, nullptr) &&
+            *fits_alone = FitsSourceLocked(source, selected.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
                           (cost.bucket.empty() || Fits({}, cost.size, Hard(cost.bucket)));
         }
         return false;
@@ -311,6 +320,7 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
                                      DeleteDemand demand,
                                      std::shared_ptr<FreeBusyTask> task)
     : source(src)
+    , adaptive(demand.adaptive.value_or(owner->limits.protocol))
     , generation(owner->Generation())
     , protocol(std::move(task))
     , owner_(std::move(owner))
@@ -331,7 +341,7 @@ bool DeleteReservation::UsesLegacyBackend(const CacheLocation &location) const {
 
 std::shared_ptr<DeleteReservation>
 DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason) {
-    if (!FitsSourceLocked(source, demand.size, demand.retry_bytes, false, reason)) {
+    if (!FitsSourceLocked(source, demand.adaptive, demand.size, demand.retry_bytes, false, reason)) {
         return {};
     }
     const auto now = Clock::now();
@@ -390,6 +400,7 @@ DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<Delet
     while (!paused_ && Generation() == generation) {
         const auto now = Clock::now();
         DeleteDemand prefix;
+        prefix.adaptive = true; // Only adaptive Trim uses this path.
         end = begin;
         for (; end < targets.size(); ++end) {
             if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr)) {

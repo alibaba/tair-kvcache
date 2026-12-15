@@ -404,6 +404,7 @@ class InstanceGroup(JsonData):
                  extra_info: str = "",
                  event_report_storage_candidates=None,
                  revisit_interval_buckets: str = "",
+                 adaptive_reclaim_enabled: bool = None,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -416,6 +417,7 @@ class InstanceGroup(JsonData):
         self._extra_info = extra_info
         self._event_report_storage_candidates = event_report_storage_candidates or []
         self._revisit_interval_buckets = revisit_interval_buckets
+        self._adaptive_reclaim_enabled = adaptive_reclaim_enabled
         self.check()
 
     def check(self):
@@ -427,6 +429,8 @@ class InstanceGroup(JsonData):
                 json.loads(self._extra_info)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"extra_info must be valid JSON, got: '{self._extra_info}'") from exc
+        if self._adaptive_reclaim_enabled is not None and not isinstance(self._adaptive_reclaim_enabled, bool):
+            raise RuntimeError("adaptive_reclaim_enabled must be a boolean")
         if self._revisit_interval_buckets:
             try:
                 parse_bucket_boundaries(self._revisit_interval_buckets)
@@ -448,6 +452,8 @@ class InstanceGroup(JsonData):
             "extra_info": self._extra_info,
             "revisit_interval_buckets": self._revisit_interval_buckets,
         }
+        if self._adaptive_reclaim_enabled is not None:
+            data["adaptive_reclaim_enabled"] = self._adaptive_reclaim_enabled
         if self._event_report_storage_candidates:
             data["event_report_storage_candidates"] = self._event_report_storage_candidates
         return data
@@ -475,7 +481,7 @@ class InstanceGroup(JsonData):
         revisit_interval_buckets = json_data.get("revisit_interval_buckets", "")
         return cls(name, storage_candidates, instance_group_quota, quota_group_name, max_instance_count,
                    cache_config, user_data, version, extra_info, event_report_storage_candidates,
-                   revisit_interval_buckets)
+                   revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled"))
 
 # create or update
 
@@ -653,5 +659,13 @@ def parse_instance_group_args(is_create: bool):
         )
     )
 
+    parser.add_argument(
+        "--adaptive_reclaim_enabled",
+        choices=["true", "false", "inherit"],
+        default="inherit" if is_create else argparse.SUPPRESS,
+        help="Enable adaptive reclaim for this group, restore legacy limits, or inherit the server default."
+    )
     args = parser.parse_args()
+    if hasattr(args, "adaptive_reclaim_enabled"):
+        args.adaptive_reclaim_enabled = {"true": True, "false": False, "inherit": None}[args.adaptive_reclaim_enabled]
     return args

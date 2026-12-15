@@ -108,6 +108,7 @@ DeleteLimits ServerConfig::GetDeleteLimits() const {
     limits.sources[0].requests = cache_reclaimer_pending_delete_handler_limit_;
     limits.sources[0].size.bytes = cache_reclaimer_pending_bytes_limit_;
     limits.sources[1].requests = cache_gc_max_inflight_delete_requests_;
+    limits.compatibility_sources = limits.sources;
     const std::array<std::string, 3> sources{"reclaimer", "gc", "trim"};
     for (size_t i = 0; i < sources.size(); ++i) {
         auto &limit = limits.sources[i];
@@ -552,8 +553,8 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
     if (explicit_group_delete_limit_) {
         const auto limit = GetDeleteLimits().cluster;
         fprintf(stderr,
-                "Reclaimer per-group/type limits still apply to non-PACE storage. "
-                "PACE now uses kvcm.delete_admission.cluster_locations=%llu and "
+                "Reclaimer per-group/type limits apply to non-PACE storage and groups with adaptive reclaim disabled. "
+                "Adaptive PACE groups use kvcm.delete_admission.cluster_locations=%llu and "
                 "kvcm.delete_admission.cluster_bytes=%llu per endpoint.\n",
                 static_cast<unsigned long long>(limit.locations),
                 static_cast<unsigned long long>(limit.bytes));
