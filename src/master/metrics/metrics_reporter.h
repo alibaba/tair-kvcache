@@ -27,6 +27,8 @@ public:
     virtual void ReportInterval() = 0;
     virtual std::shared_ptr<MetricsRegistry> GetMetricsRegistry() = 0;
     const MetricsTags &GetCommonTags() const { return common_tags_; }
+    void SetMetricsPrefix(std::string prefix) { metrics_prefix_ = std::move(prefix); }
+    const std::string &GetMetricsPrefix() const { return metrics_prefix_; }
 
     // Answers "does this node currently hold the leader lease". The server
     // installs it once at startup; reporters that publish the node-level
@@ -49,6 +51,12 @@ protected:
     // Process-level tags resolved at startup. Each backend decides how to
     // export them; they never participate in MetricsRegistry series identity.
     MetricsTags common_tags_;
+
+    // Optional process-level metric prefix configured via kvcm.metrics.prefix.
+    // Set before Init() by MetricsReporterFactory so reporters (including
+    // extension backends) can apply it during initialization when their own
+    // backend-specific prefix is not explicitly configured.
+    std::string metrics_prefix_;
 };
 
 } // namespace kv_cache_manager

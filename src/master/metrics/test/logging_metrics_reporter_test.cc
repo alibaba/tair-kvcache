@@ -168,3 +168,40 @@ TEST_F(LoggingMetricsReporterTest, ForwardsRequestOutcomeToLocalCounters) {
     EXPECT_EQ(1u, collector.get_service_error_counter_metrics());
     EXPECT_EQ(2u, collector.get_service_query_counter_metrics());
 }
+
+TEST_F(LoggingMetricsReporterTest, MetricsPrefixIsAppliedToPerQueryAndIntervalLogs) {
+    metrics_registry_->GetCounter("service.request_completed") += 5;
+    metrics_registry_->GetGauge("other.metric") = 2;
+
+    Stub stub;
+    stub.set(&LoggerBroker::MetricsLog, CaptureMetricsLog);
+
+    // Without prefix, raw metric names are logged.
+    captured_metrics_logs.clear();
+    reporter_->ReportPerQuery(nullptr);
+    ASSERT_EQ(1u, captured_metrics_logs.size());
+    EXPECT_NE(std::string::npos, captured_metrics_logs.front().find("[service.request_completed]:[]:5|"));
+    EXPECT_NE(std::string::npos, captured_metrics_logs.front().find("[other.metric]:[]:2|"));
+
+    // With unified prefix configured, both per-query and interval logs prepend "<prefix>.".
+    reporter_->SetMetricsPrefix("kvs_master");
+
+    captured_metrics_logs.clear();
+    reporter_->ReportPerQuery(nullptr);
+    ASSERT_EQ(1u, captured_metrics_logs.size());
+    EXPECT_NE(std::string::npos, captured_metrics_logs.front().find("[kvs_master.service.request_completed]:[]:5|"));
+    EXPECT_NE(std::string::npos, captured_metrics_logs.front().find("[kvs_master.other.metric]:[]:2|"));
+
+    captured_metrics_logs.clear();
+    reporter_->ReportInterval();
+    ASSERT_EQ(2u, captured_metrics_logs.size());
+    EXPECT_EQ(0u, captured_metrics_logs.front().find("[Report_Request_Executor_Metrics_By_Print]|"));
+    EXPECT_NE(std::string::npos, captured_metrics_logs.front().find("[kvs_master.service.request_completed]:5|"));
+    EXPECT_EQ(0u, captured_metrics_logs.back().find("[Report_Interval_By_Print]|"));
+    EXPECT_NE(std::string::npos, captured_metrics_logs.back().find("[kvs_master.service.request_completed]:[]:5|"));
+    EXPECT_NE(std::string::npos, captured_metrics_logs.back().find("[kvs_master.other.metric]:[]:2|"));
+
+    // Registry metric names remain unprefixed.
+    EXPECT_NE(nullptr, metrics_registry_->GetMetricsData("service.request_completed"));
+    EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("kvs_master.service.request_completed"));
+}

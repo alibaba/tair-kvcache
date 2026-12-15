@@ -27,7 +27,11 @@ void LoggingMetricsReporter::ReportPerQuery(MetricsCollector *collector, std::op
     ss << "[Report_Query_Metrics_By_Print]|";
     for (const auto &[name, tags, val] : all_metrics) {
         // name
-        ss << "[" << name << "]:";
+        ss << "[";
+        if (!metrics_prefix_.empty()) {
+            ss << metrics_prefix_ << ".";
+        }
+        ss << name << "]:";
 
         // tags
         ss << "[";
@@ -73,7 +77,11 @@ void LoggingMetricsReporter::ReportInterval() {
         if (name.rfind("service.report_event_body_", 0) == 0 ||
             (name.rfind("service.request_", 0) == 0 && name.rfind("service.request_queue_wait_seconds_", 0) != 0)) {
             has_executor_metrics = true;
-            executor << "[" << name << "]:";
+            executor << "[";
+            if (!metrics_prefix_.empty()) {
+                executor << metrics_prefix_ << ".";
+            }
+            executor << name << "]:";
             if (std::holds_alternative<CounterValue>(val->value)) {
                 executor << std::get<CounterValue>(val->value).load();
             } else if (std::holds_alternative<GaugeValue>(val->value)) {
@@ -82,7 +90,11 @@ void LoggingMetricsReporter::ReportInterval() {
             executor << "|";
         }
         // name
-        ss << "[" << name << "]:";
+        ss << "[";
+        if (!metrics_prefix_.empty()) {
+            ss << metrics_prefix_ << ".";
+        }
+        ss << name << "]:";
 
         // tags
         ss << "[";

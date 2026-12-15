@@ -284,5 +284,14 @@ TEST(ServerMetricsPartialStartupTest, StopWithoutReporterOrExecutorIsSafe) {
     EXPECT_EQ(1u, reporter->Reports().size());
 }
 
+TEST(ServerMetricsPartialStartupTest, CreateMetricsReporterPropagatesUnifiedPrefix) {
+    Server server;
+    ASSERT_TRUE(server.config_.Parse("", {{"kvcm.metrics.prefix", "kvs_master"}}));
+    server.metrics_registry_ = std::make_shared<MetricsRegistry>();
+    server.CreateMetricsReporter();
+    ASSERT_NE(nullptr, server.metrics_reporter_);
+    EXPECT_EQ("kvs_master", server.metrics_reporter_->GetMetricsPrefix());
+}
+
 } // namespace
 } // namespace kv_cache_manager
