@@ -364,6 +364,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     std::vector<std::vector<std::uint64_t>> batch_location_sizes;
 
     std::map<std::string, std::vector<DataStorageUri>> delete_uris_by_unique_name;
+    std::string cached_storage_name;
+    std::vector<DataStorageUri> *cached_storage_vec = nullptr;
     for (size_t i = 0; i < task.block_keys.size(); i++) {
         auto &block_key = task.block_keys[i];
         auto &location_map = location_maps[i];
@@ -417,8 +419,16 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 for (const auto &loc_spec : iter->second->location_specs()) {
                     DataStorageUri uri(loc_spec.uri());
                     if (uri.Valid()) {
-                        std::string storage_unique_name = uri.GetHostName();
-                        delete_uris_by_unique_name[storage_unique_name].emplace_back(uri);
+                        const std::string &storage_unique_name = uri.GetHostName();
+                        if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
+                            cached_storage_name = storage_unique_name;
+                            cached_storage_vec = &delete_uris_by_unique_name[cached_storage_name];
+                            if (cached_storage_vec->empty()) {
+                                cached_storage_vec->reserve(task.block_keys.size() *
+                                                            iter->second->location_specs().size());
+                            }
+                        }
+                        cached_storage_vec->emplace_back(std::move(uri));
                     }
                 }
             }
@@ -807,11 +817,11 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
         return false;
     }
     for (const auto &loc_spec : location.location_specs()) {
-        const DataStorageUri uri(loc_spec.uri());
-        if (!uri.Valid()) {
+        std::string_view hostname;
+        if (!StandardUri::ExtractHostName(loc_spec.uri(), hostname)) {
             continue;
         }
-        const std::string &storage_unique_name = uri.GetHostName();
+        std::string storage_unique_name(hostname);
         const auto memo = read_only_by_storage.find(storage_unique_name);
         if (memo != read_only_by_storage.end()) {
             if (memo->second) {
@@ -821,7 +831,7 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
         }
         const auto backend = data_storage_manager_->GetDataStorageBackend(storage_unique_name);
         const bool read_only = backend != nullptr && backend->InReadOnlyMode();
-        read_only_by_storage.emplace(storage_unique_name, read_only);
+        read_only_by_storage.emplace(std::move(storage_unique_name), read_only);
         if (read_only) {
             return true;
         }
