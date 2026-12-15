@@ -255,24 +255,8 @@ def _uri_identity_without_snapshot_version(uri):
 
 
 def _query_block_specs(client, instance_id, block_key, trace_id):
-    """Return the flattened location specs visible for one block."""
-    resp = client.get_cache_location({
-        "trace_id": trace_id,
-        "instance_id": instance_id,
-        "query_type": "QT_BATCH_GET",
-        "block_keys": [block_key],
-        "block_mask": {"offset": 0},
-    })
-    code = resp.get("header", {}).get("status", {}).get("code")
-    assert code in ("OK", 1, "1", None), (
-        f"getCacheLocation failed: code={code}, body={json.dumps(resp, ensure_ascii=False)}"
-    )
-    return [
-        spec
-        for location in resp.get("locations", [])
-        for spec in location.get("location_specs", [])
-        if spec.get("uri")
-    ]
+    """Return visible L2 specs for one reported block."""
+    return _query_block_specs_by_backend(client, instance_id, block_key, "ST_EVENT_REPORT_L2", trace_id)
 
 
 def _query_block_specs_by_backend(
@@ -711,17 +695,7 @@ class EventReportFunctionalTest(unittest.TestCase):
             )
         )
 
-        resp = self.client.get_cache_location({
-            "trace_id": "t04_query",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
-
-        locations = resp.get("locations", [])
-        self.assertGreater(len(locations), 0, "Expected at least one location after BLOCK_ADD")
-        specs = locations[0].get("location_specs", [])
+        specs = _query_block_specs(self.client, self.instance_id, block_key, "t04_query")
         self.assertGreater(len(specs), 0)
         _assert_reporter_scope(
             self,
@@ -766,19 +740,7 @@ class EventReportFunctionalTest(unittest.TestCase):
         self.assertEqual(len(body.get("committed_snapshot_version", "")), 8)
         self.assertFalse(body.get("snapshot_required"))
 
-        resp = self.client.get_cache_location({
-            "trace_id": "t05_query",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
-        code = resp.get("header", {}).get("status", {}).get("code")
-        self.assertEqual(code, "OK", f"getCacheLocation failed: {json.dumps(resp, ensure_ascii=False)}")
-
-        locations = resp.get("locations", [])
-        self.assertEqual(len(locations), 1, "QT_BATCH_GET with one key should return one row")
-        specs = locations[0].get("location_specs", [])
+        specs = _query_block_specs(self.client, self.instance_id, block_key, "t05_query")
         by_name = {s["name"]: s for s in specs if s.get("name")}
         self.assertIn("mem_spec", by_name, f"Expected mem_spec, specs={list(by_name)}")
         self.assertIn("disk_spec", by_name, f"Expected disk_spec, specs={list(by_name)}")
@@ -820,19 +782,7 @@ class EventReportFunctionalTest(unittest.TestCase):
         self.assertEqual(len(body.get("committed_snapshot_version", "")), 8)
         self.assertFalse(body.get("snapshot_required"))
 
-        resp = self.client.get_cache_location({
-            "trace_id": "t05b_query",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
-        code = resp.get("header", {}).get("status", {}).get("code")
-        self.assertEqual(code, "OK", f"getCacheLocation failed: {json.dumps(resp, ensure_ascii=False)}")
-
-        locations = resp.get("locations", [])
-        self.assertEqual(len(locations), 1)
-        specs = locations[0].get("location_specs", [])
+        specs = _query_block_specs(self.client, self.instance_id, block_key, "t05b_query")
         by_name = {s["name"]: s for s in specs}
         self.assertIn("spec_4096", by_name, f"Expected spec_4096 in specs={list(by_name)}")
         self.assertIn("spec_8192", by_name, f"Expected spec_8192 in specs={list(by_name)}")
