@@ -1,7 +1,5 @@
 # Group LRU 按需资格检查（Lazy Eligibility Check）
 
-已实现，基线 `67595f2b`，更新于 2026-12-15。仅涉及 [Group LRU](cache_reclaimer_group_lru.md) 的候选选择。单测、持续流量回归与隔离环境 A/B 结果见第 8 节。
-
 ## 1. 核心改动
 
 **把采样去重后的 key 按 Group 全局 LRU 排序，从最冷端分批检查 Location，选够就停。**
@@ -51,7 +49,7 @@ T        = GroupLruBatchSize(plan, U)
 | 3 | 1 | 1 | 1 | 1 |
 | 0 | 0 | 0 | 0 | 0 |
 
-**低合格率的取舍**　全池合格数不超过 `T` 时，合格 key 可能全部入选，包括较热的 key。合格数小于 `T` 时需要扫完全池，等于 `T` 时仍可能提前选满。保留上述预算规则，按第 8.2 节验证热点保留情况。实际删除仍受提交复核和额度约束。
+**低合格率的取舍**　全池合格数不超过 `T` 时，合格 key 可能全部入选，包括较热的 key。合格数小于 `T` 时需要扫完全池，等于 `T` 时仍可能提前选满。实际删除仍受提交复核和额度约束。
 
 例如两个 Instance 的 `S_cfg=6,000`、`B_cfg=1,000`、`R=4`，实际唯一采样共 9,000 个，则 `S=6,000`，`T=1,500`，理论上限为 2,000。排序后这 1,500 个名额可以全部落到同一个 Instance。
 
@@ -73,7 +71,7 @@ T        = GroupLruBatchSize(plan, U)
 
 例如冷序为 `A/1 → B/1 → A/2 → C/1`，目标为 2。即使第一次读 A 得知两个 key 都合格，也要先判断 B/1。若 B/1 合格，最终选中 A/1、B/1，C 无需读取。
 
-**已知取舍**　多 Instance 高度交错时，小批次可能增多。例如 8 个 Instance 各提供 4,000 个 key，严格交替且全部合格，目标 8,000 个。按上述规则推算，初筛读 8,192 个 key，调用 `32 × 8 = 256` 次。原路径读 32,000 个 key，调用 `8 × 16 = 128` 次。第 8.2 节给出 100 和 512 个 Instance 的实测结果。跨段合并留待单独评估。
+**已知取舍**　多 Instance 高度交错时，小批次可能增多。例如 8 个 Instance 各提供 4,000 个 key，严格交替且全部合格，目标 8,000 个。按上述规则推算，初筛读 8,192 个 key，调用 `32 × 8 = 256` 次。原路径读 32,000 个 key，调用 `8 × 16 = 128` 次。跨段合并留待单独评估。
 
 ## 5. 超时、轮转与初筛失败
 
@@ -152,76 +150,3 @@ T        = GroupLruBatchSize(plan, U)
 - `group_lru_failed_instance_count` 沿用原口径。采样报错或已发起的初筛读取失败时，该 Instance 计一次失败。初筛返回时已超时、暂停或停止，即使 I/O 成功也计一次失败。仅因到期未收齐采样结果或未获初筛机会的项不计失败。
 - 收集结束时已到期且本轮计划内仍有未完成的 Instance，`group_lru_deadline_count` 加一。初筛读取跨过截止时间时，失败数和超时数可以同时增加。
 - `group_lru_collect_duration_us` 为收集总耗时减去本轮排序耗时，超时或全部失败时同样扣除。只有实际排序时才更新 `group_lru_sort_duration_us`。跳过排序时保留上次的值，本轮扣除量为零。提交、accepted 数和年龄指标沿用原口径。维护 touch 和在途重复过滤按实际发生次数计数。
-
-## 8. 验证结果
-
-隔离环境中，基线 `67595f2b` 通过 183 个 `CacheReclaimerTest` 用例，按需初筛实现通过 194 个，2026-12-15 评审修订后通过 197 个。三个版本均通过 5 个 `group_lru_traffic_test` 用例。修订后又单独运行了 3 轮 Group LRU 单测，每轮 51 个全部通过。
-
-本次[持续流量回归](../../integration_test/reclaimer/group_lru_traffic_test.py)的 9 组场景均无热点丢失（`hot_missing=0`）。切换部署且最小采样比为 1 时，最终快照 LRU 倒置比例为 12.73%，其余场景为 0。第 8.2 节另列固定低合格率样本下的热点风险。
-
-### 8.1 正确性与读取量
-
-在 [CacheReclaimerTest](../../src/master/manager/test/cache_reclaimer_test.cc) 的维护读取桩中按次记录 Instance 和完整 key 列表，分别断言初筛与提交复核的读取量。用固定资格快照生成全池参考结果，比较有序的 `(instance_id, block_key)` 列表。
-
-| 场景 | 关键断言 |
-|---|---|
-| 单 Instance，4,000 个唯一样本，目标 1,000 | 全合格时初筛 4 批共 1,024 个，复核 1 批 1,000 个。若最冷 100 个不合格，其余合格，则初筛 5 批共 1,280 个，选第 101 至 1,100 个 |
-| 合格率很低或为零 | 仅最后 400 个合格时初筛 16 批共 4,000 个，选中 400 个。全不合格时同样读完，零复核、零提交、零 credit |
-| 采样不足、分片重复和小尾部 | 计划 4,000，返回 3,600，去重 3,200，目标 800。重复取最新时间，非法时间归零。覆盖零样本、仅一个可删 key、非默认采样比和总量裁剪 |
-| 多 Instance 交错与时间相同 | 覆盖同名 key、跨 256 边界、乱序完成和同段提前停止。结果与按新预算全池过滤后取前 T 项一致 |
-| 初筛局部失败 | A 的第 2 批结果长度不符，移除其第 1 批的结果和合格计数。同段继续检查 B，按新目标选出 B 的前 200 个 key |
-| 初筛耗尽时限 | 第 1 段查完 B 的 50 个 key，A、C 各查 103 个。第 2 段读 A 超时，丢弃 A、C 的结果，仅计 50 个合格候选，按重算目标提交 b/1 至 b/25 |
-| 临时跳过一轮 | A 占满最冷的前 `T` 个位置且持续超时。第 2 轮仍采样 A、B，只读 B 并按 B 的样本计预算，第 3 轮重新尝试 A。仅 A 有样本时照常处理，普通报错不触发标记 |
-| 并发状态与准入 | 复核时遇到 WRITING、迁移目标、在途或已消失的副本不误删。覆盖多副本、冷热层、各级额度、水位恢复和第 6 节的复核失败行为 |
-| 运行状态与指标 | 采样超时、空样本、线程池饱和未派发时保留上次排序耗时。初筛读取期间暂停或停止时零新增提交，该 Instance 计一次失败 |
-
-现有单测按下表核对。表中省略公共前缀 `TestGroupLru`。
-
-| 用例 | 验证重点 |
-|---|---|
-| `FiltersProtectedLocationsBeforeTopBAndCreditsOnlyDeletedKeys` | 新目标为 4，提交 a/4 至 a/7。a/4 保留 EventReport 副本，预计删除 3 个完整 key |
-| `ZeroTimeCandidatesStillRequireDeletableLocations` | 提交 b/2 至 b/5，预计删除 4 个完整 key。缺失项和已在途的 b/1 仍受保护 |
-| `DoesNotRefillOutsideTopBAfterLocationChanges` | 在 A 初筛抽取快照后、复核前移除 a/1 和 a/2，避免依赖固定的第 2 次读取。仍断言零提交、无补位 |
-| `BulkReadFailureIsNotMissingLruTime` | A 采样失败、B 初筛报错时，C 仍提交两个 key，失败计数为 2 |
-| `SamplingDeadlineStopsReadsAndRetainsRealInflightCount`、`SlowInstanceDoesNotBlockHealthySamplingFragments` | 等待慢采样期间，健康分片可继续采样。到期后保留真实在途计数，不发起初筛，不标记 Location 超时 |
-| `LocationTimeoutYieldsForOneRound` | A 持续超时，B 在下一轮实际提交，随后 A 恢复参与 |
-| `PriorityWaiterSamplingTimeoutYieldsNextRound` | A 采样超时后让出。B 在下一轮位于必查范围内时先读，仍先提交较冷的 A |
-| `WaiterEntersRequiredPrefixAfterRejections`、`StopsWithinInterleavedWindow` | 同一段内，过滤掉不合格 key 后重新判断等待项的优先权。等待项始终在必查范围外且已选满时免读 |
-| `RemovedWaiterPreservesNextLocationPriority` | 移除原队首，设置访问时间使 b/1 排在 a/1 后且位于必查范围。先读完 B 的 10 个样本，A 读取报错后按缩减的目标交付 b/1、b/2 |
-| `OversizedGroupRotatesCoveredSubset` | 3 个 Instance 每轮覆盖 2 个、选 1 个，连续 6 轮各采样 4 次，验证正常免读也让出机会 |
-
-### 8.2 性能对照
-
-以下是 2026-12-14 隔离环境中的 A/B，基线为 `67595f2b`。每种负载各跑一次，使用同容器 Redis 和模拟 PACE，只在实验副本记录逐轮数据。12 月 15 日的轮转与跳过排序修订仅重跑功能回归，未重跑压测。
-
-**单 Instance 积压场景**　使用 cached 元数据，采样比 4，`del_batch_size=1000`。从 160 万 key、90% 水位起，以 600 QPS 写入 14 秒，每请求 64 块。取积压期间的 10 个完整秒比较回收，前台延迟覆盖整个写入阶段，两版均无写入失败。
-
-| 指标 | 基线 | 按需初筛 |
-|---|---:|---:|
-| 每轮原始采样 / 唯一 key | 4,000 / 4,000 | 4,000 / 4,000 |
-| 每轮初筛读取及检查的 key / 批次 | 4,000 / 16 | 1,024 / 4 |
-| 每轮提交复核的 key / 批次 | 999.80 / 1 | 1,000 / 1 |
-| 收集 / 排序 / 整轮耗时（ms） | 16.272 / 0.162 / 19.562 | 12.664 / 0.176 / 15.923 |
-| 成功逻辑回收（Location/s） | 49,559 | 59,822（+20.7%） |
-| KVCM 平均用核 / 每百万 Location 核秒 | 4.93 / 99.56 | 5.43 / 90.75 |
-| 前台写入 P50 / P99（ms） | 21.669 / 62.656 | 21.852 / 62.315 |
-
-**持续写入**　从 100 万 key、50% 水位起写 60 秒。850 QPS 下两版均无写入失败，结束水位分别为 71.20% 和 50.57%。1,500 QPS 下两版均达到容量上限并出现拒绝，成功逻辑回收从 46,752 增至 56,391 Location/s，实际接受的写入量不同。
-
-**固定样本边界测试**　固定采样 key，用真实 Redis 读取属性和 Location，单轮最多提交一个请求。耗时只累计初筛的 `FilterLocIDImpl` 调用。
-
-| 场景 | 基线初筛 key / 批次 | 按需初筛 key / 批次 | 基线 / 按需初筛耗时（ms） |
-|---|---:|---:|---:|
-| 单 Instance，20% 合格 | 4,000 / 16 | 4,000 / 16 | 14.865 / 15.418 |
-| 100 个 Instance 严格交错 | 65,536 / 300 | 6,656 / 2,600 | 275.097 / 62.873 |
-| 512 个 Instance 严格交错 | 65,536 / 512 | 6,553 / 6,553 | 273.510 / 115.608 |
-
-- 低合格率场景中，最冷的 3,200 个 WRITING key 均受保护。剩余 800 个中，基线删除 200 个，按需初筛删除 800 个。最新 32 个热点的保留数从 32 降至 0。最终快照 LRU 倒置比例从 84.21% 升至 100%，计算包含强制保留的冷 key。
-- 两组交错场景下两版都选中 6,553 个 key。512 个 Instance 时调用数增至基线的 12.8 倍，远程 Redis 的网络往返开销仍需单独评估。
-
-功能回归沿用 [持续流量验证](../../integration_test/reclaimer/group_lru_validation.md)。
-
-```bash
-bazel test //src/master/manager/test:CacheReclaimerTest \
-  //integration_test/reclaimer:group_lru_traffic_test --test_output=errors
-```
