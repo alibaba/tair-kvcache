@@ -444,6 +444,50 @@ TEST_F(RegistryManagerLocalBackendTest, TestInstanceGroupManagement) {
     ASSERT_EQ(1, instance_groups_after_remove.size());
 }
 
+TEST_F(RegistryManagerLocalBackendTest, SimpleRocksInstancesCanRegisterUpdateAndRecover) {
+    const std::string uri = "local://" + GetPrivateTestRuntimeDataPath() + "_simple_rocks?cluster_name=simple_rocks";
+    const std::string rocks_uri =
+        "rocksdb://" + GetPrivateTestRuntimeDataPath() + "/metadata?persistent_type=rocksdb&cache_type=local";
+    ASSERT_TRUE(InitRegistryManager(uri));
+    CreateInstanceGroup("simple_rocks");
+    const auto [ec, original] = registry_manager_->GetInstanceGroup(request_context_.get(), "simple_rocks");
+    ASSERT_EQ(EC_OK, ec);
+    InstanceGroup group;
+    ASSERT_TRUE(group.FromJsonString(original->ToJsonString()));
+    group.set_version(1);
+    auto backend = group.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    backend->SetStorageType("cached");
+    backend->SetStorageUri(rocks_uri);
+    backend->SetMemoryPrimary(false);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, 0));
+    ASSERT_EQ(EC_OK,
+              registry_manager_->RegisterInstance(request_context_.get(),
+                                                  "simple_rocks",
+                                                  "simple_rocks_instance",
+                                                  1024,
+                                                  {LocationSpecInfo("spec", 4096)},
+                                                  {},
+                                                  {},
+                                                  0,
+                                                  true));
+    group.set_version(2);
+    group.set_user_data("updated with an existing simple instance");
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, 1));
+
+    registry_manager_.reset();
+    ASSERT_TRUE(InitRegistryManager(uri));
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "simple_rocks_instance");
+    ASSERT_NE(nullptr, instance);
+    EXPECT_TRUE(instance->disable_write_session());
+    const auto [recovered_ec, recovered] = registry_manager_->GetInstanceGroup(request_context_.get(), "simple_rocks");
+    ASSERT_EQ(EC_OK, recovered_ec);
+    EXPECT_EQ(group.ToJsonString(), recovered->ToJsonString());
+    const auto recovered_backend = recovered->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    EXPECT_EQ("cached", recovered_backend->GetStorageType());
+    EXPECT_EQ(rocks_uri, recovered_backend->GetStorageUri());
+}
+
 TEST_F(RegistryManagerLocalBackendTest, TestInstanceGroupUpdateValidatesExistingSimpleInstances) {
     const std::string uri =
         "local://" + GetPrivateTestRuntimeDataPath() + "_simple_group_update?cluster_name=simple_group_update";

@@ -7,6 +7,7 @@
 #include "src/master/meta/meta_dummy_backend.h"
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/meta_redis_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 
 namespace kv_cache_manager {
 
@@ -43,11 +44,14 @@ MetaStorageBackendFactory::CreatePersistentBackend(const std::string &instance_i
         backend = std::make_unique<MetaRedisBackend>(std::move(codec));
     } else if (storage_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
         backend = std::make_unique<MetaAsyncRedisBackend>(std::move(codec));
+    } else if (storage_type == META_ROCKS_BACKEND_TYPE_STR) {
+        backend = std::make_unique<MetaRocksBackend>(std::move(codec));
     } else if (storage_type == META_DUMMY_BACKEND_TYPE_STR) {
         backend = std::make_unique<MetaDummyBackend>();
     } else {
-        KVCM_LOG_ERROR("create persistent backend failed, unsupported type[%s], expect redis/async_redis or dummy",
-                       storage_type.c_str());
+        KVCM_LOG_ERROR(
+            "create persistent backend failed, unsupported type[%s], expect redis/async_redis/rocksdb or dummy",
+            storage_type.c_str());
         return nullptr;
     }
     if (backend->Init(instance_id, config) != EC_OK) {

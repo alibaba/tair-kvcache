@@ -535,7 +535,11 @@ TEST_F(EventReportBackendTest, HeartbeatWithinGraceWindowRecovers) {
     backend.SetCleanupCallback([&](const std::string &, const std::string &, uint64_t /*gen*/) { ++cleanup_calls; });
 
     ASSERT_EQ(EC_OK, backend.RegisterNode("test_inst", "10.0.0.5:8080", {"mem"}));
-    std::this_thread::sleep_for(140ms);
+    const auto unavailable_deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < unavailable_deadline &&
+           backend.IsNodeAvailable("test_inst", "10.0.0.5:8080")) {
+        std::this_thread::sleep_for(10ms);
+    }
     ASSERT_FALSE(backend.IsNodeAvailable("test_inst", "10.0.0.5:8080"));
 
     ASSERT_EQ(EC_OK, backend.OnHeartbeat("test_inst", "10.0.0.5:8080", {}));
@@ -1821,6 +1825,18 @@ TEST(EventReportBackendSnapshotTest, UnregisterCancelsSnapshotWaitingForActiveDe
         const ErrorCode ec = BeginSnapshotForRegisteredReporter(backend, reporter_key, candidate, retry_ms);
         return std::make_tuple(ec, candidate, retry_ms);
     });
+    // A wait timeout alone does not prove the async snapshot has started.
+    std::string observed_committed;
+    std::string observed_in_flight;
+    const auto in_flight_deadline = std::chrono::steady_clock::now() + 1s;
+    do {
+        backend.GetSnapshotVersionTokens(reporter_key, observed_committed, observed_in_flight);
+        if (!observed_in_flight.empty()) {
+            break;
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < in_flight_deadline);
+    EXPECT_FALSE(observed_in_flight.empty());
     EXPECT_EQ(std::future_status::timeout, snapshot.wait_for(20ms));
     ASSERT_EQ(EC_OK, backend.UnregisterNode(instance_id, host));
 

@@ -26,8 +26,8 @@ cc_library(
     ],
     deps = [
         ":meta_indexer",
-        "//src/master/config",
         ":query_executor",
+        "//src/master/config",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )
@@ -59,19 +59,20 @@ cc_library(
         "meta_storage_backend_factory.h",
     ],
     deps = [
-        "//src/master/common:standard_uri",
-        "//src/master/data_storage:snapshot_uri_utils",
-        "//src/master/meta/simple:simple_kv_cache_backend",
         ":cache_location",
         ":common",
+        ":meta_rocks_backend",
         ":meta_storage_backend_manager",
         ":query_executor",
         ":storage_usage_data",
         ":types",
         ":utils",
         "//src/master/common",
+        "//src/master/common:standard_uri",
         "//src/master/common:utils",
         "//src/master/config",
+        "//src/master/data_storage:snapshot_uri_utils",
+        "//src/master/meta/simple:simple_kv_cache_backend",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )
@@ -93,6 +94,7 @@ cc_library(
         ":meta_dummy_backend",
         ":meta_local_backend",
         ":meta_redis_backend",
+        ":meta_rocks_backend",
         ":meta_storage_backend",
         ":types",
         "//src/master/common",
@@ -277,5 +279,32 @@ cc_library(
         "//src/master/common:string_util",
         "//src/master/config",
         "@havenask//aios/autil:thread",
+    ],
+)
+
+cc_library(
+    name = "meta_rocks_codec",
+    srcs = ["meta_rocks_codec.cc"],
+    hdrs = ["meta_rocks_codec.h"],
+    deps = [
+        ":types",
+        "@rocksdb",
+    ],
+)
+
+cc_library(
+    name = "meta_rocks_backend",
+    srcs = ["meta_rocks_backend.cc"],
+    hdrs = ["meta_rocks_backend.h"],
+    deps = [
+        ":common",
+        ":meta_rocks_codec",
+        ":meta_storage_backend",
+        ":utils",
+        "//src/master/common",
+        "//src/master/common:standard_uri",
+        "//src/master/config",
+        "@boringssl//:crypto",
+        "@rocksdb",
     ],
 )
