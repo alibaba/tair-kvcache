@@ -43,6 +43,7 @@ public:
     bool Configure(const Config &config);
     size_t session_shard_count() const noexcept { return session_id_map_.session_shard_count(); }
     size_t location_shard_count() const noexcept { return session_id_map_.location_shard_count(); }
+
     struct WriteLocationInfo {
         std::string instance_id;
         std::vector<int64_t> keys;
@@ -89,6 +90,8 @@ public:
                                      const std::vector<std::string> &location_spec_names,
                                      WriteLocationInfo &location_info);
     bool HasLocationId(const std::string &location_id) const;
+    // Approximate count under concurrency (lock-free sum across session shards);
+    // intended for observability/metrics rather than synchronization decisions.
     size_t ExpireSize() const { return session_id_map_.Size(); }
 
 private:
@@ -120,11 +123,13 @@ private:
 
         explicit SessionIdMap(size_t session_shard_count = kDefaultSessionShardCount,
                               size_t location_shard_count = kDefaultLocationShardCount);
+        // Expects already-normalized power-of-2 shard counts in [1, kMaxShardCount].
         void Reset(size_t session_shard_count, size_t location_shard_count);
         size_t session_shard_count() const noexcept { return session_shard_count_; }
         size_t location_shard_count() const noexcept { return location_shard_count_; }
         size_t Size() const;
         bool Empty() const;
+        bool IsLocationIndexEmpty() const;
         int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
         void DropAll();
         void Put(ExpireUnitPtr unit);

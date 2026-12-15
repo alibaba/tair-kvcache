@@ -361,15 +361,6 @@ TEST_F(WriteLocationManagerTest, DefaultAndCustomShardConfiguration) {
     manager_.Stop();
     EXPECT_FALSE(manager_.Configure({64, 256}));
     EXPECT_EQ(1u, manager_.session_shard_count());
-
-    // Direct constructor with out-of-range values clamps safely.
-    WriteLocationManager clamped(WriteLocationManager::Config{0, WriteLocationManager::kMaxShardCount + 10});
-    EXPECT_EQ(1u, clamped.session_shard_count());
-    EXPECT_EQ(WriteLocationManager::kMaxShardCount, clamped.location_shard_count());
-    clamped.Put("s_clamped", {7}, {"loc_clamped"}, 1000, [](WriteLocationInfoPtr) {});
-    EXPECT_TRUE(clamped.HasLocationId("loc_clamped"));
-    ASSERT_TRUE(clamped.GetAndDelete("s_clamped", out));
-    EXPECT_FALSE(clamped.HasLocationId("loc_clamped"));
 }
 
 TEST_F(WriteLocationManagerTest, ConcurrentPutTakeAndHasLocationIdAcrossShards) {
@@ -387,8 +378,7 @@ TEST_F(WriteLocationManagerTest, ConcurrentPutTakeAndHasLocationIdAcrossShards) 
         threads.reserve(kThreads);
         for (int t = 0; t < kThreads; ++t) {
             threads.emplace_back([&, t]() {
-                while (!start.load(std::memory_order_acquire)) {
-                }
+                while (!start.load(std::memory_order_acquire)) {}
                 for (int i = 0; i < kItersPerThread; ++i) {
                     std::string sid = "s_" + std::to_string(t) + "_" + std::to_string(i);
                     std::vector<int64_t> keys;
@@ -400,19 +390,17 @@ TEST_F(WriteLocationManagerTest, ConcurrentPutTakeAndHasLocationIdAcrossShards) 
                         locs.push_back("loc_" + std::to_string(t) + "_" + std::to_string(i) + "_" + std::to_string(k));
                     }
                     std::string probe_loc = locs.front();
-                    manager.Put(sid,
-                                "inst-0",
-                                std::move(keys),
-                                std::move(locs),
-                                {"spec0"},
-                                1000,
-                                [](WriteLocationInfoPtr) {});
+                    manager.Put(
+                        sid, "inst-0", std::move(keys), std::move(locs), {"spec0"}, 1000, [](WriteLocationInfoPtr) {});
                     ASSERT_TRUE(manager.HasLocationId(probe_loc));
                     WriteLocationManager::WriteLocationInfo out;
-                    ASSERT_EQ(
-                        WriteLocationManager::TakeResult::SUCCESS,
-                        manager.GetAndDeleteForFinish(
-                            sid, "inst-0", BlockMaskOffset{kLocationsPerSession}, kLocationsPerSession, {"spec0"}, out));
+                    ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
+                              manager.GetAndDeleteForFinish(sid,
+                                                            "inst-0",
+                                                            BlockMaskOffset{kLocationsPerSession},
+                                                            kLocationsPerSession,
+                                                            {"spec0"},
+                                                            out));
                     ASSERT_EQ(kLocationsPerSession, out.location_ids.size());
                     ASSERT_FALSE(manager.HasLocationId(probe_loc));
                 }
@@ -465,7 +453,8 @@ TEST_F(WriteLocationManagerTest, ConcurrentSharedLocationIdRefcountAndHasLocatio
                     keys.push_back(k);
                     locs.push_back("shared_loc_" + std::to_string(k));
                 }
-                manager.Put(sid, "inst-0", std::move(keys), std::move(locs), {"spec0"}, 1000, [](WriteLocationInfoPtr) {});
+                manager.Put(
+                    sid, "inst-0", std::move(keys), std::move(locs), {"spec0"}, 1000, [](WriteLocationInfoPtr) {});
                 ASSERT_TRUE(manager.HasLocationId("shared_loc_0"));
                 WriteLocationManager::WriteLocationInfo out;
                 ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
@@ -531,6 +520,76 @@ TEST_F(WriteLocationManagerTest, DropByExpirePointTracksEarliestAcrossShards) {
     EXPECT_EQ(3u, expired_sessions.size());
     EXPECT_FALSE(manager.HasLocationId("loc_mid"));
     EXPECT_FALSE(manager.HasLocationId("loc_late"));
+}
+
+TEST_F(WriteLocationManagerTest, ConcurrentExpireAndPutWithSharedLocationId) {
+    WriteLocationManager manager({16, 32});
+    constexpr int kWriterThreads = 4;
+    constexpr int kItersPerThread = 200;
+    constexpr int kSharedLocCount = 8;
+
+    // Anchor session holds one refcount on shared_loc_0; racing DropByExpirePoint /
+    // DropAll and Put reusing the same location_ids must never drop or underflow refs.
+    auto make_unit = [](const std::string &sid, int64_t expire_point, std::vector<std::string> locs) {
+        auto unit = std::make_shared<WriteLocationManager::ExpireUnit>();
+        unit->write_session_id = sid;
+        unit->expire_point = expire_point;
+        unit->write_location_info.keys.assign(locs.size(), 1);
+        unit->write_location_info.location_ids = std::move(locs);
+        unit->callback = [](WriteLocationInfoPtr) {};
+        return unit;
+    };
+    manager.session_id_map_.Put(make_unit("anchor", 1000000000LL, {"shared_loc_0"}));
+    ASSERT_TRUE(manager.HasLocationId("shared_loc_0"));
+
+    std::atomic_bool stop{false};
+    std::atomic_bool anchor_missing{false};
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            if (!manager.HasLocationId("shared_loc_0")) {
+                anchor_missing.store(true, std::memory_order_release);
+            }
+        }
+    });
+    std::thread expirer([&]() {
+        int64_t point = 1;
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)manager.session_id_map_.DropByExpirePoint(point);
+            point += 2;
+        }
+    });
+
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kWriterThreads; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < kItersPerThread; ++i) {
+                std::vector<std::string> locs;
+                locs.reserve(kSharedLocCount);
+                for (int k = 0; k < kSharedLocCount; ++k) {
+                    locs.push_back("shared_loc_" + std::to_string(k));
+                }
+                const std::string sid = "exp_s_" + std::to_string(t) + "_" + std::to_string(i);
+                manager.session_id_map_.Put(make_unit(sid, i + 1, std::move(locs)));
+                ASSERT_TRUE(manager.HasLocationId("shared_loc_0"));
+            }
+        });
+    }
+    for (auto &w : writers) {
+        w.join();
+    }
+    stop.store(true, std::memory_order_release);
+    expirer.join();
+    reader.join();
+
+    EXPECT_FALSE(anchor_missing.load());
+    EXPECT_TRUE(manager.HasLocationId("shared_loc_0"));
+
+    // Drain everything (including anchor) via DropAll and verify zero leaked refs.
+    manager.DoCleanup();
+    EXPECT_EQ(0u, manager.ExpireSize());
+    for (int k = 0; k < kSharedLocCount; ++k) {
+        EXPECT_FALSE(manager.HasLocationId("shared_loc_" + std::to_string(k)));
+    }
 }
 
 } // namespace kv_cache_manager

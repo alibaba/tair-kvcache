@@ -12,20 +12,17 @@ constexpr int kDefaultExpireLoopSleepTimeUs = 5 * 1000 * 1000; // us
 } // namespace
 
 WriteLocationManager::SessionIdMap::SessionIdMap(size_t session_shard_count, size_t location_shard_count) {
-    Reset(session_shard_count, location_shard_count);
+    Reset(NormalizeShardCount(session_shard_count), NormalizeShardCount(location_shard_count));
 }
 
 void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_t location_shard_count) {
-    auto normalize_and_warn = [](size_t count, const char *name) {
-        const size_t normalized = NormalizeShardCount(count);
-        if (count < 1 || count > kMaxShardCount) {
-            KVCM_LOG_WARN("Invalid WriteLocationManager %s=%zu, normalizing to %zu", name, count, normalized);
-        }
-        return normalized;
-    };
-    session_shard_count_ = normalize_and_warn(session_shard_count, "session_shard_count");
+    assert(session_shard_count >= 1 && session_shard_count <= kMaxShardCount &&
+           (session_shard_count & (session_shard_count - 1)) == 0);
+    assert(location_shard_count >= 1 && location_shard_count <= kMaxShardCount &&
+           (location_shard_count & (location_shard_count - 1)) == 0);
+    session_shard_count_ = session_shard_count;
     session_shard_mask_ = session_shard_count_ - 1;
-    location_shard_count_ = normalize_and_warn(location_shard_count, "location_shard_count");
+    location_shard_count_ = location_shard_count;
     location_shard_mask_ = location_shard_count_ - 1;
     session_shards_ = std::make_unique<SessionShard[]>(session_shard_count_);
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
@@ -60,6 +57,16 @@ size_t WriteLocationManager::SessionIdMap::Size() const {
 bool WriteLocationManager::SessionIdMap::Empty() const {
     for (size_t i = 0; i < session_shard_count_; ++i) {
         if (session_shards_[i].size.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool WriteLocationManager::SessionIdMap::IsLocationIndexEmpty() const {
+    for (size_t i = 0; i < location_shard_count_; ++i) {
+        std::lock_guard<std::mutex> lock(location_shards_[i].mux);
+        if (!location_shards_[i].location_id_index.empty()) {
             return false;
         }
     }
@@ -208,7 +215,9 @@ bool WriteLocationManager::SessionIdMap::GetAndDelete(const std::string &write_s
 WriteLocationManager::WriteLocationManager() : WriteLocationManager(Config{}) {}
 
 WriteLocationManager::WriteLocationManager(const Config &config)
-    : session_id_map_(config.session_shard_count, config.location_shard_count) {
+    : session_id_map_(SessionIdMap::NormalizeShardCount(config.session_shard_count),
+                      SessionIdMap::NormalizeShardCount(config.location_shard_count)) {
+    assert(config.IsValid());
     next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
     KVCM_LOG_DEBUG("WriteLocationManager constructed with session_shards=%zu, location_shards=%zu",
                    session_id_map_.session_shard_count(),
@@ -228,15 +237,15 @@ bool WriteLocationManager::Configure(const Config &config) {
         KVCM_LOG_ERROR("Cannot configure WriteLocationManager after Start()");
         return false;
     }
-    if (!session_id_map_.Empty()) {
-        KVCM_LOG_ERROR("Cannot configure WriteLocationManager while sessions are active");
+    if (!session_id_map_.Empty() || !session_id_map_.IsLocationIndexEmpty()) {
+        KVCM_LOG_ERROR("Cannot configure WriteLocationManager while sessions or location index entries are active");
         return false;
     }
     const size_t effective_session = SessionIdMap::NormalizeShardCount(config.session_shard_count);
     const size_t effective_location = SessionIdMap::NormalizeShardCount(config.location_shard_count);
     if (effective_session != session_id_map_.session_shard_count() ||
         effective_location != session_id_map_.location_shard_count()) {
-        session_id_map_.Reset(config.session_shard_count, config.location_shard_count);
+        session_id_map_.Reset(effective_session, effective_location);
     }
     KVCM_LOG_INFO("WriteLocationManager configured with session_shard_count=%zu (configured=%zu), "
                   "location_shard_count=%zu (configured=%zu)",

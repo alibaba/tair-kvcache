@@ -692,7 +692,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         return false;
     }
     if (!write_location_manager_->Configure(write_location_manager_config)) {
-        KVCM_LOG_ERROR("invalid write location manager config: session_shard_count=%zu location_shard_count=%zu",
+        KVCM_LOG_ERROR("failed to configure write location manager: session_shard_count=%zu location_shard_count=%zu",
                        write_location_manager_config.session_shard_count,
                        write_location_manager_config.location_shard_count);
         return false;

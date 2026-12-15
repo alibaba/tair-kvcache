@@ -86,5 +86,6 @@ TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig)
     auto registry = std::make_shared<RegistryManager>("", metrics);
     ASSERT_TRUE(registry->Init());
     CacheManager invalid_cm(metrics, registry);
-    EXPECT_FALSE(invalid_cm.Init(8, 100, 1000, 1000, 100, 16, {}, 3, 4, 256, 128, {}, {}, WriteLocationManager::Config{0, 128}));
+    EXPECT_FALSE(
+        invalid_cm.Init(8, 100, 1000, 1000, 100, 16, {}, 3, 4, 256, 128, {}, {}, WriteLocationManager::Config{0, 128}));
 }

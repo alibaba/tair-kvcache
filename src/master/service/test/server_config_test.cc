@@ -385,8 +385,8 @@ TEST_F(ServerConfigTest, WriteLocationManagerShardConfig) {
     EXPECT_EQ(1u, config.GetWriteLocationManagerSessionShardCount());
     EXPECT_EQ(4096u, config.GetWriteLocationManagerLocationShardCount());
 
-    for (const char *key : {"kvcm.write_location_manager.session_shard_count",
-                            "kvcm.write_location_manager.location_shard_count"}) {
+    for (const char *key :
+         {"kvcm.write_location_manager.session_shard_count", "kvcm.write_location_manager.location_shard_count"}) {
         for (const char *invalid : {"0", "-1", "+64", "12x", "", "4097", "4294967296"}) {
             SCOPED_TRACE(std::string(key) + "=" + invalid);
             EXPECT_FALSE(config.Parse("", {{key, invalid}}));
