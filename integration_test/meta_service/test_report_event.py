@@ -654,7 +654,12 @@ class EventReportFunctionalTest(unittest.TestCase):
                 _make_single_spec(spec_name, uri),
                 f"t03_add_{profile_name}",
             )
-            self._assert_profile_specs(block_key, profile_name, {spec_name: uri}, f"t03_query_{profile_name}")
+            self._assert_profile_specs_by_backend(
+                block_key, profile_name, {spec_name: uri}, f"t03_query_{profile_name}"
+            )
+            locations = self._get_cache_locations([block_key], f"t03_ordinary_{profile_name}")
+            self.assertEqual(len(locations), 1)
+            self.assertFalse(any(spec.get("uri") for spec in locations[0].get("location_specs", [])))
         self._for_each_profile(run)
 
     # 4. Two mediums on same host: each becomes its own location_id
@@ -678,7 +683,7 @@ class EventReportFunctionalTest(unittest.TestCase):
             self.assertEqual(body.get("item_results", []), [])
             self.assertEqual(len(body.get("committed_snapshot_version", "")), 8)
             self.assertTrue(body.get("snapshot_required"))
-            self._assert_profile_specs(
+            self._assert_profile_specs_by_backend(
                 block_key,
                 profile_name,
                 {"mem_spec": uri_mem, "disk_spec": uri_disk},
@@ -709,7 +714,7 @@ class EventReportFunctionalTest(unittest.TestCase):
             self.assertEqual(body.get("item_results", []), [])
             self.assertEqual(len(body.get("committed_snapshot_version", "")), 8)
             self.assertTrue(body.get("snapshot_required"))
-            self._assert_profile_specs(
+            self._assert_profile_specs_by_backend(
                 block_key,
                 profile_name,
                 {"spec_4096": uri_spec0, "spec_8192": uri_spec1},
@@ -748,8 +753,12 @@ class EventReportFunctionalTest(unittest.TestCase):
             self.assertEqual(body.get("item_results", []), [])
             self.assertEqual(len(body.get("committed_snapshot_version", "")), 8)
             self.assertFalse(body.get("snapshot_required"))
-            self._assert_profile_specs(block_key, profile_name, {"keep_spec": keep_uri}, f"t06_query_{profile_name}")
-            self._assert_profile_spec_absent(block_key, profile_name, "drop_spec", f"t06_absent_{profile_name}")
+            self._assert_profile_specs_by_backend(
+                block_key, profile_name, {"keep_spec": keep_uri}, f"t06_query_{profile_name}"
+            )
+            self._assert_profile_spec_absent_by_backend(
+                block_key, profile_name, "drop_spec", f"t06_absent_{profile_name}"
+            )
         self._for_each_profile(run)
 
     # 7. BLOCK_DELETE on missing key/medium is a no-op (idempotent)
@@ -1102,36 +1111,18 @@ class EventReportFunctionalTest(unittest.TestCase):
             trace_id="t20a_setup",
         )
         # Confirm the replica is queryable.
-        resp = self.client.get_cache_location({
-            "trace_id": "t20a_q1",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
-        self.assertGreater(len(resp.get("locations", [])), 0)
+        self.assertTrue(self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q1"))
 
         # Step 2: skip heartbeat past heartbeat_timeout_ms (within cleanup_grace_ms).
         time.sleep((HEARTBEAT_TIMEOUT_MS + 500) / 1000.0)
-        resp_after_timeout = self.client.get_cache_location({
-            "trace_id": "t20a_q2",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
+        self.assertFalse(self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q2"))
 
         # Step 3: heartbeat resumes within grace -> node recovers.
         self._report_event("l2", host, [_ev_heartbeat({})], "t20a_hb")
-        resp_recovered = self.client.get_cache_location({
-            "trace_id": "t20a_q3",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
-        self.assertGreater(len(resp_recovered.get("locations", [])), 0,
-                           "Replica must be queryable again after heartbeat resumed within grace")
+        self.assertTrue(
+            self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q3"),
+            "Replica must be queryable again after heartbeat resumed within grace",
+        )
 
     # 20b. L2 heartbeat timeout exceeds cleanup_grace_ms -> CleanupHostLocations triggered.
     def test_20b_l2_heartbeat_exceeds_grace_triggers_cleanup(self):
@@ -1155,15 +1146,8 @@ class EventReportFunctionalTest(unittest.TestCase):
         wait_ms = HEARTBEAT_TIMEOUT_MS + CLEANUP_GRACE_MS + 1500
         time.sleep(wait_ms / 1000.0)
 
-        resp = self.client.get_cache_location({
-            "trace_id": "t20b_q",
-            "instance_id": self.instance_id,
-            "query_type": "QT_BATCH_GET",
-            "block_keys": [block_key],
-            "block_mask": {"offset": 0},
-        })
         # Every spec.uri returned must NOT belong to the cleaned-up host.
-        for loc in resp.get("locations", []):
+        for loc in self._get_cache_locations_by_backend([block_key], ["l2"], "t20b_q"):
             for spec in loc.get("location_specs", []):
                 self.assertNotIn(host, spec.get("uri", ""),
                                  f"Cleanup should have removed host [{host}] from results")
