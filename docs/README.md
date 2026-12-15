@@ -23,6 +23,7 @@
 - [Recover 期间允许 EventReport GC 清理](design/event_report_gc_during_recover.md) - 复用删除标记保护整 key 回收与在线重建，逐 key 处理恢复期清理边界
 - [Meta 内存主存储与 Redis 异步备份](design/meta_memory_primary_async_backup.md) - Recover 保持持久化优先，Running 切换内存优先异步备份并复用原锁外 Sync
 - [元数据内存紧凑化设计与实现](design/meta_location_item_memory_compaction.md) - Location、spec name、item 与分段锁的实现及容量验收边界
+- [WriteLocationManager 锁分片设计与方案权衡](design/write_location_manager_sharding.md) - 双层分片并发不变量、端到端与微基准性能数据，以及同片扫描与 `location_id` 路由前缀方案对比
 - [KVMeta 通用对象存储](design/kv_meta_object_storage.md) - 面向 EPD embedding 的变长 exact-key 元数据、事务、主链路隔离与 RTP 接入
 
 ### 开发文档
