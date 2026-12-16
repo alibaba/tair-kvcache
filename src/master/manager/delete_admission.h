@@ -95,6 +95,22 @@ public:
                    const DeleteTargetCost &target,
                    DeleteBlockReason *reason = nullptr,
                    bool *fits_alone = nullptr);
+    class BatchAppender {
+    public:
+        explicit BatchAppender(DeleteAdmission &owner);
+        BatchAppender(const BatchAppender &) = delete;
+        BatchAppender &operator=(const BatchAppender &) = delete;
+        bool TryAppend(DeleteSource source,
+                       DeleteDemand &selected,
+                       const DeleteTargetCost &target,
+                       DeleteBlockReason *reason = nullptr,
+                       bool *fits_alone = nullptr);
+
+    private:
+        DeleteAdmission &owner_;
+        std::lock_guard<std::mutex> lock_;
+        std::chrono::steady_clock::time_point now_;
+    };
     uint64_t RemainingRequests(DeleteSource source, std::optional<bool> adaptive = std::nullopt) const;
     std::shared_ptr<DeleteReservation>
     TryReserve(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason = nullptr);

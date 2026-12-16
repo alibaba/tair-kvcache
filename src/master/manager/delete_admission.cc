@@ -349,22 +349,34 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
     return FitsBucketLocked(source, next.bucket, wanted, selected.per_provider, empty, now, reason);
 }
 
-bool DeleteAdmission::TryAppend(DeleteSource source,
-                                DeleteDemand &selected,
-                                const DeleteTargetCost &cost,
-                                DeleteBlockReason *reason,
-                                bool *fits_alone) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (paused_ || !FitsNextLocked(source, selected, cost, false, Clock::now(), reason)) {
+DeleteAdmission::BatchAppender::BatchAppender(DeleteAdmission &owner)
+    : owner_(owner), lock_(owner.mutex_), now_(Clock::now()) {}
+
+bool DeleteAdmission::BatchAppender::TryAppend(DeleteSource source,
+                                               DeleteDemand &selected,
+                                               const DeleteTargetCost &cost,
+                                               DeleteBlockReason *reason,
+                                               bool *fits_alone) {
+    if (owner_.paused_ || !owner_.FitsNextLocked(source, selected, cost, false, now_, reason)) {
         if (fits_alone) {
             // A single Location may exceed the temporary byte ceiling once the bucket drains.
-            *fits_alone = FitsSourceLocked(source, selected.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
-                          (cost.bucket.empty() || Fits({}, cost.size, Hard(cost.bucket)));
+            *fits_alone =
+                owner_.FitsSourceLocked(source, selected.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
+                (cost.bucket.empty() || Fits({}, cost.size, owner_.Hard(cost.bucket)));
         }
         return false;
     }
     selected.Add(cost);
     return true;
+}
+
+bool DeleteAdmission::TryAppend(DeleteSource source,
+                                DeleteDemand &selected,
+                                const DeleteTargetCost &cost,
+                                DeleteBlockReason *reason,
+                                bool *fits_alone) {
+    BatchAppender appender(*this);
+    return appender.TryAppend(source, selected, cost, reason, fits_alone);
 }
 
 DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,

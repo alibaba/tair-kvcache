@@ -1688,12 +1688,28 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     KeyVector keys_to_touch;
+    struct PendingAdmitCandidate {
+        std::size_t block_idx{0};
+        const CacheLocation *loc{nullptr};
+        DataStorageType base_type{DataStorageType::DATA_STORAGE_TYPE_UNKNOWN};
+        std::size_t type_idx{0};
+        DeleteTargetCost cost;
+    };
+    std::vector<PendingAdmitCandidate> admit_candidates;
+    std::vector<std::size_t> valid_location_counts;
+    DeleteDemand describe_cache;
+    if (!eligibility_only) {
+        admit_candidates.reserve(loc_maps.size());
+        valid_location_counts.assign(loc_maps.size(), 0);
+        out_loc_ids.resize(loc_maps.size());
+        describe_cache.adaptive = selected.adaptive;
+        describe_cache.per_provider = selected.per_provider;
+    }
     for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
         const auto &loc_map = loc_maps[block_idx];
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
-        bool deferred_by_quota = false;
 
         // 总水位超限分支：若 block 同时有冷层与非冷层(热/源)副本，则只淘汰已被冷层覆盖的热副本、保留冷副本。
         bool keep_cold_evict_hot = false;
@@ -1801,50 +1817,99 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 }
 
                 auto &admission = sched_plan_executor_->Deletes();
-                const auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
+                auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, describe_cache);
+                if (!cost.storage.empty() && describe_cache.storages.find(cost.storage) == describe_cache.storages.end()) {
+                    describe_cache.storages.emplace(cost.storage, cost);
+                }
+                admit_candidates.push_back({block_idx, &loc, base_type, type_idx, std::move(cost)});
+            }
+        }
+        if (eligibility_only) {
+            if (maintenance_read && loc_id_vec.empty()) {
+                keys_to_touch.push_back(block_key);
+            }
+            out_loc_ids.emplace_back(std::move(loc_id_vec));
+        } else {
+            valid_location_counts[block_idx] = valid_location_count;
+        }
+    }
+    if (!eligibility_only) {
+        auto &admission = sched_plan_executor_->Deletes();
+        const bool adaptive_enabled = selected.adaptive.value_or(admission.limits.protocol);
+        std::vector<std::uint8_t> deferred_by_quota_per_block(loc_maps.size(), 0);
+        std::vector<std::uint8_t> admitted(admit_candidates.size(), 0);
+        {
+            DeleteAdmission::BatchAppender appender(admission);
+            for (std::size_t i = 0; i < admit_candidates.size(); ++i) {
+                const auto &cand = admit_candidates[i];
                 DeleteBlockReason reason = DeleteBlockReason::Limit;
                 bool fits_alone = false;
-                const bool uses_cluster_quota = UsesReclaimClusterQuota(base_type);
-                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota &&
-                                                uses_cluster_quota &&
-                                                selected.adaptive.value_or(admission.limits.protocol);
-                if (!admission.TryAppend(
-                        DeleteSource::Reclaimer, selected, cost, &reason, check_empty_window ? &fits_alone : nullptr)) {
-                    deferred_by_quota = deferred_by_quota || fits_alone;
+                const bool uses_cluster_quota = UsesReclaimClusterQuota(cand.base_type);
+                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) &&
+                                                !deferred_by_quota_per_block[cand.block_idx] && uses_cluster_quota &&
+                                                adaptive_enabled;
+                if (!appender.TryAppend(DeleteSource::Reclaimer,
+                                        selected,
+                                        cand.cost,
+                                        &reason,
+                                        check_empty_window ? &fits_alone : nullptr)) {
+                    if (fits_alone) {
+                        deferred_by_quota_per_block[cand.block_idx] = 1;
+                    }
                     if (reason == DeleteBlockReason::Memory) {
                         ++METRICS_(cache_reclaimer, free_busy_budget_skip_location_count);
                     } else if (reason == DeleteBlockReason::Limit) {
-                        RecordPendingLimitReject(ins_gr, ToString(base_type));
+                        RecordPendingLimitReject(ins_gr, ToString(cand.base_type));
                     }
                     continue;
                 }
-                const auto location_bytes = cost.size.bytes;
-                if (output) {
-                    output->expected_location_values[block_idx].push_back(uses_cluster_quota ? loc.ToJsonString() : "");
-                }
-                loc_id_vec.emplace_back(loc.id());
-                out_location_counts_by_type[type_idx] = SaturatingAdd(out_location_counts_by_type[type_idx], 1);
-                out_bytes_by_type[type_idx] = SaturatingAdd(out_bytes_by_type[type_idx], location_bytes);
-                if (loc.create_time() > 0) {
-                    const int64_t age = now_us - loc.create_time();
-                    out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
-                    out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
-                    create_age_sum += age;
-                    ++create_age_count;
-                }
+                admitted[i] = 1;
             }
         }
-        if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
-            out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+        bool any_expected_value = false;
+        for (std::size_t i = 0; i < admit_candidates.size(); ++i) {
+            if (!admitted[i]) {
+                continue;
+            }
+            const auto &cand = admit_candidates[i];
+            const auto &loc = *cand.loc;
+            const bool uses_cluster_quota = UsesReclaimClusterQuota(cand.base_type);
+            if (output) {
+                const bool need_expected_value = uses_cluster_quota && !cand.cost.legacy_backend;
+                if (need_expected_value) {
+                    any_expected_value = true;
+                    output->expected_location_values[cand.block_idx].push_back(loc.ToJsonString());
+                } else {
+                    output->expected_location_values[cand.block_idx].emplace_back();
+                }
+            }
+            out_loc_ids[cand.block_idx].emplace_back(loc.id());
+            out_location_counts_by_type[cand.type_idx] = SaturatingAdd(out_location_counts_by_type[cand.type_idx], 1);
+            out_bytes_by_type[cand.type_idx] = SaturatingAdd(out_bytes_by_type[cand.type_idx], cand.cost.size.bytes);
+            if (loc.create_time() > 0) {
+                const int64_t age = now_us - loc.create_time();
+                out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
+                out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
+                create_age_sum += age;
+                ++create_age_count;
+            }
         }
-        // Backpressure alone must not promote a cold key in the local metadata LRU.
-        if (maintenance_read && loc_id_vec.empty() && !deferred_by_quota) {
-            keys_to_touch.push_back(block_key);
+        if (output && !any_expected_value) {
+            output->expected_location_values.clear();
         }
-        if (out_quota_deferred_keys && loc_id_vec.empty() && deferred_by_quota) {
-            ++*out_quota_deferred_keys;
+        for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
+            const auto &loc_id_vec = out_loc_ids[block_idx];
+            if (!loc_id_vec.empty() && loc_id_vec.size() == valid_location_counts[block_idx]) {
+                out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+            }
+            // Backpressure alone must not promote a cold key in the local metadata LRU.
+            if (maintenance_read && loc_id_vec.empty() && !deferred_by_quota_per_block[block_idx]) {
+                keys_to_touch.push_back(batch[block_idx]);
+            }
+            if (out_quota_deferred_keys && loc_id_vec.empty() && deferred_by_quota_per_block[block_idx]) {
+                ++*out_quota_deferred_keys;
+            }
         }
-        out_loc_ids.emplace_back(std::move(loc_id_vec));
     }
     if (!keys_to_touch.empty()) {
         if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer && indexer->SupportsWriteSession()) {

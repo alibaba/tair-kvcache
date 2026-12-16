@@ -47,7 +47,7 @@ bool MatchesDeleteExpectation(const DeleteReservation *reservation,
                               const std::string &expected) {
     if (expected.empty()) {
         return reservation && reservation->source == DeleteSource::Reclaimer &&
-               !UsesReclaimClusterQuota(location.type());
+               (!UsesReclaimClusterQuota(location.type()) || reservation->UsesLegacyBackend(location));
     }
     return location.ToJsonString() == expected;
 }
