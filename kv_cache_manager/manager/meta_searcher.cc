@@ -60,9 +60,8 @@ std::uint64_t GetLocationSpecsSize(const CacheLocation &location) {
     std::uint64_t total = 0;
     std::string scratch;
     for (size_t i = 0; i < location.SpecCount(); ++i) {
-        const std::string_view uri = location.SpecUriView(i, scratch);
         std::uint64_t size = 0;
-        if (TryGetLocationSpecSize(uri, size)) {
+        if (location.TryGetSpecSize(i, size) || TryGetLocationSpecSize(location.SpecUriView(i, scratch), size)) {
             total += size;
         }
     }
@@ -393,7 +392,6 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         unique_specs.end());
 
     std::optional<std::string_view> contributor_meta;
-    bool mixed = false;
     std::vector<LocationSpec> specs;
     specs.reserve(unique_specs.size());
     for (const LocationSpecRef &spec : unique_specs) {
@@ -402,18 +400,17 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
             if (!contributor_meta) {
                 contributor_meta = meta;
             } else if (*contributor_meta != meta) {
-                mixed = true;
+                // Different producers supplied different returned specs for this block.
+                contributor_meta = std::string_view("");
             }
         }
-        specs.push_back(spec.location->CopySpec(spec.index));
+        specs.push_back(spec.location->CopyLocationSpec(spec.index));
     }
     auto result = std::make_shared<CacheLocation>();
     result->set_id(winner->id() + "_merged");
     result->set_status(CacheLocationStatus::CLS_SERVING);
     result->set_type(winner->type());
-    if (contributor_meta && !mixed) {
-        result->set_cache_key_meta(*contributor_meta);
-    }
+    result->set_cache_key_meta(contributor_meta.value_or(""));
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));
     return result;
@@ -650,21 +647,19 @@ bool IsValidMatchLocation(const CacheLocationConstPtr &loc,
                           const CheckLocDataExistFunc &check_loc_data_exist,
                           const MetaSearcher::StorageLocationExistResult *storage_exist_result,
                           std::vector<std::string> &out_prune_loc_ids,
-                          const SelectedStorageTypeMask *selected_event_report_types) {
+                          const SelectedStorageTypeMask *selected_event_report_types = nullptr) {
     if (!loc || loc->status() != CacheLocationStatus::CLS_SERVING) {
         return false;
     }
     const bool is_event_report = IsEventReportStorageType(loc->type());
-    if (is_event_report) {
+    if (is_event_report && selected_event_report_types != nullptr) {
         const size_t type_index = ToIndex(loc->type());
-        // Only explicit backend selectors can match reported replicas.
-        if (!selected_event_report_types || type_index >= selected_event_report_types->size() ||
-            !(*selected_event_report_types)[type_index]) {
+        if (type_index >= selected_event_report_types->size() || !(*selected_event_report_types)[type_index]) {
             return false;
         }
     }
     if (storage_exist_result && !is_event_report) {
-        const MetaSearcher::StorageLocationExistState state = storage_exist_result->GetState(loc.get());
+        const auto state = storage_exist_result->GetState(loc.get());
         if (state == MetaSearcher::StorageLocationExistState::MISSING) {
             out_prune_loc_ids.push_back(loc->id());
             return false;
@@ -690,7 +685,7 @@ CacheLocationValueView FilterValidLocations(CacheLocationValueView locations,
     return FilterLocations(
         locations,
         [&](const CacheLocationConstPtr &loc) {
-            return IsValidMatchLocation(loc, check_loc_data_exist, storage_exist_result, out_prune_loc_ids, nullptr);
+            return IsValidMatchLocation(loc, check_loc_data_exist, storage_exist_result, out_prune_loc_ids);
         },
         scratch);
 }
@@ -699,9 +694,9 @@ CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
                                              CacheLocationValueView locations,
                                              const CheckLocDataExistFunc &check_loc_data_exist,
                                              std::vector<std::string> &out_prune_loc_ids,
+                                             const std::vector<std::string> &requested_specs,
                                              CacheLocationVector &scratch,
-                                             const MetaSearcher::StorageLocationExistResult *storage_exist_result,
-                                             const std::vector<std::string> &requested_specs) {
+                                             const MetaSearcher::StorageLocationExistResult *storage_exist_result) {
     const CacheLocationValueView valid =
         FilterValidLocations(locations, check_loc_data_exist, out_prune_loc_ids, scratch, storage_exist_result);
     if (valid.empty()) {
@@ -879,13 +874,20 @@ void VisitHostSpecsForOneKey(const CacheLocationValueView &locations,
         }
 
         for (size_t i = 0; i < loc.SpecCount(); ++i) {
+            std::string_view host;
+            if (medium_set.empty() && loc.TryGetSpecHostName(i, host)) {
+                if (!host.empty()) {
+                    visitor(host, loc.SpecName(i), false, host, true);
+                }
+                continue;
+            }
             const StandardUri uri(loc.SpecUriView(i, uri_scratch));
             if (!uri.Valid() || !IsMediumMatched(uri, medium_set)) {
                 continue;
             }
-            const std::string host = uri.GetHostPort();
-            if (!host.empty()) {
-                visitor(host, loc.SpecName(i), false, host, true);
+            const std::string host_port = uri.GetHostPort();
+            if (!host_port.empty()) {
+                visitor(host_port, loc.SpecName(i), false, host_port, true);
             }
         }
     }
@@ -1271,8 +1273,7 @@ std::vector<SpecBits> BuildBaseSpecs(const CompactLocationsPerKey &compact,
                                      const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                      const SpecCodec &codec,
                                      SelectLocationPolicy *policy) {
-    const bool use_batch =
-        callbacks && (callbacks->check_storage_locations_exist || callbacks->find_missing_storage_locations);
+    const bool use_batch = callbacks && callbacks->check_storage_locations_exist;
     MetaSearcher::StorageLocationExistResult storage_exist_result;
     if (use_batch) {
         std::vector<const CacheLocation *> candidates;
@@ -1282,11 +1283,7 @@ std::vector<SpecBits> BuildBaseSpecs(const CompactLocationsPerKey &compact,
             }
         }
         if (!candidates.empty()) {
-            if (callbacks->check_storage_locations_exist) {
-                storage_exist_result = callbacks->check_storage_locations_exist(candidates);
-            } else {
-                storage_exist_result.missing = callbacks->find_missing_storage_locations(candidates);
-            }
+            storage_exist_result = callbacks->check_storage_locations_exist(candidates);
         }
     }
 
@@ -1295,6 +1292,7 @@ std::vector<SpecBits> BuildBaseSpecs(const CompactLocationsPerKey &compact,
     std::vector<SpecBits> base_specs(projection.size());
     std::vector<std::string> unused_prune_ids;
     // Eligibility depends only on single-location type/authority in shipped policies.
+    std::optional<std::string_view> last_direct_host;
     std::string last_authority_prefix;
     std::string uri_scratch;
     bool last_eligible = false;
@@ -1310,18 +1308,27 @@ std::vector<SpecBits> BuildBaseSpecs(const CompactLocationsPerKey &compact,
             if (loc->id().empty()) {
                 continue;
             }
-            const std::string_view first_uri = loc->SpecUriView(0, uri_scratch);
+            std::string_view host;
+            const bool direct = loc->TryGetSpecHostName(0, host);
+            const std::string_view first_uri = direct ? std::string_view{} : loc->SpecUriView(0, uri_scratch);
+            const bool cached =
+                direct ? last_direct_host == host
+                       : !last_authority_prefix.empty() &&
+                             first_uri.compare(0, last_authority_prefix.size(), last_authority_prefix) == 0;
             bool eligible = last_eligible;
-            if (last_authority_prefix.empty() || first_uri.size() < last_authority_prefix.size() ||
-                first_uri.compare(0, last_authority_prefix.size(), last_authority_prefix) != 0) {
+            if (!cached) {
                 const CacheLocationValueView single(compact.values.begin() + static_cast<ptrdiff_t>(idx),
                                                     compact.values.begin() + static_cast<ptrdiff_t>(idx + 1));
                 const CacheLocationConstPtr winner = policy->SelectForMatch(single, nullptr, unused_prune_ids);
                 eligible = winner && !winner->id().empty();
-                std::string_view host;
-                if (StandardUri::ExtractHostName(first_uri, host)) {
+                if (direct) {
+                    last_direct_host = host;
+                    last_authority_prefix.clear();
+                    last_eligible = eligible;
+                } else if (StandardUri::ExtractHostName(first_uri, host)) {
                     const size_t delimiter = first_uri.find_first_of("/?", first_uri.find("://") + 3);
                     if (delimiter != std::string_view::npos) {
+                        last_direct_host.reset();
                         last_authority_prefix.assign(first_uri, 0, delimiter + 1);
                         last_eligible = eligible;
                     }
@@ -1541,7 +1548,7 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
         return EC_ERROR;
     }
     const auto selected = SelectTopHostIndicesByLocal(matches, top_k_host_count);
-    const MetaSearcher::ListHostCacheCandidateHostsFunc *list_candidate_hosts =
+    const auto list_candidate_hosts =
         callbacks && callbacks->list_candidate_hosts ? &callbacks->list_candidate_hosts : nullptr;
     const bool needs_tair_candidates = use_tair && list_candidate_hosts && matches.size() < top_k_host_count;
     const bool use_base_specs = use_tair && (!selected.empty() || needs_tair_candidates);
@@ -1625,81 +1632,81 @@ ErrorCode PrefixMatchByHostLocalOnly(MetaIndexer *meta_indexer,
     ConcurrentWallTimer projection_wall_timer;
 
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
-    const auto visitor =
-        [&keys,
-         &check_loc_data_exist,
-         callbacks,
-         &medium_set,
-         &candidate_hosts,
-         &prefix_stops,
-         &presence_word_count,
-         &projection_wall_timer](std::size_t begin, const CompactLocationsPerKey &locations, std::size_t valid_count) {
-            auto projection_scope = projection_wall_timer.Measure();
-            std::size_t first_local_index = 0;
-            if (begin == 0) {
-                BuildHostsForOneKey(locations[0], check_loc_data_exist, callbacks, medium_set, candidate_hosts);
-                if (candidate_hosts.empty()) {
-                    return size_t{0};
-                }
-                presence_word_count = WordCountForBits(candidate_hosts.size());
-                prefix_stops = std::make_unique<std::atomic<std::size_t>[]>(candidate_hosts.size());
-                for (std::size_t i = 0; i < candidate_hosts.size(); ++i) {
-                    prefix_stops[i].store(keys.size(), std::memory_order_relaxed);
-                }
-                first_local_index = 1;
+    const auto visitor = [&keys,
+                          &check_loc_data_exist,
+                          callbacks,
+                          &medium_set,
+                          &candidate_hosts,
+                          &prefix_stops,
+                          &presence_word_count,
+                          &projection_wall_timer](
+                             std::size_t begin, const CompactLocationsPerKey &locations, std::size_t valid_count) {
+        auto projection_scope = projection_wall_timer.Measure();
+        std::size_t first_local_index = 0;
+        if (begin == 0) {
+            BuildHostsForOneKey(locations[0], check_loc_data_exist, callbacks, medium_set, candidate_hosts);
+            if (candidate_hosts.empty()) {
+                return size_t{0};
             }
-
-            std::vector<std::uint64_t> presence_words(presence_word_count, 0);
-            for (std::size_t local_index = first_local_index; local_index < valid_count; ++local_index) {
-                const std::size_t key_index = begin + local_index;
-                bool any_host_needs_key = false;
-                for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
-                    if (key_index < prefix_stops[host_index].load(std::memory_order_relaxed)) {
-                        any_host_needs_key = true;
-                        break;
-                    }
-                }
-                if (!any_host_needs_key) {
-                    // Prefix stops are monotonic. Once every candidate has
-                    // stopped at or before this key, no later key in this
-                    // ordered callback range can change the result.
-                    break;
-                }
-
-                std::fill(presence_words.begin(), presence_words.end(), 0);
-                BuildCandidatePresenceForOneKey(locations[local_index],
-                                                check_loc_data_exist,
-                                                callbacks,
-                                                medium_set,
-                                                candidate_hosts,
-                                                presence_words.data());
-                for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
-                    std::size_t current = prefix_stops[host_index].load(std::memory_order_relaxed);
-                    if (key_index >= current) {
-                        continue;
-                    }
-                    const std::uint64_t bit = std::uint64_t{1} << (host_index % 64);
-                    if ((presence_words[host_index / 64] & bit) != 0) {
-                        continue;
-                    }
-                    while (key_index < current &&
-                           !prefix_stops[host_index].compare_exchange_weak(
-                               current, key_index, std::memory_order_relaxed, std::memory_order_relaxed)) {}
-                }
+            presence_word_count = WordCountForBits(candidate_hosts.size());
+            prefix_stops = std::make_unique<std::atomic<std::size_t>[]>(candidate_hosts.size());
+            for (std::size_t i = 0; i < candidate_hosts.size(); ++i) {
+                prefix_stops[i].store(keys.size(), std::memory_order_relaxed);
             }
+            first_local_index = 1;
+        }
 
-            bool every_host_stopped = true;
-            std::size_t last_required_key = 0;
+        std::vector<std::uint64_t> presence_words(presence_word_count, 0);
+        for (std::size_t local_index = first_local_index; local_index < valid_count; ++local_index) {
+            const std::size_t key_index = begin + local_index;
+            bool any_host_needs_key = false;
             for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
-                const std::size_t stop = prefix_stops[host_index].load(std::memory_order_relaxed);
-                if (stop == keys.size()) {
-                    every_host_stopped = false;
+                if (key_index < prefix_stops[host_index].load(std::memory_order_relaxed)) {
+                    any_host_needs_key = true;
                     break;
                 }
-                last_required_key = std::max(last_required_key, stop);
             }
-            return every_host_stopped ? last_required_key : keys.size();
-        };
+            if (!any_host_needs_key) {
+                // Prefix stops are monotonic. Once every candidate has
+                // stopped at or before this key, no later key in this
+                // ordered callback range can change the result.
+                break;
+            }
+
+            std::fill(presence_words.begin(), presence_words.end(), 0);
+            BuildCandidatePresenceForOneKey(locations[local_index],
+                                            check_loc_data_exist,
+                                            callbacks,
+                                            medium_set,
+                                            candidate_hosts,
+                                            presence_words.data());
+            for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
+                std::size_t current = prefix_stops[host_index].load(std::memory_order_relaxed);
+                if (key_index >= current) {
+                    continue;
+                }
+                const std::uint64_t bit = std::uint64_t{1} << (host_index % 64);
+                if ((presence_words[host_index / 64] & bit) != 0) {
+                    continue;
+                }
+                while (key_index < current &&
+                       !prefix_stops[host_index].compare_exchange_weak(
+                           current, key_index, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+            }
+        }
+
+        bool every_host_stopped = true;
+        std::size_t last_required_key = 0;
+        for (std::size_t host_index = 0; host_index < candidate_hosts.size(); ++host_index) {
+            const std::size_t stop = prefix_stops[host_index].load(std::memory_order_relaxed);
+            if (stop == keys.size()) {
+                every_host_stopped = false;
+                break;
+            }
+            last_required_key = std::max(last_required_key, stop);
+        }
+        return every_host_stopped ? last_required_key : keys.size();
+    };
     const MetaIndexer::PrefixLocationResult result =
         meta_indexer->VisitLocationValuesForPrefix(request_context, keys, visitor);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
@@ -2025,13 +2032,14 @@ std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<Erro
     return result_stream.str();
 }
 
-ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
-                                                    const KeyVector &keys,
-                                                    CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy,
-                                                    const CheckLocDataExistFunc &check_loc_data_exist,
-                                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                                    const std::vector<std::string> &requested_specs) const {
+ErrorCode
+MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
+                                          const KeyVector &keys,
+                                          CacheLocationVector &out_locations,
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs,
+                                          const CheckLocDataExistFunc &check_loc_data_exist,
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
     out_locations.clear();
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -2040,14 +2048,17 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
 
-    StorageLocationExistResult storage_exist_result;
     std::size_t prefix_limit = 0;
-    if (check_storage_locations_exist) {
+    while (prefix_limit < keys.size() && result.error_codes[prefix_limit] == ErrorCode::EC_OK &&
+           HasAnyServingLocation(locations[prefix_limit])) {
+        ++prefix_limit;
+    }
+
+    StorageLocationExistResult storage_exist_result;
+    if (check_storage_locations_exist && prefix_limit > 0) {
         std::vector<const CacheLocation *> candidates;
-        while (prefix_limit < keys.size() && result.error_codes[prefix_limit] == EC_OK &&
-               HasAnyServingLocation(locations[prefix_limit])) {
-            AppendServingNonEventReportLocations(locations[prefix_limit], candidates);
-            ++prefix_limit;
+        for (std::size_t idx = 0; idx < prefix_limit; ++idx) {
+            AppendServingNonEventReportLocations(locations[idx], candidates);
         }
         if (!candidates.empty()) {
             storage_exist_result = check_storage_locations_exist(candidates);
@@ -2077,9 +2088,9 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
                                    candidates,
                                    effective_check_loc_data_exist,
                                    prune_loc_ids,
+                                   requested_specs,
                                    scratch,
-                                   check_storage_locations_exist ? &storage_exist_result : nullptr,
-                                   requested_specs);
+                                   check_storage_locations_exist ? &storage_exist_result : nullptr);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -2121,9 +2132,9 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
                     }
                 }
             } else {
-                const CacheLocationConstPtr suffix_location =
+                const CacheLocationConstPtr suffix_loc =
                     policy->SelectForMatch(candidates, effective_check_loc_data_exist, prune_loc_ids);
-                if (!suffix_location || suffix_location->id().empty()) {
+                if (!suffix_loc || suffix_loc->id().empty()) {
                     KVCM_LOG_DEBUG("no serving location for suffix key[%ld]", keys[i]);
                 }
             }
@@ -2145,27 +2156,10 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const BlockMask &input_mask,
                                     CacheLocationVector &out_locations,
-                                    SelectLocationPolicy *policy) const {
-    return PrefixMatch(request_context, keys, input_mask, out_locations, policy, {});
-}
-
-ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
-                                    const KeyVector &keys,
-                                    const BlockMask &input_mask,
-                                    CacheLocationVector &out_locations,
                                     SelectLocationPolicy *policy,
-                                    const CheckLocDataExistFunc &check_loc_data_exist) const {
-    return PrefixMatch(request_context, keys, input_mask, out_locations, policy, check_loc_data_exist, {});
-}
-
-ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
-                                    const KeyVector &keys,
-                                    const BlockMask &input_mask,
-                                    CacheLocationVector &out_locations,
-                                    SelectLocationPolicy *policy,
+                                    const std::vector<std::string> &requested_specs,
                                     const CheckLocDataExistFunc &check_loc_data_exist,
-                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                    const std::vector<std::string> &requested_specs) const {
+                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     KeyVector query_keys;
@@ -2181,41 +2175,27 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
-    const ErrorCode ec = PrefixMatchBestLocationImpl(request_context,
-                                                     query_keys,
-                                                     out_locations,
-                                                     policy,
-                                                     check_loc_data_exist,
-                                                     check_storage_locations_exist,
-                                                     requested_specs);
+    ErrorCode ec = PrefixMatchBestLocationImpl(request_context,
+                                               query_keys,
+                                               out_locations,
+                                               policy,
+                                               requested_specs,
+                                               check_loc_data_exist,
+                                               check_storage_locations_exist);
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
     }
     return EC_OK;
 }
 
-ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
-                                             const KeyVector &keys,
-                                             CacheLocationVector &out_locations,
-                                             SelectLocationPolicy *policy) const {
-    return BatchGetBestLocation(request_context, keys, out_locations, policy, {});
-}
-
-ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
-                                             const KeyVector &keys,
-                                             CacheLocationVector &out_locations,
-                                             SelectLocationPolicy *policy,
-                                             const CheckLocDataExistFunc &check_loc_data_exist) const {
-    return BatchGetBestLocation(request_context, keys, out_locations, policy, check_loc_data_exist, {});
-}
-
-ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
-                                             const KeyVector &keys,
-                                             CacheLocationVector &out_locations,
-                                             SelectLocationPolicy *policy,
-                                             const CheckLocDataExistFunc &check_loc_data_exist,
-                                             const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                             const std::vector<std::string> &requested_specs) const {
+ErrorCode
+MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
+                                   const KeyVector &keys,
+                                   CacheLocationVector &out_locations,
+                                   SelectLocationPolicy *policy,
+                                   const std::vector<std::string> &requested_specs,
+                                   const CheckLocDataExistFunc &check_loc_data_exist,
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
@@ -2313,66 +2293,16 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     return EC_OK;
 }
 
-ErrorCode MetaSearcher::BatchGetBestLocationByBackend(
-    RequestContext *request_context,
-    const KeyVector &keys,
-    LocationsPerKey &out_locations,
-    SelectLocationPolicy *policy,
-    const std::vector<BackendSelector> &selectors,
-    const std::vector<std::string> &requested_spec_names,
-    const BlockMask &input_mask,
-    const FindMissingStorageLocationsFunc &find_missing_storage_locations) const {
-    return BatchGetBestLocationByBackend(request_context,
-                                         keys,
-                                         out_locations,
-                                         policy,
-                                         selectors,
-                                         requested_spec_names,
-                                         input_mask,
-                                         {},
-                                         find_missing_storage_locations);
-}
-
-ErrorCode MetaSearcher::BatchGetBestLocationByBackend(
-    RequestContext *request_context,
-    const KeyVector &keys,
-    LocationsPerKey &out_locations,
-    SelectLocationPolicy *policy,
-    const std::vector<BackendSelector> &selectors,
-    const std::vector<std::string> &requested_spec_names,
-    const BlockMask &input_mask,
-    const CheckLocDataExistFunc &check_loc_data_exist,
-    const FindMissingStorageLocationsFunc &find_missing_storage_locations) const {
-    CheckStorageLocationsExistFunc check_storage_locations_exist;
-    if (find_missing_storage_locations) {
-        check_storage_locations_exist =
-            [&find_missing_storage_locations](const std::vector<const CacheLocation *> &locations) {
-                StorageLocationExistResult result;
-                result.missing = find_missing_storage_locations(locations);
-                return result;
-            };
-    }
-    return BatchGetBestLocationByBackendWithStorageCheck(request_context,
-                                                         keys,
-                                                         out_locations,
-                                                         policy,
-                                                         selectors,
-                                                         requested_spec_names,
-                                                         input_mask,
-                                                         check_loc_data_exist,
-                                                         check_storage_locations_exist);
-}
-
-ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
-    RequestContext *request_context,
-    const KeyVector &keys,
-    LocationsPerKey &out_locations,
-    SelectLocationPolicy *policy,
-    const std::vector<BackendSelector> &selectors,
-    const std::vector<std::string> &requested_spec_names,
-    const BlockMask &input_mask,
-    const CheckLocDataExistFunc &check_loc_data_exist,
-    const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+ErrorCode
+MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
+                                            const KeyVector &keys,
+                                            LocationsPerKey &out_locations,
+                                            SelectLocationPolicy *policy,
+                                            const std::vector<BackendSelector> &selectors,
+                                            const std::vector<std::string> &requested_spec_names,
+                                            const BlockMask &input_mask,
+                                            const CheckLocDataExistFunc &check_loc_data_exist,
+                                            const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
@@ -2419,7 +2349,7 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     if (check_storage_locations_exist) {
         std::vector<const CacheLocation *> candidates;
         for (size_t i = 0; i < query_keys.size(); ++i) {
-            const ErrorCode ec = result.error_codes[i];
+            const auto ec = result.error_codes[i];
             if (ec == EC_NOENT) {
                 continue;
             }
@@ -2434,7 +2364,7 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     }
 
     SelectedStorageTypeMask selected_event_report_types{};
-    for (const BackendSelector &selector : selectors) {
+    for (const auto &selector : selectors) {
         if (IsEventReportStorageType(selector.backend_type)) {
             const size_t type_index = ToIndex(selector.backend_type);
             if (type_index < selected_event_report_types.size()) {
@@ -2570,31 +2500,15 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     return valid_key_count == query_keys.size() ? EC_OK : EC_ERROR;
 }
 
-ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                                    const KeyVector &keys,
-                                                    int32_t sw_size,
-                                                    CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy) const {
-    return ReverseRollSlideWindowMatch(request_context, keys, sw_size, out_locations, policy, {});
-}
-
-ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                                    const KeyVector &keys,
-                                                    int32_t sw_size,
-                                                    CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy,
-                                                    const CheckLocDataExistFunc &check_loc_data_exist) const {
-    return ReverseRollSlideWindowMatch(request_context, keys, sw_size, out_locations, policy, check_loc_data_exist, {});
-}
-
-ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                                    const KeyVector &keys,
-                                                    int32_t sw_size,
-                                                    CacheLocationVector &out_locations,
-                                                    SelectLocationPolicy *policy,
-                                                    const CheckLocDataExistFunc &check_loc_data_exist,
-                                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                                    const std::vector<std::string> &requested_specs) const {
+ErrorCode
+MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
+                                          const KeyVector &keys,
+                                          int32_t sw_size,
+                                          CacheLocationVector &out_locations,
+                                          SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs,
+                                          const CheckLocDataExistFunc &check_loc_data_exist,
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     assert(keys.size() >= sw_size);
@@ -2668,9 +2582,9 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                        candidates,
                                        effective_check_loc_data_exist,
                                        prune_loc_ids,
+                                       requested_specs,
                                        scratch,
-                                       check_storage_locations_exist ? &storage_exist_result : nullptr,
-                                       requested_specs);
+                                       check_storage_locations_exist ? &storage_exist_result : nullptr);
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[base + offset]);
                 prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -2946,7 +2860,9 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         new_loc->set_create_time(batch_create_time);
         out_new_locations[location_id] = std::move(new_loc);
 
-        loc_sz[index] = {locations[index]->type(), GetLocationSpecsSize(*locations[index])};
+        // compute storage size for usage tracking
+        const std::uint64_t sz = GetLocationSpecsSize(*locations[index]);
+        loc_sz[index] = std::make_pair(locations[index]->type(), sz);
 
         out_results[index].location_id = std::move(location_id);
         return {ModifierAction::MA_OK, ErrorCode::EC_OK};
@@ -2977,6 +2893,9 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
                       for (const auto &[id, location] : existing) {
                           ids.push_back(id);
                       }
+                      // Admission and metadata inheritance share the shard fence
+                      // with UpdateCacheKeyMeta. Never replay the migration's old
+                      // source metadata snapshot after a completed update.
                       return modifier(ids, ec, index, properties, replacements, source->second.get());
                   });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteBlock);
@@ -3082,9 +3001,10 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
     location_ids_per_key.reserve(uncertain_location_ids.size());
     for (const auto &location_id : uncertain_location_ids) {
         location_ids_per_key.push_back({location_id});
+        // If Redis creates a key but the first cache insert fails, HDEL removes only the location field.
+        // On local EC_NOENT, MaybeReclaimEmptyKeys skips the key. Redis may retain only prev_block_key, with no data
+        // URI.
     }
-    // If Redis creates a key but the first cache insert fails, HDEL removes only the location field.
-    // On local EC_NOENT, MaybeReclaimEmptyKeys skips the key. Redis may retain only prev_block_key, with no data URI.
     std::vector<std::vector<ErrorCode>> delete_results;
     const ErrorCode delete_ec = BatchDeleteLocations(request_context,
                                                      uncertain_keys,
@@ -3173,24 +3093,49 @@ public:
         return (*flat_tasks_)[(*offsets_)[key_index] + task_index];
     }
 
+    void SetLocationSpecs(size_t key_index,
+                          size_t task_index,
+                          CacheLocation &location,
+                          std::string_view retained_checksum) {
+        const Task &task = At(key_index, task_index);
+        if (task.borrowed_spec_storage && task.prevalidated_total_size && retained_checksum.empty()) {
+            location.set_spec_storage(*task.borrowed_spec_storage);
+            return;
+        }
+        if (task.SpecCount() == 1) {
+            LocationSpec spec = CopyOrConsumeSpec(key_index, task_index, 0);
+            if (!retained_checksum.empty() && !spec.has_checksum()) {
+                spec.set_checksum(retained_checksum);
+            }
+            location.push_location_spec(std::move(spec));
+            return;
+        }
+        std::vector<LocationSpec> specs;
+        specs.reserve(task.SpecCount());
+        for (size_t i = 0; i < task.SpecCount(); ++i) {
+            specs.push_back(CopyOrConsumeSpec(key_index, task_index, i));
+        }
+        location.set_location_specs(std::move(specs));
+    }
+
+private:
     // Consume validated flat specs but retain their name IDs for per-item failures.
     // Nested and unvalidated tasks remain retryable.
     [[nodiscard]] LocationSpec CopyOrConsumeSpec(size_t key_index, size_t task_index, size_t spec_index) {
         if (!flat_tasks_) {
             return At(key_index, task_index).SpecAt(spec_index);
         }
-        auto &task = (*flat_tasks_)[(*offsets_)[key_index] + task_index];
+        Task &task = (*flat_tasks_)[(*offsets_)[key_index] + task_index];
         if (!task.prevalidated_total_size.has_value()) {
             return task.SpecAt(spec_index);
         }
-        auto &source = task.MutableSpecAt(spec_index);
+        LocationSpec &source = task.MutableSpecAt(spec_index);
         const uint32_t retained_name_id = source.name_id();
         LocationSpec result = std::move(source);
         source.set_name_id(retained_name_id);
         return result;
     }
 
-private:
     const std::vector<std::vector<Task>> *nested_tasks_ = nullptr;
     const std::vector<size_t> *offsets_ = nullptr;
     std::vector<Task> *flat_tasks_ = nullptr;
@@ -3355,7 +3300,7 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
                 usage.has_old = true;
                 new_location->set_cache_key_meta(previous->cache_key_meta());
             }
-            if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
+            if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                 // New locations and legacy owned-id locations converge to the
                 // request's canonical reporter/medium id on the next write.
                 new_location->set_id(*interned_location_id, task.location_id_retained);
@@ -3363,12 +3308,7 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
                 new_location->set_id(get_ec == ErrorCode::EC_OK && previous ? previous->id() : task.location_id);
             }
 
-            std::vector<LocationSpec> specs;
-            specs.reserve(task.SpecCount());
-            for (size_t spec_index = 0; spec_index < task.SpecCount(); ++spec_index) {
-                specs.push_back(tasks.CopyOrConsumeSpec(key_index, location_index, spec_index));
-            }
-            new_location->set_location_specs(std::move(specs));
+            tasks.SetLocationSpecs(key_index, location_index, *new_location, {});
             new_location->set_type(task.type);
             new_location->set_status(task.status);
             new_location->set_spec_size(new_location->SpecCount());
@@ -3638,25 +3578,21 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
                 // Replace the sole ReportEvent spec without materializing the old URI.
                 new_location = std::make_shared<CacheLocation>();
                 new_location->set_cache_key_meta(existing_location->cache_key_meta());
-                if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
+                if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                     new_location->set_id(*interned_location_id, task.location_id_retained);
                 } else {
                     new_location->set_id(existing_location->id());
                 }
-                LocationSpec spec = tasks.CopyOrConsumeSpec(key_index, location_index, 0);
-                if (existing_location->HasSpecChecksum(0) && !spec.has_checksum()) {
-                    spec.set_checksum(existing_location->SpecChecksum(0));
-                }
-                new_location->push_location_spec(std::move(spec));
+                tasks.SetLocationSpecs(key_index, location_index, *new_location, existing_location->SpecChecksum(0));
             } else {
                 new_location = std::make_shared<CacheLocation>(existing_location->CloneMetadataWithoutSpecs());
-                if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
+                if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                     new_location->set_id(*interned_location_id, task.location_id_retained);
                 }
                 std::vector<LocationSpec> merged_specs;
                 merged_specs.reserve(old_count + task.SpecCount());
                 for (size_t i = 0; i < old_count; ++i) {
-                    merged_specs.push_back(existing_location->CopySpec(i));
+                    merged_specs.push_back(existing_location->CopyLocationSpec(i));
                 }
                 MergeLocationSpecsByName(merged_specs, task);
                 new_location->set_location_specs(std::move(merged_specs));
@@ -3683,17 +3619,12 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
             }
         } else {
             new_location = std::make_shared<CacheLocation>();
-            if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
+            if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                 new_location->set_id(*interned_location_id, task.location_id_retained);
             } else {
                 new_location->set_id(task.location_id);
             }
-            std::vector<LocationSpec> specs;
-            specs.reserve(task.SpecCount());
-            for (size_t spec_index = 0; spec_index < task.SpecCount(); ++spec_index) {
-                specs.push_back(tasks.CopyOrConsumeSpec(key_index, location_index, spec_index));
-            }
-            new_location->set_location_specs(std::move(specs));
+            tasks.SetLocationSpecs(key_index, location_index, *new_location, {});
             usage.new_size = incoming_size;
         }
         new_location->set_type(task.type);
@@ -3997,7 +3928,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         std::uint64_t deleted_specs_size = 0;
         for (size_t i = 0; i < count; ++i) {
             if (delete_spec_names.count(locs[0]->SpecName(i)) == 0) {
-                kept_specs.push_back(locs[0]->CopySpec(i));
+                kept_specs.push_back(locs[0]->CopyLocationSpec(i));
             } else {
                 std::uint64_t size = 0;
                 TryGetLocationSpecSize(locs[0]->SpecUriView(i, uri_scratch), size);
@@ -4020,7 +3951,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
         }
 
         auto new_loc = std::make_shared<CacheLocation>(locs[0]->CloneMetadataWithoutSpecs());
-        if (const auto *interned_location_id = task.ResolvedInternedLocationId()) {
+        if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
             new_loc->set_id(*interned_location_id, task.location_id_retained);
         }
         new_loc->set_location_specs(std::move(kept_specs));

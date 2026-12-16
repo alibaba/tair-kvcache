@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -18,11 +17,12 @@
 #include <variant>
 #include <vector>
 
-#include "kv_cache_manager/common/error_code.h"
-#include "kv_cache_manager/data_storage/common_define.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
+#include "kv_cache_manager/common/error_code.h"
+#include "kv_cache_manager/data_storage/common_define.h"
+#include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
 
 namespace kv_cache_manager {
 
@@ -41,25 +41,23 @@ private:
     LocationIdInterner() = default;
 
     static constexpr size_t kShardCount = 16;
-    static constexpr size_t kMaxIdsPerShard = 65536 / kShardCount;
-    static constexpr size_t kMaxInternedIdBytes = 512;
-    static constexpr size_t kSweepInterval = 64;
     using Ids = std::unordered_map<std::string, std::weak_ptr<const std::string>>;
     struct Shard {
-        std::mutex mutex;
+        std::shared_mutex mutex;
         Ids ids;
         size_t full_misses = 0;
     };
     std::array<Shard, kShardCount> shards_;
 };
 
-template <typename Id, uint32_t MaxEntries>
-class BoundedNameTable {
+class SpecNameTable {
 public:
+    static SpecNameTable &Default();
     // ID 0 denotes the empty name. TryIntern returns false on exhaustion.
-    bool TryIntern(std::string_view name, Id &out_id);
+    bool TryIntern(std::string_view name, uint32_t &out_id);
+    uint32_t Intern(std::string_view name);
 
-    const std::string &Resolve(Id id) const noexcept {
+    const std::string &Resolve(uint32_t id) const noexcept {
         // The published prefix is immutable, including the chunk pointers it uses.
         if (id >= published_.load(std::memory_order_acquire)) {
             id = 0;
@@ -67,67 +65,18 @@ public:
         return (*chunks_[id / kChunkSize])[id % kChunkSize];
     }
 
-protected:
-    BoundedNameTable() { chunks_[0] = std::make_unique<Chunk>(); }
-
 private:
+    SpecNameTable() { chunks_[0] = std::make_unique<Chunk>(); }
+
     static constexpr uint32_t kChunkSize = 256;
-    static_assert(MaxEntries % kChunkSize == 0 && MaxEntries - 1 <= std::numeric_limits<Id>::max());
+    static constexpr uint32_t kMaxEntries = 1 << 20;
     using Chunk = std::array<std::string, kChunkSize>;
     static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
-    std::array<std::unique_ptr<Chunk>, MaxEntries / kChunkSize> chunks_;
+    std::array<std::unique_ptr<Chunk>, kMaxEntries / kChunkSize> chunks_;
     std::atomic<uint32_t> published_{1};
     std::shared_mutex mutex_;
-    std::unordered_map<std::string_view, Id> ids_;
-};
-
-class SpecNameTable : public BoundedNameTable<uint32_t, 1 << 20> {
-public:
-    static SpecNameTable &Default();
-    uint32_t Intern(std::string_view name);
-
-private:
-    SpecNameTable() = default;
-};
-
-class StorageNameTable : public BoundedNameTable<uint16_t, 1 << 16> {
-public:
-    static StorageNameTable &Default();
-
-private:
-    StorageNameTable() = default;
-};
-
-struct EventReportSpecEntry {
-    uint32_t name_id;
-    std::string uri;
-    bool interned;
-};
-
-class EventReportUriInterner {
-public:
-    static EventReportUriInterner &Default();
-    std::shared_ptr<const EventReportSpecEntry> Intern(uint32_t name_id, std::string uri);
-
-private:
-    static constexpr size_t kShardCount = 16;
-    static constexpr size_t kMaxEntriesPerShard = 1024;
-    static constexpr size_t kMaxInternedUriBytes = 512;
-    static constexpr size_t kSweepInterval = 64;
-    using Key = std::pair<uint32_t, std::string>;
-    struct KeyHash {
-        size_t operator()(const Key &key) const noexcept {
-            return std::hash<std::string>{}(key.second) ^ std::hash<uint32_t>{}(key.first);
-        }
-    };
-    using Entries = std::unordered_map<Key, std::weak_ptr<const EventReportSpecEntry>, KeyHash>;
-    struct Shard {
-        std::mutex mutex;
-        Entries entries;
-        size_t full_misses = 0;
-    };
-    std::array<Shard, kShardCount> shards_;
+    std::unordered_map<std::string_view, uint32_t> ids_;
 };
 
 class LocationSpec {
@@ -254,6 +203,7 @@ public:
     }
     void push_location_spec(LocationSpec &&location_spec);
     void set_location_specs(std::vector<LocationSpec> &&location_specs);
+    void set_spec_storage(std::shared_ptr<const LocationSpecStorage> storage);
     void set_validated_total_size(std::uint64_t size) noexcept {
         // Large locations are still valid; they simply use the existing URI
         // parse path instead of a lossy cached 48-bit aggregate.
@@ -283,8 +233,15 @@ public:
         return SpecNameTable::Default().Resolve(SpecNameId(index));
     }
     [[nodiscard]] uint32_t SpecNameId(size_t index) const;
-    [[nodiscard]] LocationSpec CopySpec(size_t index) const;
-    // Borrows the stored URI or, for Pace, scratch until its next modification.
+    [[nodiscard]] LocationSpec CopyLocationSpec(size_t index) const;
+    [[nodiscard]] bool TryGetSpecHostName(size_t index, std::string_view &out_host) const noexcept {
+        return spec_storage_ ? spec_storage_->TryGetSpecHostName(index, out_host) : false;
+    }
+    [[nodiscard]] bool TryGetSpecSize(size_t index, uint64_t &out_size) const noexcept {
+        return spec_storage_ ? spec_storage_->TryGetSpecSize(index, out_size) : false;
+    }
+    [[nodiscard]] const LocationSpecStorage *spec_storage() const noexcept { return spec_storage_.get(); }
+    // The view borrows either the spec storage or scratch.
     [[nodiscard]] std::string_view SpecUriView(size_t index, std::string &scratch) const;
     [[nodiscard]] std::string SpecUriString(size_t index) const;
     void AppendSpecUri(size_t index, std::string &out) const;
@@ -307,7 +264,8 @@ public:
     }
     [[nodiscard]] int64_t create_time() const { return create_time_; }
     [[nodiscard]] size_t EstimateMemUsage() const {
-        size_t usage = sizeof(CacheLocation) + EstimateSpecStorageUsage();
+        size_t usage =
+            sizeof(CacheLocation) + sizeof(void *) * 2 + (spec_storage_ ? spec_storage_->EstimateMemUsage() : 0);
         if (extended_key_meta_.value) {
             const ExtendedKeyMeta::Payload &payload = *extended_key_meta_.value;
             usage += sizeof(payload) + EstimateStringPayloadCharge(payload.key_meta) +
@@ -324,36 +282,6 @@ private:
     void WriteCacheKeyMeta(rapidjson::Writer<rapidjson::StringBuffer> &writer) const;
     bool ParseCacheKeyMeta(const rapidjson::Value &value);
 
-    struct PaceSpecEntry {
-        uint64_t offset;
-        uint32_t size;
-        uint32_t name_id;
-        uint16_t storage_id;
-        uint16_t node_id;
-        uint16_t media_type;
-        uint16_t range_id;
-
-        bool Parse(std::string_view uri);
-    };
-    static_assert(sizeof(PaceSpecEntry) == 24);
-    struct PaceSpecBlock {
-        uint32_t count;
-        std::unique_ptr<PaceSpecEntry[]> entries;
-
-        void AppendUri(size_t index, std::string &out) const;
-    };
-    struct GenericSpecEntry {
-        uint32_t name_id;
-        std::string uri;
-    };
-    struct GenericSpecBlock {
-        std::vector<GenericSpecEntry> entries;
-    };
-    using PaceSpecs = std::shared_ptr<const PaceSpecBlock>;
-    using EventReportSpec = std::shared_ptr<const EventReportSpecEntry>;
-    using GenericSpecs = std::shared_ptr<const GenericSpecBlock>;
-    using SpecStorage = std::variant<std::monostate, PaceSpecs, EventReportSpec, GenericSpecs>;
-
     struct SpecChecksums {
         std::vector<uint32_t> offsets;
         std::string data;
@@ -363,15 +291,10 @@ private:
         size_t EstimateMemUsage() const noexcept;
     };
 
-    static PaceSpecs TryEncodePace(const LocationSpec *specs, size_t count);
-    static EventReportSpec TryEncodeEventReport(LocationSpec *specs, size_t count);
-    static SpecStorage EncodeSpecs(LocationSpec *specs, size_t count);
     void SetSpecs(LocationSpec *specs, size_t count);
     void SetSpecChecksums(SpecChecksums &&checksums);
-    size_t EstimateSpecStorageUsage() const;
 
-    // One-byte nonzero producer tags fit in the existing tail padding. Other
-    // opaque values have independent ownership when a location is copied.
+    // Store nonzero one-byte tags inline. Copies own their other metadata independently.
     struct ExtendedKeyMeta {
         struct Payload {
             std::string key_meta;
@@ -403,12 +326,6 @@ private:
         ExtendedKeyMeta &operator=(ExtendedKeyMeta &&) noexcept = default;
     };
 
-    static size_t EstimateStringPayloadCharge(const std::string &value) noexcept {
-        static const size_t inline_capacity = std::string().capacity();
-        // Preserve the existing small-string charge; count allocated capacity for heap-backed strings.
-        return value.capacity() > inline_capacity ? value.capacity() + 1 : value.size();
-    }
-
     void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept;
     bool FromRapidValue(const rapidjson::Value &rapid_value);
 
@@ -420,13 +337,9 @@ private:
 
     InternedLocationId id_;
     int64_t create_time_ = 0;
-    SpecStorage specs_;
-    // Pure-local ReportEvent has already validated every URI and summed its
-    // sizes. Keep that proof and aggregate with the 16-bit spec count so the
-    // writer and query paths can skip repeated structural URI parsing. Every
-    // specs mutator clears it; merge/delete code may restore it only when all
-    // retained specs are also proven valid. It is intentionally not
-    // serialized, so recovered values fail closed and validate again.
+    std::shared_ptr<const LocationSpecStorage> spec_storage_;
+    // Pack the spec count and validated total size. Spec changes invalidate the total,
+    // and recovered locations revalidate their URIs because the hint is not serialized.
     uint64_t packed_sizes_ = kUnknownValidatedTotalSize;
     ExtendedKeyMeta extended_key_meta_;
     CacheLocationStatus status_ = CacheLocationStatus::CLS_NEW;
@@ -436,7 +349,7 @@ private:
     char inline_key_meta_ = '\0';
 };
 
-static_assert(sizeof(CacheLocation) <= 80);
+static_assert(sizeof(CacheLocation) == 64);
 
 using CacheLocationConstPtr = std::shared_ptr<const CacheLocation>;
 using CacheLocationVector = std::vector<CacheLocationConstPtr>;

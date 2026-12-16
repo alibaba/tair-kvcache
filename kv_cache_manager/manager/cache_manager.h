@@ -265,6 +265,10 @@ public:
                                     const std::vector<int64_t> &explicit_block_keys,
                                     int64_t sample_count);
 
+    static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
+                                                const proto::meta::ReportEventRequest &request,
+                                                proto::meta::Status &response_status,
+                                                DataStorageType &requested_type);
     ErrorCode ReportEvent(RequestContext *request_context,
                           const proto::meta::ReportEventRequest *request,
                           proto::meta::ReportEventResponse *response);
@@ -297,6 +301,7 @@ public:
     std::shared_ptr<CacheReclaimer> cache_reclaimer() { return cache_reclaimer_; }
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector() { return cache_garbage_collector_; }
     std::shared_ptr<EventManager> event_manager() { return event_manager_; }
+    const std::shared_ptr<MetricsRegistry> &metrics_registry() const noexcept { return metrics_registry_; }
 
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder() { return metrics_recorder_; }
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
@@ -307,10 +312,7 @@ public:
 
 private:
     class ReportEventProcessor;
-    static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
-                                                const proto::meta::ReportEventRequest &request,
-                                                proto::meta::Status &response_status,
-                                                DataStorageType &requested_type);
+    ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -417,7 +419,9 @@ private:
                                           const std::string &instance_id,
                                           size_t key_count,
                                           const std::vector<std::string> &location_spec_group_names);
-    static void FillEmptyLocationSpecs(const InstanceInfoConstPtr &instance_info, CacheLocationVector &locations);
+    static void FillEmptyLocationSpecs(const InstanceInfoConstPtr &instance_info,
+                                std::vector<uint32_t> &spec_name_ids,
+                                CacheLocationVector &locations);
     std::string GetStorageConfigStr(RequestContext *request_context, const std::string &instance_id) const;
 
     void CleanupHostLocations(const std::string &instance_id,

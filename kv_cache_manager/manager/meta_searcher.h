@@ -74,10 +74,6 @@ public:
         std::function<bool(const CacheLocation &location, HostCacheLocationInfo &out_info)>;
     using ListHostCacheCandidateHostsFunc =
         std::function<std::vector<std::string>(const std::vector<std::string> &medium_filter)>;
-    using MissingStorageLocations = std::unordered_set<const CacheLocation *>;
-    // The caller supplies ordinary storage candidates. Returned pointers identify missing candidates.
-    using FindMissingStorageLocationsFunc =
-        std::function<MissingStorageLocations(const std::vector<const CacheLocation *> &locations)>;
     enum class StorageLocationExistState : uint8_t {
         PRESENT,
         MISSING,
@@ -118,7 +114,6 @@ public:
     struct HostCacheQueryCallbacks {
         CheckEventReportLocationFunc check_event_report_location;
         ListHostCacheCandidateHostsFunc list_candidate_hosts;
-        FindMissingStorageLocationsFunc find_missing_storage_locations;
         CheckStorageLocationsExistFunc check_storage_locations_exist;
     };
 
@@ -134,108 +129,42 @@ public:
                           const KeyVector &keys,
                           const BlockMask &input_mask,
                           CacheLocationVector &out_locations,
-                          SelectLocationPolicy *policy) const;
-    ErrorCode PrefixMatch(RequestContext *request_context,
-                          const KeyVector &keys,
-                          const BlockMask &input_mask,
-                          CacheLocationVector &out_locations,
                           SelectLocationPolicy *policy,
-                          const CheckLocDataExistFunc &check_loc_data_exist) const;
-    ErrorCode PrefixMatch(RequestContext *request_context,
-                          const KeyVector &keys,
-                          const BlockMask &input_mask,
-                          CacheLocationVector &out_locations,
-                          SelectLocationPolicy *policy,
-                          const CheckLocDataExistFunc &check_loc_data_exist,
-                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                          const std::vector<std::string> &requested_specs = {}) const;
-    ErrorCode BatchGetBestLocation(RequestContext *request_context,
-                                   const KeyVector &keys,
-                                   CacheLocationVector &out_locations,
-                                   SelectLocationPolicy *policy) const;
+                          const std::vector<std::string> &requested_specs = {},
+                          const CheckLocDataExistFunc &check_loc_data_exist = {},
+                          const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
                                    SelectLocationPolicy *policy,
-                                   const CheckLocDataExistFunc &check_loc_data_exist) const;
-    ErrorCode BatchGetBestLocation(RequestContext *request_context,
-                                   const KeyVector &keys,
-                                   CacheLocationVector &out_locations,
-                                   SelectLocationPolicy *policy,
-                                   const CheckLocDataExistFunc &check_loc_data_exist,
-                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                   const std::vector<std::string> &requested_specs = {}) const;
-    ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
-                                            const KeyVector &keys,
-                                            LocationsPerKey &out_locations,
-                                            SelectLocationPolicy *policy,
-                                            const std::vector<BackendSelector> &selectors,
-                                            const std::vector<std::string> &requested_spec_names = {},
-                                            const BlockMask &input_mask = BlockMask{}) const {
-        return BatchGetBestLocationByBackend(
-            request_context, keys, out_locations, policy, selectors, requested_spec_names, input_mask, {});
-    }
+                                   const std::vector<std::string> &requested_specs = {},
+                                   const CheckLocDataExistFunc &check_loc_data_exist = {},
+                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
     ErrorCode
     BatchGetBestLocationByBackend(RequestContext *request_context,
                                   const KeyVector &keys,
                                   LocationsPerKey &out_locations,
                                   SelectLocationPolicy *policy,
                                   const std::vector<BackendSelector> &selectors,
-                                  const std::vector<std::string> &requested_spec_names,
-                                  const BlockMask &input_mask,
-                                  const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
+                                  const std::vector<std::string> &requested_spec_names = {},
+                                  const BlockMask &input_mask = BlockMask{},
+                                  const CheckLocDataExistFunc &check_loc_data_exist = {},
+                                  const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
     ErrorCode
-    BatchGetBestLocationByBackend(RequestContext *request_context,
-                                  const KeyVector &keys,
-                                  LocationsPerKey &out_locations,
-                                  SelectLocationPolicy *policy,
-                                  const std::vector<BackendSelector> &selectors,
-                                  const std::vector<std::string> &requested_spec_names,
-                                  const BlockMask &input_mask,
-                                  const CheckLocDataExistFunc &check_loc_data_exist,
-                                  const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
-    ErrorCode BatchGetBestLocationByBackendWithStorageCheck(
-        RequestContext *request_context,
-        const KeyVector &keys,
-        LocationsPerKey &out_locations,
-        SelectLocationPolicy *policy,
-        const std::vector<BackendSelector> &selectors,
-        const std::vector<std::string> &requested_spec_names,
-        const BlockMask &input_mask,
-        const CheckLocDataExistFunc &check_loc_data_exist,
-        const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
-    ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                          const KeyVector &keys,
-                                          int32_t sw_size,
-                                          CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy) const;
-    ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                          const KeyVector &keys,
-                                          int32_t sw_size,
-                                          CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy,
-                                          const CheckLocDataExistFunc &check_loc_data_exist) const;
-    ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                          const KeyVector &keys,
-                                          int32_t sw_size,
-                                          CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy,
-                                          const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                          const std::vector<std::string> &requested_specs = {}) const;
-    ErrorCode PrefixMatchByHost(RequestContext *request_context,
+    ReverseRollSlideWindowMatch(RequestContext *request_context,
                                 const KeyVector &keys,
-                                bool use_eagle_pop,
-                                const std::vector<std::string> &medium_filter,
-                                std::vector<HostCacheMatch> &out_matches) const {
-        return PrefixMatchByHost(request_context, keys, use_eagle_pop, medium_filter, out_matches, nullptr);
-    }
+                                int32_t sw_size,
+                                CacheLocationVector &out_locations,
+                                SelectLocationPolicy *policy,
+                                const std::vector<std::string> &requested_specs = {},
+                                const CheckLocDataExistFunc &check_loc_data_exist = {},
+                                const CheckStorageLocationsExistFunc &check_storage_locations_exist = {}) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
                                 const std::vector<std::string> &medium_filter,
                                 std::vector<HostCacheMatch> &out_matches,
-                                const HostCacheQueryCallbacks *callbacks,
+                                const HostCacheQueryCallbacks *callbacks = nullptr,
                                 size_t top_k_host_count = 0,
                                 const std::vector<DataStorageType> &backend_types = {},
                                 SelectLocationPolicy *policy = nullptr) const;
@@ -244,17 +173,8 @@ public:
                                          bool use_eagle_pop,
                                          const std::vector<std::string> &medium_filter,
                                          const std::vector<LocationSpecGroup> &location_spec_groups,
-                                         std::vector<HostCacheMatch> &out_matches) const {
-        return PrefixMatchWithMambaByHost(
-            request_context, keys, use_eagle_pop, medium_filter, location_spec_groups, out_matches, nullptr);
-    }
-    ErrorCode PrefixMatchWithMambaByHost(RequestContext *request_context,
-                                         const KeyVector &keys,
-                                         bool use_eagle_pop,
-                                         const std::vector<std::string> &medium_filter,
-                                         const std::vector<LocationSpecGroup> &location_spec_groups,
                                          std::vector<HostCacheMatch> &out_matches,
-                                         const HostCacheQueryCallbacks *callbacks,
+                                         const HostCacheQueryCallbacks *callbacks = nullptr,
                                          size_t top_k_host_count = 0,
                                          const std::vector<DataStorageType> &backend_types = {},
                                          SelectLocationPolicy *policy = nullptr) const;
@@ -264,24 +184,8 @@ public:
                                        bool use_eagle_pop,
                                        const std::vector<std::string> &medium_filter,
                                        const std::vector<LocationSpecGroup> &location_spec_groups,
-                                       std::vector<HostCacheMatch> &out_matches) const {
-        return PrefixMatchWithSwaByHost(request_context,
-                                        keys,
-                                        window_blocks,
-                                        use_eagle_pop,
-                                        medium_filter,
-                                        location_spec_groups,
-                                        out_matches,
-                                        nullptr);
-    }
-    ErrorCode PrefixMatchWithSwaByHost(RequestContext *request_context,
-                                       const KeyVector &keys,
-                                       size_t window_blocks,
-                                       bool use_eagle_pop,
-                                       const std::vector<std::string> &medium_filter,
-                                       const std::vector<LocationSpecGroup> &location_spec_groups,
                                        std::vector<HostCacheMatch> &out_matches,
-                                       const HostCacheQueryCallbacks *callbacks,
+                                       const HostCacheQueryCallbacks *callbacks = nullptr,
                                        size_t top_k_host_count = 0,
                                        const std::vector<DataStorageType> &backend_types = {},
                                        SelectLocationPolicy *policy = nullptr) const;
@@ -299,6 +203,9 @@ public:
                               CacheLocationMapVector &out_location_maps,
                               PropertyMapVector &out_properties,
                               std::vector<ErrorCode> &out_error_codes);
+    // Migration may name source replicas whose current metadata is inherited
+    // under the same shard lock as destination admission; missing/non-serving
+    // sources fail without creating a destination.
     ErrorCode BatchAddLocation(RequestContext *request_context,
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
@@ -350,6 +257,8 @@ public:
         const InternedLocationId *borrowed_interned_location_id = nullptr;
         std::optional<PrevalidatedTotalSize> prevalidated_total_size;
         bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] size_t SpecCount() const noexcept { return specs.size(); }
         [[nodiscard]] const LocationSpec &SpecAt(size_t index) const noexcept { return specs[index]; }
@@ -413,6 +322,8 @@ public:
         // vectors; generic/multi-spec callers continue using specs unchanged.
         std::optional<LocationSpec> inline_spec;
         bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -626,9 +537,9 @@ private:
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
+                                          const std::vector<std::string> &requested_specs,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                          const std::vector<std::string> &requested_specs) const;
+                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;

@@ -1,6 +1,7 @@
 #include "kv_cache_manager/meta/meta_local_backend.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <climits>
 #include <limits>
 #include <new>
@@ -11,6 +12,7 @@
 
 #include "kv_cache_manager/common/cache/lru_cache.h"
 #include "kv_cache_manager/common/logger.h"
+#include "kv_cache_manager/common/memory_util.h"
 #include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
@@ -20,6 +22,8 @@ namespace kv_cache_manager {
 namespace {
 
 constexpr size_t kMaxRetainedCompactReadKeys = 16384;
+constexpr size_t kBytesPerMiB = 1024ULL * 1024ULL;
+constexpr uint64_t kMaxMemoryCapacityPercent = 85;
 
 ssize_t UsageDelta(const size_t before, const size_t after) {
     return after >= before ? static_cast<ssize_t>(after - before) : -static_cast<ssize_t>(before - after);
@@ -430,6 +434,18 @@ void SingleLocationRmwScratch::ReleaseRetainedHandles() noexcept {
 
 std::string MetaLocalBackend::GetStorageType() noexcept { return "local"; }
 
+size_t MetaLocalBackend::ClampCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
+    if (total_memory_bytes == 0) {
+        return configured_bytes;
+    }
+    const uint64_t max_bytes_u64 = (total_memory_bytes / 100) * kMaxMemoryCapacityPercent +
+                                   ((total_memory_bytes % 100) * kMaxMemoryCapacityPercent) / 100;
+    const size_t max_bytes = max_bytes_u64 >= std::numeric_limits<size_t>::max()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : std::max<size_t>(1, static_cast<size_t>(max_bytes_u64));
+    return std::min(configured_bytes, max_bytes);
+}
+
 ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                                  const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
     if (instance_id.empty()) {
@@ -462,8 +478,8 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
             return EC_BADARGS;
         }
     }
-    if (capacity <= 0 || num_shard_bits < 0 || num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 ||
-        sample_times_ <= 0) {
+    if (capacity <= 0 || capacity > std::numeric_limits<size_t>::max() / kBytesPerMiB || num_shard_bits < 0 ||
+        num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 || sample_times_ <= 0) {
         KVCM_LOG_ERROR("invalid local backend parameters, capacity[%lu] num_shard_bits[%d] "
                        "num_item_mutex_shard_bits[%d] sample_times[%zu], storage uri[%s]",
                        capacity,
@@ -472,6 +488,27 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                        sample_times_,
                        storage_uri.c_str());
         return EC_BADARGS;
+    }
+
+    size_t capacity_bytes = capacity * kBytesPerMiB;
+    uint64_t total_memory_bytes = 0;
+    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
+        const size_t clamped_bytes = ClampCapacityBytes(capacity_bytes, total_memory_bytes);
+        if (clamped_bytes < capacity_bytes) {
+            KVCM_LOG_WARN("instance[%s] clamp local backend capacity from %zu bytes to %zu bytes "
+                          "(system MemTotal %" PRIu64 " bytes, limit %" PRIu64 "%%)",
+                          instance_id.c_str(),
+                          capacity_bytes,
+                          clamped_bytes,
+                          total_memory_bytes,
+                          kMaxMemoryCapacityPercent);
+            capacity_bytes = clamped_bytes;
+        }
+    } else {
+        KVCM_LOG_WARN("instance[%s] failed to read system MemTotal from %s, keeping configured capacity %zu bytes",
+                      instance_id.c_str(),
+                      kProcMemInfoPath,
+                      capacity_bytes);
     }
 
     shard_mask_ = (1 << num_shard_bits) - 1;
@@ -484,7 +521,7 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
         return EC_ERROR;
     }
     // Reclaim sampling and oldest-age metrics require the physical LRU list to preserve strict access order.
-    cache_ = NewLRUCache(capacity * 1024 * 1024ULL,
+    cache_ = NewLRUCache(capacity_bytes,
                          num_shard_bits,
                          /*strict_capacity_limit=*/true,
                          /*no_evict_on_insert=*/true,
@@ -514,10 +551,10 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
         }
     });
 
-    KVCM_LOG_INFO("local backend init ok, instance[%s] capacity[%lu] num_shard_bits[%d] "
+    KVCM_LOG_INFO("local backend init ok, instance[%s] capacity_bytes[%zu] num_shard_bits[%d] "
                   "num_item_mutex_shard_bits[%d] sample_times[%zu]",
                   instance_id.c_str(),
-                  capacity,
+                  capacity_bytes,
                   num_shard_bits,
                   num_item_mutex_shard_bits,
                   sample_times_);

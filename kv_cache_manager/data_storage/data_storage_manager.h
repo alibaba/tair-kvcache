@@ -16,6 +16,7 @@
 
 namespace kv_cache_manager {
 
+class LocationSpecStorage;
 class MetricsRegistry;
 
 class DataStorageManager {
@@ -82,6 +83,9 @@ public:
     ErrorCode RequestCancelAsyncCopy(const std::string &unique_name, const std::string &operation_id);
     std::vector<bool> Exist(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<bool> MightExist(std::string_view unique_name, const std::vector<std::string_view> &storage_uris);
+    bool SupportsMightExistSpecs(std::string_view unique_name) const;
+    std::vector<bool> MightExistSpecs(std::string_view unique_name,
+                                      const std::vector<const LocationSpecStorage *> &storages);
     std::vector<ErrorCode> Lock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<ErrorCode> UnLock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
 

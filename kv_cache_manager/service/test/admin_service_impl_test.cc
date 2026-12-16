@@ -398,7 +398,7 @@ TEST_F(AdminServiceImplTest, TestAdminAndReclaimerCopyShareGroupConcurrencyLimit
     reclaimer_req.src_location_id = source.id();
     reclaimer_req.src_create_time = source.create_time();
     for (size_t i = 0; i < source.SpecCount(); ++i) {
-        reclaimer_req.src_specs.push_back(source.CopySpec(i));
+        reclaimer_req.src_specs.push_back(source.CopyLocationSpec(i));
     }
 
     std::vector<ErrorCode> reclaimer_results;

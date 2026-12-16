@@ -131,6 +131,7 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
+        "//kv_cache_manager/common:memory_util",
         "//kv_cache_manager/common:unittest",
         "//kv_cache_manager/meta:meta_local_backend",
     ],

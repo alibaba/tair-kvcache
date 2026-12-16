@@ -459,6 +459,23 @@ std::vector<bool> DataStorageManager::MightExist(std::string_view unique_name,
     return iter->second->MightExist(storage_uris);
 }
 
+bool DataStorageManager::SupportsMightExistSpecs(std::string_view unique_name) const {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    return iter != storage_map_.end() && iter->second && iter->second->SupportsMightExistSpecs();
+}
+
+std::vector<bool> DataStorageManager::MightExistSpecs(std::string_view unique_name,
+                                                      const std::vector<const LocationSpecStorage *> &storages) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        KVCM_LOG_WARN("Storage name: %s not exist", std::string(unique_name).c_str());
+        return {};
+    }
+    return iter->second->MightExistSpecs(storages);
+}
+
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
                                                 const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);

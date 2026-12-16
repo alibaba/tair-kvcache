@@ -249,7 +249,7 @@ std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
     std::vector<LocationSpec> specs;
     specs.reserve(location.SpecCount());
     for (size_t i = 0; i < location.SpecCount(); ++i) {
-        specs.push_back(location.CopySpec(i));
+        specs.push_back(location.CopyLocationSpec(i));
     }
     return specs;
 }
