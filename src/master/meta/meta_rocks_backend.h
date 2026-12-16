@@ -102,6 +102,7 @@ public:
     ErrorCode PutMetaData(const FieldMap &fields) noexcept override;
     ErrorCode GetMetaData(FieldMap &out_fields) noexcept override;
     ErrorCode DeleteMetaData() noexcept override;
+    bool HasSyncPersistentWrites() const noexcept override;
     bool Sync(const KeyVector &keys) noexcept override;
     bool SyncAll() noexcept override;
     AsyncWriteStats GetAsyncWriteStats() noexcept override;

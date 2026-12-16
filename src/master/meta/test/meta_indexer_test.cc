@@ -13,14 +13,17 @@
 #include <thread>
 #include <vector>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/meta//test/meta_indexer_test_base.h"
 #include "src/master/meta/common.h"
+#include "src/master/meta/meta_async_redis_backend.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_redis_backend.h"
 #include "src/master/meta/meta_storage_backend.h"
 #include "src/master/meta/meta_storage_backend_manager.h"
 #include "src/master/meta/query_executor.h"
@@ -2083,5 +2086,82 @@ TEST_F(MetaIndexerTest, TestStorageUsageDataSeriDeseri) {
                       .at(static_cast<std::size_t>(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN))
                       .load());
         ASSERT_EQ(10, storage_usage_data.GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS));
+    }
+}
+
+TEST_F(MetaIndexerTest, TestEffectiveBatchKeySizeLocalAndRecover) {
+    ScopedEnv default_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", nullptr);
+    const std::string local_1024 = R"({
+        "max_key_count": 2048,
+        "mutex_shard_num": 256,
+        "batch_key_size": 1024,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(local_1024));
+    EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(false));
+    KeyVector keys(200);
+    std::iota(keys.begin(), keys.end(), 1);
+    EXPECT_GT(meta_indexer_->MakeBatches(keys).size(), 1u);
+
+    auto &manager = *meta_indexer_->backend_manager_;
+    auto saved_persistent = std::move(manager.persistent_backend_);
+    manager.cache_backend_ = std::make_unique<MetaLocalBackend>();
+    manager.persistent_backend_ = std::make_unique<MetaAsyncRedisBackend>();
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover, std::memory_order_release);
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(false));
+    EXPECT_EQ(1u, meta_indexer_->MakeBatches(keys).size());
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning, std::memory_order_release);
+    EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(false));
+    EXPECT_GT(meta_indexer_->MakeBatches(keys).size(), 1u);
+
+    // Cached + sync Redis keeps full batch_key_size on writes while tightening local reads.
+    manager.persistent_backend_ = std::make_unique<MetaRedisBackend>();
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(false));
+    EXPECT_EQ(1u, meta_indexer_->MakeBatches(keys).size());
+    manager.cache_backend_.reset();
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(false));
+    manager.persistent_backend_ = std::move(saved_persistent);
+
+    const std::string dummy_1024 = R"({
+        "max_key_count": 2048,
+        "mutex_shard_num": 256,
+        "batch_key_size": 1024,
+        "meta_storage_backend_config": {"storage_type": "dummy"}
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(dummy_1024));
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(false));
+
+    {
+        ScopedEnv disable_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "0");
+        ASSERT_EQ(EC_OK, InitIndexer(local_1024));
+        EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    }
+    {
+        ScopedEnv neg_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "-5");
+        ASSERT_EQ(EC_OK, InitIndexer(local_1024));
+        EXPECT_EQ(1024u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    }
+    {
+        ScopedEnv bad_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "bad");
+        ASSERT_EQ(EC_OK, InitIndexer(local_1024));
+        EXPECT_EQ(64u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    }
+    {
+        ScopedEnv custom_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "16");
+        ASSERT_EQ(EC_OK, InitIndexer(local_1024));
+        EXPECT_EQ(16u, meta_indexer_->GetEffectiveBatchKeySize(true));
+        ASSERT_EQ(EC_OK, InitIndexer(R"({
+            "max_key_count": 2048,
+            "mutex_shard_num": 256,
+            "batch_key_size": 8,
+            "meta_storage_backend_config": {"storage_type": "local"}
+        })"));
+        EXPECT_EQ(8u, meta_indexer_->GetEffectiveBatchKeySize(true));
     }
 }

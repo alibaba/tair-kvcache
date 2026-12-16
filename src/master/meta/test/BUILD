@@ -78,7 +78,10 @@ cc_test(
     data = [],
     deps = [
         ":meta_indexer_testlib",
+        "//src/master/common:env_util",
         "//src/master/common:unittest",
+        "//src/master/meta:meta_async_redis_backend",
+        "//src/master/meta:meta_redis_backend",
         "//src/master/metrics:metrics_collector",
         "//src/master/metrics:metrics_registry",
     ],
@@ -341,6 +344,7 @@ cc_test(
     srcs = ["meta_indexer_rocks_recovery_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
+        "//src/master/common:env_util",
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",

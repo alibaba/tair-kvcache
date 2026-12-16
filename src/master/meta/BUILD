@@ -68,6 +68,7 @@ cc_library(
         ":types",
         ":utils",
         "//src/master/common",
+        "//src/master/common:env_util",
         "//src/master/common:standard_uri",
         "//src/master/common:utils",
         "//src/master/config",

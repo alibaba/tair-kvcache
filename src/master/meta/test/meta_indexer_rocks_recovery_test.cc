@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_indexer_config.h"
@@ -127,6 +128,7 @@ protected:
     }
 };
 TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRecoversOnlyPersistedRecords) {
+    ScopedEnv local_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "8");
     RequestContext context("native-rocks-queue-overflow");
     const auto config = RocksConfig(root, "&async_max_size=1");
     const CacheLocationMapVector expected{{{"first", Location("first", "persisted")}},
@@ -135,6 +137,8 @@ TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRe
         MetaIndexer writer;
         ASSERT_EQ(EC_OK, writer.Init("instance", config));
         ASSERT_TRUE(Ready(writer));
+        EXPECT_EQ(8u, writer.GetEffectiveBatchKeySize(true));
+        EXPECT_EQ(8u, writer.GetEffectiveBatchKeySize(false));
         ASSERT_TRUE(writer.SyncAll());
         auto *rocks = dynamic_cast<MetaRocksBackend *>(writer.backend_manager_->persistent_backend_.get());
         ASSERT_NE(nullptr, rocks);
@@ -170,11 +174,14 @@ TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRe
 }
 
 TEST_F(MetaIndexerRocksRecoveryTest, SynchronousPersistentPrimaryReturnsAfterWalAndUpdatesTheServingViewOnce) {
+    ScopedEnv local_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "8");
     RequestContext context("native-rocks-synchronous-write");
     const auto config = PersistentPrimarySyncConfig(root, 4, 20);
     MetaIndexer indexer;
     ASSERT_EQ(EC_OK, indexer.Init("instance", config));
     ASSERT_TRUE(Ready(indexer));
+    EXPECT_EQ(16u, indexer.GetEffectiveBatchKeySize(true));
+    EXPECT_EQ(8u, indexer.GetEffectiveBatchKeySize(false));
     auto *rocks = dynamic_cast<MetaRocksBackend *>(indexer.backend_manager_->persistent_backend_.get());
     ASSERT_NE(nullptr, rocks);
     const auto gate = std::make_shared<WriteGate>();
