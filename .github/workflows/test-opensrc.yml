@@ -2,6 +2,9 @@ name: test-opensrc
 permissions:
   contents: read
   actions: write
+env:
+  # Actions changes HOME to /github/home. Reuse the Bazel download from Dockerfile.dev.
+  BAZELISK_HOME: /root/.cache/bazelisk
 on:
   push:
     branches: [ "main" ]
@@ -71,7 +74,6 @@ jobs:
       - &setup_bazel_step
         uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
-          bazelisk-cache: true
           disk-cache: ${{ runner.os }}-${{ github.workflow }}-${{ matrix.name }}
           repository-cache: true
           cache-save: ${{ inputs.rebuildDiskCache || false }}
