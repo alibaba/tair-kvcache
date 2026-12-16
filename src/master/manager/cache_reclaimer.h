@@ -26,6 +26,7 @@
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/delete_limits.h"
 #include "src/master/manager/schedule_plan_executor.h"
+#include "src/master/meta/cache_location.h"
 #include "src/master/meta/types.h"
 #include "src/master/metrics/metrics_registry.h"
 
@@ -556,6 +557,11 @@ private:
         std::int64_t lru_time_us;
     };
 
+    struct GroupLruSelectedCandidate {
+        GroupLruCandidate candidate;
+        CacheLocationMap locations;
+    };
+
     struct SamplingResult {
         ErrorCode ec{ErrorCode::EC_ERROR};
         ReclaimCandidateVector candidates;
@@ -592,12 +598,13 @@ private:
         const std::size_t window_size;
         std::vector<GroupLruInstanceState> states;
         std::vector<GroupLruCandidate> samples;
-        std::vector<GroupLruCandidate> selected;
+        std::vector<GroupLruSelectedCandidate> selected;
         std::chrono::steady_clock::time_point deadline;
         std::size_t usable_samples{0};
         std::size_t next{0};
         std::size_t window_end{0};
         std::vector<std::uint8_t> eligible;
+        CacheLocationMapVector window_locations;
         GroupLruCollectionStats stats;
     };
 
@@ -855,7 +862,9 @@ private:
                          bool eligibility_only,
                          bool maintenance_read,
                          CacheLocationDelRequest *output = nullptr,
-                         std::size_t *out_quota_deferred_keys = nullptr) noexcept;
+                         std::size_t *out_quota_deferred_keys = nullptr,
+                         CacheLocationMapVector *out_loc_maps = nullptr,
+                         const CacheLocationMapVector *prefetched_loc_maps = nullptr) noexcept;
 
     /**
      * @brief 评估并执行一个 instance group 的多层存储迁移（水位触发）。

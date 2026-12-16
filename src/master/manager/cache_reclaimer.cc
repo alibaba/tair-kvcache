@@ -1545,7 +1545,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                      bool eligibility_only,
                                      bool maintenance_read,
                                      CacheLocationDelRequest *output,
-                                     std::size_t *out_quota_deferred_keys) noexcept {
+                                     std::size_t *out_quota_deferred_keys,
+                                     CacheLocationMapVector *out_loc_maps,
+                                     const CacheLocationMapVector *prefetched_loc_maps) noexcept {
     const std::string &ins_id = instance_info->instance_id();
     const std::string &ins_gr = instance_info->instance_group_name();
 
@@ -1556,6 +1558,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     out_create_age_stats = AgeStats{};
     if (out_quota_deferred_keys) {
         *out_quota_deferred_keys = 0;
+    }
+    if (out_loc_maps) {
+        out_loc_maps->clear();
     }
 
     DeleteDemand scratch;
@@ -1576,36 +1581,41 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     }
 
-    // get the location map of each block in the batch
-    std::vector<CacheLocationMap> loc_maps;
-    if (maintenance_read) {
-        const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (!indexer) {
-            return false;
+    // get the location map of each block in the batch (or reuse fresh prefetched maps)
+    CacheLocationMapVector fetched_loc_maps;
+    const CacheLocationMapVector *loc_maps_ptr = prefetched_loc_maps;
+    if (loc_maps_ptr == nullptr) {
+        if (maintenance_read) {
+            const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
+            if (!indexer) {
+                return false;
+            }
+            const auto result = indexer->GetLocationMapsForMaintenance(request_context, batch, fetched_loc_maps);
+            if (result.error_codes.size() != batch.size() ||
+                std::any_of(result.error_codes.begin(), result.error_codes.end(), [](const auto ec) {
+                    return ec != ErrorCode::EC_OK && ec != ErrorCode::EC_NOENT;
+                })) {
+                LOG_WITH_ID(WARN, "maintenance location read failed");
+                return false;
+            }
+        } else {
+            const auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(ins_id);
+            if (meta_searcher == nullptr) {
+                LOG_WITH_ID(WARN, "meta searcher is nullptr");
+                return false;
+            }
+            const BlockMask blk_mask(std::in_place_type<BlockMaskVector>, batch.size(), false);
+            assert(std::holds_alternative<BlockMaskVector>(blk_mask));
+            if (const auto ec = meta_searcher->BatchGetLocation(request_context, batch, blk_mask, fetched_loc_maps);
+                ec != ErrorCode::EC_OK) {
+                LOG_WITH_ID(WARN, "get cache location maps failed, error code: [%d]", static_cast<std::int32_t>(ec));
+                return false;
+            }
         }
-        const auto result = indexer->GetLocationMapsForMaintenance(request_context, batch, loc_maps);
-        if (result.error_codes.size() != batch.size() ||
-            std::any_of(result.error_codes.begin(), result.error_codes.end(), [](const auto ec) {
-                return ec != ErrorCode::EC_OK && ec != ErrorCode::EC_NOENT;
-            })) {
-            LOG_WITH_ID(WARN, "maintenance location read failed");
-            return false;
-        }
-    } else {
-        const auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(ins_id);
-        if (meta_searcher == nullptr) {
-            LOG_WITH_ID(WARN, "meta searcher is nullptr");
-            return false;
-        }
-        const BlockMask blk_mask(std::in_place_type<BlockMaskVector>, batch.size(), false);
-        assert(std::holds_alternative<BlockMaskVector>(blk_mask));
-        if (const auto ec = meta_searcher->BatchGetLocation(request_context, batch, blk_mask, loc_maps);
-            ec != ErrorCode::EC_OK) {
-            LOG_WITH_ID(WARN, "get cache location maps failed, error code: [%d]", static_cast<std::int32_t>(ec));
-            return false;
-        }
+        loc_maps_ptr = &fetched_loc_maps;
     }
 
+    const auto &loc_maps = *loc_maps_ptr;
     if (loc_maps.size() != batch.size()) {
         LOG_WITH_ID(WARN,
                     "get cache location maps failed: result vec size [%zu] not match batch size [%zu]",
@@ -1840,6 +1850,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer && indexer->SupportsWriteSession()) {
             METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(keys_to_touch);
         }
+    }
+    if (out_loc_maps != nullptr && prefetched_loc_maps == nullptr) {
+        *out_loc_maps = std::move(fetched_loc_maps);
     }
     if (create_age_count == 0) {
         out_create_age_stats.Clear();
