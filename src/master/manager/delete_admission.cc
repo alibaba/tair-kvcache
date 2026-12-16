@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 
+#include "src/master/common/standard_uri.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/data_storage/data_storage_manager.h"
-#include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/reclaim_storage.h"
 
 namespace kv_cache_manager {
@@ -95,13 +96,13 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     const auto type = ToBaseType(loc.type());
     const bool uses_cluster_quota = UsesReclaimClusterQuota(type);
     for (const auto &spec : loc.location_specs()) {
-        DataStorageUri uri(spec.uri());
         uint64_t bytes = 0;
-        if (uri.Valid()) {
-            uri.GetParamAs<uint64_t>("size", bytes);
-            cost.size.bytes = Sum(cost.size.bytes, bytes);
-            if (uses_cluster_quota && cost.storage.empty()) {
-                cost.storage = uri.GetHostName();
+        StandardUri::ExtractValidParamAs<uint64_t>(spec.uri(), "size", bytes);
+        cost.size.bytes = Sum(cost.size.bytes, bytes);
+        if (uses_cluster_quota && cost.storage.empty()) {
+            std::string_view hostname;
+            if (StandardUri::ExtractHostName(spec.uri(), hostname)) {
+                cost.storage.assign(hostname.data(), hostname.size());
             }
         }
     }
@@ -386,8 +387,14 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
 
 bool DeleteReservation::UsesLegacyBackend(const CacheLocation &location) const {
     const auto &specs = location.location_specs();
-    return !legacy_storages_.empty() && !specs.empty() &&
-           legacy_storages_.count(DataStorageUri(specs.front().uri()).GetHostName()) != 0;
+    if (legacy_storages_.empty() || specs.empty()) {
+        return false;
+    }
+    std::string_view hostname;
+    if (!StandardUri::ExtractHostName(specs.front().uri(), hostname)) {
+        return false;
+    }
+    return legacy_storages_.count(std::string(hostname)) != 0;
 }
 
 std::shared_ptr<DeleteReservation>

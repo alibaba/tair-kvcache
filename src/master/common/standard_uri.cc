@@ -52,6 +52,22 @@ std::string_view ConsumeField(std::string_view &text, char delimiter) {
     return field;
 }
 
+std::string_view ScanQueryParam(std::string_view uri, std::string_view key) {
+    const size_t query_start = uri.find('?');
+    if (query_start == std::string_view::npos) {
+        return {};
+    }
+    uri.remove_prefix(query_start + 1);
+    std::string_view last_value;
+    while (!uri.empty()) {
+        std::string_view value = ConsumeField(uri, '&');
+        if (ConsumeField(value, '=') == key) {
+            last_value = value;
+        }
+    }
+    return last_value;
+}
+
 std::string FormatUri(const std::string &protocol,
                       const std::string &user_info,
                       const std::string &hostname,
@@ -176,19 +192,18 @@ std::string_view StandardUri::ExtractParam(std::string_view uri, std::string_vie
     if (!ParseAuthority(uri, protocol, user_info, hostname, port)) {
         return {};
     }
-    const size_t query_start = uri.find('?');
-    if (query_start == std::string_view::npos) {
+    return ScanQueryParam(uri, key);
+}
+
+std::string_view StandardUri::ExtractValidParam(std::string_view uri, std::string_view key) {
+    std::string_view protocol;
+    std::string_view user_info;
+    std::string_view hostname;
+    int64_t port = 0;
+    if (!ParseAuthority(uri, protocol, user_info, hostname, port) || protocol.empty()) {
         return {};
     }
-    uri.remove_prefix(query_start + 1);
-    std::string_view last_value;
-    while (!uri.empty()) {
-        std::string_view value = ConsumeField(uri, '&');
-        if (ConsumeField(value, '=') == key) {
-            last_value = value;
-        }
-    }
-    return last_value;
+    return ScanQueryParam(uri, key);
 }
 
 std::string StandardUri::ToUriString() const {
