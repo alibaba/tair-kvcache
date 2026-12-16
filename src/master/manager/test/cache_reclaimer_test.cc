@@ -3985,6 +3985,44 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(800, effective_bytes.Get());
 }
 
+TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalReservation) {
+    auto group = InstanceGroupFactory();
+    auto instance = InstanceInfoFactory();
+    rm_->instance_group_configs_[group->name()] = group;
+    group->set_adaptive_reclaim_enabled(true);
+    group->set_adaptive_reclaim_locations_per_provider(1);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+    batch_get_loc_out_maps = {{{"a", MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8")},
+                               {"b", MakeCacheLocation("b", CLS_SERVING, type, "pace://ssd/2?size=8")}}};
+    std::vector<std::vector<std::string>> ids;
+    CacheReclaimer::BytesByStorageType bytes{};
+    CacheReclaimer::CountsByStorageType counts{};
+    CacheReclaimer::AgeStats ages;
+    uint64_t keys = 0;
+    CacheLocationDelRequest selection;
+    auto select = [&] {
+        return cache_reclaimer_->FilterLocIDImpl(
+            request_context_.get(), instance, {1}, {}, ids, bytes, counts, keys, ages, false, false, &selection);
+    };
+    ASSERT_TRUE(select());
+    ASSERT_EQ(1u, ids.at(0).size());
+    auto &admission = spe_->Deletes();
+    auto pending = admission.TryReserve(DeleteSource::Reclaimer, selection.demand);
+    ASSERT_TRUE(pending && pending->protocol);
+
+    group->set_adaptive_reclaim_enabled(false);
+    ASSERT_TRUE(select());
+    EXPECT_EQ(2u, ids.at(0).size());
+    EXPECT_EQ(0u, selection.demand.retry_bytes);
+    EXPECT_TRUE(pending->Active());
+    group->set_adaptive_reclaim_enabled(true);
+    ASSERT_TRUE(select());
+    EXPECT_TRUE(ids.at(0).empty());
+    pending->Finish();
+    ASSERT_TRUE(select());
+    EXPECT_EQ(1u, ids.at(0).size());
+}
+
 TEST_F(CacheReclaimerTest, FreeBusyMemoryFiltersBeforeAdmissionAndWorkerPermitsAreShared) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     auto a = MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8");

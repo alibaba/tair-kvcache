@@ -122,15 +122,23 @@ private:
     using Clock = std::chrono::steady_clock;
     struct SizeGauges {
         Gauge locations, bytes;
+        std::optional<DeleteSize> last{};
         void Set(DeleteSize size) {
-            locations = static_cast<double>(size.locations);
-            bytes = static_cast<double>(size.bytes);
+            if (!last || last->locations != size.locations || last->bytes != size.bytes) {
+                locations = static_cast<double>(size.locations);
+                bytes = static_cast<double>(size.bytes);
+                last = size;
+            }
         }
+    };
+    struct WindowBlocks {
+        Counter group, cooldown, recovery;
     };
     struct Bucket {
         DeleteSize used;
         ReclaimProviderCount providers;
         bool adaptive{false};
+        // Only used to bound recovery. A reporting request never supplies its group settings.
         DeleteSize recovery_per_provider;
         DeleteSize baseline;
         DeleteSize effective;
@@ -146,7 +154,8 @@ private:
                           uint64_t retry_bytes,
                           bool empty,
                           DeleteBlockReason *reason) const;
-    bool FitsBucketLocked(const std::string &key,
+    bool FitsBucketLocked(DeleteSource source,
+                          const std::string &key,
                           DeleteSize size,
                           DeleteSize per_provider,
                           bool empty,
@@ -175,6 +184,7 @@ private:
     std::array<DeleteSourceLimit, 3> used_{};
     std::map<std::string, Bucket> buckets_;
     Clock::time_point next_idle_prune_{};
+    std::array<WindowBlocks, 3> window_blocks_;
     Counter trim_wait_count_, trim_wait_us_;
     bool paused_{false};
 };

@@ -709,7 +709,7 @@ TEST_F(FreeBusyDeleteTest, LegacyPaceDeletesBareLocationsAndRetainsIdentityDurin
     EXPECT_EQ((std::vector<std::vector<uint64_t>>{{20}, {20}}), current->calls);
 }
 
-TEST_F(FreeBusyDeleteTest, GroupsCanSwitchModesWithoutChangingOutstandingReservations) {
+TEST_F(FreeBusyDeleteTest, AdaptiveAndCompatibilityModesShareOutstandingSourceUsage) {
     DeleteLimits limits;
     limits.protocol = false;
     limits.cluster = {1, 10};
@@ -1005,6 +1005,114 @@ TEST_F(FreeBusyDeleteTest, PerGroupWindowsShareClusterUsageAndBusyRecovery) {
     EXPECT_EQ(10u, ReclaimWindowPerProvider(&group).bytes);
     group.set_adaptive_reclaim_bytes_per_provider(0);
     EXPECT_EQ(50ULL << 30, ReclaimWindowPerProvider(&group).bytes);
+}
+
+TEST_F(FreeBusyDeleteTest, PerProviderSettingsAreCappedIndependentlyWithoutOverflow) {
+    auto backend = Backend("pool", {});
+    backend->Endpoint("shared", "");
+    backend->providers = {2, std::chrono::steady_clock::now()};
+    auto &admission = executor->Deletes();
+    const auto reserve = [&](DeleteSize per_provider, DeleteSize size) {
+        DeleteDemand request;
+        request.per_provider = per_provider;
+        request.Add({"pool", "endpoint/shared", size, 0, backend});
+        return admission.TryReserve(DeleteSource::GC, request);
+    };
+    const auto cap = admission.limits.cluster;
+    EXPECT_FALSE(reserve({UINT64_MAX, 10}, {2, 21}));
+    EXPECT_FALSE(reserve({1, UINT64_MAX}, {3, 1}));
+    auto full = reserve({UINT64_MAX, UINT64_MAX}, cap);
+    ASSERT_TRUE(full);
+    EXPECT_FALSE(reserve({UINT64_MAX, UINT64_MAX}, {1, 1}));
+}
+
+TEST_F(FreeBusyDeleteTest, SmallGroupBusyHalvesEndpointUsageRegardlessOfLastAdmissionCheck) {
+    using Clock = std::chrono::steady_clock;
+    auto backend = Backend("pool", {});
+    backend->Endpoint("shared", "");
+    backend->providers = {1, Clock::now()};
+    auto &admission = executor->Deletes();
+    const auto demand = [&](uint64_t limit, uint64_t count) {
+        DeleteDemand request;
+        request.per_provider = {limit, 10 * limit};
+        request.Add({"pool", "endpoint/shared", {count, 10 * count}, 0, backend});
+        return request;
+    };
+    const auto blocks = [&](const char *source, const char *reason) {
+        return metrics_registry_
+            ->GetCounter("delete_admission.window_block_count", {{"source", source}, {"reason", reason}})
+            .Get();
+    };
+    auto small = admission.TryReserve(DeleteSource::GC, demand(100, 10));
+    auto large = admission.TryReserve(DeleteSource::Reclaimer, demand(1800, 1190));
+    ASSERT_TRUE(small && large);
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::GC, demand(100, 1)));
+    EXPECT_EQ(1u, blocks("gc", "group"));
+    small->Feedback("pool", 60000);
+    auto &bucket = admission.buckets_.at("endpoint/shared");
+    EXPECT_EQ(600u, bucket.effective.locations);
+    EXPECT_EQ(6000u, bucket.effective.bytes);
+    small->Finish();
+    large->Finish();
+
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand(100, 1)));
+    EXPECT_EQ(1u, blocks("trim", "cooldown"));
+    bucket.cooldown = bucket.observe = Clock::now();
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::GC, demand(100, 101)));
+    EXPECT_EQ(2u, blocks("gc", "group"));
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Reclaimer, demand(1800, 601)));
+    EXPECT_EQ(1u, blocks("reclaimer", "recovery"));
+    auto second = admission.TryReserve(DeleteSource::GC, demand(100, 10));
+    auto rest = admission.TryReserve(DeleteSource::Reclaimer, demand(1800, 590));
+    ASSERT_TRUE(second && rest);
+    second->Feedback("pool", 60000);
+    EXPECT_EQ(300u, bucket.effective.locations);
+    EXPECT_EQ(3000u, bucket.effective.bytes);
+    admission.SetPaused(true);
+    EXPECT_EQ(0u, bucket.recovery_per_provider.locations);
+    EXPECT_EQ(0u, bucket.recovery_per_provider.bytes);
+}
+
+TEST_F(FreeBusyDeleteTest, BusyAfterGroupUpdateDoesNotRestoreTheReservationsOldWindow) {
+    using Clock = std::chrono::steady_clock;
+    auto backend = Backend("pool", {});
+    backend->Endpoint("shared", "");
+    backend->providers = {1, Clock::now()};
+    auto &admission = executor->Deletes();
+    InstanceGroup group;
+    group.set_adaptive_reclaim_locations_per_provider(1800);
+    group.set_adaptive_reclaim_bytes_per_provider(18000);
+    const auto reserve = [&](uint64_t count) {
+        DeleteDemand request;
+        request.per_provider = ReclaimWindowPerProvider(&group);
+        request.Add({"pool", "endpoint/shared", {count, 10 * count}, 0, backend});
+        return admission.TryReserve(DeleteSource::Reclaimer, request);
+    };
+    auto previous = reserve(80);
+    ASSERT_TRUE(previous);
+    group.set_adaptive_reclaim_locations_per_provider(100);
+    group.set_adaptive_reclaim_bytes_per_provider(1000);
+    EXPECT_FALSE(reserve(21));
+    previous->Feedback("pool", 60000);
+    previous->Finish();
+    auto &bucket = admission.buckets_.at("endpoint/shared");
+    EXPECT_EQ(40u, bucket.effective.locations);
+    EXPECT_EQ(400u, bucket.effective.bytes);
+    bucket.cooldown = bucket.observe = Clock::now();
+    for (uint64_t expected : {80u, 100u}) {
+        auto fresh = reserve(1);
+        ASSERT_TRUE(fresh);
+        fresh->Feedback("pool", 0);
+        fresh->Finish();
+        bucket.observe = Clock::now();
+        EXPECT_TRUE(reserve(expected));
+        EXPECT_EQ(expected, bucket.effective.locations);
+        EXPECT_EQ(expected * 10, bucket.effective.bytes);
+        EXPECT_FALSE(reserve(expected + 1));
+    }
+    EXPECT_EQ(0, bucket.interval.count());
+    EXPECT_EQ(0u, bucket.recovery_per_provider.locations);
+    EXPECT_EQ(0u, bucket.recovery_per_provider.bytes);
 }
 
 TEST_F(FreeBusyDeleteTest, ProviderGrowthRespectsBusyAndRecoveryUsesTheLatestClusterSample) {
