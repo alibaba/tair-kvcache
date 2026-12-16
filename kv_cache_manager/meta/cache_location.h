@@ -17,12 +17,12 @@
 #include <variant>
 #include <vector>
 
-#include "rapidjson/document.h"
-#include "rapidjson/stringbuffer.h"
-#include "rapidjson/writer.h"
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/data_storage/common_define.h"
 #include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
+#include "rapidjson/document.h"
+#include "rapidjson/stringbuffer.h"
+#include "rapidjson/writer.h"
 
 namespace kv_cache_manager {
 
@@ -52,8 +52,11 @@ private:
 
 class SpecNameTable {
 public:
+    static constexpr size_t kMaxEventReportSpecNameBytes = 256;
+
     static SpecNameTable &Default();
     // ID 0 denotes the empty name. TryIntern returns false on exhaustion.
+    bool TryFind(std::string_view name, uint32_t &out_id) const noexcept;
     bool TryIntern(std::string_view name, uint32_t &out_id);
     uint32_t Intern(std::string_view name);
 
@@ -75,7 +78,7 @@ private:
 
     std::array<std::unique_ptr<Chunk>, kMaxEntries / kChunkSize> chunks_;
     std::atomic<uint32_t> published_{1};
-    std::shared_mutex mutex_;
+    mutable std::shared_mutex mutex_;
     std::unordered_map<std::string_view, uint32_t> ids_;
 };
 

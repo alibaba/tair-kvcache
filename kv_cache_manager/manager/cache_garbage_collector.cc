@@ -921,6 +921,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     std::vector<ServingProbe> serving_probes;
     // Both probe keys and URI views borrow from this batch until MightExist completes.
     std::deque<std::string> probe_uris;
+    std::string scratch;
     std::map<StorageProbeKey, StorageProbeBatch> storage_probe_batches;
     std::vector<EventReportProbeEntry> event_report_probe_entries;
     std::map<DataStorageType, EventReportProbeBatch> event_report_probe_batches;
@@ -1027,7 +1028,12 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 }
             }
             for (size_t j = 0; j < spec_count; ++j) {
-                const std::string_view uri = location->SpecUriView(j, probe_uris.emplace_back());
+                std::string_view uri = location->SpecUriView(j, scratch);
+                if (!scratch.empty() && uri.data() == scratch.data()) {
+                    probe_uris.push_back(std::move(scratch));
+                    scratch.clear();
+                    uri = probe_uris.back();
+                }
                 std::string_view host;
                 if (!StandardUri::ExtractHostName(uri, host) || host.empty()) {
                     continue;
@@ -1126,7 +1132,6 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     ServingProbe &probe = serving_probes[spec_indexes[offset + i]];
                     // A location-level miss identifies a specific URI only for a single-spec location.
                     if (probe.location->SpecCount() == 1) {
-                        std::string scratch;
                         const DataStorageUri uri(probe.location->SpecUriView(0, scratch));
                         probe.confirmed_missing_uris.insert(uri.ToUriString());
                     }

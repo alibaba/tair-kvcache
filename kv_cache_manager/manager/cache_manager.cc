@@ -3822,8 +3822,10 @@ private:
     struct DeltaSpecMutation {
         bool is_add = false;
         LocationSpec spec;
+        std::string_view delete_spec_name;
         std::uint64_t size = 0;
         size_t next = std::numeric_limits<size_t>::max();
+        std::string_view SpecName() const noexcept { return is_add ? std::string_view(spec.name()) : delete_spec_name; }
     };
     struct DeltaEventMutation {
         std::uint32_t event_index = 0;
@@ -3936,7 +3938,7 @@ private:
     }
 
     bool ResolveEventSpecNameId(std::string_view name, uint32_t &out_id) {
-        if (name.empty()) {
+        if (name.empty() || name.size() > SpecNameTable::kMaxEventReportSpecNameBytes) {
             return false;
         }
         const std::unordered_map<std::string_view, uint32_t>::const_iterator it = spec_name_ids_.find(name);
@@ -4239,13 +4241,18 @@ private:
         return {location_index, event_mutation_index};
     }
 
-    void ApplyDeltaSpec(DeltaLocationMutation &location, bool is_add, LocationSpec spec, std::uint64_t size) {
+    void ApplyDeltaSpec(DeltaLocationMutation &location,
+                        bool is_add,
+                        LocationSpec spec,
+                        std::string_view delete_spec_name,
+                        std::uint64_t size) {
         has_materialized_delta_add_ = has_materialized_delta_add_ || is_add;
         has_materialized_delta_delete_ = has_materialized_delta_delete_ || !is_add;
+        const std::string_view target_name = is_add ? std::string_view(spec.name()) : delete_spec_name;
         for (size_t index = location.first_spec; index != kInvalidDeltaIndex;
              index = delta_spec_mutations_[index].next) {
             DeltaSpecMutation &mutation = delta_spec_mutations_[index];
-            if (mutation.spec.name() != spec.name()) {
+            if (mutation.SpecName() != target_name) {
                 continue;
             }
             // An ADD without checksum retains an earlier ADD's checksum in this batch.
@@ -4254,11 +4261,13 @@ private:
             }
             mutation.is_add = is_add;
             mutation.spec = std::move(spec);
+            mutation.delete_spec_name = delete_spec_name;
             mutation.size = size;
             return;
         }
         const size_t mutation_index = delta_spec_mutations_.size();
-        delta_spec_mutations_.push_back(DeltaSpecMutation{is_add, std::move(spec), size, kInvalidDeltaIndex});
+        delta_spec_mutations_.push_back(
+            DeltaSpecMutation{is_add, std::move(spec), delete_spec_name, size, kInvalidDeltaIndex});
         if (location.first_spec == kInvalidDeltaIndex) {
             location.first_spec = mutation_index;
         } else {
@@ -4428,7 +4437,7 @@ private:
             if (!spec.checksum.empty()) {
                 versioned_spec.set_checksum(spec.checksum);
             }
-            ApplyDeltaSpec(location_mutation, true, std::move(versioned_spec), spec.size);
+            ApplyDeltaSpec(location_mutation, true, std::move(versioned_spec), std::string_view{}, spec.size);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4452,14 +4461,13 @@ private:
             per_item_ec_[i] = EC_BADARGS;
             return;
         }
-        std::unordered_set<uint32_t> seen_spec_ids;
+        std::unordered_set<std::string_view> seen_spec_names;
         if (params.spec_names_size() > 1) {
-            seen_spec_ids.reserve(params.spec_names_size());
+            seen_spec_names.reserve(params.spec_names_size());
         }
-        uint32_t name_id = 0;
         for (const std::string &spec_name : params.spec_names()) {
-            if (!ResolveEventSpecNameId(spec_name, name_id) ||
-                (params.spec_names_size() > 1 && !seen_spec_ids.insert(name_id).second)) {
+            if (spec_name.empty() || spec_name.size() > SpecNameTable::kMaxEventReportSpecNameBytes ||
+                (params.spec_names_size() > 1 && !seen_spec_names.insert(spec_name).second)) {
                 per_item_ec_[i] = EC_BADARGS;
                 return;
             }
@@ -4486,12 +4494,8 @@ private:
         if (created_generation) {
             request_created_generation_ = true;
         }
-        if (params.spec_names_size() == 1) {
-            ApplyDeltaSpec(location_mutation, false, LocationSpec(name_id, {}), 0);
-        } else {
-            for (const uint32_t id : seen_spec_ids) {
-                ApplyDeltaSpec(location_mutation, false, LocationSpec(id, {}), 0);
-            }
+        for (const std::string &spec_name : params.spec_names()) {
+            ApplyDeltaSpec(location_mutation, false, LocationSpec(), spec_name, 0);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4736,7 +4740,7 @@ private:
                         if (delete_task.spec_names.empty()) {
                             delete_task.spec_names.reserve(location.spec_count);
                         }
-                        delete_task.spec_names.push_back(mutation.spec.name());
+                        delete_task.spec_names.emplace_back(mutation.delete_spec_name);
                     }
                 }
                 if (add_task.specs.size() > 1) {

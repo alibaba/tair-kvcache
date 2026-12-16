@@ -6709,10 +6709,14 @@ TEST_F(CacheManagerTest, TestReportEventFirstDeleteWithoutSnapshotCreatesReusabl
     delete_event->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
     delete_event->mutable_block_delete()->set_block_key(std::to_string(key));
     delete_event->mutable_block_delete()->set_medium("mem");
-    delete_event->mutable_block_delete()->add_spec_names("tp0");
+    const std::string missing_name = "first_delete_unseen_spec";
+    delete_event->mutable_block_delete()->add_spec_names(missing_name);
 
+    uint32_t name_id = 0;
+    ASSERT_FALSE(SpecNameTable::Default().TryFind(missing_name, name_id));
     const auto [delete_ec, delete_response] = CallReportEvent(delete_request, "first_delete_without_snapshot");
     ASSERT_EQ(EC_OK, delete_ec);
+    EXPECT_FALSE(SpecNameTable::Default().TryFind(missing_name, name_id));
     const std::string version = delete_response.committed_snapshot_version();
     ASSERT_TRUE(SnapshotUriUtils::IsValidSnapshotVersionToken(version));
     EXPECT_TRUE(delete_response.snapshot_required());
@@ -9429,6 +9433,17 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
         {"delete_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->add_spec_names("tp0");
+         }},
+        {"delete_duplicate_unknown_spec_name",
+         [=](proto::meta::EventItem *event, int64_t key, const std::string &) {
+             proto::meta::BlockDeleteEventParams *params = configure_valid_delete(event, key);
+             params->add_spec_names("unseen_duplicate");
+             params->add_spec_names("unseen_duplicate");
+         }},
+        {"delete_oversized_spec_name",
+         [=](proto::meta::EventItem *event, int64_t key, const std::string &) {
+             configure_valid_delete(event, key)
+                 ->set_spec_names(0, std::string(SpecNameTable::kMaxEventReportSpecNameBytes + 1, 'x'));
          }},
         {"snapshot_non_numeric_key",
          [=](auto *event, int64_t key, const std::string &host) {

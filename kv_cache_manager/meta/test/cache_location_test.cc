@@ -13,6 +13,19 @@ static_assert(!std::is_polymorphic_v<CacheLocation>);
 
 class CacheLocationTest : public TESTBASE {};
 
+TEST_F(CacheLocationTest, SpecNameTryFindDoesNotInsert) {
+    SpecNameTable &names = SpecNameTable::Default();
+    uint32_t id = 0;
+    EXPECT_FALSE(names.TryFind("lookup_only", id));
+    ASSERT_TRUE(names.TryIntern("lookup_present", id));
+    uint32_t found = 0;
+    ASSERT_TRUE(names.TryFind("lookup_present", found));
+    EXPECT_EQ(id, found);
+    EXPECT_TRUE(names.TryFind("", found));
+    EXPECT_EQ(0u, found);
+    EXPECT_FALSE(names.TryFind("lookup_only", id));
+}
+
 TEST_F(CacheLocationTest, SpecAccessAndChecksumPreserveValidatedSize) {
     CacheLocation location;
     EXPECT_FALSE(location.HasSpecs());
@@ -51,8 +64,14 @@ TEST_F(CacheLocationTest, OptionalSpecAccessors) {
         uint32_t SpecNameId(size_t) const noexcept override { return 0; }
         void AppendSpecUri(size_t, std::string &) const override { ADD_FAILURE(); }
         size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
-        bool TryGetSpecHostName(size_t i, std::string_view &out) const noexcept override { out = "s"; return i == 1; }
-        bool TryGetSpecSize(size_t i, uint64_t &out) const noexcept override { out = 42; return i == 1; }
+        bool TryGetSpecHostName(size_t i, std::string_view &out) const noexcept override {
+            out = "s";
+            return i == 1;
+        }
+        bool TryGetSpecSize(size_t i, uint64_t &out) const noexcept override {
+            out = 42;
+            return i == 1;
+        }
     };
     CacheLocation loc(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://s"}});
     std::string_view host;
@@ -242,8 +261,6 @@ TEST_F(CacheLocationTest, InvalidJsonFieldsFail) {
         EXPECT_FALSE(location.FromJsonString(json)) << json;
     }
 }
-
-
 
 TEST_F(CacheLocationTest, CopyConstructorPreservesChecksumPresence) {
     CacheLocation original;

@@ -88,18 +88,23 @@ SpecNameTable &SpecNameTable::Default() {
     return *table;
 }
 
-bool SpecNameTable::TryIntern(std::string_view name, uint32_t &out_id) {
+bool SpecNameTable::TryFind(std::string_view name, uint32_t &out_id) const noexcept {
     if (name.empty()) {
         out_id = 0;
         return true;
     }
-    {
-        std::shared_lock lock(mutex_);
-        const std::unordered_map<std::string_view, uint32_t>::const_iterator it = ids_.find(name);
-        if (it != ids_.end()) {
-            out_id = it->second;
-            return true;
-        }
+    std::shared_lock lock(mutex_);
+    const std::unordered_map<std::string_view, uint32_t>::const_iterator it = ids_.find(name);
+    if (it == ids_.end()) {
+        return false;
+    }
+    out_id = it->second;
+    return true;
+}
+
+bool SpecNameTable::TryIntern(std::string_view name, uint32_t &out_id) {
+    if (TryFind(name, out_id)) {
+        return true;
     }
     std::unique_lock lock(mutex_);
     const std::unordered_map<std::string_view, uint32_t>::const_iterator it = ids_.find(name);
@@ -518,8 +523,7 @@ InternedLocationId LocationIdInterner::Intern(const std::string &id, bool *retai
         }
         ids.erase(found);
     }
-    if (ids.size() >= kMaxIdsPerShard && ++shard.full_misses == kSweepInterval) {
-        shard.full_misses = 0;
+    if (ids.size() >= kMaxIdsPerShard && shard.full_misses == 0) {
         for (Ids::iterator it = ids.begin(); it != ids.end();) {
             if (it->second.expired()) {
                 it = ids.erase(it);
@@ -534,6 +538,8 @@ InternedLocationId LocationIdInterner::Intern(const std::string &id, bool *retai
         if (retained) {
             *retained = true;
         }
+    } else if (++shard.full_misses == kSweepInterval) {
+        shard.full_misses = 0;
     }
     return shared;
 }
