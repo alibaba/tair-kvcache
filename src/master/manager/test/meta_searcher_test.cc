@@ -1524,14 +1524,98 @@ TEST_F(MetaSearcherTest, TestSwaWindowsRequireAllSpecsAndAllowShortHistory) {
     }
 }
 
-TEST_F(MetaSearcherTest, TestSwaRejectsUnsupportedOrMissingGroups) {
+TEST_F(MetaSearcherTest, TestSwaIgnoresOtherGroupsAndPreservesFullAndStateRequirements) {
+    const MetaSearcher::KeyVector keys = {120300, 120301, 120302, 120303, 120304, 120305};
+    const std::string host = "swa-extra-groups:80";
+    const std::vector<std::vector<std::string>> specs_by_key = {
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "draft", "draft_swa"},     // Auxiliary specs cannot replace W.
+        {"fa", "fb", "wa"},                     // Window restarts here (len 1).
+        {"fa", "fb", "wa", "draft", "indexer"}, // Complete 2-block window (keys[3..4]).
+        {"fa", "wa", "draft", "draft_swa"},     // Auxiliary specs cannot replace missing F spec fb.
+    };
+    CacheLocationMapVector locations(keys.size());
+    const std::string id = "kvs#event_report_l1p5#mem#" + host;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : specs_by_key[i]) {
+            specs.emplace_back(name, "event_report://" + host + "/mem");
+        }
+        locations[i][id] = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, specs.size(), specs);
+    }
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+    const std::vector<LocationSpecGroup> fw_groups = {
+        LocationSpecGroup("Full", {"fa", "fb"}),
+        LocationSpecGroup("WindowSWA", {"wa"}),
+    };
+    struct Case {
+        MetaSearcher::KeyVector keys;
+        size_t window_blocks;
+        bool eagle;
+        int64_t expected;
+    };
+    const std::vector<Case> cases = {
+        {keys, 2, false, 5},
+        {keys, 2, true, 2},
+        {keys, 3, false, 2},
+        {{keys[5]}, 1, false, 0},
+    };
+    for (size_t extra_groups : {0u, 1u, 2u, 3u}) {
+        SCOPED_TRACE(extra_groups);
+        auto groups = fw_groups;
+        if (extra_groups >= 1) {
+            groups.emplace_back("Draft", std::vector<std::string>{"draft"});
+        }
+        if (extra_groups >= 2) {
+            groups.emplace_back("DraftSWA", std::vector<std::string>{"draft_swa"});
+        }
+        if (extra_groups >= 3) {
+            groups.emplace_back("Indexer", std::vector<std::string>{"indexer"});
+            groups.emplace_back("Linear", std::vector<std::string>{"la"});
+        }
+        for (const auto &test : cases) {
+            SCOPED_TRACE(test.keys.size());
+            SCOPED_TRACE(test.window_blocks);
+            SCOPED_TRACE(test.eagle);
+            for (size_t top_k : {0u, 1u}) {
+                SCOPED_TRACE(top_k);
+                std::vector<MetaSearcher::HostCacheMatch> matches;
+                ASSERT_EQ(
+                    EC_OK,
+                    meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                             test.keys,
+                                                             test.window_blocks,
+                                                             test.eagle,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             top_k,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
+                if (test.expected == 0) {
+                    EXPECT_TRUE(matches.empty());
+                } else {
+                    ASSERT_EQ(1u, matches.size());
+                    EXPECT_EQ(host, matches[0].host_ip_port);
+                    EXPECT_EQ(test.expected, matches[0].local);
+                    EXPECT_EQ(test.expected, matches[0].global);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MetaSearcherTest, TestSwaRejectsMissingRequiredGroups) {
     const std::vector<std::vector<LocationSpecGroup>> invalid_groups = {
         {},
         {LocationSpecGroup("F0", {"f"})},
         {LocationSpecGroup("W0", {"w"})},
         {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("L0", {"w"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("L0", {"l"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("X0", {"x"})},
+        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("Draft", {"d"}), LocationSpecGroup("DraftSWA", {"ds"})},
     };
     for (const auto &groups : invalid_groups) {
         std::vector<MetaSearcher::HostCacheMatch> matches;

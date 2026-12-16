@@ -12841,6 +12841,33 @@ TEST_F(HostCacheStateWithoutP2PTest, MambaIgnoresWindowGroupForLocalTairAndPeerM
     Verify(CacheManager::QueryType::QT_UNSPECIFIED);
 }
 
+TEST_F(HostCacheStateWithoutP2PTest, SwaIgnoresAuxiliaryGroupsForLocalTairAndPeerMatches) {
+    Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
+            {LocationSpecInfo("full", 512),
+             LocationSpecInfo("swa", 512),
+             LocationSpecInfo("draft", 512),
+             LocationSpecInfo("draft_swa", 512)},
+            {LocationSpecGroup("Full", {"full"}),
+             LocationSpecGroup("WindowSWA", {"swa"}),
+             LocationSpecGroup("Draft", {"draft"}),
+             LocationSpecGroup("DraftSWA", {"draft_swa"})},
+            127);
+    // Window is 2 blocks (ceil(127 / 64)). Local F has a gap at 102; local W has a gap at 104.
+    // Auxiliary Draft/DraftSWA specs are sparse and must neither block a valid F/W match
+    // nor substitute for missing F/W specs.
+    Report(101, {"full", "swa"});
+    Report(102, {"swa", "draft", "draft_swa"});
+    Report(103, {"full", "swa"});
+    Report(104, {"full", "draft", "draft_swa"});
+    AddTair(102, "full");
+    AddTair(103, "swa");
+    Report(104, {"swa"}, true);
+
+    // local=1; readable Tair fills 102 full so global reaches 3; Tair + P2P fills 104 swa so global reaches 4.
+    Verify(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA);
+    Verify(CacheManager::QueryType::QT_UNSPECIFIED);
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, SwaRequiresBothFullGroupsBeforeMatchingWindow) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
             {LocationSpecInfo("full0", 512), LocationSpecInfo("full1", 512), LocationSpecInfo("swa", 512)},
