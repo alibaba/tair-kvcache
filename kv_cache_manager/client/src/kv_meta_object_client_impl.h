@@ -1,10 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "kv_cache_manager/client/include/kv_meta_object_client.h"
@@ -18,7 +21,7 @@ public:
                            std::unique_ptr<KvMetaTransferClient> transfer_client,
                            std::uint64_t max_object_bytes,
                            std::int32_t write_timeout_seconds);
-    ~KvMetaObjectClientImpl() override = default;
+    ~KvMetaObjectClientImpl() override { Close(); }
 
     ClientErrorCode SaveObjects(const std::string &trace_id,
                                 const std::vector<std::string> &keys,
@@ -92,6 +95,17 @@ private:
     [[nodiscard]] bool TryBeginOperation(bool require_transfer);
     void EndOperation() noexcept;
 
+    struct PendingRollback {
+        std::string trace;
+        std::string session;
+        std::size_t count;
+        ClientErrorCode failure;
+        std::chrono::steady_clock::time_point expires;
+        WriteDrainProbe drained;
+    };
+    void DeferRollback(PendingRollback request);
+    void RollbackLoop() noexcept;
+
     const std::shared_ptr<const ObjectMeta::Owner> metadata_owner_{std::make_shared<const ObjectMeta::Owner>()};
     std::unique_ptr<KvMetaClient> metadata_client_;
     std::unique_ptr<KvMetaTransferClient> transfer_client_;
@@ -100,6 +114,9 @@ private:
     std::mutex mutex_;
     std::condition_variable lifecycle_condition_;
     std::size_t active_operations_{0};
+    std::list<PendingRollback> rollbacks_;
+    std::thread rollback_worker_;
+    bool stop_rollbacks_{false};
     bool closing_{false};
     bool closed_{false};
 };
