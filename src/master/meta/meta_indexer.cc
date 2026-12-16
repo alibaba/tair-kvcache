@@ -108,6 +108,9 @@ thread_local EphemeralRmwMetricsScratch tls_ephemeral_rmw_metrics_scratch;
 // Reuses a per-thread MetricsRegistry + ServiceMetricsCollector for internal
 // RMW backend calls to avoid per-call heap allocations and metric registration.
 // Falls back to a stack-local instance on nested re-entrancy.
+// NOTE: This is an internal hot-path optimization; callers must reset transient
+// per-call gauges before each backend call, and a future cleanup can replace
+// the ephemeral collector with an explicit backend timing output struct.
 class EphemeralRmwMetricsLease {
 public:
     EphemeralRmwMetricsLease() {
@@ -553,6 +556,12 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
         }
     }
     if (upsert_ecs.empty() || !existing_update_positions.empty()) {
+        auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_searcher, index_serialize_time_us, 0);
+        KVCM_METRICS_COLLECTOR_SET_METRICS(
+            service_metrics_collector, meta_indexer, async_enqueue_timeout_key_count, 0);
+        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, async_enqueue_time_us, 0);
+        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, cache_backend_upsert_time_us, 0);
         const int64_t begin = TimestampUtil::GetCurrentTimeUs();
         std::vector<ErrorCode> backend_ecs = backend_manager_->Upsert(request_context, *backend_batch);
         stats.upsert_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin;
@@ -572,7 +581,6 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwUpsert(const std::string &tra
             }
         }
         int64_t v = 0;
-        auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_GET_METRICS(service_metrics_collector, meta_searcher, index_serialize_time_us, v);
         stats.index_serialize_time_us += v;
         v = 0;
@@ -625,6 +633,10 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
     }
     stats.delete_key_count += static_cast<int64_t>(delete_batch.batch_keys.size());
 
+    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, async_enqueue_timeout_key_count, 0);
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, async_enqueue_time_us, 0);
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, cache_backend_delete_time_us, 0);
     const int64_t begin = TimestampUtil::GetCurrentTimeUs();
     std::vector<ErrorCode> delete_ecs;
     int32_t reclaimed_count = 0;
@@ -642,7 +654,6 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
     }
     stats.delete_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin;
     int64_t v = 0;
-    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_GET_METRICS(service_metrics_collector, meta_indexer, async_enqueue_timeout_key_count, v);
     stats.async_enqueue_timeout_key_count += v;
     v = 0;
