@@ -1426,6 +1426,13 @@ TEST_F(CacheReclaimerTest, TestStartStop) {
     }
 }
 
+TEST_F(CacheReclaimerTest, DestroyWhileWorkersEnterWait) {
+    // Workers start in the constructor, even when Start() is never called.
+    for (int i = 0; i < 64; ++i) {
+        CacheReclaimer reclaimer(1000, 100, 100, 100, 4, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
+}
+
 TEST_F(CacheReclaimerTest, TestFastExiting) {
     cache_reclaimer_->SetSleepIntervalMs(request_context_.get(), 1000);
 
