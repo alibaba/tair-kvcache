@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include "kv_cache_manager/client/src/kv_meta_object_client_impl.h"
 #include "src/master/common/unittest.h"
 #include "src/master/data_storage/kv_meta_uri.h"
+#include "stub.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -162,6 +164,14 @@ public:
     std::vector<std::string> updated_addresses;
     std::function<void()> update_hook;
     std::function<void()> finish_hook;
+    std::function<ClientErrorCode(std::chrono::steady_clock::time_point)> rollback_hook;
+
+    ClientErrorCode FinishWriteWithDeadline(const std::string &trace, const std::string &session,
+                                            const std::vector<bool> &mask,
+                                            std::chrono::steady_clock::time_point deadline) override {
+        if (rollback_hook) return rollback_hook(deadline);
+        return FinishWrite(trace, session, mask);
+    }
     ClientErrorCode start_ec{ER_OK};
     ClientErrorCode finish_ec{ER_OK};
     ClientErrorCode remove_ec{ER_OK};
@@ -219,6 +229,7 @@ private:
 
 class FakeKvMetaTransferClient final : public KvMetaTransferClient {
 public:
+    bool SupportsTransferRanges() const override { return true; }
     ClientErrorCode LoadObjects(const UriStrVec &uris,
                                 const std::vector<std::uint64_t> &value_sizes,
                                 const BlockBuffers &buffers) override {
@@ -250,6 +261,14 @@ public:
             saved_bases.push_back(buffer.iovs.empty() ? nullptr : buffer.iovs.front().base);
         }
         return {save_ec, actual_uris.empty() ? uris : actual_uris};
+    }
+
+    WriteDrainProbe late_drain;
+    std::pair<ClientErrorCode, UriStrVec> SaveWithDrain(
+        const UriStrVec &uris, const std::vector<std::uint64_t> &sizes, const BlockBuffers &buffers,
+        WriteDrainProbe &probe) override {
+        probe = late_drain;
+        return SaveObjects(uris, sizes, buffers);
     }
 
     ClientErrorCode load_ec{ER_OK};
@@ -496,6 +515,113 @@ TEST_F(KvMetaObjectClientTest, BufferSafeReadFailuresPreserveClientReuse) {
     EXPECT_EQ((std::vector<bool>{true, true}), metadata_->finished_keys);
 }
 
+TEST_F(KvMetaObjectClientTest, LateDrainRollsBackTheOriginalSessionWhileCloseWaits) {
+    using namespace std::chrono_literals;
+    metadata_->start_result.write_session_id = "original";
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    transfer_->save_ec = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    auto drained = std::make_shared<std::atomic<bool>>(false);
+    transfer_->late_drain = [drained] { return drained->load(); };
+    std::atomic<int> finishes{0};
+    metadata_->finish_hook = [&] {
+        EXPECT_TRUE(drained->load());
+        EXPECT_EQ("original", metadata_->attempts.back().first);
+        EXPECT_EQ(std::vector<bool>{false}, metadata_->attempts.back().second);
+        ++finishes;
+    };
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, client_->SaveObjects("late", keys_, sizes_, buffers_));
+    EXPECT_EQ(1, transfer_->save_calls);
+    EXPECT_EQ(1, metadata_->start_calls);
+    auto closing = std::async(std::launch::async, [this] { client_->Close(); });
+    EXPECT_EQ(closing.wait_for(50ms), std::future_status::timeout);
+    EXPECT_EQ(finishes.load(), 0);
+    drained->store(true);
+    EXPECT_EQ(closing.wait_for(2s), std::future_status::ready);
+    closing.get();
+    EXPECT_EQ(finishes.load(), 1);
+}
+
+thread_local int rejected_rollbacks = 0;
+void RejectRollback(KvMetaObjectClientImpl *, KvMetaObjectClientImpl::PendingRollback) {
+    ++rejected_rollbacks;
+    throw std::bad_alloc();
+}
+
+TEST_F(KvMetaObjectClientTest, RollbackEnqueueFailurePreservesLocalBufferSafety) {
+    rejected_rollbacks = 0;
+    Stub stub;
+    stub.set(ADDR(KvMetaObjectClientImpl, DeferRollback), RejectRollback);
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    transfer_->late_drain = [] { return true; };
+    for (auto ec : {ER_SDK_ERROR_BUFFER_SAFE, ER_SDK_TIMEOUT_BUFFER_SAFE}) {
+        metadata_->start_result.write_session_id = std::to_string(ec);
+        transfer_->save_ec = ec;
+        const auto result = client_->SaveObjectsWithTransferState("late", keys_, sizes_, buffers_);
+        EXPECT_EQ(ec, result.ec);
+        EXPECT_FALSE(result.data_transfer_may_be_inflight);
+        EXPECT_FALSE(client_->rollback_worker_.joinable());
+        EXPECT_EQ(0, metadata_->finish_calls);
+    }
+    EXPECT_EQ(2, rejected_rollbacks);
+}
+
+TEST_F(KvMetaObjectClientTest, CloseBoundsInflightRollbackRetryAndBacklog) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    transfer_->save_ec = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    transfer_->late_drain = [] { return true; };
+    std::promise<void> started;
+    std::vector<Clock::time_point> deadlines;
+    metadata_->rollback_hook = [&](Clock::time_point deadline) {
+        deadlines.push_back(deadline);
+        if (deadlines.size() == 1) {
+            started.set_value();
+            std::this_thread::sleep_for(250ms);
+            return ER_SERVICE_BUSY;
+        }
+        // Simulate an RPC with a much longer configured timeout. The retry
+        // consumes the remaining close budget. No third attempt may start.
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + 5s));
+        return ER_SERVICE_BUSY;
+    };
+    for (int i = 0; i < 4; ++i) {
+        metadata_->start_result.write_session_id = std::to_string(i);
+        EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, client_->SaveObjects("late", keys_, sizes_, buffers_));
+    }
+    EXPECT_EQ(std::future_status::ready, started.get_future().wait_for(2s));
+    const auto start = Clock::now();
+    client_->Close();
+    EXPECT_LT(Clock::now() - start, 4s);
+    ASSERT_EQ(2u, deadlines.size());
+    EXPECT_LE(deadlines.front(), start + 3s);
+    EXPECT_LE(deadlines.back(), start + 3050ms);
+    EXPECT_GE(deadlines.back(), start + 2900ms);
+}
+
+TEST_F(KvMetaObjectClientTest, DestructionWithoutExplicitCloseJoinsRollbackWorker) {
+    metadata_->start_result.write_session_id = "deferred";
+    metadata_->start_result.key_mask = {true, false};
+    metadata_->start_result.locations = {MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_))};
+    transfer_->save_ec = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    auto drained = std::make_shared<std::atomic<bool>>(false);
+    transfer_->late_drain = [drained] { return drained->load(); };
+    std::atomic<int> finishes{0};
+    metadata_->finish_hook = [&] {
+        EXPECT_EQ("deferred", metadata_->attempts.back().first);
+        EXPECT_EQ(std::vector<bool>{false}, metadata_->attempts.back().second);
+        ++finishes;
+    };
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, client_->SaveObjects("late", keys_, sizes_, buffers_));
+    EXPECT_EQ(0, finishes.load());
+    drained->store(true);
+    client_.reset();
+    EXPECT_EQ(1, finishes.load());
+}
+
 TEST_F(KvMetaObjectClientTest, SavesOnlyMissingObjectsAndCommits) {
     metadata_->start_result.write_session_id = "session";
     metadata_->start_result.key_mask = {true, false};
@@ -668,6 +794,24 @@ TEST_F(KvMetaObjectClientTest, BufferSafeFailuresDoNotReleaseUnconfirmedRemoteAl
         EXPECT_FALSE(result.data_transfer_may_be_inflight);
         EXPECT_EQ(0, metadata_->finish_calls);
     }
+}
+
+TEST_F(KvMetaObjectClientTest, ConfirmedWriteDrainRollsBackSameSessionWithoutReplayingData) {
+    metadata_->start_result.write_session_id = "session";
+    metadata_->start_result.key_mask = {false, false};
+    metadata_->start_result.locations = {
+        MakeLocation(PaceUri(1, sizeof(first_)), sizeof(first_)),
+        MakeLocation(PaceUri(2, sizeof(second_)), sizeof(second_)),
+    };
+    for (const auto ec : {ER_SDK_WRITE_DRAINED, ER_SDK_WRITE_TIMEOUT_DRAINED}) {
+        transfer_->save_ec = ec;
+        const auto result = client_->SaveObjectsWithTransferState("trace", keys_, sizes_, buffers_);
+        EXPECT_EQ(ec == ER_SDK_WRITE_DRAINED ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDK_TIMEOUT_BUFFER_SAFE, result.ec);
+        EXPECT_FALSE(result.data_transfer_may_be_inflight);
+        EXPECT_EQ((std::vector<bool>{false, false}), metadata_->finished_keys);
+    }
+    EXPECT_EQ(2, metadata_->finish_calls);
+    EXPECT_EQ(2, transfer_->save_calls);
 }
 
 TEST_F(KvMetaObjectClientTest, PreIoTransferRejectionsAbortSafely) {

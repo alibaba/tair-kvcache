@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -78,6 +79,10 @@ enum [[nodiscard]] ClientErrorCode : int32_t{
     // Failure with proof that the batch no longer accesses caller buffers.
     ER_SDK_TIMEOUT_BUFFER_SAFE = 119,
     ER_SDK_ERROR_BUFFER_SAFE = 120,
+    // Range write failed before submission or after all local and remote
+    // accesses stopped. Only this stronger proof permits allocation rollback.
+    ER_SDK_WRITE_DRAINED = 121,
+    ER_SDK_WRITE_TIMEOUT_DRAINED = 122,
 };
 
 enum class QueryType : int {
@@ -171,6 +176,12 @@ enum class MemoryType : uint8_t {
     CPU = 0,
     GPU = 1,
 };
+
+enum class TransferDirection { Read, Write };
+
+// Optional failure-only proof. True means no further remote writes are
+// possible. The probe must be nonblocking and must not borrow caller memory.
+using WriteDrainProbe = std::function<bool()>;
 
 // 一块连续的内存，存放一层的 K 或 V 数据
 struct Iov {

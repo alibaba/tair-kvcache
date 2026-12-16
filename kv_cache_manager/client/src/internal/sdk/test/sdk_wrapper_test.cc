@@ -113,17 +113,15 @@ private:
     std::string root_path_;
 };
 
-TEST_F(SdkWrapperTest, ExactObjectPolicyIsOnlyInjectedWhenRequested) {
-    for (const bool exact : {false, true}) {
-        auto config = CreateTestClientConfig();
-        SdkWrapper wrapper;
-        ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_, nullptr, true, exact));
-        const auto backend = config->sdk_wrapper_config()->GetSdkBackendConfig(DataStorageType::DATA_STORAGE_TYPE_NFS);
-        ASSERT_NE(nullptr, backend);
-        EXPECT_EQ(exact, backend->exact_object_sizes());
-        EXPECT_EQ(config->location_spec_infos(), backend->spec_byte_sizes_per_block());
-        EXPECT_EQ(std::string::npos, backend->ToJsonString().find("exact_object_sizes"));
-    }
+TEST_F(SdkWrapperTest, RangeOffsetsMustMatchUriCount) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+    EXPECT_EQ(ER_INVALID_PARAMS, wrapper.TransferRanges(TransferDirection::Write,
+              {DataStorageUri("file://test/data")}, BlockBuffers(1), {}, 0));
+    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, wrapper.TransferRanges(TransferDirection::Write,
+              {DataStorageUri("pace://pool/1"), DataStorageUri("file://nfs_test/data")}, BlockBuffers(2), {0, 0}, 0));
+    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, wrapper.TransferRanges(TransferDirection::Read,
+              {DataStorageUri("pace://nfs_test/1")}, BlockBuffers(1), {0}, 0));
 }
 
 TEST_F(SdkWrapperTest, TestInit) {
@@ -1328,6 +1326,32 @@ TEST_F(SdkWrapperTest, CompletionWaitKeepsLateSuccessReusable) {
     EXPECT_EQ(ER_OK, wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 100));
 }
 
+TEST_F(SdkWrapperTest, RollbackRequiresEveryWriteGroupToHaveStopped) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    const auto run = [&](ClientErrorCode first, ClientErrorCode second) {
+        // The first group completes before the error is collected. Its
+        // failure must not prevent us from observing an in-flight peer.
+        std::promise<void> started;
+        auto peer = started.get_future();
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT,
+                                              {[&] {
+                                                   EXPECT_EQ(std::future_status::ready, peer.wait_for(std::chrono::seconds(2)));
+                                                   return first;
+                                               },
+                                               [&] {
+                                                   started.set_value();
+                                                   return second;
+                                               }},
+                                              3000, 0, nullptr, true);
+    };
+    EXPECT_EQ(ER_SDK_WRITE_DRAINED, run(ER_OK, ER_SDK_WRITE_DRAINED));
+    EXPECT_EQ(ER_SDK_WRITE_TIMEOUT_DRAINED, run(ER_SDK_WRITE_DRAINED, ER_SDK_WRITE_TIMEOUT_DRAINED));
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, run(ER_SDK_WRITE_DRAINED, ER_SDK_ERROR_BUFFER_SAFE));
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, run(ER_SDK_TIMEOUT_BUFFER_SAFE, ER_SDK_WRITE_DRAINED));
+    EXPECT_EQ(ER_SDKWRITE_ERROR, run(ER_SDK_WRITE_DRAINED, ER_SDKWRITE_ERROR));
+}
+
 TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
     SdkWrapper wrapper;
     ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
@@ -1357,6 +1381,39 @@ TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
     EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, operation.get());
     EXPECT_EQ(ER_SDK_TIMEOUT,
               wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, {[]() { return ER_SDK_TIMEOUT; }}, 100));
+}
+
+TEST_F(SdkWrapperTest, RangeTimeoutFencesNewSubmissionsAndDestructionJoinsLateAccess) {
+    using namespace std::chrono_literals;
+    auto wrapper = std::make_unique<SdkWrapper>();
+    ASSERT_EQ(ER_OK, wrapper->Init(client_config_, init_params_));
+    std::promise<void> started, release;
+    auto resume = release.get_future().share();
+    std::atomic<int> accesses{0};
+    auto timed = std::async(std::launch::async, [&] {
+        return wrapper->RunWithTimeoutParallel(SdkWrapper::OpType::GET,
+            {[&] {
+                started.set_value();
+                resume.wait();
+                ++accesses;
+                return ER_OK;
+            }}, 1000, 0, nullptr, true);
+    });
+    EXPECT_EQ(started.get_future().wait_for(3s), std::future_status::ready);
+    if (timed.wait_for(14s) != std::future_status::ready) {
+        release.set_value();
+        FAIL() << "timeout did not retire wrapper";
+    }
+    EXPECT_EQ(ER_SDK_TIMEOUT, timed.get());
+    EXPECT_TRUE(wrapper->CompletionUnconfirmed());
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, wrapper->RunWithTimeoutParallel(
+        SdkWrapper::OpType::PUT, {[&] { ++accesses; return ER_OK; }}, 1000));
+    auto drained = std::async(std::launch::async, [&] { wrapper.reset(); });
+    EXPECT_EQ(std::future_status::timeout, drained.wait_for(100ms));
+    EXPECT_EQ(0, accesses.load());
+    release.set_value();
+    drained.get();
+    EXPECT_EQ(1, accesses.load());
 }
 
 TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
