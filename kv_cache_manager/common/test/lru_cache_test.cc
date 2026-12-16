@@ -596,4 +596,60 @@ TEST_F(LRUCacheTest, EntriesWithPriority) {
     ValidateLRUList({"x", "y", "g", "z", "d", "m"}, 2, 2, 2);
 }
 
+TEST_F(LRUCacheTest, ApplyToOldestKeyValuesInShardPreservesOrderAndHandlesBounds) {
+    NewCache(10, 0.0, 1.0);
+    int v1 = 101;
+    int v2 = 202;
+    int v3 = 303;
+    ASSERT_EQ(EC_OK, cache_->Insert("k1", 0, &v1, &kNoopCacheItemHelper, 1, nullptr, Cache::Priority::LOW));
+    ASSERT_EQ(EC_OK, cache_->Insert("k2", 0, &v2, &kNoopCacheItemHelper, 1, nullptr, Cache::Priority::LOW));
+    ASSERT_EQ(EC_OK, cache_->Insert("k3", 0, &v3, &kNoopCacheItemHelper, 1, nullptr, Cache::Priority::LOW));
+    ASSERT_TRUE(Lookup("k1")); // order from oldest to newest: k2, k3, k1
+
+    EXPECT_EQ(0u, cache_->ApplyToOldestKeyValues(0, [](const std::string_view &, Cache::ObjectPtr) {}));
+    EXPECT_EQ(0u, cache_->ApplyToOldestKeyValues(2, nullptr));
+
+    std::vector<std::pair<std::string, int>> visited;
+    const size_t n = cache_->ApplyToOldestKeyValues(2, [&visited](const std::string_view &key, Cache::ObjectPtr value) {
+        visited.emplace_back(std::string(key), *static_cast<int *>(value));
+    });
+    EXPECT_EQ(2u, n);
+    ASSERT_EQ(2u, visited.size());
+    EXPECT_EQ("k2", visited[0].first);
+    EXPECT_EQ(202, visited[0].second);
+    EXPECT_EQ("k3", visited[1].first);
+    EXPECT_EQ(303, visited[1].second);
+    // Visiting oldest entries must not promote them in the LRU list.
+    ValidateLRUList({"k2", "k3", "k1"}, 0, 3, 0);
+
+    // Exercise LRUCache + CacheWrapper forwarding and out-of-range shard_id.
+    LRUCacheOptions opts;
+    opts.capacity = 4096;
+    opts.num_shard_bits = 1;
+    auto shared_cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, shared_cache);
+    class TestCacheWrapper final : public CacheWrapper {
+    public:
+        explicit TestCacheWrapper(std::shared_ptr<Cache> target) : CacheWrapper(std::move(target)) {}
+        const char *Name() const override { return "TestCacheWrapper"; }
+    };
+    TestCacheWrapper wrapper(shared_cache);
+
+    int w1 = 42;
+    ASSERT_EQ(EC_OK, wrapper.Insert("wk1", &w1, &kNoopCacheItemHelper, 1));
+    EXPECT_EQ(0u, wrapper.ApplyToOldestKeyValuesInShard(99, 1, [](const std::string_view &, Cache::ObjectPtr) {}));
+    EXPECT_EQ(0u, wrapper.ApplyToOldestKeyValuesInShard(0, 0, [](const std::string_view &, Cache::ObjectPtr) {}));
+    EXPECT_EQ(0u, wrapper.ApplyToOldestKeyValuesInShard(0, 1, nullptr));
+
+    size_t total_found = 0;
+    for (uint32_t s = 0; s < (1u << opts.num_shard_bits); ++s) {
+        total_found += wrapper.ApplyToOldestKeyValuesInShard(
+            s, 4, [&w1](const std::string_view &key, Cache::ObjectPtr value) {
+                EXPECT_EQ("wk1", key);
+                EXPECT_EQ(&w1, value);
+            });
+    }
+    EXPECT_EQ(1u, total_found);
+}
+
 } // namespace kv_cache_manager

@@ -387,6 +387,12 @@ public: // other function definitions
     // Returns the number of keys actually collected.
     size_t GetOldestKeys(size_t count, std::vector<std::string> &out_keys);
 
+    // Applies `callback` to up to `count` oldest in-cache entries from oldest to
+    // newest while holding the shard mutex, without modifying LRU order.
+    size_t ApplyToOldestKeyValues(
+        size_t count,
+        const std::function<void(const std::string_view &key, Cache::ObjectPtr value)> &callback);
+
     // Applies `callback` to the next `count` entries in an oldest-to-newest
     // sampling scan while holding the shard mutex. A scan may wrap once but
     // visits each entry at most once. The independent cursor is advanced
@@ -554,6 +560,11 @@ public:
 
     // Returns up to `count` oldest keys from the specified shard.
     size_t GetOldestKeysInShard(uint32_t shard_id, size_t count, std::vector<std::string> &out_keys) override;
+
+    size_t ApplyToOldestKeyValuesInShard(
+        uint32_t shard_id,
+        size_t count,
+        const std::function<void(const std::string_view &key, ObjectPtr value)> &callback) override;
 
     size_t ApplyToNextOldestEntriesInShard(
         uint32_t shard_id,

@@ -416,6 +416,11 @@ private:
     }
 
     size_t CollectOldestKeysFromShard(uint32_t shard_id, size_t count, std::vector<KeyType> &out_keys);
+    ErrorCode CollectOldestCandidatesFromShard(uint32_t shard_id,
+                                               size_t count,
+                                               bool require_read_success,
+                                               ReclaimCandidateVector &out_candidates,
+                                               size_t &out_visited);
     ErrorCode
     CreateAndInsert(std::string_view key_sv, const CacheLocationMap &locations, const PropertyMap &properties);
     ErrorCode
