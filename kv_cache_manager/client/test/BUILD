@@ -39,7 +39,9 @@ cc_test(
 cc_test(
     name = "KvMetaObjectClientTest",
     srcs = ["kv_meta_object_client_test.cc"],
+    copts = ["-fno-access-control"],
     deps = [
+        "@cpp_stub",
         "//kv_cache_manager/client:kv_meta_object_client_impl",
         "//src/master/common:unittest",
         "//src/master/data_storage:common_define",

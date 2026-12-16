@@ -42,6 +42,16 @@ public:
                                                               const std::vector<std::uint64_t> &value_sizes,
                                                               const BlockBuffers &object_buffers) = 0;
 
+    virtual std::pair<ClientErrorCode, UriStrVec> SaveWithDrain(
+        const UriStrVec &uris, const std::vector<std::uint64_t> &sizes,
+        const BlockBuffers &buffers, WriteDrainProbe &late_drain) {
+        late_drain = {};
+        return SaveObjects(uris, sizes, buffers);
+    }
+
+    // Explicit opt-in. Never infer pre-I/O rejection from a backend error.
+    virtual bool SupportsTransferRanges() const { return false; }
+
 protected:
     KvMetaTransferClient() = default;
 };

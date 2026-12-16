@@ -30,12 +30,17 @@ public:
                          const InitParams &init_params,
                          const std::vector<SharedMemoryRegistration> &host_registrations = {},
                          const std::vector<GpuMemorySpan> &gpu_registrations = {},
-                         bool wait_for_completion = false, bool exact_object_sizes = false, const std::shared_ptr<GpuMemoryReleaseState> &release_state = {});
+                         bool wait_for_completion = false,
+                         const std::shared_ptr<GpuMemoryReleaseState> &release_state = {});
     ClientErrorCode Init(const std::unique_ptr<ClientConfig> &client_config, const InitParams &init_params,
                          const KvMetaMemoryRegistrations *memory_registrations,
-                         bool wait_for_completion,
-                         bool exact_object_sizes = false);
+                         bool wait_for_completion);
 
+    ClientErrorCode TransferRanges(TransferDirection direction, const std::vector<DataStorageUri> &uris,
+                                    const BlockBuffers &buffers, const std::vector<uint64_t> &offsets,
+                                    int64_t deadline_ms, WriteDrainProbe *late_drain = nullptr);
+
+    bool SupportsTransferRanges() const;
     bool WaitsForCompletion() const { return wait_for_completion_; }
     bool CompletionUnconfirmed() const { return completion_unconfirmed_.load(std::memory_order_acquire); }
 
@@ -66,7 +71,7 @@ private:
         BlockBuffers buffers;
     };
 
-    ClientErrorCode Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers local_buffers);
+    ClientErrorCode Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers);
     std::shared_ptr<SdkInterface> GetSdk(const DataStorageUri &remote_uri);
 
     // 按 URI hostname 分组，每组关联对应 SDK；任一 hostname 无对应 SDK 时返回错误
@@ -79,7 +84,8 @@ private:
                                            std::vector<std::function<ClientErrorCode()>> &&tasks,
                                            int timeout_ms,
                                            int64_t deadline_ms = 0,
-                                           GroupFutures *pending = nullptr) const;
+                                           GroupFutures *pending = nullptr,
+                                           bool drain_ranges = false) const;
     ClientErrorCode UpdateMooncakeSdkConfig(const std::shared_ptr<SdkBackendConfig> &sdk_backend_config,
                                             RegistSpan *span,
                                             const std::string &self_location_spec_name);

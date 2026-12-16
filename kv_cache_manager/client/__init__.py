@@ -7,6 +7,7 @@ from .kv_meta_object_client import (
     KvMetaObjectClientConfig,
     KvMetaObjectClientError,
     KvMetaObjectMemory,
+    KvMetaObjectSegments,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "KvMetaObjectClientConfig",
     "KvMetaObjectClientError",
     "KvMetaObjectMemory",
+    "KvMetaObjectSegments",
 ]

@@ -12,6 +12,7 @@ from kv_cache_manager.client import (
     KvMetaObjectClientConfig,
     KvMetaObjectClientError,
     KvMetaObjectMemory,
+    KvMetaObjectSegments,
 )
 from kv_cache_manager.client.kv_meta_object_client import (
     KV_META_MAX_BATCH_BYTES,
@@ -691,21 +692,14 @@ class KvMetaObjectClientTest(unittest.TestCase):
         client.save(["embedding", "position"], tensors, trace_id="save-trace")
         client.load(["embedding", "position"], tensors, trace_id="load-trace")
 
-        save, load = native.calls
-        self.assertEqual(
-            save[:4],
-            ("SaveObjects", "save-trace", ["embedding", "position"], [12, 14]),
-        )
-        self.assertEqual(
-            load[:4],
-            ("LoadObjects", "load-trace", ["embedding", "position"], [12, 14]),
-        )
-        self.assertEqual(save[4][0].iovs[0].type, _Memory.CPU)
-        self.assertEqual(save[4][1].iovs[0].type, _Memory.GPU)
-        self.assertEqual(save[4][0].iovs[0].base, 0x1000)
-        self.assertEqual(save[4][0].iovs[0].size, 12)
-        self.assertEqual(save[4][1].iovs[0].size, 14)
-        self.assertFalse(save[4][0].iovs[0].ignore)
+        self.assertEqual(len(native.calls), 4)
+        for index, (op, trace) in enumerate((("SaveObjects", "save-trace"), ("LoadObjects", "load-trace"))):
+            cpu, gpu = native.calls[index * 2:index * 2 + 2]
+            self.assertEqual(cpu[:4], (op, trace + ":batch-1-of-2", ["embedding"], [12]))
+            self.assertEqual(gpu[:4], (op, trace + ":batch-2-of-2", ["position"], [14]))
+            for call, memory, address, size in ((cpu, _Memory.CPU, 0x1000, 12), (gpu, _Memory.GPU, 0x2000, 14)):
+                iov = call[4][0].iovs[0]
+                self.assertEqual((iov.type, iov.base, iov.size, iov.ignore), (memory, address, size, False))
 
     def test_raw_buffer_aliases_preserve_exact_order_and_sizes(self):
         client, native, _ = _client(config=_config(max_object_bytes=64))
@@ -720,19 +714,40 @@ class KvMetaObjectClientTest(unittest.TestCase):
         client.save_buffers(objects, trace_id="raw-save")
         client.load_buffers(objects, trace_id="raw-load")
 
-        for call, operation, trace in zip(
-            native.calls,
-            ("SaveObjects", "LoadObjects"),
-            ("raw-save", "raw-load"),
-        ):
-            self.assertEqual(call[0], operation)
-            self.assertEqual(call[1], trace)
-            self.assertEqual(call[2], ["one", "seven", "thirteen"])
-            self.assertEqual(call[3], [1, 7, 13])
-            self.assertEqual(
-                [block.iovs[0].base for block in call[4]],
-                [0x1000, 0x2000, 0x3000],
-            )
+        self.assertEqual(len(native.calls), 6)
+        for index, (op, trace) in enumerate((("SaveObjects", "raw-save"), ("LoadObjects", "raw-load"))):
+            for batch, obj in enumerate(objects):
+                call = native.calls[index * 3 + batch]
+                self.assertEqual(call[:4], (op, f"{trace}:batch-{batch + 1}-of-3", [obj.key], [obj.nbytes]))
+                self.assertEqual(call[4][0].iovs[0].base, obj.pointer)
+
+    def test_mixed_buffers_preserve_order_and_progress_across_item_limit(self):
+        cpu, gpu = KvMetaObjectMemory.CPU, KvMetaObjectMemory.GPU
+        for segmented in (False, True):
+            objects = []
+            for i, memory in enumerate([cpu] * 64 + [gpu, cpu]):
+                part = KvMetaObjectBuffer(str(i), 0x1000 + 2 * i, 1, memory)
+                if segmented:
+                    tail = KvMetaObjectBuffer(str(i), part.pointer + 1, 1, memory)
+                    part = KvMetaObjectSegments((part, tail))
+                objects.append(part)
+            for method, op in (("save_buffers", "SaveObjects"), ("load_buffers", "LoadObjects")):
+                for count in (65, 66):
+                    with self.subTest(segmented=segmented, op=op, count=count):
+                        client, native, _ = _client()
+                        self.addCleanup(client.close)
+                        invoke = getattr(client, method)
+                        invoke(objects[:count])
+                        self.assertEqual([len(c[2]) for c in native.calls], [64, 1] + ([1] if count == 66 else []))
+                        self.assertEqual([k for c in native.calls for k in c[2]], [o.key for o in objects[:count]])
+                        for call, expected in zip(native.calls, (_Memory.CPU, _Memory.GPU, _Memory.CPU)):
+                            self.assertEqual({iov.type for b in call[4] for iov in b.iovs}, {expected})
+                            self.assertTrue(all(len(b.iovs) == (2 if segmented else 1) for b in call[4]))
+                        native.results[op] = [_Code.ER_OK, _Code.ER_OK, _Code.ER_SERVICE_BUSY]
+                        with self.assertRaises(KvMetaObjectClientError) as failure:
+                            invoke(objects)
+                        self.assertEqual(failure.exception.completed_items, 65)
+                        self.assertEqual(failure.exception.batch_start, 65)
 
     def test_count_and_byte_limits_split_one_logical_save(self):
         client, native, _ = _client()

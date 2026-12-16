@@ -18,6 +18,7 @@
 
 #include "kv_cache_manager/client/include/kv_meta_object_client.h"
 #include "kv_cache_manager/client/include/transfer_client.h"
+#include "kv_cache_manager/client/pybind/py_client_binding.h"
 #include "kv_cache_manager/client/pybind/py_host_registration.h"
 #include "kv_cache_manager/client/pybind/kv_meta_object_native_api.h"
 #include "kv_cache_manager/client/pybind/python_client_owner.h"
@@ -308,7 +309,7 @@ struct PyKvMetaObjectClientConfig {
 };
 } // namespace
 
-PYBIND11_MODULE(kvcm_py_client, module) {
+void kv_cache_manager::BindClient(py::module_ &module) {
     pybind11::register_local_exception_translator([](std::exception_ptr p) {
         try {
             if (p)
