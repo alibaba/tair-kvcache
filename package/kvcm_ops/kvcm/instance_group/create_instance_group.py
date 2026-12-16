@@ -69,7 +69,8 @@ def create_instance_group(args) -> InstanceGroup:
     reclaim_strategy = ReclaimStrategy(storage_unique_name=args.storage_candidates[0],
                                        reclaim_policy=args.reclaim_policy,
                                        trigger_used_percentage=args.reclaim_used_percentage,
-                                       instance_reclaim_budget_policy=args.instance_reclaim_budget_policy)
+                                       instance_reclaim_budget_policy=args.instance_reclaim_budget_policy,
+                                       group_lru_location_read_batch_size=args.group_lru_location_read_batch_size)
     meta_indexer_config = MetaIndexerConfig(max_key_count=args.max_key_count,
                                             mutex_shard_num=args.mutex_shard_num,
                                             batch_key_size=args.batch_key_size,

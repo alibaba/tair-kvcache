@@ -222,6 +222,9 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 ```
 
 ## Update Instance Group
+
+`GROUP_LRU` 支持在 `instance_group.cache_config.reclaim_strategy` 下设置 `"group_lru_location_read_batch_size": 1024`。这是该组按全局冷序划分的初筛窗口大小，单位为 key，范围为 1 到 65536。提交完整配置时，省略或设为 `0` 恢复默认值 256。更新从下一轮回收生效。使用 [kvcm_ops](../configuration.md) 更新时，省略 `--group_lru_location_read_batch_size` 保留现值。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/updateInstanceGroup \
   -H "Content-Type: application/json" \

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "kv_cache_manager/common/error_code.h"
+#include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/common/unittest.h"
@@ -498,6 +499,7 @@ struct GroupLruTestBackend {
     std::size_t fail_sampling_call{0};
     ErrorCode property_error{ErrorCode::EC_OK};
     ErrorCode location_error{ErrorCode::EC_OK};
+    bool short_location_result{false};
     std::chrono::milliseconds sampling_delay{0};
     std::chrono::milliseconds location_delay{0};
     std::function<void()> sampling_hook;
@@ -506,6 +508,14 @@ std::mutex group_lru_test_mutex;
 std::map<std::string, GroupLruTestBackend> group_lru_test_backends;
 std::function<void()> group_lru_location_read_hook;
 std::vector<std::string> group_lru_location_reads;
+std::vector<KeyVector> group_lru_read_keys;
+
+std::atomic<std::size_t> group_lru_eligibility_warnings{0};
+void CountGroupLruEligibilityWarnings(int level, const char *, int, const char *func, const char *, ...) {
+    if (level == Logger::LEVEL_WARN && std::string(func) == "FilterGroupLruCandidates") {
+        ++group_lru_eligibility_warnings;
+    }
+}
 
 ErrorCode GroupLruSample_stub(void *obj,
                               RequestContext *request_context,
@@ -572,12 +582,16 @@ GroupLruLocations_stub(void *obj, RequestContext *, const KeyVector &keys, Cache
         auto &backend = group_lru_test_backends.at(id);
         delay = backend.location_delay;
         group_lru_location_reads.push_back(id);
+        group_lru_read_keys.push_back(keys);
         maps.assign(keys.size(), CacheLocationMap{});
         for (std::size_t i = 0; i < keys.size(); ++i) {
             result.error_codes[i] = backend.location_error;
             if (const auto it = backend.locations.find(keys[i]); it != backend.locations.end()) {
                 maps[i] = it->second;
             }
+        }
+        if (backend.short_location_result && !maps.empty()) {
+            maps.pop_back();
         }
         result.ec = backend.location_error;
     }
@@ -620,6 +634,7 @@ public:
         group_lru_test_backends.clear();
         group_lru_location_read_hook = {};
         group_lru_location_reads.clear();
+        group_lru_read_keys.clear();
         {
             std::lock_guard<std::mutex> lock(sample_reclaim_requests_mutex);
             sample_reclaim_requests.clear();
@@ -746,6 +761,12 @@ public:
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_failed_instance_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sampled_key_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_sampled_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_unique_sampled_key_count) =
+            mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_unique_sampled_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_eligibility_read_key_count) = mr_->GetCounter(
+            SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_eligibility_read_key_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_eligibility_read_batch_count) = mr_->GetCounter(
+            SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_eligibility_read_batch_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_candidate_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, group_lru_candidate_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_selected_block_count) =
@@ -1012,6 +1033,16 @@ public:
         return list_ins_group_call_counter;
     }
 
+    void DelayGroupLruSamplingUntilPeerCollected(const std::string &instance_id) {
+        const auto sampled = cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sampled_key_count);
+        const auto sampled_before = sampled.Get();
+        group_lru_test_backends.at(instance_id).sampling_hook = [this, sampled, sampled_before] {
+            // This atomic counter advances only after the collector gets a
+            // peer's ready Future, not merely when that peer enters its stub.
+            EXPECT_TRUE(WaitUntil([sampled, sampled_before] { return sampled.Get() > sampled_before; }));
+        };
+    }
+
     std::shared_ptr<InstanceGroup> SetUpGroupLruScenario(const std::vector<std::string> &ids = {"a", "b"}) {
         // Existing scheduling/ordering cases specify their own small S/B
         // budgets. Default-ratio behavior is covered separately below.
@@ -1050,6 +1081,60 @@ public:
         instance_groups = {group};
         rm_->instance_group_configs_[group->name()] = group;
         return group;
+    }
+
+    void SetGroupLruKeys(const std::string &id, std::int64_t count, std::int64_t rejected = 0) {
+        auto &backend = group_lru_test_backends.at(id);
+        const auto locations = backend.locations.at(1);
+        backend.keys.clear();
+        backend.locations.clear();
+        for (std::int64_t key = 1; key <= count; ++key) {
+            backend.keys.push_back(key);
+            backend.times[key] = std::to_string(key);
+            if (key > rejected) {
+                backend.locations[key] = locations;
+            }
+        }
+    }
+
+    void ExpectGroupLruReadMetrics(std::size_t unique_keys, std::size_t read_keys, std::size_t batches) {
+        EXPECT_EQ(unique_keys, cache_reclaimer_->get_cache_reclaimer_group_lru_unique_sampled_key_count_metrics());
+        EXPECT_EQ(read_keys, cache_reclaimer_->get_cache_reclaimer_group_lru_eligibility_read_key_count_metrics());
+        EXPECT_EQ(batches, cache_reclaimer_->get_cache_reclaimer_group_lru_eligibility_read_batch_count_metrics());
+    }
+
+    void CheckGroupLruReads(std::size_t rejected, std::size_t screened, std::size_t selected) {
+        const auto group = SetUpGroupLruScenario({"a"});
+        cache_reclaimer_->group_lru_config_.min_sampling_ratio = 4;
+        cache_reclaimer_->batching_size_ = 1000;
+        cache_reclaimer_->sampling_size_per_task_ = 0;
+        SetGroupLruKeys("a", 4000, rejected);
+        EXPECT_EQ(selected > 0, cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+
+        const auto batches = (screened + 255) / 256;
+        ASSERT_EQ(batches + (selected > 0), group_lru_read_keys.size());
+        for (std::size_t i = 0; i < batches; ++i) {
+            const auto &keys = group_lru_read_keys[i];
+            ASSERT_EQ(std::min<std::size_t>(256, screened - 256 * i), keys.size());
+            for (std::size_t j = 0; j < keys.size(); ++j) {
+                EXPECT_EQ(256 * i + j + 1, keys[j]);
+            }
+        }
+        EXPECT_EQ(4000, cache_reclaimer_->get_cache_reclaimer_group_lru_sampled_key_count_metrics());
+        ExpectGroupLruReadMetrics(4000, screened, batches);
+        EXPECT_EQ(screened - rejected, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
+        EXPECT_EQ(selected, cache_reclaimer_->get_cache_reclaimer_group_lru_selected_block_count_metrics());
+        EXPECT_EQ(selected, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
+        const auto blocks = GroupLruSubmittedBlocks();
+        ASSERT_EQ(selected, blocks.size());
+        if (selected > 0) {
+            const auto &rechecked = group_lru_read_keys.back();
+            ASSERT_EQ(selected, rechecked.size());
+            for (std::size_t i = 0; i < selected; ++i) {
+                EXPECT_EQ(rejected + i + 1, rechecked[i]);
+                EXPECT_EQ(rechecked[i], blocks[i].second);
+            }
+        }
     }
 
     std::vector<std::pair<std::string, std::int64_t>> GroupLruSubmittedBlocks() {
@@ -4678,6 +4763,155 @@ TEST_F(CacheReclaimerTest, TestGroupLruLargerSampleKeepsNewInstanceOutOfTopBatch
     }
 }
 
+TEST_F(CacheReclaimerTest, TestGroupLruStopsAfterEnoughColdKeys) { CheckGroupLruReads(0, 1024, 1000); }
+
+TEST_F(CacheReclaimerTest, TestGroupLruReadsAnotherBatchAfterRejections) { CheckGroupLruReads(100, 1280, 1000); }
+
+TEST_F(CacheReclaimerTest, TestGroupLruLowEligibilityDoesNotScaleBudgetTwice) { CheckGroupLruReads(3600, 4000, 400); }
+
+TEST_F(CacheReclaimerTest, TestGroupLruAllIneligibleSkipsAdmission) {
+    CheckGroupLruReads(4000, 4000, 0);
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruUsesActualDistinctSamplesForBudget) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->group_lru_config_.min_sampling_ratio = 4;
+    cache_reclaimer_->batching_size_ = 1000;
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 3200);
+    auto &keys = group_lru_test_backends.at("a").keys;
+    for (int i = 1; i <= 400; ++i) {
+        keys.push_back(i);
+    }
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(3600, cache_reclaimer_->get_cache_reclaimer_group_lru_sampled_key_count_metrics());
+    ExpectGroupLruReadMetrics(3200, 1024, 4);
+    ASSERT_EQ(5, group_lru_read_keys.size());
+    EXPECT_EQ(800, group_lru_read_keys.back().size());
+    EXPECT_EQ(800, GroupLruSubmittedBlocks().size());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruStopsWithinInterleavedWindow) {
+    const auto group = SetUpGroupLruScenario({"a", "b", "c"});
+    auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
+    rotation.instance_ids = {"c", "a", "b"};
+    rotation.prioritize_location_waiter = true;
+    cache_reclaimer_->sampling_size_ = 2;
+    cache_reclaimer_->batching_size_ = 1;
+    SetGroupLruKeys("a", 2, 1);
+    SetGroupLruKeys("b", 1);
+    SetGroupLruKeys("c", 1);
+    group_lru_test_backends.at("c").times[1] = "3";
+    // A1 (rejected), B1, A2, C1. A2 cannot overtake B1, and the warm waiter C needs no read.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "b", "a"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {1}, {1}, {2}}), group_lru_read_keys);
+    ExpectGroupLruReadMetrics(4, 3, 2);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"a", 2}}), GroupLruSubmittedBlocks());
+    EXPECT_EQ(3, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruWaiterEntersRequiredPrefixAfterRejections) {
+    const auto group = SetUpGroupLruScenario({"a", "b", "c"});
+    auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
+    rotation.instance_ids = {"b", "a", "c"};
+    rotation.prioritize_location_waiter = true;
+    cache_reclaimer_->sampling_size_ = 4;
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 4, 2);
+    group_lru_test_backends.at("b").keys.resize(2);
+    group_lru_test_backends.at("c").keys.resize(2);
+    group_lru_test_backends.at("c").times[1] = "5";
+
+    // A1..4 initially fill the required prefix. Rejecting A1 and A2 brings C1 and B1
+    // into it. Read the waiter B first, but still submit C1 before B1.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a", "c", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 3}, {"a", 4}, {"c", 1}, {"b", 1}}),
+              GroupLruSubmittedBlocks());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruCandidatePoolBoundsWindowSize) {
+    using Pool = CacheReclaimer::GroupLruCandidatePool;
+    EXPECT_EQ(256u, Pool(0).window_size);
+    EXPECT_EQ(1u, Pool(1).window_size);
+    EXPECT_EQ(65536u, Pool(std::numeric_limits<std::size_t>::max()).window_size);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
+    const auto group = SetUpGroupLruScenario();
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 400, 17);
+    SetGroupLruKeys("b", 400, 3);
+    CacheReclaimer::WaterLevelExceed scope;
+    scope.SetGroupBytesWaterLevelExceed(true);
+    CacheReclaimer::GroupLruPlan plan;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 400, 200, plan));
+    const auto &strategy = group->cache_config()->reclaim_strategy();
+    CacheReclaimer::GroupLruCandidatePool pool(strategy->group_lru_location_read_batch_size());
+    const auto &selected = pool.selected;
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, pool));
+    EXPECT_EQ(400, pool.stats.target);
+    EXPECT_EQ(800, pool.stats.unique_sampled_keys);
+    EXPECT_EQ(512, pool.stats.eligibility_read_keys);
+    EXPECT_EQ(4, pool.stats.eligibility_read_batches);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b"}), group_lru_location_reads);
+    ASSERT_EQ(400, selected.size());
+    // Timestamp equals key. Resolve ties by Instance, then skip the protected prefixes.
+    std::size_t pos = 0;
+    for (int key = 1; key <= 400 && pos < selected.size(); ++key) {
+        for (std::size_t i = 0; i < plan.items.size() && pos < selected.size(); ++i) {
+            if (group_lru_test_backends.at(plan.items[i].instance_info->instance_id()).locations.count(key)) {
+                EXPECT_EQ(i, selected[pos].instance_index);
+                EXPECT_EQ(key, selected[pos].block_key);
+                ++pos;
+            }
+        }
+    }
+    EXPECT_EQ(selected.size(), pos);
+
+    // A larger window coalesces interleaved reads without changing the cold prefix.
+    strategy->set_group_lru_location_read_batch_size(512);
+    group_lru_location_reads.clear();
+    CacheReclaimer::GroupLruCandidatePool larger(strategy->group_lru_location_read_batch_size());
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, larger));
+    EXPECT_EQ((std::vector<std::string>{"a", "b"}), group_lru_location_reads);
+    EXPECT_EQ(512, larger.stats.eligibility_read_keys);
+    EXPECT_EQ(2, larger.stats.eligibility_read_batches);
+    ASSERT_EQ(selected.size(), larger.selected.size());
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        EXPECT_EQ(selected[i].instance_index, larger.selected[i].instance_index);
+        EXPECT_EQ(selected[i].block_key, larger.selected[i].block_key);
+    }
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruLateReadFailureDropsOnlyFailedInstance) {
+    const auto group = SetUpGroupLruScenario();
+    cache_reclaimer_->sampling_size_ = 400;
+    cache_reclaimer_->batching_size_ = 200;
+    SetGroupLruKeys("a", 400);
+    SetGroupLruKeys("b", 400);
+    // Equal timestamps interleave A and B across windows. Reject A's second
+    // batch after its first 128 keys have already been selected.
+    group_lru_location_read_hook = [] { group_lru_test_backends.at("a").short_location_result = true; };
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b", "b"}), group_lru_location_reads);
+    // Count both reads for A, even though its failed second batch invalidates its first.
+    ExpectGroupLruReadMetrics(800, 512, 4);
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    EXPECT_EQ(256, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
+    const auto blocks = GroupLruSubmittedBlocks();
+    ASSERT_EQ(200, blocks.size());
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        EXPECT_EQ("b", blocks[i].first);
+        EXPECT_EQ(i + 1, blocks[i].second);
+    }
+    EXPECT_FALSE(cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
+}
+
 TEST_F(CacheReclaimerTest, TestGroupLruEffectiveCandidatesPreserveOneKeyProgress) {
     const auto group = SetUpGroupLruScenario({"a"});
     auto &backend = group_lru_test_backends.at("a");
@@ -4805,13 +5039,13 @@ TEST_F(CacheReclaimerTest, TestGroupLruOversizedGroupRotatesCoveredSubset) {
     const auto group = SetUpGroupLruScenario({"a", "b", "c"});
     cache_reclaimer_->group_lru_config_.max_sampling_size = 2;
     cache_reclaimer_->sampling_size_per_task_ = 0;
-    for (int round = 0; round < 3; ++round) {
+    for (int round = 0; round < 6; ++round) {
         EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     }
-    EXPECT_EQ(3, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
+    EXPECT_EQ(6, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
     EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_plan_failure_count_metrics());
     for (const auto &id : {"a", "b", "c"}) {
-        EXPECT_EQ(2, group_lru_test_backends.at(id).sampling_calls) << id;
+        EXPECT_EQ(4, group_lru_test_backends.at(id).sampling_calls) << id;
     }
 }
 
@@ -5064,18 +5298,30 @@ TEST_F(CacheReclaimerTest, TestGroupLruBulkReadFailureIsNotMissingLruTime) {
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"c", 1}, {"c", 2}}), GroupLruSubmittedBlocks());
     EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
     EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_invalid_time_count_metrics());
+    EXPECT_FALSE(cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
 }
 
-TEST_F(CacheReclaimerTest, TestGroupLruDeadlineRetainsCompleteInstancesAndRealInflightCount) {
+TEST_F(CacheReclaimerTest, TestGroupLruSamplingDeadlineStopsReadsAndRetainsRealInflightCount) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
     cache_reclaimer_->future_timeout_ms_ = 100;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(300);
-    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"b", 2}}), GroupLruSubmittedBlocks());
+    // Keep the sampler in flight until the assertions finish, even if the
+    // collecting thread is descheduled past the sampling deadline.
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
+    cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sort_duration_us) = -1;
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(-1, cache_reclaimer_->get_cache_reclaimer_group_lru_sort_duration_us_metrics());
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    ExpectGroupLruReadMetrics(0, 0, 0);
+    EXPECT_TRUE(group_lru_location_reads.empty());
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+    EXPECT_FALSE(cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
     EXPECT_GE(cache_reclaimer_->in_flight_sampling_tasks_.load(), 1);
     EXPECT_LE(cache_reclaimer_->in_flight_sampling_tasks_.load(), cache_reclaimer_->workers_.size());
+    release_sampling.set_value();
     EXPECT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
 }
 
@@ -5084,75 +5330,149 @@ TEST_F(CacheReclaimerTest, TestGroupLruSlowInstanceDoesNotBlockHealthySamplingFr
     cache_reclaimer_->sampling_size_per_task_ = 1;
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetSamplingSize(request_context_.get(), 32));
     cache_reclaimer_->future_timeout_ms_ = 200;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(500);
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
     const auto slow_task_limit = cache_reclaimer_->workers_.size() / 2;
 
     // B needs more fragments than fit in one wave, while A's first fragment
     // outlives the deadline. Free workers must keep processing B, not wait for
     // A or get filled with more of A's blocked fragments.
-    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"b", 2}}), GroupLruSubmittedBlocks());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_TRUE(group_lru_location_reads.empty());
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
     {
         std::lock_guard<std::mutex> lock(group_lru_test_mutex);
         EXPECT_EQ(slow_task_limit, group_lru_test_backends.at("a").sampling_calls);
         EXPECT_EQ(32, group_lru_test_backends.at("b").sampling_calls);
     }
-    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
     EXPECT_EQ(slow_task_limit, cache_reclaimer_->in_flight_sampling_tasks_.load());
+    release_sampling.set_value();
     EXPECT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
 }
 
-TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutRotatesBeforeFasterSampler) {
+TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     const auto group = SetUpGroupLruScenario();
+    group_lru_eligibility_warnings = 0;
+    stub_.set(ADDR(LoggerBroker, Log), CountGroupLruEligibilityWarnings);
     cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto sampling_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
-    group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
+    auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
+    auto &a = group_lru_test_backends.at("a");
+    a.location_delay = std::chrono::milliseconds(200);
 
-    // In the first round A must enter its slow Location read before B's
-    // sample completes. Later rounds deliberately keep A's sampler faster.
-    auto location_started = std::make_shared<std::promise<void>>();
-    auto location_ready = location_started->get_future().share();
-    auto signalled = std::make_shared<std::atomic<bool>>(false);
-    group_lru_test_backends.at("b").sampling_hook = [location_ready] {
-        location_ready.wait_for(std::chrono::seconds(1));
-    };
-    group_lru_location_read_hook = [location_started, signalled] {
-        if (!signalled->exchange(true)) {
-            location_started->set_value();
-        }
-    };
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
     EXPECT_EQ((std::vector<std::string>{"a"}), group_lru_location_reads);
-    EXPECT_EQ((std::deque<std::string>{"b", "a"}),
-              cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).instance_ids);
+    EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
+    EXPECT_EQ("a", rotation.timed_out_instance);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
+    ExpectGroupLruReadMetrics(20, 10, 1);
+    const auto expected_warnings = LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN) ? 1u : 0u;
+    EXPECT_EQ(expected_warnings, group_lru_eligibility_warnings.load());
+
+    // A is still coldest. Skipping its eligibility read (not its sampling)
+    // allows B to make progress with its own two-key budget.
+    cache_reclaimer_->future_timeout_ms_ = sampling_timeout_ms;
+    DelayGroupLruSamplingUntilPeerCollected("b");
+    group_lru_location_reads.clear();
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(2, a.sampling_calls);
+    ExpectGroupLruReadMetrics(30, 20, 2);
+    EXPECT_EQ((std::vector<std::string>{"b", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 11}, {"b", 12}}), GroupLruSubmittedBlocks());
+    EXPECT_FALSE(rotation.timed_out_instance);
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_partial_plan_count_metrics());
 
     group_lru_test_backends.at("b").sampling_hook = {};
-    group_lru_location_read_hook = {};
-    for (int round = 0; round < 3; ++round) {
-        SCOPED_TRACE(round);
-        group_lru_location_reads.clear();
-        const auto before = SubmittedDelRequestCount();
-        EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-        ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
-        ASSERT_FALSE(group_lru_location_reads.empty());
-        EXPECT_EQ("b", group_lru_location_reads.front());
-        const auto requests = SubmittedDelRequestsSnapshot();
-        EXPECT_GT(requests.size(), before);
-        for (std::size_t i = before; i < requests.size(); ++i) {
-            EXPECT_EQ("b", requests[i].instance_id);
-        }
+    cache_reclaimer_->future_timeout_ms_ = 100;
+    group_lru_location_reads.clear();
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a"}), group_lru_location_reads);
+    EXPECT_EQ("a", rotation.timed_out_instance);
+    ExpectGroupLruReadMetrics(50, 30, 3);
+    EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_EQ(expected_warnings, group_lru_eligibility_warnings.load());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruTimeoutDoesNotExcludeOnlyNonemptySample) {
+    const auto group = SetUpGroupLruScenario();
+    auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
+    rotation.timed_out_instance = "a";
+    group_lru_test_backends.at("b").keys.clear();
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 2}}), GroupLruSubmittedBlocks());
+    EXPECT_FALSE(rotation.timed_out_instance);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruTimeoutDiscardsIncompleteInstance) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->sampling_size_ = 600;
+    cache_reclaimer_->batching_size_ = 300;
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    cache_reclaimer_->future_timeout_ms_ = 100;
+    SetGroupLruKeys("a", 600);
+    // Delay only the second read, after 256 keys have already qualified.
+    group_lru_location_read_hook = [] {
+        group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
+    };
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(2, group_lru_read_keys.size());
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
+    EXPECT_EQ("a", cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruTimeoutRetainsOnlyFullyCheckedInstances) {
+    const auto group = SetUpGroupLruScenario({"a", "b", "c"});
+    cache_reclaimer_->sampling_size_ = 400;
+    cache_reclaimer_->batching_size_ = 200;
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    cache_reclaimer_->future_timeout_ms_ = 100;
+    SetGroupLruKeys("a", 400);
+    SetGroupLruKeys("b", 50);
+    SetGroupLruKeys("c", 400);
+    // The first window checks all of B and 103 keys each from A and C.
+    // A times out in the second window, leaving only B's 50 keys in the budget.
+    group_lru_location_read_hook = [] {
+        group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
+    };
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a", "b"}), group_lru_location_reads);
+    ExpectGroupLruReadMetrics(850, 384, 4);
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_EQ(50, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
+    const auto submitted = GroupLruSubmittedBlocks();
+    ASSERT_EQ(25, submitted.size());
+    for (std::size_t i = 0; i < submitted.size(); ++i) {
+        EXPECT_EQ("b", submitted[i].first);
+        EXPECT_EQ(i + 1, submitted[i].second);
     }
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruEmptySampleKeepsLastSortDuration) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    group_lru_test_backends.at("a").keys.clear();
+    cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sort_duration_us) = -1;
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(-1, cache_reclaimer_->get_cache_reclaimer_group_lru_sort_duration_us_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
+    EXPECT_TRUE(group_lru_location_reads.empty());
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolDoesNotAdvanceSamplingQueue) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->in_flight_sampling_tasks_ = cache_reclaimer_->workers_.size();
+    cache_reclaimer_->METRICS_(cache_reclaimer, group_lru_sort_duration_us) = -1;
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     cache_reclaimer_->in_flight_sampling_tasks_ = 0;
+    EXPECT_EQ(-1, cache_reclaimer_->get_cache_reclaimer_group_lru_sort_duration_us_metrics());
     EXPECT_EQ(0, group_lru_test_backends.at("a").sampling_calls);
     EXPECT_EQ((std::deque<std::string>{"a", "b"}),
               cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).instance_ids);
@@ -5162,27 +5482,43 @@ TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolDoesNotAdvanceSamplingQueue)
 TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingTimeoutYieldsNextRound) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto sampling_timeout_ms = cache_reclaimer_->future_timeout_ms_.load();
     cache_reclaimer_->future_timeout_ms_ = 100;
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"a", "b"};
     rotation.prioritize_location_waiter = true;
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(200);
+    // With A still sampling, B is the only complete sample. It should not
+    // lose its turn to a stale Location timeout when the deadline expires.
+    rotation.timed_out_instance = "b";
+    std::promise<void> release_sampling;
+    const auto sampling_released = release_sampling.get_future().share();
+    group_lru_test_backends.at("a").sampling_hook = [sampling_released] { sampling_released.wait(); };
 
     // The protected waiter cannot complete this round. It must not retain
     // priority forever while B repeatedly completes sampling without a read.
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_deadline_count_metrics());
+    EXPECT_GE(cache_reclaimer_->in_flight_sampling_tasks_.load(), 1);
+    release_sampling.set_value();
     ASSERT_TRUE(WaitUntil([this] { return cache_reclaimer_->in_flight_sampling_tasks_.load() == 0; }));
     EXPECT_TRUE(group_lru_location_reads.empty());
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_TRUE(rotation.prioritize_location_waiter);
+    EXPECT_FALSE(rotation.timed_out_instance);
 
-    group_lru_test_backends.at("a").sampling_delay = std::chrono::milliseconds(0);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
+    cache_reclaimer_->future_timeout_ms_ = sampling_timeout_ms;
+    group_lru_test_backends.at("a").sampling_hook = {};
+    // B's next sample is in the required prefix, but A is still colder.
+    group_lru_test_backends.at("b").times[11] = "1012";
+    DelayGroupLruSamplingUntilPeerCollected("b");
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
     EXPECT_EQ("b", group_lru_location_reads.front());
     EXPECT_FALSE(rotation.prioritize_location_waiter);
+    const auto blocks = GroupLruSubmittedBlocks();
+    ASSERT_FALSE(blocks.empty());
+    EXPECT_EQ("a", blocks.front().first);
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingFailureReleasesReadyPeers) {
@@ -5204,16 +5540,19 @@ TEST_F(CacheReclaimerTest, TestGroupLruPriorityWaiterSamplingFailureReleasesRead
 TEST_F(CacheReclaimerTest, TestGroupLruRemovedWaiterPreservesNextLocationPriority) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;
-    cache_reclaimer_->future_timeout_ms_ = 100;
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"removed", "b", "a"};
     rotation.prioritize_location_waiter = true;
-    group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
-    group_lru_test_backends.at("b").sampling_delay = std::chrono::milliseconds(20);
+    rotation.timed_out_instance = "removed";
+    // B1 ties A1, so A1 sorts first but the waiter B must be read first.
+    group_lru_test_backends.at("b").times[1] = "1001";
+    group_lru_test_backends.at("a").location_error = ErrorCode::EC_ERROR;
+    DelayGroupLruSamplingUntilPeerCollected("b");
 
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
-    EXPECT_EQ("b", group_lru_location_reads.front());
+    EXPECT_EQ((std::vector<std::string>{"b", "a", "b"}), group_lru_location_reads);
+    EXPECT_EQ(10, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"b", 2}}), GroupLruSubmittedBlocks());
 }
@@ -5223,13 +5562,27 @@ TEST_F(CacheReclaimerTest, TestGroupLruSaturatedPoolPreservesLocationWaiter) {
     auto &rotation = cache_reclaimer_->group_lru_rotation_by_group_[group->name()];
     rotation.instance_ids = {"b", "a"};
     rotation.prioritize_location_waiter = true;
+    rotation.timed_out_instance = "a";
     cache_reclaimer_->in_flight_sampling_tasks_ = cache_reclaimer_->workers_.size();
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     cache_reclaimer_->in_flight_sampling_tasks_ = 0;
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_TRUE(rotation.prioritize_location_waiter);
+    EXPECT_EQ("a", rotation.timed_out_instance);
     EXPECT_TRUE(group_lru_location_reads.empty());
     EXPECT_TRUE(HasNoSubmittedDelRequests());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruStopDuringEligibilityRead) {
+    const auto group = SetUpGroupLruScenario();
+    group_lru_location_read_hook = [this] { cache_reclaimer_->job_state_flag_ = false; };
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(1, group_lru_read_keys.size());
+    ExpectGroupLruReadMetrics(20, 10, 1);
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    EXPECT_FALSE(cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).timed_out_instance);
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruPauseDuringCollectionDoesNotSubmitPartialResults) {
@@ -5238,6 +5591,10 @@ TEST_F(CacheReclaimerTest, TestGroupLruPauseDuringCollectionDoesNotSubmitPartial
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ(0, cache_reclaimer_->pending_delete_handler_count_);
+    EXPECT_EQ(0, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
+    EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
+    EXPECT_EQ((std::deque<std::string>{"b", "a"}),
+              cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).instance_ids);
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruFullPendingBudgetAvoidsSampling) {
@@ -5267,9 +5624,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruFiltersProtectedLocationsBeforeTopBAndCre
     mm_->DebugInsertActiveCopyTask("a", 3, "copy_target");
     data.locations[4].emplace("reporter", reporter);
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 4}, {"a", 5}, {"a", 6}}),
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 4}, {"a", 5}, {"a", 6}, {"a", 7}}),
               GroupLruSubmittedBlocks());
-    EXPECT_EQ(2, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
+    EXPECT_EQ(3, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
     for (const auto &request : SubmittedDelRequestsSnapshot()) {
         for (const auto &locations : request.location_ids) {
             EXPECT_EQ((std::vector<std::string>{"loc"}), locations);
@@ -5287,8 +5644,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruZeroTimeCandidatesStillRequireDeletableLo
     cache_reclaimer_->pending_locations_.insert({"b", 1, "loc"});
 
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 2}}), GroupLruSubmittedBlocks());
-    EXPECT_EQ(1, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 2}, {"b", 3}, {"b", 4}, {"b", 5}}),
+              GroupLruSubmittedBlocks());
+    EXPECT_EQ(4, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruPendingQuotaIsAppliedAfterGlobalOrdering) {
@@ -5307,10 +5665,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruPendingQuotaIsAppliedAfterGlobalOrdering)
 TEST_F(CacheReclaimerTest, TestGroupLruDoesNotRefillOutsideTopBAfterLocationChanges) {
     const auto group = SetUpGroupLruScenario();
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetBatchingSize(request_context_.get(), 1));
-    int location_reads = 0;
-    group_lru_location_read_hook = [&location_reads] {
-        // Both Instances have now been discovered, but admission re-reads must see the change.
-        if (++location_reads == 2) {
+    group_lru_location_read_hook = [] {
+        // Invalidate the selected keys after discovery and before admission.
+        if (group_lru_location_reads.back() == "a" && group_lru_read_keys.back().size() == 10) {
             group_lru_test_backends.at("a").locations[1].clear();
             group_lru_test_backends.at("a").locations[2].clear();
         }

@@ -479,6 +479,38 @@ TEST_F(InstanceGroupTest, CacheReclaimBudgetPolicyProtoDefaultsToGroupLru) {
     EXPECT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU, restored.reclaim_strategy()->instance_reclaim_budget_policy());
 }
 
+TEST_F(InstanceGroupTest, GroupLruLocationReadBatchSizeDefaultsAndRoundTrips) {
+    CacheReclaimStrategy strategy;
+    ASSERT_TRUE(strategy.FromJsonString("{}"));
+    EXPECT_EQ(256u, strategy.group_lru_location_read_batch_size());
+    ASSERT_TRUE(strategy.FromJsonString(R"({"group_lru_location_read_batch_size": 1024})"));
+    CacheReclaimStrategy restored;
+    ASSERT_TRUE(restored.FromJsonString(strategy.ToJsonString()));
+    EXPECT_EQ(1024u, restored.group_lru_location_read_batch_size());
+    ASSERT_TRUE(restored.FromJsonString(R"({"group_lru_location_read_batch_size": 0})"));
+    EXPECT_EQ(256u, restored.group_lru_location_read_batch_size());
+    EXPECT_FALSE(restored.FromJsonString(R"({"group_lru_location_read_batch_size": -1})"));
+    EXPECT_FALSE(restored.FromJsonString(R"({"group_lru_location_read_batch_size": 4294967297})"));
+
+    proto::admin::CacheConfig request;
+    request.mutable_reclaim_strategy()->set_storage_unique_name("store");
+    for (const auto size : {0u, 1u, 1024u, 65536u, 65537u}) {
+        request.mutable_reclaim_strategy()->set_group_lru_location_read_batch_size(size);
+        CacheConfig model;
+        ProtoConvert::CacheConfigFromProto(&request, model);
+        std::string invalid;
+        if (size > 65536) {
+            EXPECT_FALSE(model.reclaim_strategy()->ValidateRequiredFields(invalid));
+            EXPECT_NE(std::string::npos, invalid.find("group_lru_location_read_batch_size"));
+            continue;
+        }
+        ASSERT_TRUE(model.reclaim_strategy()->ValidateRequiredFields(invalid)) << invalid;
+        proto::admin::CacheConfig response;
+        ProtoConvert::CacheConfigToProto(model, &response);
+        EXPECT_EQ(size == 0 ? 256u : size, response.reclaim_strategy().group_lru_location_read_batch_size());
+    }
+}
+
 TEST_F(InstanceGroupTest, CacheReclaimBudgetPolicyJsonDefaultsToGroupLruAndPreservesExplicitModes) {
     CacheReclaimStrategy reclaim_strategy;
     ASSERT_TRUE(reclaim_strategy.FromJsonString("{}"));

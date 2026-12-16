@@ -412,6 +412,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
                     "used_percentage": 0.8 # 控制数据用量水位，当用量达到或超过quota * percentage时将触发回收（逐出）
                 },
                 "delay_before_delete_ms": 1000, # 控制从提交删除请求到实际执行删除动作的间隔，类似于租约概念
+                "group_lru_location_read_batch_size": 256, # Group LRU 初筛窗口的 key 数
                 "instance_reclaim_budget_policy": 2 # 2=GROUP_LRU（默认，跨 Instance 按访问时间逐出）；0=USAGE_PROPORTIONAL；1=FIXED_PER_INSTANCE
             },
             # cache_prefer_strategy与storage candidates一起控制storage backend选择策略，可选值如下：
@@ -487,6 +488,16 @@ kvcm_ops 的 CLI 参数为 `--meta_storage_backend_config 'cached,redis://redis-
 
 容量比例模式中，服务级 `key_sampling_size_total` 和 `del_batch_size` 仍限制每个 Instance 的单次采样 / 删除预算，倾斜产生的超额份额留给后续轮次。Group LRU 则将两者作为单 Instance 基准，按有效 Instance 数 `N` 计算理论总量 `S*N`、`B*N`，在 Group 内统一选择 victim；一次请求仍不超过 `B`，同一 Instance 一轮可以收到多次请求。它不承诺每轮必须删满理论预算。
 
+`cache_config.reclaim_strategy.group_lru_location_read_batch_size` 按 InstanceGroup 设置 Group LRU 的 Location 初筛窗口。取值为 `1` 到 `65536`，缺省或 `0` 使用 `256`。每轮回收开始时读取一次，更新从该组下一轮生效。采样分片、删除目标和提交复核批量保持不变。
+
+例如将 `test_group` 的窗口调到 1024 个 key，其他组保持原值。
+
+```bash
+python3 -m kvcm_ops update_instance_group -n test_group --group_lru_location_read_batch_size 1024
+```
+
+CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失此字段会恢复默认值。多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
+
 Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式：
 
 | 参数 | 默认值 | 含义 |
@@ -495,7 +506,9 @@ Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式�
 | `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
-采样总量受限、部分 Instance 收集失败，或去重及 Location 过滤后有效候选不足时，Group batch 同步缩小以保持采样 / 删除比例；非空候选至少保留一个删除名额，避免小尾部因取整无法清空。单次 Instance 采样仍小于 `65536`。纯 Local 或 cached 恢复完成且实际采样后端为 Local 时，同一 Instance 使用一个采样任务，不因提高采样预算而并行拆分；纯 Redis、恢复中的 cached 保留有界任务拆分，不同 Instance 仍可并行。采样按“一半基础份额、一半按 key 数分配”扩大冷候选覆盖，不是严格全量 LRU。详见 [Group LRU 设计](design/cache_reclaimer_group_lru.md)。
+Group LRU 按实际采到并去重的 key 数计算本轮删除目标。采样裁剪、采样不足、重复和 Instance 收集失败会缩小目标，非空样本至少有一个名额。先按全局 LRU 排序，再从最冷端分批检查 Location，选满即停。合格率低时不再按合格数缩批，合格 key 可能全部入选。提交前仍复核副本状态、水位和额度。
+
+单次 Instance 采样仍小于 `65536`。纯 Local 或 cached 恢复完成且实际采样后端为 Local 时，同一 Instance 使用一个采样任务，不因提高采样预算而并行拆分；纯 Redis、恢复中的 cached 保留有界任务拆分，不同 Instance 仍可并行。采样按“一半基础份额、一半按 key 数分配”扩大冷候选覆盖，不是严格全量 LRU。详见 [Group LRU 设计](design/cache_reclaimer_group_lru.md)。
 
 升级和回滚需注意：缺字段的旧 Registry 数据会采用新默认值；希望保持旧模式的 Group 应提前明确配置 `0` 或 `1`。旧 proto3 客户端会省略隐式零值，若需显式选择 `USAGE_PROPORTIONAL`，应升级到支持该字段 oneof 存在性的客户端，或使用明确携带字段的 Admin JSON。旧二进制不保证识别 `2`，回滚前应把新模式切回旧模式并回读确认。历史 LFU / TTL 配置若缺少模式字段，也应先明确选择旧模式或切为 LRU。
 

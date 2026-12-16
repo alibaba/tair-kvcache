@@ -29,6 +29,9 @@ enum class InstanceReclaimBudgetPolicy {
  */
 class CacheReclaimStrategy : public Jsonizable {
 public:
+    static constexpr uint32_t kDefaultGroupLruLocationReadBatchSize = 256;
+    static constexpr uint32_t kMaxGroupLruLocationReadBatchSize = 65536;
+
     CacheReclaimStrategy() = default;
     CacheReclaimStrategy(
         const std::string &storage_unique_name,
@@ -62,6 +65,7 @@ public:
     int32_t reclaim_step_percentage() const { return reclaim_step_percentage_; }
     int32_t delay_before_delete_ms() const { return delay_before_delete_ms_; }
     InstanceReclaimBudgetPolicy instance_reclaim_budget_policy() const { return instance_reclaim_budget_policy_; }
+    uint32_t group_lru_location_read_batch_size() const { return group_lru_location_read_batch_size_; }
 
     // Setters
     void set_storage_unique_name(const std::string &storage_unique_name) { storage_unique_name_ = storage_unique_name; }
@@ -80,6 +84,9 @@ public:
     void set_instance_reclaim_budget_policy(InstanceReclaimBudgetPolicy instance_reclaim_budget_policy) {
         instance_reclaim_budget_policy_ = instance_reclaim_budget_policy;
     }
+    void set_group_lru_location_read_batch_size(uint32_t size) {
+        group_lru_location_read_batch_size_ = size == 0 ? kDefaultGroupLruLocationReadBatchSize : size;
+    }
 
 public:
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
@@ -96,6 +103,7 @@ private:
     int32_t reclaim_step_percentage_{0};
     int32_t delay_before_delete_ms_{0};
     InstanceReclaimBudgetPolicy instance_reclaim_budget_policy_{InstanceReclaimBudgetPolicy::GROUP_LRU};
+    uint32_t group_lru_location_read_batch_size_{kDefaultGroupLruLocationReadBatchSize};
 };
 
 } // namespace kv_cache_manager

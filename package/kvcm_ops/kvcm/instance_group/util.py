@@ -116,6 +116,7 @@ class ReclaimStrategy(JsonData):
                  reclaim_step_percentage: float = 0.0,
                  delay_before_delete_ms: int = 1000,
                  instance_reclaim_budget_policy: str = "GROUP_LRU",
+                 group_lru_location_read_batch_size: int = 0,
                  ):
         self._storage_unique_name = storage_unique_name
         self._reclaim_policy = reclaim_policy
@@ -126,10 +127,11 @@ class ReclaimStrategy(JsonData):
         self._reclaim_step_percentage = reclaim_step_percentage
         self._delay_before_delete_ms = delay_before_delete_ms
         self._instance_reclaim_budget_policy = instance_reclaim_budget_policy
+        self._group_lru_location_read_batch_size = group_lru_location_read_batch_size
         self.check()
 
     def to_json_data(self) -> dict:
-        return {
+        data = {
             "storage_unique_name": self._storage_unique_name,
             "reclaim_policy": self._reclaim_policy,
             "trigger_strategy": {
@@ -142,6 +144,9 @@ class ReclaimStrategy(JsonData):
             "delay_before_delete_ms": self._delay_before_delete_ms,
             "instance_reclaim_budget_policy": self._instance_reclaim_budget_policy,
         }
+        if self._group_lru_location_read_batch_size:
+            data["group_lru_location_read_batch_size"] = self._group_lru_location_read_batch_size
+        return data
 
     def check(self) -> bool:
         _reclaim_policy = self._reclaim_policy.upper()
@@ -157,6 +162,9 @@ class ReclaimStrategy(JsonData):
         if (self._instance_reclaim_budget_policy == "GROUP_LRU" and
                 self._reclaim_policy not in ("POLICY_UNSPECIFIED", "POLICY_LRU")):
             raise RuntimeError("GROUP_LRU requires POLICY_LRU or POLICY_UNSPECIFIED")
+        size = self._group_lru_location_read_batch_size
+        if type(size) is not int or not 0 <= size <= 65536:
+            raise RuntimeError("group_lru_location_read_batch_size must be an integer in [0, 65536]")
         return True
 
     @classmethod
@@ -191,7 +199,8 @@ class ReclaimStrategy(JsonData):
             reclaim_step_size,
             reclaim_step_percentage,
             delay_before_delete_ms,
-            instance_reclaim_budget_policy)
+            instance_reclaim_budget_policy,
+            json_data.get("group_lru_location_read_batch_size", 0))
 
 
 def instance_reclaim_budget_policy_value(value: str) -> str:
@@ -570,6 +579,13 @@ def parse_instance_group_args(is_create: bool):
             "cross-instance reclaim mode: GROUP_LRU (default), USAGE_PROPORTIONAL or FIXED_PER_INSTANCE. "
             "On update, omit to keep the server-side value"
         )
+    )
+
+    parser.add_argument(
+        "--group_lru_location_read_batch_size",
+        type=int,
+        default=0 if is_create else argparse.SUPPRESS,
+        help="GROUP_LRU eligibility window in keys (1-65536, 0 restores 256). Omit on update to keep the current value"
     )
 
     parser.add_argument(

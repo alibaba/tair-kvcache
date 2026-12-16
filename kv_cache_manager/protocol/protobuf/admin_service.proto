@@ -245,6 +245,8 @@ message CacheReclaimStrategy {
     oneof instance_reclaim_budget_policy_presence {
         InstanceReclaimBudgetPolicy instance_reclaim_budget_policy = 8;
     }
+    // Global eligibility window in keys. Zero or omitted uses 256. Maximum 65536.
+    uint32 group_lru_location_read_batch_size = 9;
 }
 
 // ===== 多层存储迁移（Tiered Storage Migration）配置 =====

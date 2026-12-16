@@ -100,6 +100,12 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
     def test_create_defaults_to_group_lru(self):
         self.assertEqual("GROUP_LRU", self._parse(True).instance_reclaim_budget_policy)
 
+    def test_group_lru_location_read_batch_size(self):
+        self.assertEqual(0, self._parse(True).group_lru_location_read_batch_size)
+        args = self._parse(True, "--group_lru_location_read_batch_size", "1024")
+        self.assertEqual(1024, args.group_lru_location_read_batch_size)
+        self.assertFalse(hasattr(self._parse(False), "group_lru_location_read_batch_size"))
+
     def test_create_accepts_fixed_per_instance(self):
         self.assertEqual(
             "FIXED_PER_INSTANCE",
@@ -129,6 +135,23 @@ class UpdateInstanceGroupTest(unittest.TestCase):
             request = mock_http_post.call_args_list[1].args[2]
             return request["instance_group"]["cache_config"]["reclaim_strategy"][
                 "instance_reclaim_budget_policy"]
+
+    def test_group_lru_window_can_be_preserved_updated_and_reset(self):
+        field = "group_lru_location_read_batch_size"
+        group = _make_instance_group("GROUP_LRU").to_json_data()
+        group["cache_config"]["reclaim_strategy"][field] = 1024
+        for args, expected in ((["--user_data", "update"], 1024), (["--" + field, "512"], 512),
+                               (["--" + field, "0"], None)):
+            with patch("sys.argv", ["prog", "--name", "g1", *args]), \
+                    patch.object(update_instance_group, "http_post") as post:
+                post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
+                                    {"header": {"status": {"code": "OK"}}}]
+                update_instance_group.main()
+                updated = post.call_args_list[1].args[2]["instance_group"]
+                self.assertEqual(expected, updated["cache_config"]["reclaim_strategy"].get(field))
+        for value in (-1, 65537):
+            with self.assertRaises(RuntimeError):
+                self._run_update("GROUP_LRU", "--" + field, str(value))
 
     def test_omitted_preserves_fixed_per_instance_from_server(self):
         self.assertEqual(
