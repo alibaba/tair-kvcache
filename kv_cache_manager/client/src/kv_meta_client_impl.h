@@ -35,6 +35,10 @@ public:
     ClientErrorCode FinishWrite(const std::string &trace_id,
                                 const std::string &write_session_id,
                                 const std::vector<bool> &success_keys) override;
+    ClientErrorCode FinishWriteWithDeadline(const std::string &trace_id,
+                                            const std::string &write_session_id,
+                                            const std::vector<bool> &success_keys,
+                                            std::chrono::steady_clock::time_point deadline) override;
     ClientErrorCode Remove(const std::string &trace_id, const std::vector<std::string> &keys) override;
     ClientErrorCode UpdateAddresses(const std::vector<std::string> &addresses) override;
     std::pair<ClientErrorCode, KvMetaGetResult>
@@ -62,6 +66,11 @@ private:
     GetImpl(const std::string &trace_id,
             const std::vector<std::string> &keys,
             std::optional<std::chrono::steady_clock::time_point> caller_deadline);
+
+    ClientErrorCode FinishWriteImpl(const std::string &trace_id,
+                                    const std::string &write_session_id,
+                                    const std::vector<bool> &success_keys,
+                                    std::optional<std::chrono::steady_clock::time_point> deadline);
 
     KvMetaClientConfig config_;
     struct EndpointSnapshot {

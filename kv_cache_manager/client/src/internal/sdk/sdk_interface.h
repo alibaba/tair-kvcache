@@ -98,6 +98,17 @@ public:
                                                       int64_t) {
         return {ER_SDK_ERROR_BUFFER_SAFE};
     }
+
+    // Linear I/O into existing allocations. A backend that only supports
+    // compact blocks must not silently reinterpret a range as a whole block.
+    virtual ClientErrorCode TransferRanges(TransferDirection, const std::vector<DataStorageUri> &,
+                                           const BlockBuffers &, const std::vector<uint64_t> &, int64_t,
+                                           WriteDrainProbe *late_drain = nullptr) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
+
+    // Explicit opt-in. Never infer pre-I/O rejection from a backend error.
+    virtual bool SupportsTransferRanges() const { return false; }
 };
 
 } // namespace kv_cache_manager

@@ -169,6 +169,7 @@ public:
                            const proto::kv_meta::PutFinishRequest *request,
                            proto::kv_meta::CommonResponse *response) override {
         ++put_finish_calls;
+        std::this_thread::sleep_for(std::chrono::milliseconds(finish_delay_ms.load()));
         if (put_finish_transport_error_.load()) {
             return grpc::Status(grpc::StatusCode::UNAVAILABLE, "injected ambiguous transport error");
         }
@@ -207,6 +208,7 @@ public:
     std::atomic<int> get_calls{0};
     std::atomic<int> put_start_calls{0};
     std::atomic<int> put_finish_calls{0};
+    std::atomic<int> finish_delay_ms{0};
     std::atomic<int> remove_calls{0};
     std::string last_instance_id;
 
@@ -489,6 +491,25 @@ TEST(KvMetaClientTest, MapsWriteInProgressWithoutRetryingAnotherServer) {
     EXPECT_EQ(1, active_writer.put_start_calls.load());
     EXPECT_EQ(0, active_writer.put_finish_calls.load());
     EXPECT_EQ(0, fallback.put_start_calls.load());
+}
+
+TEST(KvMetaClientTest, RollbackDeadlineBoundsGrpcWithoutTransportReplay) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    FakeKvMetaService primary, fallback;
+    RunningServer first(&primary), second(&fallback);
+    ASSERT_TRUE(first.valid() && second.valid());
+    auto client = KvMetaClient::Create({{first.address(), second.address()}, "instance", 10000});
+    ASSERT_TRUE(client);
+    ASSERT_EQ(ER_OK, client->FinishWrite("warmup", "warmup", {false}));
+    EXPECT_EQ(ER_SDK_TIMEOUT, client->FinishWriteWithDeadline("expired", "expired", {false}, Clock::now()));
+    EXPECT_EQ(1, primary.put_finish_calls.load());
+    primary.finish_delay_ms = 800;
+    const auto start = Clock::now();
+    EXPECT_EQ(ER_SDK_TIMEOUT, client->FinishWriteWithDeadline("slow", "slow", {false}, start + 150ms));
+    EXPECT_LT(Clock::now() - start, 600ms);
+    EXPECT_EQ(2, primary.put_finish_calls.load());
+    EXPECT_EQ(0, fallback.put_finish_calls.load());
 }
 
 TEST(KvMetaClientTest, MapsQueueBusyAndResourceExhaustedWithoutRetry) {
