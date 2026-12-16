@@ -55,7 +55,8 @@ bool CacheReclaimStrategy::ValidateRequiredFields(std::string &invalid_fields) c
         valid = false;
         local_invalid_fields += "{GROUP_LRU requires POLICY_LRU or POLICY_UNSPECIFIED}";
     }
-    if (group_lru_location_read_batch_size_ > kMaxGroupLruLocationReadBatchSize) {
+    if (group_lru_location_read_batch_size_ == 0 ||
+        group_lru_location_read_batch_size_ > kMaxGroupLruLocationReadBatchSize) {
         valid = false;
         local_invalid_fields += "{group_lru_location_read_batch_size}";
     }

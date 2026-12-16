@@ -5164,6 +5164,13 @@ TEST_F(CacheReclaimerTest, TestGroupLruWaiterEntersRequiredPrefixAfterRejections
               GroupLruSubmittedBlocks());
 }
 
+TEST_F(CacheReclaimerTest, TestGroupLruCandidatePoolBoundsWindowSize) {
+    using Pool = CacheReclaimer::GroupLruCandidatePool;
+    EXPECT_EQ(256u, Pool(0).window_size);
+    EXPECT_EQ(1u, Pool(1).window_size);
+    EXPECT_EQ(65536u, Pool(std::numeric_limits<std::size_t>::max()).window_size);
+}
+
 TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
     const auto group = SetUpGroupLruScenario();
     cache_reclaimer_->sampling_size_per_task_ = 0;

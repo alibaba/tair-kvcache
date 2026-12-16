@@ -241,6 +241,10 @@ std::size_t CacheReclaimer::GroupLruBatchSize(const GroupLruPlan &plan, std::siz
     return std::min(plan.theoretical_batch_size, std::max(std::size_t{1}, static_cast<std::size_t>(scaled)));
 }
 
+CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size)
+    : window_size(size == 0 ? CacheReclaimStrategy::kDefaultGroupLruLocationReadBatchSize
+                            : std::min<std::size_t>(size, CacheReclaimStrategy::kMaxGroupLruLocationReadBatchSize)) {}
+
 bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                               const WaterLevelExceed &scope,
                                               const GroupLruPlan &plan,

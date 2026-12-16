@@ -587,7 +587,7 @@ private:
 
     // Retain the current window so a quota deferral can resume the same cold scan.
     struct GroupLruCandidatePool {
-        explicit GroupLruCandidatePool(std::size_t window_size) : window_size(window_size) {}
+        explicit GroupLruCandidatePool(std::size_t size);
 
         const std::size_t window_size;
         std::vector<GroupLruInstanceState> states;
