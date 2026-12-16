@@ -801,6 +801,7 @@ private:
         std::vector<GroupLruInstanceState> states;
         std::vector<GroupLruCandidate> samples;
         std::vector<GroupLruSelectedCandidate> selected;
+        std::deque<GroupLruSelectedCandidate> overflow;
         std::chrono::steady_clock::time_point deadline;
         std::size_t usable_samples{0};
         std::size_t next{0};
