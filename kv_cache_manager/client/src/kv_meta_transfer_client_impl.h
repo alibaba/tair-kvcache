@@ -7,7 +7,10 @@
 namespace kv_cache_manager {
 
 class ClientConfig;
+class RangeTransfer;
 class SdkWrapper;
+
+ClientErrorCode ValidateKvMetaBuffer(const BlockBuffer &buffer, std::uint64_t size, MemoryType type);
 
 // Performs the KVMeta-only static checks that do not depend on the storage
 // configs returned by RegisterInstance.  KvMetaObjectClient uses this before
@@ -24,14 +27,19 @@ ClientErrorCode ValidateKvMetaMemoryRegistrations(const InitParams &init_params,
 class KvMetaTransferClientImpl final : public KvMetaTransferClient {
 public:
     KvMetaTransferClientImpl() = default;
+    KvMetaTransferClientImpl(std::shared_ptr<RangeTransfer> worker, std::uint64_t limit);
     ~KvMetaTransferClientImpl() override;
 
+    bool SupportsTransferRanges() const override;
     ClientErrorCode LoadObjects(const UriStrVec &uri_str_vec,
                                 const std::vector<std::uint64_t> &value_sizes,
                                 const BlockBuffers &object_buffers) override;
     std::pair<ClientErrorCode, UriStrVec> SaveObjects(const UriStrVec &uri_str_vec,
                                                       const std::vector<std::uint64_t> &value_sizes,
                                                       const BlockBuffers &object_buffers) override;
+
+    std::pair<ClientErrorCode, UriStrVec> SaveWithDrain(
+        const UriStrVec &, const std::vector<std::uint64_t> &, const BlockBuffers &, WriteDrainProbe &) override;
 
 private:
     friend class KvMetaTransferClient;
@@ -44,8 +52,11 @@ private:
                                             const std::vector<std::uint64_t> &value_sizes,
                                             const BlockBuffers &object_buffers,
                                             std::vector<DataStorageUri> &locations) const;
-    static UriStrVec ConstructLocations(const std::vector<DataStorageUri> &uris);
 
+    ClientErrorCode Transfer(TransferDirection, const UriStrVec &, const std::vector<DataStorageUri> &,
+                             const BlockBuffers &, WriteDrainProbe *late_drain = nullptr);
+
+    std::shared_ptr<RangeTransfer> shared_worker_;
     std::unique_ptr<ClientConfig> client_config_;
     std::unique_ptr<SdkWrapper> sdk_wrapper_;
     std::uint64_t max_object_bytes_{0};
