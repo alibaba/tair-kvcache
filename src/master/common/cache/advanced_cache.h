@@ -495,6 +495,8 @@ public: // functions
     // entries in the specified shard, walking from oldest to newest without
     // modifying LRU order or computing charge/helper metadata. The callback runs
     // while the shard lock is held and must not call back into this Cache.
+    // Implementations that override GetOldestKeysInShard should also override
+    // this method so reclaim sampling does not silently return empty.
     virtual size_t ApplyToOldestKeyValuesInShard(
         uint32_t /*shard_id*/,
         size_t /*count*/,

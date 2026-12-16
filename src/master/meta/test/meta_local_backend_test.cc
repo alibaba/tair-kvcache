@@ -5,6 +5,8 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "src/master/common/cache/lru_cache.h"
@@ -2820,6 +2822,110 @@ TEST_F(MetaLocalBackendTest, TestSampleReclaimTopKHeapTieBreakingAndSparseFallba
                           shard_keys[shard_ids[6]][0],
                           shard_keys[shard_ids[1]][0]}),
               keys_tie);
+
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
+}
+
+TEST_F(MetaLocalBackendTest, TestSampleReclaimStaleTailHintAndSecondPassBoundedHeapFallback) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=256&num_shard_bits=6&sample_times=2");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("stale_hint_second_pass", meta_storage_backend_config_));
+    auto *backend = GetLocalBackend();
+    constexpr size_t kNumShards = 64;
+
+    // Collect 2 candidate keys for each of the 64 shards.
+    std::vector<KeyVector> shard_keys(kNumShards);
+    size_t ready_shards = 0;
+    for (KeyType key = 1; key <= 8192 && ready_shards < kNumShards; ++key) {
+        const auto hash = LRUCacheShard::ComputeHash(MetaLocalBackend::KeyToView(key), backend->cache_->GetHashSeed());
+        const uint32_t shard_id = hash & backend->shard_mask_;
+        if (shard_keys[shard_id].size() < 2) {
+            shard_keys[shard_id].push_back(key);
+            if (shard_keys[shard_id].size() == 2) {
+                ++ready_shards;
+            }
+        }
+    }
+    ASSERT_EQ(kNumShards, ready_shards);
+
+    // Construct a deterministic 64-shard layout with num_rounds=2, initial_limit=34:
+    // - 32 shards have stale tail hints (ts=100..3200) but are actually empty
+    //   (simulating concurrent eviction between shard selection and shard visit).
+    // - 2 shards in the first pass (shards 60, 61) have 1 key each (ts=4000, 4100).
+    //   Thus the first pass (34 shards) yields only 2 keys.
+    // - The remaining 30 shards have 2 keys each (ts=10000..39000 in reverse shard order
+    //   so the second-pass bounded max-heap must perform replacements and skip the
+    //   first 34 visited shard IDs via two-pointer scan).
+    std::vector<uint32_t> stale_empty_shards;
+    for (uint32_t s = 0; s < 32; ++s) {
+        stale_empty_shards.push_back(s);
+        backend->shard_oldest_access_time_[s].store(static_cast<int64_t>(s + 1) * 100);
+    }
+
+    std::unordered_map<KeyType, int64_t> expected_ts;
+    auto insert_with_ts = [&](uint32_t shard_id, size_t count_in_shard, int64_t base_ts) {
+        for (size_t i = 0; i < count_in_shard; ++i) {
+            const KeyType key = shard_keys[shard_id][i];
+            const int64_t ts = base_ts + static_cast<int64_t>(i);
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                      backend->Put(nullptr, {key}, CacheLocationMapVector(1), PropertyMapVector(1)));
+            ASSERT_TRUE(backend->cache_->ApplyToEntryNoTouch(
+                MetaLocalBackend::KeyToView(key),
+                [ts](Cache::ObjectPtr obj, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+                    static_cast<MetaMemCacheItem *>(obj)->last_access_time_.store(ts);
+                    return 0;
+                }));
+            expected_ts[key] = ts;
+        }
+        backend->shard_oldest_access_time_[shard_id].store(base_ts);
+    };
+
+    insert_with_ts(60, 1, 4000);
+    insert_with_ts(61, 1, 4100);
+
+    // Remaining 30 shards: [32..59], 62, 63; assign colder timestamps to higher shard IDs.
+    std::vector<uint32_t> second_pass_shards;
+    for (uint32_t s = 32; s < kNumShards; ++s) {
+        if (s == 60 || s == 61) {
+            continue;
+        }
+        second_pass_shards.push_back(s);
+    }
+    ASSERT_EQ(30u, second_pass_shards.size());
+    for (size_t i = 0; i < second_pass_shards.size(); ++i) {
+        // Higher index -> colder timestamp (10000 for shard 63, 11000 for 62, 12000 for 59, ...)
+        const uint32_t s = second_pass_shards[second_pass_shards.size() - 1 - i];
+        insert_with_ts(s, 2, 10000 + static_cast<int64_t>(i) * 1000);
+    }
+
+    // Subcase A: count=2 is absorbed within the first-pass +32 buffer despite 32 stale empty shards.
+    KeyTypeVec keys_buf;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 2, keys_buf));
+    EXPECT_EQ((KeyTypeVec{shard_keys[60][0], shard_keys[61][0]}), keys_buf);
+
+    // Subcase B: count=8 (num_rounds=2, per_round=4) exhausts the 34-shard first pass
+    // with only 2 keys (remaining=6), forcing the second-pass two-pointer skip + bounded heap
+    // to pull 2 keys each from the 3 coldest unvisited shards (63, 62, 59).
+    const KeyTypeVec expected_second_pass = {
+        shard_keys[60][0],
+        shard_keys[61][0],
+        shard_keys[63][0],
+        shard_keys[63][1],
+        shard_keys[62][0],
+        shard_keys[62][1],
+        shard_keys[59][0],
+        shard_keys[59][1],
+    };
+    KeyTypeVec keys_fallback;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 8, keys_fallback));
+    EXPECT_EQ(expected_second_pass, keys_fallback);
+
+    ReclaimCandidateVector cand_fallback;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimCandidates(nullptr, 8, cand_fallback, true));
+    ASSERT_EQ(expected_second_pass.size(), cand_fallback.size());
+    for (size_t i = 0; i < expected_second_pass.size(); ++i) {
+        EXPECT_EQ(expected_second_pass[i], cand_fallback[i].key);
+        EXPECT_EQ(expected_ts.at(expected_second_pass[i]), cand_fallback[i].last_access_time_us);
+    }
 
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
