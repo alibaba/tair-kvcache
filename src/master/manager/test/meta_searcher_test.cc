@@ -3503,7 +3503,7 @@ TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLoc
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     const std::string old_uri = "pace://pool/10?size=32";
     const std::string tail_uri = "pace://pool/20?size=32&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64"
-                                 "&crc_generation=2&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
+                                 "&alloc_generation=2&alloc_instance=boot&crc_provider=127.0.0.1:7000";
     const MetaSearcher::KeyVector keys{10001};
     auto store = [&](const std::string &id, const std::string &uri) {
         std::vector<ErrorCode> per_key;
@@ -3526,6 +3526,11 @@ TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLoc
     auto malformed = tail_uri;
     malformed.replace(malformed.find("crc_id_bytes=64"), 15, "crc_id_bytes=63");
     ASSERT_EQ(EC_OK, store("malformed", malformed));
+    for (const std::string field : {"&alloc_generation=2", "&alloc_instance=boot"}) {
+        auto incomplete = tail_uri;
+        incomplete.erase(incomplete.find(field), field.size());
+        ASSERT_EQ(EC_OK, store("missing_" + field.substr(1, field.find('=') - 1), incomplete));
+    }
     ASSERT_EQ(EC_OK, store("new", tail_uri));
     write_candidates = maps();
     MetaSearcher::KeepRankTailLocations(write_candidates);
@@ -3552,7 +3557,7 @@ TEST_F(MetaSearcherTest, StrictWriteAndLookupSelectProtectedReplicaAndKeepOldLoc
 
 TEST_F(MetaSearcherTest, QuarantineRequiresMatchingServingSpecAndPreservesSiblings) {
     const std::string id = "owner";
-    const std::string saved = "pace://pool/42?crc_format=rank_tail_v2&crc_generation=2&crc_incarnation=boot";
+    const std::string saved = "pace://pool/42?crc_format=rank_tail_v2&alloc_generation=2&alloc_instance=boot";
     LocationSpec first("a", saved);
     first.set_checksum(std::string(64, 'a'));
     const std::vector<MetaSearcher::MergeLocationSpecsTask> parts{{id, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,

@@ -2013,10 +2013,9 @@ bool FilterRankTailLocation(CacheLocationConstPtr &loc) {
         uint64_t id_bytes = 0, slots = 0, generation = 0;
         uri.GetParamAs("crc_id_bytes", id_bytes);
         uri.GetParamAs("crc_slots", slots);
-        uri.GetParamAs("crc_generation", generation);
-        return uri.GetParam("crc_format") == kRankTailFormat && id_bytes == kRankTailIdentityBytes &&
-               slots && generation &&
-               !uri.GetParam("crc_incarnation").empty() && !uri.GetParam("crc_provider").empty();
+        uri.GetParamAs("alloc_generation", generation);
+        return uri.GetParam("crc_format") == kRankTailFormat && id_bytes == kRankTailIdentityBytes && slots &&
+               generation && !uri.GetParam("alloc_instance").empty() && !uri.GetParam("crc_provider").empty();
     };
     const auto &specs = loc->location_specs();
     std::vector<LocationSpec> protected_specs;

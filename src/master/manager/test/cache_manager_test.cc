@@ -14668,7 +14668,7 @@ TEST_F(BatchAllocationTest, FinishPublishesReportedCompletionsWhenStorageIsUnava
     auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id_);
     ASSERT_TRUE(searcher);
     const std::string attrs = "?size=64&node_id=1&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64"
-                              "&crc_generation=8&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
+                              "&alloc_generation=8&alloc_instance=boot&crc_provider=127.0.0.1:7000";
     const CacheManager::KeyVector keys{6701, 6702, 6703};
     registry_manager_->instance_group_configs_.at("default")->set_storage_candidates({storage_name_});
     DataStorageCreateResult parts;
@@ -14725,8 +14725,10 @@ TEST_F(BatchAllocationTest, CorruptionReportMatchesInstanceFullPartDigestAndCurr
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     const std::vector<LocationSpecInfo> specs{{"k", 64, 4}};
     Prepare(specs, type);
-    const std::string uri = "pace://" + storage_name_ + "/42?size=64&node_id=1&crc_format=rank_tail_v2"
-                            "&crc_slots=4&crc_id_bytes=64&crc_generation=8&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
+    const std::string uri = "pace://" + storage_name_ +
+                            "/42?size=64&node_id=1&crc_format=rank_tail_v2"
+                            "&crc_slots=4&crc_id_bytes=64&alloc_generation=8&alloc_instance=boot"
+                            "&crc_provider=127.0.0.1:7000";
     const std::string digest(64, 'a');
     const std::string other = "another_instance";
     const CacheManager::KeyVector keys{42};
@@ -14786,9 +14788,10 @@ protected:
     }
 
     std::string ProtectedUri(uint64_t generation, uint64_t ga = 42) const {
-        return DataStorageUri("pace://" + storage_name_ + "/" + std::to_string(ga) +
-                              "?size=64&node_id=1&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64&crc_generation=" +
-                              std::to_string(generation) + "&crc_incarnation=boot&crc_provider=127.0.0.1:7000")
+        return DataStorageUri(
+                   "pace://" + storage_name_ + "/" + std::to_string(ga) +
+                   "?size=64&node_id=1&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64&alloc_generation=" +
+                   std::to_string(generation) + "&alloc_instance=boot&crc_provider=127.0.0.1:7000")
             .ToUriString();
     }
 

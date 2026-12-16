@@ -67,10 +67,10 @@ bool CorruptPartReclaimer::Task::Valid() const {
     const auto result = std::from_chars(digest.data(), digest.data() + 16, index, 16);
     const DataStorageUri target(uri);
     uint64_t generation = 0;
-    target.GetParamAs("crc_generation", generation);
+    target.GetParamAs("alloc_generation", generation);
     return result.ec == std::errc{} && index == static_cast<uint64_t>(key) && target.Valid() &&
            target.GetProtocol() == kTairMempoolUriScheme && target.GetParam("crc_format") == kRankTailFormat &&
-           !target.GetParam("crc_incarnation").empty() && generation != 0;
+           !target.GetParam("alloc_instance").empty() && generation != 0;
 }
 
 ErrorCode CorruptPartReclaimer::Recover() {

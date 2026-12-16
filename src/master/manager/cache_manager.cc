@@ -2363,13 +2363,13 @@ ErrorCode CacheManager::ReportCorruptPart(RequestContext *context, const std::st
         return EC_BADARGS;
     }
     uint64_t generation = 0;
-    uri.GetParamAs("crc_generation", generation);
+    uri.GetParamAs("alloc_generation", generation);
     uint64_t id_bytes = 0;
     uri.GetParamAs("crc_id_bytes", id_bytes);
     if (instance_id.empty() || part_digest.size() != 64 ||
         part_digest.find_first_not_of("0123456789abcdef") != std::string::npos || !uri.Valid() ||
         uri.GetProtocol() != kTairMempoolUriScheme || uri.GetParam("crc_format") != kRankTailFormat ||
-        id_bytes != kRankTailIdentityBytes || !generation || uri.GetParam("crc_incarnation").empty()) {
+        id_bytes != kRankTailIdentityBytes || !generation || uri.GetParam("alloc_instance").empty()) {
         return EC_BADARGS;
     }
     const auto [ec, searcher] = CheckInputAndGetMetaSearcher(context, instance_id, {key}, {});
