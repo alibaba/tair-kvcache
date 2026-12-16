@@ -459,6 +459,25 @@ std::vector<bool> DataStorageManager::MightExist(std::string_view unique_name,
     return iter->second->MightExist(storage_uris);
 }
 
+bool DataStorageManager::HasDrainingNodes(std::string_view unique_name) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        return false;
+    }
+    return iter->second->HasDrainingNodes();
+}
+
+std::vector<int64_t> DataStorageManager::GetDrainingDeadlineMs(std::string_view unique_name,
+                                                               const std::vector<std::string_view> &storage_uris) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        return {};
+    }
+    return iter->second->GetDrainingDeadlineMs(storage_uris);
+}
+
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
                                                 const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);

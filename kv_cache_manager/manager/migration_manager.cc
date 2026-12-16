@@ -297,6 +297,15 @@ MigrationManager::MigrationManager(std::shared_ptr<SchedulePlanExecutor> schedul
         m_marks_consumed_total_ = metrics_registry_->GetCounter("migration.marks_consumed_total");
         m_marks_expired_total_ = metrics_registry_->GetCounter("migration.marks_expired_total");
         m_mark_query_errors_total_ = metrics_registry_->GetCounter("migration.mark_query_errors_total");
+        const MetricsTags replication_kind{{"kind", "replication"}};
+        m_replication_tasks_submitted_total_ = metrics_registry_->GetCounter("migration.tasks_submitted_total", replication_kind);
+        m_replication_tasks_completed_success_ = metrics_registry_->GetCounter(
+            "migration.tasks_completed_total", MetricsTags{{"status", "success"}, {"kind", "replication"}});
+        m_replication_tasks_completed_failed_ = metrics_registry_->GetCounter(
+            "migration.tasks_completed_total", MetricsTags{{"status", "failed"}, {"kind", "replication"}});
+        m_replication_tasks_completed_cancelled_ = metrics_registry_->GetCounter(
+            "migration.tasks_completed_total", MetricsTags{{"status", "cancelled"}, {"kind", "replication"}});
+        m_replication_copy_bytes_total_ = metrics_registry_->GetCounter("migration.copy_bytes_total", replication_kind);
     }
 }
 
@@ -657,6 +666,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     out_ctx.copy_execution_mode = request.copy_execution_mode;
     out_ctx.async_operation_id = request.async_operation_id;
     out_ctx.total_bytes = total_bytes;
+    out_ctx.is_replica_request = request.is_replica_request;
     return EC_OK;
 }
 
@@ -812,6 +822,91 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
                   ctx.dst_storage_name.c_str(),
                   ctx.dst_location_id.c_str());
     return EC_OK;
+}
+
+std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &trace_id,
+                                                                 std::vector<MigrationRequest> requests,
+                                                                 const CopyConcurrencyLimit &copy_limit) {
+    if (requests.empty()) {
+        return {};
+    }
+    std::vector<ErrorCode> results(requests.size(), EC_BADARGS);
+
+    // BatchSubmit 要求整批同 instance、同 target storage、且每项带非空 src_specs；任一项违规
+    // 会整批拒绝。因此先按 (instance, storage) 分组并摘掉不合格项，再逐组提交。
+    struct ReplicationGroup {
+        std::vector<std::size_t> slots; // 对应 results 下标
+        std::vector<MigrationRequest> batch;
+    };
+    std::vector<ReplicationGroup> groups;
+    std::unordered_map<std::string, std::size_t> group_index;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto &request = requests[i];
+        // 本入口只服务同一 storage 内的副本复制（同一 PACE 集群的不同 Provider 节点）；
+        // 跨 storage 迁移仍走 DispatchMigrationBatch，config 侧的同名校验保持不变。
+        if (request.instance_id.empty() || request.src_location_id.empty() || request.src_storage_name.empty() ||
+            request.src_specs.empty() || request.src_storage_name != request.dst_storage_name) {
+            continue; // results[i] 保持 EC_BADARGS
+        }
+        // 复制语义固定：保留源端（KEEP_BOTH 让 CompleteCopyTaskAsSucceeded 跳过 SubmitSourceLocationDelete）、
+        // 同步 Copy、不参与 group 字节额度、也从不打 tiered-write 标（打标会让写路径误判已有目标副本）。
+        request.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
+        request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        request.is_replica_request = true;
+        // 额度按「全部复制任务」统计，因此 group 名恒为空；CheckTargetStorageAdmission 会按
+        // instance 自行解析真实 group 完成配额准入，不依赖这里。
+        request.instance_group_name.clear();
+        request.copy_max_inflight_bytes = 0;
+        request.async_operation_id.clear();
+
+        const std::string key = request.instance_id + '\n' + request.src_storage_name;
+        const auto [iter, inserted] = group_index.emplace(std::move(key), groups.size());
+        if (inserted) {
+            groups.emplace_back();
+        }
+        auto &group = groups[iter->second];
+        group.slots.push_back(i);
+        group.batch.push_back(std::move(request));
+    }
+
+    // 独立并发额度：与真实迁移的 group 预算互不蚕食（真实迁移 group 名非空，复制恒为空）。
+    // 本入口只由 ReplicationTrigger 的单 worker 线程调用，故这里不必与 BatchSubmit 的短准入锁
+    // 合并成同一临界区；每组提交后重新读表，已 reserve 的任务对下一组立即可见。
+    const bool limited = copy_limit.max_concurrency != SIZE_MAX;
+    auto remaining_slots = [this, &copy_limit, limited]() -> std::size_t {
+        if (!limited) {
+            return SIZE_MAX;
+        }
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
+        return copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
+    };
+
+    for (auto &group : groups) {
+        const std::size_t slots_available = remaining_slots();
+        std::size_t submit_count = group.batch.size();
+        if (submit_count > slots_available) {
+            // 超出额度的项按背压拒绝；调用方据此清掉自己的去重键，等下一次读再触发。
+            submit_count = slots_available;
+            for (std::size_t i = submit_count; i < group.slots.size(); ++i) {
+                results[group.slots[i]] = EC_OUT_OF_LIMIT;
+            }
+        }
+        if (submit_count == 0) {
+            continue;
+        }
+        std::vector<MigrationRequest> batch;
+        batch.reserve(submit_count);
+        for (std::size_t i = 0; i < submit_count; ++i) {
+            batch.push_back(std::move(group.batch[i]));
+        }
+        // 传空 limit：group 额度已在上面核算过，BatchSubmit 的既有 group 统计保持不变。
+        const auto submitted = BatchSubmit(trace_id, std::move(batch), CopyConcurrencyLimit());
+        for (std::size_t i = 0; i < submit_count && i < submitted.size(); ++i) {
+            results[group.slots[i]] = submitted[i];
+        }
+    }
+    return results;
 }
 
 std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id,
@@ -1269,6 +1364,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             ctx.async_operation_id = req.async_operation_id;
             ctx.async_credit_active = item.async_credit_active;
             ctx.total_bytes = item.total_bytes;
+            ctx.is_replica_request = req.is_replica_request;
             bind_items.push_back(&item);
         }
         if (!rollback_items.empty()) {
@@ -1440,7 +1536,11 @@ void MigrationManager::RecordCopySubmission(const CopyTaskContext &ctx, const st
     // Record acceptance before exposing the future to the completion consumer.
     stat_copy_submitted_.fetch_add(1, std::memory_order_relaxed);
     if (metrics_enabled_) {
-        ++m_tasks_submitted_total_;
+        if (ctx.is_replica_request) {
+            ++m_replication_tasks_submitted_total_;
+        } else {
+            ++m_tasks_submitted_total_;
+        }
         data_storage_manager_->RecordWriteBytes(ctx.dst_storage_name, ctx.total_bytes);
     }
     if (event_manager_ != nullptr) {
@@ -1490,7 +1590,11 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
                                     .count();
     if (metrics_enabled_) {
-        ++m_tasks_completed_failed_;
+        if (ctx.is_replica_request) {
+            ++m_replication_tasks_completed_failed_;
+        } else {
+            ++m_tasks_completed_failed_;
+        }
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -1559,8 +1663,13 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
                                     .count();
     if (metrics_enabled_) {
-        ++m_tasks_completed_success_;
-        m_copy_bytes_total_ += ctx.total_bytes;
+        if (ctx.is_replica_request) {
+            ++m_replication_tasks_completed_success_;
+            m_replication_copy_bytes_total_ += ctx.total_bytes;
+        } else {
+            ++m_tasks_completed_success_;
+            m_copy_bytes_total_ += ctx.total_bytes;
+        }
         m_copy_duration_ms_ = static_cast<double>(duration_ms);
     }
     if (event_manager_ != nullptr) {
@@ -2096,7 +2205,11 @@ void MigrationManager::CompleteCancelledTask(const CopyTaskContext &ctx, bool re
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
                                     .count();
     if (metrics_enabled_) {
-        ++m_tasks_completed_cancelled_;
+        if (ctx.is_replica_request) {
+            ++m_replication_tasks_completed_cancelled_;
+        } else {
+            ++m_tasks_completed_cancelled_;
+        }
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -2209,6 +2322,7 @@ bool MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &reques
     ctx.retention = request.retention;
     ctx.copy_execution_mode = request.copy_execution_mode;
     ctx.async_operation_id = request.async_operation_id;
+    ctx.is_replica_request = request.is_replica_request;
     ctx.state = CopyTaskState::kPreparing;
     // InsertActiveTaskLocked 在同一个 task_mutex_ 临界区内完成存在性检查与插入，避免 check-then-insert 窗口。
     return InsertActiveTaskLocked(std::move(ctx));
@@ -2390,6 +2504,23 @@ size_t MigrationManager::ActiveTaskCountForGroup(const std::string &instance_gro
     return ActiveTaskCountForGroupUnsafe(instance_group_name);
 }
 
+size_t MigrationManager::ActiveReplicaCountForGroupUnsafe(const std::string &instance_group_name) const {
+    size_t total = 0;
+    for (const auto &instance_entry : active_tasks_by_instance_) {
+        for (const auto &task_entry : instance_entry.second) {
+            if (task_entry.second.is_replica_request && task_entry.second.instance_group_name == instance_group_name) {
+                ++total;
+            }
+        }
+    }
+    return total;
+}
+
+size_t MigrationManager::ActiveReplicaCount() const {
+    std::lock_guard<std::mutex> lock(task_mutex_);
+    return ActiveReplicaCountForGroupUnsafe(std::string());
+}
+
 size_t MigrationManager::ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const {
     std::lock_guard<std::mutex> lock(task_mutex_);
     size_t total = 0;
@@ -2458,13 +2589,19 @@ MigrationManager::CopyAdmission MigrationManager::CheckCopyAdmission(const std::
                                                                      int64_t block_key,
                                                                      const CacheLocationMap &loc_map,
                                                                      const std::string &src_storage_name,
-                                                                     const std::string &dst_storage_name) const {
+                                                                     const std::string &dst_storage_name,
+                                                                     bool relax_target_coverage) const {
     if (HasMigrationTask(instance_id, block_key)) {
         return {CopyAdmissionStatus::kAlreadyMigrating, nullptr};
     }
     const auto src_locations = FindLocationsOnStorage(loc_map, src_storage_name, {CacheLocationStatus::CLS_SERVING});
     if (src_locations.empty()) {
         return {CopyAdmissionStatus::kSourceServingNotFound, nullptr};
+    }
+    if (relax_target_coverage) {
+        // 副本复制的源与目标同 storage，覆盖计算必然判成 kTargetServingExists；
+        // 这里只要求源端仍 SERVING，加副本由 BatchSubmit 的 per-block 去重兜底。
+        return {CopyAdmissionStatus::kAccept, src_locations.front()};
     }
 
     // 按目标 storage 上多个 location 的联合覆盖判断，替代旧的 per-location 全覆盖。
@@ -2905,7 +3042,8 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
         const bool try_copy = params.do_copy &&
                               (params.copy_limit.enabled() ? params.max_copy_slots != 0
                                                            : copy_reqs.size() < params.max_copy_slots);
-        const auto admission = CheckCopyAdmission(instance_id, block_key, loc_maps[i], src_name, dst_name);
+        const auto admission =
+            CheckCopyAdmission(instance_id, block_key, loc_maps[i], src_name, dst_name, params.relax_target_coverage);
         if (admission.status != CopyAdmissionStatus::kAccept || admission.src_location == nullptr) {
             continue;
         }

@@ -82,6 +82,11 @@ public:
     ErrorCode RequestCancelAsyncCopy(const std::string &unique_name, const std::string &operation_id);
     std::vector<bool> Exist(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<bool> MightExist(std::string_view unique_name, const std::vector<std::string_view> &storage_uris);
+    // 排空节点查询：透传到 backend 的缓存态，供读热路径使用。
+    // storage 名不存在是常态，未命中直接返回 false / {}，不打日志。
+    bool HasDrainingNodes(std::string_view unique_name);
+    std::vector<int64_t> GetDrainingDeadlineMs(std::string_view unique_name,
+                                               const std::vector<std::string_view> &storage_uris);
     std::vector<ErrorCode> Lock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<ErrorCode> UnLock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
 

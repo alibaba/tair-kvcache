@@ -27,6 +27,7 @@ cc_library(
         ":migration_manager",
         ":reclaimer_task_supervisor",
         ":startup_config_loader",
+        ":replication_trigger",
         ":write_location_manager",
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:bounded_parallel",
@@ -175,6 +176,25 @@ cc_library(
         "//kv_cache_manager/event/spec_events",
         "//kv_cache_manager/meta",
         "//kv_cache_manager/meta:cache_location",
+        "//kv_cache_manager/metrics:metrics_registry",
+    ],
+)
+
+cc_library(
+    name = "replication_trigger",
+    srcs = ["replication_trigger.cc"],
+    hdrs = ["replication_trigger.h"],
+    deps = [
+        ":migration_manager",
+        "//kv_cache_manager/common",
+        "//kv_cache_manager/common:env_util",
+        "//kv_cache_manager/common:loop_thread",
+        "//kv_cache_manager/common:standard_uri",
+        "//kv_cache_manager/common:timestamp_util",
+        "//kv_cache_manager/config",
+        "//kv_cache_manager/data_storage",
+        "//kv_cache_manager/meta:cache_location",
+        "//kv_cache_manager/meta:types",
         "//kv_cache_manager/metrics:metrics_registry",
     ],
 )
