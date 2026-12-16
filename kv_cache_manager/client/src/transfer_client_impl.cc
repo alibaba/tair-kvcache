@@ -195,6 +195,13 @@ ClientErrorCode TransferClientImpl::LoadKvCachesWithDeadline(const UriStrVec &ur
 #endif
 }
 
+ClientErrorCode TransferClientImpl::TransferRanges(TransferDirection direction, const UriStrVec &uris,
+                                                   const BlockBuffers &buffers, const std::vector<uint64_t> &offsets,
+                                                   int64_t deadline_ms, WriteDrainProbe *late_drain) {
+    CHECK_SDK();
+    return sdk_wrapper_->TransferRanges(direction, ParseLocations(uris), buffers, offsets, deadline_ms, late_drain);
+}
+
 bool TransferClientImpl::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
     return sdk_wrapper_ && sdk_wrapper_->QueryReadBufferSafety(read_execution_id, deadline_ms);
 }
