@@ -612,8 +612,12 @@ CacheReclaimer::CacheReclaimer(const std::size_t sampling_size_total,
 CacheReclaimer::~CacheReclaimer() {
     this->Stop();
 
-    // stop workers
-    worker_stop_ = true;
+    // Serialize shutdown with the predicate check in WorkerRoutine so
+    // notification cannot race with a worker entering wait().
+    {
+        std::lock_guard<std::mutex> lock(task_queue_mutex_);
+        worker_stop_ = true;
+    }
     cv_task_queue_.notify_all();
 
     for (auto &worker : workers_) {
