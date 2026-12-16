@@ -49,11 +49,11 @@ void LogErrorCodes(const std::string &operation_name,
 
 bool TryGetLocationSpecSize(std::string_view uri_string, std::uint64_t &size) {
     size = 0;
-    DataStorageUri uri(uri_string);
-    if (!uri.Valid()) {
+    std::string_view hostname;
+    if (!StandardUri::ExtractHostName(uri_string, hostname)) {
         return false;
     }
-    uri.GetParamAs<std::uint64_t>("size", size);
+    StandardUri::ExtractParamAs<std::uint64_t>(uri_string, "size", size);
     return true;
 }
 
@@ -63,7 +63,7 @@ bool TryGetLocationSpecSize(const LocationSpec &spec, std::uint64_t &size) {
 
 std::uint64_t GetLocationSpecSize(const LocationSpec &spec) {
     std::uint64_t size = 0;
-    (void)TryGetLocationSpecSize(spec, size);
+    StandardUri::ExtractValidParamAs<std::uint64_t>(spec.uri(), "size", size);
     return size;
 }
 
@@ -79,9 +79,8 @@ std::uint64_t GetLocationSpecsSize(const CacheLocationReadView &location) {
     std::uint64_t total = 0;
     for (size_t i = 0; i < location.SpecCount(); ++i) {
         std::uint64_t size = 0;
-        if (TryGetLocationSpecSize(location.SpecUri(i), size)) {
-            total += size;
-        }
+        StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUri(i), "size", size);
+        total += size;
     }
     return total;
 }
@@ -2957,14 +2956,7 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         out_new_locations[location_id] = std::move(new_loc);
 
         // compute storage size for usage tracking
-        std::uint64_t sz = 0;
-        for (const auto &loc_spec : locations[index]->location_specs()) {
-            if (DataStorageUri ds_uri(loc_spec.uri()); ds_uri.Valid()) {
-                std::uint64_t spec_sz = 0;
-                ds_uri.GetParamAs<std::uint64_t>("size", spec_sz);
-                sz += spec_sz;
-            }
-        }
+        const std::uint64_t sz = GetLocationSpecsSize(locations[index]->location_specs());
         loc_sz[index] = std::make_pair(locations[index]->type(), sz);
 
         out_results[index].location_id = std::move(location_id);
@@ -4348,14 +4340,7 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
             }
             updated = true;
             // compute storage size before deletion for usage tracking
-            std::uint64_t sz = 0;
-            for (const auto &loc_spec : locs[loc_index]->location_specs()) {
-                if (DataStorageUri ds_uri(loc_spec.uri()); ds_uri.Valid()) {
-                    std::uint64_t spec_sz = 0;
-                    ds_uri.GetParamAs<std::uint64_t>("size", spec_sz);
-                    sz += spec_sz;
-                }
-            }
+            const std::uint64_t sz = GetLocationSpecsSize(locs[loc_index]->location_specs());
             locs_sz[key_index][loc_index] = std::make_pair(locs[loc_index]->type(), sz);
         }
         if (!updated) {
@@ -4496,14 +4481,7 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                 continue;
             }
             any_to_delete = true;
-            std::uint64_t sz = 0;
-            for (const LocationSpec &loc_spec : locs[k]->location_specs()) {
-                if (DataStorageUri ds_uri(loc_spec.uri()); ds_uri.Valid()) {
-                    std::uint64_t spec_sz = 0;
-                    ds_uri.GetParamAs<std::uint64_t>("size", spec_sz);
-                    sz += spec_sz;
-                }
-            }
+            const std::uint64_t sz = GetLocationSpecsSize(locs[k]->location_specs());
             locs_sz[key_index][k] = std::make_pair(locs[k]->type(), sz);
         }
         if (!any_to_delete) {

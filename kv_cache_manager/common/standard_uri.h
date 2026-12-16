@@ -83,8 +83,15 @@ public:
         ParseParamValue(ExtractParam(uri, key), out);
     }
 
+    // Matches Parse + Valid() check followed by GetParamAs (requires non-empty protocol).
+    template <typename T>
+    static void ExtractValidParamAs(std::string_view uri, std::string_view key, T &out) {
+        ParseParamValue(ExtractValidParam(uri, key), out);
+    }
+
 private:
     static std::string_view ExtractParam(std::string_view uri, std::string_view key);
+    static std::string_view ExtractValidParam(std::string_view uri, std::string_view key);
     template <typename T>
     static void ParseParamValue(std::string_view value, T &out) {
         if (value.empty()) {

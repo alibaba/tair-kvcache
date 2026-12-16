@@ -519,6 +519,44 @@ TEST_F(StandardUriTest, TestExtractParamAsMatchesFinalParsedValue) {
     EXPECT_EQ(expected, result);
 }
 
+TEST_F(StandardUriTest, TestExtractValidParamAsMatchesValidParsedValue) {
+    struct Case {
+        const char *uri;
+        const char *key;
+        uint64_t expected;
+    };
+    const uint64_t initial = 999;
+    const Case cases[] = {
+        {"tair://pool/1/tp0?size=4096", "size", 4096},
+        {"tair://user:pass@pool:8080/1?a=1&size=128&size=256", "size", 256},
+        {"file:///tmp/block?size=16", "size", 16},
+        {"file://?size=32", "size", 32},
+        // Empty protocol fails Valid(), so ExtractValidParamAs must leave out unchanged.
+        {"://pool/1?size=4096", "size", initial},
+        // Missing scheme, bad port, missing key, or invalid numeric value leave out unchanged.
+        {"pool/1?size=4096", "size", initial},
+        {"tair://pool:-1/1?size=4096", "size", initial},
+        {"tair://pool:abc/1?size=4096", "size", initial},
+        {"tair://pool:80:90/1?size=4096", "size", initial},
+        {"tair://pool/1?other=4096", "size", initial},
+        {"tair://pool/1?size=invalid", "size", initial},
+        {"tair://pool/1?size=16&size=", "size", initial},
+    };
+    for (const Case &test_case : cases) {
+        SCOPED_TRACE(test_case.uri);
+        const StandardUri parsed(test_case.uri);
+        uint64_t expected = initial;
+        if (parsed.Valid()) {
+            parsed.GetParamAs(test_case.key, expected);
+        }
+        EXPECT_EQ(test_case.expected, expected);
+
+        uint64_t result = initial;
+        StandardUri::ExtractValidParamAs(test_case.uri, test_case.key, result);
+        EXPECT_EQ(expected, result);
+    }
+}
+
 TEST_F(StandardUriTest, TestInvalidPort) {
     {
         std::string redis_uri_str = "redis://user:pw@127.0.0.1";
