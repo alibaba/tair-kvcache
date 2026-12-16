@@ -100,6 +100,7 @@ bool Server::Init(const ServerConfig &config) {
     group_lru_config.min_sampling_ratio = config_.GetCacheReclaimerGroupLruMinSamplingRatio();
     group_lru_config.max_sampling_size = config_.GetCacheReclaimerGroupLruMaxSamplingSize();
     group_lru_config.max_delete_requests_per_round = config_.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound();
+    group_lru_config.batches_per_round = config_.GetCacheReclaimerGroupLruBatchesPerRound();
     CacheGarbageCollector::Config cache_gc_config;
     cache_gc_config.enabled = config_.IsCacheGcEnabled();
     cache_gc_config.scan_interval_ms = config_.GetCacheGcScanIntervalMs();

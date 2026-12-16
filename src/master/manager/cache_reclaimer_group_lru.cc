@@ -133,15 +133,24 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
         !scope.CheckGroupWaterLevelExceed()) {
         return false;
     }
-    if (configured_batch_size > std::numeric_limits<std::size_t>::max() / group_lru_config_.min_sampling_ratio) {
+    const std::size_t batches_per_round = std::max<std::size_t>(1, group_lru_config_.batches_per_round);
+    if (configured_batch_size > std::numeric_limits<std::size_t>::max() / batches_per_round) {
+        KVCM_LOG_ERROR("trace_id [%s] group [%s] Group LRU batches_per_round overflow",
+                       request_context->trace_id().c_str(),
+                       instance_group.c_str());
+        return false;
+    }
+    const std::size_t round_batch_size = configured_batch_size * batches_per_round;
+    if (round_batch_size > std::numeric_limits<std::size_t>::max() / group_lru_config_.min_sampling_ratio) {
         KVCM_LOG_ERROR("trace_id [%s] group [%s] Group LRU sampling ratio overflow",
                        request_context->trace_id().c_str(),
                        instance_group.c_str());
         return false;
     }
     out_plan.configured_batch_size = configured_batch_size;
+    out_plan.round_batch_size = round_batch_size;
     out_plan.normalized_sampling_size =
-        std::max(configured_sampling_size, configured_batch_size * group_lru_config_.min_sampling_ratio);
+        std::max(configured_sampling_size, round_batch_size * group_lru_config_.min_sampling_ratio);
 
     struct EligibleInstance {
         std::shared_ptr<const InstanceInfo> info;
@@ -179,14 +188,14 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
         return false;
     }
     const auto n = eligible.size();
-    if (configured_batch_size > std::numeric_limits<std::size_t>::max() / n ||
+    if (round_batch_size > std::numeric_limits<std::size_t>::max() / n ||
         out_plan.normalized_sampling_size > std::numeric_limits<std::size_t>::max() / n) {
         KVCM_LOG_ERROR("trace_id [%s] group [%s] Group LRU budget overflow",
                        request_context->trace_id().c_str(),
                        instance_group.c_str());
         return false;
     }
-    out_plan.theoretical_batch_size = configured_batch_size * n;
+    out_plan.theoretical_batch_size = round_batch_size * n;
     const auto sampling_plan = std::min(out_plan.normalized_sampling_size * n, group_lru_config_.max_sampling_size);
 
     auto &queue = group_lru_rotation_by_group_[instance_group].instance_ids;
@@ -233,10 +242,11 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
 }
 
 std::size_t CacheReclaimer::GroupLruBatchSize(const GroupLruPlan &plan, std::size_t successful_sampling_size) noexcept {
-    if (successful_sampling_size == 0 || plan.configured_batch_size == 0 || plan.normalized_sampling_size == 0) {
+    const std::size_t batch_unit = plan.round_batch_size ? plan.round_batch_size : plan.configured_batch_size;
+    if (successful_sampling_size == 0 || batch_unit == 0 || plan.normalized_sampling_size == 0) {
         return 0;
     }
-    const auto scaled = static_cast<unsigned __int128>(successful_sampling_size) * plan.configured_batch_size /
+    const auto scaled = static_cast<unsigned __int128>(successful_sampling_size) * batch_unit /
                         plan.normalized_sampling_size;
     return std::min(plan.theoretical_batch_size, std::max(std::size_t{1}, static_cast<std::size_t>(scaled)));
 }

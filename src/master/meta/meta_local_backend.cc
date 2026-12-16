@@ -1950,10 +1950,11 @@ ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_c
     // Pre-allocate outside shard locks to avoid vector reallocation/copy under
     // LRUCacheShard::mutex_, capped to guard this noexcept path against huge counts.
     out_candidates.reserve(std::min<size_t>(static_cast<size_t>(count), kMaxSampleReserveCount));
+    const size_t effective_sample_times = std::max<size_t>(sample_times_, static_cast<size_t>(count) / 4);
     const ErrorCode ec = VisitColdestShards(
         shard_oldest_access_time_.get(),
         shard_mask_ + 1,
-        sample_times_,
+        effective_sample_times,
         count,
         [this, &out_candidates, require_read_success](uint32_t shard_id, size_t batch, size_t &visited) -> ErrorCode {
             return CollectOldestCandidatesFromShard(shard_id, batch, require_read_success, out_candidates, visited);

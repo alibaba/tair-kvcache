@@ -87,6 +87,9 @@ public:
     uint64_t GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound() const {
         return cache_reclaimer_group_lru_max_delete_requests_per_round_;
     }
+    uint64_t GetCacheReclaimerGroupLruBatchesPerRound() const {
+        return cache_reclaimer_group_lru_batches_per_round_;
+    }
     bool IsCacheGcEnabled() const { return cache_gc_enabled_; }
     int64_t GetCacheGcScanIntervalMs() const { return cache_gc_scan_interval_ms_; }
     int64_t GetCacheGcRoundPauseMs() const { return cache_gc_round_pause_ms_; }
@@ -186,6 +189,7 @@ private:
     uint64_t cache_reclaimer_group_lru_max_sampling_size_ = 0;
     uint64_t cache_reclaimer_group_lru_min_sampling_ratio_ = 0;
     uint64_t cache_reclaimer_group_lru_max_delete_requests_per_round_ = 0;
+    uint64_t cache_reclaimer_group_lru_batches_per_round_ = 1;
     bool cache_gc_enabled_ = true;
     int64_t cache_gc_scan_interval_ms_ = 0;
     int64_t cache_gc_round_pause_ms_ = 0;

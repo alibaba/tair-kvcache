@@ -86,6 +86,8 @@ struct CacheReclaimerGroupLruConfig {
     // Group LRU needs more candidates than victims, even when the shared
     // per-Instance sampling and deletion baselines are configured equally.
     std::size_t min_sampling_ratio{4};
+    // Number of configured_batch_size deletion requests to plan per sampling round.
+    std::size_t batches_per_round{1};
 };
 
 /**
@@ -545,6 +547,7 @@ private:
         std::size_t eligible_instance_count{0};
         std::size_t normalized_sampling_size{0};
         std::size_t configured_batch_size{0};
+        std::size_t round_batch_size{0};
         std::size_t theoretical_batch_size{0};
         std::size_t sampling_size{0};
         bool partial{false};
