@@ -123,6 +123,29 @@ class KvMetaObjectBuffer:
 
 
 @dataclass(frozen=True)
+class KvMetaObjectSegments:
+    """Ordered spans of one value. Every owner stays alive through the native call."""
+
+    parts: Tuple[KvMetaObjectBuffer, ...]
+
+    def __post_init__(self) -> None:
+        parts = tuple(self.parts)
+        if not parts or not all(isinstance(p, KvMetaObjectBuffer) for p in parts):
+            raise ValueError("expected one or more KVMeta object buffers")
+        if any(p.key != parts[0].key or p.memory != parts[0].memory for p in parts):
+            raise ValueError("all segments must have the same key and memory type")
+        object.__setattr__(self, "parts", parts)
+
+    @property
+    def key(self):
+        return self.parts[0].key
+
+    @property
+    def nbytes(self):
+        return sum(p.nbytes for p in self.parts)
+
+
+@dataclass(frozen=True)
 class KvMetaObjectClientConfig:
     addresses: Sequence[str]
     instance_id: str
@@ -270,7 +293,7 @@ def _load_kvcm_pybind():
         raise ImportError(
             "KvMetaObjectClient requires the kvcm_py_client wheel with KVMeta support"
         ) from error
-    return kvcm_py_client
+    return getattr(kvcm_py_client, "_objects", kvcm_py_client)
 
 
 def _validate_pybind_module(pybind: Any) -> None:
@@ -522,7 +545,7 @@ class KvMetaObjectClient:
             raise ValueError("KVMeta object operation must not be empty")
         keys = set()
         for index, obj in enumerate(materialized):
-            if not isinstance(obj, KvMetaObjectBuffer):
+            if not isinstance(obj, (KvMetaObjectBuffer, KvMetaObjectSegments)):
                 raise TypeError(f"objects[{index}] must be a KvMetaObjectBuffer")
             if obj.nbytes > self.config.max_object_bytes:
                 raise ValueError(
@@ -553,18 +576,22 @@ class KvMetaObjectClient:
             begin = end
         return batches
 
-    def _native_buffer(self, pointer, nbytes, memory):
+    def _native_iov(self, part):
         iov = self._pybind.Iov()
         iov.type = (
             self._pybind.MemoryType.GPU
-            if memory == KvMetaObjectMemory.GPU
+            if part.memory == KvMetaObjectMemory.GPU
             else self._pybind.MemoryType.CPU
         )
-        iov.base = pointer
-        iov.size = nbytes
+        iov.base = part.pointer
+        iov.size = part.nbytes
         iov.ignore = False
+        return iov
+
+    def _native_buffer(self, obj):
+        parts = obj.parts if isinstance(obj, KvMetaObjectSegments) else (obj,)
         block = self._pybind.BlockBuffer()
-        block.iovs = [iov]
+        block.iovs = [self._native_iov(part) for part in parts]
         return block
 
     def _invoke_buffers(
@@ -580,10 +607,7 @@ class KvMetaObjectClient:
             native_user_data = tuple(self._native_user_data(entry) for entry in entries)
         keys = tuple(obj.key for obj in materialized)
         sizes = tuple(obj.nbytes for obj in materialized)
-        native_buffers = tuple(
-            self._native_buffer(obj.pointer, obj.nbytes, obj.memory)
-            for obj in materialized
-        )
+        native_buffers = tuple(self._native_buffer(obj) for obj in materialized)
         base_trace = self._resolve_trace_id(operation, trace_id)
         client = self._client_snapshot()
         try:
@@ -823,10 +847,11 @@ class KvMetaObjectClient:
         """Read the object location obtained from this client's get_object_meta."""
         if not isinstance(meta, self._pybind.ObjectMeta):
             raise TypeError("meta must be a KVCM ObjectMeta")
-        pointer, nbytes, memory = _tensor_layout(buffer)
-        if nbytes != meta.size_bytes:
+        if not isinstance(buffer, (KvMetaObjectBuffer, KvMetaObjectSegments)):
+            buffer = KvMetaObjectBuffer.from_tensor("read", buffer)
+        if buffer.nbytes != meta.size_bytes:
             raise ValueError("KVMeta read buffer must match ObjectMeta.size_bytes")
-        block = self._native_buffer(pointer, nbytes, memory)
+        block = self._native_buffer(buffer)
         trace_id = self._resolve_trace_id("load", trace_id)
         client = self._client_snapshot()
         try:

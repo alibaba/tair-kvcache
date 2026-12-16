@@ -36,6 +36,8 @@ public:
                              const BlockBuffers &block_buffers,
                              int64_t deadline_ms,
                              std::shared_ptr<TransferTraceInfo> trace_info = nullptr) override;
+    ClientErrorCode TransferRanges(TransferDirection direction, const UriStrVec &uris, const BlockBuffers &buffers,
+                                   const std::vector<uint64_t> &offsets, int64_t deadline_ms, WriteDrainProbe *late_drain = nullptr) override;
     bool QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) override;
     void DiscardReadRecovery(const std::string &read_execution_id) override;
 
