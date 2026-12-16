@@ -72,12 +72,12 @@ bool GetOrDefault(const rapidjson::Value &object, const char *key, T &out, T fal
 
 bool ParseLocationSpec(const rapidjson::Value &rapid_value, LocationSpecEntry &entry, std::string_view &checksum) {
     std::string_view name;
-    if (!rapid_value.IsObject() || !GetOrDefault(rapid_value, "name", name, std::string_view{})) {
+    if (!rapid_value.IsObject() || !GetOrDefault(rapid_value, "name", name, std::string_view{}) ||
+        !GetOrDefault(rapid_value, "uri", entry.uri, std::string{}) ||
+        !GetOrDefault(rapid_value, "checksum", checksum, std::string_view{})) {
         return false;
     }
-    return SpecNameTable::Default().TryIntern(name, entry.name_id) &&
-           GetOrDefault(rapid_value, "uri", entry.uri, std::string{}) &&
-           GetOrDefault(rapid_value, "checksum", checksum, std::string_view{});
+    return SpecNameTable::Default().TryIntern(name, entry.name_id);
 }
 
 } // namespace

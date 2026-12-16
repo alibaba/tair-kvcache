@@ -3872,6 +3872,7 @@ private:
     static constexpr size_t kInvalidDeltaIndex = std::numeric_limits<size_t>::max();
     static constexpr std::uint32_t kInvalidDeltaEventIndex = std::numeric_limits<std::uint32_t>::max();
     static constexpr size_t kLegacySnapshotUri = std::numeric_limits<size_t>::max();
+    static constexpr size_t kMaxCachedSpecNames = 1024;
 
     ErrorCode PrepareContext() {
         event_backend_holder_ =
@@ -3925,12 +3926,32 @@ private:
             response_status_.set_message("instance info not found for instance: " + instance_id_);
             return EC_INSTANCE_NOT_EXIST;
         }
-        registered_spec_names_.reserve(instance_info_->location_spec_infos().size());
+        spec_name_ids_.reserve(std::min(kMaxCachedSpecNames, instance_info_->location_spec_infos().size()));
         for (const LocationSpecInfo &spec_info : instance_info_->location_spec_infos()) {
-            registered_spec_names_.emplace(spec_info.name(), SpecNameTable::Default().Intern(spec_info.name()));
+            uint32_t name_id = 0;
+            ResolveEventSpecNameId(spec_info.name(), name_id);
         }
 
         return EC_OK;
+    }
+
+    bool ResolveEventSpecNameId(std::string_view name, uint32_t &out_id) {
+        if (name.empty()) {
+            return false;
+        }
+        const std::unordered_map<std::string_view, uint32_t>::const_iterator it = spec_name_ids_.find(name);
+        if (it != spec_name_ids_.end()) {
+            out_id = it->second;
+            return true;
+        }
+        SpecNameTable &table = SpecNameTable::Default();
+        if (!table.TryIntern(name, out_id)) {
+            return false;
+        }
+        if (spec_name_ids_.size() < kMaxCachedSpecNames) {
+            spec_name_ids_.emplace(table.Resolve(out_id), out_id);
+        }
+        return true;
     }
 
     void ConfigureCleanupCallback() {
@@ -4271,9 +4292,11 @@ private:
                     return false;
                 }
             }
-            LocationSpec spec;
-            spec.set_name_id(registered_spec_names_.find(source.name())->second);
-            spec.set_uri(std::move(versioned_uri));
+            uint32_t name_id = 0;
+            if (!ResolveEventSpecNameId(source.name(), name_id)) {
+                return false;
+            }
+            LocationSpec spec(name_id, std::move(versioned_uri));
             spec.set_checksum(source.checksum());
             task.specs.push_back(std::move(spec));
         }
@@ -4339,26 +4362,20 @@ private:
         }
 
         ValidatedEventLocationSpecs specs;
-        std::unordered_set<std::string_view> seen_spec_names;
+        std::unordered_set<uint32_t> seen_spec_ids;
         if (params.specs_size() > 1) {
-            seen_spec_names.reserve(params.specs_size());
+            seen_spec_ids.reserve(params.specs_size());
         }
         std::uint64_t event_total_size = 0;
         for (const proto::meta::LocationSpec &spec : params.specs()) {
-            const std::unordered_map<std::string_view, uint32_t>::const_iterator name_it =
-                registered_spec_names_.find(spec.name());
-            if (name_it == registered_spec_names_.end() ||
-                (params.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second)) {
-                per_item_ec_[i] = EC_BADARGS;
-                break;
-            }
             ValidatedEventLocationSpec validated_spec;
             if (!ValidateEventLocationSpec(spec, validated_spec) ||
-                validated_spec.size > std::numeric_limits<std::uint64_t>::max() - event_total_size) {
+                validated_spec.size > std::numeric_limits<std::uint64_t>::max() - event_total_size ||
+                !ResolveEventSpecNameId(spec.name(), validated_spec.name_id) ||
+                (params.specs_size() > 1 && !seen_spec_ids.insert(validated_spec.name_id).second)) {
                 per_item_ec_[i] = EC_BADARGS;
                 break;
             }
-            validated_spec.name_id = name_it->second;
             event_total_size += validated_spec.size;
             specs.Push(std::move(validated_spec), params.specs_size());
         }
@@ -4435,19 +4452,17 @@ private:
             per_item_ec_[i] = EC_BADARGS;
             return;
         }
-        std::unordered_set<std::string_view> seen_spec_names;
+        std::unordered_set<uint32_t> seen_spec_ids;
         if (params.spec_names_size() > 1) {
-            seen_spec_names.reserve(params.spec_names_size());
+            seen_spec_ids.reserve(params.spec_names_size());
         }
+        uint32_t name_id = 0;
         for (const std::string &spec_name : params.spec_names()) {
-            if (spec_name.empty() || registered_spec_names_.find(spec_name) == registered_spec_names_.end() ||
-                (params.spec_names_size() > 1 && !seen_spec_names.insert(std::string_view(spec_name)).second)) {
+            if (!ResolveEventSpecNameId(spec_name, name_id) ||
+                (params.spec_names_size() > 1 && !seen_spec_ids.insert(name_id).second)) {
                 per_item_ec_[i] = EC_BADARGS;
-                break;
+                return;
             }
-        }
-        if (per_item_ec_[i] != EC_OK) {
-            return;
         }
         RequestMediumState &medium_state = GetMediumStateWithLocationId(params.medium());
         const std::pair<size_t, size_t> indices = RecordDeltaEvent(block_key, medium_state, i);
@@ -4471,10 +4486,12 @@ private:
         if (created_generation) {
             request_created_generation_ = true;
         }
-        for (const std::string &spec_name : params.spec_names()) {
-            LocationSpec spec;
-            spec.set_name_id(registered_spec_names_.find(spec_name)->second);
-            ApplyDeltaSpec(location_mutation, false, std::move(spec), 0);
+        if (params.spec_names_size() == 1) {
+            ApplyDeltaSpec(location_mutation, false, LocationSpec(name_id, {}), 0);
+        } else {
+            for (const uint32_t id : seen_spec_ids) {
+                ApplyDeltaSpec(location_mutation, false, LocationSpec(id, {}), 0);
+            }
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4509,21 +4526,16 @@ private:
             }
             const size_t spec_offset = snapshot_spec_infos_.size();
             std::uint64_t block_total_size = 0;
-            std::unordered_set<std::string_view> seen_spec_names;
+            std::unordered_set<uint32_t> seen_spec_ids;
             if (block.specs_size() > 1) {
-                seen_spec_names.reserve(block.specs_size());
+                seen_spec_ids.reserve(block.specs_size());
             }
             for (const proto::meta::LocationSpec &spec : block.specs()) {
-                const std::unordered_map<std::string_view, uint32_t>::const_iterator name_it =
-                    registered_spec_names_.find(spec.name());
-                if (name_it == registered_spec_names_.end() ||
-                    (block.specs_size() > 1 && !seen_spec_names.insert(std::string_view(spec.name())).second)) {
-                    per_item_ec_[i] = EC_BADARGS;
-                    break;
-                }
                 ValidatedEventLocationSpec validated_spec;
                 if (!ValidateEventLocationSpec(spec, validated_spec) ||
-                    validated_spec.size > std::numeric_limits<std::uint64_t>::max() - snapshot_total_size) {
+                    validated_spec.size > std::numeric_limits<std::uint64_t>::max() - snapshot_total_size ||
+                    !ResolveEventSpecNameId(spec.name(), validated_spec.name_id) ||
+                    (block.specs_size() > 1 && !seen_spec_ids.insert(validated_spec.name_id).second)) {
                     per_item_ec_[i] = EC_BADARGS;
                     break;
                 }
@@ -5351,7 +5363,7 @@ private:
     bool event_report_gc_cleanup_ = false;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
-    std::unordered_map<std::string_view, uint32_t> registered_spec_names_;
+    std::unordered_map<std::string_view, uint32_t> spec_name_ids_;
     std::vector<ErrorCode> per_item_ec_;
     std::optional<DeltaMutationGuard> delta_mutations_;
     uint64_t mutation_lifecycle_generation_ = 0;
@@ -5591,8 +5603,7 @@ ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, c
     return EC_OK;
 }
 
-ErrorCode CacheManager::CheckFixedBlockInstance(RequestContext *request_context,
-                                                const std::string &instance_id) const {
+ErrorCode CacheManager::CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const {
     return EC_OK;
 }
 

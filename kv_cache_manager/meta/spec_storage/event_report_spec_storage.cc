@@ -77,8 +77,7 @@ EventReportSpecPool::TryIntern(const std::vector<LocationSpecEntry> &entries) {
         }
         pool_entries.erase(found);
     }
-    if (pool_entries.size() >= kMaxEntriesPerShard && ++shard.full_misses == kSweepInterval) {
-        shard.full_misses = 0;
+    if (pool_entries.size() >= kMaxEntriesPerShard && shard.full_misses == 0) {
         for (Entries::iterator it = pool_entries.begin(); it != pool_entries.end();) {
             if (it->second.expired()) {
                 it = pool_entries.erase(it);
@@ -88,6 +87,9 @@ EventReportSpecPool::TryIntern(const std::vector<LocationSpecEntry> &entries) {
         }
     }
     if (pool_entries.size() >= kMaxEntriesPerShard) {
+        if (++shard.full_misses == kSweepInterval) {
+            shard.full_misses = 0;
+        }
         return nullptr;
     }
     // Copy exact URI strings to avoid retaining oversized caller buffers in the pool.

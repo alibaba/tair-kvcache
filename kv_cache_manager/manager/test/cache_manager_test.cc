@@ -4612,6 +4612,52 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
 }
 
+TEST_F(CacheManagerTest, TestMightExistSpecsProbesOncePerLocation) {
+    class SpecBackend final : public MockDataStorageBackend {
+    public:
+        using MockDataStorageBackend::MockDataStorageBackend;
+        bool SupportsMightExistSpecs() const noexcept override { return true; }
+        MOCK_METHOD(std::vector<bool>, MightExistSpecs, (const std::vector<const LocationSpecStorage *> &), (override));
+    };
+    class HostStorage final : public LocationSpecStorage {
+    public:
+        size_t SpecCount() const noexcept override { return 2; }
+        uint32_t SpecNameId(size_t index) const noexcept override { return static_cast<uint32_t>(index + 1); }
+        void AppendSpecUri(size_t, std::string &) const override { ADD_FAILURE(); }
+        bool TryGetSpecHostName(size_t, std::string_view &host) const noexcept override {
+            host = "spec_store";
+            return true;
+        }
+        size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
+    };
+    auto backend = std::make_shared<SpecBackend>(metrics_registry_);
+    const std::shared_ptr<DataStorageManager> dsm = registry_manager_->data_storage_manager_;
+    dsm->storage_map_["spec_store"] = backend;
+    CacheLocation first;
+    first.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
+    first.set_spec_storage(std::make_shared<HostStorage>());
+    CacheLocation second(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://spec_store/b"}});
+    EXPECT_CALL(*backend, MightExist(_)).Times(0);
+    EXPECT_CALL(*backend, MightExistSpecs(testing::ElementsAre(first.spec_storage(), second.spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{true, false}))
+        .WillOnce(testing::Return(std::vector<bool>{false}));
+    EXPECT_CALL(*backend, MightExistSpecs(testing::ElementsAre(first.spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{true}))
+        .WillOnce(testing::Return(std::vector<bool>{false}));
+
+    const MetaSearcher::CheckStorageLocationsExistFunc batch = cache_manager_->GetCheckStorageLocationsExistFunc();
+    const MetaSearcher::StorageLocationExistResult result = batch({&first, &second});
+    EXPECT_THAT(result.missing, testing::UnorderedElementsAre(&second));
+    EXPECT_TRUE(result.unknown.empty());
+    const CheckLocDataExistFunc single = cache_manager_->GetCheckLocDataExistFunc("test_instance");
+    EXPECT_TRUE(single(first));
+    EXPECT_FALSE(single(first));
+    const MetaSearcher::StorageLocationExistResult mismatch = batch({&first, &second});
+    EXPECT_TRUE(mismatch.missing.empty());
+    EXPECT_THAT(mismatch.unknown, testing::UnorderedElementsAre(&first, &second));
+    EXPECT_EQ(1u, dsm->storage_map_.erase("spec_store"));
+}
+
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_UnregisteredBackend) {
     // A missing backend returns no per-URI result and must fail closed.
     auto func = cache_manager_->GetCheckLocDataExistFunc("test_instance");
@@ -9333,10 +9379,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
          [=](auto *event, int64_t key, const std::string &host) {
              configure_valid_add(event, key, host)->mutable_specs(0)->clear_name();
          }},
-        {"add_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &host) {
-             configure_valid_add(event, key, host)->mutable_specs(0)->set_name("unregistered");
-         }},
         {"add_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
              auto *params = configure_valid_add(event, key, host);
@@ -9384,10 +9426,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->set_spec_names(0, "");
          }},
-        {"delete_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &) {
-             configure_valid_delete(event, key)->set_spec_names(0, "unregistered");
-         }},
         {"delete_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->add_spec_names("tp0");
@@ -9411,10 +9449,6 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
         {"snapshot_empty_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
              configure_valid_snapshot(event, key, host)->mutable_specs(0)->clear_name();
-         }},
-        {"snapshot_unregistered_spec_name",
-         [=](auto *event, int64_t key, const std::string &host) {
-             configure_valid_snapshot(event, key, host)->mutable_specs(0)->set_name("unregistered");
          }},
         {"snapshot_duplicate_spec_name",
          [=](auto *event, int64_t key, const std::string &host) {
@@ -9478,26 +9512,55 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
     }
 }
 
-TEST_F(CacheManagerTest, TestReportEventUnregisteredSpecIsIsolatedFromValidItem) {
+TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromCustomSpec) {
     const std::string host = "192.168.12.200:8080";
     const int64_t invalid_key = 95'900;
     const int64_t valid_key = 95'901;
-    auto event_backend = InstallEventReportBackend();
+    const std::shared_ptr<EventReportBackend> event_backend = InstallEventReportBackend();
     ASSERT_NE(nullptr, event_backend);
     ASSERT_EQ(EC_OK, event_backend->RegisterNode("test_instance", host, {"mem"}));
 
-    auto request = MakeAddRequest(host, invalid_key, "unregistered_spec");
-    request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_name("unregistered");
-    *request.add_events() = MakeAddRequest(host, valid_key, "registered_spec").events(0);
+    proto::meta::ReportEventRequest request = MakeAddRequest(host, invalid_key, "empty_spec");
+    request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->clear_name();
+    *request.add_events() = MakeAddRequest(host, valid_key, "custom_add").events(0);
+    request.mutable_events(1)->mutable_block_add()->mutable_specs(0)->set_name("F");
 
-    const auto [ec, response] = CallReportEvent(request, "unregistered_spec_isolated");
-    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    const std::pair<ErrorCode, proto::meta::ReportEventResponse> result =
+        CallReportEvent(request, "empty_spec_isolated");
+    EXPECT_EQ(EC_PARTIAL_OK, result.first);
+    const proto::meta::ReportEventResponse &response = result.second;
     EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.header().status().code());
     ASSERT_EQ(2, response.item_results_size());
     EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.item_results(0));
     EXPECT_EQ(proto::meta::OK, response.item_results(1));
     EXPECT_TRUE(QueryRawEventReportUris(invalid_key).empty());
-    EXPECT_FALSE(QueryRawEventReportUris(valid_key).empty());
+
+    const KeyVector keys{valid_key};
+    const auto expect_custom_spec = [&](const std::string &source) {
+        const std::pair<ErrorCode, CacheLocationViewVecWrapper> query = cache_manager_->GetCacheLocation(
+            request_context_.get(), "test_instance", CacheManager::QueryType::QT_BATCH_GET, keys, {}, {}, 0, {"F"});
+        ASSERT_EQ(EC_OK, query.first);
+        const CacheLocationViewVec &locations = query.second.cache_locations_view();
+        ASSERT_EQ(1u, locations.size());
+        ASSERT_EQ(1u, locations.front().SpecCount());
+        EXPECT_EQ("F", locations.front().SpecName(0));
+        EXPECT_THAT(locations.front().SpecUriString(0), testing::HasSubstr("source=" + source));
+    };
+    expect_custom_spec("custom_add");
+
+    request.clear_events();
+    proto::meta::EventItem *deletion = request.add_events();
+    deletion->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+    deletion->mutable_block_delete()->set_block_key(std::to_string(valid_key));
+    deletion->mutable_block_delete()->set_medium("mem");
+    deletion->mutable_block_delete()->add_spec_names("F");
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "custom_delete").first);
+    EXPECT_TRUE(QueryRawEventReportUris(valid_key).empty());
+
+    request = MakeSnapshotRequest(host, {{valid_key, "custom_snapshot"}});
+    request.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(0)->mutable_specs(0)->set_name("F");
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "custom_snapshot").first);
+    expect_custom_spec("custom_snapshot");
 }
 
 TEST_F(CacheManagerTest, TestReportEventAcceptsSignedAndUnsignedBlockKeySpellingsWithoutChangingBitPattern) {
@@ -11537,10 +11600,9 @@ protected:
                  int64_t sliding_window_tokens = 0) {
         auto model = createModelDeployment();
         model.set_sliding_window_tokens(sliding_window_tokens);
-        ASSERT_EQ(
-            std::make_pair(EC_OK, default_storage_configs),
-            cache_manager_->RegisterInstance(
-                request_context_.get(), "default", instance_id_, 64, specs, model, groups, query_type));
+        ASSERT_EQ(std::make_pair(EC_OK, default_storage_configs),
+                  cache_manager_->RegisterInstance(
+                      request_context_.get(), "default", instance_id_, 64, specs, model, groups, query_type));
         auto dsm = registry_manager_->data_storage_manager_;
         tair_ = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
         ON_CALL(*tair_, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
@@ -15077,7 +15139,7 @@ TEST_F(SnapshotBatchTest, RejectsInvalidTailBeforeWritingAnyBatch) {
             params->mutable_blocks(4)->mutable_specs(0)->set_uri("invalid_uri");
         },
         [](proto::meta::BlockSnapshotEventParams *params) {
-            params->mutable_blocks(4)->mutable_specs(0)->set_name("unknown_spec");
+            params->mutable_blocks(4)->mutable_specs(0)->clear_name();
         },
         [](proto::meta::BlockSnapshotEventParams *params) { *params->add_blocks() = params->blocks(0); },
         [](proto::meta::BlockSnapshotEventParams *params) {

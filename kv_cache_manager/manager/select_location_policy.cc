@@ -25,6 +25,14 @@ bool CoversAllSpecs(const CacheLocation &location, const std::vector<std::string
         return false;
     });
 }
+
+std::pair<std::string_view, int64_t> GetSpecHostPort(const CacheLocation &location, std::string &scratch) {
+    std::string_view host;
+    if (location.TryGetSpecHostName(0, host)) {
+        return {host, 0};
+    }
+    return StandardUri::ExtractHostPortOrEmpty(location.SpecUriView(0, scratch));
+}
 } // namespace
 
 CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView locations,
@@ -180,8 +188,7 @@ uint32_t NamedStorageWeightedSLPolicy::GetWeight(const CacheLocation &location) 
         return 0;
     }
     std::string scratch;
-    const std::string_view uri = location.SpecUriView(0, scratch);
-    const std::pair<std::string_view, int64_t> host_port = StandardUri::ExtractHostPortOrEmpty(uri);
+    const std::pair<std::string_view, int64_t> host_port = GetSpecHostPort(location, scratch);
     const WeightMap::const_iterator iter =
         host_port.second == 0 ? weight_map_.find(host_port.first)
                               : weight_map_.find(std::string(host_port.first) + ":" + std::to_string(host_port.second));
@@ -200,9 +207,7 @@ bool SelectLocationPolicy::IsSameDataStorage(const CacheLocation &candidate, con
     }
     std::string candidate_scratch;
     std::string reference_scratch;
-    const std::string_view candidate_uri = candidate.SpecUriView(0, candidate_scratch);
-    const std::string_view reference_uri = reference.SpecUriView(0, reference_scratch);
-    return StandardUri::ExtractHostPortOrEmpty(candidate_uri) == StandardUri::ExtractHostPortOrEmpty(reference_uri);
+    return GetSpecHostPort(candidate, candidate_scratch) == GetSpecHostPort(reference, reference_scratch);
 }
 
 } // namespace kv_cache_manager
