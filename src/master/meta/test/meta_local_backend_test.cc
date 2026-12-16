@@ -2715,4 +2715,113 @@ TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandl
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
 
+TEST_F(MetaLocalBackendTest, TestSampleReclaimTopKHeapTieBreakingAndSparseFallback) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=4&sample_times=3");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("topk_sparse_fallback", meta_storage_backend_config_));
+    auto *backend = GetLocalBackend();
+
+    // Populate keys across at least 8 distinct shards:
+    // - first 3 selected shards get only 1 key each (to exercise sparse fallback);
+    // - remaining populated shards get 2 keys each.
+    std::map<uint32_t, KeyVector> shard_keys;
+    size_t ready_shards = 0;
+    for (KeyType key = 1; key <= 512 && ready_shards < 8; ++key) {
+        const auto hash = LRUCacheShard::ComputeHash(MetaLocalBackend::KeyToView(key), backend->cache_->GetHashSeed());
+        const uint32_t shard_id = hash & backend->shard_mask_;
+        auto &vec = shard_keys[shard_id];
+        if (vec.size() < 2) {
+            vec.push_back(key);
+            if (vec.size() == 2) {
+                ++ready_shards;
+            }
+        }
+    }
+    std::vector<uint32_t> shard_ids;
+    for (const auto &[shard_id, keys] : shard_keys) {
+        if (keys.size() == 2) {
+            shard_ids.push_back(shard_id);
+        }
+    }
+    ASSERT_GE(shard_ids.size(), 8u);
+    // Map logical coldness rank -> (shard_id, timestamp, keys_to_insert)
+    const std::vector<std::tuple<uint32_t, int64_t, size_t>> plan = {
+        {shard_ids[7], 1000, 1}, // coldest, high shard_id (forces heap replacement)
+        {shard_ids[5], 2000, 1}, // 2nd coldest
+        {shard_ids[6], 3000, 1}, // 3rd coldest
+        {shard_ids[1], 4000, 2}, // tied at 4000 (smaller shard_id must come first)
+        {shard_ids[4], 4000, 2}, // tied at 4000
+        {shard_ids[2], 5000, 2},
+        {shard_ids[0], 6000, 2},
+        {shard_ids[3], 7000, 2},
+    };
+    std::unordered_map<KeyType, int64_t> expected_ts;
+    for (const auto &[shard_id, base_ts, take] : plan) {
+        const auto &keys = shard_keys.at(shard_id);
+        ASSERT_GE(keys.size(), take);
+        for (size_t i = 0; i < take; ++i) {
+            const KeyType key = keys[i];
+            const int64_t ts = base_ts + static_cast<int64_t>(i);
+            ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                      backend->Put(nullptr, {key}, CacheLocationMapVector(1), PropertyMapVector(1)));
+            ASSERT_TRUE(backend->cache_->ApplyToEntryNoTouch(
+                MetaLocalBackend::KeyToView(key),
+                [ts](Cache::ObjectPtr obj, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+                    static_cast<MetaMemCacheItem *>(obj)->last_access_time_.store(ts);
+                    return 0;
+                }));
+            expected_ts[key] = ts;
+        }
+        backend->shard_oldest_access_time_[shard_id].store(base_ts);
+    }
+
+    // 1) Dense path (count=3, num_rounds=3, per_round=1): satisfied solely by the top-3 heap.
+    KeyTypeVec keys_dense;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 3, keys_dense));
+    EXPECT_EQ((KeyTypeVec{shard_keys[shard_ids[7]][0], shard_keys[shard_ids[5]][0], shard_keys[shard_ids[6]][0]}),
+              keys_dense);
+
+    ReclaimCandidateVector cand_dense;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimCandidates(nullptr, 3, cand_dense, true));
+    ASSERT_EQ(3u, cand_dense.size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(keys_dense[i], cand_dense[i].key);
+        EXPECT_EQ(expected_ts.at(keys_dense[i]), cand_dense[i].last_access_time_us);
+    }
+
+    // 2) Sparse fallback (count=6, num_rounds=3, per_round=2):
+    // Top-3 shards only hold 3 keys total, so fallback must continue into shard_ids[1]
+    // (2 keys, ts=4000) and then shard_ids[4] (1 key, ts=4000) in ascending shard_id order.
+    const KeyTypeVec expected_sparse = {
+        shard_keys[shard_ids[7]][0],
+        shard_keys[shard_ids[5]][0],
+        shard_keys[shard_ids[6]][0],
+        shard_keys[shard_ids[1]][0],
+        shard_keys[shard_ids[1]][1],
+        shard_keys[shard_ids[4]][0],
+    };
+    KeyTypeVec keys_sparse;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 6, keys_sparse));
+    EXPECT_EQ(expected_sparse, keys_sparse);
+
+    ReclaimCandidateVector cand_sparse;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimCandidates(nullptr, 6, cand_sparse, true));
+    ASSERT_EQ(expected_sparse.size(), cand_sparse.size());
+    for (size_t i = 0; i < expected_sparse.size(); ++i) {
+        EXPECT_EQ(expected_sparse[i], cand_sparse[i].key);
+        EXPECT_EQ(expected_ts.at(expected_sparse[i]), cand_sparse[i].last_access_time_us);
+    }
+
+    // 3) Tie-breaking inside the top-K heap itself (sample_times=4 -> 4th slot is tied at 4000).
+    backend->sample_times_ = 4;
+    KeyTypeVec keys_tie;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 4, keys_tie));
+    EXPECT_EQ((KeyTypeVec{shard_keys[shard_ids[7]][0],
+                          shard_keys[shard_ids[5]][0],
+                          shard_keys[shard_ids[6]][0],
+                          shard_keys[shard_ids[1]][0]}),
+              keys_tie);
+
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
+}
+
 } // namespace kv_cache_manager

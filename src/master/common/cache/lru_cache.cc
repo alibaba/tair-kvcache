@@ -858,6 +858,24 @@ size_t LRUCacheShard::GetOldestKeys(size_t count, std::vector<std::string> &out_
     return collected;
 }
 
+size_t LRUCacheShard::ApplyToOldestKeyValues(
+    size_t count, const std::function<void(const std::string_view &key, Cache::ObjectPtr value)> &callback) {
+    if (count == 0 || !callback) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> l(mutex_);
+    size_t visited = 0;
+    LRUHandle *current = lru_.next;
+    while (current != &lru_ && visited < count) {
+        if (current->InCache()) {
+            callback(current->key(), current->value);
+            ++visited;
+        }
+        current = current->next;
+    }
+    return visited;
+}
+
 size_t LRUCacheShard::ApplyToNextOldestEntries(
     size_t count,
     const std::function<
@@ -1199,6 +1217,17 @@ size_t LRUCache::GetOldestKeysInShard(uint32_t shard_id, size_t count, std::vect
         return 0;
     }
     return GetShard(shard_id).GetOldestKeys(count, out_keys);
+}
+
+size_t LRUCache::ApplyToOldestKeyValuesInShard(
+    uint32_t shard_id,
+    size_t count,
+    const std::function<void(const std::string_view &key, ObjectPtr value)> &callback) {
+    const uint32_t num_shards = GetNumShards();
+    if (shard_id >= num_shards || count == 0 || !callback) {
+        return 0;
+    }
+    return GetShard(shard_id).ApplyToOldestKeyValues(count, callback);
 }
 
 size_t LRUCache::ApplyToNextOldestEntriesInShard(
