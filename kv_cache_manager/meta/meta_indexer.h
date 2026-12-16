@@ -276,6 +276,7 @@ private:
         std::vector<int32_t> shard_indices;
         std::vector<int32_t> global_indices;
     };
+    size_t GetEffectiveBatchKeySize(bool is_write) const noexcept;
     std::vector<IndexBatch> MakeBatches(const KeyVector &keys) const noexcept;
 
     ErrorCode RecoverMetaData() noexcept;
@@ -355,7 +356,9 @@ private:
     size_t max_key_count_ = MetaIndexerConfig::kDefaultMaxKeyCount;
     size_t mutex_shard_mask_ = MetaIndexerConfig::kDefaultMutexShardNum - 1;
     uint64_t mutex_shard_hash_seed_ = 0;
+    static constexpr size_t kDefaultLocalBatchKeySize = 64;
     size_t batch_key_size_ = MetaIndexerConfig::kDefaultBatchKeySize;
+    size_t local_batch_key_size_ = kDefaultLocalBatchKeySize;
     std::string instance_id_;
     std::pair<std::string, std::string> storage_backend_config_;
     StorageUsageData storage_usage_data_;

@@ -435,6 +435,20 @@ TEST_F(RedisClientTest, TestGetAllFields) {
         ASSERT_EQ(expected_ec_per_key, ec_per_key);
         ASSERT_EQ(expected_field_maps, field_maps);
     }
+    {
+        std::vector<ReplyUPtr> replies;
+        replies.emplace_back(MakeFakeReplyArrayString({"f1", "v1", std::nullopt, "v2"}));
+        replies.back()->element[2]->type = REDIS_REPLY_INTEGER;
+        replies.emplace_back(MakeFakeReplyArrayString({"f2", std::nullopt}));
+        replies.back()->element[1]->type = REDIS_REPLY_INTEGER;
+        replies.emplace_back(MakeFakeReplyArrayString({"f3", "v3"}));
+        EXPECT_CALL(*redis_client_, TryExecPipeline(_)).WillOnce(Return(ByMove(std::move(replies))));
+
+        std::vector<std::map<std::string, std::string>> fields;
+        const std::vector<ErrorCode> results = redis_client_->GetAllFields({"bad_name", "bad_value", "ok"}, fields);
+        EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_ERROR, EC_OK}), results);
+        EXPECT_EQ((std::vector<std::map<std::string, std::string>>{{}, {}, {{"f3", "v3"}}}), fields);
+    }
 }
 
 TEST_F(RedisClientTest, TestExists) {
@@ -488,6 +502,65 @@ TEST_F(RedisClientTest, TestExists) {
         std::vector<bool> expected_is_exist_vec{false, false};
         ASSERT_EQ(expected_is_exist_vec, is_exist_vec);
     }
+}
+
+TEST_F(RedisClientTest, TestParseClusterNodeCount) {
+    EXPECT_CALL(*redis_client_, IsContextOk()).WillOnce(Return(false)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*redis_client_, Reconnect()).WillOnce(Return(false));
+    int32_t disconnected = -1;
+    EXPECT_EQ(EC_ERROR, redis_client_->GetClusterNodeCount(disconnected));
+    EXPECT_EQ(0, disconnected);
+    const std::vector<CmdArgs> cmd{{"INFO", "cluster"}};
+    auto check_reply = [&](ReplyUPtr reply, ErrorCode ec, int32_t expected) {
+        std::vector<ReplyUPtr> replies;
+        replies.push_back(std::move(reply));
+        EXPECT_CALL(*redis_client_, TryExecPipeline(cmd)).WillOnce(Return(ByMove(std::move(replies))));
+        int32_t count = -1;
+        EXPECT_EQ(ec, redis_client_->GetClusterNodeCount(count));
+        EXPECT_EQ(expected, count);
+    };
+    auto check = [&](const std::string &info, ErrorCode ec, int32_t expected) {
+        SCOPED_TRACE(info);
+        int32_t count = -1;
+        EXPECT_EQ(expected > 0, RedisClient::ParseClusterNodeCount(info, count));
+        EXPECT_EQ(expected, count);
+        check_reply(MakeFakeReply(REDIS_REPLY_STRING, info), ec, expected);
+    };
+    check("# Cluster\r\ncluster_enabled:1\r\ndatabases:256\r\nnodecount:64\r\n", EC_OK, 64);
+    check("\nnodecount:1\r\nnodecount:1\nother:2\n", EC_OK, 1);
+    check("nodecount:2147483647", EC_OK, INT32_MAX);
+    check("cluster_enabled:0\nothernodecount:4\n nodecount:1\nnodecount :2", EC_OK, 0);
+    for (const char *value : {"", "bad", "0", "-1", "+1", " 1", "3 ", "3x", "2.5", "2147483648", "64\rjunk"}) {
+        check(std::string("nodecount:") + value + "\r\n", EC_ERROR, 0);
+    }
+    check("nodecount:4\r\nnodecount:6", EC_ERROR, 0);
+    check("nodecount:4\nnodecount:bad", EC_ERROR, 0);
+    for (size_t length : {0u, 1u}) {
+        ReplyUPtr reply = MakeFakeReply(REDIS_REPLY_NIL, "");
+        reply->type = REDIS_REPLY_STRING;
+        reply->len = length;
+        check_reply(std::move(reply), length == 0 ? EC_OK : EC_ERROR, 0);
+    }
+    check_reply(MakeFakeReply(REDIS_REPLY_NIL, ""), EC_ERROR, 0);
+}
+
+TEST_F(RedisClientTest, TestIScan) {
+    EXPECT_CALL(*redis_client_, IsContextOk()).WillRepeatedly(Return(true));
+    const std::vector<CmdArgs> cmd{{"ISCAN", "3", "9", "MATCH", "instance:*", "COUNT", "5"}};
+    std::string next;
+    std::vector<std::string> keys;
+    auto scan = [&](ReplyUPtr reply) {
+        std::vector<ReplyUPtr> replies;
+        replies.push_back(std::move(reply));
+        EXPECT_CALL(*redis_client_, TryExecPipeline(cmd)).WillOnce(Return(ByMove(std::move(replies))));
+        return redis_client_->IScan(3, "instance:", "9", 5, next, keys);
+    };
+    ASSERT_EQ(EC_OK, scan(MakeFakeReplyScan("0", {"instance:11", "instance:12"})));
+    EXPECT_EQ("0", next);
+    EXPECT_THAT(keys, ElementsAre("instance:11", "instance:12"));
+    EXPECT_EQ(EC_ERROR, scan(MakeFakeReply(REDIS_REPLY_ERROR, "ERR no such db node")));
+    EXPECT_TRUE(next.empty() && keys.empty());
+    EXPECT_EQ(EC_ERROR, scan(MakeFakeReplyScan("", {})));
 }
 
 TEST_F(RedisClientTest, TestScan) {
@@ -716,7 +789,8 @@ TEST_F(RedisClientTest, TestKeysAndFieldsWithSpaces) {
         std::vector<std::map<std::string, std::string>> field_maps;
         std::vector<std::map<std::string, std::string>> expected_field_maps{
             {{"field with spaces", "value with spaces"}, {"another field", "another value"}}};
-        auto ec_per_key = redis_client_->Get(keys, /*field_names*/ std::vector<std::string>{"field with spaces", "another field"}, field_maps);
+        auto ec_per_key = redis_client_->Get(
+            keys, /*field_names*/ std::vector<std::string>{"field with spaces", "another field"}, field_maps);
         ASSERT_EQ(std::vector<ErrorCode>(keys.size(), EC_OK), ec_per_key);
         ASSERT_EQ(expected_field_maps, field_maps);
     }
@@ -842,7 +916,7 @@ TEST_F(RedisClientTest, TestBuildHashSetCmds) {
     std::vector<std::string> keys = {"k1", "k2", "k3"};
     std::vector<std::map<std::string, std::string>> field_maps = {
         {{"a", "1"}},
-        {},           // empty - should be skipped
+        {}, // empty - should be skipped
         {{"b", "2"}, {"c", "3"}},
     };
     std::vector<CmdArgs> cmds;
@@ -885,7 +959,7 @@ TEST_F(RedisClientTest, TestBuildHashDeleteCmds) {
     std::vector<std::string> keys = {"k1", "k2", "k3"};
     std::vector<std::vector<std::string>> field_names_vec = {
         {"f1", "f2"},
-        {},         // empty - should be skipped
+        {}, // empty - should be skipped
         {"f3"},
     };
     std::vector<CmdArgs> cmds;

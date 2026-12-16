@@ -1,14 +1,17 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <shared_mutex>
 #include <unordered_set>
 #include <vector>
 
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/meta/cache_location.h"
+#include "kv_cache_manager/meta/common.h"
+#include "kv_cache_manager/meta/meta_async_recoverer.h"
 #include "kv_cache_manager/meta/meta_cache_base_backend.h"
 #include "kv_cache_manager/meta/meta_storage_backend.h"
 #include "kv_cache_manager/meta/types.h"
@@ -200,11 +203,12 @@ public:
     bool UseLocalPrimaryForMaintenance() const noexcept {
         return memory_primary_ && GetRecoverState() == RecoverState::kRunning;
     }
-    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept {
-        return cache_backend_ || Sync(keys);
-    }
+    bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
+    bool HasSyncRemoteWrites() const noexcept {
+        return persistent_backend_ && persistent_backend_->GetStorageType() == META_REDIS_BACKEND_TYPE_STR;
+    }
 
     // A persistent-only backend has no synchronous hot view that can expose an
     // accepted maintenance delete to the next same-key RMW. Conservatively
@@ -245,7 +249,8 @@ private:
     }
     std::vector<ErrorCode>
     WritePrimary(RequestContext *request_context, BatchMetaData &batch, const WriteRoute &route, bool replace) noexcept;
-    void AsyncRecoverTask() noexcept;
+    std::unique_ptr<MetaAsyncRecoverer> CreateRecoverer();
+    void OnRecoverComplete() noexcept;
     int64_t BackfillKeysToCache(const KeyTypeVec &keys,
                                 const CacheLocationMapVector &locations,
                                 const PropertyMapVector &properties,
@@ -275,15 +280,12 @@ private:
     bool force_deleting_async_enqueue_ = true;
 
     std::atomic<RecoverState> recover_state_{RecoverState::kRecover};
-    std::atomic<bool> is_closed_{false};
-    std::thread recover_thread_;
-    // Serializes lifecycle transitions and prevents assigning a second
-    // recovery thread over an already-joinable std::thread (which would call
-    // std::terminate even though Open() is noexcept).
+    int32_t recover_pool_cap_ = INT32_MAX;
+    std::unique_ptr<MetaAsyncRecoverer> recoverer_;
     mutable std::mutex lifecycle_mutex_;
     bool opened_ = false;
 
-    mutable std::mutex deleted_keys_mutex_;
+    mutable std::shared_mutex deleted_keys_mutex_;
     std::unordered_set<KeyType> deleted_keys_;
 };
 

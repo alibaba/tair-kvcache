@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdarg>
 #include <memory>
 #include <mutex>
@@ -42,12 +43,12 @@
 #define KVCM_INTERVAL_LOG(interval, level, format, ...)                                                                \
     do {                                                                                                               \
         if (kv_cache_manager::LoggerBroker::IsLevelEnable(level)) {                                                    \
-            static int log_counter = 0;                                                                                \
-            if (log_counter <= 0) {                                                                                    \
+            static std::atomic<int> log_counter{0};                                                                    \
+            const int kvcm_log_interval = (interval);                                                                  \
+            const int kvcm_log_count = log_counter.fetch_add(1, std::memory_order_relaxed);                            \
+            if (kvcm_log_interval <= 1 || kvcm_log_count % kvcm_log_interval == 0) {                                   \
                 kv_cache_manager::LoggerBroker::Log(level, __FILE__, __LINE__, __func__, format, ##__VA_ARGS__);       \
-                log_counter = interval;                                                                                \
             }                                                                                                          \
-            log_counter--;                                                                                             \
         }                                                                                                              \
     } while (0)
 

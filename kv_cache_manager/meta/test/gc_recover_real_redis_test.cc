@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/redis_client.h"
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/test/redis_test_environment.h"
@@ -252,9 +253,8 @@ protected:
 
     void FinishRecovery() {
         schedule_->snapshot.Release();
-        if (Manager().recover_thread_.joinable()) {
-            Manager().recover_thread_.join();
-        }
+        ASSERT_NE(nullptr, Manager().recoverer_);
+        Manager().recoverer_->Wait();
         EXPECT_EQ(MetaStorageBackendManager::RecoverState::kRunning, Manager().GetRecoverState());
         EXPECT_TRUE(Manager().deleted_keys_.empty());
     }
@@ -391,6 +391,9 @@ protected:
     std::unique_ptr<MetaRedisBackend> redis_;
     std::unique_ptr<MetaIndexer> indexer_;
     ScheduledAsyncRedisBackend *async_ = nullptr;
+
+private:
+    ScopedEnv workers_{"KVCM_RECOVER_WORKER_COUNT", "1"};
 };
 
 class GcRecoverRealRedisTest : public GcRecoverRedisFixture, public ::testing::WithParamInterface<bool> {};

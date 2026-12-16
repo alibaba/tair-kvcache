@@ -70,9 +70,26 @@ cc_library(
         ":types",
         ":utils",
         "//kv_cache_manager/common",
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:utils",
         "//kv_cache_manager/config",
         "//kv_cache_manager/metrics:revisit_interval_histogram",
+    ],
+)
+
+cc_library(
+    name = "meta_async_recoverer",
+    srcs = ["meta_async_recoverer.cc"],
+    hdrs = ["meta_async_recoverer.h"],
+    deps = [
+        ":common",
+        ":meta_storage_backend",
+        ":types",
+        "//kv_cache_manager/common",
+        "//kv_cache_manager/common:env_util",
+        "//kv_cache_manager/common:logger",
+        "//kv_cache_manager/common:scoped_jemalloc_arena_rotation",
+        "//kv_cache_manager/common:timestamp_util",
     ],
 )
 
@@ -89,15 +106,16 @@ cc_library(
     deps = [
         ":cache_location",
         ":common",
+        ":meta_async_recoverer",
         ":meta_async_redis_backend",
         ":meta_dummy_backend",
         ":meta_local_backend",
         ":meta_redis_backend",
         ":meta_storage_backend",
         ":types",
+        ":utils",
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:env_util",
-        "//kv_cache_manager/common:scoped_jemalloc_arena_rotation",
         "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/common:timestamp_util",
         "//kv_cache_manager/config",
@@ -131,6 +149,7 @@ cc_library(
         ":types",
         "//kv_cache_manager/common",
         "//kv_cache_manager/common/hash",
+        "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/data_storage:snapshot_uri_utils",
     ],
 )

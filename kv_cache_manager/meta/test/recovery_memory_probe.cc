@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/meta/meta_local_backend.h"
 #include "kv_cache_manager/meta/meta_storage_backend_manager.h"
@@ -211,11 +212,14 @@ void Run() {
     auto *local = cache.get();
     manager.cache_backend_ = std::move(cache);
     manager.persistent_backend_ = std::make_unique<SyntheticPersistentBackend>();
-    std::thread recovery([&] {
-        Bind(0);
-        manager.AsyncRecoverTask();
-    });
-    recovery.join();
+    {
+        ScopedEnv workers("KVCM_RECOVER_WORKER_COUNT", "1");
+        std::thread recovery([&] {
+            Bind(0);
+            Require(manager.CreateRecoverer()->TEST_RunSync(), "recovery failed");
+        });
+        recovery.join();
+    }
     Require(manager.GetRecoverState() == MetaStorageBackendManager::RecoverState::kRunning, "recovery incomplete");
     Snapshot("recovered", *local);
     for (int round = 1; round <= 2; ++round) {

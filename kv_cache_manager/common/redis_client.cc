@@ -1,9 +1,11 @@
 #include "kv_cache_manager/common/redis_client.h"
 
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 
 #include "kv_cache_manager/common/env_util.h"
@@ -852,7 +854,7 @@ std::vector<ErrorCode> RedisClient::GetAllFields(const std::vector<std::string> 
             if (!GetReplyStrOrNil(field_name_reply, field_name)) {
                 KVCM_REDIS_LOG_ERROR(
                     "redis get all fields fail, key[%s] field name idx[%lu] get reply str fail", keys[i].c_str(), j);
-                ec_per_key[i] = EC_ERROR;
+                hasError = true;
                 out_field_map.clear();
                 break;
             }
@@ -1093,18 +1095,80 @@ RedisClient::GetFieldNamesWithPrefix(const std::vector<std::string> &keys,
     return ec_per_key;
 }
 
+static ErrorCode ParseClusterNodeCountField(std::string_view remaining, int32_t &out_node_count) {
+    out_node_count = 0;
+    constexpr std::string_view prefix = "nodecount:";
+    int32_t parsed_count = 0;
+    while (!remaining.empty()) {
+        const size_t newline = remaining.find('\n');
+        std::string_view line = remaining.substr(0, newline);
+        if (newline != std::string_view::npos && !line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.substr(0, prefix.size()) == prefix) {
+            int32_t count = 0;
+            const char *end = line.data() + line.size();
+            const std::from_chars_result result = std::from_chars(line.data() + prefix.size(), end, count);
+            if (result.ec != std::errc{} || result.ptr != end || count <= 0 ||
+                (parsed_count != 0 && parsed_count != count)) {
+                return EC_ERROR;
+            }
+            parsed_count = count;
+        }
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(newline + 1);
+    }
+    out_node_count = parsed_count;
+    return EC_OK;
+}
+
+bool RedisClient::ParseClusterNodeCount(const std::string &info_output, int32_t &out_node_count) {
+    return ParseClusterNodeCountField(info_output, out_node_count) == EC_OK && out_node_count > 0;
+}
+
+ErrorCode RedisClient::GetClusterNodeCount(int32_t &out_node_count) {
+    out_node_count = 0;
+    std::vector<ReplyUPtr> replies;
+    if (CommandPipeline({{"INFO", "cluster"}}, replies) != EC_OK || replies.size() != 1 || !replies[0] ||
+        replies[0]->type != REDIS_REPLY_STRING) {
+        return EC_ERROR;
+    }
+    const redisReply &reply = *replies[0];
+    if (!reply.str) {
+        return reply.len == 0 ? EC_OK : EC_ERROR;
+    }
+    return ParseClusterNodeCountField(std::string_view(reply.str, reply.len), out_node_count);
+}
+
+ErrorCode RedisClient::IScan(int32_t shard_idx,
+                             const std::string &matching_prefix,
+                             const std::string &cursor,
+                             int64_t limit,
+                             std::string &out_next_cursor,
+                             std::vector<std::string> &out_keys) {
+    return ExecuteScan(
+        {"ISCAN", std::to_string(shard_idx), cursor, "MATCH", matching_prefix + "*", "COUNT", std::to_string(limit)},
+        out_next_cursor,
+        out_keys);
+}
+
 ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                             const std::string &cursor,
                             const int64_t limit,
                             std::string &out_next_cursor,
                             std::vector<std::string> &out_keys) {
+    return ExecuteScan(
+        {"SCAN", cursor, "MATCH", matching_prefix + "*", "COUNT", std::to_string(limit)}, out_next_cursor, out_keys);
+}
+
+ErrorCode
+RedisClient::ExecuteScan(const CmdArgs &cmd, std::string &out_next_cursor, std::vector<std::string> &out_keys) {
     out_next_cursor.clear();
     out_keys.clear();
-
-    std::string pattern = matching_prefix + "*";
-    CmdArgs scan_cmd{"SCAN", cursor, "MATCH", pattern, "COUNT", std::to_string(limit)};
-    std::vector<ReplyUPtr> scan_replies = CommandPipeline({scan_cmd});
-    if (/*scan_cmds.size()*/ 1 != scan_replies.size()) {
+    std::vector<ReplyUPtr> scan_replies;
+    if (CommandPipeline({cmd}, scan_replies) != EC_OK || scan_replies.size() != 1) {
         KVCM_REDIS_LOG_ERROR("redis scan fail, pipeline [1] != scan_replies.size[%lu]", scan_replies.size());
         return EC_ERROR;
     }
@@ -1121,7 +1185,8 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
 
     const redisReply *next_cursor_reply = scan_reply->element[0];
     const redisReply *keys_reply = scan_reply->element[1];
-    if (!IsReplyOk(next_cursor_reply) || !GetReplyStrOrNil(next_cursor_reply, out_next_cursor)) {
+    if (!IsReplyOk(next_cursor_reply) || !GetReplyStrOrNil(next_cursor_reply, out_next_cursor) ||
+        out_next_cursor.empty()) {
         KVCM_REDIS_LOG_ERROR("redis scan fail, get next cursor fail");
         out_next_cursor.clear();
         return EC_ERROR;

@@ -204,7 +204,8 @@ public:
     // ---- Reusable test bodies (parameterised by config + instance + keys) ----
 
     void DoDualPutAndGetTest(const std::shared_ptr<MetaStorageBackendConfig> &config,
-                             const std::string &inst_id, KeyType key_base) {
+                             const std::string &inst_id,
+                             KeyType key_base) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(inst_id, config));
         ASSERT_EQ(EC_OK, mgr.Open());
@@ -229,7 +230,8 @@ public:
     }
 
     void DoGetLocationsPerIdTest(const std::shared_ptr<MetaStorageBackendConfig> &config,
-                                 const std::string &inst_id, KeyType key_base) {
+                                 const std::string &inst_id,
+                                 KeyType key_base) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(inst_id, config));
         ASSERT_EQ(EC_OK, mgr.Open());
@@ -255,7 +257,8 @@ public:
     }
 
     void DoListKeysAndRandomSampleTest(const std::shared_ptr<MetaStorageBackendConfig> &config,
-                                       const std::string &inst_id, KeyType key_base) {
+                                       const std::string &inst_id,
+                                       KeyType key_base) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(inst_id, config));
         ASSERT_EQ(EC_OK, mgr.Open());
@@ -292,8 +295,7 @@ public:
         ASSERT_EQ(EC_OK, mgr.Close());
     }
 
-    void DoPutGetMetaDataTest(const std::shared_ptr<MetaStorageBackendConfig> &config,
-                              const std::string &inst_id) {
+    void DoPutGetMetaDataTest(const std::shared_ptr<MetaStorageBackendConfig> &config, const std::string &inst_id) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(inst_id, config));
         ASSERT_EQ(EC_OK, mgr.Open());
@@ -310,7 +312,8 @@ public:
     }
 
     void DoRunningReadLocalOnlyTest(const std::shared_ptr<MetaStorageBackendConfig> &config,
-                                    const std::string &inst_id, KeyType key_base) {
+                                    const std::string &inst_id,
+                                    KeyType key_base) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init(inst_id, config));
         ASSERT_EQ(EC_OK, mgr.Open());
@@ -387,7 +390,8 @@ TEST_F(MetaStorageBackendManagerRealRedisTest, TestSingleBackendCrud) {
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), mgr.Put(request_context_.get(), batch));
 
     PropertyMapVector out_props;
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), mgr.GetProperties(request_context_.get(), keys, {"p0"}, out_props));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              mgr.GetProperties(request_context_.get(), keys, {"p0"}, out_props));
     ASSERT_EQ("p0_20001", out_props[0].at("p0"));
 
     std::vector<bool> exists_vec;
@@ -488,7 +492,7 @@ TEST_F(MetaStorageBackendManagerRealRedisTest, TestRecoverWriteDualWriteAndDelet
     // Delete in Recover -> tombstone recorded.
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.Delete(nullptr, keys));
     {
-        std::lock_guard<std::mutex> lock(mgr.deleted_keys_mutex_);
+        std::shared_lock<std::shared_mutex> lock(mgr.deleted_keys_mutex_);
         ASSERT_EQ(1u, mgr.deleted_keys_.count(40042));
     }
 
@@ -514,8 +518,9 @@ TEST_F(MetaStorageBackendManagerRealRedisTest, TestRecoverWriteDualWriteAndDelet
     KeyVector k7 = {40007};
     Cleanup(mgr, k7);
     auto batch7 = MakeBatch(k7);
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
-              mgr.persistent_backend_->Put(nullptr, batch7.batch_keys, batch7.batch_locations, batch7.batch_properties));
+    ASSERT_EQ(
+        (std::vector<ErrorCode>{EC_OK}),
+        mgr.persistent_backend_->Put(nullptr, batch7.batch_keys, batch7.batch_locations, batch7.batch_properties));
 
     BatchMetaData upsert_batch;
     upsert_batch.batch_keys = k7;

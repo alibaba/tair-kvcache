@@ -58,15 +58,9 @@ ErrorCode MetaRedisBackend::Init(const std::string &instance_id,
 }
 
 ErrorCode MetaRedisBackend::Open() noexcept {
-    constexpr int32_t DEFAULT_CLIENT_MAX_POOL_SIZE = 16;
     constexpr int32_t DEFAULT_CLIENT_MIN_POOL_SIZE = 0;
-    int32_t client_max_pool_size = DEFAULT_CLIENT_MAX_POOL_SIZE;
+    const int32_t client_max_pool_size = GetRedisClientMaxPoolSize(storage_uri_);
     int32_t client_min_pool_size = DEFAULT_CLIENT_MIN_POOL_SIZE;
-    int64_t tmp_client_max_pool_size = 0;
-    storage_uri_.GetParamAs("client_max_pool_size", tmp_client_max_pool_size);
-    if (tmp_client_max_pool_size > 0) {
-        client_max_pool_size = tmp_client_max_pool_size;
-    }
     int64_t tmp_client_min_pool_size = 0;
     storage_uri_.GetParamAs("client_min_pool_size", tmp_client_min_pool_size);
     if (tmp_client_min_pool_size > 0) {
@@ -190,14 +184,17 @@ std::vector<ErrorCode> MetaRedisBackend::Get(RequestContext *request_context,
                                              const KeyTypeVec &keys,
                                              CacheLocationMapVector &out_locations,
                                              PropertyMapVector &out_properties) noexcept {
-    auto handle = client_pool_->AcquireClient(timeout_ms_);
-    if (!handle) {
-        KVCM_INTERVAL_LOG_WARN(10, "get fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
-        return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
-    }
-    std::vector<std::string> full_keys = AppendPrefixToKeys(cache_key_prefix_, keys);
+    const std::vector<std::string> full_keys = AppendPrefixToKeys(cache_key_prefix_, keys);
     FieldMapVec field_maps;
-    std::vector<ErrorCode> results = handle->GetAllFields(full_keys, field_maps);
+    std::vector<ErrorCode> results;
+    {
+        ClientPool<RedisClient>::ClientHandle handle = client_pool_->AcquireClient(timeout_ms_);
+        if (!handle) {
+            KVCM_INTERVAL_LOG_WARN(10, "get fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
+            return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
+        }
+        results = handle->GetAllFields(full_keys, field_maps);
+    }
 
     const int64_t serde_begin = TimestampUtil::GetCurrentTimeUs();
     out_locations.resize(keys.size());
@@ -404,24 +401,45 @@ ErrorCode MetaRedisBackend::ListKeys(RequestContext * /*request_context*/,
                                      const int64_t limit,
                                      std::string &out_next_cursor,
                                      KeyTypeVec &out_keys) noexcept {
+    return ScanKeys(std::nullopt, cursor, limit, out_next_cursor, out_keys);
+}
+
+ErrorCode MetaRedisBackend::GetScanShardCount(int32_t &out_shard_count) noexcept {
+    out_shard_count = 0;
+    ClientPool<RedisClient>::ClientHandle handle = client_pool_->AcquireClient(timeout_ms_);
+    return handle ? handle->GetClusterNodeCount(out_shard_count) : EC_TIMEOUT;
+}
+
+ErrorCode MetaRedisBackend::ListKeysInShard(RequestContext * /*request_context*/,
+                                            int32_t shard_idx,
+                                            const std::string &cursor,
+                                            int64_t limit,
+                                            std::string &out_next_cursor,
+                                            KeyTypeVec &out_keys) noexcept {
+    return ScanKeys(shard_idx, cursor, limit, out_next_cursor, out_keys);
+}
+
+ErrorCode MetaRedisBackend::ScanKeys(std::optional<int32_t> shard_idx,
+                                     const std::string &cursor,
+                                     int64_t limit,
+                                     std::string &out_next_cursor,
+                                     KeyTypeVec &out_keys) noexcept {
     out_keys.clear();
-    auto handle = client_pool_->AcquireClient(timeout_ms_);
-    if (!handle) {
-        KVCM_INTERVAL_LOG_WARN(10, "list keys fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
-        return EC_TIMEOUT;
-    }
     std::vector<std::string> full_keys;
-    ErrorCode ec = handle->Scan(cache_key_prefix_, cursor, limit, out_next_cursor, full_keys);
-    if (ec != EC_OK) {
-        KVCM_LOG_ERROR("list keys fail, scan redis fail, instance[%s]", instance_id_.c_str());
-        return ec;
+    {
+        ClientPool<RedisClient>::ClientHandle handle = client_pool_->AcquireClient(timeout_ms_);
+        if (!handle) {
+            KVCM_INTERVAL_LOG_WARN(10, "list keys failed to acquire redis client, instance[%s]", instance_id_.c_str());
+            return EC_TIMEOUT;
+        }
+        const ErrorCode ec =
+            shard_idx ? handle->IScan(*shard_idx, cache_key_prefix_, cursor, limit, out_next_cursor, full_keys)
+                      : handle->Scan(cache_key_prefix_, cursor, limit, out_next_cursor, full_keys);
+        if (ec != EC_OK) {
+            return ec;
+        }
     }
-    if (!StripPrefixInKeys(cache_key_prefix_, instance_id_, full_keys, out_keys)) {
-        KVCM_LOG_ERROR("list keys fail, strip key prefix fail, instance[%s]", instance_id_.c_str());
-        out_keys.clear();
-        return EC_ERROR;
-    }
-    return EC_OK;
+    return StripPrefixInKeys(cache_key_prefix_, instance_id_, full_keys, out_keys) ? EC_OK : EC_ERROR;
 }
 
 ErrorCode MetaRedisBackend::ScanLocationsForMaintenance(RequestContext *request_context,
