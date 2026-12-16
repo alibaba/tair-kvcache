@@ -67,7 +67,10 @@ cc_test(
     data = [],
     deps = [
         ":meta_indexer_testlib",
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/meta:meta_async_redis_backend",
+        "//kv_cache_manager/meta:meta_redis_backend",
         "//kv_cache_manager/metrics:metrics_collector",
         "//kv_cache_manager/metrics:metrics_registry",
     ],

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "kv_cache_manager/common/common.h"
+#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
@@ -231,6 +232,9 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     max_key_count_ = config->GetMaxKeyCount();
     const size_t mutex_shard_num = config->GetMutexShardNum();
     batch_key_size_ = config->GetBatchKeySize();
+    const int64_t configured_local_batch_size =
+        EnvUtil::GetEnv<int64_t>("KVCM_META_LOCAL_BATCH_KEY_SIZE", static_cast<int64_t>(kDefaultLocalBatchKeySize));
+    local_batch_key_size_ = configured_local_batch_size > 0 ? static_cast<size_t>(configured_local_batch_size) : 0;
     persist_metadata_interval_time_ms_ = config->GetPersistMetaDataIntervalTimeMs();
     if (mutex_shard_num > max_key_count_ || (mutex_shard_num & (mutex_shard_num - 1)) || mutex_shard_num <= 0) {
         KVCM_LOG_ERROR(
@@ -283,12 +287,14 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     }
     KVCM_LOG_INFO("instance[%s] meta indexer init success, mutex shard num[%lu], mutex hash seed[%" PRIu64
                   "], max key count[%lu], "
-                  "batch key size[%lu], key_count[%lu], persist_metadata_interval_time_ms[%zu], storage usage data[%s]",
+                  "batch key size[%lu], local batch key size[%lu], key_count[%lu], "
+                  "persist_metadata_interval_time_ms[%zu], storage usage data[%s]",
                   instance_id_.c_str(),
                   mutex_shard_num,
                   mutex_shard_hash_seed_,
                   max_key_count_,
                   batch_key_size_,
+                  local_batch_key_size_,
                   key_count_.load(),
                   persist_metadata_interval_time_ms_,
                   storage_usage_data_.ToJsonString().c_str());
@@ -794,11 +800,9 @@ MetaIndexer::Result MetaIndexer::UpdateCacheKeyMeta(RequestContext *request_cont
     return ReadModifyWriteAllLocations(
         request_context,
         keys,
-        [cache_key_meta](const CacheLocationMap &existing,
-                         ErrorCode ec,
-                         size_t,
-                         PropertyMap &,
-                         CacheLocationMap &replacements) -> ModifierResult {
+        [cache_key_meta](
+            const CacheLocationMap &existing, ErrorCode ec, size_t, PropertyMap &, CacheLocationMap &replacements)
+            -> ModifierResult {
             if (ec == EC_NOENT) {
                 return {MA_SKIP, EC_OK};
             }
@@ -864,8 +868,9 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
         CacheLocationMapVector batch_locations;
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
         std::vector<ErrorCode> get_ecs =
-            all_modifier ? backend_manager_->GetLocations(ephemeral_request_context.get(), batch_keys, batch_locations)
-                         : backend_manager_->GetLocationIds(ephemeral_request_context.get(), batch_keys, batch_location_ids);
+            all_modifier
+                ? backend_manager_->GetLocations(ephemeral_request_context.get(), batch_keys, batch_locations)
+                : backend_manager_->GetLocationIds(ephemeral_request_context.get(), batch_keys, batch_location_ids);
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
         const size_t location_count = all_modifier ? batch_locations.size() : batch_location_ids.size();
         if (get_ecs.size() != batch_keys.size() || location_count != batch_keys.size()) {
@@ -896,8 +901,9 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
             PropertyMap upsert_property_map;
             CacheLocationMap out_new_locations;
             const auto [action, modifier_ec] =
-                all_modifier ? all_modifier(batch_locations[i], get_ec, global_idx, upsert_property_map, out_new_locations)
-                             : ids_modifier(batch_location_ids[i], get_ec, global_idx, upsert_property_map, out_new_locations);
+                all_modifier
+                    ? all_modifier(batch_locations[i], get_ec, global_idx, upsert_property_map, out_new_locations)
+                    : ids_modifier(batch_location_ids[i], get_ec, global_idx, upsert_property_map, out_new_locations);
             if (action == MA_OK) {
                 if (get_ec != EC_OK && get_ec != EC_NOENT) {
                     result.error_codes[global_idx] = get_ec;
@@ -965,14 +971,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache) noexcept {
-    return ReadModifyWriteLocationImpl(request_context,
-                                       keys,
-                                       location_ids,
-                                       modifier,
-                                       adjust_reclaimed_key_count,
-                                       false,
-                                       fill_missing_cache,
-                                       false);
+    return ReadModifyWriteLocationImpl(
+        request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
 
 MetaIndexer::LocationResult
@@ -2204,8 +2204,9 @@ MetaIndexer::PrefixLocationResult MetaIndexer::VisitLocationValuesForPrefix(Requ
         int64_t deserialize_time_us = 0;
         ServiceMetricsCollector *query_metrics =
             dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+        const size_t effective_batch_key_size = GetEffectiveBatchKeySize(/*is_write=*/false);
         for (size_t begin = 0; begin < keys.size();) {
-            const size_t count = std::min(batch_key_size_, keys.size() - begin);
+            const size_t count = std::min(effective_batch_key_size, keys.size() - begin);
             KVCM_METRICS_COLLECTOR_SET_METRICS(query_metrics, meta_searcher, index_deserialize_time_us, 0);
             const int64_t start = TimestampUtil::GetCurrentTimeUs();
             std::vector<ErrorCode> errors =
@@ -2881,6 +2882,20 @@ std::vector<std::vector<int32_t>> MetaIndexer::GetWriteBatches(const KeyVector &
     return result;
 }
 
+size_t MetaIndexer::GetEffectiveBatchKeySize(bool is_write) const noexcept {
+    if (local_batch_key_size_ == 0 || !backend_manager_) {
+        return batch_key_size_;
+    }
+    if (is_write && backend_manager_->HasSyncRemoteWrites()) {
+        return batch_key_size_;
+    }
+    const bool is_local_serving =
+        backend_manager_->HasCacheBackend()
+            ? backend_manager_->GetRecoverState() == MetaStorageBackendManager::RecoverState::kRunning
+            : backend_manager_->SupportsConcurrentLocationValueReads();
+    return is_local_serving ? std::min(batch_key_size_, local_batch_key_size_) : batch_key_size_;
+}
+
 std::vector<MetaIndexer::IndexBatch> MetaIndexer::MakeBatches(const KeyVector &keys) const noexcept {
     std::vector<IndexBatch> result;
 
@@ -2897,6 +2912,7 @@ std::vector<MetaIndexer::IndexBatch> MetaIndexer::MakeBatches(const KeyVector &k
     size_t current_batch_size = 0;
     size_t shards_emitted = 0;
     const size_t total_shards = shard_map.size();
+    const size_t effective_batch_key_size = GetEffectiveBatchKeySize(/*is_write=*/true);
 
     for (auto &shard_kv : shard_map) {
         const int32_t shard_index = shard_kv.first;
@@ -2908,7 +2924,7 @@ std::vector<MetaIndexer::IndexBatch> MetaIndexer::MakeBatches(const KeyVector &k
         ++shards_emitted;
 
         // Flush on soft-limit, or after the last shard so the tail batch is kept.
-        if (current_batch_size >= batch_key_size_ || shards_emitted == total_shards) {
+        if (current_batch_size >= effective_batch_key_size || shards_emitted == total_shards) {
             result.emplace_back(std::move(current));
             current = IndexBatch{};
             current_batch_size = 0;

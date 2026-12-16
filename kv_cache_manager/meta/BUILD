@@ -70,6 +70,7 @@ cc_library(
         ":types",
         ":utils",
         "//kv_cache_manager/common",
+        "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:utils",
         "//kv_cache_manager/config",
         "//kv_cache_manager/metrics:revisit_interval_histogram",
