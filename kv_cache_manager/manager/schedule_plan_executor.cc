@@ -331,6 +331,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         auto &need_delete_location_ids = task.location_ids[i];
 
         std::vector<MetaSearcher::LocationCADTask> cad_tasks;
+        std::string scratch;
 
         for (auto &location_id : need_delete_location_ids) {
             auto iter = location_map.find(location_id);
@@ -341,8 +342,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 continue;
             }
             if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
-                for (const auto &loc_spec : iter->second->location_specs()) {
-                    DataStorageUri uri(loc_spec.uri());
+                for (size_t j = 0; j < iter->second->SpecCount(); ++j) {
+                    DataStorageUri uri(iter->second->SpecUriView(j, scratch));
                     if (uri.Valid()) {
                         std::string storage_unique_name = uri.GetHostName();
                         delete_uris_by_unique_name[storage_unique_name].emplace_back(uri);
@@ -686,8 +687,9 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
     if (!data_storage_manager_ || IsEventReportStorageType(location.type())) {
         return false;
     }
-    for (const auto &loc_spec : location.location_specs()) {
-        const DataStorageUri uri(loc_spec.uri());
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        const DataStorageUri uri(location.SpecUriView(i, scratch));
         if (!uri.Valid()) {
             continue;
         }

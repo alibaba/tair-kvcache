@@ -2,8 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "kv_cache_manager/data_storage/common_define.h"
@@ -12,40 +13,22 @@
 
 namespace kv_cache_manager {
 
-// these classes are same to meta_service.proto
-class LocationSpecView {
-public:
-    LocationSpecView(const LocationSpec &raw_location_spec) : raw_location_spec_(raw_location_spec) {}
-
-    inline const std::string &name() const { return raw_location_spec_.name(); }
-    inline const std::string &uri() const { return raw_location_spec_.uri(); }
-    inline std::string_view checksum() const { return raw_location_spec_.checksum(); }
-    inline bool has_checksum() const { return raw_location_spec_.has_checksum(); }
-
-private:
-    const LocationSpec &raw_location_spec_;
-};
-
 class CacheLocationView {
 public:
-    class LocationSpecTransformer {
-    public:
-        LocationSpecTransformer(DataStorageType type) : type_(type) {}
-        LocationSpecView operator()(const LocationSpec &spec) const;
-
-    private:
-        DataStorageType type_;
-    };
-    using LocationSpecViewVec = std::vector<LocationSpecView>;
-    explicit CacheLocationView(const CacheLocation &cache_location);
+    explicit CacheLocationView(const CacheLocation &cache_location) : cache_location_(cache_location) {}
     inline DataStorageType type() const { return cache_location_.type(); }
     inline std::string_view cache_key_meta() const { return cache_location_.cache_key_meta(); }
     inline int32_t spec_size() const { return cache_location_.spec_size(); }
-    inline const LocationSpecViewVec &location_specs() const { return location_specs_view_; }
+    size_t SpecCount() const { return cache_location_.SpecCount(); }
+    bool HasSpecs() const { return cache_location_.HasSpecs(); }
+    const std::string &SpecName(size_t index) const { return cache_location_.SpecName(index); }
+    std::string SpecUriString(size_t index) const { return cache_location_.SpecUriString(index); }
+    void AppendSpecUri(size_t index, std::string &out) const { cache_location_.AppendSpecUri(index, out); }
+    bool HasSpecChecksum(size_t index) const { return cache_location_.HasSpecChecksum(index); }
+    std::string_view SpecChecksum(size_t index) const { return cache_location_.SpecChecksum(index); }
 
 private:
     const CacheLocation &cache_location_;
-    LocationSpecViewVec location_specs_view_;
 };
 
 class CacheLocationTransformer {

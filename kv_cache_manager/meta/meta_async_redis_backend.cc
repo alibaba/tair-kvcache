@@ -458,8 +458,7 @@ std::vector<ErrorCode> MetaAsyncRedisBackend::Get(RequestContext *request_contex
         if (results[i] != EC_OK) {
             continue;
         }
-        ErrorCode ec = codec_.DeserializeFieldMap(
-            field_maps[i], out_locations[i], &out_properties[i], &id_interner_, &name_interner_);
+        ErrorCode ec = codec_.DeserializeFieldMap(field_maps[i], out_locations[i], &out_properties[i]);
         if (ec != EC_OK) {
             KVCM_LOG_ERROR("async redis get deserialize failed, key[%ld], instance[%s]", keys[i], instance_id_.c_str());
             results[i] = ec;
@@ -491,8 +490,7 @@ std::vector<ErrorCode> MetaAsyncRedisBackend::GetLocations(RequestContext *reque
         if (results[i] != EC_OK) {
             continue;
         }
-        ErrorCode ec =
-            codec_.DeserializeFieldMap(field_maps[i], out_locations[i], nullptr, &id_interner_, &name_interner_);
+        ErrorCode ec = codec_.DeserializeFieldMap(field_maps[i], out_locations[i], nullptr);
         if (ec != EC_OK) {
             KVCM_LOG_ERROR(
                 "async redis get locations deserialize failed, key[%ld], instance[%s]", keys[i], instance_id_.c_str());
@@ -550,8 +548,7 @@ std::vector<std::vector<ErrorCode>> MetaAsyncRedisBackend::GetLocations(RequestC
                 continue;
             }
             auto location = std::make_shared<CacheLocation>();
-            if (!codec_.DeserializeLocation(
-                    location_ids[i][j], it->second, &id_interner_, &name_interner_, *location)) {
+            if (!codec_.DeserializeLocation(location_ids[i][j], it->second, *location)) {
                 results[i][j] = EC_CORRUPTION;
                 continue;
             }

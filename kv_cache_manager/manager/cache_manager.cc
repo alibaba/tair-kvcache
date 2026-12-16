@@ -6,6 +6,7 @@
 #include <charconv>
 #include <chrono>
 #include <cinttypes>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <limits>
@@ -47,6 +48,7 @@
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/manager/select_location_policy.h"
 #include "kv_cache_manager/manager/startup_config_loader.h"
+#include "kv_cache_manager/meta/cache_location.h"
 #include "kv_cache_manager/meta/common.h"
 #include "kv_cache_manager/meta/meta_indexer.h"
 #include "kv_cache_manager/meta/meta_indexer_manager.h"
@@ -106,8 +108,11 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     }
     size_t total_specs = 0;
     for (const CacheLocation *location : locations) {
-        total_specs += location->location_specs().size();
+        total_specs += location->SpecCount();
     }
+    // Keep reconstructed Pace URIs stable until all storage batches complete.
+    std::vector<std::string> owned_uris;
+    owned_uris.reserve(total_specs);
     std::string_view single_storage_name;
     StorageBatch single_batch;
     single_batch.uris.reserve(total_specs);
@@ -119,8 +124,8 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     StorageBatch *last_batch = nullptr;
     for (const CacheLocation *location : locations) {
         StorageBatch *batch = nullptr;
-        for (const LocationSpec &spec : location->location_specs()) {
-            const std::string_view uri = spec.uri();
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            const std::string_view uri = location->SpecUriView(i, owned_uris.emplace_back());
             if (last_authority_prefix.empty() ||
                 uri.compare(0, last_authority_prefix.size(), last_authority_prefix) != 0) {
                 std::string_view host;
@@ -439,6 +444,7 @@ std::unordered_set<std::string> CollectCoveredSpecNames(const CacheLocationMap &
                                                         const std::string &storage_name,
                                                         std::initializer_list<CacheLocationStatus> statuses,
                                                         const std::vector<std::string> &exclude_loc_ids = {}) {
+    std::string scratch;
     std::unordered_set<std::string> covered;
     for (const auto &[loc_id, loc_ptr] : loc_map) {
         if (!loc_ptr || std::find(statuses.begin(), statuses.end(), loc_ptr->status()) == statuses.end()) {
@@ -448,9 +454,10 @@ std::unordered_set<std::string> CollectCoveredSpecNames(const CacheLocationMap &
             std::find(exclude_loc_ids.begin(), exclude_loc_ids.end(), loc_id) != exclude_loc_ids.end()) {
             continue;
         }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            if (DataStorageUri uri(spec.uri()); uri.Valid() && uri.GetHostName() == storage_name) {
-                covered.insert(spec.name());
+        for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
+            const DataStorageUri uri(loc_ptr->SpecUriView(i, scratch));
+            if (uri.Valid() && uri.GetHostName() == storage_name) {
+                covered.insert(loc_ptr->SpecName(i));
             }
         }
     }
@@ -482,10 +489,14 @@ const CacheLocation *FindLocationById(const CacheLocationMap &loc_map, const std
 }
 
 bool LocationHasSpecOnStorage(const CacheLocation &loc, const std::string &storage_name) {
-    return std::any_of(loc.location_specs().begin(), loc.location_specs().end(), [&storage_name](const auto &spec) {
-        const DataStorageUri uri(spec.uri());
-        return uri.Valid() && uri.GetHostName() == storage_name;
-    });
+    std::string scratch;
+    for (size_t i = 0; i < loc.SpecCount(); ++i) {
+        const DataStorageUri uri(loc.SpecUriView(i, scratch));
+        if (uri.Valid() && uri.GetHostName() == storage_name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Only replica requirements that distinguish HF3FS from VCNS need this lookup.
@@ -495,10 +506,11 @@ std::optional<DataStorageType> GetReplicaStorageType(const CacheLocation &locati
     if (ToBaseType(location.type()) != DataStorageType::DATA_STORAGE_TYPE_HF3FS) {
         return location.type();
     }
-    if (!storage_manager || location.location_specs().empty()) {
+    if (!storage_manager || !location.HasSpecs()) {
         return std::nullopt;
     }
-    const DataStorageUri uri(location.location_specs().front().uri());
+    std::string scratch;
+    const DataStorageUri uri(location.SpecUriView(0, scratch));
     if (!uri.Valid() || uri.GetHostName().empty()) {
         return std::nullopt;
     }
@@ -527,24 +539,11 @@ bool LocationsCoverFullBlockOnStorage(const CacheLocationMap &loc_map,
     if (instance_info == nullptr || instance_info->location_spec_infos().empty()) {
         return false;
     }
+    const std::unordered_set<std::string> covered =
+        CollectCoveredSpecNames(loc_map, storage_name, {CacheLocationStatus::CLS_SERVING});
     return std::all_of(instance_info->location_spec_infos().begin(),
                        instance_info->location_spec_infos().end(),
-                       [&loc_map, &storage_name](const LocationSpecInfo &spec_info) {
-                           return std::any_of(
-                               loc_map.begin(), loc_map.end(), [&spec_info, &storage_name](const auto &entry) {
-                                   const auto &loc_ptr = entry.second;
-                                   if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING) {
-                                       return false;
-                                   }
-                                   return std::any_of(loc_ptr->location_specs().begin(),
-                                                      loc_ptr->location_specs().end(),
-                                                      [&spec_info, &storage_name](const auto &spec) {
-                                                          const DataStorageUri uri(spec.uri());
-                                                          return spec.name() == spec_info.name() && uri.Valid() &&
-                                                                 uri.GetHostName() == storage_name;
-                                                      });
-                               });
-                       });
+                       [&covered](const LocationSpecInfo &info) { return covered.count(info.name()) != 0; });
 }
 
 MigrationMarkClearPolicy GetMigrationMarkClearPolicy(RequestContext *request_context,
@@ -831,8 +830,7 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                const std::vector<LocationSpecInfo> &location_spec_infos,
                                const ModelDeployment &model_deployment,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
-                               QueryType default_query_type,
-                               std::optional<bool> disable_write_session) {
+                               QueryType default_query_type) {
     SPAN_TRACER(request_context);
     std::shared_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle_->mut_);
     const auto &trace_id = request_context->trace_id();
@@ -843,9 +841,6 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                                         model_deployment,
                                                         location_spec_groups,
                                                         static_cast<int32_t>(default_query_type));
-        if (disable_write_session.has_value() && instance_info->disable_write_session() != *disable_write_session) {
-            mismatched.emplace_back("disable_write_session");
-        }
         if (instance_info->instance_group_name() != instance_group) {
             mismatched.insert(mismatched.begin(), "instance_group_name");
         }
@@ -870,8 +865,7 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                                   location_spec_infos,
                                                   model_deployment,
                                                   location_spec_groups,
-                                                  static_cast<int32_t>(default_query_type),
-                                                  disable_write_session);
+                                                  static_cast<int32_t>(default_query_type));
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
     ec = TryCreateMetaSearcher(request_context, instance_id);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
@@ -1270,7 +1264,10 @@ std::pair<ErrorCode, CacheMetaDetailVec> CacheManager::GetCacheMetaDetail(Reques
             location_detail.type = raw_location.type();
             location_detail.spec_size = static_cast<int32_t>(raw_location.spec_size());
             location_detail.create_time = raw_location.create_time();
-            location_detail.location_specs = raw_location.location_specs();
+            location_detail.location_specs.reserve(raw_location.SpecCount());
+            for (size_t i = 0; i < raw_location.SpecCount(); ++i) {
+                location_detail.location_specs.push_back(raw_location.CopySpec(i));
+            }
             item.locations.push_back(std::move(location_detail));
         }
         if (item.locations.empty()) {
@@ -1302,11 +1299,6 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   KeyVector &query_keys,
                                                   CacheLocationVector &cache_locations,
                                                   const std::vector<std::string> &requested_specs) const {
-    const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        return EC_UNIMPLEMENTED;
-    }
-
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     ErrorCode ec = EC_ERROR;
@@ -1497,11 +1489,15 @@ void CacheManager::FillEmptyLocationSpecs(const InstanceInfoConstPtr &instance_i
             auto mutable_loc =
                 location ? std::make_shared<CacheLocation>(*location) : std::make_shared<CacheLocation>();
             mutable_loc->set_spec_size(spec_infos.size());
-            for (const auto &spec_info : spec_infos) {
-                LocationSpec spec;
-                spec.set_name(SharedLocationSpecName(instance_info, &spec_info.name()));
-                mutable_loc->push_location_spec(std::move(spec));
+            std::vector<LocationSpec> specs;
+            specs.reserve(mutable_loc->SpecCount() + spec_infos.size());
+            for (size_t i = 0; i < mutable_loc->SpecCount(); ++i) {
+                specs.push_back(mutable_loc->CopySpec(i));
             }
+            for (const LocationSpecInfo &spec_info : spec_infos) {
+                specs.emplace_back(spec_info.name(), std::string{});
+            }
+            mutable_loc->set_location_specs(std::move(specs));
             location = std::move(mutable_loc);
         }
     }
@@ -1517,11 +1513,6 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                          int32_t sw_size,
                                          const std::vector<std::string> &location_spec_names,
                                          const std::vector<BackendSelector> &backend_selectors) {
-    const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        return {EC_UNIMPLEMENTED, BatchLocationsView()};
-    }
-
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -1667,11 +1658,6 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
                                                                 const KeyVector &keys,
                                                                 const TokenIdsVector &tokens,
                                                                 int32_t sw_size) {
-    const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        return {EC_UNIMPLEMENTED, 0};
-    }
-
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -1698,13 +1684,14 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
     switch (query_type) {
     case QueryType::QT_BATCH_GET:
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
+        std::string scratch;
         for (const auto &loc_ptr : cache_locations) {
             if (!loc_ptr) {
                 continue;
             }
             bool has_valid_uri = false;
-            for (const auto &spec : loc_ptr->location_specs()) {
-                if (!spec.uri().empty()) {
+            for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
+                if (!loc_ptr->SpecUriView(i, scratch).empty()) {
                     has_valid_uri = true;
                     break;
                 }
@@ -1766,10 +1753,6 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               const std::string &refresh_existing_key_meta) {
     SPAN_TRACER(request_context);
     const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        request_context->error_tracer()->AddErrorMsg("write sessions are unsupported by this instance");
-        return {EC_UNIMPLEMENTED, StartWriteCacheInfo()};
-    }
 
     const std::string &trace_id = request_context->trace_id();
     std::optional<DataStorageType> target_storage_type;
@@ -1960,8 +1943,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         if (location == nullptr) {
             continue;
         }
-        for (const auto &spec : location->location_specs()) {
-            write_location_spec_names.insert(spec.name());
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            write_location_spec_names.insert(location->SpecName(i));
         }
     }
     write_location_manager_->Put(
@@ -2045,14 +2028,16 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
             PREFIX_LOG(WARN, "rollback add location has null location, key[%lu](%lu)", index, keys[index]);
             return;
         }
-        for (const auto &spec : locations[index]->location_specs()) {
-            DataStorageUri uri(spec.uri());
+        std::string scratch;
+        for (size_t i = 0; i < locations[index]->SpecCount(); ++i) {
+            const std::string_view text = locations[index]->SpecUriView(i, scratch);
+            DataStorageUri uri(text);
             if (!uri.Valid()) {
                 PREFIX_LOG(WARN,
                            "rollback add location has invalid uri, key[%lu](%lu), uri[%s]",
                            index,
                            keys[index],
-                           spec.uri().c_str());
+                           std::string(text).c_str());
                 continue;
             }
             direct_delete_uris[uri.GetHostName()].push_back(std::move(uri));
@@ -2099,12 +2084,6 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                                          const BlockMask &success_block_mask,
                                          CacheManager::FinishWriteCacheOptions options) {
     SPAN_TRACER(request_context);
-    const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        request_context->error_tracer()->AddErrorMsg("write sessions are unsupported by this instance");
-        return EC_UNIMPLEMENTED;
-    }
-
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     const bool has_checksum_batches = !options.checksum_batches.empty();
@@ -2449,12 +2428,6 @@ CacheManager::MigrateCacheResult CacheManager::MigrateCache(RequestContext *requ
         return result;
     }
 
-    if (!meta_indexer->SupportsWriteSession()) {
-        result.ec = EC_UNIMPLEMENTED;
-        result.message = "migration is unsupported by this instance";
-        return result;
-    }
-
     // target storage 必须已注册：COPY 需在其上分配空间，MARK 需要它可被写路径满足。
     // 否则会静默降级（写回落热层）并留下永不被满足的 mark。上层直接拒绝，避免误导性的 accepted。
     {
@@ -2536,16 +2509,16 @@ void CacheManager::FilterLocationSpecByName(CacheLocationVector &locations,
             continue;
         }
         std::vector<LocationSpec> new_specs;
-        for (const auto &spec : loc_ptr->location_specs()) {
-            if (names_set.count(spec.name()) == 0) {
+        new_specs.reserve(loc_ptr->SpecCount());
+        for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
+            if (names_set.count(loc_ptr->SpecName(i)) == 0) {
                 continue;
             }
-            new_specs.push_back(spec);
+            new_specs.push_back(loc_ptr->CopySpec(i));
         }
-        // COW: copy, modify, replace
-        auto new_loc = std::make_shared<CacheLocation>(*loc_ptr);
+        auto new_loc = std::make_shared<CacheLocation>(loc_ptr->CloneMetadataWithoutSpecs());
         new_loc->set_location_specs(std::move(new_specs));
-        new_loc->set_spec_size(new_loc->location_specs().size());
+        new_loc->set_spec_size(new_loc->SpecCount());
         loc_ptr = std::move(new_loc);
     }
 }
@@ -3244,13 +3217,12 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
             cache_location->set_cache_key_meta(cache_key_metas[i]);
         }
         cache_location->set_type(storage_type);
-        cache_location->mutable_location_specs().reserve(uris.size());
-        for (const auto &[data_storage_uri_idx, location_spec_info] : uris) {
-            LocationSpec location_spec;
-            location_spec.set_name(SharedLocationSpecName(instance_info, &location_spec_info->name()));
-            location_spec.set_uri(allocated_uris[data_storage_uri_idx].ToUriString());
-            cache_location->push_location_spec(std::move(location_spec));
+        std::vector<LocationSpec> specs;
+        specs.reserve(uris.size());
+        for (const std::pair<size_t, const LocationSpecInfo *> &entry : uris) {
+            specs.emplace_back(entry.second->name(), allocated_uris[entry.first].ToUriString());
         }
+        cache_location->set_location_specs(std::move(specs));
         cache_location->set_spec_size(uris.size());
         out_locations.push_back(std::move(cache_location));
     }
@@ -3327,10 +3299,12 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
             if (location == nullptr) {
                 continue;
             }
-            for (const auto &location_spec : location->location_specs()) {
-                DataStorageUri uri(location_spec.uri());
+            std::string scratch;
+            for (size_t i = 0; i < location->SpecCount(); ++i) {
+                const std::string_view text = location->SpecUriView(i, scratch);
+                DataStorageUri uri(text);
                 if (!uri.Valid() || uri.GetHostName().empty()) {
-                    PREFIX_LOG(WARN, "skip rollback invalid generated uri: %s", location_spec.uri().c_str());
+                    PREFIX_LOG(WARN, "skip rollback invalid generated uri: %s", std::string(text).c_str());
                     continue;
                 }
                 uris_by_storage[uri.GetHostName()].push_back(std::move(uri));
@@ -3430,8 +3404,9 @@ void CacheManager::RecordWriteBytesForLocations(const CacheLocationVector &locat
         if (location == nullptr) {
             continue;
         }
-        for (const auto &spec : location->location_specs()) {
-            const DataStorageUri uri = DataStorageUri::FromUri(spec.uri());
+        std::string scratch;
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            const DataStorageUri uri(location->SpecUriView(i, scratch));
             if (!uri.Valid() || uri.GetHostName().empty()) {
                 continue;
             }
@@ -3539,7 +3514,7 @@ bool ParseInt64(const std::string &s, int64_t &out) {
 }
 
 struct ValidatedEventLocationSpec {
-    SharedLocationSpecName name;
+    uint32_t name_id = 0;
     std::string_view raw_uri;
     std::string_view checksum;
     // Canonical ReportEvent URIs never need the heavyweight StandardUri
@@ -3609,18 +3584,19 @@ private:
     std::vector<ValidatedEventLocationSpec> many_;
 };
 
-bool IsEventReportLocationReadable(const CacheLocationReadView &location,
+bool IsEventReportLocationReadable(const CacheLocation &location,
                                    bool strict_query_visibility,
                                    const std::string &committed_version) {
     if (location.SpecCount() == 0) {
         return false;
     }
     bool contains_readable_version = !strict_query_visibility;
+    std::string scratch;
     const bool uri_structure_prevalidated = location.HasValidatedLocationSpecs();
     for (size_t i = 0; i < location.SpecCount(); ++i) {
+        const std::string_view uri = location.SpecUriView(i, scratch);
         std::string_view snapshot_version;
-        if (!SnapshotUriUtils::InspectSnapshotUriForVisibility(
-                location.SpecUri(i), snapshot_version, uri_structure_prevalidated)) {
+        if (!SnapshotUriUtils::InspectSnapshotUriForVisibility(uri, snapshot_version, uri_structure_prevalidated)) {
             return false;
         }
         if (!snapshot_version.empty() && strict_query_visibility &&
@@ -3762,6 +3738,7 @@ public:
 private:
     struct RequestMediumState {
         InternedLocationId location_id;
+        bool location_id_retained = false;
         bool registration_ensured = false;
     };
     struct SnapshotCommitTask {
@@ -3793,6 +3770,7 @@ private:
         std::uint32_t first_extra_event = std::numeric_limits<std::uint32_t>::max();
         std::uint32_t last_extra_event = std::numeric_limits<std::uint32_t>::max();
         bool first_event_materialized = false;
+        bool location_id_retained = false;
     };
     struct ValidatedSnapshotBlock {
         int64_t block_key;
@@ -3876,9 +3854,6 @@ private:
             return EC_INSTANCE_NOT_EXIST;
         }
         event_spec_names_.reserve(instance_info_->location_spec_infos().size());
-        for (const LocationSpecInfo &spec_info : instance_info_->location_spec_infos()) {
-            event_spec_names_.emplace(spec_info.name(), SharedLocationSpecName(instance_info_, &spec_info.name()));
-        }
 
         return EC_OK;
     }
@@ -3947,16 +3922,13 @@ private:
         return *last_medium_state_;
     }
 
-    const InternedLocationId &GetLocationIdForState(const std::string &medium, RequestMediumState &medium_state) {
-        if (!medium_state.location_id) {
-            medium_state.location_id =
-                std::make_shared<const std::string>(event_backend_->BuildLocationId(medium, host_ip_port_));
+    RequestMediumState &GetMediumStateWithLocationId(const std::string &medium) {
+        RequestMediumState &state = GetMediumState(medium);
+        if (!state.location_id) {
+            state.location_id = LocationIdInterner::Default().Intern(
+                event_backend_->BuildLocationId(medium, host_ip_port_), &state.location_id_retained);
         }
-        return medium_state.location_id;
-    }
-
-    const InternedLocationId &GetLocationId(const std::string &medium) {
-        return GetLocationIdForState(medium, GetMediumState(medium));
+        return state;
     }
 
     void PrepareRegistrationItems() {
@@ -4070,7 +4042,8 @@ private:
     }
 
     std::pair<size_t, size_t>
-    RecordDeltaEvent(int64_t block_key, const InternedLocationId &location_id, int event_index) {
+    RecordDeltaEvent(int64_t block_key, const RequestMediumState &medium_state, int event_index) {
+        const InternedLocationId &location_id = medium_state.location_id;
         size_t location_index = kInvalidDeltaIndex;
         if (delta_locations_.empty()) {
             location_index = AppendDeltaLocation(block_key, location_id);
@@ -4097,6 +4070,7 @@ private:
         }
         DeltaLocationMutation &location = delta_locations_[location_index];
         if (location.first_event_index == kInvalidDeltaEventIndex) {
+            location.location_id_retained = medium_state.location_id_retained;
             location.first_event_index = static_cast<std::uint32_t>(event_index);
             return {location_index, kInvalidDeltaIndex};
         }
@@ -4146,18 +4120,20 @@ private:
         ++location.spec_count;
     }
 
-    // Reuse instance-owned names and share each logical name across locations in this request.
-    SharedLocationSpecName ShareSpecName(const std::string &name) {
-        auto [it, inserted] = event_spec_names_.try_emplace(name);
-        if (inserted) {
-            it->second = std::make_shared<const std::string>(name);
+    // ReportEvent also accepts names outside the instance spec list. Cache their IDs for this request.
+    uint32_t GetEventSpecNameId(std::string_view name) {
+        auto [it, inserted] = event_spec_names_.try_emplace(name, 0);
+        if (inserted && !SpecNameTable::Default().TryIntern(name, it->second)) {
+            return 0;
         }
         return it->second;
     }
 
     bool BuildSnapshotTask(const ValidatedSnapshotBlock &block, MetaSearcher::ReplaceLocationSpecsTask &task) {
         task = {{}, requested_type_, CacheLocationStatus::CLS_SERVING, {}};
-        task.borrowed_interned_location_id = &GetLocationId(*block.medium);
+        const RequestMediumState &state = GetMediumStateWithLocationId(*block.medium);
+        task.borrowed_interned_location_id = &state.location_id;
+        task.location_id_retained = state.location_id_retained;
         task.prevalidated_total_size = MetaSearcher::PrevalidatedTotalSize(block.total_size);
         task.specs.reserve(block.source->specs_size());
         for (int spec_index = 0; spec_index < block.source->specs_size(); ++spec_index) {
@@ -4178,7 +4154,7 @@ private:
                 }
             }
             LocationSpec spec;
-            spec.set_name(ShareSpecName(source.name()));
+            spec.set_name_id(event_spec_names_.find(source.name())->second);
             spec.set_uri(std::move(versioned_uri));
             spec.set_checksum(source.checksum());
             task.specs.push_back(std::move(spec));
@@ -4229,13 +4205,6 @@ private:
         return;
     }
 
-    ErrorCode ValidateIncomingSpec(const proto::meta::LocationSpec &spec, ValidatedEventLocationSpec &out) const {
-        if (instance_info_->disable_write_session() && !spec.checksum().empty()) {
-            return EC_UNIMPLEMENTED;
-        }
-        return ValidateEventLocationSpec(spec, out) ? EC_OK : EC_BADARGS;
-    }
-
     void PrepareDeltaAdd(int i) {
         const proto::meta::EventItem &item = request_.events(i);
 
@@ -4263,24 +4232,26 @@ private:
                 break;
             }
             ValidatedEventLocationSpec validated_spec;
-            const ErrorCode spec_ec = ValidateIncomingSpec(spec, validated_spec);
-            if (spec_ec != EC_OK ||
+            if (!ValidateEventLocationSpec(spec, validated_spec) ||
                 validated_spec.size > std::numeric_limits<std::uint64_t>::max() - event_total_size) {
-                per_item_ec_[i] = spec_ec != EC_OK ? spec_ec : EC_BADARGS;
+                per_item_ec_[i] = EC_BADARGS;
                 break;
             }
-            validated_spec.name = ShareSpecName(spec.name());
+            validated_spec.name_id = GetEventSpecNameId(spec.name());
+            if (validated_spec.name_id == 0) {
+                per_item_ec_[i] = EC_BADARGS;
+                break;
+            }
             event_total_size += validated_spec.size;
             specs.Push(std::move(validated_spec), params.specs_size());
         }
         if (per_item_ec_[i] != EC_OK) {
             return;
         }
-        RequestMediumState &medium_state = GetMediumState(params.medium());
-        const InternedLocationId &location_id = GetLocationIdForState(params.medium(), medium_state);
+        RequestMediumState &medium_state = GetMediumStateWithLocationId(params.medium());
         // Record dependencies before admission so retries preserve event order
         // even when a later REGISTER allows related mutations to succeed.
-        const std::pair<size_t, size_t> indices = RecordDeltaEvent(block_key, location_id, i);
+        const std::pair<size_t, size_t> indices = RecordDeltaEvent(block_key, medium_state, i);
         const size_t location_mutation_index = indices.first;
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
@@ -4319,9 +4290,7 @@ private:
         }
         for (size_t spec_index = 0; spec_index < specs.Size(); ++spec_index) {
             ValidatedEventLocationSpec &spec = specs.At(spec_index);
-            LocationSpec versioned_spec;
-            versioned_spec.set_name(std::move(spec.name));
-            versioned_spec.set_uri(std::move(spec.versioned_uri));
+            LocationSpec versioned_spec(spec.name_id, std::move(spec.versioned_uri));
             if (!spec.checksum.empty()) {
                 versioned_spec.set_checksum(spec.checksum);
             }
@@ -4354,7 +4323,7 @@ private:
             seen_spec_names.reserve(params.spec_names_size());
         }
         for (const std::string &spec_name : params.spec_names()) {
-            if (spec_name.empty() ||
+            if (GetEventSpecNameId(spec_name) == 0 ||
                 (params.spec_names_size() > 1 && !seen_spec_names.insert(std::string_view(spec_name)).second)) {
                 per_item_ec_[i] = EC_BADARGS;
                 break;
@@ -4363,9 +4332,8 @@ private:
         if (per_item_ec_[i] != EC_OK) {
             return;
         }
-        RequestMediumState &medium_state = GetMediumState(params.medium());
-        const InternedLocationId &location_id = GetLocationIdForState(params.medium(), medium_state);
-        const std::pair<size_t, size_t> indices = RecordDeltaEvent(block_key, location_id, i);
+        RequestMediumState &medium_state = GetMediumStateWithLocationId(params.medium());
+        const std::pair<size_t, size_t> indices = RecordDeltaEvent(block_key, medium_state, i);
         const size_t location_mutation_index = indices.first;
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
@@ -4388,7 +4356,7 @@ private:
         }
         for (const std::string &spec_name : params.spec_names()) {
             LocationSpec spec;
-            spec.set_name(ShareSpecName(spec_name));
+            spec.set_name_id(event_spec_names_.find(spec_name)->second);
             ApplyDeltaSpec(location_mutation, false, std::move(spec), 0);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
@@ -4434,10 +4402,10 @@ private:
                     break;
                 }
                 ValidatedEventLocationSpec validated_spec;
-                const ErrorCode spec_ec = ValidateIncomingSpec(spec, validated_spec);
-                if (spec_ec != EC_OK ||
-                    validated_spec.size > std::numeric_limits<std::uint64_t>::max() - snapshot_total_size) {
-                    per_item_ec_[i] = spec_ec != EC_OK ? spec_ec : EC_BADARGS;
+                if (!ValidateEventLocationSpec(spec, validated_spec) ||
+                    validated_spec.size > std::numeric_limits<std::uint64_t>::max() - snapshot_total_size ||
+                    GetEventSpecNameId(spec.name()) == 0) {
+                    per_item_ec_[i] = EC_BADARGS;
                     break;
                 }
                 snapshot_total_size += validated_spec.size;
@@ -4617,10 +4585,12 @@ private:
                     {},
                 };
                 add_task.borrowed_interned_location_id = location.location_id;
+                add_task.location_id_retained = location.location_id_retained;
                 std::uint64_t add_task_total_size = 0;
                 bool add_task_size_overflow = false;
                 MetaSearcher::DeleteLocationSpecsTask delete_task{{}, {}};
                 delete_task.borrowed_interned_location_id = location.location_id;
+                delete_task.location_id_retained = location.location_id_retained;
                 for (size_t mutation_index = location.first_spec; mutation_index != kInvalidDeltaIndex;
                      mutation_index = delta_spec_mutations_[mutation_index].next) {
                     DeltaSpecMutation &mutation = delta_spec_mutations_[mutation_index];
@@ -5260,7 +5230,7 @@ private:
     bool event_report_gc_cleanup_ = false;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
-    std::unordered_map<std::string_view, SharedLocationSpecName> event_spec_names_;
+    std::unordered_map<std::string_view, uint32_t> event_spec_names_;
     std::vector<ErrorCode> per_item_ec_;
     std::optional<DeltaMutationGuard> delta_mutations_;
     uint64_t mutation_lifecycle_generation_ = 0;
@@ -5602,9 +5572,13 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
-        ec = meta_searcher->BatchGetBestLocation(
-            request_context, keys, cache_locations, policy.get(), check_loc_data_exist, check_storage_locations_exist,
-            requested_specs);
+        ec = meta_searcher->BatchGetBestLocation(request_context,
+                                                 keys,
+                                                 cache_locations,
+                                                 policy.get(),
+                                                 check_loc_data_exist,
+                                                 check_storage_locations_exist,
+                                                 requested_specs);
         break;
     }
     case QueryType::QT_PREFIX_MATCH: {
@@ -5958,17 +5932,20 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
 namespace {
 bool CheckOrdinaryStorageLocationExist(DataStorageManager &storage_manager, const CacheLocation &loc) {
     std::vector<std::string_view> storage_uris;
-    storage_uris.reserve(loc.location_specs().size());
+    std::vector<std::string> owned_uris;
+    owned_uris.reserve(loc.SpecCount());
+    storage_uris.reserve(loc.SpecCount());
     std::string_view storage_name;
-    for (const LocationSpec &spec : loc.location_specs()) {
+    for (size_t i = 0; i < loc.SpecCount(); ++i) {
+        const std::string_view uri = loc.SpecUriView(i, owned_uris.emplace_back());
         std::string_view host;
-        if (!StandardUri::ExtractHostName(spec.uri(), host)) {
+        if (!StandardUri::ExtractHostName(uri, host)) {
             continue;
         }
         if (storage_uris.empty()) {
             storage_name = host;
         }
-        storage_uris.push_back(spec.uri());
+        storage_uris.push_back(uri);
     }
     if (storage_uris.empty()) {
         return true;
@@ -6162,7 +6139,7 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
     MetaSearcher::HostCacheQueryCallbacks callbacks;
     callbacks.check_storage_locations_exist = GetCheckStorageLocationsExistFunc();
     callbacks.check_event_report_location =
-        [event_snapshots, initialize_event_snapshots](const CacheLocationReadView &location,
+        [event_snapshots, initialize_event_snapshots](const CacheLocation &location,
                                                       MetaSearcher::HostCacheLocationInfo &out_info) -> bool {
         out_info = {};
         // Capture visibility after metadata I/O. Reporter vectors stay read-only after call_once,
@@ -6290,14 +6267,6 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                           std::vector<HostCacheMatch>,
                                           "unsupported query type for GetHostCacheState: %s",
                                           QueryTypeToString(query_type).c_str());
-    }
-
-    const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession() &&
-        (query_type != QueryType::QT_PREFIX_MATCH ||
-         std::find(backend_types.begin(), backend_types.end(), DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) !=
-             backend_types.end())) {
-        return {EC_UNIMPLEMENTED, {}};
     }
 
     size_t window_blocks = 0;

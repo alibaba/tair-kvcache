@@ -1,14 +1,5 @@
 package(default_visibility = ["//visibility:public"])
 
-cc_test(
-    name = "SimpleKVCacheChargeTest",
-    srcs = ["simple_kv_cache_charge_test.cc"],
-    deps = [
-        "//kv_cache_manager/common:unittest",
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
-    ],
-)
-
 cc_binary(
     name = "recovery_memory_probe",
     testonly = True,
@@ -204,7 +195,6 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
         ":meta_storage_backend_testlib",
         "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:unittest",
@@ -239,6 +229,8 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    # The serialization stub must intercept the same CacheLocation symbol used by RedisLocationCodec.
+    linkstatic = True,
     deps = [
         ":meta_storage_backend_testlib",
         "//kv_cache_manager/common:env_util",
@@ -285,7 +277,6 @@ cc_test(
         "//kv_cache_manager/common/test:redis_test_environment",
         "//kv_cache_manager/meta:cache_location",
         "//kv_cache_manager/meta:common",
-        "//kv_cache_manager/meta:meta_indexer",
         "//kv_cache_manager/meta:meta_storage_backend",
         "//kv_cache_manager/meta:meta_storage_backend_manager",
         "//kv_cache_manager/meta:types",

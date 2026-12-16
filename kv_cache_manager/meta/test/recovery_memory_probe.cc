@@ -88,8 +88,7 @@ public:
         properties.resize(keys.size());
         std::vector<ErrorCode> results;
         for (size_t i = 0; i < keys.size(); ++i) {
-            results.push_back(
-                RedisLocationCodec{}.DeserializeFieldMap(payload, locations[i], &properties[i], nullptr, nullptr));
+            results.push_back(RedisLocationCodec{}.DeserializeFieldMap(payload, locations[i], &properties[i]));
         }
         return results;
     }
@@ -163,8 +162,7 @@ void Update(MetaStorageBackendManager &manager, int generation) {
                 batch.batch_locations.emplace_back();
                 batch.batch_properties.emplace_back();
                 Require(RedisLocationCodec{}.DeserializeFieldMap(
-                            payload, batch.batch_locations.back(), &batch.batch_properties.back(), nullptr, nullptr) ==
-                            EC_OK,
+                            payload, batch.batch_locations.back(), &batch.batch_properties.back()) == EC_OK,
                         "deserialize update");
                 if (batch.batch_keys.size() == kBatch) {
                     submit();

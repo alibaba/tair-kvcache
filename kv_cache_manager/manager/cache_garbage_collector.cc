@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <map>
@@ -912,6 +913,8 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
     std::map<CandidateKey, DeleteCandidate> candidates;
     std::vector<ServingProbe> serving_probes;
+    // Both probe keys and URI views borrow from this batch until MightExist completes.
+    std::deque<std::string> probe_uris;
     std::map<StorageProbeKey, StorageProbeBatch> storage_probe_batches;
     std::vector<EventReportProbeEntry> event_report_probe_entries;
     std::map<DataStorageType, EventReportProbeBatch> event_report_probe_batches;
@@ -986,9 +989,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     .instance_id = instance_id,
                     .location_id = location_id,
                 };
-                probe.storage_uris.reserve(location->location_specs().size());
-                for (const auto &spec : location->location_specs()) {
-                    probe.storage_uris.push_back(spec.uri());
+                probe.storage_uris.reserve(location->SpecCount());
+                for (size_t j = 0; j < location->SpecCount(); ++j) {
+                    probe.storage_uris.push_back(location->SpecUriString(j));
                 }
                 const size_t probe_index = event_report_probe_entries.size();
                 event_report_probe_entries.push_back({candidate_key, location});
@@ -998,16 +1001,17 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             }
 
             const size_t serving_probe_index = serving_probes.size();
-            for (const LocationSpec &spec : location->location_specs()) {
+            for (size_t j = 0; j < location->SpecCount(); ++j) {
+                const std::string_view uri = location->SpecUriView(j, probe_uris.emplace_back());
                 std::string_view host;
-                if (!StandardUri::ExtractHostName(spec.uri(), host) || host.empty()) {
+                if (!StandardUri::ExtractHostName(uri, host) || host.empty()) {
                     continue;
                 }
                 if (serving_probe_index == serving_probes.size()) {
                     serving_probes.push_back({candidate_key, location});
                 }
                 StorageProbeBatch &probe_batch = storage_probe_batches[{host, storage_type}];
-                probe_batch.uris.push_back(spec.uri());
+                probe_batch.uris.push_back(uri);
                 probe_batch.serving_probe_indexes.push_back(serving_probe_index);
             }
         }

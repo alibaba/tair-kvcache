@@ -56,7 +56,7 @@ public:
         return !value.empty() && value.find('#') == std::string::npos;
     }
 
-    static size_t CountUriParam(const std::string &uri_text, const std::string &key) {
+    static size_t CountUriParam(std::string_view uri_text, const std::string &key) {
         const size_t query_begin = uri_text.find('?');
         if (query_begin == std::string::npos) {
             return 0;
@@ -327,7 +327,7 @@ public:
         return true;
     }
 
-    static bool ParseSnapshotUriInfo(const std::string &uri_text, SnapshotUriInfo &out) {
+    static bool ParseSnapshotUriInfo(std::string_view uri_text, SnapshotUriInfo &out) {
         out.version.clear();
         if (CountUriParam(uri_text, kSnapshotVersionParam) + CountUriParam(uri_text, kLegacySnapshotVersionParam) !=
             1) {

@@ -41,25 +41,10 @@ inline int32_t GetRedisClientMaxPoolSize(const StandardUri &uri) {
 
 class RedisLocationCodec {
 public:
-    RedisLocationCodec() = default;
-    explicit RedisLocationCodec(SharedLocationSpecName simple_spec_name);
-
     FieldMap SerializeToFieldMap(const CacheLocationMap &locations, PropertyMap properties) const;
-    ErrorCode DeserializeFieldMap(const FieldMap &field_map,
-                                  CacheLocationMap &out_locations,
-                                  PropertyMap *out_properties,
-                                  LocationIdInterner *id_interner,
-                                  LocationSpecNameInterner *name_interner) const;
-    bool DeserializeLocation(const LocationId &id,
-                             const std::string &value,
-                             LocationIdInterner *id_interner,
-                             LocationSpecNameInterner *name_interner,
-                             CacheLocation &out_location) const;
-
-private:
-    bool SerializeCompactLocation(const LocationId &id, const CacheLocation &location, std::string &out_value) const;
-
-    SharedLocationSpecName simple_spec_name_;
+    ErrorCode
+    DeserializeFieldMap(const FieldMap &field_map, CacheLocationMap &out_locations, PropertyMap *out_properties) const;
+    bool DeserializeLocation(const LocationId &id, const std::string &value, CacheLocation &out_location) const;
 };
 
 void ExtractLocationIds(const FieldMap &field_map, std::vector<LocationId> &out_location_ids);

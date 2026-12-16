@@ -57,9 +57,10 @@ public:
     TrackingCacheLocation(std::atomic<int> &serialize_count, std::string serialized_value)
         : serialize_count_(serialize_count), serialized_value_(std::move(serialized_value)) {}
 
-    std::string ToJsonString() const noexcept override {
-        serialize_count_.fetch_add(1, std::memory_order_relaxed);
-        return serialized_value_;
+    static std::string Serialize(const CacheLocation *location) noexcept {
+        const TrackingCacheLocation *tracked = static_cast<const TrackingCacheLocation *>(location);
+        tracked->serialize_count_.fetch_add(1, std::memory_order_relaxed);
+        return tracked->serialized_value_;
     }
 
 private:
@@ -889,6 +890,8 @@ TEST_F(MetaAsyncRedisBackendTest, TestExistsPassthrough) {
 // ==================== CompileWriteOp Tests ====================
 
 TEST_F(MetaAsyncRedisBackendTest, TestCompileWriteOpPut) {
+    Stub stub;
+    stub.set(ADDR(CacheLocation, ToJsonString), TrackingCacheLocation::Serialize);
     ASSERT_EQ(EC_OK, backend_->Init("test_instance", config_));
 
     std::atomic<int> location_serialize_count{0};
@@ -919,6 +922,8 @@ TEST_F(MetaAsyncRedisBackendTest, TestCompileWriteOpPut) {
 }
 
 TEST_F(MetaAsyncRedisBackendTest, TestCompileWriteOpUpsert) {
+    Stub stub;
+    stub.set(ADDR(CacheLocation, ToJsonString), TrackingCacheLocation::Serialize);
     ASSERT_EQ(EC_OK, backend_->Init("test_instance", config_));
 
     std::atomic<int> serialize_count{0};
@@ -995,6 +1000,8 @@ TEST_F(MetaAsyncRedisBackendTest, TestCompileWriteOpEmptyFieldMaps) {
 }
 
 TEST_F(MetaAsyncRedisBackendTest, TestPutAndUpsertSerializeAfterDequeueWithOwnedSnapshot) {
+    Stub stub;
+    stub.set(ADDR(CacheLocation, ToJsonString), TrackingCacheLocation::Serialize);
     config_->SetStorageUri("redis://user:pass@host:6379/?async_queue_count=1&async_max_batch=64"
                            "&async_wait_us=1000&async_max_size=1000&async_sync_timeout_ms=5000");
 
@@ -1868,6 +1875,8 @@ TEST_F(MetaAsyncRedisBackendTest, TestMemoryPrimaryHealthySyncAndMetadata) {
 }
 
 TEST_F(MetaAsyncRedisBackendTest, TestMemoryPrimaryPreservesFifoAndConsumerSerialization) {
+    Stub stub;
+    stub.set(ADDR(CacheLocation, ToJsonString), TrackingCacheLocation::Serialize);
     InitMemoryPrimaryWithoutConsumers(10);
     std::atomic<int> serialized{0};
     auto location = std::make_shared<TrackingCacheLocation>(serialized, "location_json");
