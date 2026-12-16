@@ -27,6 +27,7 @@ public:
     ~MetaRedisBackend() override;
 
     std::string GetStorageType() noexcept override;
+    bool HasSyncPersistentWrites() const noexcept override { return true; }
     size_t GetMemUsage() const noexcept override { return 0; }
     int64_t GetOldestAccessTime() const noexcept override { return INT64_MAX; }
 

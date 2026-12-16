@@ -955,6 +955,8 @@ std::vector<ErrorCode> MetaRocksBackend::DeleteLocations(RequestContext *request
         WriteKind::kDeleteLocations, request_context, keys, nullptr, nullptr, &location_ids, &previous_error_codes);
 }
 
+bool MetaRocksBackend::HasSyncPersistentWrites() const noexcept { return !impl_->state->asynchronous; }
+
 bool MetaRocksBackend::Sync(const KeyVector &) noexcept { return SyncAll(); }
 
 bool MetaRocksBackend::SyncAll() noexcept {

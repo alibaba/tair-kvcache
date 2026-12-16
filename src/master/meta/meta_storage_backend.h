@@ -579,6 +579,9 @@ public:
     // Delete the per-instance metadata record. Missing metadata is success.
     virtual ErrorCode DeleteMetaData() noexcept = 0;
 
+    // True when ordinary key writes wait for persistent I/O before returning.
+    virtual bool HasSyncPersistentWrites() const noexcept { return false; }
+
     // Synchronously flush pending writes for the given keys.
     // Returns true if all writes persisted successfully, false on failure/timeout.
     // Default: no-op (sync backends have no pending writes).
