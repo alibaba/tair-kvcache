@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 已实现，单测与端到端功能回归通过；性能压测待开展 |
-| 更新时间 | 2026-09-14 |
-| 代码基线 | `origin/main`，`0d242f74` |
+| 状态 | 已实现，按需资格检查已完成单测、持续流量回归与隔离环境 A/B 验证 |
+| 更新时间 | 2026-12-16 |
+| 代码基线 | 初版 `0d242f74`，按需资格检查 `67595f2b`，可配置窗口 `b5064534` |
 | 涉及模块 | `manager`、`meta`、`common`、`config`、`metrics`、`service`、`protocol`、`kvcm_ops` |
 | 关联能力 | Instance Group 水位回收、LRU、异步删除、分层存储迁移 |
 
@@ -41,7 +41,7 @@ Group LRU 不负责判断部署是否永久下线。业务明确废弃某个 Ins
 
 1. 以 Instance Group 为配额、水位和逐出边界，不跨 Group 比较候选。
 2. 资源足够时为每个当前可能有可回收数据的 Instance 分配非零采样预算；资源不足时跨轮轮转，避免小用量 Instance 因 batch 取整或固定顺序长期不进入候选集。
-3. 先按当前超限维度过滤可删除 Location，再在 Group 内统一按 LRU 选择 victim。
+3. 按 Group 全局 LRU 顺序，从最冷端分批检查本轮可删除的 Location，选够即停。
 4. 允许本轮 victim 全部来自一个 Instance，不受容量比例逐出份额约束。
 5. 复用现有异步删除、pending、credit、反压、删除延迟和无进展退避。
 6. 支持按 Group 灰度开启，与容量比例策略和固定 per-instance 兼容路径互斥选择。
@@ -117,9 +117,9 @@ Group LRU 不负责判断部署是否永久下线。业务明确废弃某个 Ins
   -> 判断本轮超限范围
   -> 构造 Group 总预算及本轮覆盖的 Instance 的非零采样预算
   -> 有界采样并读取 LRU 属性
-  -> 按本轮超限范围批量过滤 Location
-  -> 合并可删除候选，按 (LRU 时间, instance_id, block key) 排序
-  -> 选择最旧的 Top B_group
+  -> 按 Instance 去重，合并后按 (LRU 时间, instance_id, block key) 排序
+  -> 按实际唯一采样数计算 B_group
+  -> 从最冷端分批初筛 Location，选满 B_group 或候选耗尽即停
   -> 沿排序顺序，按连续的同 Instance 段拆分请求
   -> 提交前复核 Location 和反压，只为 accepted 请求建立 credit
   -> 水位恢复、范围变化或达到本轮上限后停止
@@ -177,14 +177,13 @@ S_plan = min(S_theory, group_lru_max_sampling_size)
 
 key count 只是可取得的采样规模估计，不代表这些 key 都含本轮可删除的 Location；资格仍在候选阶段检查。“一半基础、一半按 key 数”的固定 V1 折中缓解覆盖偏差，但不是严格的全局随机采样承诺，后端本身也可能使用冷候选采样。基础份额保留对小 Instance 冷数据的覆盖，后续可依据冷候选产出调整补采样。均不引入“每个 Instance 至少删除一个”的约束。
 
-采样总量被裁剪时，同步缩小 Group batch。收集完成后，还要按去重及 Location 过滤后的实际候选数 `C` 再次收缩，避免计划采样很多、实际候选很少时仍把全部候选删除：
+令 `U` 为本轮参与选择的各 Instance 实际采样、去重后的 key 数之和。它已反映采样裁剪、采样不足和重复项的影响。沿用 `GroupLruBatchSize` 计算目标。
 
 ```text
-E = min(S_effective, C)
-B_group = E == 0 ? 0 : min(B_theory, max(1, floor(uint128(E) * B_cfg / S)))
+B_group = U == 0 ? 0 : min(B_theory, max(1, floor(uint128(U) * B_cfg / S)))
 ```
 
-该式仅用于 `N > 0`、原始配置和 `S_effective` 均非零的成功计划。`S >= B_cfg` 保证 `B_group <= E`；宽整型乘法避免溢出。`max(1, ...)` 保留非空候选的一步进展，允许最后一个可删除 key 被回收，不提供逐 Instance 最少删除份额。只有采样未裁剪、候选也足够时才保持 `B_group = B_cfg * N`。单个 Instance 的采样预算不是其逐出份额，所有 victim 仍可来自同一个 Instance。
+非空小样本至少有一个名额，所有名额都可以来自同一个 Instance。初筛后不再按合格数缩批。例如采到 4,000 个不同 key，目标 1,000 个，若只有 400 个合格，它们可能全部入选，包括较热的 key。详见[按需资格检查](cache_reclaimer_group_lru_lazy_eligibility.md)。
 
 ### 5.4 并发、截止时间与局部失败
 
@@ -198,23 +197,14 @@ B_group = E == 0 ? 0 : min(B_theory, max(1, floor(uint128(E) * B_cfg / S)))
 
 本轮候选收集共享一个绝对 deadline，时长沿用 `future_timeout_ms` 的当轮快照。派发和等待都使用剩余时间，不能为后续分片或 Instance 重新获得完整 timeout。截止时间限制的是等待与继续派发，不承诺取消不支持取消的底层 I/O；超时任务继续占用已有 in-flight 计数直到真实退出。
 
-某个 Instance 完成采样后，由 cron 分批完成 Location 资格过滤，再将该 Instance 的候选加入 Group 列表；不必等所有 Instance 采样结束才开始过滤。每批过滤前后也检查收集 deadline，未完成资格过滤的 Instance 不进入成功结果。deadline 到达后可以对已经完整收集的候选排序并进入准入阶段，但不能继续补采样；最终准入读取仍受现有后端 I/O 约束、请求数量上限和运行状态检查保护。这不是对整轮墙钟耗时的硬性承诺。
+采样结束后，cron 合并完整样本，统一排序，再按需初筛。每批读取前后检查 deadline。到期后不再发起采样或初筛。若初筛中断，只保留到期前已检查完全部样本的 Instance，按其样本重算目标并使用已有结果。若慢采样耗尽时间，其他 Instance 即使已完成采样，本轮也可能无法初筛和提交。
 
-跨轮顺序不仅考虑“是否开始采样”，还要考虑“是否获得 Location 检查机会”。A、B 都已采样，但 A 的 Location 读取耗尽本轮时间时，B 下轮优先检查；不能只把 B 的采样排到前面，否则采样更快的 A 仍可能抢先检查。上一轮收集不完整时，队首等待项保留首次 Location 检查机会，其他项仍可并行采样，但要等它完成采样并尝试检查，或采样失败后，才能开始自己的 Location 检查。其余检查不必等待其他慢采样项。
+各 Group 独立记录采样轮转顺序。每轮移除无效项，新增项排在队尾。收集不完整时，下一轮在每次初筛读取前根据剩余名额判断队首等待项是否已进入当前段的必查范围。进入后可优先读取一次，仍按全局顺序选择。
 
-已尝试 Location 检查的项无论成功、失败还是超时，都让出顺序；采样明确失败的项也让出顺序。优先等待项若连采样也未能在 deadline 内完成，本轮结束后同样让出顺序，避免它长期阻塞后续项。未获检查机会的项保留相对顺序排在前面；正常完整收集后取消这项优先等待约束。线程池已满且本轮没有发起任何采样时，不消耗等待项的优先权。
-
-这是同步读取下的轻量修复：慢 Location I/O 仍可能耗尽某一轮时间，优先项采样超时也可能使当轮无进展；轮转解决的是其他 Instance 长期没有检查机会的问题，不承诺同一轮隔离所有慢 I/O。没有新增线程池，也没有把 pending、迁移保护等资格判断移到 worker。
-
-失败处理采用显式的局部降级：
-
-- 一个 Instance 的任一采样分片失败或超时，丢弃该 Instance 的全部部分结果；其他已完成 Instance 的候选可以保留。
-- 属性或 Location 批量读取发生整体错误时，也跳过该 Instance，不能把调用失败伪装成所有 key 的时间都是 0。
-- 任务饱和或 deadline 造成某些 Instance 未完成，记录 incomplete / skipped 数；仍允许使用成功收集的候选，但必须标记为不完整计划，不能声称覆盖了全部 Instance。
-- 用独立的 Group ID 队列记录采样与 Location 检查的等待顺序，并记录下一轮是否优先检查队首项。每轮移除不再有效的 Instance，新增项排在已有等待项之后；不保留上轮候选，不能复用上轮未完成的半份结果。
-- Group 全部失败时不提交删除，`made_progress=false`，沿用无进展退避。Reclaimer 停止或暂停时不使用已有候选继续提交。
-
-不完整计划应以成功完成收集的 Instance 的采样预算之和，替换第 5.3 节的 `S_effective` 重新收缩 `B_group`，不能把失败 Instance 对应的理论批量也压到剩余成功候选上。这只是在异常时降低总量，不为各成功 Instance 再分配固定逐出份额；完整计划仍允许全部 victim 来自一个 Instance。
+- 选满后免读的较热 Instance 已参与比较，正常让出本轮机会。采样失败、已尝试初筛、临时跳过的项和已开始采样但超时的优先项也让出机会。其余等待项保持相对顺序。线程池已满且未发起采样时不推进轮转。
+- 若一次初筛读取跨过 deadline，记录该 Instance。下一轮仍采样，若另有完整非空样本，跳过它一次，避免较冷的慢 Instance 连续阻塞其他项。只有它有样本时照常处理。采样超时和普通读取错误不触发此规则。
+- 采样分片失败时丢弃该 Instance 的全部样本。初筛报错或结果长度不符时移除该 Instance 此前的入选项，扣除其样本并重算目标。已选过多时只保留最冷的前缀，不足时从当前段继续检查其余 Instance。key 已消失或无可删副本只跳过该 key。
+- 未覆盖全部有效 Instance 时记录 partial。全部失败时不提交，沿用无进展退避。暂停和停止时放弃未提交结果。
 
 正常无故障且资源足够时，本轮为所有有效 Instance 收集候选；局部失败时只能保证成功候选范围内的 LRU。失败率持续较高、deadline 频繁截断时，应视为策略覆盖不足并告警，而不是把热点数据提前删除解释为理想 Group LRU。
 
@@ -226,7 +216,7 @@ Local 的 `SampleReclaimCandidates` 复用 `SampleReclaimKeys` 选择 key，再�
 
 采样保留访问时间和 LRU 顺序。对完整的 Local 回收源，`FilterLocIDImpl` 用 `TouchKeysForMaintenance` 让没有可删 Location 的 key 移到较热的一端，并通过尾部变化回调刷新分片冷度提示。普通和 EventReport key 均可因此让位。若至少一个可删的 Tair Mempool Location 能单独放进空窗口，只因本轮额度或冷却被挡住，整个 key 保留原时间和位置，后续轮次重新采样。已选中的 key、读取失败或全局反压提前退出的批次也保留原位置。[共享额度](free_busy_backpressure.md#6-三路删除统一流控)
 
-维护 touch 复用 `Lookup/Release`，不经过普通属性读取、不增加 revisit 观测样本，是采样读取之外的显式维护操作。三种逐出策略共用该 Local 采样与维护入口，最终只对实际取得且可删除的候选按访问时间排序；后台 GC 的扫描逻辑不受此变更影响。
+维护 touch 复用 `Lookup/Release`，不经过普通属性读取、不增加 revisit 观测样本，是采样读取之外的显式维护操作。三种逐出策略共用该 Local 采样与维护入口。Group LRU 只对实际检查过的 key 执行上述维护操作。后台 GC 的扫描逻辑不受此变更影响。
 
 ## 6. 候选表示、过滤与排序
 
@@ -261,7 +251,7 @@ Group LRU 的候选资格检查和最终准入另通过 `GetLocationMapsForMaint
 
 通过公共 `FilterLocIDImpl` 复用资格判断，分为两步：
 
-1. **候选阶段**：按小批次读取 Location，判断 block 是否至少有一个符合本轮范围的 Location。排除 pending、EventReport、活跃 WRITING session、活跃 Migration Copy target，以及现有规则不允许删除的副本。此时不占 pending 配额，不建立 credit，也不为全部采样项预留待删除 bytes。Location map 用完即可释放，只保留紧凑候选。
+1. **候选阶段**按窗口分段，再按 Instance 归组。窗口由该组的 `cache_config.reclaim_strategy.group_lru_location_read_batch_size` 指定，默认 256 个全局位置，可通过 `UpdateInstanceGroup` 调整，从下一轮生效。遇到尚未判定的位置时，读取该 Instance 在本段内的 Location，记下各原位置是否至少有一个可删副本，随后释放本批 Location。按原顺序选取，选满即停。沿用 pending、EventReport、活跃 WRITING、迁移目标等保护规则，初筛不占额度、不建立 credit。
 2. **提交阶段**：对已经选中的 block，按当前 Location 状态重新执行完整过滤、反压裁剪和计数。只把最终请求的 Location、bytes、Type count 和预计完全删除的 key 数交给 `SubmitDelReq`。
 
 两阶段均有意启用 `maintenance_read`，并遵循第 5.5 节的显式维护 touch 例外：过滤成功后，没有任何待删 Location 的 key 可在完整 Local 回收源上被 touch。`eligibility_only=true` 只表示不做删除准入和 pending 配额裁剪，不表示整个候选阶段完全无副作用；普通容量策略、固定策略和 Group LRU 共用此行为。真实 Local 后端测试覆盖 EventReport 和普通不可回收前缀跨轮让出位置，以及实际 touch 计数。
@@ -272,7 +262,7 @@ Group LRU 的候选资格检查和最终准入另通过 `GetLocationMapsForMaint
 
 ### 6.3 Top B 的含义
 
-过滤后对候选统一排序，最多选择 `B_group` 个不同的 `(instance_id, block_key)`。它是 block 数上限，不是 bytes，也不是 Location 数：一个 block 可以对应多个待删除 Location，部分 Location 删除后 key 也可能继续存在。
+沿全局冷序最多选择 `B_group` 个不同的 `(instance_id, block_key)`。即使批量读取提前得知较热的 key 合格，也要等更冷的 key 判定后才能选择它。一个 block 可以对应多个 Location，部分副本被删除后 key 仍可能存在。
 
 例如 A 提供 200 个很冷的候选，B 提供 200 个较热候选，`B_group=100`，允许 100 个 victim 全来自 A。反过来，如果 A 本轮只采到了 20 个冷候选，就不能假装知道 A 中其余未采到的数据也更冷；本轮可能继续选中 B。采样覆盖限制是近似算法的一部分，可通过后续自适应补采样优化，不属于本轮全量扫描承诺。
 
@@ -334,12 +324,12 @@ B_request = min(B_cfg, kSizeLimit - 1)
 
 ### 9.1 成本边界
 
-设实际采样预算为 `S_effective`、最终候选数为 `M <= S_effective`：
+设合池后的唯一采样数为 `U <= S_effective`。
 
-- 排序采用简单确定性的 `O(M log M)` 全排序；在总采样上限内优先保持实现易懂，后续再评估 top-k heap。
+- 全局排序耗时为 `O(U log U)`。合格率低时可能仍要检查全池，排序量也可能高于先过滤的做法。
 - 紧凑候选只保存 Instance 索引、key、时间。65536 个候选按典型 24～32 字节结构估算约 1.5～2 MiB，最终以实现的 `sizeof` 为准；该估算不含属性 map、临时 Location、Instance 字符串和未结束采样任务的内存。
-- Location 读取按小批次处理，不能持有 `S_effective` 份完整 Location map；Group 采样总量上限也不能替代 metadata 返回大小及 in-flight worker 的既有资源约束。
-- Group LRU 首先读取各 Instance 的样本并过滤 Location。提交前通常只重读 Top B 中将要处理的部分。遇到 Tair Mempool临时反压时，补位可能逐批重读到本轮样本末尾。
+- 初筛仅持有当前窗口中一个 Instance 的一批 Location。调大窗口可能增加单批内存占用，实际读取量受该 Instance 的样本量限制。
+- 初筛每个 key 最多检查一次。默认窗口下，单 Instance 采样 4,000 个、全部合格、目标 1,000 个时，仅初筛 4 批共 1,024 个 key。多个 Instance 高度交错时，读取的 key 减少，调用次数可能增加。Tair Mempool 临时反压导致整 key 延后时，从原有序样本接着初筛并复核补位项。
 - 基础采样加按 key 数分配会改变各 Instance 的 metadata 访问分布；在不完整计划、超大 Group 或很低的采样放大倍数下，LRU 精度会下降。
 
 ### 9.2 可观测性
@@ -349,16 +339,17 @@ B_request = min(B_cfg, kSizeLimit - 1)
 | 指标组 | 用途 |
 |---|---|
 | `group_lru_plan_count` / `group_lru_partial_plan_count` | 成功计划与因局部失败、deadline 等造成的不完整计划 |
-| 有效、已开始采样、采样成功的 Instance 累计数 | 区分预算覆盖、调度机会和实际结果 |
-| 采样 key、可删除候选、选中 victim、accepted block 累计数 | 区分采样、Location 资格、LRU 排名和删除准入 |
+| 有效、已开始采样、收集成功的 Instance 累计数 | 选满后免读仍计成功，临时跳过记 partial，不重复记失败 |
+| 采样 key、可删除候选、选中 victim、accepted block 累计数 | `group_lru_sampled_key_count` 含重复项。`group_lru_candidate_count` 仅统计保留的 Instance 中已检查合格的 key，含末批未入选项，不能用两者相除估算全池合格率 |
+| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含补位、失败和超时，不含提交复核 |
 | 采样失败 / LRU 属性缺失或非法计数 | 识别近似排序质量退化；批量 I/O 失败不能伪装成属性缺失 |
 | 提前停止原因计数 | 区分水位恢复、范围变化、request 上限、deadline 和全局反压 |
-| 候选收集 / 排序 / 准入耗时 | 定位前置 I/O 和小请求交错带来的成本 |
+| 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和首次选取。全局排序单独计时，补位耗时计入准入阶段 |
 | `maintenance_touch_key_count` | 跨策略累计实际完成的维护 touch 次数，观察被过滤候选让出位置的频率 |
 
 `cache_reclaimer.maintenance_touch_key_count` 是不带 Instance 标签的进程级 counter，直接累加 `TouchKeysForMaintenance` 返回的实际 touch 数，不把名单中的缺失 key 或不支持该操作的后端算作成功。同一 key 多次成功 touch 会重复计数；它不是去重 key 数、删除量或业务命中数。
 
-复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、Top B 数量和请求尝试数；单请求沿用现有提交日志。暂停和停止由运行状态检查保护，未增加独立的暂停计数。上述信息不能被表述为全量 keyspace 的冷热分布。
+复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、去重样本数、最终目标、初筛窗口、读取 key 数和批次、选中数及请求尝试数。初筛读取跨过截止时间时，同一个 Reclaimer 每 30 秒最多输出一条 WARN。单请求沿用现有提交日志。具体口径见[按需资格检查](cache_reclaimer_group_lru_lazy_eligibility.md#7-指标和日志)。
 
 Group LRU 同时更新已有的 `reclaim_batch_lru_age_{min,max,avg}_us` 和 `reclaim_batch_create_age_{min,max,avg}_us`。这六个 gauge 表示最近一个 accepted 删除请求的年龄：LRU 年龄按最终仍有待删 Location 的 block 统计，创建年龄按最终待删 Location 统计，不把整个候选池或被反压过滤的项算进去。复用已读取的时间和 Location 统计，不增加 I/O。无效或缺失时间不参与年龄统计；该请求没有有效时间时对应三项置 0。本轮没有 accepted 请求时保留最近一批的值，异步删除是否实际成功仍需结合完成 / 失败指标判断。原容量策略和固定策略的上报时机不变。
 
@@ -375,17 +366,17 @@ Group LRU 同时更新已有的 `reclaim_batch_lru_age_{min,max,avg}_us` 和 `re
 3. **身份隔离**：不同 Instance 的相同 key 分别参与比较、过滤和删除；重复采样在 Instance 内去重并采用最新有效时间。
 4. **排序确定性**：LRU 相同、属性缺失 / 非法、采样返回顺序变化，仍按既定规则输出；批量属性错误走失败路径。
 5. **no-touch 与维护例外**：重复采样、维护性时间和 Location 查询不刷新 LRU 或 backend 候选次序；覆盖 local、cached / persistent 组合。过滤后的显式维护 touch 只作用于没有待删 Location 的 key，并核对实际成功计数；覆盖普通 / 混合 / EventReport key、缺失 key 和零成功返回。
-6. **先过滤再 Top B**：最旧项全部是不可删 Location 时，后续可删除候选仍能进入 Top B；EventReport、活跃写入、Copy target、 keep_both 与 spec 覆盖规则不变。
+6. **按需初筛**覆盖选满即停、冷端不合格时继续补读、全不合格、交错读取和全局冷序。分别核对初筛与复核的批次、key 数和顺序。EventReport、活跃写入、Copy target、keep_both 与 spec 覆盖规则不变。
 7. **水位维度**：Group bytes、keys、单 / 多 Type、同时超限优先级、范围变化，均使用匹配的 Location 集合和停止逻辑。
 8. **保序拆批**：`A-oldest -> B-older -> A-newer` 不能被归并成 A 全部先提交；每个 accepted 后恢复水位都应停止于对应位置。
 9. **集中逐出**：同一 Instance 连续占据 Top B，能够按单请求上限提交多个请求，不被旧 per-instance 比例预算截断。
 10. **异步安全**：候选计划不建立 credit；accepted 才记账；过期 / 失败 Future、pending 去重、反压及 key 保留规则保持。
 11. **有界资源**：Group 乘法溢出、`N > S_plan` 时多轮覆盖全部有效 Instance 而非永久停回收、采样和 batch 为 0、联合裁剪取整、单请求 / 单轮请求上限、共享 deadline、超时 worker 不提前减 in-flight、局部失败不提交半个 Instance 的结果。
-12. **覆盖退化**：一个 Instance 故障不导致其他健康 Instance 永久无进展，包含健康 Instance 需要多个远程采样子任务的场景；Location 检查耗尽 deadline 后，下一轮未检查项优先且不能被更快的采样项超越；优先项自身采样失败或超时后让出顺序，删除等待项和线程池饱和不破坏 Instance 轮转；Local 每轮重新选择冷分片，重复纯采样不会自行推进，不能回收的旧前缀经显式 touch 后后续冷 key 获得采样机会；多轮 deadline 截断时未开始项优先获得下一轮机会，incomplete 计数和成功覆盖对应的 batch 收缩准确，暂停 / Stop 后不发起新删除。不再验收跨调用 shard 轮转或全分片覆盖保证。
+12. **覆盖退化**验证慢采样不阻塞健康分片派发，到期后不再初筛。验证初筛超时后让出一轮、局部失败收缩预算、移除等待项、线程池饱和和正常免读的轮转顺序。保留 Local 冷分片采样、不可删前缀显式 touch、暂停和停止回归。
 13. **配置兼容**：新建和旧 Registry 缺字段时默认 Group LRU，显式旧值 0 / 1 保持原模式；覆盖协议字段缺省与显式 0 的区别、旧客户端省略零值、新枚举 round-trip、非法 LFU / TTL 组合、CLI 更新无关字段不丢策略，以及下一轮切换和在途状态不变。
-14. **单 Instance 回归**：合法完整候选下与原 LRU 选择基本一致。新路径过滤前移、确定性 tie-break 和显式 I/O 失败处理造成的差异单独断言，不承诺输出逐项完全相同。
+14. **单 Instance 回归**：合法完整候选下与原 LRU 选择基本一致。按需初筛、按实际唯一采样数计预算、确定性 tie-break 和显式 I/O 失败处理造成的差异单独断言，不承诺输出逐项完全相同。
 15. **迁移回归**：本轮 accepted Location 出现在 Migration pending 排除快照中；仅达到迁移水位时仍能迁移。
-16. **采样比例与持续流量**：默认放大采样且不改变旧策略预算；用 1:1、5:1、10:1 对照旧大 / 新小 Instance 的持续写入，另覆盖冷小 Instance 清空、多 Instance 不同写速和热点读取、突发流量、无压力不清空。去重 / 不可删过滤后的有效候选不足应缩批，最后一个 key 保留进展。规模、持续时间、剩余 key、快照冷热顺序和请求延迟由独立测试输出记录，不把小规模功能测试当作生产吞吐结论。
+16. **采样比例与持续流量**：默认放大采样且不改变旧策略预算；用 1:1、5:1、10:1 对照旧大 / 新小 Instance 的持续写入，另覆盖冷小 Instance 清空、多 Instance 不同写速和热点读取、突发流量、无压力不清空。实际唯一采样不足时缩批，合格率低时不再缩批，最后一个 key 保留进展。规模、持续时间、剩余 key、快照冷热顺序和请求延迟由独立测试输出记录，不把小规模功能测试当作生产吞吐结论。
 17. **旧大 Instance 清空**：旧大 Instance 先占满目标容量，停止访问后注册空的新 Instance 并持续写入；另测新 Instance 已有少量数据的情况。新写入量足以持续触发回收，观察旧大 Instance 从大量 key 经过少量尾部最终清到 0；过程中只读取用量指标，核验旧 key 的查询在关闭压力并等待在途删除完成后进行。
 18. **回收年龄指标**：检查 accepted 请求的 LRU / 创建年龄 min、max、avg；覆盖多 Location、最终准入过滤、请求拒绝、提前恢复水位、无效时间清零和连续请求覆盖最近值，并通过服务指标接口验证可读性。
 
@@ -398,7 +389,7 @@ Group LRU 同时更新已有的 `reclaim_batch_lru_age_{min,max,avg}_us` 和 `re
 ## 11. 已确认取舍与后续优化
 
 1. **V1 采样**：采用基础份额加按 key 数分配额外份额；资源不足时轮转收集部分 Instance，明确标记 partial plan。按冷候选产出自适应补采样留待后续优化。
-2. **局部失败**：以健康且完整收集的候选继续缓解压力，并收缩 Group batch；不把一个 Instance 故障扩散成整个 Group 停止回收。
+2. **局部失败**按剩余健康样本收缩目标。采样耗尽共享时限时，本轮可能没有进展。
 3. **资源保护**：Group 采样总量 65536、单轮请求 128 以及共享 timeout 为初值；后续按实际瓶颈调整，不以扩大采样量替代吞吐验证。
 4. **属性退化**：保留单个 key 缺失 / 非法时间按 0 排序并统计异常；整体读取故障不进入这一退化分支。
 

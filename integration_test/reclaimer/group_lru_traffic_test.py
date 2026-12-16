@@ -189,14 +189,26 @@ class GroupLruTrafficTest(reclaiming_test.ReclaimingTest):
         inversions = sum(bisect.bisect_left(retained_times, timestamp) for timestamp in deleted_times)
         pairs = len(deleted_times) * len(retained_times)
         metrics = {}
-        for field in ("sampled_key_count", "candidate_count", "selected_block_count", "submitted_block_count",
-                      "delete_request_count", "plan_count", "partial_plan_count", "deadline_count"):
+        read_metrics = ("unique_sampled_key_count", "eligibility_read_key_count", "eligibility_read_batch_count")
+        for field in ("sampled_key_count", *read_metrics, "candidate_count", "selected_block_count",
+                      "submitted_block_count", "delete_request_count", "plan_count", "partial_plan_count",
+                      "deadline_count"):
             metrics[field] = self._metric_value("cache_reclaimer.group_lru_" + field)
         age_metrics = {}
         response = self._admin_client.session.get(self._admin_http_url + "/metrics", timeout=15)
         response.raise_for_status()
         prometheus_samples = {line.rsplit(None, 1)[0]: float(line.rsplit(None, 1)[1]) for line in response.text.splitlines()
                               if line and not line.startswith("#")}
+        if metrics["submitted_block_count"]:
+            self.assertGreater(metrics["eligibility_read_batch_count"], 0)
+            self.assertLessEqual(metrics["eligibility_read_batch_count"], metrics["eligibility_read_key_count"])
+            self.assertLessEqual(metrics["eligibility_read_key_count"], 256 * metrics["eligibility_read_batch_count"])
+            self.assertLessEqual(metrics["eligibility_read_key_count"], metrics["unique_sampled_key_count"])
+            self.assertLessEqual(metrics["unique_sampled_key_count"], metrics["sampled_key_count"])
+            for field in read_metrics:
+                exported = f"kvcm_cache_reclaimer_group_lru_{field}"
+                self.assertIn(exported, prometheus_samples)
+                self.assertAlmostEqual(metrics[field], prometheus_samples[exported], delta=max(1, metrics[field] * 5e-6))
         for kind in ("lru", "create"):
             ages = {stat: self._metric_value(f"cache_reclaimer.reclaim_batch_{kind}_age_{stat}_us")
                     for stat in ("min", "max", "avg")}

@@ -438,6 +438,8 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         current_version = group["version"]
         group["version"] += 1
         strategy["trigger_strategy"]["used_percentage"] = 0.71
+        # Change the window on the live Group in the same update that triggers reclaim.
+        strategy["group_lru_location_read_batch_size"] = 1
         self._admin_client.update_instance_group({
             "trace_id": self._trace_id, "instance_group": group, "current_version": current_version,
         })
@@ -448,6 +450,9 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         self.assertEqual(12, self._count_surviving_blocks("new_large", range(12)))
         self.assertEqual(2, self._metric_value("cache_reclaimer.delete_submit_count"))
         self.assertEqual(2, self._metric_value("cache_reclaimer.group_lru_submitted_block_count"))
+        reads = self._metric_value("cache_reclaimer.group_lru_eligibility_read_key_count")
+        self.assertGreaterEqual(reads, 2)
+        self.assertEqual(reads, self._metric_value("cache_reclaimer.group_lru_eligibility_read_batch_count"))
 
     def test_group_lru_default_and_explicit_modes_survive_restart(self):
         """HTTP/Registry preserve explicit zero and apply the new absent-field default."""
@@ -466,6 +471,8 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         for index, mode in enumerate((None, 0, "FIXED_PER_INSTANCE", "GROUP_LRU")):
             group = self._make_dummy_instance_group()
             group["name"] = f"mode_group_{index}"
+            if mode == "GROUP_LRU":
+                group["cache_config"]["reclaim_strategy"]["group_lru_location_read_batch_size"] = 1024
             if mode is not None:
                 group["cache_config"]["reclaim_strategy"]["instance_reclaim_budget_policy"] = mode
             self._admin_client.create_instance_group({"trace_id": self._trace_id, "instance_group": group})
@@ -501,6 +508,8 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         for name, mode in expected.items():
             group = self._admin_client.get_instance_group({"trace_id": self._trace_id, "name": name})["instance_group"]
             self.assertEqual(mode, group["cache_config"]["reclaim_strategy"]["instance_reclaim_budget_policy"])
+            self.assertEqual(1024 if name == "mode_group_3" else 256,
+                             group["cache_config"]["reclaim_strategy"]["group_lru_location_read_batch_size"])
 
     def test_no_progress_uses_polling_backoff(self):
         """Active writers keep a hot water level from spinning the cron."""
