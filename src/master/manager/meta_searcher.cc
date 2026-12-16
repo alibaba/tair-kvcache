@@ -4170,17 +4170,6 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                 }
                 continue;
             }
-            const auto *expected = batch_tasks[key_index][loc_index].expected_rank_tail_parts;
-            if (expected != nullptr &&
-                (locs[loc_index]->status() != CLS_WRITING ||
-                 !std::equal(expected->begin(), expected->end(),
-                             locs[loc_index]->location_specs().begin(), locs[loc_index]->location_specs().end(),
-                             [](const LocationSpec &a, const LocationSpec &b) {
-                                 return a.name() == b.name() && a.uri() == b.uri();
-                             }))) {
-                modifier_ecs[loc_index] = EC_MISMATCH;
-                continue;
-            }
             updated = true;
             // COW: copy the location, modify the copy, replace the pointer
             auto new_loc = std::make_shared<CacheLocation>(*locs[loc_index]);

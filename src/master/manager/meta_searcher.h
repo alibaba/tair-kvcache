@@ -439,8 +439,6 @@ public:
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;
-        // Borrowed from the consumed write session for the duration of this synchronous RMW.
-        const std::vector<LocationSpec> *expected_rank_tail_parts = nullptr;
     };
     ErrorCode BatchUpdateLocationStatus(RequestContext *request_context,
                                         const KeyVector &keys,

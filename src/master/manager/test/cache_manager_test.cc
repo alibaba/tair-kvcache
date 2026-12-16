@@ -14669,32 +14669,56 @@ TEST_F(BatchAllocationTest, FinishPublishesReportedCompletionsWhenStorageIsUnava
     ASSERT_TRUE(searcher);
     const std::string attrs = "?size=64&node_id=1&crc_format=rank_tail_v2&crc_slots=4&crc_id_bytes=64"
                               "&crc_generation=8&crc_incarnation=boot&crc_provider=127.0.0.1:7000";
-    const CacheManager::KeyVector keys{6701, 6702};
-    CacheLocationVector allocated;
-    WriteLocationManager::RankTailParts parts;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        std::vector<LocationSpec> part{{"k", "pace://" + storage_name_ + "/" + std::to_string(keys[i]) + attrs}};
-        parts.emplace(i, part);
-        allocated.push_back(std::make_shared<CacheLocation>(type, 1, part));
+    const CacheManager::KeyVector keys{6701, 6702, 6703};
+    registry_manager_->instance_group_configs_.at("default")->set_storage_candidates({storage_name_});
+    DataStorageCreateResult parts;
+    for (const auto key : keys) {
+        parts.emplace_back(EC_OK, DataStorageUri("pace://" + storage_name_ + "/" + std::to_string(key) + attrs));
     }
-    std::vector<std::string> ids;
-    ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), keys, allocated, ids));
-    const std::string session = "completed-writes";
-    cache_manager_->write_location_manager_->Put(session, instance_id_, CacheManager::KeyVector(keys),
-        std::vector<std::string>(ids), {"k"}, 60, [](auto) {}, std::move(parts));
-
-    // The writer has the final statuses for both keys before storage becomes unreachable.
-    registry_manager_->data_storage_manager_->storage_map_.erase(storage_name_);
-    const BlockMaskVector completed{true, false};
-    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed));
-    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed));
+    EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _)).WillOnce(Return(DataStorageBatchCreateResult{parts}));
+    auto [ec, info] = cache_manager_->StartWriteCache(
+        request_context_.get(), instance_id_, keys, {}, {}, 60, 0, std::nullopt, {},
+        /*refresh_existing_key_meta=*/{}, /*require_rank_tail=*/true);
+    ASSERT_EQ(EC_OK, ec);
+    const auto &session = info.write_session_id();
     CacheLocationMapVector locations;
     ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), keys, BlockMaskOffset{0}, locations));
     ASSERT_EQ(keys.size(), locations.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const auto it = locations[i].find(ids[i]);
-        EXPECT_EQ(completed[i], it != locations[i].end() && it->second->status() == CLS_SERVING);
+    ASSERT_EQ(1u, locations[2].size());
+
+    // A completed location can disappear before FinishWrite. The batch still succeeds without recreating it.
+    std::vector<std::vector<ErrorCode>> deleted;
+    ASSERT_EQ(EC_OK,
+              searcher->BatchDeleteLocations(request_context_.get(),
+                                             {keys[2]},
+                                             {{locations[2].begin()->first}},
+                                             deleted,
+                                             /*expected_location_values=*/{},
+                                             /*adjust_storage_usage=*/false,
+                                             /*adjust_reclaimed_key_count=*/false,
+                                             /*maintenance_no_touch=*/false,
+                                             /*force_delete_on_noent=*/false));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), deleted);
+    registry_manager_->data_storage_manager_->storage_map_.erase(storage_name_);
+    const BlockMaskVector completed{true, false, true};
+    const std::string digest(64, 'a');
+    auto options = CacheManager::FinishWriteCacheOptions::WithChecksumBatches({{"k", {digest, "", ""}}});
+    EXPECT_EQ(
+        EC_OK,
+        cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed, std::move(options)));
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(request_context_.get(), instance_id_, session, completed));
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), keys, BlockMaskOffset{0}, locations));
+    ASSERT_EQ(keys.size(), locations.size());
+    ASSERT_EQ(1u, locations[0].size());
+    const auto &published = *locations[0].begin()->second;
+    EXPECT_EQ(CLS_SERVING, published.status());
+    ASSERT_EQ(1u, published.location_specs().size());
+    EXPECT_EQ(parts[0].second.ToUriString(), published.location_specs()[0].uri());
+    EXPECT_EQ(digest, published.location_specs()[0].checksum());
+    for (const auto &[id, location] : locations[1]) {
+        EXPECT_NE(CLS_SERVING, location->status());
     }
+    EXPECT_TRUE(locations[2].empty());
 }
 
 TEST_F(BatchAllocationTest, CorruptionReportMatchesInstanceFullPartDigestAndCurrentAllocation) {

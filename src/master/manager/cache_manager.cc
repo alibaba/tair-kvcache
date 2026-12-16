@@ -2002,14 +2002,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, PutWriteLocationManager);
     constexpr int64_t kMaxWriteTimeoutSeconds = 1800;
     std::unordered_set<std::string> write_location_spec_names;
-    WriteLocationManager::RankTailParts rank_tail_parts;
-    for (size_t i = 0; i < new_locations.size(); ++i) {
-        const auto &location = new_locations[i];
+    for (const auto &location : new_locations) {
         if (location == nullptr) {
             continue;
-        }
-        if (require_rank_tail) {
-            rank_tail_parts.emplace(i, location->location_specs());
         }
         for (const auto &spec : location->location_specs()) {
             write_location_spec_names.insert(spec.name());
@@ -2033,7 +2028,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 succeed_block,
                 CacheManager::FinishWriteCacheOptions::WithWriteLocationInfo(std::move(write_location_info)));
             static_cast<void>(ec);
-        }, std::move(rank_tail_parts));
+        });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, PutWriteLocationManager);
     auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
     start_write_event->SetEventTriggerTime();
@@ -2253,10 +2248,6 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                 .location_id = location_info.location_ids[block_key_idx],
                 .new_status = CacheLocationStatus::CLS_SERVING,
             };
-            const auto protected_parts = location_info.rank_tail_parts.find(block_key_idx);
-            if (protected_parts != location_info.rank_tail_parts.end()) {
-                task.expected_rank_tail_parts = &protected_parts->second;
-            }
             task.spec_checksums.reserve(options.checksum_batches.size());
             for (auto &batch : options.checksum_batches) {
                 task.spec_checksums.push_back({batch.location_spec_name, std::move(batch.checksums[block_key_idx])});
@@ -2353,9 +2344,6 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     auto finish_write_event = std::make_shared<FinishWriteCacheEvent>(instance_id);
     finish_write_event->SetEventTriggerTime();
     finish_write_event->SetAddtionalArgs(write_session_id, success_block_mask);
-    for (size_t i = 0; ec == EC_OK && !location_info.rank_tail_parts.empty() && i < out_batch_results.size(); ++i) {
-        if (out_batch_results[i].size() != 1 || out_batch_results[i].front() != EC_OK) ec = EC_PARTIAL_OK;
-    }
     if (event_manager_) {
         event_manager_->Publish(finish_write_event);
     }
