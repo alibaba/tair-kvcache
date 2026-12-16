@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -100,6 +101,54 @@ public:
 private:
     std::optional<PrefixLocationScratch> local_;
     PrefixLocationScratch *scratch_ = nullptr;
+    bool uses_thread_local_ = false;
+};
+
+struct EphemeralRmwMetricsScratch {
+    bool in_use = false;
+    std::shared_ptr<MetricsRegistry> registry;
+    std::shared_ptr<ServiceMetricsCollector> collector;
+};
+
+thread_local EphemeralRmwMetricsScratch tls_ephemeral_rmw_metrics_scratch;
+
+// Reuses a per-thread MetricsRegistry + ServiceMetricsCollector for internal
+// RMW backend calls to avoid per-call heap allocations and metric registration.
+// Falls back to a stack-local instance on nested re-entrancy.
+class EphemeralRmwMetricsLease {
+public:
+    EphemeralRmwMetricsLease() {
+        if (!tls_ephemeral_rmw_metrics_scratch.in_use) {
+            if (!tls_ephemeral_rmw_metrics_scratch.collector) {
+                InitScratch(tls_ephemeral_rmw_metrics_scratch);
+            }
+            scratch_ = &tls_ephemeral_rmw_metrics_scratch;
+            scratch_->in_use = true;
+            uses_thread_local_ = true;
+        } else {
+            InitScratch(local_.emplace());
+            scratch_ = &*local_;
+        }
+    }
+
+    ~EphemeralRmwMetricsLease() {
+        if (uses_thread_local_) {
+            scratch_->in_use = false;
+        }
+    }
+
+    const std::shared_ptr<ServiceMetricsCollector> &collector() const noexcept { return scratch_->collector; }
+    ServiceMetricsCollector *service_collector() const noexcept { return scratch_->collector.get(); }
+
+private:
+    static void InitScratch(EphemeralRmwMetricsScratch &scratch) {
+        scratch.registry = std::make_shared<MetricsRegistry>();
+        scratch.collector = std::make_shared<ServiceMetricsCollector>(scratch.registry);
+        scratch.collector->Init();
+    }
+
+    std::optional<EphemeralRmwMetricsScratch> local_;
+    EphemeralRmwMetricsScratch *scratch_ = nullptr;
     bool uses_thread_local_ = false;
 };
 } // namespace
@@ -878,12 +927,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
     const auto &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_key_count, keys.size());
-    std::shared_ptr<MetricsRegistry> ephemeral_metrics_registry = std::make_shared<MetricsRegistry>();
-    std::shared_ptr<MetricsCollector> ephemeral_metrics_collector =
-        std::make_shared<ServiceMetricsCollector>(ephemeral_metrics_registry);
-    ephemeral_metrics_collector->Init();
-    auto ephemeral_request_context =
-        std::make_shared<RequestContext>("read_modify_write_block", ephemeral_metrics_collector);
+    EphemeralRmwMetricsLease ephemeral_metrics_lease;
+    RequestContext ephemeral_request_context("read_modify_write_block", ephemeral_metrics_lease.collector());
 
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
@@ -910,8 +955,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
         CacheLocationMapVector batch_locations;
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
         std::vector<ErrorCode> get_ecs = all_modifier
-            ? backend_manager_->GetLocations(ephemeral_request_context.get(), batch_keys, batch_locations)
-            : backend_manager_->GetLocationIds(ephemeral_request_context.get(), batch_keys, batch_location_ids);
+            ? backend_manager_->GetLocations(&ephemeral_request_context, batch_keys, batch_locations)
+            : backend_manager_->GetLocationIds(&ephemeral_request_context, batch_keys, batch_location_ids);
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
         if (get_ecs.size() != batch_keys.size() ||
             (all_modifier ? batch_locations.size() : batch_location_ids.size()) != batch_keys.size()) {
@@ -986,9 +1031,9 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
 
         // 3. Dispatch upsert and delete sub-batches.
         const std::pair<int32_t, int32_t> upsert_result = ExecuteRmwUpsert(
-            trace_id, ephemeral_request_context.get(), upsert_batch, put_global_indexs, keys, stats, result, false);
+            trace_id, &ephemeral_request_context, upsert_batch, put_global_indexs, keys, stats, result, false);
         const std::pair<int32_t, int32_t> delete_result = ExecuteRmwDelete(
-            trace_id, ephemeral_request_context.get(), delete_batch, keys, stats, result, false, false);
+            trace_id, &ephemeral_request_context, delete_batch, keys, stats, result, false, false);
         error_count += upsert_result.first + delete_result.first;
         AdjustKeyCountMeta(upsert_result.second - delete_result.second);
         if (all_modifier && !upsert_batch.batch_keys.empty() &&
@@ -1079,13 +1124,11 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_key_count, keys.size());
-    std::shared_ptr<MetricsRegistry> ephemeral_metrics_registry = std::make_shared<MetricsRegistry>();
-    std::shared_ptr<MetricsCollector> ephemeral_metrics_collector =
-        std::make_shared<ServiceMetricsCollector>(ephemeral_metrics_registry);
-    ephemeral_metrics_collector->Init();
-    auto ephemeral_request_context = std::make_shared<RequestContext>(
+    EphemeralRmwMetricsLease ephemeral_metrics_lease;
+    ServiceMetricsCollector *ephemeral_service_metrics_collector = ephemeral_metrics_lease.service_collector();
+    RequestContext ephemeral_request_context(
         track_created_key_count ? "read_modify_write_target_locations" : "read_modify_write_location",
-        ephemeral_metrics_collector);
+        ephemeral_metrics_lease.collector());
 
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
@@ -1143,13 +1186,15 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         }
         LocationsPerKey batch_locations_per_key;
         std::vector<ErrorCode> batch_key_get_ecs;
+        KVCM_METRICS_COLLECTOR_SET_METRICS(
+            ephemeral_service_metrics_collector, meta_searcher, index_deserialize_time_us, 0);
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
         std::vector<ErrorCode> fill_results;
         if (fill_cache) {
             // Ordinary GC may fill a missing Recover key under the same
             // shard lock as its CAS. Existing hot keys are never overwritten;
             // Running and tombstoned keys do not fall back to Redis.
-            fill_results = backend_manager_->EnsureCacheForGc(ephemeral_request_context.get(), batch_keys);
+            fill_results = backend_manager_->EnsureCacheForGc(&ephemeral_request_context, batch_keys);
         }
         std::vector<std::vector<ErrorCode>> get_ecs_per_key;
         const bool read_views =
@@ -1160,7 +1205,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             if (read_views) {
                 CompactLocationsPerKey &views = old_views.emplace(true);
                 batch_key_get_ecs = backend_manager_->GetLocationValuesCompact(
-                    ephemeral_request_context.get(), batch_keys.data(), batch_keys.size(), views);
+                    &ephemeral_request_context, batch_keys.data(), batch_keys.size(), views);
                 get_ecs_per_key.resize(batch_keys.size());
                 batch_locations_per_key.resize(batch_keys.size());
                 for (size_t i = 0; i < batch_keys.size(); ++i) {
@@ -1171,7 +1216,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         }
         if (!read_views) {
             if (track_created_key_count) {
-                get_ecs_per_key = backend_manager_->GetLocationsWithKeyStatus(ephemeral_request_context.get(),
+                get_ecs_per_key = backend_manager_->GetLocationsWithKeyStatus(&ephemeral_request_context,
                                                                               batch_keys,
                                                                               batch_location_ids,
                                                                               batch_locations_per_key,
@@ -1180,15 +1225,13 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 get_ecs_per_key =
                     (maintenance_no_touch || (fill_cache && backend_manager_->HasCacheBackend()))
                         ? backend_manager_->GetLocationsForMaintenance(
-                              ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key)
+                              &ephemeral_request_context, batch_keys, batch_location_ids, batch_locations_per_key)
                         : backend_manager_->GetLocations(
-                              ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key);
+                              &ephemeral_request_context, batch_keys, batch_location_ids, batch_locations_per_key);
             }
         }
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
         int64_t v = 0;
-        auto *ephemeral_service_metrics_collector =
-            dynamic_cast<ServiceMetricsCollector *>(ephemeral_request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_GET_METRICS(
             ephemeral_service_metrics_collector, meta_searcher, index_deserialize_time_us, v);
         stats.index_deserialize_time_us += v;
@@ -1548,7 +1591,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
 
         // 3. Dispatch upsert and delete sub-batches.
         const auto [upsert_errs, put_success_count] = ExecuteRmwUpsert(trace_id,
-                                                                       ephemeral_request_context.get(),
+                                                                       &ephemeral_request_context,
                                                                        upsert_batch,
                                                                        put_global_indexs,
                                                                        keys,
@@ -1559,7 +1602,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         propagate_errors(upsert_batch, upsert_positions, rmw_result);
         const bool maintenance_delete = maintenance_no_touch || !converted_deletes.empty();
         const std::pair<int32_t, int32_t> deleted = ExecuteRmwDelete(trace_id,
-                                                                     ephemeral_request_context.get(),
+                                                                     &ephemeral_request_context,
                                                                      delete_batch,
                                                                      keys,
                                                                      stats,
@@ -2977,36 +3020,33 @@ size_t MetaIndexer::GetEffectiveBatchKeySize(bool is_write) const noexcept {
 
 std::vector<MetaIndexer::IndexBatch> MetaIndexer::MakeBatches(const KeyVector &keys) const noexcept {
     std::vector<IndexBatch> result;
-
-    std::map<int32_t, std::vector<int32_t>> shard_map;
-    for (int32_t i = 0; i < static_cast<int32_t>(keys.size()); ++i) {
-        const int32_t shard_idx = GetMutexShardIndex(keys[i]);
-        shard_map[shard_idx].push_back(i);
-    }
-    if (shard_map.empty()) {
+    if (keys.empty()) {
         return result;
     }
 
+    std::vector<std::pair<int32_t, int32_t>> shard_and_index;
+    shard_and_index.reserve(keys.size());
+    for (int32_t i = 0; i < static_cast<int32_t>(keys.size()); ++i) {
+        shard_and_index.emplace_back(GetMutexShardIndex(keys[i]), i);
+    }
+    // Lexicographical sort orders shards ascending (deadlock-free lock order)
+    // and preserves original input index order within each shard.
+    std::sort(shard_and_index.begin(), shard_and_index.end());
+
+    const size_t effective_batch_key_size = std::max<size_t>(1, GetEffectiveBatchKeySize(/*is_write=*/true));
     IndexBatch current;
-    size_t current_batch_size = 0;
-    size_t shards_emitted = 0;
-    const size_t total_shards = shard_map.size();
-    const size_t effective_batch_key_size = GetEffectiveBatchKeySize(/*is_write=*/true);
-
-    for (auto &shard_kv : shard_map) {
-        const int32_t shard_index = shard_kv.first;
-        const auto &index_list = shard_kv.second;
-
+    const size_t n = shard_and_index.size();
+    for (size_t pos = 0; pos < n;) {
+        const int32_t shard_index = shard_and_index[pos].first;
         current.shard_indices.emplace_back(shard_index);
-        current.global_indices.insert(current.global_indices.end(), index_list.begin(), index_list.end());
-        current_batch_size += index_list.size();
-        ++shards_emitted;
-
+        while (pos < n && shard_and_index[pos].first == shard_index) {
+            current.global_indices.emplace_back(shard_and_index[pos].second);
+            ++pos;
+        }
         // Flush on soft-limit, or after the last shard so the tail batch is kept.
-        if (current_batch_size >= effective_batch_key_size || shards_emitted == total_shards) {
+        if (current.global_indices.size() >= effective_batch_key_size || pos == n) {
             result.emplace_back(std::move(current));
             current = IndexBatch{};
-            current_batch_size = 0;
         }
     }
     return result;
