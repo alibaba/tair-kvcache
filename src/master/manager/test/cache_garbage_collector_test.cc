@@ -476,6 +476,12 @@ public:
     }
 
     std::unique_ptr<CacheGarbageCollector> MakeGc(const CacheGarbageCollector::Config &config) {
+        if (executor_->Deletes().limits.sources[1].requests != config.max_inflight_delete_requests) {
+            DeleteLimits limits;
+            limits.sources[1].requests = config.max_inflight_delete_requests;
+            executor_ = std::make_shared<SchedulePlanExecutor>(
+                1, meta_indexer_manager_, data_storage_manager_, metrics_registry_, 1, limits);
+        }
         return std::make_unique<CacheGarbageCollector>(config,
                                                        registry_manager_,
                                                        meta_indexer_manager_,
@@ -1779,6 +1785,42 @@ TEST_F(CacheGarbageCollectorTest, TickScansOneBatchAndSubmitsConditionalAsyncDel
     EXPECT_EQ(1, gc->pending_locations_.size());
 }
 
+TEST_F(CacheGarbageCollectorTest, TickPicksUpGroupSwitchWhileEarlierDeleteIsInflight) {
+    auto config = DefaultConfig();
+    auto group = std::const_pointer_cast<InstanceGroup>(group_configs.at("group_a"));
+    group->set_adaptive_reclaim_enabled(true);
+    group->set_adaptive_reclaim_locations_per_provider(1);
+    const auto make_batch = [&](int64_t key, const std::string &cursor) {
+        auto loc = MakeStoredLocation("loc",
+                                      CLS_WRITING,
+                                      DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                      {"pace://pool/" + std::to_string(key) + "?size=1"});
+        loc->set_create_time(OldCreateTimeUs(config, 1));
+        return MakeBatch(cursor, {key}, {{{"loc", loc}}});
+    };
+    scan_responses["instance_a"] = {
+        {EC_OK, make_batch(1, "page2")}, {EC_OK, make_batch(2, "page3")}, {EC_OK, make_batch(3, SCAN_BASE_CURSOR)}};
+    submit_mode = SubmitMode::kPending;
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
+    gc->RunOneTick();
+    ASSERT_EQ(1u, submitted_requests.size());
+    ASSERT_TRUE(submitted_requests[0].reservation);
+    ASSERT_TRUE(submitted_requests[0].reservation->adaptive);
+    gc->RunOneTick();
+    EXPECT_EQ(1u, submitted_requests.size()); // The first request still holds the only Location.
+    group->set_adaptive_reclaim_enabled(false);
+    gc->RunOneTick();
+    ASSERT_EQ(2u, submitted_requests.size());
+    EXPECT_EQ(KeyVector{3}, submitted_requests[1].block_keys);
+    ASSERT_TRUE(submitted_requests[1].reservation);
+    EXPECT_FALSE(submitted_requests[1].reservation->adaptive);
+    EXPECT_TRUE(submitted_requests[0].reservation->Active());
+    for (const auto &pending : pending_delete_promises) {
+        pending->set_value({EC_OK, ""});
+    }
+}
+
 TEST_F(CacheGarbageCollectorTest, TickTracksPerInstanceScanAndSubmittedReasonSummary) {
     auto config = DefaultConfig();
     config.scan_batch_size = 10;
@@ -2193,6 +2235,8 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     stub_.reset(static_cast<SubmitAsyncLocation>(ADDR(SchedulePlanExecutor, SubmitAsync)));
     stub_.set(ADDR(MetaIndexer, GetLocationsFromPrimary), GetLocationsFromPrimaryErrorStub);
 
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
     std::promise<void> blocker_started;
     std::promise<void> release_blocker;
     const auto release_future = release_blocker.get_future().share();
@@ -2202,8 +2246,6 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     }));
     ASSERT_EQ(std::future_status::ready, blocker_started.get_future().wait_for(std::chrono::seconds(1)));
 
-    auto gc = MakeGc(config);
-    PrepareForSingleStep(*gc);
     const auto begin = std::chrono::steady_clock::now();
     gc->RunOneTick();
     const auto submit_cost = std::chrono::steady_clock::now() - begin;
@@ -2212,6 +2254,7 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     ASSERT_EQ(1, scan_calls.size());
 
     gc->RunOneTick();
+    ASSERT_EQ(1, gc->inflight_deletes_.size());
     EXPECT_EQ(1, scan_calls.size());
 
     release_blocker.set_value();

@@ -106,6 +106,20 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
             self._parse(True, "--instance_reclaim_budget_policy", "fixed_per_instance")
             .instance_reclaim_budget_policy)
 
+    def test_adaptive_reclaim_override(self):
+        self.assertIsNone(self._parse(True).adaptive_reclaim_enabled)
+        self.assertFalse(hasattr(self._parse(False), "adaptive_reclaim_enabled"))
+        for value, expected in (("true", True), ("false", False), ("inherit", None)):
+            args = self._parse(False, "--adaptive_reclaim_enabled", value)
+            self.assertIs(expected, args.adaptive_reclaim_enabled)
+
+    def test_provider_window_creation_and_update(self):
+        args = self._parse(True, "--adaptive_reclaim_locations_per_provider", "123",
+                           "--adaptive_reclaim_bytes_per_provider", str(64 << 30))
+        self.assertEqual(123, args.adaptive_reclaim_locations_per_provider)
+        self.assertEqual(64 << 30, args.adaptive_reclaim_bytes_per_provider)
+        self.assertFalse(hasattr(self._parse(False), "adaptive_reclaim_bytes_per_provider"))
+
     def test_update_omitted_keeps_no_attribute(self):
         self.assertFalse(hasattr(self._parse(False), "instance_reclaim_budget_policy"))
 
@@ -129,6 +143,40 @@ class UpdateInstanceGroupTest(unittest.TestCase):
             request = mock_http_post.call_args_list[1].args[2]
             return request["instance_group"]["cache_config"]["reclaim_strategy"][
                 "instance_reclaim_budget_policy"]
+
+    def test_provider_window_can_be_updated_and_reset_independently(self):
+        group = _make_instance_group().to_json_data()
+        group["adaptive_reclaim_locations_per_provider"] = "800"
+        group["adaptive_reclaim_bytes_per_provider"] = str(64 << 30)
+        with patch("sys.argv", ["prog", "--name", "g1", "--adaptive_reclaim_locations_per_provider", "0"]), \
+             patch.object(update_instance_group, "http_post") as post:
+            post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
+                                {"header": {"status": {"code": "OK"}}}]
+            update_instance_group.main()
+            updated = post.call_args_list[1].args[2]["instance_group"]
+            self.assertNotIn("adaptive_reclaim_locations_per_provider", updated)
+            self.assertEqual(64 << 30, updated["adaptive_reclaim_bytes_per_provider"])
+
+    def test_invalid_provider_window_is_not_submitted(self):
+        for value in (-1, 1 << 64):
+            with self.assertRaises(RuntimeError):
+                self._run_update("GROUP_LRU", "--adaptive_reclaim_bytes_per_provider", str(value))
+
+    def test_adaptive_reclaim_off_survives_unrelated_updates(self):
+        group = _make_instance_group().to_json_data()
+        group["adaptive_reclaim_enabled"] = False
+        for args, expected in ((["--user_data", "update"], False), (["--adaptive_reclaim_enabled", "true"], True),
+                               (["--adaptive_reclaim_enabled", "inherit"], None)):
+            with patch("sys.argv", ["prog", "--name", "g1", *args]), \
+                 patch.object(update_instance_group, "http_post") as post:
+                post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
+                                    {"header": {"status": {"code": "OK"}}}]
+                update_instance_group.main()
+                updated = post.call_args_list[1].args[2]["instance_group"]
+                if expected is None:
+                    self.assertNotIn("adaptive_reclaim_enabled", updated)
+                else:
+                    self.assertIs(expected, updated["adaptive_reclaim_enabled"])
 
     def test_omitted_preserves_fixed_per_instance_from_server(self):
         self.assertEqual(

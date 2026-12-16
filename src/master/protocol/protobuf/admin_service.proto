@@ -380,6 +380,13 @@ message InstanceGroup {
     repeated string event_report_storage_candidates = 10; // backends that handle ReportEvent
     string revisit_interval_buckets = 11; // comma-separated bucket boundaries in seconds (e.g. "1,5,30,60")
     GroupQuotaStatus runtime_quota = 12; // read-only observations; never persisted or used as configuration
+    // Absent inherits the server default. Explicit false restores per-source deletion limits.
+    oneof adaptive_reclaim_enabled_presence {
+        bool adaptive_reclaim_enabled = 13;
+    }
+    // In-flight work per healthy provider. Zero selects the default for that dimension.
+    uint64 adaptive_reclaim_locations_per_provider = 14;
+    uint64 adaptive_reclaim_bytes_per_provider = 15;
 }
 
 message CreateInstanceGroupRequest {
