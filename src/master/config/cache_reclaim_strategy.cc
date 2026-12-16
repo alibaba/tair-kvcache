@@ -16,6 +16,12 @@ bool CacheReclaimStrategy::FromRapidValue(const rapidjson::Value &rapid_value) {
                                 "instance_reclaim_budget_policy",
                                 instance_reclaim_budget_policy_,
                                 InstanceReclaimBudgetPolicy::GROUP_LRU);
+    uint64_t batch_size = 0;
+    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "group_lru_location_read_batch_size", batch_size, uint64_t{0});
+    if (batch_size > kMaxGroupLruLocationReadBatchSize) {
+        return false;
+    }
+    set_group_lru_location_read_batch_size(static_cast<uint32_t>(batch_size));
     return true;
 }
 
@@ -28,6 +34,7 @@ void CacheReclaimStrategy::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuff
     Put(writer, "reclaim_step_percentage", reclaim_step_percentage_);
     Put(writer, "delay_before_delete_ms", delay_before_delete_ms_);
     Put(writer, "instance_reclaim_budget_policy", instance_reclaim_budget_policy_);
+    Put(writer, "group_lru_location_read_batch_size", group_lru_location_read_batch_size_);
 }
 
 bool CacheReclaimStrategy::ValidateRequiredFields(std::string &invalid_fields) const {
@@ -47,6 +54,10 @@ bool CacheReclaimStrategy::ValidateRequiredFields(std::string &invalid_fields) c
         reclaim_policy_ != ReclaimPolicy::POLICY_LRU && reclaim_policy_ != ReclaimPolicy::POLICY_UNSPECIFIED) {
         valid = false;
         local_invalid_fields += "{GROUP_LRU requires POLICY_LRU or POLICY_UNSPECIFIED}";
+    }
+    if (group_lru_location_read_batch_size_ > kMaxGroupLruLocationReadBatchSize) {
+        valid = false;
+        local_invalid_fields += "{group_lru_location_read_batch_size}";
     }
     if (!valid) {
         invalid_fields += "{CacheReclaimStrategy: " + local_invalid_fields + "}";

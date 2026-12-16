@@ -12,13 +12,13 @@
 | 初筛超时 | 下轮优先检查等待项 | 保留轮转，若有其他完整非空样本，下轮跳过超时 Instance 一次 |
 | 提交 | 按顺序拆批，重读 Location，复核状态和额度 | 不变 |
 
-单 Instance 实际采到 4,000 个不同 key，目标 1,000 个且全部合格时，初筛从 **16 批、4,000 个 key 降至 4 批、1,024 个 key**。提交前仍重读选中的 1,000 个 key。这里的批次指 Reclaimer 调用维护读取接口的次数。
+默认窗口下，单 Instance 实际采到 4,000 个不同 key，目标 1,000 个且全部合格时，初筛从 **16 批、4,000 个 key 降至 4 批、1,024 个 key**。提交前仍重读选中的 1,000 个 key。这里的批次指 Reclaimer 调用维护读取接口的次数。
 
 ## 2. PR 边界
 
-- 生产逻辑集中在 [cache_reclaimer_group_lru.cc](../../src/master/manager/cache_reclaimer_group_lru.cc) 的候选收集、排序和初筛。[cache_reclaimer.h](../../src/master/manager/cache_reclaimer.h) 定义相关私有状态和指标，每个 Group 的轮转状态增加一个可选的 Instance ID。提交循环保持原样。
+- 生产逻辑集中在 [cache_reclaimer_group_lru.cc](../../src/master/manager/cache_reclaimer_group_lru.cc) 的候选收集、排序和初筛。[cache_reclaimer.h](../../src/master/manager/cache_reclaimer.h) 定义相关私有状态和指标，每个 Group 的轮转状态增加一个可选的 Instance ID。提交阶段沿用 Tair Mempool 的整 key 补位规则。
 - 直接复用 [FilterLocIDImpl](../../src/master/manager/cache_reclaimer.cc)、采样 worker、轮转队列和现有指标。不修改公共过滤函数、MetaIndexer、存储后端、异步删除执行器或其他逐出策略。
-- 增加三个进程级计数器，扩充现有 DEBUG 汇总，初筛读取超时按时间限频告警。不新增配置、服务接口或性能探针。现有采样与批量参数见[配置说明](../configuration.md)。
+- 增加三个进程级计数器，扩充现有 DEBUG 汇总，初筛读取超时按时间限频告警。通过已有的 InstanceGroup 管理接口和 `kvcm_ops` 设置[初筛窗口](../configuration.md)。
 
 ## 3. 删除目标
 
@@ -63,15 +63,17 @@ T        = GroupLruBatchSize(plan, U)
 - 单个 key 的访问时间缺失、非法或非正时按 0 处理。整个分片读取失败时丢弃该 Instance 的部分结果。
 - 沿用 `(lru_time_us, instance_id, block_key)` 升序比较器。把这次排序移到初筛前，初筛后无需再排。
 
-### 4.2 每次处理最多 256 个全局位置
+### 4.2 按全局冷序分段读取
 
-1. 从有序候选中取接下来最多 256 个位置。只为这一段按 Instance 归组，记录每个 key 的原位置。
+每轮使用当前 InstanceGroup 的 `cache_config.reclaim_strategy.group_lru_location_read_batch_size` 作为窗口大小。默认 256 个 key，设为 `0` 恢复默认。调整后从下一轮生效，采样和提交复核的批量不变。
+
+1. 从有序候选中取接下来一个窗口的位置。只为这一段按 Instance 归组，记录每个 key 的原位置。
 2. 遇到待判定的位置时，读取该 Instance 在本段内的 key。复用 `FilterLocIDImpl(eligibility_only=true, maintenance_read=true)`，按原位置记录是否合格，释放本批 Location。
 3. 按全局顺序选取合格 key。达到目标立即停止，包括当前段内尚未发起的其他 Instance 读取。仍有缺口才处理下一段。
 
 例如冷序为 `A/1 → B/1 → A/2 → C/1`，目标为 2。即使第一次读 A 得知两个 key 都合格，也要先判断 B/1。若 B/1 合格，最终选中 A/1、B/1，C 无需读取。
 
-**已知取舍**　多 Instance 高度交错时，小批次可能增多。例如 8 个 Instance 各提供 4,000 个 key，严格交替且全部合格，目标 8,000 个。按上述规则推算，初筛读 8,192 个 key，调用 `32 × 8 = 256` 次。原路径读 32,000 个 key，调用 `8 × 16 = 128` 次。跨段合并留待单独评估。
+**已知取舍**　多 Instance 高度交错时，小批次可能增多。例如 8 个 Instance 各提供 4,000 个 key，严格交替且全部合格，目标 8,000 个。原路径读 32,000 个 key，调用 `8 × 16 = 128` 次。默认窗口为 256 时，初筛读 8,192 个 key，调用 `32 × 8 = 256` 次。窗口调到 1,024 后，同样读 8,192 个 key，调用 `8 × 8 = 64` 次。窗口越大，单批 Location 占用的内存和末批额外读取量也可能越大。
 
 ## 5. 超时、轮转与初筛失败
 
@@ -126,11 +128,13 @@ T        = GroupLruBatchSize(plan, U)
 
 选中列表交给原有[异步删除路径](cache_reclaimer_async_delete.md)。连续同 Instance 拆批、提交前重读、去重、水位检查、Location 数、字节数、handler 限制和 credit 记账均不变。
 
-**初筛与复核的边界**　初筛决定谁能入选。提交复核只处理已选列表。按现有行为，某段复核读取失败会跳过该段，可能继续处理列表内较热的后续段，不从列表外补位。本次不改变该异常分支。
+**补位条件**　只有 [Tair Mempool 临时反压](cache_reclaimer_group_lru.md#72-执行和停止) 导致整个 key 被推迟时，才从同一份有序样本补位。处理完当前选中列表后，从初筛暂停处继续，复用本段已读结果，必要时在原截止时间内补读。补位项仍需提交复核。副本状态变化、复核读取失败和请求被拒绝均不触发补位。
+
+补读失败时仍按剩余样本重算目标，再扣除已占用的名额。例如初始目标为 4，已提交 1 个、其余 3 个被推迟。若补读时排除失败的 Instance 后目标降为 2，则最多再补 1 个。已接受的请求继续执行。
 
 ## 7. 指标和日志
 
-以下三个 `cache_reclaimer` 计数器按轮累加，不带 Group 或 Instance 标签。初筛只统计 Reclaimer 发起的读取，提交前复核和后端内部拆分的请求均不计入。
+以下三个 `cache_reclaimer` 计数器按轮累加，不带 Group 或 Instance 标签。初筛统计 Reclaimer 发起的读取，含补位时新增的初筛读取。提交前复核和后端内部拆分的请求均不计入。
 
 | 指标 | 统计口径 |
 |---|---|
@@ -140,11 +144,11 @@ T        = GroupLruBatchSize(plan, U)
 
 在同一时间窗口内，用计数器增量计算初筛免读比例 `1 − 读取 key 数 / 唯一 key 数` 和平均批量 `读取 key 数 / 读取批次`，分母为零时不计算。例如全合格时，4,000 个样本读 4 批共 1,024 个 key，免读 74.4%，平均每批 256 个。失败或超时也会减少后续读取，需同时关注失败和超时计数。
 
-轮末 DEBUG 汇总记录初始唯一 key 数、重算后的最终目标、初筛读取 key 数和批次数。若某次初筛读取返回时已过收集截止时间，且未暂停或停止，WARN 记录 trace ID、Group、Instance 和本批 key 数。同一个 Reclaimer 下所有 Group 共用 30 秒告警间隔，限频不影响计数。
+轮末 DEBUG 汇总记录本轮窗口大小、初始唯一 key 数、重算后的最终目标、初筛读取 key 数和批次数。若某次初筛读取返回时已过收集截止时间，且未暂停或停止，WARN 记录 trace ID、Group、Instance 和本批 key 数。同一个 Reclaimer 下所有 Group 共用 30 秒告警间隔，限频不影响计数。
 
-其他指标沿用以下口径。
+候选数、Instance 收集成败和收集超时在首次交付时统计。提交阶段的补位不追溯修改这些计数。
 
-- `group_lru_candidate_count` 从全池合格数变为已检查的合格数，含末批未选中的合格 key。按 Instance 暂存，交付时只汇总保留的 Instance。整轮失败、暂停或停止时不累加。最终选中数仍由 `group_lru_selected_block_count` 记录。
+- `group_lru_candidate_count` 从全池合格数变为已检查的合格数，含末批未选中的合格 key。按 Instance 暂存，交付时只汇总保留的 Instance。整轮失败、暂停或停止时不累加。`group_lru_selected_block_count` 记录初始选中数，补位耗时计入提交阶段。
 - `group_lru_sampled_key_count` 仍按分片累计，含重复项和采样后临时跳过的样本。它不能直接用作 `U` 或已检查候选合格率的分母。
 - 因选满而免读的 Instance 计入收集成功。按第 5.4 节临时排除的项不计入收集成功，本轮记 `partial`，不重复记失败或超时。`group_lru_skipped_instance_count` 仍只统计未开始采样的项。
 - `group_lru_failed_instance_count` 沿用原口径。采样报错或已发起的初筛读取失败时，该 Instance 计一次失败。初筛返回时已超时、暂停或停止，即使 I/O 成功也计一次失败。仅因到期未收齐采样结果或未获初筛机会的项不计失败。

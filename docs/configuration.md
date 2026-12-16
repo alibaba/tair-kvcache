@@ -473,6 +473,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
                     "used_percentage": 0.8 # 控制数据用量水位，当用量达到或超过quota * percentage时将触发回收（逐出）
                 },
                 "delay_before_delete_ms": 1000, # 控制从提交删除请求到实际执行删除动作的间隔，类似于租约概念
+                "group_lru_location_read_batch_size": 256, # Group LRU 初筛窗口的 key 数
                 "instance_reclaim_budget_policy": 2 # 2=GROUP_LRU（默认，跨 Instance 按访问时间逐出）；0=USAGE_PROPORTIONAL；1=FIXED_PER_INSTANCE
             },
             # cache_prefer_strategy与storage candidates一起控制storage backend选择策略，可选值如下：
@@ -547,6 +548,16 @@ kvcm_ops 的 CLI 参数为 `--meta_storage_backend_config 'cached,redis://redis-
 三种模式都在 Group/Type credit 已使水位恢复后停止，不以清空无流量 Instance 为目标。配置缺字段时进入 `GROUP_LRU`；已有显式 `0`、`1` 不会被默认值覆盖。GET→修改无关字段→UPDATE 应保留返回的模式。`GROUP_LRU` 仅允许 `reclaim_policy=POLICY_LRU` 或 `POLICY_UNSPECIFIED`，不支持与 LFU / TTL 组合。
 
 容量比例模式中，服务级 `key_sampling_size_total` 和 `del_batch_size` 仍限制每个 Instance 的单次采样 / 删除预算，倾斜产生的超额份额留给后续轮次。Group LRU 则将两者作为单 Instance 基准，按有效 Instance 数 `N` 计算理论总量 `S*N`、`B*N`，在 Group 内统一选择 victim；一次请求仍不超过 `B`，同一 Instance 一轮可以收到多次请求。它不承诺每轮必须删满理论预算。
+
+`cache_config.reclaim_strategy.group_lru_location_read_batch_size` 按 InstanceGroup 设置 Group LRU 的 Location 初筛窗口。取值为 `1` 到 `65536`，缺省或 `0` 使用 `256`。每轮回收开始时读取一次，更新从该组下一轮生效。采样分片、删除目标和提交复核批量保持不变。
+
+例如将 `test_group` 的窗口调到 1024 个 key，其他组保持原值。
+
+```bash
+python3 -m kvcm_ops update_instance_group -n test_group --group_lru_location_read_batch_size 1024
+```
+
+CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失此字段会恢复默认值。多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
 
 Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式：
 

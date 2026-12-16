@@ -4925,6 +4925,8 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
 
 TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCoolingDown) {
     const auto group = SetUpGroupLruScenario({"a"});
+    // Reuse key 3 from the first window, then read the next window once for keys 4 and 5.
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(3);
     auto *local = UseRealLocalReclaimBackend("a", 0, false, [](KeyType key) {
         const std::string storage = key <= 3 ? "cooling" : "ready";
         return MakeCacheLocation("loc",
@@ -4942,6 +4944,7 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCo
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 4}, {"a", 5}}), GroupLruSubmittedBlocks());
     EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_selected_block_count_metrics());
+    ExpectGroupLruReadMetrics(10, 6, 2);
     KeyVector order;
     ASSERT_EQ(EC_OK, local->SampleReclaimKeys(nullptr, 3, order));
     EXPECT_EQ((KeyVector{1, 2, 3}), order);
@@ -4968,6 +4971,36 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory
     const auto requests = SubmittedDelRequestsSnapshot();
     ASSERT_EQ(2u, requests.size());
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"loc"}}), requests.front().location_ids);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailure) {
+    const auto group = SetUpGroupLruScenario();
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(4);
+    auto &a = group_lru_test_backends.at("a");
+    for (int key = 1; key <= 10; ++key) {
+        a.times[key] = std::to_string(10 * key);
+        if (key >= 2 && key <= 4) {
+            a.locations[key] = {{"pace",
+                                 MakeCacheLocation("pace",
+                                                   CLS_SERVING,
+                                                   DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                   "pace://store/" + std::to_string(key) + "?size=1")}};
+        }
+    }
+    auto &b = group_lru_test_backends.at("b");
+    b.times[1] = "45";
+    b.location_error = EC_ERROR;
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    // A1 was accepted, A2..4 deferred. Losing B during refill reduces the total
+    // budget from four to two, so only A5 can still be submitted.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 5}}), GroupLruSubmittedBlocks());
+    ExpectGroupLruReadMetrics(20, 8, 3);
 }
 
 TEST_F(CacheReclaimerTest, TestMaintenanceTouchCounterCountsOnlyExistingRejectedKeys) {
@@ -5141,11 +5174,14 @@ TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
     CacheReclaimer::GroupLruPlan plan;
     ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
         request_context_.get(), group->name(), scope, instance_infos, 400, 200, plan));
-    CacheReclaimer::GroupLruCandidatePool pool;
+    const auto &strategy = group->cache_config()->reclaim_strategy();
+    CacheReclaimer::GroupLruCandidatePool pool(strategy->group_lru_location_read_batch_size());
     const auto &selected = pool.selected;
     ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, pool));
     EXPECT_EQ(400, pool.stats.target);
-    ExpectGroupLruReadMetrics(800, 512, 4);
+    EXPECT_EQ(800, pool.stats.unique_sampled_keys);
+    EXPECT_EQ(512, pool.stats.eligibility_read_keys);
+    EXPECT_EQ(4, pool.stats.eligibility_read_batches);
     EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b"}), group_lru_location_reads);
     ASSERT_EQ(400, selected.size());
     // Timestamp equals key. Resolve ties by Instance, then skip the protected prefixes.
@@ -5160,6 +5196,20 @@ TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
         }
     }
     EXPECT_EQ(selected.size(), pos);
+
+    // A larger window coalesces interleaved reads without changing the cold prefix.
+    strategy->set_group_lru_location_read_batch_size(512);
+    group_lru_location_reads.clear();
+    CacheReclaimer::GroupLruCandidatePool larger(strategy->group_lru_location_read_batch_size());
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, larger));
+    EXPECT_EQ((std::vector<std::string>{"a", "b"}), group_lru_location_reads);
+    EXPECT_EQ(512, larger.stats.eligibility_read_keys);
+    EXPECT_EQ(2, larger.stats.eligibility_read_batches);
+    ASSERT_EQ(selected.size(), larger.selected.size());
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        EXPECT_EQ(selected[i].instance_index, larger.selected[i].instance_index);
+        EXPECT_EQ(selected[i].block_key, larger.selected[i].block_key);
+    }
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruLateReadFailureDropsOnlyFailedInstance) {

@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 |---|---|
 | 状态 | 已实现，按需资格检查已完成单测、持续流量回归与隔离环境 A/B 验证 |
-| 更新时间 | 2026-12-15 |
-| 代码基线 | 初版 `0d242f74`，按需资格检查 `67595f2b` |
+| 更新时间 | 2026-12-16 |
+| 代码基线 | 初版 `0d242f74`，按需资格检查 `67595f2b`，可配置窗口 `b5064534` |
 | 涉及模块 | `manager`、`meta`、`common`、`config`、`metrics`、`service`、`protocol`、`kvcm_ops` |
 | 关联能力 | Instance Group 水位回收、LRU、异步删除、分层存储迁移 |
 
@@ -251,7 +251,7 @@ Group LRU 的候选资格检查和最终准入另通过 `GetLocationMapsForMaint
 
 通过公共 `FilterLocIDImpl` 复用资格判断，分为两步：
 
-1. **候选阶段**从全局有序数组中每次取最多 256 个位置，按 Instance 归组。遇到尚未判定的位置时，读取该 Instance 在本段内的 Location，记下各原位置是否至少有一个可删副本，随后释放本批 Location。按原顺序选取，选满即停。沿用 pending、EventReport、活跃 WRITING、迁移目标等保护规则，初筛不占额度、不建立 credit。
+1. **候选阶段**按窗口分段，再按 Instance 归组。窗口由该组的 `cache_config.reclaim_strategy.group_lru_location_read_batch_size` 指定，默认 256 个全局位置，可通过 `UpdateInstanceGroup` 调整，从下一轮生效。遇到尚未判定的位置时，读取该 Instance 在本段内的 Location，记下各原位置是否至少有一个可删副本，随后释放本批 Location。按原顺序选取，选满即停。沿用 pending、EventReport、活跃 WRITING、迁移目标等保护规则，初筛不占额度、不建立 credit。
 2. **提交阶段**：对已经选中的 block，按当前 Location 状态重新执行完整过滤、反压裁剪和计数。只把最终请求的 Location、bytes、Type count 和预计完全删除的 key 数交给 `SubmitDelReq`。
 
 两阶段均有意启用 `maintenance_read`，并遵循第 5.5 节的显式维护 touch 例外：过滤成功后，没有任何待删 Location 的 key 可在完整 Local 回收源上被 touch。`eligibility_only=true` 只表示不做删除准入和 pending 配额裁剪，不表示整个候选阶段完全无副作用；普通容量策略、固定策略和 Group LRU 共用此行为。真实 Local 后端测试覆盖 EventReport 和普通不可回收前缀跨轮让出位置，以及实际 touch 计数。
@@ -328,8 +328,8 @@ B_request = min(B_cfg, kSizeLimit - 1)
 
 - 全局排序耗时为 `O(U log U)`。合格率低时可能仍要检查全池，排序量也可能高于先过滤的做法。
 - 紧凑候选只保存 Instance 索引、key、时间。65536 个候选按典型 24～32 字节结构估算约 1.5～2 MiB，最终以实现的 `sizeof` 为准；该估算不含属性 map、临时 Location、Instance 字符串和未结束采样任务的内存。
-- Location 读取按小批次处理，不能持有 `S_effective` 份完整 Location map；Group 采样总量上限也不能替代 metadata 返回大小及 in-flight worker 的既有资源约束。
-- 初筛每个 key 最多检查一次。单 Instance 采样 4,000 个、全部合格、目标 1,000 个时，仅初筛 4 批共 1,024 个 key。多个 Instance 高度交错时，读取的 key 减少，调用次数可能增加。Tair Mempool 临时反压导致整 key 延后时，从原有序样本接着初筛并复核补位项。
+- 初筛仅持有当前窗口中一个 Instance 的一批 Location。调大窗口可能增加单批内存占用，实际读取量受该 Instance 的样本量限制。
+- 初筛每个 key 最多检查一次。默认窗口下，单 Instance 采样 4,000 个、全部合格、目标 1,000 个时，仅初筛 4 批共 1,024 个 key。多个 Instance 高度交错时，读取的 key 减少，调用次数可能增加。Tair Mempool 临时反压导致整 key 延后时，从原有序样本接着初筛并复核补位项。
 - 基础采样加按 key 数分配会改变各 Instance 的 metadata 访问分布；在不完整计划、超大 Group 或很低的采样放大倍数下，LRU 精度会下降。
 
 ### 9.2 可观测性
@@ -341,15 +341,15 @@ B_request = min(B_cfg, kSizeLimit - 1)
 | `group_lru_plan_count` / `group_lru_partial_plan_count` | 成功计划与因局部失败、deadline 等造成的不完整计划 |
 | 有效、已开始采样、收集成功的 Instance 累计数 | 选满后免读仍计成功，临时跳过记 partial，不重复记失败 |
 | 采样 key、可删除候选、选中 victim、accepted block 累计数 | `group_lru_sampled_key_count` 含重复项。`group_lru_candidate_count` 仅统计保留的 Instance 中已检查合格的 key，含末批未入选项，不能用两者相除估算全池合格率 |
-| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含失败和超时，不含提交复核 |
+| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含补位、失败和超时，不含提交复核 |
 | 采样失败 / LRU 属性缺失或非法计数 | 识别近似排序质量退化；批量 I/O 失败不能伪装成属性缺失 |
 | 提前停止原因计数 | 区分水位恢复、范围变化、request 上限、deadline 和全局反压 |
-| 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和按需初筛。中间的全局排序仅计入排序耗时 |
+| 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和首次选取。全局排序单独计时，补位耗时计入准入阶段 |
 | `maintenance_touch_key_count` | 跨策略累计实际完成的维护 touch 次数，观察被过滤候选让出位置的频率 |
 
 `cache_reclaimer.maintenance_touch_key_count` 是不带 Instance 标签的进程级 counter，直接累加 `TouchKeysForMaintenance` 返回的实际 touch 数，不把名单中的缺失 key 或不支持该操作的后端算作成功。同一 key 多次成功 touch 会重复计数；它不是去重 key 数、删除量或业务命中数。
 
-复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、去重样本数、最终目标、初筛读取 key 数和批次、选中数及请求尝试数。初筛读取跨过截止时间时，同一个 Reclaimer 每 30 秒最多输出一条 WARN。单请求沿用现有提交日志。具体口径见[按需资格检查](cache_reclaimer_group_lru_lazy_eligibility.md#7-指标和日志)。
+复用现有删除 bytes、Location、Future、credit 和反压指标。Group LRU 的 DEBUG 汇总包含 Group、有效与预算覆盖的 Instance 数、是否 partial、计划与成功收集的采样预算、去重样本数、最终目标、初筛窗口、读取 key 数和批次、选中数及请求尝试数。初筛读取跨过截止时间时，同一个 Reclaimer 每 30 秒最多输出一条 WARN。单请求沿用现有提交日志。具体口径见[按需资格检查](cache_reclaimer_group_lru_lazy_eligibility.md#7-指标和日志)。
 
 Group LRU 同时更新已有的 `reclaim_batch_lru_age_{min,max,avg}_us` 和 `reclaim_batch_create_age_{min,max,avg}_us`。这六个 gauge 表示最近一个 accepted 删除请求的年龄：LRU 年龄按最终仍有待删 Location 的 block 统计，创建年龄按最终待删 Location 统计，不把整个候选池或被反压过滤的项算进去。复用已读取的时间和 Location 统计，不增加 I/O。无效或缺失时间不参与年龄统计；该请求没有有效时间时对应三项置 0。本轮没有 accepted 请求时保留最近一批的值，异步删除是否实际成功仍需结合完成 / 失败指标判断。原容量策略和固定策略的上报时机不变。
 

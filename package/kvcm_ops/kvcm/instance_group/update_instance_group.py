@@ -40,6 +40,9 @@ def main():
     if hasattr(args, "instance_reclaim_budget_policy"):
         current._cache_config._reclaim_strategy._instance_reclaim_budget_policy = \
             args.instance_reclaim_budget_policy
+    if hasattr(args, "group_lru_location_read_batch_size"):
+        current._cache_config._reclaim_strategy._group_lru_location_read_batch_size = \
+            args.group_lru_location_read_batch_size
     if hasattr(args, "data_storage_strategy"):
         current._cache_config._data_storage_strategy = args.data_storage_strategy
     if hasattr(args, "max_key_count"):
