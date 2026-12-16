@@ -1,6 +1,7 @@
 #include "kv_cache_manager/client/src/kv_meta_transfer_client_impl.h"
 
 #include <limits>
+#include "kv_cache_manager/client/include/transfer_client.h"
 #include <sys/stat.h>
 #include <thread>
 #include <utility>
@@ -23,6 +24,23 @@ bool AddressRangeIsRepresentable(const void *base, std::size_t size) {
 }
 
 } // namespace
+
+ClientErrorCode ValidateKvMetaBuffer(const BlockBuffer &buffer, std::uint64_t size, MemoryType type) {
+    if (buffer.iovs.empty()) {
+        return ER_INVALID_PARAMS;
+    }
+    for (const auto &iov : buffer.iovs) {
+        if (iov.ignore || !iov.base || !iov.size || iov.size > size || iov.type != type ||
+            (type != MemoryType::CPU && type != MemoryType::GPU) || !AddressRangeIsRepresentable(iov.base, iov.size)) {
+            return ER_INVALID_LOCAL_BUFFERS;
+        }
+        size -= iov.size;
+    }
+    return size == 0 ? ER_OK : ER_INVALID_LOCAL_BUFFERS;
+}
+
+KvMetaTransferClientImpl::KvMetaTransferClientImpl(std::shared_ptr<RangeTransfer> worker, std::uint64_t limit)
+    : shared_worker_(std::move(worker)), max_object_bytes_(limit) {}
 
 KvMetaTransferClientImpl::~KvMetaTransferClientImpl() {
     if (!sdk_wrapper_ || !sdk_wrapper_->CompletionUnconfirmed()) {
@@ -103,8 +121,30 @@ ClientErrorCode ValidateKvMetaTransferClientConfig(const std::string &client_con
         return ER_INVALID_PARAMS;
     }
 
+    // Check explicit backends before registration. The parsed SDK map also
+    // contains defaults for backends that this caller did not request.
+    rapidjson::Document doc;
+    doc.Parse(client_config.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        return ER_INVALID_CLIENT_CONFIG;
+    }
+    if (doc.HasMember("sdk_config") && doc["sdk_config"].IsObject() &&
+        doc["sdk_config"].HasMember("sdk_backend_configs")) {
+        const auto &backends = doc["sdk_config"]["sdk_backend_configs"];
+        if (!backends.IsArray()) {
+            return ER_INVALID_CLIENT_CONFIG;
+        }
+        for (const auto &backend : backends.GetArray()) {
+            if (!backend.IsObject() || !backend.HasMember("type") || !backend["type"].IsString()) {
+                return ER_INVALID_CLIENT_CONFIG;
+            }
+            if (!IsTairMempoolStorageType(ToDataStorageType(backend["type"].GetString()))) {
+                return ER_SERVICE_UNSUPPORTED;
+            }
+        }
+    }
     ClientConfig parsed_config;
-    if (!parsed_config.FromJsonString(client_config)) {
+    if (!parsed_config.FromRapidValue(doc)) {
         return ER_INVALID_CLIENT_CONFIG;
     }
     const auto &location_specs = parsed_config.location_spec_infos();
@@ -144,6 +184,15 @@ ClientErrorCode KvMetaTransferClientImpl::Init(const std::string &client_config,
     if (validation_ec != ER_OK) {
         return validation_ec;
     }
+    std::vector<std::shared_ptr<StorageConfig>> stores;
+    if (!Jsonizable::FromJsonString(init_params.storage_configs, stores) || stores.empty()) {
+        return ER_INVALID_STORAGE_CONFIG;
+    }
+    for (const auto &store : stores) {
+        if (!store || !IsTairMempoolStorageType(store->type())) {
+            return ER_SERVICE_UNSUPPORTED;
+        }
+    }
     client_config_ = std::make_unique<ClientConfig>();
     if (!client_config_->FromJsonString(client_config)) {
         client_config_.reset();
@@ -153,8 +202,7 @@ ClientErrorCode KvMetaTransferClientImpl::Init(const std::string &client_config,
     const auto ec = sdk_wrapper_->Init(client_config_,
                                        init_params,
                                        memory_registrations,
-                                       /*wait_for_completion=*/true,
-                                       /*exact_object_sizes=*/true);
+                                       /*wait_for_completion=*/true);
     if (ec != ER_OK) {
         sdk_wrapper_.reset();
         client_config_.reset();
@@ -171,43 +219,54 @@ ClientErrorCode KvMetaTransferClientImpl::LoadObjects(const UriStrVec &uri_str_v
     if (const auto ec = ParseAndValidateObjects(uri_str_vec, value_sizes, object_buffers, locations); ec != ER_OK) {
         return ec;
     }
+    const auto ec = Transfer(TransferDirection::Read, uri_str_vec, locations, object_buffers);
+    // Only validation above can reject an unsupported URI before I/O. A backend
+    // rejection may mask another group's unconfirmed access to the destination.
+    return ec == ER_SERVICE_UNSUPPORTED ? ER_SDKREAD_ERROR : ec;
+}
+
+ClientErrorCode KvMetaTransferClientImpl::Transfer(TransferDirection direction, const UriStrVec &uris,
+                                                    const std::vector<DataStorageUri> &locations,
+                                                    const BlockBuffers &buffers, WriteDrainProbe *late_drain) {
+    const std::vector<uint64_t> offsets(locations.size(), 0);
+    if (shared_worker_) {
+        return shared_worker_->TransferRanges(direction, uris, buffers, offsets, 0, late_drain);
+    }
     if (!sdk_wrapper_ || !sdk_wrapper_->WaitsForCompletion()) {
         return ER_INVALID_SDKWRAPPER_CONFIG;
     }
-    return sdk_wrapper_->Get(locations, object_buffers);
+    return sdk_wrapper_->TransferRanges(direction, locations, buffers, offsets, 0, late_drain);
 }
 
 std::pair<ClientErrorCode, UriStrVec> KvMetaTransferClientImpl::SaveObjects(
     const UriStrVec &uri_str_vec, const std::vector<std::uint64_t> &value_sizes, const BlockBuffers &object_buffers) {
+    WriteDrainProbe unused;
+    return SaveWithDrain(uri_str_vec, value_sizes, object_buffers, unused);
+}
+
+std::pair<ClientErrorCode, UriStrVec> KvMetaTransferClientImpl::SaveWithDrain(
+    const UriStrVec &uri_str_vec, const std::vector<std::uint64_t> &value_sizes,
+    const BlockBuffers &object_buffers, WriteDrainProbe &late_drain) {
+    late_drain = {};
     std::vector<DataStorageUri> locations;
     if (const auto ec = ParseAndValidateObjects(uri_str_vec, value_sizes, object_buffers, locations); ec != ER_OK) {
         return {ec, {}};
     }
-    if (!sdk_wrapper_ || !sdk_wrapper_->WaitsForCompletion()) {
+    if (!shared_worker_ && (!sdk_wrapper_ || !sdk_wrapper_->WaitsForCompletion())) {
         return {ER_INVALID_SDKWRAPPER_CONFIG, {}};
     }
-    auto actual_locations = std::make_shared<std::vector<DataStorageUri>>();
-    const auto ec = sdk_wrapper_->Put(locations, object_buffers, actual_locations);
+    const auto ec = Transfer(TransferDirection::Write, uri_str_vec, locations, object_buffers, &late_drain);
     if (ec != ER_OK) {
         // Reserve these codes for this client's pre-I/O validation above.
         // A backend can report the same code after submitting work; do not
         // let that authorize an object-client abort and address reuse.
-        if (ec == ER_INVALID_PARAMS || ec == ER_INVALID_LOCAL_BUFFERS || ec == ER_INVALID_SDKWRAPPER_CONFIG) {
+        if (ec == ER_INVALID_PARAMS || ec == ER_INVALID_LOCAL_BUFFERS || ec == ER_INVALID_SDKWRAPPER_CONFIG ||
+            ec == ER_SERVICE_UNSUPPORTED) {
             return {ER_SDKWRITE_ERROR, {}};
         }
         return {ec, {}};
     }
-    auto actual_uris = ConstructLocations(*actual_locations);
-    if (actual_uris.size() != uri_str_vec.size()) {
-        return {ER_SDKWRITE_ERROR, {}};
-    }
-    for (std::size_t i = 0; i < uri_str_vec.size(); ++i) {
-        if (uri_str_vec[i] != actual_uris[i]) {
-            KVCM_LOG_WARN("KVMeta SDK rewrote an exact-object allocation URI");
-            return {ER_SDKWRITE_ERROR, {}};
-        }
-    }
-    return {ER_OK, std::move(actual_uris)};
+    return {ER_OK, uri_str_vec};
 }
 
 ClientErrorCode KvMetaTransferClientImpl::ParseAndValidateObjects(const UriStrVec &uri_str_vec,
@@ -230,34 +289,23 @@ ClientErrorCode KvMetaTransferClientImpl::ParseAndValidateObjects(const UriStrVe
             object_buffers[i].iovs.empty()) {
             return ER_INVALID_PARAMS;
         }
+        // A saved position can outlive both its allocation and its provider.
+        // Reject unversioned locations before publishing an unreadable object.
+        std::uint64_t generation = 0;
+        if (location.GetParam("alloc_instance").empty() ||
+            !ParseKvMetaUriNumber(location, "alloc_generation", generation) || !generation) {
+            return ER_SERVICE_UNSUPPORTED;
+        }
         batch_bytes += expected_size;
 
-        std::uint64_t buffer_size = 0;
-        for (const auto &iov : object_buffers[i].iovs) {
-            const auto base = reinterpret_cast<std::uintptr_t>(iov.base);
-            if (iov.ignore || iov.base == nullptr || iov.size == 0 ||
-                (iov.type != MemoryType::CPU && iov.type != MemoryType::GPU) || buffer_size > expected_size ||
-                iov.size > expected_size - buffer_size ||
-                iov.size > std::numeric_limits<std::uintptr_t>::max() - base) {
-                return ER_INVALID_LOCAL_BUFFERS;
-            }
-            buffer_size += iov.size;
-        }
-        if (buffer_size != expected_size) {
-            return ER_INVALID_LOCAL_BUFFERS;
+        const auto ec = ValidateKvMetaBuffer(object_buffers[i], expected_size, object_buffers.front().iovs.front().type);
+        if (ec != ER_OK) {
+            return ec;
         }
     }
     return ER_OK;
 }
 
-UriStrVec KvMetaTransferClientImpl::ConstructLocations(const std::vector<DataStorageUri> &uris) {
-    UriStrVec result;
-    result.reserve(uris.size());
-    for (const auto &uri : uris) {
-        result.push_back(uri.ToUriString());
-    }
-    return result;
-}
 
 std::unique_ptr<KvMetaTransferClient> KvMetaTransferClient::Create(const std::string &client_config,
                                                                    const InitParams &init_params,

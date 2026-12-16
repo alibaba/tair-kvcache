@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,8 @@ std::uint32_t GetKvMetaObjectTransferStateVersion() noexcept;
 // shared library's object-client vtable when address updates are unavailable.
 std::uint32_t GetKvMetaObjectAddressUpdateVersion() noexcept;
 std::uint32_t GetKvMetaObjectMetadataVersion() noexcept;
+
+class RangeTransfer;
 
 class ObjectMeta {
 public:
@@ -85,6 +88,14 @@ public:
     Create(const std::string &trace_id,
            const KvMetaObjectClientConfig &config,
            const SharedMemoryRegistration &shared_memory_registration);
+
+    // A composite client may reuse an existing worker. The resolver checks the
+    // authoritative storage configuration returned by RegisterInstance. Returning
+    // null rejects incompatible storage without opening a second worker.
+    using ResolveTransfer = std::function<std::shared_ptr<RangeTransfer>(const std::string &)>;
+    static std::pair<ClientErrorCode, std::unique_ptr<KvMetaObjectClient>>
+    CreateWithSharedTransfer(const std::string &trace_id, const KvMetaObjectClientConfig &config,
+                             const ResolveTransfer &resolve);
 
     // Committed keys of the same size are treated as cache hits and are not
     // overwritten. An active writer returns ER_SERVICE_WRITE_IN_PROGRESS

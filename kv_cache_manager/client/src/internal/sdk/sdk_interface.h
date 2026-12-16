@@ -73,6 +73,14 @@ protected:
     using GroupMap = std::unordered_map<std::string, BlockGroup>;
     // 按 path 分组，并记录每个元素在原始入参中的下标到 BlockGroup::indices。
     GroupMap SplitByPath(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers);
+
+public:
+    // Linear I/O into existing allocations. A backend that only supports
+    // compact blocks must not silently reinterpret a range as a whole block.
+    virtual ClientErrorCode TransferRanges(TransferDirection, const std::vector<DataStorageUri> &,
+                                           const BlockBuffers &, const std::vector<uint64_t> &, int64_t, WriteDrainProbe *late_drain = nullptr) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
 };
 
 } // namespace kv_cache_manager

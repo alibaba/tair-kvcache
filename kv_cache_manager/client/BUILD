@@ -2,12 +2,14 @@ load("@rules_python//python:py_library.bzl", "py_library")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "object_python_sources",
+    srcs = ["__init__.py", "kv_meta_object_client.py"],
+)
+
 py_library(
     name = "kv_meta_object_py_client",
-    srcs = [
-        "__init__.py",
-        "kv_meta_object_client.py",
-    ],
+    srcs = [":object_python_sources"],
     deps = [
         "//kv_cache_manager/client/pybind:kvcm_py_client_lib",
     ],

@@ -1,5 +1,6 @@
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
@@ -33,8 +34,13 @@ bool IsErdmaBufferFd(int fd) {
     return length >= 0 && std::string_view(target, static_cast<size_t>(length)) == name;
 }
 
+bool IsGroupDrained(ClientErrorCode ec) {
+    return ec == ER_OK || ec == ER_TASK_CANCELLED || ec == ER_SDK_WRITE_DRAINED ||
+           ec == ER_SDK_WRITE_TIMEOUT_DRAINED;
+}
+
 bool IsGroupBufferSafe(ClientErrorCode ec) {
-    return ec == ER_OK || ec == ER_TASK_CANCELLED || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
+    return IsGroupDrained(ec) || ec == ER_SDK_TIMEOUT_BUFFER_SAFE ||
            ec == ER_SDK_ERROR_BUFFER_SAFE;
 }
 
@@ -67,22 +73,22 @@ SdkWrapper::~SdkWrapper() {
 ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_config,
                                  const InitParams &init_params,
                                  const KvMetaMemoryRegistrations *registrations,
-                                 bool wait_for_completion,
-                                 bool exact_object_sizes) {
+                                 bool wait_for_completion) {
     if (registrations && !registrations->gpu.empty() && !registrations->gpu_release_state) {
         return ER_INVALID_PARAMS;
     }
     const std::vector<SharedMemoryRegistration> hosts = registrations && registrations->host.fd >= 0
         ? std::vector<SharedMemoryRegistration>{registrations->host} : std::vector<SharedMemoryRegistration>{};
     return Init(client_config, init_params, hosts, registrations ? registrations->gpu : std::vector<GpuMemorySpan>{},
-                wait_for_completion, exact_object_sizes, registrations ? registrations->gpu_release_state : nullptr);
+                wait_for_completion, registrations ? registrations->gpu_release_state : nullptr);
 }
 
 ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_config,
                                  const InitParams &init_params,
                                  const std::vector<SharedMemoryRegistration> &host_registrations,
                                  const std::vector<GpuMemorySpan> &gpu_registrations,
-                                 bool wait_for_completion, bool exact_object_sizes, const std::shared_ptr<GpuMemoryReleaseState> &release_state) {
+                                 bool wait_for_completion,
+                                 const std::shared_ptr<GpuMemoryReleaseState> &release_state) {
     wait_for_completion_ = wait_for_completion;
     release_state_ = release_state;
     if (!client_config) {
@@ -160,7 +166,6 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
 
         // 将完整的 spec → byte_size_per_block 映射传给 SDK
         sdk_backend_config->set_spec_byte_sizes_per_block(location_spec_infos);
-        sdk_backend_config->set_exact_object_sizes(exact_object_sizes);
         const auto &timeouts = wrapper_config_->timeout_config();
         sdk_backend_config->set_completion_wait_timeout_ms(
             wait_for_completion_ ? std::max(timeouts.get_timeout_ms(), timeouts.put_timeout_ms()) : 0);
@@ -203,6 +208,71 @@ ClientErrorCode SdkWrapper::GroupBySdk(const std::vector<DataStorageUri> &remote
         group.buffers.push_back(local_buffers[i]);
     }
     return ER_OK;
+}
+
+ClientErrorCode SdkWrapper::TransferRanges(TransferDirection direction,
+                                           const std::vector<DataStorageUri> &uris,
+                                           const BlockBuffers &buffers,
+                                           const std::vector<uint64_t> &offsets,
+                                           int64_t deadline_ms, WriteDrainProbe *late_drain) {
+    if (late_drain) *late_drain = {};
+    const bool write = direction == TransferDirection::Write;
+    if (offsets.size() != uris.size() || Valid(uris, buffers) != ER_OK) {
+        return ER_INVALID_PARAMS;
+    }
+    for (const auto &uri : uris) {
+        if (uri.GetProtocol() != kTairMempoolUriScheme) {
+            return ER_SERVICE_UNSUPPORTED;
+        }
+    }
+    std::vector<SdkGroup> groups;
+    if (GroupBySdk(uris, buffers, groups) != ER_OK) {
+        return write ? ER_SDK_WRITE_DRAINED : ER_SDK_ERROR_BUFFER_SAFE;
+    }
+    for (const auto &group : groups) {
+        if (group.sdk->Type() != SdkType::TAIR_MEMPOOL) {
+            return ER_SERVICE_UNSUPPORTED;
+        }
+    }
+    const auto &timeouts = wrapper_config_->timeout_config();
+    const int budget = write ? timeouts.put_timeout_ms() : timeouts.get_timeout_ms();
+    const auto deadline = ClampDeadline(budget, deadline_ms);
+    std::vector<std::function<ClientErrorCode()>> tasks;
+    tasks.reserve(groups.size());
+    // Each running task owns its slot. Only inspect the slots if all futures
+    // finished and the caller can safely release its input buffers.
+    struct Proof {
+        bool unknown = false;
+        WriteDrainProbe probe;
+    };
+    auto proofs = write && late_drain ? std::make_shared<std::vector<Proof>>(groups.size()) : nullptr;
+    for (auto &group : groups) {
+        std::vector<uint64_t> starts;
+        starts.reserve(group.indices.size());
+        for (const auto index : group.indices) {
+            starts.push_back(offsets[index]);
+        }
+        // Tasks can outlive the caller on timeout. Own all descriptors.
+        tasks.emplace_back([group = std::move(group), starts = std::move(starts), direction, deadline,
+                            proofs, index = tasks.size()] {
+            auto *proof = proofs ? &(*proofs)[index] : nullptr;
+            const auto ec = group.sdk->TransferRanges(direction, group.uris, group.buffers, starts, deadline,
+                                                       proof ? &proof->probe : nullptr);
+            if (proof && !IsGroupDrained(ec) && !proof->probe) proof->unknown = true;
+            return ec;
+        });
+    }
+    const auto ec = RunWithTimeoutParallel(write ? OpType::PUT : OpType::GET, std::move(tasks), budget, deadline, nullptr, true);
+    if (proofs && (ec == ER_SDK_TIMEOUT_BUFFER_SAFE || ec == ER_SDK_ERROR_BUFFER_SAFE) &&
+        std::none_of(proofs->begin(), proofs->end(), [](const Proof &p) { return p.unknown; }) &&
+        std::any_of(proofs->begin(), proofs->end(), [](const Proof &p) { return bool(p.probe); })) {
+        *late_drain = [proofs] {
+            return std::all_of(proofs->begin(), proofs->end(), [](const Proof &p) {
+                return !p.probe || p.probe();
+            });
+        };
+    }
+    return ec;
 }
 
 ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
@@ -399,7 +469,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     return ER_OK;
 }
 
-ClientErrorCode SdkWrapper::Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers local_buffers) {
+ClientErrorCode SdkWrapper::Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
     if (remote_uris.empty() || local_buffers.empty() || remote_uris.size() != local_buffers.size()) {
         KVCM_LOG_WARN(
             "Check failed, remote_uris or local_buffers invalid, remote_uris size: %zu, local_buffers size: %zu",
@@ -446,18 +516,22 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                                                    std::vector<std::function<ClientErrorCode()>> &&tasks,
                                                    int timeout_ms,
                                                    int64_t deadline_ms,
-                                                   GroupFutures *pending) const {
+                                                   GroupFutures *pending,
+                                                   bool drain_ranges) const {
+    const bool drain_on_timeout = wait_for_completion_ || drain_ranges;
     if (tasks.empty()) {
         return ER_OK;
     }
 
+    const bool range_write = drain_ranges && op_type == OpType::PUT;
+    const auto rejected = range_write ? ER_SDK_WRITE_DRAINED : ER_SDK_ERROR_BUFFER_SAFE;
     // Check capacity before submitting any tasks
     if (CompletionUnconfirmed()) {
-        return ER_SDK_ERROR_BUFFER_SAFE;
+        return rejected;
     }
     if (wait_task_thread_pool_->isFull()) {
         KVCM_LOG_WARN("run %s parallel failed, wait task thread pool is full", getOpTypeString(op_type).c_str());
-        return ER_SDK_ERROR_BUFFER_SAFE;
+        return rejected;
     }
 
     // Submit all tasks with shared stop flag
@@ -474,13 +548,13 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
     auto &futures = pending ? *pending : local_futures;
     futures.reserve(tasks.size());
 
-    const auto completion_deadline = wait_for_completion_ ? deadline + kCompletionGrace : deadline;
+    const auto completion_deadline = drain_on_timeout ? deadline + kCompletionGrace : deadline;
     auto wait_ready = [&](std::shared_future<ClientErrorCode> &future) {
         if (future.wait_until(completion_deadline) == std::future_status::ready) {
             return true;
         }
         stop->store(true);
-        if (wait_for_completion_ && !completion_unconfirmed_.exchange(true, std::memory_order_acq_rel)) {
+        if (drain_on_timeout && !completion_unconfirmed_.exchange(true, std::memory_order_acq_rel)) {
             if (release_state_) {
                 release_state_->MarkUnsafe();
             }
@@ -491,25 +565,29 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
 
     // SAFE survives only when each submitted group confirms its buffer is safe.
     bool all_buffer_safe = true;
+    bool all_drained = range_write;
+    auto record = [&](ClientErrorCode ec) {
+        all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
+        all_drained = all_drained && IsGroupDrained(ec);
+        return ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || ec == ER_SDK_WRITE_TIMEOUT_DRAINED;
+    };
     auto drain = [&](size_t from) {
         stop->store(true);
         bool timed_out = false;
         for (size_t j = from; j < futures.size(); ++j) {
             if (!wait_ready(futures[j])) {
-                all_buffer_safe = false;
+                all_drained = all_buffer_safe = false;
                 timed_out = true;
                 continue;
             }
-            const auto ec = futures[j].get();
-            all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(ec);
-            timed_out = timed_out || ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE;
+            timed_out |= record(futures[j].get());
         }
         return timed_out;
     };
 
     try {
         for (auto &task : tasks) {
-            auto wrapped = [stop, deadline, task]() -> ClientErrorCode {
+            auto wrapped = [stop, deadline, range_write, task = std::move(task)]() -> ClientErrorCode {
                 if (stop->load()) {
                     // No backend I/O was started. drain treats this as a known
                     // terminal state and preserves the original peer error.
@@ -520,17 +598,19 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                                           std::chrono::steady_clock::now() - deadline)
                                           .count();
                     KVCM_LOG_WARN("deadline passed (overdue_ms=%lld), skip I/O", static_cast<long long>(overdue_ms));
-                    return ER_SDK_TIMEOUT_BUFFER_SAFE;
+                    return range_write ? ER_SDK_WRITE_TIMEOUT_DRAINED : ER_SDK_TIMEOUT_BUFFER_SAFE;
                 }
                 return task();
             };
-            if (!wait_for_completion_) {
+            if (!drain_on_timeout) {
                 futures.emplace_back(wait_task_thread_pool_->async(std::move(wrapped)));
                 continue;
             }
             auto future = wait_task_thread_pool_->TryAsync(std::move(wrapped));
             if (!future) {
-                if (drain(0)) {
+                const bool timed_out = drain(0);
+                if (all_drained) return timed_out ? ER_SDK_WRITE_TIMEOUT_DRAINED : ER_SDK_WRITE_DRAINED;
+                if (timed_out) {
                     return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
                 }
                 return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE
@@ -560,16 +640,19 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                 KVCM_LOG_WARN("run %s parallel failed, error: %d, drain in-flight peers until deadline",
                               getOpTypeString(op_type).c_str(),
                               static_cast<int>(ec));
-                all_buffer_safe = IsGroupBufferSafe(ec);
+                const bool timed_out = record(ec);
                 const bool peer_timed_out = drain(i + 1);
-                if (ec == ER_SDK_TIMEOUT || ec == ER_SDK_TIMEOUT_BUFFER_SAFE || peer_timed_out) {
+                if (all_drained) {
+                    return timed_out || peer_timed_out ? ER_SDK_WRITE_TIMEOUT_DRAINED : ER_SDK_WRITE_DRAINED;
+                }
+                if (timed_out || peer_timed_out) {
                     return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
                 }
                 if (all_buffer_safe) {
                     return ER_SDK_ERROR_BUFFER_SAFE;
                 }
                 // A SAFE first error cannot conceal an unknown peer failure.
-                return ec == ER_SDK_ERROR_BUFFER_SAFE || ec == ER_TASK_CANCELLED
+                return IsGroupBufferSafe(ec)
                            ? (op_type == OpType::GET ? ER_SDKREAD_ERROR : ER_SDKWRITE_ERROR)
                            : ec;
             }
@@ -581,7 +664,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
         // keep the shared wrapper and registrations alive for unrelated I/O.
         // A thrown task may still have submitted remote DMA, so preserve the
         // exception; draining host workers alone does not prove BufferSafe.
-        if (wait_for_completion_) {
+        if (drain_on_timeout) {
             stop->store(true);
             for (auto &future : futures) {
                 if (future.valid() && wait_ready(future)) {

@@ -1,4 +1,4 @@
-load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
+load("@pybind11_bazel//:build_defs.bzl", "pybind_extension", "pybind_library")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
@@ -24,13 +24,25 @@ cc_library(
     ],
 )
 
-pybind_extension(
-    name = "kvcm_py_client",
+pybind_library(
+    name = "client_bindings",
+    hdrs = ["py_client_binding.h"],
+    visibility = ["//visibility:public"],
     srcs = [
         "kv_meta_object_native_api.h",
         "py_client_binding.cc",
         "python_client_owner.h",
     ],
+    deps = [
+        ":py_host_registration",
+        "//kv_cache_manager/client:client_api",
+        "//src/master/common:logger",
+    ],
+)
+
+pybind_extension(
+    name = "kvcm_py_client",
+    srcs = ["py_client_module.cc"],
     # Wheels strip the external-repository prefix, so Bazel's solib RPATH alone
     # cannot locate packaged libraries in an embedded build.
     linkopts = select({
@@ -38,9 +50,8 @@ pybind_extension(
         "//conditions:default": [],
     }),
     deps = [
-        ":py_host_registration",
+        ":client_bindings",
         "//kv_cache_manager/client:client",
-        "//src/master/common:logger",
     ],
     visibility = ["//visibility:public"],
 )
