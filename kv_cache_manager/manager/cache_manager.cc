@@ -45,6 +45,7 @@
 #include "kv_cache_manager/manager/meta_searcher_manager.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
+#include "kv_cache_manager/manager/replication_audit.h"
 #include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/manager/select_location_policy.h"
@@ -232,6 +233,15 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                 probe_result.unknown.insert(range.first);
             } else if (std::find(result.begin() + begin, result.begin() + end, false) != result.begin() + end) {
                 probe_result.missing.insert(range.first);
+                // 这里拿不到 instance_id，只能用全局开关；实例过滤在记录处生效。
+                if (ReplicationAuditEnabled()) {
+                    auto &missing_uris = probe_result.audit_missing_uris[range.first];
+                    for (size_t i = begin; i < end; ++i) {
+                        if (!result[i]) {
+                            missing_uris.emplace_back(batch.uris[i]);
+                        }
+                    }
+                }
             }
             begin = end;
         }
@@ -1698,7 +1708,8 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                                                       location_spec_names,
                                                                       block_mask,
                                                                       GetRequestCheckLocDataExistFunc(instance_id),
-                                                                      GetCheckStorageLocationsExistFunc());
+                                                                      GetCheckStorageLocationsExistFunc(),
+                                                                      instance_id);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
