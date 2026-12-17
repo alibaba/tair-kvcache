@@ -349,25 +349,33 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
         SdkGroup group;
         std::future<HostReadCompletion> future;
     };
+    struct ReadBatch {
+        explicit ReadBatch(size_t count) : tasks(count) {}
+        std::vector<ReadTask> tasks;
+        std::atomic<bool> failed{false};
+    };
     // A cancelled closure may remain in the pool after Get returns. Keep only
     // a weak reference there so neither the buffers nor queries stay pinned.
-    std::shared_ptr<std::vector<ReadTask>> tasks;
+    std::shared_ptr<ReadBatch> batch;
     size_t submitted = 0;
     try {
-        tasks = std::make_shared<std::vector<ReadTask>>(groups.size());
-        std::weak_ptr<std::vector<ReadTask>> weak_tasks = tasks;
+        batch = std::make_shared<ReadBatch>(groups.size());
+        std::weak_ptr<ReadBatch> weak_batch = batch;
         for (size_t i = 0; i < groups.size(); ++i) {
+            if (batch->failed.load()) break;
             if (stopped()) {
                 collect({ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()});
                 break;
             }
-            (*tasks)[i].group = std::move(groups[i]);
-            auto run = [weak_tasks, i, stopped, io_deadline_ms, track = recovery != nullptr]() -> HostReadCompletion {
-                auto batch = weak_tasks.lock();
+            batch->tasks[i].group = std::move(groups[i]);
+            auto run = [weak_batch, i, stopped, io_deadline_ms, track = recovery != nullptr]() -> HostReadCompletion {
+                auto batch = weak_batch.lock();
                 if (!batch) return {{ER_TASK_CANCELLED}, {}};
-                auto &task = (*batch)[i];
+                auto &task = batch->tasks[i];
                 auto expected = State::Queued;
                 if (!task.state.compare_exchange_strong(expected, State::Running)) return {{ER_TASK_CANCELLED}, {}};
+                // A peer can fail while the caller is still waiting for an earlier group.
+                if (batch->failed.load()) return {{ER_TASK_CANCELLED}, {}};
                 if (stopped()) return {{ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()}, {}};
                 const auto &group = task.group;
                 try {
@@ -379,21 +387,27 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
                     } else {
                         result = group.sdk->GetSynchronousHost(group.uris, group.buffers, io_deadline_ms);
                     }
-                    if (result.code != ER_OK && result.decision_ms == 0) result.decision_ms = SteadyClockMs();
+                    if (result.code != ER_OK) {
+                        if (result.decision_ms == 0) result.decision_ms = SteadyClockMs();
+                        batch->failed.store(true);
+                    }
                     return {result, std::move(query)};
                 } catch (...) {
+                    batch->failed.store(true);
                     return {{ER_SDKREAD_ERROR, SteadyClockMs()}, {}};
                 }
             };
             auto future = wait_task_thread_pool_->TryAsync(std::move(run));
             if (!future) {
+                batch->failed.store(true);
                 collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
                 break;
             }
-            (*tasks)[i].future = std::move(*future);
+            batch->tasks[i].future = std::move(*future);
             ++submitted;
         }
     } catch (...) {
+        if (batch) batch->failed.store(true);
         collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
     }
     // Cancel all unclaimed groups before draining a single running peer.
@@ -402,11 +416,12 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
     const bool submitted_all = submitted == groups.size();
     bool cancel_queued = !submitted_all;
     for (size_t i = 0; i < submitted; ++i) {
-        auto &task = (*tasks)[i];
-        if (!cancel_queued && task.future.wait_until(io_deadline) == std::future_status::ready) continue;
+        auto &task = batch->tasks[i];
+        if (!cancel_queued && !batch->failed.load() &&
+            task.future.wait_until(io_deadline) == std::future_status::ready) continue;
         cancel_queued = true;
         auto expected = State::Queued;
-        if (task.state.compare_exchange_strong(expected, State::Cancelled) && submitted_all) {
+        if (task.state.compare_exchange_strong(expected, State::Cancelled) && submitted_all && !batch->failed.load()) {
             collect({ER_SDK_TIMEOUT_BUFFER_SAFE, io_deadline_ms});
         }
     }
@@ -415,7 +430,7 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
     const auto return_deadline = std::chrono::steady_clock::time_point(std::chrono::milliseconds(return_deadline_ms));
     bool pending = false;
     for (size_t i = 0; i < submitted; ++i) {
-        auto &task = (*tasks)[i];
+        auto &task = batch->tasks[i];
         if (task.state.load() == State::Cancelled) continue;
         try {
             if (task.future.wait_until(return_deadline) != std::future_status::ready) {
@@ -424,6 +439,8 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
                 continue;
             }
             auto completion = task.future.get();
+            // Only SDK decisions participate in error ordering. A skipped peer has no decision.
+            if (completion.result.code == ER_TASK_CANCELLED && completion.result.decision_ms == 0) continue;
             collect(completion.result);
             if (recovery) recovery->CompleteHostGroup(i, std::move(completion));
         } catch (...) {

@@ -894,6 +894,55 @@ TEST_F(SdkWrapperTest, SynchronousGetCancelsQueuedGroupsOnDeadlineOrPartialAdmis
     }
 }
 
+TEST_F(SdkWrapperTest, SynchronousGetSkipsQueuedGroupWhenRunningPeerFails) {
+    using namespace std::chrono_literals;
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    config->sdk_wrapper_config()->set_thread_num(2);
+    config->sdk_wrapper_config()->set_queue_size(3);
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_));
+    auto a = std::make_shared<FakeSdkControl>();
+    auto b = std::make_shared<FakeSdkControl>();
+    auto c = std::make_shared<FakeSdkControl>();
+    std::promise<void> release_a, release_b;
+    a->allow_get_return = release_a.get_future().share();
+    b->allow_get_return = release_b.get_future().share();
+    a->get_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, SteadyClockMs());
+    wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, 0);
+    wrapper.sdk_map_["c"] = std::make_shared<SynchronousFakeSdk>(c, 0);
+
+    // Queue all three groups before either worker can start. B comes first
+    // so the caller cannot observe A's failure while B is still in flight.
+    auto &pool = *wrapper.wait_task_thread_pool_;
+    std::promise<void> start;
+    std::atomic<int> blocked{0};
+    auto hold = [&, gate = start.get_future().share()] {
+        ++blocked;
+        gate.wait_for(10s);
+    };
+    auto first = pool.async([&] { hold(); });
+    auto second = pool.async([&] { hold(); });
+    EXPECT_TRUE(WaitForTrue([&] { return blocked == 2; }));
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://b/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://a/test?blkid=1&size=1024"),
+                                           DataStorageUri("file://c/test?blkid=2&size=1024")};
+    auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, BlockBuffers(3)); });
+    EXPECT_TRUE(WaitForTrue([&] { return pool.isFull(); }));
+    start.set_value();
+    first.get();
+    second.get();
+    EXPECT_TRUE(WaitForTrue([&] { return a->get_call_count == 1 && b->get_call_count == 1; }));
+    release_a.set_value();
+    auto after_c = pool.async([] {});
+    EXPECT_EQ(after_c.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(result.wait_for(0s), std::future_status::timeout);
+    release_b.set_value();
+    EXPECT_EQ(result.get(), ER_SDK_TIMEOUT_BUFFER_SAFE);
+    pool.waitFinish();
+    EXPECT_EQ(c->get_call_count.load(), 0);
+}
+
 TEST_F(SdkWrapperTest, SynchronousGetDrainsRunningGroupAndKeepsItsDecisionAndRecovery) {
     client_config_->sdk_wrapper_config()->set_thread_num(1);
     SdkWrapper wrapper;
@@ -1025,7 +1074,7 @@ TEST_F(SdkWrapperTest, SynchronousGetWaitsForBothProvidersAndPreservesUnsafeResu
     EXPECT_EQ(current->get_call_count.load(), 0);
     EXPECT_EQ(legacy->get_call_count.load(), 0);
     std::promise<void> release;
-    legacy->allow_get_return = release.get_future().share();
+    current->allow_get_return = legacy->allow_get_return = release.get_future().share();
     auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers); });
     EXPECT_TRUE(WaitForTrue([&] { return current->get_call_count == 1 && legacy->get_call_count == 1; }));
     EXPECT_EQ(result.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
@@ -1075,8 +1124,19 @@ TEST_F(SdkWrapperTest, SynchronousGetRecoversOnlyAfterEveryUnsafeGroupConfirmsSt
                                            DataStorageUri("file://b/test?blkid=1&size=1024")};
     const BlockBuffers buffers{BlockBuffer(), BlockBuffer()};
     TransferTraceInfo trace;
+    // These cases exercise aggregation of two in-flight reads. Do not let
+    // a fast failure cancel the other group before it has started.
+    auto get_both = [&] {
+        const int count = a->get_call_count.load() + 1;
+        std::promise<void> release;
+        a->allow_get_return = b->allow_get_return = release.get_future().share();
+        auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers, 0, &trace); });
+        EXPECT_TRUE(WaitForTrue([&] { return a->get_call_count == count && b->get_call_count == count; }));
+        release.set_value();
+        return result.get();
+    };
     trace.read_execution_id = "late-stop";
-    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDKREAD_ERROR);
+    EXPECT_EQ(get_both(), ER_SDKREAD_ERROR);
     EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
     stopped_b = true;
     EXPECT_TRUE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
@@ -1087,7 +1147,7 @@ TEST_F(SdkWrapperTest, SynchronousGetRecoversOnlyAfterEveryUnsafeGroupConfirmsSt
     EXPECT_EQ(b->get_call_count.load(), 1);
 
     trace.read_execution_id = "discarded";
-    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDKREAD_ERROR);
+    EXPECT_EQ(get_both(), ER_SDKREAD_ERROR);
     ASSERT_EQ(wrapper.read_recovery_.count(trace.read_execution_id), 1u);
     wrapper.DiscardReadRecovery(trace.read_execution_id);
     EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
@@ -1099,7 +1159,7 @@ TEST_F(SdkWrapperTest, SynchronousGetRecoversOnlyAfterEveryUnsafeGroupConfirmsSt
     b->get_result = ER_SDK_ERROR_BUFFER_SAFE;
     wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, now + 2, [&](int64_t) { return stopped_b; });
     trace.read_execution_id = "timeout";
-    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDK_TIMEOUT);
+    EXPECT_EQ(get_both(), ER_SDK_TIMEOUT);
     EXPECT_TRUE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
     EXPECT_EQ(queries_a, 2);
 
@@ -1108,7 +1168,7 @@ TEST_F(SdkWrapperTest, SynchronousGetRecoversOnlyAfterEveryUnsafeGroupConfirmsSt
     b->get_result = ER_SDKREAD_ERROR;
     wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, now + 1);
     trace.read_execution_id = "missing-proof";
-    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDK_TIMEOUT);
+    EXPECT_EQ(get_both(), ER_SDK_TIMEOUT);
     EXPECT_TRUE(wrapper.read_recovery_.empty());
     EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
 }
