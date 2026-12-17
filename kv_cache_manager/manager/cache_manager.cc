@@ -45,6 +45,7 @@
 #include "kv_cache_manager/manager/meta_searcher_manager.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
+#include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/manager/select_location_policy.h"
 #include "kv_cache_manager/manager/startup_config_loader.h"
@@ -757,6 +758,12 @@ CacheManager::~CacheManager() {
         cache_reclaimer_->Stop();
         cache_reclaimer_.reset();
     }
+    if (replication_trigger_) {
+        // 先停打标与复制提交，再让 migration_manager_ / schedule_plan_executor_ 收口：
+        // ReplicationTrigger 持有 MigrationManager 的 shared_ptr，晚于它销毁会把依赖一起拖住。
+        replication_trigger_->Stop();
+        replication_trigger_.reset();
+    }
     reclaimer_task_supervisor_.reset();
     // Background plans capture this CacheManager.  Stop and join their worker
     // threads before member destruction begins.
@@ -836,6 +843,11 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // Invariant: migration_manager_ is always constructed here. Feature enablement is a per
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
+
+    // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
+    // 读热路径钩子只付一次 relaxed load）。它依赖 migration_manager_ 提交，构造顺序不可颠倒。
+    replication_trigger_ = std::make_shared<ReplicationTrigger>(
+        migration_manager_, registry_manager_->data_storage_manager(), metrics_registry_);
 
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
@@ -1474,6 +1486,11 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         query_counter += query_count;
         hit_counter += hit_count;
     }
+    // 副本复制打标：必须在 FilterLocationSpecByName 之前，排空判定要看到完整的 spec 集合；
+    // 也必须在下面 std::move(cache_locations) 交出所有权之前。钩子自身完全非阻塞。
+    if (replication_trigger_) {
+        replication_trigger_->OnCacheLocationsServed(instance_id, query_keys, cache_locations, trace_id);
+    }
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
     auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
@@ -1707,6 +1724,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     std::vector<uint32_t> spec_name_ids;
     for (CacheLocationVector &key_locs : locations_per_key) {
         FillEmptyLocationSpecs(instance_info, spec_name_ids, key_locs);
+    }
+    // 副本复制打标：本入口不经过 GetCacheLocation，需要自己的钩子。同 GetCacheLocation
+    // 一样，必须在逐 key 的 FilterLocationSpecByName 之前（排空判定要看到完整的 spec
+    // 集合），也必须在下面 std::move(key_locs) 交出所有权之前。钩子自身完全非阻塞。
+    if (replication_trigger_) {
+        replication_trigger_->OnCacheLocationBatchServed(instance_id, query_keys, locations_per_key, trace_id);
     }
     if (!location_spec_names.empty()) {
         for (size_t i = 0; i < locations_per_key.size(); ++i) {
@@ -2527,6 +2550,17 @@ void CacheManager::JoinCacheGarbageCollector() {
 
 void CacheManager::StartMigrationManager() { migration_manager_->Start(); }
 void CacheManager::StopMigrationManager() { migration_manager_->Stop(); }
+// 两个 facade 都做空指针保护：Init 失败时 leader 回调仍可能被触发。
+void CacheManager::StartReplicationTrigger() {
+    if (replication_trigger_) {
+        replication_trigger_->Start();
+    }
+}
+void CacheManager::StopReplicationTrigger() {
+    if (replication_trigger_) {
+        replication_trigger_->Stop();
+    }
+}
 
 CacheManager::MigrateCacheResult CacheManager::MigrateCache(RequestContext *request_context,
                                                             const std::string &trace_id,
