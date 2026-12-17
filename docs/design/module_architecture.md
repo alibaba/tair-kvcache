@@ -181,7 +181,7 @@ flowchart TD
 
     %% 核心下降链（控制流）
     main --> service --> manager --> meta --> config --> data_storage --> common
-    manager -->|"回收任务按 Location 获取存储删除结果"| data_storage
+    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
 
     %% 通用支撑依赖
     manager --> event
@@ -330,7 +330,7 @@ sequenceDiagram
 
 `CacheReclaimer` 依据 Quota 与存储水位选出待逐出的 key，并把 Location 删除作为端到端异步任务提交给 `SchedulePlanExecutor`。Executor worker 完成元数据 Get/CAS/Sync；Sync 成功后通过定时队列等待删除 delay（等待不占 worker），随后删除 `data_storage` 数据并 CAD `meta` 索引。Reclaimer 在任务终态前按 Instance Group 与 BaseStorageType 维护 pending Location、删除 bytes credit，用于去重、预测水位和避免过度逐出；回收动作通过 `event` 上报。完整生命周期和异常语义见 [CacheReclaimer 异步删除设计](cache_reclaimer_async_delete.md)。
 
-实例组可以在线切换 `adaptive_reclaim_enabled`。开启时，Executor 对水位驱逐、主动 GC 和 `TrimCache` 统一检查来源上限和目标集群的共享 Location、字节额度。关闭时，水位驱逐和 GC 使用原有上限，Trim 按调用限制在途页数。支持自适应删除的存储提供集群地址、健康 Provider 数和按 Location 返回的删除结果。Executor 据此调额、调度重试和清理元数据。Tair Mempool 适配层负责 GA 校验、协议分批、持锁发送以及合并同一 Location 的多个回包。普通后端沿用 `Delete`。开启自适应回收的 Trim 在调用线程等额度，`RemoveCache` 和注销实例的清理沿用普通 Free。[自适应回收设计](free_busy_backpressure.md)
+实例组可以在线切换 `adaptive_reclaim_enabled`。开启时，Executor 对水位驱逐、主动 GC 和 `TrimCache` 统一检查来源上限和目标存储的共享 Location、字节额度。关闭时，水位驱逐和 GC 使用原有上限，Trim 按调用限制在途页数。支持自适应回收的 `DataStorageBackend` 通过 `GetReclaimCapacity()` 上报基准在途负载容量，并通过结构化 `Delete` 重载逐 URI 返回删除结果（`kDeleted`、`kBusy` 或 `kRetained`）及退避建议。Executor 据此调额、调度重试和清理元数据。未实现自适应回收的后端沿用普通 `Delete`。开启自适应回收的 Trim 在调用线程等额度，`RemoveCache` 和注销实例的清理沿用普通 `Delete`。[自适应回收设计](free_busy_backpressure.md)
 
 
 跨 Instance 逐出由 `instance_reclaim_budget_policy` 选择：三种策略通过 `meta` 的公共 `SampleReclaimCandidates` 接口无副作用地采集 key 和访问时间。`GROUP_LRU` 要求候选读取成功，并通过 no-touch Location 读取做资格过滤，再按 Group 访问时间顺序做删除准入；`USAGE_PROPORTIONAL` 按用量分配预算并跨轮轮转；`FIXED_PER_INSTANCE` 保留原预算和顺序。三者共用 Location 保护规则及上述 Executor 异步生命周期，不改变 Instance 隔离或模块依赖方向。具体配置和采样边界见 [Group LRU 设计](cache_reclaimer_group_lru.md)。

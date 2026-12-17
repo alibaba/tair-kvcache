@@ -190,17 +190,18 @@ kvcm.cache_reclaimer.del_batch_size=1000
 # 不取消底层删除。默认 60000ms。
 kvcm.cache_reclaimer.inflight_delete_timeout_ms=60000
 
-# 非 Tair Mempool 存储和关闭自适应回收的组按 Instance Group × BaseStorageType 使用以下水位驱逐上限。
-kvcm.cache_reclaimer.pending_location_limit_per_group_type=40000
+# 无论是否开启自适应回收，统一使用以下两项作为在途删除硬上限（默认 300,000 个 Location、2 TiB）：
+# - 未实现自适应回收的存储后端或关闭自适应回收的实例组：按 Instance Group × BaseStorageType 限制水位驱逐；
+# - 开启自适应回收的实例组：三路删除按存储实例共享硬上限；存储后端可上报建议的基准在途负载容量，仍受该硬上限约束。
+# 可在线修改实例组顶层字段 adaptive_reclaim_locations_scale / adaptive_reclaim_bytes_scale 按倍率缩放基准容量（省略或填 0 使用默认倍率 1.0），
+# 以及 adaptive_reclaim_decay_factor 调整每次收到明确 busy 时的乘性衰减系数（范围 [0.5, 1.0]，省略或填 0 使用默认值 0.95，最低衰减至初始窗口的 50%；填 1.0 不降速）。
+kvcm.cache_reclaimer.pending_location_limit_per_group_type=300000
 kvcm.cache_reclaimer.pending_bytes_limit_per_group_type=2199023255552
 
-# 水位驱逐、主动 GC、TrimCache 的自适应回收启动默认值。修改启动参数需重启。
-# 实例组可在线用 adaptive_reclaim_enabled 覆盖，未设置时继承这里的值。
-# false 恢复原有删除上限，停用集群共享额度、动态调速和 busy 重试。
-kvcm.cache_reclaimer.free_busy_enabled=true
+# 自适应回收开关在实例组级别通过 InstanceGroup.adaptive_reclaim_enabled 控制（默认 true，可通过 UpdateInstanceGroup 在线切换）。
 # 首次本地退避（毫秒），必须为正且不超过下面的单次上限。
 kvcm.cache_reclaimer.free_busy_initial_backoff_ms=50
-# 单次本地退避上限（毫秒）。达到上限后仍可重试。Meta 可建议等待更久，整批启动重试的总时限为 30 秒。
+# 单次本地退避上限（毫秒）。达到上限后仍可重试。后端可建议等待更久，整批启动重试的总时限为 30 秒。
 kvcm.cache_reclaimer.free_busy_max_backoff_ms=5000
 # 全进程共享的重试记录预留上限（字节），默认 512 MiB。首发也占预留。
 kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
@@ -208,13 +209,6 @@ kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
 # 进程级未完成删除请求数和 bytes 上限。Future 终态前始终占用配额，credit 到期不返还。
 kvcm.cache_reclaimer.pending_delete_handler_limit=1024
 kvcm.cache_reclaimer.pending_bytes_limit=4398046511104
-
-# 每个进程内，开启自适应回收的组三路删除按 mempool 接入地址共享硬上限，默认 24,576 个 Location、2 TiB 待删数据。
-# 每个健康 Provider 默认提供 1,800 个 Location、50 GiB 在途额度，仍受以下集群硬上限约束。
-# 可在线修改实例组的 adaptive_reclaim_locations_per_provider 和 adaptive_reclaim_bytes_per_provider。
-# 两项均为 InstanceGroup 顶层字段，省略或填 0 使用该项默认值。
-kvcm.delete_admission.cluster_locations=24576
-kvcm.delete_admission.cluster_bytes=2199023255552
 
 # 每个来源可独立设置 requests、locations、bytes。0 表示该维度不限。
 # 下列为默认值。显式新值优先于对应旧键，原有 GC 和 Reclaimer 的等价进程上限会自动继承。

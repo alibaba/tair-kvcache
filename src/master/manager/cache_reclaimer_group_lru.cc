@@ -266,6 +266,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     auto &states = pool.states;
     const auto &candidates = pool.samples;
     auto &selected = pool.selected;
+    auto &overflow = pool.overflow;
     auto &rotation = group_lru_rotation_by_group_[plan.items.front().instance_info->instance_group_name()];
     const auto deadline = pool.deadline;
     auto &stats = pool.stats;
@@ -273,19 +274,27 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     const auto occupied = stats.target - target;
     selected.clear();
     selected.reserve(target);
+    while (!overflow.empty() && selected.size() < target) {
+        auto entry = std::move(overflow.front());
+        overflow.pop_front();
+        if (states[entry.candidate.instance_index].collected) {
+            selected.push_back(std::move(entry));
+        }
+    }
 
     // A failed Instance contributes neither victims nor sampling budget, even
     // when a previous window already contributed some of its keys.
     const auto trim_selection = [&]() {
-        selected.erase(
-            std::remove_if(selected.begin(),
-                           selected.end(),
-                           [&](const auto &entry) { return !states[entry.candidate.instance_index].collected; }),
-            selected.end());
+        const auto uncollected = [&](const auto &entry) { return !states[entry.candidate.instance_index].collected; };
+        selected.erase(std::remove_if(selected.begin(), selected.end(), uncollected), selected.end());
+        overflow.erase(std::remove_if(overflow.begin(), overflow.end(), uncollected), overflow.end());
         // A failure during refill cannot undo slots already consumed at admission.
         stats.target = GroupLruBatchSize(plan, pool.usable_samples);
         target = stats.target > occupied ? stats.target - occupied : 0;
         if (selected.size() > target) {
+            overflow.insert(overflow.begin(),
+                            std::make_move_iterator(selected.begin() + target),
+                            std::make_move_iterator(selected.end()));
             selected.resize(target);
         }
     };
@@ -418,6 +427,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 }
             }
             trim_selection();
+            overflow.clear();
             pos = candidates.size();
             break;
         }

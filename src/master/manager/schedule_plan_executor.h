@@ -94,6 +94,7 @@ struct CacheLocationDelRequest {
     // Optional exact snapshots parallel to location_ids. Only the Reclaimer
     // may use an empty entry for status-only checks outside cluster quotas.
     std::vector<std::vector<std::string>> expected_location_values;
+    std::vector<std::vector<CacheLocationConstPtr>> expected_locations;
     // A demoted KVMeta leader must not run a delayed physical delete.
     std::shared_ptr<std::atomic<bool>> cancel_before_physical;
     // Event-report metadata describes externally owned cache. Its reconciliation
@@ -191,7 +192,7 @@ public:
                              const std::shared_ptr<MetaIndexer> &indexer,
                              uint64_t generation,
                              const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
-                             DeleteSize per_provider = DeleteLimits::kDefaultPerProvider);
+                             ReclaimScale scale = {});
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
@@ -257,7 +258,8 @@ private:
                                const std::vector<std::vector<ErrorCode>> &batch_results,
                                CacheLocationDelRequest &actual_task,
                                std::string &error_message,
-                               const std::vector<const CacheLocationMap *> &batch_snapshots = {});
+                               const std::vector<const CacheLocationMap *> &batch_snapshots = {},
+                               bool carry_expected_locations = false);
     // True when at least one spec of \p location lives on a backend that is in
     // read-only degradation. Such a location must keep its current status: the
     // physical object cannot be reclaimed, so admitting the delete would hide
@@ -285,7 +287,8 @@ private:
                           bool authoritative_read = false,
                           const FreeBusyTask *free_busy = nullptr,
                           const DeleteReservation *reservation = nullptr,
-                          const TrimBatch *trim_batch = nullptr);
+                          const TrimBatch *trim_batch = nullptr,
+                          const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
     void RunDeleteAdmission(const std::shared_ptr<PromiseCompletion> &completion,
                             std::chrono::microseconds delay,
                             const std::function<LocationDelAdmissionResult()> &prepare,

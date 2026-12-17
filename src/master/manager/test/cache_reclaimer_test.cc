@@ -40,6 +40,7 @@
 #include "src/master/config/trigger_strategy.h"
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/dummy_backend.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/manager/cache_reclaimer.h"
@@ -3985,7 +3986,7 @@ TEST_F(CacheReclaimerTest, TestCreditDeadlineDisablesCreditButKeepsPendingAndHar
 
 TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     DeleteLimits limits;
-    limits.cluster = {8, 800};
+    limits.reclaimer_per_group_type = {8, 800};
     auto admission = std::make_shared<DeleteAdmission>(limits, dsm_, mr_);
     auto submit = [&](DeleteSource source, const std::string &storage, const std::string &endpoint, DeleteSize size) {
         DeleteDemand demand;
@@ -4005,8 +4006,8 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(800, used_bytes.Get());
     first->Feedback("dram", 1);
     other->Feedback("ssd", 60000); // both leases pre-date the drop
-    EXPECT_EQ(4, effective_locations.Get());
-    EXPECT_EQ(400, effective_bytes.Get());
+    EXPECT_EQ(7, effective_locations.Get());
+    EXPECT_EQ(760, effective_bytes.Get());
     EXPECT_FALSE(submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 100}));
     EXPECT_TRUE(submit(DeleteSource::Trim, "ssd2", "endpoint/b", {8, 800}));
     first->Finish();
@@ -4015,9 +4016,9 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(0, used_bytes.Get());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
-    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {5, 400}));
-    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 600}));
-    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 600});
+    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {8, 760}));
+    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 761}));
+    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 780});
     ASSERT_TRUE(single);
     single->Feedback("ssd", 0);
     single->Finish();
@@ -4027,11 +4028,18 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
 }
 
 TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalReservation) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        StorageReclaimCapacity cap{true, 2, 50ULL << 30, std::chrono::steady_clock::now()};
+        bool SupportsAdaptiveReclaim() const override { return true; }
+        StorageReclaimCapacity GetReclaimCapacity() const override { return cap; }
+    };
+    dsm_->storage_map_["ssd"] = std::make_shared<AdaptiveTestBackend>(mr_);
     auto group = InstanceGroupFactory();
     auto instance = InstanceInfoFactory();
     rm_->instance_group_configs_[group->name()] = group;
     group->set_adaptive_reclaim_enabled(true);
-    group->set_adaptive_reclaim_locations_per_provider(1);
+    group->set_adaptive_reclaim_locations_scale(0.5);
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     batch_get_loc_out_maps = {{{"a", MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8")},
                                {"b", MakeCacheLocation("b", CLS_SERVING, type, "pace://ssd/2?size=8")}}};
@@ -4065,6 +4073,10 @@ TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalRes
 }
 
 TEST_F(CacheReclaimerTest, FreeBusyMemoryFiltersBeforeAdmissionAndWorkerPermitsAreShared) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     auto a = MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8");
     auto b = MakeCacheLocation("b", CLS_SERVING, type, "pace://ssd/2?size=8");
@@ -4072,6 +4084,7 @@ TEST_F(CacheReclaimerTest, FreeBusyMemoryFiltersBeforeAdmissionAndWorkerPermitsA
     config.free_busy_retry_memory_limit_bytes =
         FreeBusyTask::RecordBytes(*a, InstanceInfoFactory()->instance_id().size());
     ReplaceReclaimer(config);
+    dsm_->storage_map_["ssd"] = std::make_shared<AdaptiveTestBackend>(mr_);
     auto skipped =
         mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, free_busy_budget_skip_location_count));
     cache_reclaimer_->METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) = skipped;
@@ -4117,7 +4130,9 @@ TEST_F(CacheReclaimerTest, DefaultFreeBusyBudgetAdmitsMultipleGroupsOfTwentySpec
     }
     const CacheLocation location(
         "12345678", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
-    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * config.pending_location_limit_per_group_type;
+    // 512 MiB covers multiple typical 40k-Location adaptive storage windows while 300k is the hard ceiling.
+    constexpr uint64_t kTypicalAdaptiveWindowLocations = 40000;
+    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * kTypicalAdaptiveWindowLocations;
     FreeBusyResources budget(config.free_busy_retry_memory_limit_bytes);
     ASSERT_TRUE(budget.Reserve(group_bytes));
     ASSERT_TRUE(budget.Reserve(group_bytes));
@@ -4846,10 +4861,15 @@ TEST_F(CacheReclaimerTest, TestRealLocalOrdinaryRejectedPrefixYieldsAcrossBounde
 }
 
 TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSample) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     auto &admission = spe_->Deletes();
     auto *backend = UseRealLocalReclaimBackend("a", 0, false, [&](KeyType key) {
-        const auto bytes = key == 1 ? admission.limits.cluster.bytes + 1 : 1;
+        const auto bytes = key == 1 ? admission.limits.reclaimer_per_group_type.bytes + 1 : 1;
         return MakeCacheLocation("loc",
                                  CLS_SERVING,
                                  DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
@@ -4860,7 +4880,7 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
     cache_reclaimer_->group_lru_config_.max_sampling_size = 3;
 
     DeleteDemand occupied;
-    occupied.Add({"store", "storage/store", {1, admission.limits.cluster.bytes}});
+    occupied.Add({"store", "storage/store", {1, admission.limits.reclaimer_per_group_type.bytes}});
     auto gc = admission.TryReserve(DeleteSource::GC, occupied);
     ASSERT_TRUE(gc);
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
@@ -4890,6 +4910,12 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
 }
 
 TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCoolingDown) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["cooling"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    dsm_->storage_map_["ready"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     // Reuse key 3 from the first window, then read the next window once for keys 4 and 5.
     group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(3);
@@ -4920,11 +4946,16 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCo
 }
 
 TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     auto &locations = group_lru_test_backends.at("a").locations;
     const auto pace = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
-    locations[1].emplace("pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://store/1?size=1"));
-    locations[2] = {{"pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://store/2?size=1")}};
+    locations[1].emplace("pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://pace_store/1?size=1"));
+    locations[2] = {{"pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://pace_store/2?size=1")}};
     auto &admission = spe_->Deletes();
     DeleteDemand occupied;
     occupied.retry_bytes = admission.resources->memory_limit;
@@ -4940,6 +4971,11 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailure) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario();
     group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(4);
     auto &a = group_lru_test_backends.at("a");
@@ -4950,7 +4986,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailu
                                  MakeCacheLocation("pace",
                                                    CLS_SERVING,
                                                    DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
-                                                   "pace://store/" + std::to_string(key) + "?size=1")}};
+                                                   "pace://pace_store/" + std::to_string(key) + "?size=1")}};
         }
     }
     auto &b = group_lru_test_backends.at("b");
@@ -4967,6 +5003,73 @@ TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailu
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 5}}), GroupLruSubmittedBlocks());
     ExpectGroupLruReadMetrics(20, 8, 3);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRefillUsesTrimmedColdCandidatesBeforeAdvancingCursor) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    const auto group = SetUpGroupLruScenario();
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(2);
+    auto &a = group_lru_test_backends.at("a");
+    for (int key = 1; key <= 10; ++key) {
+        a.times[key] = std::to_string(10 * key);
+    }
+    a.locations[1] = {
+        {"pace",
+         MakeCacheLocation(
+             "pace", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pace_store/1?size=1")}};
+    auto &b = group_lru_test_backends.at("b");
+    b.times[1] = "35";
+    b.location_error = EC_ERROR;
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    // Window 0 selects A1, A2; Window 1 selects A3, then B1 fails and shrinks target
+    // from 4 to 2, trimming A3. When A1 is deferred by retry memory at submission,
+    // refill=1 must consume the already-checked colder A3 without advancing past it to A4.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 2}, {"a", 3}}), GroupLruSubmittedBlocks());
+    ExpectGroupLruReadMetrics(20, 4, 3);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRefillDrainsTrimmedCandidatesThenContinuesWindowScan) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    const auto group = SetUpGroupLruScenario();
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(2);
+    auto &a = group_lru_test_backends.at("a");
+    for (int key = 1; key <= 10; ++key) {
+        a.times[key] = std::to_string(10 * key);
+    }
+    for (int key : {1, 2}) {
+        a.locations[key] = {{"pace",
+                             MakeCacheLocation("pace",
+                                               CLS_SERVING,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               "pace://pace_store/" + std::to_string(key) + "?size=1")}};
+    }
+    auto &b = group_lru_test_backends.at("b");
+    b.times[1] = "35";
+    b.location_error = EC_ERROR;
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    // Both A1 and A2 are deferred (refill=2): refill drains trimmed A3 first and then scans Window 2 for A4.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 3}, {"a", 4}}), GroupLruSubmittedBlocks());
+    ExpectGroupLruReadMetrics(20, 6, 4);
 }
 
 TEST_F(CacheReclaimerTest, TestMaintenanceTouchCounterCountsOnlyExistingRejectedKeys) {

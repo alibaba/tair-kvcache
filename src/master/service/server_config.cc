@@ -77,16 +77,12 @@ const std::vector<double> &ServerConfig::GetDefaultRevisitIntervalBuckets() {
     return kDefaults;
 }
 
-ServerConfig::SettingFunction ServerConfig::DeleteLimitSetting(const char *name, bool require_positive) {
-    return [name, require_positive](const std::string &value, ServerConfig *config) {
+ServerConfig::SettingFunction ServerConfig::DeleteLimitSetting(const char *name) {
+    return [name](const std::string &value, ServerConfig *config) {
         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
             return false;
         }
-        const auto number = std::stoull(value);
-        if (require_positive && number == 0) {
-            return false;
-        }
-        config->delete_limit_overrides_[name] = number;
+        config->delete_limit_overrides_[name] = std::stoull(value);
         return true;
     };
 }
@@ -97,11 +93,8 @@ DeleteLimits ServerConfig::GetDeleteLimits() const {
         const auto it = delete_limit_overrides_.find(name);
         return it == delete_limit_overrides_.end() ? fallback : it->second;
     };
-    limits.cluster.locations = override_value("cluster_locations", limits.cluster.locations);
-    limits.cluster.bytes = override_value("cluster_bytes", limits.cluster.bytes);
     limits.reclaimer_per_group_type = {cache_reclaimer_pending_location_limit_per_group_type_,
                                        cache_reclaimer_pending_bytes_limit_per_group_type_};
-    limits.protocol = free_busy_enabled_;
     limits.initial_backoff_ms = free_busy_initial_backoff_ms_;
     limits.max_backoff_ms = free_busy_max_backoff_ms_;
     limits.retry_memory_bytes = free_busy_retry_memory_limit_bytes_;
@@ -318,8 +311,6 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->write_location_manager_location_shard_count_ = parsed;
          return true;
      }},
-    {"kvcm.delete_admission.cluster_locations", DeleteLimitSetting("cluster_locations", true)},
-    {"kvcm.delete_admission.cluster_bytes", DeleteLimitSetting("cluster_bytes", true)},
     {"kvcm.delete_admission.reclaimer_requests", DeleteLimitSetting("reclaimer_requests")},
     {"kvcm.delete_admission.reclaimer_locations", DeleteLimitSetting("reclaimer_locations")},
     {"kvcm.delete_admission.reclaimer_bytes", DeleteLimitSetting("reclaimer_bytes")},
@@ -361,14 +352,8 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.cache_reclaimer.pending_location_limit_per_group_type",
      [](const std::string &value, ServerConfig *config) {
-         config->explicit_group_delete_limit_ = true;
          config->cache_reclaimer_pending_location_limit_per_group_type_ = std::stoull(value);
          return true;
-     }},
-    {"kvcm.cache_reclaimer.free_busy_enabled",
-     [](const std::string &value, ServerConfig *config) {
-         config->free_busy_enabled_ = value == "true";
-         return value == "true" || value == "false";
      }},
     {"kvcm.cache_reclaimer.free_busy_initial_backoff_ms",
      [](const std::string &value, ServerConfig *config) {
@@ -388,7 +373,6 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.cache_reclaimer.pending_bytes_limit_per_group_type",
      [](const std::string &value, ServerConfig *config) {
-         config->explicit_group_delete_limit_ = true;
          config->cache_reclaimer_pending_bytes_limit_per_group_type_ = std::stoull(value);
          return true;
      }},
@@ -567,15 +551,6 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         return false;
     }
     ResolveMetricsPrefix();
-    if (explicit_group_delete_limit_) {
-        const auto limit = GetDeleteLimits().cluster;
-        fprintf(stderr,
-                "Reclaimer per-group/type limits apply to non-PACE storage and groups with adaptive reclaim disabled. "
-                "Adaptive PACE groups use kvcm.delete_admission.cluster_locations=%llu and "
-                "kvcm.delete_admission.cluster_bytes=%llu per endpoint.\n",
-                static_cast<unsigned long long>(limit.locations),
-                static_cast<unsigned long long>(limit.bytes));
-    }
     return ResolveMetricsEnvTags();
 }
 
@@ -644,7 +619,6 @@ void ServerConfig::UpdateDefaultConfig() {
         entry.second.clear();
     advertised_host_.clear();
     delete_limit_overrides_.clear();
-    explicit_group_delete_limit_ = false;
     service_grpc_max_threads_ = 0;
     service_grpc_max_receive_message_bytes_ = kDefaultGrpcMaxReceiveMessageBytes;
     service_grpc_memory_quota_bytes_ = 0;
@@ -683,13 +657,12 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
-    free_busy_enabled_ = true;
     free_busy_initial_backoff_ms_ = 50;
     free_busy_max_backoff_ms_ = DeleteLimits::kDefaultMaxBackoffMs;
     free_busy_retry_memory_limit_bytes_ = DeleteLimits::kDefaultRetryMemoryLimitBytes;
     cache_reclaimer_inflight_delete_timeout_ms_ = 60000;
-    cache_reclaimer_pending_location_limit_per_group_type_ = 40000;
-    cache_reclaimer_pending_bytes_limit_per_group_type_ = 2ULL * 1024 * 1024 * 1024 * 1024;
+    cache_reclaimer_pending_location_limit_per_group_type_ = DeleteLimits::kDefaultPendingLocationLimitPerGroupType;
+    cache_reclaimer_pending_bytes_limit_per_group_type_ = DeleteLimits::kDefaultPendingBytesLimitPerGroupType;
     cache_reclaimer_pending_delete_handler_limit_ = 1024;
     cache_reclaimer_pending_bytes_limit_ = 4ULL * 1024 * 1024 * 1024 * 1024;
     cache_reclaimer_group_lru_max_sampling_size_ = 65536;
