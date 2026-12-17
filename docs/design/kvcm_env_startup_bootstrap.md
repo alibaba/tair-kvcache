@@ -193,7 +193,9 @@ MetaIndexer 配置包括 `meta_storage_backend_config`、`max_key_count`、`mute
 
 先检查环境变量是否有效：JSON 格式和字段类型是否正确、必填字段是否齐全、Storage 的 `unique_name` 是否重复。首次初始化时，已有同名 Storage 若配置冲突会报错；显式同步时，同名 PACE Storage 的 `media_type` 不能改变。
 
-普通启动的 bootstrap 失败后每隔 5 秒重试，最多重试 2 次。仍失败时会停止自动初始化，**KVCM 服务继续运行**；可根据容器标准输出或标准错误中的 bootstrap 日志排查。手工执行 `--reconcile` 出错时会直接返回，不会自动重试。
+普通启动时，bootstrap 每次失败后等待 5 秒再试，直到初始化成功、KVCM 进程退出或启动脚本收到停止信号。等待期间 KVCM 继续运行。如果 TairMempool 尚未注册有效地址，后续重试会复用配置匹配的 Storage，等缺失的 Storage 添加成功后再创建 Group，无需重启 KVCM。
+
+配置错误也会持续触发重试，可通过容器标准输出或标准错误中的 bootstrap 日志排查。手工执行 `bootstrap`（含 `--reconcile`）时，启动脚本的重试机制不生效。
 
 日志不会打印完整 Redis URI 或密码。
 
