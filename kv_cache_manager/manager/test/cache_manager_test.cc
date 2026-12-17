@@ -12947,6 +12947,86 @@ TEST_F(HostCacheStateWithoutP2PTest, MambaIgnoresWindowGroupForLocalTairAndPeerM
     Verify(CacheManager::QueryType::QT_UNSPECIFIED);
 }
 
+TEST_F(HostCacheStateWithoutP2PTest, SwaIgnoresAuxiliaryGroupsForLocalTairAndPeerMatches) {
+    Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
+            {LocationSpecInfo("full", 512),
+             LocationSpecInfo("swa", 512),
+             LocationSpecInfo("draft", 512),
+             LocationSpecInfo("draft_swa", 512)},
+            {LocationSpecGroup("Full", {"full"}),
+             LocationSpecGroup("WindowSWA", {"swa"}),
+             LocationSpecGroup("Draft", {"draft"}),
+             LocationSpecGroup("DraftSWA", {"draft_swa"})},
+            127);
+    // Window is 2 blocks (ceil(127 / 64)). Local F has a gap at 102; local W has a gap at 104.
+    // Auxiliary Draft/DraftSWA specs are sparse and must neither block a valid F/W match
+    // nor substitute for missing F/W specs.
+    Report(101, {"full", "swa"});
+    Report(102, {"swa", "draft", "draft_swa"});
+    Report(103, {"full", "swa"});
+    Report(104, {"full", "draft", "draft_swa"});
+    AddTair(102, "full");
+    AddTair(103, "swa");
+    Report(104, {"swa"}, true);
+
+    // local=1; readable Tair fills 102 full so global reaches 3; Tair + P2P fills 104 swa so global reaches 4.
+    Verify(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA);
+    Verify(CacheManager::QueryType::QT_UNSPECIFIED);
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, SwaAuxiliaryOnlyHostDoesNotCrowdOutTopKForTairCompletion) {
+    Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
+            {LocationSpecInfo("full", 512), LocationSpecInfo("swa", 512), LocationSpecInfo("draft", 512)},
+            {LocationSpecGroup("Full", {"full"}),
+             LocationSpecGroup("WindowSWA", {"swa"}),
+             LocationSpecGroup("Draft", {"draft"})},
+            127);
+    const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
+    const std::string host_b = "10.0.0.2:8080";
+    InitializeEventReporter(instance_id_, host_a, proto::meta::ST_EVENT_REPORT_L1P5);
+    InitializeEventReporter(instance_id_, host_b, proto::meta::ST_EVENT_REPORT_L1P5);
+
+    ReportFrom(host_a, proto::meta::ST_EVENT_REPORT_L1P5, 101, {"draft"});
+    ReportFrom(host_b, proto::meta::ST_EVENT_REPORT_L1P5, 101, {"full"});
+    AddTair(101, "swa");
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+
+    for (auto type : {CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA, CacheManager::QueryType::QT_UNSPECIFIED}) {
+        auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(),
+                                                               instance_id_,
+                                                               type,
+                                                               {101},
+                                                               {"mem"},
+                                                               1,
+                                                               {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
+    }
+
+    // When only host_a reports Draft on key 102 and Tair holds both Full and Window,
+    // host_a can still be chosen as a pure-Tair fallback candidate.
+    ReportFrom(host_a, proto::meta::ST_EVENT_REPORT_L1P5, 102, {"draft"});
+    AddTair(102, "full");
+    AddTair(102, "swa");
+    auto [ec, pure_tair_matches] =
+        cache_manager_->GetHostCacheState(request_context_.get(),
+                                          instance_id_,
+                                          CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
+                                          {102},
+                                          {"mem"},
+                                          1,
+                                          {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, pure_tair_matches.size());
+    EXPECT_EQ(0, pure_tair_matches[0].local);
+    EXPECT_EQ(1, pure_tair_matches[0].global);
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, SwaRequiresBothFullGroupsBeforeMatchingWindow) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
             {LocationSpecInfo("full0", 512), LocationSpecInfo("full1", 512), LocationSpecInfo("swa", 512)},
