@@ -72,16 +72,73 @@ TEST_F(CacheLocationTest, OptionalSpecAccessors) {
             out = 42;
             return i == 1;
         }
+        bool TryGetSpecUriSize(size_t i, size_t &out) const noexcept override {
+            out = 13;
+            return i == 1;
+        }
+        bool TryHasSpecParam(size_t i, std::string_view key, bool &out) const noexcept override {
+            out = key == "size";
+            return i == 1;
+        }
     };
     CacheLocation loc(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://s"}});
     std::string_view host;
     uint64_t size = 0;
+    size_t uri_size = 0;
+    bool has_param = true;
     EXPECT_FALSE(loc.TryGetSpecHostName(0, host) || loc.TryGetSpecSize(0, size));
+    EXPECT_TRUE(loc.TryGetSpecUriSize(0, uri_size) && uri_size == std::string_view("file://s").size());
+    EXPECT_FALSE(loc.TryHasSpecParam(0, "size", has_param));
     const auto storage = std::make_shared<Storage>();
     loc.set_spec_storage(storage);
     EXPECT_EQ(storage.get(), loc.spec_storage());
     EXPECT_TRUE(loc.TryGetSpecHostName(1, host) && host == "s");
     EXPECT_TRUE(loc.TryGetSpecSize(1, size) && size == 42);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(1, uri_size) && uri_size == 13u);
+    EXPECT_TRUE(loc.TryHasSpecParam(1, "size", has_param) && has_param);
+    EXPECT_TRUE(loc.TryHasSpecParam(1, "alloc_generation", has_param) && !has_param);
+}
+
+TEST_F(CacheLocationTest, EventReportSpecStorageCachedAccessors) {
+    CacheLocation loc;
+    const std::string with_size = "event_report://host/mem?size=64";
+    const std::string no_size = "event_report://host/mem";
+    const std::string zero_port = "event_report://host:0/mem?size=16";
+    const std::string with_port = "event_report://host:8080/mem?size=32";
+    const std::string bad_port = "event_report://host:-1/mem?size=16";
+    loc.set_location_specs({
+        {"s0", with_size},
+        {"s1", no_size},
+        {"s2", zero_port},
+        {"s3", with_port},
+        {"s4", bad_port},
+    });
+    std::string_view host;
+    uint64_t size = 999;
+    size_t uri_size = 0;
+    EXPECT_TRUE(loc.TryGetSpecHostName(0, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(0, size) && size == 64u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(0, uri_size) && uri_size == with_size.size());
+
+    size = 999;
+    EXPECT_TRUE(loc.TryGetSpecHostName(1, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(1, size) && size == 0u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(1, uri_size) && uri_size == no_size.size());
+
+    size = 999;
+    EXPECT_TRUE(loc.TryGetSpecHostName(2, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(2, size) && size == 16u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(2, uri_size) && uri_size == zero_port.size());
+
+    size = 999;
+    EXPECT_FALSE(loc.TryGetSpecHostName(3, host));
+    EXPECT_TRUE(loc.TryGetSpecSize(3, size) && size == 32u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(3, uri_size) && uri_size == with_port.size());
+
+    size = 999;
+    EXPECT_FALSE(loc.TryGetSpecHostName(4, host));
+    EXPECT_FALSE(loc.TryGetSpecSize(4, size));
+    EXPECT_TRUE(loc.TryGetSpecUriSize(4, uri_size) && uri_size == bad_port.size());
 }
 
 TEST_F(CacheLocationTest, EventReportSharingAndChargeAtUriLimit) {

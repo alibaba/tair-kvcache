@@ -398,9 +398,16 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     adaptive_locations->emplace_back(block_key, iter->second);
                     continue; // This storage batch owns its physical Free and CAD.
                 }
-                const auto has_reclaim_protocol = [](const CacheLocation &loc) {
+                const auto has_reclaim_protocol = [&scratch](const CacheLocation &loc) {
                     for (size_t i = 0; i < loc.SpecCount(); ++i) {
-                        if (RequiresReclaimProtocol(loc.SpecUriString(i))) {
+                        bool has_param = false;
+                        if (loc.TryHasSpecParam(i, "alloc_generation", has_param)) {
+                            if (has_param) {
+                                return true;
+                            }
+                            continue;
+                        }
+                        if (RequiresReclaimProtocol(loc.SpecUriView(i, scratch))) {
                             return true;
                         }
                     }

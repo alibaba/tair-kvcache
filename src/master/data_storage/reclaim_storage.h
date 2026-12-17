@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,7 +24,7 @@ struct ReclaimProviderCount {
 
 bool UsesReclaimClusterQuota(DataStorageType type);
 bool SupportsAdaptiveDelete(const DataStorageBackend &backend);
-bool RequiresReclaimProtocol(const std::string &uri);
+bool RequiresReclaimProtocol(std::string_view uri);
 std::string GetReclaimClusterEndpoint(const StorageConfig &config);
 ReclaimProviderCount GetReclaimProviderCount(const std::weak_ptr<DataStorageBackend> &source);
 

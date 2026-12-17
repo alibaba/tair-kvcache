@@ -80,12 +80,19 @@ struct FreeBusyTask {
         // A batch also retains the storage name from the first URI.
         std::string scratch;
         const size_t spec_count = loc.SpecCount();
-        const size_t first_uri_size = spec_count == 0 ? 0 : loc.SpecUriView(0, scratch).size();
-        uint64_t bytes = IdBytes(loc.id(), instance_size, first_uri_size);
+        size_t first_uri_size = 0;
+        uint64_t specs_bytes = 0;
         for (size_t i = 0; i < spec_count; ++i) {
-            bytes += sizeof(std::string) + 32 + 2 * loc.SpecUriView(i, scratch).size();
+            size_t uri_size = 0;
+            if (!loc.TryGetSpecUriSize(i, uri_size)) {
+                uri_size = loc.SpecUriView(i, scratch).size();
+            }
+            if (i == 0) {
+                first_uri_size = uri_size;
+            }
+            specs_bytes += sizeof(std::string) + 32 + 2 * uri_size;
         }
-        return bytes;
+        return IdBytes(loc.id(), instance_size, first_uri_size) + specs_bytes;
     }
     // Installed before submission. Feedback is applied to the original admission.
     std::function<void(const std::string &, uint64_t)> on_feedback;

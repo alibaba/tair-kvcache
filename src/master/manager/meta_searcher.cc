@@ -58,6 +58,9 @@ bool TryGetLocationSpecSize(std::string_view uri_string, std::uint64_t &size) {
 
 std::uint64_t GetLocationSpecsSize(const CacheLocation &location) {
     std::uint64_t total = 0;
+    if (location.GetValidatedTotalSize(total)) {
+        return total;
+    }
     std::string scratch;
     for (size_t i = 0; i < location.SpecCount(); ++i) {
         std::uint64_t size = 0;

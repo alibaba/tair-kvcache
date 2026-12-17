@@ -4303,3 +4303,51 @@ TEST_F(SchedulePlanExecutorTest, TestPollAsyncDeleteStatusNullReadyFallback) {
     auto deferred = std::async(std::launch::deferred, []() { return PlanExecuteResult{EC_OK, "deferred"}; });
     EXPECT_EQ(std::future_status::deferred, PollAsyncDeleteStatus(deferred, nullptr));
 }
+
+TEST_F(SchedulePlanExecutorTest, TestDeleteAdmissionAndRecordBytesSkipSpecMaterialization) {
+    struct FastOnlyStorage final : LocationSpecStorage {
+        size_t SpecCount() const noexcept override { return 2; }
+        uint32_t SpecNameId(size_t) const noexcept override { return 0; }
+        void AppendSpecUri(size_t, std::string &) const override { ADD_FAILURE() << "unexpected URI materialization"; }
+        size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
+        bool TryGetSpecHostName(size_t, std::string_view &out_host) const noexcept override {
+            out_host = "pace_s";
+            return true;
+        }
+        bool TryGetSpecUriSize(size_t index, size_t &out_size) const noexcept override {
+            out_size = index == 0 ? 40u : 48u;
+            return true;
+        }
+    };
+
+    const std::shared_ptr<const LocationSpecStorage> storage = std::make_shared<FastOnlyStorage>();
+    CacheLocation nfs_loc;
+    nfs_loc.set_id("loc_nfs");
+    nfs_loc.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
+    nfs_loc.set_spec_storage(storage);
+    nfs_loc.set_validated_total_size(256);
+
+    DeleteLimits limits;
+    limits.protocol = true;
+    const std::shared_ptr<DeleteAdmission> admission =
+        std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
+    DeleteDemand demand;
+    const DeleteTargetCost nfs_cost =
+        admission->Describe(nfs_loc, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", demand);
+    EXPECT_EQ(256u, nfs_cost.size.bytes);
+    EXPECT_EQ(0u, nfs_cost.retry_bytes);
+
+    CacheLocation pace_loc;
+    pace_loc.set_id("loc_pace");
+    pace_loc.set_type(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+    pace_loc.set_spec_storage(storage);
+    pace_loc.set_validated_total_size(512);
+    const uint64_t expected_record_bytes = FreeBusyTask::IdBytes(pace_loc.id(), kTestInstanceName.size(), 40u) +
+                                           (sizeof(std::string) + 32 + 2 * 40u) + (sizeof(std::string) + 32 + 2 * 48u);
+    EXPECT_EQ(expected_record_bytes, FreeBusyTask::RecordBytes(pace_loc, kTestInstanceName.size()));
+    const DeleteTargetCost pace_cost =
+        admission->Describe(pace_loc, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", demand);
+    EXPECT_EQ(512u, pace_cost.size.bytes);
+    EXPECT_EQ("pace_s", pace_cost.storage);
+    EXPECT_EQ(expected_record_bytes, pace_cost.retry_bytes);
+}
