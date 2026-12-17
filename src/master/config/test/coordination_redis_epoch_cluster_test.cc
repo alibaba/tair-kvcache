@@ -232,6 +232,8 @@ TEST_F(CoordinationRedisEpochClusterTest, ReadyReportsMatchingLeaseTtlWithoutRen
     EXPECT_TRUE(owner.empty());
     EXPECT_EQ(0u, observed_epoch);
     EXPECT_TRUE(payload.empty());
+    EXPECT_EQ(EC_MISMATCH, backend.UpdateEpochLease("leader", "A", Action::Renew, 5000, epoch));
+    EXPECT_EQ(EC_MISMATCH, backend.UpdateEpochLease("leader", "A", Action::Acquire, 5000, epoch));
     ASSERT_EQ(EC_OK, backend.UpdateEpochLease("leader", "A", Action::Release, 0, epoch));
 }
 

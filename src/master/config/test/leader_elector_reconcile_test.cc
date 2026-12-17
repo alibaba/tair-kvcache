@@ -888,6 +888,25 @@ TEST_F(LeaderReconcileTest, HandoffReleaseFailureDoesNotReopenAdmissionOrCampaig
     EXPECT_EQ(1, backend->epoch_releases);
 }
 
+TEST_F(LeaderReconcileTest, CampaignNeverRenewsARevokedEpochAfterFailedRelease) {
+    elector->EnableBootTimeLeaseClock();
+    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    const auto epoch = elector->ServingEpoch();
+    ASSERT_NE(0u, epoch);
+    backend->epoch_release_error = EC_TIMEOUT;
+    ASSERT_EQ(EC_TIMEOUT, elector->HandoffRelease(epoch));
+    Reconcile();
+    elector->SetCampaignEnabled(true);
+    elector->next_can_campaign_time_us_.store(0);
+    backend->epoch_release_error = EC_OK;
+    backend->after_epoch_renew = [] { ADD_FAILURE() << "renewed a revoked epoch"; };
+    Acquire();
+    EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
+    ExpectBackendUnlocked();
+}
+
 TEST_F(LeaderReconcileTest, HandoffDoesNotReleaseReplacementAuthority) {
     elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
     Acquire();

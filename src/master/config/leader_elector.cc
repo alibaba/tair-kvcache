@@ -265,6 +265,15 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
             // A retry of an acquisition whose response was lost retains its original expiry.
             auto deadline = current_value.empty() ? current_time + lease_timeout_us_ : expire_time_ms * 1000;
             if (boot_time_lease_clock_.load() && !current_value.empty()) {
+                bool revoked;
+                {
+                    std::lock_guard guard(transition_mutex_);
+                    revoked = granted_epoch <= granted_epoch_;
+                }
+                if (revoked) {
+                    ReleaseLock(granted_epoch);
+                    return;
+                }
                 // The discovery timestamp is in wall time. Renew the same epoch
                 // instead of translating it across clocks after a lost reply.
                 const auto renew_begin = LeaseNowUs();

@@ -417,6 +417,7 @@ ErrorCode CoordinationRedisBackend::UpdateEpochLease(
     static constexpr const char *script = R"(
         -- kvcm:coordination:epoch_lease
         local holder = redis.call('GET', KEYS[1])
+        if holder and ARGV[1] ~= 'release' and redis.call('PTTL', KEYS[1]) <= 0 then return 'stale' end
         local epoch = redis.call('GET', KEYS[2])
         if ARGV[1] == 'acquire' then
             if holder then
@@ -855,7 +856,10 @@ ErrorCode CoordinationRedisBackend::CreateValue(const std::string &key, const st
         return EC_TIMEOUT;
     }
     std::string created;
-    auto ec = handle->Eval("return redis.call('SETNX', KEYS[1], ARGV[1])", {GetRedisKVKey(key)}, {value}, created);
+    auto ec = handle->Eval("-- kvcm:coordination:create_value\nreturn redis.call('SETNX', KEYS[1], ARGV[1])",
+                           {GetRedisKVKey(key)},
+                           {value},
+                           created);
     if (ec != EC_OK) {
         return ec;
     }
