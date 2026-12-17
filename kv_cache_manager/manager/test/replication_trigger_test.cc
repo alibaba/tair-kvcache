@@ -339,6 +339,13 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMaxOverDrainingSpecs) {
     Serve({12}, {location});
     ASSERT_EQ(1u, trigger_->queue_.size());
     ASSERT_EQ(5000, trigger_->queue_.front().deadline_ms);
+    // src_specs 必须逐个拷全：BatchSubmit 依据它决定复制哪些 spec，少一个就少一份数据。
+    const auto &task = trigger_->queue_.front();
+    ASSERT_EQ(3u, task.src_specs.size());
+    for (size_t i = 0; i < task.src_specs.size(); ++i) {
+        EXPECT_EQ("TP" + std::to_string(i), task.src_specs[i].name());
+        EXPECT_EQ(MakeBackendUri(12, static_cast<int>(i) + 1), task.src_specs[i].uri());
+    }
 
     // 全部 spec 都未排空时不复制。
     draining_backend_->SetDeadlinePattern({0, 0, 0});

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -87,6 +88,8 @@ public:
     struct StorageLocationExistResult {
         std::unordered_set<const CacheLocation *> missing;
         std::unordered_set<const CacheLocation *> unknown;
+        // Only for opt-in diagnostics: one missing GA can invalidate a multi-spec location.
+        std::unordered_map<const CacheLocation *, std::vector<std::string>> audit_missing_uris;
 
         StorageLocationExistState GetState(const CacheLocation *loc) const {
             if (missing.empty() && unknown.empty()) {
@@ -108,6 +111,10 @@ public:
         void Merge(const StorageLocationExistResult &other) {
             missing.insert(other.missing.begin(), other.missing.end());
             unknown.insert(other.unknown.begin(), other.unknown.end());
+            for (const auto &entry : other.audit_missing_uris) {
+                auto &uris = audit_missing_uris[entry.first];
+                uris.insert(uris.end(), entry.second.begin(), entry.second.end());
+            }
         }
     };
 
@@ -194,16 +201,17 @@ public:
                                   const BlockMask &input_mask,
                                   const CheckLocDataExistFunc &check_loc_data_exist,
                                   const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
-    ErrorCode BatchGetBestLocationByBackendWithStorageCheck(
-        RequestContext *request_context,
-        const KeyVector &keys,
-        LocationsPerKey &out_locations,
-        SelectLocationPolicy *policy,
-        const std::vector<BackendSelector> &selectors,
-        const std::vector<std::string> &requested_spec_names,
-        const BlockMask &input_mask,
-        const CheckLocDataExistFunc &check_loc_data_exist,
-        const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
+    ErrorCode
+    BatchGetBestLocationByBackendWithStorageCheck(RequestContext *request_context,
+                                                  const KeyVector &keys,
+                                                  LocationsPerKey &out_locations,
+                                                  SelectLocationPolicy *policy,
+                                                  const std::vector<BackendSelector> &selectors,
+                                                  const std::vector<std::string> &requested_spec_names,
+                                                  const BlockMask &input_mask,
+                                                  const CheckLocDataExistFunc &check_loc_data_exist,
+                                                  const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                                  const std::string &audit_instance_id = "") const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,

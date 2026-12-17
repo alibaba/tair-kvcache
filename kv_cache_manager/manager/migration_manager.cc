@@ -24,6 +24,7 @@
 #include "kv_cache_manager/event/spec_events/migration_event.h"
 #include "kv_cache_manager/manager/data_storage_selector.h"
 #include "kv_cache_manager/manager/meta_searcher.h"
+#include "kv_cache_manager/manager/replication_audit.h"
 #include "kv_cache_manager/meta/cache_location.h"
 #include "kv_cache_manager/meta/common.h"
 #include "kv_cache_manager/meta/meta_indexer.h"
@@ -795,6 +796,9 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
         return EC_ERROR;
     }
 
+    LogReplicationAudit("copy_mapping", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
+        AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, src_uris, dst_uris);
+    });
     // 提交 copy 任务。
     CacheLocationCopyRequest copy_req;
     copy_req.instance_id = ctx.instance_id;
@@ -898,6 +902,18 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
             submit_count = slots_available;
             for (std::size_t i = submit_count; i < group.slots.size(); ++i) {
                 results[group.slots[i]] = EC_OUT_OF_LIMIT;
+                const auto &request = group.batch[i];
+                LogReplicationAudit("replica_skipped",
+                                    request.instance_id,
+                                    request.block_key,
+                                    trace_id,
+                                    [&](ReplicationAuditWriter &writer) {
+                                        AuditString(writer, "src_location_id", request.src_location_id);
+                                        AuditString(writer, "reason", "concurrency_limit");
+                                        writer.Key("max_concurrency");
+                                        writer.Uint64(copy_limit.max_concurrency);
+                                        AuditSpecs(writer, "source_specs", request.src_specs);
+                                    });
             }
         }
         if (submit_count == 0) {
@@ -1448,6 +1464,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 continue;
             }
 
+            LogReplicationAudit(
+                "copy_mapping", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
+                    AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, item->src_uris, item->dst_uris);
+                });
             CacheLocationCopyRequest copy_req;
             copy_req.instance_id = ctx.instance_id;
             copy_req.block_key = ctx.block_key;
@@ -1541,6 +1561,11 @@ bool MigrationManager::IsSourceLocationServing(const CopyTaskContext &ctx) const
 }
 
 void MigrationManager::RecordCopySubmission(const CopyTaskContext &ctx, const std::string &trace_id) {
+    LogReplicationAudit("copy_submitted", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
+        AuditString(writer, "src_location_id", ctx.src_location_id);
+        AuditString(writer, "dst_location_id", ctx.dst_location_id);
+        AuditString(writer, "bytes", std::to_string(ctx.total_bytes));
+    });
     // Record acceptance before exposing the future to the completion consumer.
     stat_copy_submitted_.fetch_add(1, std::memory_order_relaxed);
     if (metrics_enabled_) {
@@ -1579,6 +1604,15 @@ void MigrationManager::CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
 void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
                                               const std::string &fail_reason,
                                               bool record_completion) {
+    LogReplicationAudit(record_completion ? "copy_failed" : "copy_rejected",
+                        ctx.instance_id,
+                        ctx.block_key,
+                        "",
+                        [&](ReplicationAuditWriter &writer) {
+                            AuditString(writer, "src_location_id", ctx.src_location_id);
+                            AuditString(writer, "dst_location_id", ctx.dst_location_id);
+                            AuditString(writer, "reason", fail_reason);
+                        });
     ReleaseAsyncCopyCredit(ctx);
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
@@ -1687,6 +1721,14 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             ctx.block_key, ctx.src_storage_name, ctx.dst_storage_name, duration_ms, ctx.total_bytes, true, "");
         event_manager_->Publish(ev);
     }
+    // Only publish success after the destination is SERVING and metadata is synced.
+    LogReplicationAudit("copy_completed", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
+        AuditString(writer, "src_location_id", ctx.src_location_id);
+        AuditString(writer, "dst_location_id", ctx.dst_location_id);
+        AuditString(writer, "bytes", std::to_string(ctx.total_bytes));
+        writer.Key("duration_ms");
+        writer.Int64(duration_ms);
+    });
     KVCM_LOG_INFO("migration completed: instance %s block_key %ld dst_loc %s retention %d",
                   ctx.instance_id.c_str(),
                   ctx.block_key,

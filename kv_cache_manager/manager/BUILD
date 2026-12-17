@@ -1,6 +1,18 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "replication_audit",
+    hdrs = ["replication_audit.h"],
+    deps = [
+        "//kv_cache_manager/common:env_util",
+        "//kv_cache_manager/common:jsonizable",
+        "//kv_cache_manager/common:logger",
+        "//kv_cache_manager/common:standard_uri",
+        "//kv_cache_manager/meta:cache_location",
+    ],
+)
+
+cc_library(
     name = "hash_util",
     hdrs = [
         "hash_util.h",
@@ -16,6 +28,7 @@ cc_library(
         "cache_manager.h",
     ],
     deps = [
+        ":replication_audit",
         "//kv_cache_manager/meta:meta_indexer",
         ":cache_garbage_collector",
         ":cache_location_view",
@@ -138,6 +151,7 @@ cc_library(
         "meta_searcher_manager.h",
     ],
     deps = [
+        ":replication_audit",
         "//kv_cache_manager/meta:meta_indexer",
         ":select_location_policy",
         "//kv_cache_manager/common",
@@ -166,6 +180,7 @@ cc_library(
     srcs = ["migration_manager.cc"],
     hdrs = ["migration_manager.h"],
     deps = [
+        ":replication_audit",
         "//kv_cache_manager/meta:meta_indexer",
         ":data_storage_selector",
         ":meta_searcher",
@@ -186,6 +201,7 @@ cc_library(
     srcs = ["replication_trigger.cc"],
     hdrs = ["replication_trigger.h"],
     deps = [
+        ":replication_audit",
         ":migration_manager",
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:env_util",
