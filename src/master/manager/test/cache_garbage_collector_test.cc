@@ -2325,7 +2325,15 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     EXPECT_EQ(1, scan_calls.size());
 
     release_blocker.set_value();
-    ASSERT_EQ(std::future_status::ready, gc->inflight_deletes_.front().future.wait_for(std::chrono::seconds(1)));
+    // The executor fulfills the promise before publishing the flag polled by GC.
+    const auto &pending = gc->inflight_deletes_.front();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (PollAsyncDeleteStatus(pending.future, pending.ready) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(std::future_status::ready, PollAsyncDeleteStatus(pending.future, pending.ready));
+    ASSERT_EQ(std::future_status::ready, pending.future.wait_for(std::chrono::seconds::zero()));
     gc->RunOneTick();
     EXPECT_TRUE(gc->inflight_deletes_.empty());
     EXPECT_EQ(2, scan_calls.size());
