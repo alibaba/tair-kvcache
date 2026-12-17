@@ -56,6 +56,7 @@ cc_test(
     }),
     linkstatic = True,
     deps = [
+        "//kv_cache_manager/client:client_impl",
         "//kv_cache_manager/client/src/internal/config",
         "//kv_cache_manager/client/src/internal/sdk",
         "//kv_cache_manager/common:lock_free_thread_pool",
