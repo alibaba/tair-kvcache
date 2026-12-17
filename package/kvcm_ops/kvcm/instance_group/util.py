@@ -413,9 +413,9 @@ class InstanceGroup(JsonData):
                  extra_info: str = "",
                  event_report_storage_candidates=None,
                  revisit_interval_buckets: str = "",
-                 adaptive_reclaim_enabled: bool = None,
-                 adaptive_reclaim_locations_per_provider: int = 0,
-                 adaptive_reclaim_bytes_per_provider: int = 0,
+                 adaptive_reclaim_enabled: bool = True,
+                 adaptive_reclaim_locations_scale: float = 0.0,
+                 adaptive_reclaim_bytes_scale: float = 0.0,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -429,8 +429,8 @@ class InstanceGroup(JsonData):
         self._event_report_storage_candidates = event_report_storage_candidates or []
         self._revisit_interval_buckets = revisit_interval_buckets
         self._adaptive_reclaim_enabled = adaptive_reclaim_enabled
-        self._adaptive_reclaim_locations_per_provider = adaptive_reclaim_locations_per_provider
-        self._adaptive_reclaim_bytes_per_provider = adaptive_reclaim_bytes_per_provider
+        self._adaptive_reclaim_locations_scale = adaptive_reclaim_locations_scale
+        self._adaptive_reclaim_bytes_scale = adaptive_reclaim_bytes_scale
         self.check()
 
     def check(self):
@@ -442,12 +442,13 @@ class InstanceGroup(JsonData):
                 json.loads(self._extra_info)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"extra_info must be valid JSON, got: '{self._extra_info}'") from exc
-        if self._adaptive_reclaim_enabled is not None and not isinstance(self._adaptive_reclaim_enabled, bool):
+        if not isinstance(self._adaptive_reclaim_enabled, bool):
             raise RuntimeError("adaptive_reclaim_enabled must be a boolean")
-        for name in ("adaptive_reclaim_locations_per_provider", "adaptive_reclaim_bytes_per_provider"):
+        import math
+        for name in ("adaptive_reclaim_locations_scale", "adaptive_reclaim_bytes_scale"):
             value = getattr(self, "_" + name)
-            if type(value) is not int or not 0 <= value < (1 << 64):
-                raise RuntimeError(f"{name} must be an unsigned 64-bit integer")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise RuntimeError(f"{name} must be a non-negative finite number")
         if self._revisit_interval_buckets:
             try:
                 parse_bucket_boundaries(self._revisit_interval_buckets)
@@ -469,12 +470,11 @@ class InstanceGroup(JsonData):
             "extra_info": self._extra_info,
             "revisit_interval_buckets": self._revisit_interval_buckets,
         }
-        if self._adaptive_reclaim_enabled is not None:
-            data["adaptive_reclaim_enabled"] = self._adaptive_reclaim_enabled
-        if self._adaptive_reclaim_locations_per_provider:
-            data["adaptive_reclaim_locations_per_provider"] = self._adaptive_reclaim_locations_per_provider
-        if self._adaptive_reclaim_bytes_per_provider:
-            data["adaptive_reclaim_bytes_per_provider"] = self._adaptive_reclaim_bytes_per_provider
+        data["adaptive_reclaim_enabled"] = self._adaptive_reclaim_enabled
+        if self._adaptive_reclaim_locations_scale > 0:
+            data["adaptive_reclaim_locations_scale"] = float(self._adaptive_reclaim_locations_scale)
+        if self._adaptive_reclaim_bytes_scale > 0:
+            data["adaptive_reclaim_bytes_scale"] = float(self._adaptive_reclaim_bytes_scale)
         if self._event_report_storage_candidates:
             data["event_report_storage_candidates"] = self._event_report_storage_candidates
         return data
@@ -502,9 +502,9 @@ class InstanceGroup(JsonData):
         revisit_interval_buckets = json_data.get("revisit_interval_buckets", "")
         return cls(name, storage_candidates, instance_group_quota, quota_group_name, max_instance_count,
                    cache_config, user_data, version, extra_info, event_report_storage_candidates,
-                   revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled"),
-                   int(json_data.get("adaptive_reclaim_locations_per_provider", 0)),
-                   int(json_data.get("adaptive_reclaim_bytes_per_provider", 0)))
+                   revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled", True),
+                   float(json_data.get("adaptive_reclaim_locations_scale", 0.0)),
+                   float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)))
 
 # create or update
 
@@ -691,19 +691,19 @@ def parse_instance_group_args(is_create: bool):
 
     parser.add_argument(
         "--adaptive_reclaim_enabled",
-        choices=["true", "false", "inherit"],
-        default="inherit" if is_create else argparse.SUPPRESS,
-        help="Enable adaptive reclaim for this group, restore legacy limits, or inherit the server default."
+        choices=["true", "false"],
+        default="true" if is_create else argparse.SUPPRESS,
+        help="Enable adaptive reclaim for this group (default: true) or disable to restore legacy limits."
     )
     parser.add_argument(
-        "--adaptive_reclaim_locations_per_provider", type=int, default=0 if is_create else argparse.SUPPRESS,
-        help="In-flight Locations per healthy provider. Set 0 to use the default (1800)."
+        "--adaptive_reclaim_locations_scale", type=float, default=0.0 if is_create else argparse.SUPPRESS,
+        help="Scale factor (> 0) applied to backend-reported baseline reclaim Locations. Set 0 to use default (1.0)."
     )
     parser.add_argument(
-        "--adaptive_reclaim_bytes_per_provider", type=int, default=0 if is_create else argparse.SUPPRESS,
-        help="In-flight bytes per healthy provider. Set 0 to use the default (50 GiB)."
+        "--adaptive_reclaim_bytes_scale", type=float, default=0.0 if is_create else argparse.SUPPRESS,
+        help="Scale factor (> 0) applied to backend-reported baseline reclaim bytes. Set 0 to use default (1.0)."
     )
     args = parser.parse_args()
     if hasattr(args, "adaptive_reclaim_enabled"):
-        args.adaptive_reclaim_enabled = {"true": True, "false": False, "inherit": None}[args.adaptive_reclaim_enabled]
+        args.adaptive_reclaim_enabled = args.adaptive_reclaim_enabled == "true"
     return args

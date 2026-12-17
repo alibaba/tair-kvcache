@@ -190,17 +190,14 @@ kvcm.cache_reclaimer.del_batch_size=1000
 # 不取消底层删除。默认 60000ms。
 kvcm.cache_reclaimer.inflight_delete_timeout_ms=60000
 
-# 非 Tair Mempool 存储和关闭自适应回收的组按 Instance Group × BaseStorageType 使用以下水位驱逐上限。
+# 未实现自适应回收的存储后端和关闭自适应回收的组按 Instance Group × BaseStorageType 使用以下水位驱逐上限。
 kvcm.cache_reclaimer.pending_location_limit_per_group_type=40000
 kvcm.cache_reclaimer.pending_bytes_limit_per_group_type=2199023255552
 
-# 水位驱逐、主动 GC、TrimCache 的自适应回收启动默认值。修改启动参数需重启。
-# 实例组可在线用 adaptive_reclaim_enabled 覆盖，未设置时继承这里的值。
-# false 恢复原有删除上限，停用集群共享额度、动态调速和 busy 重试。
-kvcm.cache_reclaimer.free_busy_enabled=true
+# 自适应回收开关在实例组级别通过 InstanceGroup.adaptive_reclaim_enabled 控制（默认 true，可通过 UpdateInstanceGroup 在线切换）。
 # 首次本地退避（毫秒），必须为正且不超过下面的单次上限。
 kvcm.cache_reclaimer.free_busy_initial_backoff_ms=50
-# 单次本地退避上限（毫秒）。达到上限后仍可重试。Meta 可建议等待更久，整批启动重试的总时限为 30 秒。
+# 单次本地退避上限（毫秒）。达到上限后仍可重试。后端可建议等待更久，整批启动重试的总时限为 30 秒。
 kvcm.cache_reclaimer.free_busy_max_backoff_ms=5000
 # 全进程共享的重试记录预留上限（字节），默认 512 MiB。首发也占预留。
 kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
@@ -209,11 +206,11 @@ kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
 kvcm.cache_reclaimer.pending_delete_handler_limit=1024
 kvcm.cache_reclaimer.pending_bytes_limit=4398046511104
 
-# 每个进程内，开启自适应回收的组三路删除按 mempool 接入地址共享硬上限，默认 24,576 个 Location、2 TiB 待删数据。
-# 每个健康 Provider 默认提供 1,800 个 Location、50 GiB 在途额度，仍受以下集群硬上限约束。
-# 可在线修改实例组的 adaptive_reclaim_locations_per_provider 和 adaptive_reclaim_bytes_per_provider。
-# 两项均为 InstanceGroup 顶层字段，省略或填 0 使用该项默认值。
-kvcm.delete_admission.cluster_locations=24576
+# 每个进程内，开启自适应回收的组三路删除按存储实例共享硬上限，默认 40,000 个 Location、2 TiB 待删数据。
+# 存储后端可上报当前建议的基准在途负载容量，仍受以下硬上限约束；后端未上报时不施加动态基准限制。
+# 可在线修改实例组的 adaptive_reclaim_locations_scale 和 adaptive_reclaim_bytes_scale 对基准容量按倍率缩放。
+# 两项均为 InstanceGroup 顶层字段，省略或填 0 使用默认倍率 1.0。
+kvcm.delete_admission.cluster_locations=40000
 kvcm.delete_admission.cluster_bytes=2199023255552
 
 # 每个来源可独立设置 requests、locations、bytes。0 表示该维度不限。

@@ -70,10 +70,10 @@ def main():
         current._revisit_interval_buckets = args.revisit_interval_buckets
     if hasattr(args, "adaptive_reclaim_enabled"):
         current._adaptive_reclaim_enabled = args.adaptive_reclaim_enabled
-    if hasattr(args, "adaptive_reclaim_locations_per_provider"):
-        current._adaptive_reclaim_locations_per_provider = args.adaptive_reclaim_locations_per_provider
-    if hasattr(args, "adaptive_reclaim_bytes_per_provider"):
-        current._adaptive_reclaim_bytes_per_provider = args.adaptive_reclaim_bytes_per_provider
+    if hasattr(args, "adaptive_reclaim_locations_scale"):
+        current._adaptive_reclaim_locations_scale = args.adaptive_reclaim_locations_scale
+    if hasattr(args, "adaptive_reclaim_bytes_scale"):
+        current._adaptive_reclaim_bytes_scale = args.adaptive_reclaim_bytes_scale
     current.check()
     current_version = current._version
     current._version += 1

@@ -78,7 +78,6 @@ struct CacheReclaimerAsyncDeleteConfig {
     std::uint64_t pending_bytes_limit_per_group_type{2ULL * 1024 * 1024 * 1024 * 1024};
     std::uint64_t pending_delete_handler_limit{1024};
     std::uint64_t pending_bytes_limit{4ULL * 1024 * 1024 * 1024 * 1024};
-    bool free_busy_enabled{true};
     uint64_t free_busy_initial_backoff_ms{50};
     uint64_t free_busy_retry_memory_limit_bytes{DeleteLimits::kDefaultRetryMemoryLimitBytes};
 };

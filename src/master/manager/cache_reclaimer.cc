@@ -41,7 +41,6 @@
 #include "src/master/config/trigger_strategy.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
-#include "src/master/data_storage/reclaim_storage.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/spec_events/cache_reclaim_event.h"
@@ -1565,8 +1564,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     }
     const auto group =
         registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
-    selected.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
-    selected.per_provider = ReclaimWindowPerProvider(group.get());
+    selected.adaptive = group ? group->adaptive_reclaim_enabled() : true;
+    selected.scale = ReclaimWindowScale(group.get());
     if (!eligibility_only &&
         !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer, selected.adaptive)) {
         RecordPendingLimitReject(ins_gr, "process");
@@ -1800,10 +1799,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 const auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
                 DeleteBlockReason reason = DeleteBlockReason::Limit;
                 bool fits_alone = false;
-                const bool uses_cluster_quota = UsesReclaimClusterQuota(base_type);
                 const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota &&
-                                                uses_cluster_quota &&
-                                                selected.adaptive.value_or(admission.limits.protocol);
+                                                cost.adaptive_backend && selected.adaptive;
                 if (!admission.TryAppend(
                         DeleteSource::Reclaimer, selected, cost, &reason, check_empty_window ? &fits_alone : nullptr)) {
                     deferred_by_quota = deferred_by_quota || fits_alone;
@@ -1816,7 +1813,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 }
                 const auto location_bytes = cost.size.bytes;
                 if (output) {
-                    output->expected_location_values[block_idx].push_back(uses_cluster_quota ? loc.ToJsonString() : "");
+                    output->expected_location_values[block_idx].push_back(cost.adaptive_backend ? loc.ToJsonString()
+                                                                                                : "");
                 }
                 loc_id_vec.emplace_back(loc.id());
                 out_location_counts_by_type[type_idx] = SaturatingAdd(out_location_counts_by_type[type_idx], 1);

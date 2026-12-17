@@ -465,7 +465,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
 
         InstanceScanEntry &entry = instances_[instance_index_];
         const auto group = registry_manager_->GetInstanceGroupConfig(entry.instance_group);
-        const auto adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+        const bool adaptive = group ? group->adaptive_reclaim_enabled() : true;
         const auto remaining = schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive);
         if (!remaining) {
             ++entry.inflight_throttled_tick_count;
@@ -925,8 +925,8 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                                                                                    const InstanceGroup *group) {
     ScanDeleteActions actions;
     auto &demand = actions.executor_request.demand;
-    demand.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
-    demand.per_provider = ReclaimWindowPerProvider(group);
+    demand.adaptive = group ? group->adaptive_reclaim_enabled() : true;
+    demand.scale = ReclaimWindowScale(group);
     actions.event_report_request.demand.adaptive = demand.adaptive;
     actions.executor_request.instance_id = instance_id;
     actions.executor_request.authoritative_read = true;

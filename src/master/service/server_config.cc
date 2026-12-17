@@ -101,7 +101,6 @@ DeleteLimits ServerConfig::GetDeleteLimits() const {
     limits.cluster.bytes = override_value("cluster_bytes", limits.cluster.bytes);
     limits.reclaimer_per_group_type = {cache_reclaimer_pending_location_limit_per_group_type_,
                                        cache_reclaimer_pending_bytes_limit_per_group_type_};
-    limits.protocol = free_busy_enabled_;
     limits.initial_backoff_ms = free_busy_initial_backoff_ms_;
     limits.max_backoff_ms = free_busy_max_backoff_ms_;
     limits.retry_memory_bytes = free_busy_retry_memory_limit_bytes_;
@@ -365,11 +364,6 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_pending_location_limit_per_group_type_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.free_busy_enabled",
-     [](const std::string &value, ServerConfig *config) {
-         config->free_busy_enabled_ = value == "true";
-         return value == "true" || value == "false";
-     }},
     {"kvcm.cache_reclaimer.free_busy_initial_backoff_ms",
      [](const std::string &value, ServerConfig *config) {
          return ParseBackoffMs(value, config->free_busy_initial_backoff_ms_);
@@ -553,9 +547,9 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
     if (explicit_group_delete_limit_) {
         const auto limit = GetDeleteLimits().cluster;
         fprintf(stderr,
-                "Reclaimer per-group/type limits apply to non-PACE storage and groups with adaptive reclaim disabled. "
-                "Adaptive PACE groups use kvcm.delete_admission.cluster_locations=%llu and "
-                "kvcm.delete_admission.cluster_bytes=%llu per endpoint.\n",
+                "Reclaimer per-group/type limits apply to storage backends without adaptive reclaim and groups with "
+                "adaptive reclaim disabled. Adaptive reclaim storage buckets use "
+                "kvcm.delete_admission.cluster_locations=%llu and kvcm.delete_admission.cluster_bytes=%llu.\n",
                 static_cast<unsigned long long>(limit.locations),
                 static_cast<unsigned long long>(limit.bytes));
     }
@@ -666,7 +660,6 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
-    free_busy_enabled_ = true;
     free_busy_initial_backoff_ms_ = 50;
     free_busy_max_backoff_ms_ = DeleteLimits::kDefaultMaxBackoffMs;
     free_busy_retry_memory_limit_bytes_ = DeleteLimits::kDefaultRetryMemoryLimitBytes;
