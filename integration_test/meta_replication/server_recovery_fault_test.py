@@ -4,7 +4,6 @@ import base64
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import socket
@@ -12,7 +11,6 @@ import sys
 import time
 import unittest
 from unittest import mock
-import urllib.request
 
 from integration_test.meta_replication import server_failover_test as failover
 from integration_test.meta_replication import server_recovery_test as recovery
@@ -57,18 +55,6 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
         with mock.patch.dict(os.environ, {"TMPDIR": str(temporary)}):
             super()._start(node, extra_settings)
 
-    def _node_values(self, node):
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
-            text = response.read().decode()
-        values = {}
-        for line in text.splitlines():
-            if 'instance_id=' in line:
-                continue
-            match = re.match(r"\w*meta_replication_(\w+)\{[^}]*\}\s+(\S+)", line)
-            if match:
-                values[match[1]] = float(match[2])
-        return values
-
     def _kill_together(self, *nodes):
         processes = [self.processes.pop(node) for node in nodes]
         for process in processes:
@@ -82,20 +68,6 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
             path = self.root / name
             shutil.rmtree(path, ignore_errors=True)
             self.assertFalse(path.exists(), f"backup was not removed: {path}")
-
-    def _assert_unavailable(self, *nodes):
-        self._wait(lambda: all(self._status(self._post(node, "listStorage")) == "SERVER_NOT_LEADER"
-                               and self._node_values(node).get("campaign_eligible") == 0 for node in nodes))
-        deadline = time.monotonic() + 2 * self.lease_ms / 1000 + 0.5
-        while time.monotonic() < deadline:
-            for node in nodes:
-                self.assertIsNone(self.processes[node].poll(), f"node {node} exited; logs: {self.root}")
-                response = self._query(node, self.KEY)
-                self.assertEqual("SERVER_NOT_LEADER", self._status(response), response)
-                values = self._node_values(node)
-                self.assertEqual(0, values.get("campaign_eligible"), values)
-                self.assertEqual(0, values.get("serving_epoch"), values)
-            time.sleep(0.1)
 
     def _seed_download_fixture(self, count=256):
         for begin in range(0, count, 32):
@@ -153,6 +125,61 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
         return partial
 
 
+class FreshClusterTest(ServerRecoveryFaultTestBase):
+    bootstrap_from_startup = True
+
+    def test_empty_registry_bootstraps_one_primary_and_hot_standby(self):
+        self.assertFalse(self.redis.keys("kvcache_registry:*"))
+        for node in (0, 1):
+            self._start(node, {"kvcm.meta_recovery.enabled": "false"})
+
+        def primary():
+            statuses = [self._status(self._post(node, "listStorage")) for node in (0, 1)]
+            return statuses if sorted(statuses) == ["OK", "SERVER_NOT_LEADER"] else None
+
+        source = self._wait(primary).index("OK")
+        standby = 1 - source
+        self.assertEqual({self.INSTANCE: self.INSTANCE}, self.redis.hgetall("kvcache_registry:replication-it:instance"))
+        # Without automatic recovery an empty peer can join only before the first change.
+        self._wait(lambda: self._caught_up(source, minimum=0))
+        locations = self._write(source, self.KEY)
+        self._wait(lambda: self._caught_up(source))
+        self._wait(lambda: self._node_values(standby).get("campaign_eligible") == 1)
+        self._kill(source)
+        self._wait(lambda: self._status(self._post(standby, "listStorage")) == "OK")
+        self._expect_locations(standby, self.KEY, locations)
+
+    def test_late_standby_recovers_writes_made_before_joining(self):
+        self._start(1)
+        self._wait(lambda: self._status(self._post(1, "listStorage")) == "OK")
+        original = self._write(1, self.KEY)
+        self._wait(lambda: self._replication_values().get("published_records", 0) >= 2)
+        self._start(0)
+        self._wait(lambda: self._recovery_complete(0) and self._caught_up())
+        fresh = self._write(1, self.KEY + 1)
+        self._wait(lambda: self._caught_up(minimum=4))
+        self._kill(1)
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
+        self._expect_locations(0, self.KEY, original)
+        self._expect_locations(0, self.KEY + 1, fresh)
+
+    def test_invalid_seed_or_nonempty_directory_does_not_claim_baseline(self):
+        invalid = json.loads(self.startup.read_text())
+        invalid["bootstrap_instance"]["instance_group_name"] = "another-group"
+        bad_config = self.root / "invalid.json"
+        bad_config.write_text(json.dumps(invalid))
+        self._start(0, {"kvcm.startup_config": bad_config})
+        self._assert_unavailable(0)
+        self._stop(0)
+        directory = self.root / "source"
+        directory.mkdir()
+        (directory / "old-history").touch()
+        self._start(1)
+        self._assert_unavailable(1)
+        self.assertFalse(self.redis.keys("kvcache_registry:*"))
+        self.assertFalse(self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.bootstrap*"))
+
+
 class ServerRecoveryFaultTest(ServerRecoveryFaultTestBase):
     def test_corrupt_standby_rocks_manifest_is_replaced_after_sigkill(self):
         self._boot_pair()
@@ -206,23 +233,17 @@ class ServerRecoveryFaultTest(ServerRecoveryFaultTestBase):
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
         self._expect_locations(0, self.KEY + 3, fresh)
 
-    def test_crash_after_initial_bootstrap_before_first_ready_blocks_empty_restart(self):
-        # The first leader reads startup config after claiming its baseline and before publishing Ready.
-        pipe = self.root / "paused-startup"
-        os.mkfifo(pipe)
-        self._start(1, {"kvcm.startup_config": pipe})
-        marker = self._wait(lambda: self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.bootstrap/*"))[0]
-        claimed = self.redis.hgetall(marker)
-        self.assertTrue(claimed["owner"])
-        holder = self.redis.command("GET", "kvcm_replication-it_lock:_TAIR_KVCM_LEADER_KEY/column-0")
-        self.assertEqual(claimed["owner"], holder)
-        self.assertFalse(self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready"))
-        self._kill(1)
-        self._start(0, {"kvcm.meta_replication.baseline_id": "different-before-ready"})
-        self._start(1)
-        self._assert_unavailable(0, 1)
-        self.assertEqual(claimed, self.redis.hgetall(marker))
-        self.assertFalse(self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready"))
+    def test_preseeded_registry_is_not_overwritten_by_stale_startup_config(self):
+        key = "kvcache_registry:replication-it:storage"
+        registered = self.redis.hgetall(key)
+        self.assertIn("files", registered)
+        stale = json.loads(self.startup.read_text())
+        stale["storage_config"]["storage_spec"]["root_path"] = str(self.root / "stale") + "/"
+        self.startup.write_text(json.dumps(stale))
+        self._boot_pair()
+        self.assertEqual(registered, self.redis.hgetall(key))
+        self._write(1, self.KEY)
+        self._wait(self._caught_up)
 
     def test_double_sigkill_preserves_both_disks_and_elects_one_primary(self):
         self._boot_pair()

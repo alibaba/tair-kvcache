@@ -144,9 +144,9 @@ protected:
         receiver_callbacks.validate_stream = [this](const auto &) {
             return authorized_.load() && stream_authorized_.load();
         };
-        receiver_callbacks.open_instance = [this](const auto &origin) {
+        receiver_callbacks.open_instance = [this](const auto &origin, const auto &admitted) {
             ++store_open_calls_;
-            return store_->OpenInstance(origin);
+            return store_->OpenInstance(origin, admitted);
         };
         receiver_callbacks.apply_batch = [this](const auto &id, auto lane, auto first, const auto &mutations) {
             return store_->ApplyBatch(id, lane, first, mutations);
@@ -469,7 +469,9 @@ TEST_F(MetadataBootstrapTest, SourceLossAfterAdmitKeepsCompletedMemoryAvailableF
     authorized_.store(false);
     sender_->StopSource();
     release.set_value();
-    ASSERT_TRUE(Wait([&] { return Complete() && !receiver_->RecoveryRunning(); }));
+    ASSERT_TRUE(Wait([&] { return Complete() && !receiver_->GetRecoverySnapshot().finishing; }));
+    EXPECT_TRUE(receiver_->GetRecoverySnapshot().finish_unconfirmed);
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
     EXPECT_EQ(0, cancel_calls_.load());
     std::vector<MetadataReplicationOrigin> origins;
     ASSERT_EQ(EC_OK, store_->GetHotOrigins(origins));
@@ -501,6 +503,60 @@ TEST_F(MetadataBootstrapTest, MissingFinishReplyDoesNotDelayMemoryReadyOrDestroy
     MetadataStoreRuntime runtime;
     ASSERT_EQ(EC_OK, store_->TakeHotRuntime(origin_.instance_id, runtime));
     EXPECT_NE(nullptr, runtime.local);
+}
+
+TEST_F(MetadataBootstrapTest, MemoryCompletionDoesNotEndAnOutstandingStandbyRegistration) {
+    allow_selection_.store(false);
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return selections_.load() > 0; }));
+    const auto pending = receiver_->GetRecoverySnapshot();
+    EXPECT_EQ(Controller::RecoveryState::kComplete, pending.state);
+    EXPECT_TRUE(pending.finishing);
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
+    allow_selection_.store(true);
+    ASSERT_TRUE(Wait([&] { return !receiver_->GetRecoverySnapshot().finishing; }));
+    EXPECT_FALSE(receiver_->GetRecoverySnapshot().finish_unconfirmed);
+    Update("registered");
+    EXPECT_TRUE(Wait([&] { return Value() == "registered"; }));
+    EXPECT_EQ(1, exports_.load());
+}
+
+TEST_F(MetadataBootstrapTest, UnconfirmedRegistrationKeepsTakeoverMemoryButRequiresALiveStreamForAnActiveSource) {
+    allow_selection_.store(false);
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return selections_.load() > 0; }));
+    // The selection may have committed despite a lost reply. The next authority
+    // check also fails, so the source never resumes the transport.
+    authorized_.store(false);
+    ASSERT_TRUE(Wait([&] { return !receiver_->GetRecoverySnapshot().finishing; }));
+    const auto recovery = receiver_->GetRecoverySnapshot();
+    ASSERT_EQ(Controller::RecoveryState::kComplete, recovery.state);
+    ASSERT_TRUE(recovery.finish_unconfirmed);
+    std::vector<MetadataReplicationOrigin> hot;
+    ASSERT_EQ(EC_OK, store_->GetHotOrigins(hot));
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams(hot));
+    EXPECT_EQ("baseline", Value());
+
+    authorized_.store(true);
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams(hot, recovery.finish_unconfirmed));
+    auto stub = wire::MetadataReplicationService::NewStub(
+        grpc::CreateChannel(receiver_endpoint_, grpc::InsecureChannelCredentials()));
+    wire::OpenSessionRequest open;
+    metadata_replication_detail::EncodeOrigin(origin_, *open.mutable_origin());
+    open.set_requires_existing_baseline(true);
+    wire::OpenSessionResponse opened;
+    grpc::ClientContext open_context;
+    ASSERT_TRUE(stub->OpenSession(&open_context, open, &opened).ok());
+    ASSERT_EQ(wire::OK, opened.status().code());
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams(hot, recovery.finish_unconfirmed));
+    wire::GetProgressRequest progress;
+    progress.set_instance_id(origin_.instance_id);
+    progress.set_session_id(opened.session_id());
+    wire::GetProgressResponse response;
+    grpc::ClientContext context;
+    ASSERT_TRUE(stub->GetProgress(&context, progress, &response).ok());
+    ASSERT_EQ(wire::OK, response.status().code());
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams(hot, recovery.finish_unconfirmed));
 }
 
 TEST_F(MetadataBootstrapTest, CancellingAnAlreadyCompletedRecoveryPreservesHotRuntime) {
@@ -748,6 +804,30 @@ TEST_F(MetadataBootstrapTest, RestartedPeerReplaysRetainedWindowWithoutExporting
         EXPECT_EQ(value, Value());
         EXPECT_EQ(1, exports_.load());
     }
+}
+
+TEST_F(MetadataBootstrapTest, OversizedRecordRevokesStreamingPeerAndCanBeRecoveredFromCheckpoint) {
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] {
+        const auto streams = sender_->GetSnapshot();
+        return Complete() && streams.size() == 1 && streams.front().state == MetadataReplicationState::kStreaming &&
+               streams.front().memory == streams.front().published;
+    }));
+    const std::string large(9000, 'x');
+    ASSERT_EQ(EC_OK, rocks_->Put(nullptr, {1}, {{}}, {{{"BP#value", large}}}).front());
+    ASSERT_TRUE(rocks_->SyncAll());
+    Update(large);
+    EXPECT_FALSE(buffer_->Stats(origin_.instance_id).capture_failed);
+    ASSERT_TRUE(Wait([&] { return !receiver_->HasHealthyReceiverStreams(); }));
+    receiver_->FreezeReceiver();
+    store_->ResetForRecovery();
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return Complete() && receiver_->HasHealthyReceiverStreams(); }))
+        << receiver_->GetRecoverySnapshot().error;
+    EXPECT_EQ(2, exports_.load());
+    EXPECT_EQ(large, Value());
+    Update("streaming-again");
+    EXPECT_TRUE(Wait([&] { return Value() == "streaming-again"; }));
 }
 
 TEST_F(MetadataBootstrapTest, UnsendableWindowRecordFallsBackToCheckpointOnRetry) {

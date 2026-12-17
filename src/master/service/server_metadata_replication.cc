@@ -1,12 +1,14 @@
 #include <algorithm>
 #include <cinttypes>
 #include <filesystem>
+#include <map>
 
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/coordination_backend.h"
+#include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
@@ -14,9 +16,11 @@
 #include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/metadata_replication.h"
 #include "src/master/service/admin_service_impl.h"
+#include "src/master/service/debug_service_impl.h"
 #include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/replication/metadata_replication.h"
@@ -28,12 +32,15 @@ bool Server::InitMetadataReplication() {
     MetadataReplicaStore::Options store_options;
     store_options.storage_uri = config_.MetaReplicationStorageUri();
     store_options.recovery_inbox.max_bytes = static_cast<size_t>(config_.MetaRecoveryInboxBytes());
+    store_options.recovery_inbox.max_batch_records = config_.MetaReplicationMaxBatchRecords();
+    store_options.recovery_inbox.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     store_options.recovery_scan_batch_size = config_.MetaRecoveryScanBatchSize();
     store_options.recovery_cancelled = [this] { return stop_.load(); };
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
     MetadataReplicationBuffer::Options buffer_options;
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
-    metadata_replication_buffer_ = std::make_shared<MetadataReplicationBuffer>(buffer_options);
+    buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
+    std::atomic_store(&metadata_replication_buffer_, std::make_shared<MetadataReplicationBuffer>(buffer_options));
     MetadataReplicationController::Options options;
     options.peer_endpoint = config_.MetaReplicationPeerEndpoint();
     options.group_id = config_.MetaReplicationGroupId();
@@ -44,13 +51,14 @@ bool Server::InitMetadataReplication() {
     options.rpc_timeout_ms = config_.MetaReplicationRpcTimeoutMs();
     options.retry_interval_ms = config_.MetaReplicationRetryIntervalMs();
     options.recovery_timeout_ms = config_.MetaRecoveryTimeoutMs();
+    options.recovery_work_directory = config_.MetaRecoveryWorkDirectory();
     options.recovery_max_snapshot_bytes = config_.MetaRecoveryMaxSnapshotBytes();
     options.recovery_chunk_bytes = config_.MetaRecoveryChunkBytes();
     options.recovery_bytes_per_second = config_.MetaRecoveryBytesPerSecond();
     MetadataReplicationController::Callbacks callbacks;
     callbacks.validate_source = [this](const auto &origin) { return ValidateReplicationSource(origin); };
-    callbacks.open_instance = [store = metadata_replica_store_](const auto &origin) {
-        return store->OpenInstance(origin);
+    callbacks.open_instance = [store = metadata_replica_store_](const auto &origin, const auto &admitted) {
+        return store->OpenInstance(origin, admitted);
     };
     callbacks.apply_batch = [store = metadata_replica_store_](
                                 const auto &instance_id, uint32_t lane, uint64_t first, const auto &mutations) {
@@ -62,7 +70,8 @@ bool Server::InitMetadataReplication() {
     callbacks.get_backup_status = [store = metadata_replica_store_](const auto &instance_id) {
         return store->GetBackupStatus(instance_id);
     };
-    callbacks.source_accepted = [this](const auto &) {
+    callbacks.source_accepted = [this](const auto &origin) {
+        metadata_replica_store_->ConfirmInitialOrigin(origin);
         metadata_bound_source_.store(true);
         metadata_campaign_eligible_.store(false);
         leader_elector_->SetCampaignEnabled(false);
@@ -87,7 +96,15 @@ bool Server::InitMetadataReplication() {
         }
         return ToPbError<proto::admin::ErrorCode>(ec);
     });
-    meta_impl_->SetReadyLeaderProvider([this](NodeEndpointInfo &info) { return GetReadyMetadataNode(info); });
+    const auto ready = [this](NodeEndpointInfo &info) { return GetReadyMetadataNode(info); };
+    meta_impl_->SetReadyLeaderProvider(ready);
+    admin_impl_->SetReadyLeaderProvider(ready);
+    if (debug_impl_) {
+        debug_impl_->SetMetadataRequestGate(meta_impl_);
+    }
+    if (optimizer_event_service_) {
+        optimizer_event_service_->SetMetadataRequestGate(meta_impl_);
+    }
     return true;
 }
 
@@ -163,7 +180,9 @@ bool Server::StartMetadataReplication() {
     }
     MetadataReplicationBuffer::Options buffer_options;
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
-    metadata_replication_buffer_ = std::make_shared<MetadataReplicationBuffer>(buffer_options);
+    buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
+    const auto buffer = std::make_shared<MetadataReplicationBuffer>(buffer_options);
+    std::atomic_store(&metadata_replication_buffer_, buffer);
     MetadataReplicationOrigin base;
     base.group_id = config_.MetaReplicationGroupId();
     base.baseline_id = config_.MetaReplicationBaselineId();
@@ -173,19 +192,19 @@ bool Server::StartMetadataReplication() {
     metadata_history_id_ = base.history_id;
     base.leader_epoch = epoch;
     std::vector<MetadataReplicationOrigin> origins;
-    const auto prepared = indexers->PrepareHotReplicationSource(base, metadata_replication_buffer_, origins);
+    const auto prepared = indexers->PrepareHotReplicationSource(base, buffer, origins);
     if (prepared != EC_OK) {
         KVCM_LOG_ERROR("metadata replication source preparation failed, ec=%d", prepared);
         return false;
     }
     if (leader_elector_->CurrentLeaseEpoch() != epoch) {
-        metadata_replication_buffer_->Stop();
+        buffer->Stop();
         return false;
     }
     std::vector<MetadataReplicationStreamSpec> streams;
     streams.reserve(origins.size());
     for (auto &origin : origins) {
-        streams.push_back({std::move(origin), metadata_replication_buffer_});
+        streams.push_back({std::move(origin), buffer});
     }
     return metadata_replication_->StartSource({base.source_id, epoch}, streams);
 }
@@ -215,30 +234,71 @@ ErrorCode Server::AuthorizeReplicationBootstrap(const std::string &source_id, ui
     return ec;
 }
 
-bool Server::HasFreshMetadataDirectories() const {
-    RequestContext context("metadata-empty-baseline-check");
-    const auto [ec, groups] = registry_manager_->ListInstanceGroup(&context);
-    if (ec != EC_OK || groups.empty()) {
+namespace {
+bool HasFreshMetadataDirectory(const InstanceGroup &group) {
+    const auto cache = group.cache_config();
+    const auto indexer = cache ? cache->meta_indexer_config() : nullptr;
+    const auto storage = indexer ? indexer->GetMetaStorageBackendConfig() : nullptr;
+    if (!storage || !storage->GetMemoryPrimary() || storage->GetStorageType() != META_CACHED_BACKEND_TYPE_STR) {
         return false;
     }
-    for (const auto &group : groups) {
-        const auto cache = group->cache_config();
-        const auto indexer = cache ? cache->meta_indexer_config() : nullptr;
-        const auto storage = indexer ? indexer->GetMetaStorageBackendConfig() : nullptr;
-        if (!storage || !storage->GetMemoryPrimary() || storage->GetStorageType() != META_CACHED_BACKEND_TYPE_STR) {
-            return false;
-        }
-        const auto uri = StandardUri::FromUri(storage->GetStorageUri());
-        if (!uri.Valid() || uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR || uri.GetPath().empty()) {
-            return false;
-        }
-        std::error_code error;
-        const bool exists = std::filesystem::exists(uri.GetPath(), error);
-        if (error || (exists && !std::filesystem::is_empty(uri.GetPath(), error)) || error) {
-            return false;
-        }
+    const auto uri = StandardUri::FromUri(storage->GetStorageUri());
+    if (!uri.Valid() || uri.GetProtocol() != META_ROCKS_BACKEND_TYPE_STR ||
+        uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR ||
+        (!uri.GetParam("cache_type").empty() && uri.GetParam("cache_type") != META_LOCAL_BACKEND_TYPE_STR) ||
+        !std::filesystem::path(uri.GetPath()).is_absolute()) {
+        return false;
     }
-    return true;
+    std::error_code error;
+    const bool exists = std::filesystem::exists(uri.GetPath(), error);
+    return !error && (!exists || (std::filesystem::is_directory(uri.GetPath(), error) &&
+                                  std::filesystem::is_empty(uri.GetPath(), error) && !error));
+}
+} // namespace
+
+bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
+    RegistryManager::InstanceCatalog instances;
+    RegistryManager::GroupCatalog groups;
+    std::map<std::string, StorageConfig> storages;
+    if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages) != EC_OK) {
+        return false;
+    }
+    if (!groups.empty()) {
+        return !instances.empty() && std::all_of(groups.begin(), groups.end(), [](const auto &entry) {
+            return HasFreshMetadataDirectory(*entry.second);
+        });
+    }
+
+    // No registered instance can be created through the client APIs until a leader is Ready.
+    // Read the explicit seed without writing to the shared registry or opening a database.
+    std::error_code error;
+    if (!storages.empty() || StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() != "redis" ||
+        !std::filesystem::is_regular_file(config_.startup_config(), error) ||
+        !StartupConfigLoader::Read(config_.startup_config(), startup)) {
+        KVCM_INTERVAL_LOG_WARN(100, "empty metadata registry requires shared Redis and explicit startup config");
+        return false;
+    }
+    const auto &group = startup.instance_group();
+    const auto &storage = startup.storage_config();
+    const auto *instance = startup.bootstrap_instance();
+    std::string invalid;
+    if (!instance || !storage.ValidateRequiredFields(invalid) || !group.ValidateRequiredFields(invalid) ||
+        group.storage_candidates() != std::vector<std::string>{storage.global_unique_name()} ||
+        instance->instance_group_name() != group.name() ||
+        instance->quota_group_name() != group.global_quota_group_name() ||
+        instance->state() != InstanceInfo::State::kServing || instance->instance_id().empty() ||
+        instance->disable_write_session() || IsKvMetaInstance(*instance) || instance->block_size() <= 0 ||
+        !instance->model_deployment().ValidateRequiredFields(invalid) || instance->location_spec_infos().empty() ||
+        !std::all_of(instance->location_spec_infos().begin(),
+                     instance->location_spec_infos().end(),
+                     [&](const auto &spec) { return spec.ValidateRequiredFields(invalid) && spec.size() > 0; }) ||
+        !HasFreshMetadataDirectory(group)) {
+        KVCM_INTERVAL_LOG_WARN(100, "invalid metadata bootstrap configuration or nonempty RocksDB directory");
+        return false;
+    }
+    MetaRocksBackend probe;
+    const auto &backend = group.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    return probe.Init(instance->instance_id(), backend) == EC_OK && probe.IsMemoryPrimaryBackup();
 }
 
 bool Server::StartMetadataRoleMonitor() {
@@ -347,8 +407,6 @@ void Server::RefreshMetadataRole() {
         }
         std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
         if (!recovery_lock.owns_lock() || metadata_role_.load() != role) {
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
             return;
         }
         if (metadata_recovery_loading_.load() || metadata_replication_->RecoveryRunning()) {
@@ -374,8 +432,15 @@ void Server::RefreshMetadataRole() {
             hot = cache_manager_->ValidateHotReplica(*adopted) == EC_OK;
         } else {
             hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
-                  (metadata_replication_->HasHealthyReceiverStreams(origins) || metadata_local_recovered_.load()) &&
-                  cache_manager_->ValidateHotReplica(origins) == EC_OK;
+                  (metadata_replication_->HasHealthyReceiverStreams(origins) || metadata_local_recovered_.load());
+            if (hot && !origins.empty() && role == MetadataRole::kPreparing) {
+                // Both processes may have read the empty registry before the winner registered the first instance.
+                RequestContext context("metadata-bootstrap-standby");
+                if (!registry_manager_->GetInstanceInfo(&context, origins.front().instance_id)) {
+                    hot = registry_manager_->DoRecoverOnce() == EC_OK;
+                }
+            }
+            hot = hot && cache_manager_->ValidateHotReplica(origins) == EC_OK;
         }
         if (hot) {
             const auto &copies = adopted ? *adopted : origins;
@@ -414,7 +479,8 @@ void Server::RefreshMetadataRole() {
         std::string legacy;
         const auto old_marker = coordination_backend_->GetValue(
             key + ".replication-bootstrap/" + config_.MetaReplicationBaselineId(), legacy);
-        if (bootstrap == EC_NOENT && old_marker == EC_NOENT && HasFreshMetadataDirectories() &&
+        StartupConfig startup;
+        if (bootstrap == EC_NOENT && old_marker == EC_NOENT && CheckMetadataBootstrap(startup) &&
             metadata_role_.load() == MetadataRole::kPreparing && !metadata_bound_source_.load()) {
             metadata_campaign_eligible_.store(true);
             leader_elector_->SetCampaignEnabled(true);
@@ -548,18 +614,28 @@ bool Server::PromoteMetadataPrimary() {
         }
     } else {
         // Only the first explicit empty baseline may initialize a cold process.
-        if (AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK ||
-            !HasFreshMetadataDirectories()) {
+        StartupConfig startup;
+        if (!CheckMetadataBootstrap(startup) ||
+            AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK) {
             return fail();
         }
-        if (registry_manager_->DoRecover() != EC_OK) {
+        if (registry_manager_->DoRecoverOnce() != EC_OK || leader_elector_->CurrentLeaseEpoch() != epoch) {
             return fail();
         }
-        if (!is_startup_loaded_) {
-            is_startup_loaded_ = true;
+        if (const auto *instance = startup.bootstrap_instance()) {
             StartupConfigLoader loader;
             loader.Init(registry_manager_);
-            if (!loader.Load(config_.startup_config())) {
+            RequestContext context("metadata-bootstrap");
+            if (!loader.Load(startup) || leader_elector_->CurrentLeaseEpoch() != epoch ||
+                registry_manager_->RegisterInstance(&context,
+                                                    instance->instance_group_name(),
+                                                    instance->instance_id(),
+                                                    instance->block_size(),
+                                                    instance->location_spec_infos(),
+                                                    instance->model_deployment(),
+                                                    instance->location_spec_groups(),
+                                                    instance->default_query_type(),
+                                                    instance->disable_write_session()) != EC_OK) {
                 return fail();
             }
         }
@@ -642,8 +718,13 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
     const char *pending = "active leader requests";
     ErrorCode result = EC_TIMEOUT;
     try {
+        // Let callbacks that already took a session or task finish under the current epoch.
         if (meta_impl_->DrainLeaderOnlyRequestsUntil(deadline) && admin_impl_->DrainLeaderOnlyRequestsUntil(deadline) &&
-            wait_until([&] { return background_lock.try_lock(); }) && still_leader() && Clock::now() < deadline) {
+            wait_until([&] { return background_lock.try_lock(); }) && wait_until([&] {
+                pending = "active background tasks";
+                return cache_manager_->SetPrimaryTasksPaused(true);
+            }) &&
+            still_leader() && Clock::now() < deadline) {
             metadata_background_paused_->store(true, std::memory_order_release);
             indexers = indexer_manager->GetIndexers();
             for (const auto &[_, indexer] : indexers) {
@@ -684,16 +765,7 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
         metadata_replication_->CancelHandoffTarget(target);
     }
 
-    if (release_started) {
-        message = result == EC_OK ? "Metadata leadership released after standby caught up"
-                                  : "Metadata leadership release was not confirmed; check the current Ready leader";
-        if (result == EC_OK) {
-            return EC_OK;
-        }
-        return result == EC_SERVICE_NOT_LEADER || result == EC_NOENT || result == EC_MISMATCH ? EC_SERVICE_NOT_LEADER
-                                                                                              : EC_IO_ERROR;
-    }
-    const bool reopened = leader_elector_->RunIfServingEpoch(epoch, [&] {
+    const bool reopened = !release_started && leader_elector_->RunIfServingEpoch(epoch, [&] {
         if (stop_.load()) {
             return;
         }
@@ -704,6 +776,20 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
         meta_impl_->PauseLeaderOnlyAdmission(false);
         admin_impl_->PauseLeaderOnlyAdmission(false);
     });
+    if (background_lock.owns_lock()) {
+        // On rollback the original epoch is valid again. After demotion queued
+        // tasks still carry the old epoch and must go through cancellation.
+        cache_manager_->SetPrimaryTasksPaused(false);
+    }
+    if (release_started) {
+        message = result == EC_OK ? "Metadata leadership released after standby caught up"
+                                  : "Metadata leadership release was not confirmed; check the current Ready leader";
+        if (result == EC_OK) {
+            return EC_OK;
+        }
+        return result == EC_SERVICE_NOT_LEADER || result == EC_NOENT || result == EC_MISMATCH ? EC_SERVICE_NOT_LEADER
+                                                                                              : EC_IO_ERROR;
+    }
     if (!reopened || stop_.load()) {
         message = "Metadata leadership changed during handoff";
         return EC_SERVICE_NOT_LEADER;

@@ -5,11 +5,13 @@
 #include <string>
 #include <utility>
 
+#include "src/master/common/error_code.h"
 #include "src/master/protocol/protobuf/admin_service.pb.h"
 #include "src/master/service/service_impl_base.h"
 
 namespace kv_cache_manager {
 class LeaderElector;
+class NodeEndpointInfo;
 
 class CacheManager;
 class MetricsReporter;
@@ -119,6 +121,9 @@ public:
                       proto::admin::CommonResponse *response);
     using LeaderHandoff = std::function<proto::admin::ErrorCode(std::string &)>;
     void SetLeaderHandoff(LeaderHandoff handoff) { leader_handoff_ = std::move(handoff); }
+    void SetReadyLeaderProvider(std::function<ErrorCode(NodeEndpointInfo &)> provider) {
+        ready_leader_provider_ = std::move(provider);
+    }
     void GetLeaderElectorConfig(RequestContext *request_context,
                                 const proto::admin::GetLeaderElectorConfigRequest *request,
                                 proto::admin::GetLeaderElectorConfigResponse *response);
@@ -137,6 +142,7 @@ private:
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<LeaderElector> leader_elector_;
     LeaderHandoff leader_handoff_;
+    std::function<ErrorCode(NodeEndpointInfo &)> ready_leader_provider_;
     const bool include_access_log_payload_;
 };
 

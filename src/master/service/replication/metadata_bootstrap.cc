@@ -225,7 +225,6 @@ struct MetadataBootstrap::Impl {
         };
         std::atomic<Terminal> terminal{Terminal::kRunning};
         std::string token;
-        uint64_t receiver_ticket = 0;
         std::string endpoint;
         std::string directory;
         Clock::time_point deadline;
@@ -361,6 +360,14 @@ struct MetadataBootstrap::Impl {
 
     bool Live(const std::shared_ptr<Client> &work) const {
         return !stopped.load() && !work->cancelled.load() && !work->pull_failed.load() && Clock::now() < work->deadline;
+    }
+
+    void WaitForRetry(const std::shared_ptr<Client> &work) const {
+        const auto until =
+            std::min(work->deadline, Clock::now() + std::chrono::milliseconds(options.retry_interval_ms));
+        while (Live(work) && Clock::now() < until) {
+            std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::milliseconds(100)));
+        }
     }
 
     template <typename Call>
@@ -518,8 +525,10 @@ struct MetadataBootstrap::Impl {
                 wire::RecoveryFileResponse response;
                 const auto begin = Clock::now();
                 if (!Rpc(work,
-                         [&](auto &context) { return work->stub->ReadRecoveryFile(&context, request, &response); }))
+                         [&](auto &context) { return work->stub->ReadRecoveryFile(&context, request, &response); })) {
+                    WaitForRetry(work);
                     continue;
+                }
                 if (response.status().code() != wire::OK || response.data().empty() ||
                     response.data().size() > request.max_bytes())
                     return false;
@@ -562,6 +571,7 @@ struct MetadataBootstrap::Impl {
             std::lock_guard lock(client_mutex);
             snapshot.state = success ? Controller::RecoveryState::kComplete : Controller::RecoveryState::kFailed;
             snapshot.error = success ? std::string{} : error;
+            snapshot.finishing = success;
         }
         if (callbacks.finished) {
             try {
@@ -570,10 +580,9 @@ struct MetadataBootstrap::Impl {
         }
     }
 
-    void FinishSource(const std::shared_ptr<Client> &work) {
+    bool FinishSource(const std::shared_ptr<Client> &work) {
         constexpr int64_t budget = 5000;
         work->deadline = Clock::now() + std::chrono::milliseconds(budget);
-        bool connected = false;
         try {
             wire::FinishRecoveryRequest request;
             request.set_recovery_token(work->token);
@@ -586,8 +595,7 @@ struct MetadataBootstrap::Impl {
                 if (Rpc(work,
                         [&](auto &context) { return work->stub->FinishRecovery(&context, request, &response); }) &&
                     response.status().code() == wire::OK) {
-                    connected = true;
-                    break;
+                    return true;
                 }
                 if (response.status().code() == wire::STALE_SESSION)
                     break;
@@ -597,12 +605,8 @@ struct MetadataBootstrap::Impl {
                     std::this_thread::sleep_for(
                         std::min<Clock::duration>(until - Clock::now(), std::chrono::milliseconds(100)));
             }
-            if (!connected && !work->cancelled.load() && !stopped.load() && hooks.invalidate_receiver &&
-                std::all_of(work->origins.begin(), work->origins.end(), [&](const auto &origin) {
-                    return callbacks.validate_recovery_source(origin);
-                }))
-                hooks.invalidate_receiver(work->receiver_ticket);
         } catch (...) {}
+        return false;
     }
 
     void ClientLoop(const std::shared_ptr<Client> &work, const std::string &receiver_endpoint) {
@@ -683,8 +687,10 @@ struct MetadataBootstrap::Impl {
                         break;
                     if (!Rpc(work, [&](auto &context) {
                             return work->stub->GetRecoveryManifest(&context, request, &manifest);
-                        }))
+                        })) {
+                        WaitForRetry(work);
                         continue;
+                    }
                     if (manifest.status().code() == wire::OK)
                         break;
                     if (manifest.status().code() != wire::NOT_READY)
@@ -699,6 +705,8 @@ struct MetadataBootstrap::Impl {
                     if (!Download(work, origin, manifest, checkpoint) ||
                         callbacks.load_baseline(origin.instance_id, work->token, &checkpoint, nullptr) != EC_OK)
                         throw std::runtime_error("cannot install or load recovery checkpoint");
+                    std::error_code ignored;
+                    std::filesystem::remove_all(checkpoint.directory, ignored);
                 }
                 const std::vector<uint64_t> target(manifest.target_sequences().begin(),
                                                    manifest.target_sequences().end());
@@ -720,7 +728,7 @@ struct MetadataBootstrap::Impl {
                 !std::all_of(work->origins.begin(),
                              work->origins.end(),
                              [&](const auto &origin) { return callbacks.validate_recovery_source(origin); }) ||
-                !hooks.admit_receiver || !hooks.admit_receiver(work->origins, work->receiver_ticket))
+                !hooks.admit_receiver || !hooks.admit_receiver(work->origins))
                 throw std::runtime_error("recovered receiver role was revoked");
             std::atomic_store(&admitted, std::make_shared<const std::vector<MetadataReplicationOrigin>>(work->origins));
             success = true;
@@ -757,7 +765,12 @@ struct MetadataBootstrap::Impl {
         success = work->terminal.load() == Client::Terminal::kSucceeded;
         if (success) {
             PublishClient(true, {});
-            FinishSource(work);
+            const bool confirmed = FinishSource(work);
+            {
+                std::lock_guard lock(client_mutex);
+                snapshot.finishing = false;
+                snapshot.finish_unconfirmed = !confirmed;
+            }
             work->cancelled.store(true);
         } else {
             work->cancelled.store(true);
@@ -822,7 +835,16 @@ bool MetadataBootstrap::Start(const std::string &source_endpoint, const std::str
     impl_->client = work;
     impl_->snapshot = {Controller::RecoveryState::kRunning, {}};
     std::atomic_store(&impl_->admitted, std::shared_ptr<const std::vector<MetadataReplicationOrigin>>{});
-    impl_->client_worker = std::thread([this, work, receiver_endpoint] { impl_->ClientLoop(work, receiver_endpoint); });
+    try {
+        impl_->client_worker =
+            std::thread([this, work, receiver_endpoint] { impl_->ClientLoop(work, receiver_endpoint); });
+    } catch (const std::system_error &) {
+        impl_->client.reset();
+        impl_->snapshot = {Controller::RecoveryState::kFailed, "cannot start recovery worker"};
+        std::error_code ignored;
+        std::filesystem::remove_all(work->directory, ignored);
+        return false;
+    }
     return true;
 }
 

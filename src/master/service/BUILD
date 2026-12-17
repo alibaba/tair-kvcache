@@ -241,6 +241,7 @@ cc_library(
     ]),
     deps = [
         ":grpc_wrapper",
+        ":service_impl_base",
         "//src/master/common",
         "//src/master/config",
         "//src/master/data_storage",

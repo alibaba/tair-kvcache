@@ -22,7 +22,8 @@ uint64_t ServiceImplBase::CurrentLeaderRequestEpoch() const noexcept {
 }
 
 bool ServiceImplBase::IsLeaderRequestEpochCurrent(uint64_t epoch) const noexcept {
-    return epoch != 0 && CurrentLeaderRequestEpoch() == epoch;
+    // Without epoch fencing, demotion closes admission but lets accepted calls finish normally.
+    return epoch != 0 && (!leader_request_epoch_provider_ || CurrentLeaderRequestEpoch() == epoch);
 }
 
 void ServiceImplBase::DisableLeaderOnlyRequests() {

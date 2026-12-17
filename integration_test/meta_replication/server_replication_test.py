@@ -21,6 +21,7 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
     KEY = 9001
     lease_ms = 5000
     loop_interval_ms = 100
+    bootstrap_from_startup = False
     master_binary = None
     probe_binary = None
 
@@ -42,14 +43,14 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
         self.ports = [[listener.getsockname()[1] for listener in self.listeners[i:i + 3]] for i in (0, 3)]
         self.uri = self.redis.uri + "?cluster_name=replication-it&timeout_ms=500"
         self.replica_uris = [self._rocks_uri(self.root / f"replica-{i}") for i in (0, 1)]
-        self._seed_registry()
+        self._seed_registry(from_startup=self.bootstrap_from_startup)
 
     @staticmethod
     def _rocks_uri(path):
         return (f"rocksdb://{path}?persistent_type=rocksdb&cache_type=local&capacity=32"
                 "&async_queue_count=4&rocksdb_async=true")
 
-    def _seed_registry(self, cluster_name="replication-it", root=None):
+    def _seed_registry(self, cluster_name="replication-it", root=None, *, from_startup=False):
         root = self.root if root is None else root
         storage = {"type": "file", "global_unique_name": "files",
                    "storage_spec": {"root_path": str(root / "payload") + "/", "key_count_per_file": 1}}
@@ -69,11 +70,16 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
                     "block_size": 128, "location_spec_infos": [{"name": "tp0", "size": 1024}],
                     "model_deployment": {"model_name": "test-model", "dtype": "FP8", "lora_name": "",
                                          "pp_size": 1, "tp_size": 1, "dp_size": 1, "extra": "", "user_data": ""}}
+        self.startup = root / "startup.json"
+        if from_startup:
+            group["cache_config"]["reclaim_strategy"]["storage_unique_name"] = "files"
+            self.startup.write_text(json.dumps({"storage_config": storage, "instance_group": group,
+                                                "bootstrap_instance": instance}))
+            return
         for table, field, value in (("storage", "files", storage), ("instance_group", self.GROUP, group),
                                     ("instance", self.INSTANCE, self.INSTANCE), (self.INSTANCE, self.INSTANCE, instance)):
             self.redis.command("HSET", f"kvcache_registry:{cluster_name}:{table}", field,
                                value if isinstance(value, str) else json.dumps(value))
-        self.startup = root / "startup.json"
         self.startup.write_text(json.dumps({"storage_config": storage, "instance_group": group}))
 
     def _start(self, node, extra_settings=None):
@@ -148,6 +154,32 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
                 last = str(error)
             time.sleep(0.05)
         self.fail(f"condition did not complete: {last}; logs: {self.root}")
+
+    def _node_values(self, node):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
+            text = response.read().decode()
+        values = {}
+        for line in text.splitlines():
+            if 'instance_id=' in line:
+                continue
+            match = re.match(r"\w*meta_replication_(\w+)\{[^}]*\}\s+(\S+)", line)
+            if match:
+                values[match[1]] = float(match[2])
+        return values
+
+    def _assert_unavailable(self, *nodes):
+        self._wait(lambda: all(self._status(self._post(node, "listStorage")) == "SERVER_NOT_LEADER"
+                               and self._node_values(node).get("campaign_eligible") == 0 for node in nodes))
+        deadline = time.monotonic() + 2 * self.lease_ms / 1000 + 0.5
+        while time.monotonic() < deadline:
+            for node in nodes:
+                self.assertIsNone(self.processes[node].poll(), f"node {node} exited; logs: {self.root}")
+                response = self._query(node, self.KEY)
+                self.assertEqual("SERVER_NOT_LEADER", self._status(response), response)
+                values = self._node_values(node)
+                self.assertEqual(0, values.get("campaign_eligible"), values)
+                self.assertEqual(0, values.get("serving_epoch"), values)
+            time.sleep(0.1)
 
     def _replication_values(self, node=1):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:

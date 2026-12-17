@@ -29,6 +29,7 @@ class CoordinationBackend;
 class LeaderElector;
 class NodeEndpointInfo;
 class RegistryManager;
+class StartupConfig;
 class CacheManager;
 class EventManager;
 
@@ -88,7 +89,7 @@ private:
     bool StartMetadataRoleMonitor();
     void RefreshMetadataRole();
     void CheckStalledPrimary(uint64_t epoch);
-    bool HasFreshMetadataDirectories() const;
+    bool CheckMetadataBootstrap(StartupConfig &startup) const;
     bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
     bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
     bool IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,
@@ -101,6 +102,7 @@ private:
     bool ValidateRecoverySource(const MetadataReplicationOrigin &origin);
     void ConfigureMetadataRecovery();
     void RefreshMetadataRecovery();
+    bool PauseMetadataCampaignForRecovery();
     bool RefreshRecoveryRegistry();
     bool RecoverLocalMetadata(const std::string &owner,
                               uint64_t epoch,

@@ -117,6 +117,17 @@ TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
     EXPECT_TRUE(config.MetaRecoveryEnabled());
     EXPECT_EQ(256ULL * 1024 * 1024, config.MetaRecoveryInboxBytes());
     EXPECT_EQ(300000u, config.MetaRecoveryTimeoutMs());
+    EXPECT_TRUE(config.MetaRecoveryWorkDirectory().empty());
+    auto staging = settings;
+    staging["kvcm.meta_recovery.work_directory"] = "relative";
+    EXPECT_FALSE(config.Parse("", staging));
+    staging["kvcm.meta_recovery.work_directory"] = "/data/kvcm-staging";
+    ASSERT_TRUE(config.Parse("", staging));
+    EXPECT_EQ("/data/kvcm-staging", config.MetaRecoveryWorkDirectory());
+    auto undersized = settings;
+    undersized["kvcm.service.grpc_max_receive_message_bytes"] = "1024";
+    ASSERT_TRUE(config.Parse("", undersized));
+    EXPECT_FALSE(config.Check());
     for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"inbox_bytes", "0"},
                                                                                       {"timeout_ms", "0"},
                                                                                       {"retry_interval_ms", "0"},

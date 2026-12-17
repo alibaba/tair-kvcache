@@ -34,6 +34,28 @@ public:
         return !leader_admission_paused_.load() && CurrentLeaderRequestEpoch() != 0;
     }
 
+    // Auxiliary RPCs share Meta's admission and drain when replication is enabled.
+    class LeaderRequest {
+    public:
+        explicit LeaderRequest(const std::shared_ptr<ServiceImplBase> &gate) : gate_(gate) {
+            if (gate_) {
+                gate_->CheckAndIncrementRequestCount(true, &epoch_);
+            }
+        }
+        ~LeaderRequest() {
+            if (gate_ && epoch_ != 0) {
+                gate_->DecrementRequestCount(true);
+            }
+        }
+        LeaderRequest(const LeaderRequest &) = delete;
+        LeaderRequest &operator=(const LeaderRequest &) = delete;
+        bool Current() const { return !gate_ || gate_->IsLeaderRequestEpochCurrent(epoch_); }
+
+    private:
+        std::shared_ptr<ServiceImplBase> gate_;
+        uint64_t epoch_ = 0;
+    };
+
 protected:
     bool CheckAndIncrementRequestCount(bool is_leader_only, uint64_t *out_epoch = nullptr);
     void DecrementRequestCount(bool is_leader_only);

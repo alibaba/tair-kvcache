@@ -16,12 +16,14 @@ ServiceCallGuard::ServiceCallGuard(CacheManager *cache_manager,
                                    RequestContext *request_context,
                                    MetricsReporter *metrics_reporter,
                                    bool include_access_log_payload,
-                                   std::function<void()> completion_callback)
+                                   std::function<void()> completion_callback,
+                                   std::function<void()> finalize_response)
     : cache_manager_(cache_manager)
     , request_context_(request_context)
     , metrics_reporter_(metrics_reporter)
     , include_access_log_payload_(include_access_log_payload)
-    , completion_callback_(std::move(completion_callback)) {
+    , completion_callback_(std::move(completion_callback))
+    , finalize_response_(std::move(finalize_response)) {
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     query_scope_ = KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ServiceQuery);
 }
@@ -37,8 +39,9 @@ ServiceCallGuard::~ServiceCallGuard() {
     const auto extra_collectors = request_context_->GetMetricsCollectorsVehicle().GetMetricsCollectors();
     const double request_rt_us =
         static_cast<double>(TimestampUtil::GetCurrentTimeUs() - request_context_->request_begin_time_us());
-    if (completion_callback_) {
-        completion_callback_();
+    // Finalize the wire status before caching JSON or sampling the request outcome.
+    if (finalize_response_) {
+        finalize_response_();
     }
     // MetricsReporter treats any non-zero error_code sample as a failed
     // request, so this gauge is deliberately a 0/1 failure flag rather than
@@ -74,6 +77,9 @@ ServiceCallGuard::~ServiceCallGuard() {
         }
     }
     PrintAccessLog(request_context_);
+    if (completion_callback_) {
+        completion_callback_();
+    }
 }
 
 void ServiceCallGuard::PrintAccessLog(RequestContext *request_context) {

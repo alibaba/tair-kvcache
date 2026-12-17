@@ -118,6 +118,14 @@ void Server::ConfigureMetadataRecovery() {
     metadata_replication_->SetRecoveryCallbacks(std::move(callbacks));
 }
 
+bool Server::PauseMetadataCampaignForRecovery() {
+    // SetCampaignEnabled serializes with accepting a lease. A promotion may have
+    // started while we were reading the registry or the current Ready record.
+    metadata_campaign_eligible_.store(false);
+    leader_elector_->SetCampaignEnabled(false);
+    return !stop_.load() && !leader_elector_->IsLeader() && leader_elector_->GetRoleState() == RoleState::FOLLOWER;
+}
+
 bool Server::RefreshRecoveryRegistry() {
     RegistryManager::InstanceCatalog persisted;
     RegistryManager::GroupCatalog groups;
@@ -152,8 +160,9 @@ bool Server::RefreshRecoveryRegistry() {
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
     if (changed) {
-        metadata_campaign_eligible_.store(false);
-        leader_elector_->SetCampaignEnabled(false);
+        if (!PauseMetadataCampaignForRecovery()) {
+            return false;
+        }
         metadata_replication_->FreezeReceiver();
         metadata_replica_store_->ResetForRecovery();
         metadata_local_recovered_.store(false);
@@ -173,15 +182,9 @@ void Server::RefreshMetadataRecovery() {
     if (metadata_role_.load() == MetadataRole::kNeedsRecovery && !metadata_cleanup_required_.load()) {
         return;
     }
-    metadata_campaign_eligible_.store(false);
-    leader_elector_->SetCampaignEnabled(false);
-    if (leader_elector_->CurrentLeaseEpoch() != 0 || metadata_role_.load() == MetadataRole::kPromoting ||
-        metadata_role_.load() == MetadataRole::kServing) {
-        return;
-    }
     try {
+        const auto recovery = metadata_replication_->GetRecoverySnapshot();
         if (metadata_recovery_attempt_active_.load()) {
-            const auto recovery = metadata_replication_->GetRecoverySnapshot();
             if (recovery.state == MetadataReplicationController::RecoveryState::kComplete &&
                 metadata_role_.load() == MetadataRole::kPreparing && !metadata_cleanup_required_.load()) {
                 metadata_ever_served_.store(false);
@@ -206,12 +209,20 @@ void Server::RefreshMetadataRecovery() {
                 } else if (ready != EC_OK) {
                     return;
                 }
-                const bool compatible = (MatchesActivation(adopted->front(), owner, epoch, payload) &&
-                                         IsSelectedCopy(adopted->front(), standby, metadata_local_recovered_.load())) ||
-                                        (owner == leader_elector_->GetSelfNodeID() && !metadata_ever_served_.load() &&
-                                         payload.find('\n') != std::string::npos &&
-                                         payload.substr(payload.find('\n') + 1) == config_.MetaReplicationBaselineId());
+                const bool compatible =
+                    (MatchesActivation(adopted->front(), owner, epoch, payload) &&
+                     std::all_of(adopted->begin(),
+                                 adopted->end(),
+                                 [&](const auto &copy) {
+                                     return IsSelectedCopy(copy, standby, metadata_local_recovered_.load());
+                                 })) ||
+                    (owner == leader_elector_->GetSelfNodeID() && !metadata_ever_served_.load() &&
+                     payload.find('\n') != std::string::npos &&
+                     payload.substr(payload.find('\n') + 1) == config_.MetaReplicationBaselineId());
                 if (compatible) {
+                    return;
+                }
+                if (!PauseMetadataCampaignForRecovery()) {
                     return;
                 }
                 metadata_retry_adopted_.store(false);
@@ -219,14 +230,19 @@ void Server::RefreshMetadataRecovery() {
                 metadata_role_.store(MetadataRole::kNeedsRecovery);
             }
         }
-        if (metadata_replication_->RecoveryRunning() || std::chrono::steady_clock::now() < metadata_next_recovery_) {
+        // Memory can be complete before the source finishes registering this copy.
+        // Do not reset that memory or cancel the registration while it is in flight.
+        if (recovery.state == MetadataReplicationController::RecoveryState::kRunning || recovery.finishing ||
+            metadata_replication_->AwaitingSourceConfirmation() ||
+            std::chrono::steady_clock::now() < metadata_next_recovery_) {
             return;
         }
         metadata_next_recovery_ =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.MetaRecoveryRetryIntervalMs());
         if (metadata_cleanup_required_.load()) {
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
+            if (!PauseMetadataCampaignForRecovery()) {
+                return;
+            }
             metadata_replication_->FreezeReceiver();
             std::lock_guard background_lock(metadata_background_mutex_);
             if (stop_.load() || leader_elector_->IsLeader()) {
@@ -250,20 +266,24 @@ void Server::RefreshMetadataRecovery() {
         if (key.empty()) {
             return;
         }
-        std::string owner, payload;
+        std::string owner, payload, standby;
         uint64_t epoch = 0;
-        const auto ready = coordination_backend_->GetEpochReady(key, owner, epoch, payload);
-        std::string standby;
+        const auto ready = coordination_backend_->GetEpochReady(key, owner, epoch, payload, nullptr, &standby);
         std::vector<MetadataReplicationOrigin> hot;
+        // Redis may have selected this copy before the source resumed streaming.
+        // If the source is gone, keep the completed copy available for takeover.
+        const bool require_connection = ready == EC_OK && recovery.finish_unconfirmed;
         const bool healthy = metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
-                             metadata_replication_->HasHealthyReceiverStreams(hot) &&
+                             metadata_replication_->HasHealthyReceiverStreams(hot, require_connection) &&
                              cache_manager_->ValidateHotReplica(hot) == EC_OK;
-        if (healthy &&
-            ((ready == EC_OK && MatchesActivation(hot.front(), owner, epoch, payload)) || ready == EC_NOENT)) {
+        if (healthy && (ready == EC_NOENT || (ready == EC_OK && MatchesActivation(hot.front(), owner, epoch, payload) &&
+                                              std::all_of(hot.begin(), hot.end(), [&](const auto &copy) {
+                                                  return IsSelectedCopy(copy, standby, false);
+                                              })))) {
             return;
         }
         if (ready == EC_OK) {
-            if (owner == leader_elector_->GetSelfNodeID()) {
+            if (owner == leader_elector_->GetSelfNodeID() || !PauseMetadataCampaignForRecovery()) {
                 return;
             }
             NodeEndpointInfo info;
@@ -271,8 +291,6 @@ void Server::RefreshMetadataRecovery() {
                 info.meta_rpc_port() <= 0) {
                 return;
             }
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
             metadata_local_recovered_.store(false);
             const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
             const auto source_endpoint = info.host() + ":" + std::to_string(info.meta_rpc_port());
@@ -284,10 +302,9 @@ void Server::RefreshMetadataRecovery() {
                 KVCM_LOG_INFO("metadata recovery started from %s", source_endpoint.c_str());
             }
         } else if (ready == EC_NOENT && !metadata_local_recovered_.load() &&
-                   coordination_backend_->GetLastEpochReady(key, owner, epoch, payload, &standby) == EC_OK) {
+                   coordination_backend_->GetLastEpochReady(key, owner, epoch, payload, &standby) == EC_OK &&
+                   PauseMetadataCampaignForRecovery()) {
             metadata_recovery_loading_.store(true);
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
             const auto recovered = RecoverLocalMetadata(owner, epoch, payload, standby);
             metadata_recovery_loading_.store(false);
             if (recovered) {
@@ -353,7 +370,9 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
     metadata_replication_->FreezeReceiver();
     metadata_replica_store_->ResetForRecovery();
     const auto token = StringUtil::GenerateRandomString(32);
-    const auto directory = std::filesystem::temp_directory_path() / ("kvcm-local-recovery-" + token);
+    const auto &work = config_.MetaRecoveryWorkDirectory();
+    const auto directory = (work.empty() ? std::filesystem::temp_directory_path() : std::filesystem::path(work)) /
+                           ("kvcm-local-recovery-" + token);
     struct Cleanup {
         std::filesystem::path directory;
         ~Cleanup() {
@@ -389,6 +408,10 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
         if (metadata_replica_store_->LoadRecoveryBaseline(origin.instance_id, token, image) != EC_OK || stop_.load() ||
             metadata_replica_store_->CompleteRecovery(origin.instance_id, token, start) != EC_OK) {
             return failed();
+        }
+        if (image) {
+            std::error_code ignored;
+            std::filesystem::remove_all(checkpoint.directory, ignored);
         }
     }
     const auto &key = replication_lock_key_;

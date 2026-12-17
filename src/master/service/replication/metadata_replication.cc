@@ -120,6 +120,7 @@ struct MetadataReplicationController::Impl {
         MetadataReplicationState state = MetadataReplicationState::kConnecting;
         std::string session_id;
         std::string peer_process_id;
+        uint64_t session_generation = 0;
         std::vector<SourceLane> lanes;
         MetadataBackupStatus backup;
         bool opening = false;
@@ -165,6 +166,8 @@ struct MetadataReplicationController::Impl {
         std::string session_id;
         std::atomic<bool> failed{false};
         std::atomic<bool> connected{false};
+        std::atomic<bool> confirmed{false};
+        Clock::time_point confirm_by;
         std::vector<std::unique_ptr<ReceiverLane>> lanes;
         bool published = false;
     };
@@ -173,25 +176,30 @@ struct MetadataReplicationController::Impl {
     struct ReceiverDirectory {
         std::shared_ptr<const ReceiverSnapshot> streams;
         std::shared_ptr<const ReceiverDirectory> revoked;
-        bool transport_failed = false;
+
+        std::shared_ptr<ReceiverStream> Find(const std::string &instance) const {
+            const auto it =
+                std::lower_bound(streams->begin(), streams->end(), instance, [](const auto &stream, const auto &id) {
+                    return stream->origin.instance_id < id;
+                });
+            return it != streams->end() && (*it)->origin.instance_id == instance ? *it : nullptr;
+        }
     };
 
     static std::shared_ptr<const ReceiverDirectory>
-    PrepareReceiverDirectory(std::shared_ptr<const ReceiverSnapshot> streams, bool transport_failed = false) {
+    PrepareReceiverDirectory(std::shared_ptr<const ReceiverSnapshot> streams) {
         auto revoked = std::make_shared<ReceiverDirectory>();
         revoked->streams = streams;
-        revoked->transport_failed = transport_failed;
         auto active = std::make_shared<ReceiverDirectory>();
         active->streams = std::move(streams);
-        active->transport_failed = transport_failed;
         active->revoked = std::move(revoked);
         return active;
     }
 
     static bool HealthyReceiverDirectory(const std::shared_ptr<const ReceiverDirectory> &directory) {
-        return directory && !directory->transport_failed && !directory->streams->empty() &&
+        return directory && !directory->streams->empty() &&
                std::all_of(directory->streams->begin(), directory->streams->end(), [](const auto &stream) {
-                   return !stream->failed.load();
+                   return stream->confirmed.load() && !stream->failed.load();
                });
     }
 
@@ -213,6 +221,7 @@ struct MetadataReplicationController::Impl {
         std::string peer_process_id;
         uint64_t handoff_probe = 0;
         bool requires_existing_baseline = false;
+        uint64_t session_generation = 0;
     };
 
     Options options;
@@ -254,9 +263,26 @@ struct MetadataReplicationController::Impl {
                options.retry_interval_ms > 0;
     }
 
-    bool Current(const Task &task) const {
+    bool SameGeneration(const Task &task) const {
         return shared->primary && !shared->stopped && !shared->bootstrapping && task.generation == shared->generation &&
-               task.transport_generation == shared->transport_generation;
+               task.transport_generation == shared->transport_generation &&
+               task.session_generation == task.stream->session_generation;
+    }
+
+    bool Current(const Task &task) const {
+        if (!SameGeneration(task)) {
+            return false;
+        }
+        switch (task.kind) {
+        case TaskKind::kOpen:
+            return task.stream->state == MetadataReplicationState::kConnecting;
+        case TaskKind::kInvalidate:
+            return task.stream->state == MetadataReplicationState::kNeedsBootstrap;
+        case TaskKind::kApply:
+        case TaskKind::kProgress:
+            return task.stream->state == MetadataReplicationState::kStreaming;
+        }
+        return false;
     }
 
     bool SelectTask(Task &task) {
@@ -267,7 +293,8 @@ struct MetadataReplicationController::Impl {
             const size_t index = (shared->next_stream + n) % shared->streams.size();
             auto stream = shared->streams[index];
             if (stream->state == MetadataReplicationState::kNeedsBootstrap) {
-                if (stream->invalidation_pending && !stream->invalidation_busy && now >= stream->next_invalidation) {
+                if (!stream->opening && stream->invalidation_pending && !stream->invalidation_busy &&
+                    now >= stream->next_invalidation) {
                     stream->invalidation_busy = true;
                     task = {TaskKind::kInvalidate, stream, 0, shared->generation, 0, stream->session_id};
                     shared->next_stream = (index + 1) % shared->streams.size();
@@ -396,6 +423,14 @@ struct MetadataReplicationController::Impl {
 
     void Reconnect(SourceStream &stream) {
         stream.handoff_confirmed = 0;
+        if (stream.state == MetadataReplicationState::kStreaming) {
+            // The receiver may reuse its session ID. Retire outstanding RPCs even in that case.
+            ++stream.session_generation;
+            stream.progress_busy = false;
+            for (auto &lane : stream.lanes) {
+                lane.busy = false;
+            }
+        }
         if (stream.state != MetadataReplicationState::kNeedsBootstrap) {
             stream.state = MetadataReplicationState::kConnecting;
             stream.next_open = Clock::now() + std::chrono::milliseconds(options.retry_interval_ms);
@@ -422,28 +457,38 @@ struct MetadataReplicationController::Impl {
         const bool ok = Rpc(
             task, [&](grpc::ClientContext &context) { return task.stub->OpenSession(&context, request, &response); });
         std::lock_guard lock(shared->mutex);
-        if (!Current(task)) {
+        if (!SameGeneration(task)) {
             return;
         }
         auto &stream = *task.stream;
         stream.opening = false;
+        const bool opened = ok && response.status().code() == wire::OK && !response.session_id().empty() &&
+                            !response.replica_process_id().empty();
+        if (opened) {
+            // Even a rejected handshake may have published a fresh receiver. Revoke that exact session.
+            stream.session_id = response.session_id();
+            stream.peer_process_id = response.replica_process_id();
+        }
+        if (stream.state != MetadataReplicationState::kConnecting) {
+            if (opened && stream.state == MetadataReplicationState::kNeedsBootstrap) {
+                NeedsBootstrap(stream);
+            }
+            return;
+        }
         if (!ok || response.status().code() == wire::NOT_READY) {
             Reconnect(stream);
             return;
         }
-        if (response.status().code() != wire::OK || response.session_id().empty() ||
-            response.replica_process_id().empty() ||
-            (!stream.peer_process_id.empty() && stream.peer_process_id != response.replica_process_id()) ||
+        if (!opened || (!task.peer_process_id.empty() && task.peer_process_id != response.replica_process_id()) ||
             !UpdateProgress(stream, response)) {
             NeedsBootstrap(stream);
             return;
         }
-        stream.session_id = response.session_id();
-        stream.peer_process_id = response.replica_process_id();
         stream.state = MetadataReplicationState::kStreaming;
         shared->peer_last_success = Clock::now();
         stream.backup = DecodeBackup(response.backup());
-        stream.next_progress = Clock::now() + ProgressDelay(stream);
+        // Even an idle source must prove it received and accepted the first OpenSession response.
+        stream.next_progress = Clock::now();
         for (auto &lane : stream.lanes) {
             lane.dirty = true;
         }
@@ -566,6 +611,7 @@ struct MetadataReplicationController::Impl {
                     return;
                 }
                 task.transport_generation = shared->transport_generation;
+                task.session_generation = task.stream->session_generation;
                 task.stub = stub;
                 task.peer_process_id = task.stream->peer_process_id;
             }
@@ -586,7 +632,8 @@ struct MetadataReplicationController::Impl {
                 }
             } catch (...) {
                 std::lock_guard lock(shared->mutex);
-                if (Current(task)) {
+                if (Current(task) || (task.kind == TaskKind::kOpen && SameGeneration(task))) {
+                    task.stream->opening = false;
                     task.stream->invalidation_busy = false;
                     NeedsBootstrap(*task.stream);
                 }
@@ -595,12 +642,18 @@ struct MetadataReplicationController::Impl {
     }
 
     std::shared_ptr<ReceiverStream> FindReceiver(const std::string &instance, const std::string &session) {
-        std::unique_lock lock(receiver_mutex, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            return nullptr;
+        const auto directory = std::atomic_load(&receiver_directory);
+        auto stream = directory->Find(instance);
+        return stream && stream->session_id == session ? stream : nullptr;
+    }
+
+    void ConfirmReceiver(ReceiverStream &stream) {
+        if (!stream.connected.load()) {
+            stream.connected.store(true);
         }
-        const auto it = receivers.find(instance);
-        return it != receivers.end() && it->second->session_id == session ? it->second : nullptr;
+        if (!stream.confirmed.load() && !stream.confirmed.exchange(true) && callbacks.source_accepted) {
+            callbacks.source_accepted(stream.origin);
+        }
     }
 };
 
@@ -677,13 +730,14 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
         ++impl_->shared->transport_generation;
         for (const auto &stream : impl_->shared->streams) {
             if (stream->state == MetadataReplicationState::kRecovering) {
+                stream->opening = false;
                 stream->invalidation_busy = false;
                 Impl::NeedsBootstrap(*stream);
             }
         }
         impl_->shared->wake.notify_all();
     };
-    hooks.admit_receiver = [this](const auto &origins, uint64_t &ticket) {
+    hooks.admit_receiver = [this](const auto &origins) {
         std::vector<std::shared_ptr<Impl::ReceiverStream>> streams;
         std::unordered_map<std::string, std::shared_ptr<Impl::ReceiverStream>> receivers;
         for (const auto &origin : origins) {
@@ -695,6 +749,8 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             stream->origin = origin;
             stream->session_id = StringUtil::GenerateRandomString(32);
             stream->published = true;
+            // This identity was installed by the recovery protocol, not an empty handshake.
+            stream->confirmed.store(true);
             for (uint32_t lane = 0; lane < origin.lane_count; ++lane)
                 stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
             if (!receivers.emplace(origin.instance_id, stream).second)
@@ -712,7 +768,6 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             const auto generation = impl_->recovery_receiver_generation.load();
             if (impl_->stopped.load() || impl_->receiver_generation.load() != generation)
                 return false;
-            ticket = generation;
             impl_->receivers.swap(receivers);
             std::atomic_store(
                 &impl_->receiver_directory,
@@ -728,20 +783,6 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
                 impl_->callbacks.source_accepted(origin);
         }
         return true;
-    };
-    hooks.invalidate_receiver = [this](uint64_t ticket) {
-        if (impl_->receiver_generation.load() != ticket)
-            return;
-        auto directory = std::atomic_load(&impl_->receiver_directory);
-        if (!directory || !directory->revoked || impl_->receiver_generation.load() != ticket ||
-            std::all_of(directory->streams->begin(), directory->streams->end(), [](const auto &stream) {
-                return stream->connected.load();
-            }))
-            return;
-        const auto failed = Impl::PrepareReceiverDirectory(directory->streams, true);
-        if (impl_->receiver_generation.load() != ticket)
-            return;
-        std::atomic_compare_exchange_strong(&impl_->receiver_directory, &directory, failed);
     };
     std::atomic_store(&impl_->bootstrap,
                       std::make_shared<MetadataBootstrap>(impl_->options, std::move(callbacks), std::move(hooks)));
@@ -911,20 +952,25 @@ bool MetadataReplicationController::HasHealthyReceiverStreams() const {
     return !impl_->stopped.load() && Impl::HealthyReceiverDirectory(std::atomic_load(&impl_->receiver_directory));
 }
 
-bool MetadataReplicationController::HasHealthyReceiverStreams(
-    const std::vector<MetadataReplicationOrigin> &expected) const {
+bool MetadataReplicationController::AwaitingSourceConfirmation() const {
+    const auto directory = std::atomic_load(&impl_->receiver_directory);
+    const auto now = Clock::now();
+    return impl_->receiver_enabled.load() &&
+           std::any_of(directory->streams->begin(), directory->streams->end(), [&](const auto &stream) {
+               return !stream->failed.load() && !stream->confirmed.load() && now < stream->confirm_by;
+           });
+}
+
+bool MetadataReplicationController::HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
+                                                              bool require_connection) const {
     const auto directory = std::atomic_load(&impl_->receiver_directory);
     if (impl_->stopped.load() || !Impl::HealthyReceiverDirectory(directory) ||
         directory->streams->size() != expected.size()) {
         return false;
     }
     for (const auto &origin : expected) {
-        const auto found =
-            std::lower_bound(directory->streams->begin(),
-                             directory->streams->end(),
-                             origin.instance_id,
-                             [](const auto &stream, const auto &id) { return stream->origin.instance_id < id; });
-        if (found == directory->streams->end() || !SameOrigin((*found)->origin, origin)) {
+        const auto found = directory->Find(origin.instance_id);
+        if (!found || (require_connection && !found->connected.load()) || !SameOrigin(found->origin, origin)) {
             return false;
         }
     }
@@ -1076,6 +1122,7 @@ void MetadataReplicationController::CancelHandoffTarget(const HandoffTarget &tar
 void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &request,
                                                 wire::OpenSessionResponse &response) {
     auto origin = DecodeOrigin(request.origin());
+    const auto generation = impl_->receiver_generation.load();
     if (impl_->stopped.load() || !impl_->receiver_enabled.load(std::memory_order_acquire) ||
         !impl_->callbacks.validate_source || !impl_->callbacks.open_instance || !impl_->callbacks.apply_batch ||
         !impl_->callbacks.get_progress) {
@@ -1116,7 +1163,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         SetStatus(*response.mutable_status(), wire::OK);
         return;
     }
-    if (bootstrap && request.requires_existing_baseline() &&
+    if (request.requires_existing_baseline() &&
         !ValidProgress(impl_->callbacks.get_progress(origin.instance_id), origin.lane_count)) {
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "replication requires an installed baseline");
         return;
@@ -1126,27 +1173,43 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replica initialization is busy");
         return;
     }
+    if (generation != impl_->receiver_generation.load() || !impl_->receiver_enabled.load()) {
+        SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
+        return;
+    }
     auto it = impl_->receivers.find(origin.instance_id);
-    std::shared_ptr<Impl::ReceiverStream> stream;
-    if (it != impl_->receivers.end()) {
-        stream = it->second;
-        if (!SameOrigin(stream->origin, origin) || stream->failed.load()) {
-            SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+    if (it == impl_->receivers.end()) {
+        // The store serializes idempotent opens. Do not hold the directory lock across disk I/O.
+        lock.unlock();
+        origin.local_copy_id = origin.InitialStandbyId();
+        const auto ec = impl_->callbacks.open_instance(origin, [this, generation] {
+            return impl_->receiver_generation.load() == generation && impl_->receiver_enabled.load();
+        });
+        lock.lock();
+        if (generation != impl_->receiver_generation.load() || !impl_->receiver_enabled.load()) {
+            SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
             return;
         }
-    } else {
-        origin.local_copy_id = origin.InitialStandbyId();
-        if (impl_->callbacks.open_instance(origin) != EC_OK) {
+        if (ec != EC_OK) {
             SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "replica baseline is unavailable");
             return;
         }
-        stream = std::make_shared<Impl::ReceiverStream>();
-        stream->origin = origin;
-        stream->session_id = StringUtil::GenerateRandomString(32);
-        for (uint32_t lane = 0; lane < origin.lane_count; ++lane) {
-            stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
+        it = impl_->receivers.find(origin.instance_id);
+        if (it == impl_->receivers.end()) {
+            auto stream = std::make_shared<Impl::ReceiverStream>();
+            stream->origin = origin;
+            stream->session_id = StringUtil::GenerateRandomString(32);
+            stream->confirm_by = Clock::now() + impl_->PeerReservationDuration();
+            for (uint32_t lane = 0; lane < origin.lane_count; ++lane) {
+                stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
+            }
+            it = impl_->receivers.emplace(origin.instance_id, std::move(stream)).first;
         }
-        impl_->receivers.emplace(origin.instance_id, stream);
+    }
+    const auto stream = it->second;
+    if (!SameOrigin(stream->origin, origin) || stream->failed.load()) {
+        SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+        return;
     }
     std::shared_lock memory_lock(impl_->receiver_memory_mutex);
     if (!impl_->receiver_enabled.load(std::memory_order_acquire) || impl_->stopped.load() ||
@@ -1186,12 +1249,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         }
         stream->published = true;
     }
-    stream->connected.store(true);
     SetStatus(*response.mutable_status(), wire::OK);
-    lock.unlock();
-    if (impl_->callbacks.source_accepted) {
-        impl_->callbacks.source_accepted(origin);
-    }
 }
 
 void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &request,
@@ -1273,6 +1331,7 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
             return;
         }
     }
+    impl_->ConfirmReceiver(*stream);
     auto *lane = response.mutable_progress();
     lane->set_lane_id(request.lane_id());
     lane->set_memory_sequence(progress.first[request.lane_id()]);
@@ -1321,6 +1380,7 @@ void MetadataReplicationController::GetProgress(const wire::GetProgressRequest &
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
         return;
     }
+    impl_->ConfirmReceiver(*stream);
     EncodeProgress(progress, response);
     if (impl_->callbacks.get_backup_status) {
         EncodeBackup(impl_->callbacks.get_backup_status(request.instance_id()), *response.mutable_backup());

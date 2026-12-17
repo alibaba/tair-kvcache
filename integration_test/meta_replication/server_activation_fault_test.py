@@ -16,6 +16,7 @@ class CoordinationReplyGate(RedisFaultProxy):
 
     _SCRIPT_MARKERS = {
         b"-- kvcm:coordination:epoch_lease": "lease",
+        b"-- kvcm:coordination:claim_epoch_bootstrap": "bootstrap",
         b"-- kvcm:coordination:publish_epoch_ready": "ready",
     }
 
@@ -109,6 +110,24 @@ class ServerActivationFaultTest(ServerReplicationTestBase):
                 self._assert_closed(0)
                 self.assertEqual(current, self._ready())
                 time.sleep(0.1)
+
+    def test_crash_after_initial_bootstrap_before_first_ready_blocks_empty_restart(self):
+        self.gates[1].arm("bootstrap", "hold")
+        self._start(1)
+        self.assertTrue(self.gates[1].fault_entered.wait(10))
+        marker, = self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.bootstrap/*")
+        claimed = self.redis.hgetall(marker)
+        self.assertTrue(claimed["owner"])
+        holder = self.redis.command("GET", "kvcm_replication-it_lock:_TAIR_KVCM_LEADER_KEY/column-0")
+        self.assertEqual(claimed["owner"], holder)
+        self.assertFalse(self._ready())
+        self._kill_primary()
+        self.gates[1].restore()
+        self._start(0, {"kvcm.meta_replication.baseline_id": "different-before-ready"})
+        self._start(1)
+        self._assert_unavailable(0, 1)
+        self.assertEqual(claimed, self.redis.hgetall(marker))
+        self.assertFalse(self._ready())
 
     def test_candidate_crashes_after_acquiring_lease_before_activation(self):
         self._interrupt_takeover("acquire")

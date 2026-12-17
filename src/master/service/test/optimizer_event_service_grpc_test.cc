@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <grpcpp/grpcpp.h>
@@ -28,6 +29,7 @@
 #include "src/master/protocol/protobuf/optimizer_service.grpc.pb.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
 #include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
+#include "src/master/service/service_impl_base.h"
 
 using namespace ::testing;
 
@@ -152,6 +154,32 @@ protected:
     std::unique_ptr<grpc::Server> server_;
     int port_ = 0;
 };
+
+TEST_F(OptimizerEventServiceGRpcTest, RevokedEpochClosesSubscriptionsAndRejectsUnaryCalls) {
+    auto epoch = std::make_shared<std::atomic<uint64_t>>(7);
+    auto gate = std::make_shared<ServiceImplBase>();
+    gate->SetLeaderRequestEpochProvider([epoch] { return epoch->load(); });
+    service_->SetMetadataRequestGate(gate);
+    grpc::ClientContext subscription;
+    subscription.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    proto::optimizer::OptimizerEventSubscriptionRequest request;
+    auto reader = stub_->SubscribeEvents(&subscription, request);
+    ASSERT_TRUE(WaitUntil([&] { return sink_->SubscriberCount() == 1; }));
+    epoch->store(0);
+    proto::optimizer::TraceQueryRequest event;
+    EXPECT_FALSE(reader->Read(&event));
+    EXPECT_EQ(grpc::StatusCode::UNAVAILABLE, reader->Finish().error_code());
+
+    grpc::ClientContext configuration;
+    proto::optimizer::KvcmConfigurationRequest query;
+    proto::optimizer::KvcmConfigurationResponse response;
+    ASSERT_TRUE(stub_->GetConfiguration(&configuration, query, &response).ok());
+    EXPECT_EQ(proto::optimizer::SERVICE_NOT_READY, response.header().status().code());
+    grpc::ClientContext report;
+    proto::optimizer::CommonResponse result;
+    ASSERT_TRUE(stub_->ReportOptimizerEvent(&report, event, &result).ok());
+    EXPECT_EQ(proto::optimizer::SERVICE_NOT_READY, result.header().status().code());
+}
 
 TEST_F(OptimizerEventServiceGRpcTest, TestReportsUnavailableOnFollower) {
     SetServingState(RoleState::FOLLOWER, false);

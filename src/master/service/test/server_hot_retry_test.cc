@@ -1,8 +1,10 @@
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -15,8 +17,10 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/meta/metadata_replica_store.h"
@@ -24,6 +28,7 @@
 #include "src/master/service/admin_service_impl.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/replication/metadata_replication.h"
+#include "src/master/service/replication/metadata_replication_codec.h"
 #include "src/master/service/server.h"
 
 namespace kv_cache_manager {
@@ -31,6 +36,9 @@ namespace {
 
 class ActivationBackend : public CoordinationMemoryBackend {
 public:
+    ErrorCode ValidateEpochLease(const std::string &, const std::string &owner, uint64_t epoch) override {
+        return owner == last_owner && epoch == last_epoch ? EC_OK : EC_MISMATCH;
+    }
     ErrorCode GetLastEpochReady(const std::string &,
                                 std::string &owner,
                                 uint64_t &epoch,
@@ -62,9 +70,12 @@ public:
                             uint64_t &epoch,
                             std::string &payload,
                             int64_t *ttl_ms = nullptr,
-                            std::string * = nullptr) override {
+                            std::string *standby = nullptr) override {
+        if (standby) {
+            *standby = selected_standby;
+        }
         if (ttl_ms) {
-            *ttl_ms = 0;
+            *ttl_ms = 10000;
         }
         if (ready_readback) {
             owner = last_owner;
@@ -86,7 +97,8 @@ public:
 
 class ServerHotRetryTest : public testing::Test {
 protected:
-    void SetUp() override {
+    void SetUp() override { SetUpHotCopy(true); }
+    void SetUpHotCopy(bool adopt) {
         static std::atomic<unsigned> next{0};
         const auto *tmp = std::getenv("TEST_TMPDIR");
         root_ =
@@ -156,6 +168,9 @@ protected:
         ASSERT_EQ(EC_OK,
                   server_->metadata_replica_store_->ApplyBatch(
                       "hot-instance", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "retained-memory"}}}}));
+        if (!adopt) {
+            return;
+        }
         ASSERT_EQ(EC_OK, server_->cache_manager_->AdoptHotReplica(*server_->metadata_replica_store_, {origin_}));
         server_->metadata_adopted_origins_ = std::make_shared<const std::vector<MetadataReplicationOrigin>>(
             std::vector<MetadataReplicationOrigin>{origin_});
@@ -191,6 +206,99 @@ protected:
     MetadataReplicationOrigin origin_;
     std::string root_;
 };
+
+class ServerHotStandbyTest : public ServerHotRetryTest {
+protected:
+    void SetUp() override {
+        SetUpHotCopy(false);
+        ASSERT_FALSE(HasFatalFailure());
+        backend_->ready_readback = [](auto &, auto &, auto &) { return EC_OK; };
+        proto::replication::OpenSessionRequest request;
+        metadata_replication_detail::EncodeOrigin(origin_, *request.mutable_origin());
+        proto::replication::OpenSessionResponse response;
+        server_->metadata_replication_->OpenSession(request, response);
+        ASSERT_EQ(proto::replication::OK, response.status().code());
+        ASSERT_TRUE(server_->metadata_replication_->AwaitingSourceConfirmation());
+        server_->RefreshMetadataRole();
+        ASSERT_FALSE(server_->metadata_campaign_eligible_.load());
+        server_->RefreshMetadataRecovery();
+        ASSERT_FALSE(server_->metadata_recovery_attempt_active_.load());
+        proto::replication::GetProgressRequest confirm;
+        confirm.set_instance_id(origin_.instance_id);
+        confirm.set_session_id(response.session_id());
+        proto::replication::GetProgressResponse progress;
+        server_->metadata_replication_->GetProgress(confirm, progress);
+        ASSERT_EQ(proto::replication::OK, progress.status().code());
+        ASSERT_FALSE(server_->metadata_replication_->AwaitingSourceConfirmation());
+        server_->RefreshMetadataRole();
+        ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
+        ASSERT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    }
+};
+
+TEST_F(ServerHotStandbyTest, HealthChecksDoNotInterruptCampaignsOrHandoff) {
+    server_->RefreshMetadataRecovery();
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    {
+        std::lock_guard lock(server_->metadata_recovery_mutex_);
+        std::async(std::launch::async, [this] { server_->RefreshMetadataRole(); }).get();
+    }
+    EXPECT_TRUE(server_->leader_elector_->campaign_enabled_.load());
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+}
+
+TEST_F(ServerHotStandbyTest, UnselectedHealthyCopyStartsRecoveryRatherThanCampaigning) {
+    backend_->selected_standby = "replacement-C";
+    ASSERT_EQ(EC_OK,
+              server_->leader_elector_->SetNodeInfo("source-A", NodeEndpointInfo("source-A", "127.0.0.1", 1, 0, 0, 0)));
+    server_->RefreshMetadataRecovery();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->leader_elector_->campaign_enabled_.load());
+    EXPECT_TRUE(server_->metadata_recovery_attempt_active_.load());
+    EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
+}
+
+TEST_F(ServerHotRetryTest, LeaseGrantedDuringRecoveryProbeProtectsAdoptedRuntime) {
+    backend_->selected_standby = "replacement-C";
+    backend_->ready_readback = [this](auto &, auto &, auto &) {
+        SetPromotionLease(2);
+        return EC_OK;
+    };
+    server_->RefreshMetadataRecovery();
+    EXPECT_TRUE(server_->metadata_retry_adopted_.load());
+    EXPECT_FALSE(server_->metadata_cleanup_required_.load());
+    EXPECT_EQ(2, server_->leader_elector_->CurrentLeaseEpoch());
+    EXPECT_NE(nullptr, server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance"));
+}
+
+TEST_F(ServerHotRetryTest, HandoffTimeoutLeavesActiveWorkerAuthorizedAndResumesQueue) {
+    using namespace std::chrono_literals;
+    SetPromotionLease(2);
+    auto &elector = *server_->leader_elector_;
+    elector.lease_epoch_snapshot_.store(2);
+    elector.serving_epoch_.store(2);
+    elector.role_state_.store(RoleState::LEADER);
+    server_->config_.meta_handoff_timeout_ms_ = 100;
+    auto executor = server_->cache_manager_->schedule_plan_executor();
+    auto entered = std::make_shared<std::promise<void>>();
+    auto active = entered->get_future();
+    std::promise<void> release;
+    auto resumed = release.get_future().share();
+    ASSERT_TRUE(executor->SubmitTask([entered, resumed] {
+        entered->set_value();
+        resumed.wait();
+    }));
+    ASSERT_EQ(std::future_status::ready, active.wait_for(2s));
+    std::string message;
+    EXPECT_EQ(EC_TIMEOUT, server_->HandoffMetadataPrimary(message));
+    EXPECT_NE(std::string::npos, message.find("active background tasks"));
+    EXPECT_FALSE(server_->metadata_background_paused_->load());
+    release.set_value();
+    auto refreshed = std::make_shared<std::promise<void>>();
+    auto done = refreshed->get_future();
+    ASSERT_TRUE(executor->SubmitTask([refreshed] { refreshed->set_value(); }));
+    EXPECT_EQ(std::future_status::ready, done.wait_for(2s));
+}
 
 TEST_F(ServerHotRetryTest, RecoveryDoesNotClearMemoryAfterAnUnreadyLeaseHasBeenAccepted) {
     const auto indexer = server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance");

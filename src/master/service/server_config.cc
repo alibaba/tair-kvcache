@@ -192,6 +192,11 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->meta_recovery_enabled_ = value == "true";
          return true;
      }},
+    {"kvcm.meta_recovery.work_directory", [](const std::string &value, ServerConfig *config) {
+         if ((!value.empty() && value.front() != '/') || value.find('\0') != std::string::npos) return false;
+         config->meta_recovery_work_directory_ = value;
+         return true;
+     }},
     {"kvcm.meta_recovery.inbox_bytes", [](const std::string &value, ServerConfig *config) {
          return ParseUint64Setting(value, config->meta_recovery_inbox_bytes_);
      }},
@@ -731,6 +736,7 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_replication_retry_interval_ms_ = 100;
     meta_replication_worker_count_ = 2;
     meta_recovery_enabled_ = true;
+    meta_recovery_work_directory_.clear();
     meta_recovery_inbox_bytes_ = 256ULL * 1024 * 1024;
     meta_recovery_timeout_ms_ = 300000;
     meta_recovery_retry_interval_ms_ = 1000;
@@ -947,13 +953,14 @@ bool ServerConfig::Check() {
         if (meta_replication_buffer_bytes_ == 0 ||
             meta_replication_buffer_bytes_ > std::numeric_limits<size_t>::max() ||
             meta_replication_max_batch_bytes_ == 0 || meta_replication_max_batch_bytes_ > (8u << 20) ||
+            meta_replication_max_batch_bytes_ > static_cast<uint32_t>(service_grpc_max_receive_message_bytes_) ||
             meta_replication_max_batch_bytes_ > meta_replication_buffer_bytes_ ||
             meta_replication_max_batch_records_ == 0 || meta_replication_max_batch_records_ > 65536 ||
             meta_replication_rpc_timeout_ms_ == 0 || meta_replication_retry_interval_ms_ == 0 ||
             meta_replication_worker_count_ == 0 || meta_replication_worker_count_ > 64) {
             fprintf(stderr,
                     "Metadata replication budgets, batch limits and timeouts must be positive; "
-                    "batch bytes must fit the buffer and worker_count must be at most 64\n");
+                    "batch bytes must fit the buffer and gRPC receive limit; worker_count must be at most 64\n");
             return false;
         }
     }

@@ -21,8 +21,7 @@ public:
         std::function<ErrorCode(const std::string &, uint64_t &, std::vector<RecoveryStream> &)> prepare_source;
         std::function<bool(const std::string &, uint64_t, const std::string &)> resume_source;
         std::function<void(uint64_t)> abandon_source;
-        std::function<bool(const std::vector<MetadataReplicationOrigin> &, uint64_t &)> admit_receiver;
-        std::function<void(uint64_t)> invalidate_receiver;
+        std::function<bool(const std::vector<MetadataReplicationOrigin> &)> admit_receiver;
     };
     MetadataBootstrap(MetadataReplicationController::Options options,
                       MetadataReplicationController::RecoveryCallbacks callbacks,

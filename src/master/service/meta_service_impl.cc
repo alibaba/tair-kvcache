@@ -61,6 +61,7 @@
         request_context,                                                                                               \
         metrics_reporter_.get(),                                                                                       \
         include_access_log_payload,                                                                                    \
+        [this]() { DecrementRequestCount(is_leader_only); },                                                           \
         [this, response, request_context, request_leader_epoch]() {                                                    \
             if (is_leader_only && !IsLeaderRequestEpochCurrent(request_leader_epoch)) {                                \
                 response->Clear();                                                                                     \
@@ -70,7 +71,6 @@
                 header->mutable_status()->set_message("Leadership changed while processing the request");              \
                 request_context->set_status_code(header->status().code());                                             \
             }                                                                                                          \
-            DecrementRequestCount(is_leader_only);                                                                     \
         });
 
 #define API_CALL_GUARD(api_name, is_leader_only)                                                                       \

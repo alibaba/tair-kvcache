@@ -288,7 +288,7 @@ void Server::OnNoLongerLeader() {
     if (metadata_replication_) {
         metadata_replication_->StopSource();
         cache_manager_->StopPrimaryCallbacks();
-        metadata_replication_buffer_->Stop();
+        std::atomic_load(&metadata_replication_buffer_)->Stop();
         if (!stop_.load() && !metadata_ever_served_.load() && metadata_retry_adopted_.load() &&
             std::atomic_load(&metadata_adopted_origins_)) {
             metadata_role_.store(MetadataRole::kHotStandby);
@@ -865,8 +865,8 @@ void Server::ReportMetrics(bool final_snapshot) {
             metrics_registry_->GetGauge("meta_replication.backup_dropped_batches", tags) =
                 stream.backup.dropped_batches;
             metrics_registry_->GetGauge("meta_replication.backup_failed_batches", tags) = stream.backup.failed_batches;
-            if (metadata_replication_buffer_) {
-                const auto window = metadata_replication_buffer_->Stats(stream.instance_id);
+            if (const auto buffer = std::atomic_load(&metadata_replication_buffer_)) {
+                const auto window = buffer->Stats(stream.instance_id);
                 metrics_registry_->GetGauge("meta_replication.buffered_records", tags) = window.buffered_records;
                 metrics_registry_->GetGauge("meta_replication.buffered_bytes", tags) = window.buffered_bytes;
             }

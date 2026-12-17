@@ -51,6 +51,60 @@ bool WaitUntil(Predicate predicate) {
     return predicate();
 }
 
+// Hold the old RPC until the other worker reconnects and starts replaying the new session.
+class ReconnectingPeer final : public wire::MetadataReplicationService::Service {
+public:
+    grpc::Status
+    GetProgress(grpc::ServerContext *, const wire::GetProgressRequest *, wire::GetProgressResponse *response) override {
+        response->mutable_status()->set_code(wire::OK);
+        response->add_lanes()->set_lane_id(0);
+        response->add_lanes()->set_lane_id(1);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status OpenSession(grpc::ServerContext *,
+                             const wire::OpenSessionRequest *request,
+                             wire::OpenSessionResponse *response) override {
+        response->mutable_status()->set_code(wire::OK);
+        response->set_session_id("reused-session");
+        response->set_replica_process_id("peer");
+        for (uint32_t lane = 0; lane < request->origin().lane_count(); ++lane) {
+            response->add_lanes()->set_lane_id(lane);
+        }
+        ++opens;
+        return grpc::Status::OK;
+    }
+
+    grpc::Status ApplyBatch(grpc::ServerContext *,
+                            const wire::ApplyBatchRequest *request,
+                            wire::ApplyBatchResponse *response) override {
+        const auto call = ++applies;
+        if (call == 1) {
+            old_gate.wait();
+            response->mutable_status()->set_code(wire::NEEDS_BOOTSTRAP);
+        } else if (call == 2) {
+            response->mutable_status()->set_code(wire::STALE_SESSION);
+        } else {
+            if (call == 3) {
+                replay_gate.wait();
+            }
+            response->mutable_status()->set_code(wire::OK);
+            auto *progress = response->mutable_progress();
+            progress->set_lane_id(request->lane_id());
+            progress->set_memory_sequence(request->first_sequence() + request->mutations_size() - 1);
+            progress->set_durable_sequence(progress->memory_sequence());
+        }
+        return grpc::Status::OK;
+    }
+
+    std::atomic<unsigned> opens{0};
+    std::atomic<unsigned> applies{0};
+    std::promise<void> old_release;
+    std::promise<void> replay_release;
+    std::shared_future<void> old_gate = old_release.get_future().share();
+    std::shared_future<void> replay_gate = replay_release.get_future().share();
+};
+
 class MetadataReplicationGRpcTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
@@ -88,11 +142,11 @@ protected:
             return origin.source_id == origin_.source_id && origin.leader_epoch == origin_.leader_epoch;
         };
         callbacks.validate_stream = [this](const auto &) { return stream_authorized_.load(); };
-        callbacks.open_instance = [this](const auto &origin) {
+        callbacks.open_instance = [this](const auto &origin, const auto &admitted) {
             if (before_open_) {
                 before_open_();
             }
-            return store_->OpenInstance(origin);
+            return store_->OpenInstance(origin, admitted);
         };
         callbacks.apply_batch = [this](const auto &instance, auto lane, auto sequence, const auto &mutations) {
             ++apply_calls_;
@@ -103,7 +157,10 @@ protected:
         };
         callbacks.get_progress = [this](const auto &instance) { return store_->GetProgress(instance); };
         callbacks.get_backup_status = [this](const auto &instance) { return store_->GetBackupStatus(instance); };
-        callbacks.source_accepted = [this](const auto &) { ++accepted_sources_; };
+        callbacks.source_accepted = [this](const auto &origin) {
+            store_->ConfirmInitialOrigin(origin);
+            ++accepted_sources_;
+        };
         callbacks.validate_handoff = [this](const auto &) {
             ++handoff_probes_;
             return handoff_eligible_.load();
@@ -131,11 +188,14 @@ protected:
         std::filesystem::remove_all(root_, ignored);
     }
 
-    void StartServer() {
+    void StartServer(grpc::Service *peer = nullptr) {
         grpc::ServerBuilder builder;
-        adapter_ = std::make_unique<MetadataReplicationServiceGRpc>(*receiver_);
+        if (!peer) {
+            adapter_ = std::make_unique<MetadataReplicationServiceGRpc>(*receiver_);
+            peer = adapter_.get();
+        }
         builder.AddListeningPort(port_ == 0 ? "127.0.0.1:0" : Endpoint(), grpc::InsecureServerCredentials(), &port_);
-        builder.RegisterService(adapter_.get());
+        builder.RegisterService(peer);
         server_ = builder.BuildAndStart();
         ASSERT_NE(nullptr, server_);
         ASSERT_GT(port_, 0);
@@ -167,6 +227,23 @@ protected:
         options.retry_interval_ms = 20;
         sender_ = std::make_unique<MetadataReplicationController>(options, MetadataReplicationController::Callbacks{});
         ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+    }
+
+    bool Streaming() {
+        const auto streams = sender_->GetSnapshot();
+        return streams.size() == 1 && streams[0].state == MetadataReplicationState::kStreaming;
+    }
+
+    void ConfirmSession(const std::string &session_id) {
+        auto stub = wire::MetadataReplicationService::NewStub(
+            grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+        grpc::ClientContext context;
+        wire::GetProgressRequest request;
+        request.set_instance_id(origin_.instance_id);
+        request.set_session_id(session_id);
+        wire::GetProgressResponse response;
+        ASSERT_TRUE(stub->GetProgress(&context, request, &response).ok());
+        ASSERT_EQ(wire::OK, response.status().code());
     }
 
     bool CaughtUp() {
@@ -252,6 +329,7 @@ protected:
     std::unique_ptr<MetaStorageBackendManager> source_;
     std::unique_ptr<MetadataReplicationController> receiver_;
     std::unique_ptr<MetadataReplicationController> sender_;
+    std::unique_ptr<ReconnectingPeer> peer_;
     std::unique_ptr<MetadataReplicationServiceGRpc> adapter_;
     std::unique_ptr<grpc::Server> server_;
 };
@@ -259,6 +337,7 @@ protected:
 TEST_F(MetadataReplicationGRpcTest, CapturedChangesReachReplicaMemoryAndDurableStorage) {
     PrepareBuffer();
     StartSender();
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
     auto put = Batch(7, {"a", "b"}, "initial");
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), source_->Put(nullptr, put));
     ASSERT_TRUE(WaitUntil([this] { return CaughtUp(); }));
@@ -329,6 +408,7 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverRevocationRejectsOldSessionsAndNewHa
     wire::OpenSessionResponse opened;
     ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
     ASSERT_EQ(wire::OK, opened.status().code());
+    ConfirmSession(opened.session_id());
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
     receiver_->RevokeReceiver();
     receiver_->FreezeReceiver();
@@ -353,6 +433,7 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverSequenceGapDisqualifiesHotPromotion)
     wire::OpenSessionResponse opened;
     ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
     ASSERT_EQ(wire::OK, opened.status().code());
+    ConfirmSession(opened.session_id());
     ASSERT_TRUE(receiver_->HasHealthyReceiverStreams());
     grpc::ClientContext apply_context;
     wire::ApplyBatchResponse applied;
@@ -370,6 +451,7 @@ TEST_F(MetadataReplicationGRpcTest, HealthyReceiverSnapshotSurvivesAnotherSlowHa
     wire::OpenSessionResponse opened;
     ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
     ASSERT_EQ(wire::OK, opened.status().code());
+    ConfirmSession(opened.session_id());
     ASSERT_TRUE(receiver_->HasHealthyReceiverStreams({origin_}));
     auto foreign_registration = origin_;
     foreign_registration.registration_fingerprint = "changed";
@@ -398,6 +480,17 @@ TEST_F(MetadataReplicationGRpcTest, HealthyReceiverSnapshotSurvivesAnotherSlowHa
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams({origin_}));
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams({origin_, other_origin}));
+    grpc::ClientContext apply_context;
+    wire::ApplyBatchResponse applied;
+    ASSERT_TRUE(stub->ApplyBatch(&apply_context, ApplyRequest(opened.session_id()), &applied).ok());
+    EXPECT_EQ(wire::OK, applied.status().code());
+    grpc::ClientContext progress_context;
+    wire::GetProgressRequest query;
+    query.set_instance_id(origin_.instance_id);
+    query.set_session_id(opened.session_id());
+    wire::GetProgressResponse progress;
+    ASSERT_TRUE(stub->GetProgress(&progress_context, query, &progress).ok());
+    EXPECT_EQ(wire::OK, progress.status().code());
     auto freeze = std::async(std::launch::async, [&] { receiver_->FreezeReceiver(); });
     const auto frozen = freeze.wait_for(1s);
     release.set_value();
@@ -409,6 +502,36 @@ TEST_F(MetadataReplicationGRpcTest, HealthyReceiverSnapshotSurvivesAnotherSlowHa
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams({origin_}));
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams({origin_, other_origin}));
     EXPECT_EQ(1, accepted_sources_.load());
+    EXPECT_TRUE(store_->GetProgress(other_origin.instance_id).first.empty());
+}
+
+TEST_F(MetadataReplicationGRpcTest, DelayedApplyFailureCannotRetireReconnectedSessionWithSameId) {
+    StopServer();
+    peer_ = std::make_unique<ReconnectingPeer>();
+    StartServer(peer_.get());
+    PromiseRelease release_old{peer_->old_release};
+    PromiseRelease release_replay{peer_->replay_release};
+    PrepareBuffer();
+    StartSender(30000);
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
+    KeyType other = 8;
+    while (HashKey(other) % origin_.lane_count == HashKey(7) % origin_.lane_count) {
+        ++other;
+    }
+    buffer_->OnMutations(origin_.instance_id,
+                         {{MetadataMutationKind::kPut, 7, {{"BP#value", "a"}}},
+                          {MetadataMutationKind::kPut, other, {{"BP#value", "b"}}}});
+    ASSERT_TRUE(WaitUntil([this] { return peer_->opens >= 2 && peer_->applies >= 3; }));
+    peer_->old_release.set_value();
+    // Only the worker handling the delayed failure can dispatch the other replay lane.
+    ASSERT_TRUE(WaitUntil([this] { return peer_->applies >= 4; }));
+    peer_->replay_release.set_value();
+    ASSERT_TRUE(WaitUntil([this] {
+        const auto streams = sender_->GetSnapshot();
+        return streams.at(0).state == MetadataReplicationState::kStreaming &&
+               streams.at(0).memory == std::vector<uint64_t>{1, 1};
+    }));
+    EXPECT_EQ(2, peer_->opens.load());
 }
 
 TEST_F(MetadataReplicationGRpcTest, RestartedSourceIgnoresRetiredBufferAndInFlightOpen) {
@@ -476,6 +599,7 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverFreezeDoesNotWaitForDiskInitializati
     EXPECT_TRUE(result.first);
     EXPECT_EQ(wire::NOT_READY, result.second);
     EXPECT_EQ(0, accepted_sources_.load());
+    EXPECT_TRUE(store_->GetProgress(origin_.instance_id).first.empty());
 }
 
 TEST_F(MetadataReplicationGRpcTest, ReceiverFreezeDrainsAdmittedMemoryAndRejectsLaterBatches) {
@@ -550,6 +674,7 @@ TEST_F(MetadataReplicationGRpcTest, ReconnectRejectsChangedRegistrationFingerpri
     wire::OpenSessionResponse opened;
     ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
     ASSERT_EQ(wire::OK, opened.status().code());
+    ConfirmSession(opened.session_id());
     auto request = OpenRequest();
     request.mutable_origin()->set_registration_fingerprint("registration-b");
     grpc::ClientContext changed_context;
@@ -562,6 +687,7 @@ TEST_F(MetadataReplicationGRpcTest, ReconnectRejectsChangedRegistrationFingerpri
 TEST_F(MetadataReplicationGRpcTest, UnavailableReplicaDoesNotBlockPrimaryAndReconnectRetainsHistory) {
     PrepareBuffer();
     StartSender();
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
     auto initial = Batch(8, {"a"}, "before");
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), source_->Put(nullptr, initial));
     ASSERT_TRUE(WaitUntil([this] { return CaughtUp(); }));
@@ -697,7 +823,9 @@ TEST_F(MetadataReplicationGRpcTest, ReplicaDiskFailureRemainsObservableWhileMemo
 TEST_F(MetadataReplicationGRpcTest, MissingBackupQualityDefaultsToUnknown) {
     MetadataReplicationController::Callbacks callbacks;
     callbacks.validate_source = [](const auto &) { return true; };
-    callbacks.open_instance = [this](const auto &origin) { return store_->OpenInstance(origin); };
+    callbacks.open_instance = [this](const auto &origin, const auto &admitted) {
+        return store_->OpenInstance(origin, admitted);
+    };
     callbacks.apply_batch = [](const auto &, auto, auto, const auto &) { return EC_OK; };
     callbacks.get_progress = [this](const auto &instance) { return store_->GetProgress(instance); };
     MetadataReplicationController::Options options;
@@ -746,9 +874,98 @@ TEST_F(MetadataReplicationGRpcTest, RejectsForeignBaselineWithoutOpeningReplicaS
     EXPECT_TRUE(store_->GetProgress("instance").first.empty());
 }
 
+TEST_F(MetadataReplicationGRpcTest, MissingBaselineRejectsEmptyReplicaEvenWithoutAutomaticRecovery) {
+    auto request = OpenRequest();
+    request.set_requires_existing_baseline(true);
+    auto stub =
+        wire::MetadataReplicationService::NewStub(grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext context;
+    wire::OpenSessionResponse response;
+    ASSERT_TRUE(stub->OpenSession(&context, request, &response).ok());
+    EXPECT_EQ(wire::NEEDS_BOOTSTRAP, response.status().code());
+    EXPECT_TRUE(store_->GetProgress(origin_.instance_id).first.empty());
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
+    EXPECT_EQ(0, accepted_sources_.load());
+}
+
+TEST_F(MetadataReplicationGRpcTest, LostFirstReplyDoesNotAuthorizeMemoryOrDiskUntilSourceConfirms) {
+    origin_.registration_fingerprint = "registration";
+    auto stub =
+        wire::MetadataReplicationService::NewStub(grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext context;
+    wire::OpenSessionResponse opened;
+    ASSERT_TRUE(stub->OpenSession(&context, OpenRequest(), &opened).ok());
+    ASSERT_EQ(wire::OK, opened.status().code());
+    // Drop the reply instead of sending a batch or a progress request for this session.
+    EXPECT_TRUE(receiver_->AwaitingSourceConfirmation());
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams({origin_}));
+    EXPECT_EQ(0, accepted_sources_.load());
+    MetadataReplicationOrigin disk;
+    EXPECT_EQ(EC_NOENT, store_->ReadLocalOrigin(origin_.instance_id, disk));
+
+    grpc::ClientContext retry_context;
+    wire::OpenSessionResponse retry;
+    ASSERT_TRUE(stub->OpenSession(&retry_context, OpenRequest(), &retry).ok());
+    ASSERT_EQ(wire::OK, retry.status().code());
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
+    ConfirmSession(retry.session_id());
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams({origin_}));
+    EXPECT_FALSE(receiver_->AwaitingSourceConfirmation());
+    EXPECT_EQ(1, accepted_sources_.load());
+    store_->Stop();
+    ASSERT_EQ(EC_OK, store_->ReadLocalOrigin(origin_.instance_id, disk));
+    EXPECT_EQ(origin_.InitialStandbyId(), disk.local_copy_id);
+}
+
+TEST_F(MetadataReplicationGRpcTest, IdleSourceConfirmsFreshStandbyWithoutAnyWrites) {
+    PrepareBuffer();
+    StartSender();
+    ASSERT_TRUE(
+        WaitUntil([this] { return receiver_->HasHealthyReceiverStreams({origin_}) && accepted_sources_.load() == 1; }));
+    EXPECT_EQ(0, apply_calls_.load());
+}
+
+TEST_F(MetadataReplicationGRpcTest, CaptureFailureDuringFirstOpenRevokesTheReturnedSession) {
+    PrepareBuffer();
+    before_open_ = [this] { buffer_->OnCaptureFailure(origin_.instance_id); };
+    StartSender(10000);
+    auto stub =
+        wire::MetadataReplicationService::NewStub(grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    ASSERT_TRUE(WaitUntil([this] { return !store_->GetProgress(origin_.instance_id).first.empty(); }));
+    ASSERT_TRUE(WaitUntil([&] {
+        grpc::ClientContext context;
+        wire::OpenSessionResponse response;
+        return stub->OpenSession(&context, OpenRequest(), &response).ok() &&
+               response.status().code() == wire::NEEDS_BOOTSTRAP;
+    }));
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
+    EXPECT_EQ(0, accepted_sources_.load());
+    EXPECT_EQ(MetadataReplicationState::kNeedsBootstrap, sender_->GetSnapshot().at(0).state);
+}
+
+TEST_F(MetadataReplicationGRpcTest, FirstOpenWithUnacknowledgeableProgressRevokesTheReturnedSession) {
+    auto stub =
+        wire::MetadataReplicationService::NewStub(grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext open_context;
+    wire::OpenSessionResponse opened;
+    ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
+    ASSERT_EQ(wire::OK, opened.status().code());
+    grpc::ClientContext apply_context;
+    wire::ApplyBatchResponse applied;
+    ASSERT_TRUE(stub->ApplyBatch(&apply_context, ApplyRequest(opened.session_id()), &applied).ok());
+    ASSERT_EQ(wire::OK, applied.status().code());
+    ASSERT_TRUE(receiver_->HasHealthyReceiverStreams());
+    // This source never published the progress advertised by the receiver.
+    PrepareBuffer();
+    StartSender();
+    ASSERT_TRUE(WaitUntil([this] { return !receiver_->HasHealthyReceiverStreams(); }));
+    EXPECT_EQ(MetadataReplicationState::kNeedsBootstrap, sender_->GetSnapshot().at(0).state);
+}
+
 TEST_F(MetadataReplicationGRpcTest, ReceiverProcessChangeRequiresBootstrap) {
     PrepareBuffer();
     StartSender();
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
     auto initial = Batch(12, {"a"}, "before");
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), source_->Put(nullptr, initial));
     ASSERT_TRUE(WaitUntil([this] { return CaughtUp(); }));
@@ -764,6 +981,7 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverProcessChangeRequiresBootstrap) {
         return streams.size() == 1 && streams[0].state == MetadataReplicationState::kNeedsBootstrap;
     }));
     EXPECT_EQ(calls, apply_calls_.load());
+    ASSERT_TRUE(WaitUntil([this] { return !receiver_->HasHealthyReceiverStreams(); }));
 }
 
 TEST_F(MetadataReplicationGRpcTest, StopSourceCancelsInFlightRpcBeforeItsDeadline) {
@@ -777,6 +995,7 @@ TEST_F(MetadataReplicationGRpcTest, StopSourceCancelsInFlightRpcBeforeItsDeadlin
     };
     PrepareBuffer();
     StartSender(10000);
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
     auto batch = Batch(13, {"a"}, "blocked");
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), source_->Put(nullptr, batch));
     const auto state = entered_future.wait_for(2s);

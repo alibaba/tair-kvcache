@@ -91,7 +91,7 @@ public:
         std::function<bool(const MetadataReplicationOrigin &)> validate_source;
         // Optional per-batch authorization; reads cached local role state only.
         std::function<bool(const MetadataReplicationOrigin &)> validate_stream;
-        std::function<ErrorCode(const MetadataReplicationOrigin &)> open_instance;
+        std::function<ErrorCode(const MetadataReplicationOrigin &, const std::function<bool()> &)> open_instance;
         std::function<ErrorCode(const std::string &, uint32_t, uint64_t, const std::vector<MetadataMutation> &)>
             apply_batch;
         std::function<Progress(const std::string &)> get_progress;
@@ -131,6 +131,8 @@ public:
     struct RecoverySnapshot {
         RecoveryState state = RecoveryState::kIdle;
         std::string error;
+        bool finishing = false;
+        bool finish_unconfirmed = false;
     };
 
     class HandoffTarget {
@@ -169,7 +171,9 @@ public:
     void RevokeReceiver() noexcept;
     void FreezeReceiver();
     bool HasHealthyReceiverStreams() const;
-    bool HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected) const;
+    bool HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
+                                   bool require_connection = false) const;
+    bool AwaitingSourceConfirmation() const;
     void Stop() noexcept;
     grpc::Service *grpc_service() noexcept;
     std::vector<MetadataReplicationStreamProgress> GetSnapshot() const;

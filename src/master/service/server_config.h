@@ -40,6 +40,7 @@ public:
     uint32_t MetaReplicationRetryIntervalMs() const { return meta_replication_retry_interval_ms_; }
     uint32_t MetaReplicationWorkerCount() const { return meta_replication_worker_count_; }
     bool MetaRecoveryEnabled() const { return meta_recovery_enabled_; }
+    const std::string &MetaRecoveryWorkDirectory() const { return meta_recovery_work_directory_; }
     uint64_t MetaRecoveryInboxBytes() const { return meta_recovery_inbox_bytes_; }
     uint32_t MetaRecoveryTimeoutMs() const { return meta_recovery_timeout_ms_; }
     uint32_t MetaRecoveryRetryIntervalMs() const { return meta_recovery_retry_interval_ms_; }
@@ -76,7 +77,7 @@ public:
     bool IncludeAccessLogPayload() const { return include_access_log_payload_; }
     bool IsReportEventFullAccessLogEnabled() const { return report_event_full_access_log_; }
     bool IsGetHostCacheStateFullAccessLogEnabled() const { return get_host_cache_state_full_access_log_; }
-    const std::string &startup_config() { return startup_config_; }
+    const std::string &startup_config() const { return startup_config_; }
     int32_t GetSchedulePlanExecutorThreadCount() { return schedule_plan_executor_thread_count_; }
     uint32_t GetSchedulePlanMigrationWorkerBudget() const { return schedule_plan_migration_worker_budget_; }
     uint32_t GetMetaQueryWorkerCount() const { return meta_query_worker_count_; }
@@ -171,6 +172,7 @@ private:
     uint32_t meta_replication_retry_interval_ms_ = 100;
     uint32_t meta_replication_worker_count_ = 2;
     bool meta_recovery_enabled_ = true;
+    std::string meta_recovery_work_directory_;
     uint64_t meta_recovery_inbox_bytes_ = 256ULL * 1024 * 1024;
     uint32_t meta_recovery_timeout_ms_ = 300000;
     uint32_t meta_recovery_retry_interval_ms_ = 1000;

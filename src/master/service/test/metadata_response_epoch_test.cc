@@ -6,6 +6,8 @@
 
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/cache_manager.h"
@@ -136,6 +138,39 @@ TEST_F(MetadataResponseEpochTest, MetaStableAndDefaultModesRetainSuccessAndPaylo
         EXPECT_EQ(0, service.active_leader_only_request_count_.load());
         CheckCounters(*collector, false);
     }
+}
+
+TEST_F(MetadataResponseEpochTest, AdminAdvertisesOnlyReadyLeadersEvenWhenTheLocalLockIsHeld) {
+    auto elector = std::make_shared<LeaderElector>(nullptr, "test-lock", "self");
+    elector->lock_acquired_ = true;
+    AdminServiceImpl service(manager_, reporter_, registry_, registry_manager_, elector, false);
+    service.SetLeaderRequestEpochProvider([this] { return epoch_.load(); });
+    service.SetReadyLeaderProvider([](NodeEndpointInfo &) { return EC_NOENT; });
+    epoch_.store(0);
+    RequestContext health_context("health", Collector("CheckHealth"));
+    proto::admin::CheckHealthRequest health_request;
+    proto::admin::CheckHealthResponse health;
+    service.CheckHealth(&health_context, &health_request, &health);
+    EXPECT_EQ(proto::admin::OK, health.header().status().code());
+    EXPECT_FALSE(health.is_leader());
+
+    proto::admin::GetManagerClusterInfoRequest request;
+    proto::admin::GetManagerClusterInfoResponse response;
+    RequestContext unavailable("no-ready", Collector("GetManagerClusterInfo"));
+    service.GetManagerClusterInfo(&unavailable, &request, &response);
+    EXPECT_EQ(proto::admin::SERVICE_NOT_READY, response.header().status().code());
+    EXPECT_TRUE(response.leader_node_id().empty());
+    EXPECT_FALSE(response.has_leader_endpoint());
+
+    service.SetReadyLeaderProvider([](NodeEndpointInfo &info) {
+        info = NodeEndpointInfo("ready", "127.0.0.1", 123, 124, 125, 126);
+        return EC_OK;
+    });
+    RequestContext available("ready", Collector("GetManagerClusterInfo"));
+    service.GetManagerClusterInfo(&available, &request, &response);
+    EXPECT_EQ(proto::admin::OK, response.header().status().code());
+    EXPECT_EQ("ready", response.leader_node_id());
+    EXPECT_EQ(125, response.leader_endpoint().admin_rpc_port());
 }
 
 TEST_F(MetadataResponseEpochTest, AdminClearsSuccessPayloadBeforeCachingRevokedResponse) {
