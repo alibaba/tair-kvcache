@@ -217,5 +217,57 @@ fi
         self.check_python_environment(image_python_exists=False, image_first=False)
 
 
+class BootstrapMonitorTest(unittest.TestCase):
+    def check_monitor(self, scenario, attempts, seconds):
+        script = """
+source "$1"
+set +x
+server_pid=$$
+wait_for_admin_health() { return 0; }
+attempts=0
+simulated_seconds=0
+sleep() { simulated_seconds=$((simulated_seconds + $1)); }
+run_bootstrap_command() {
+    attempts=$((attempts + 1))
+    bootstrap_result
+}
+""" + scenario + """
+run_bootstrap_monitor || exit $?
+echo "$attempts $simulated_seconds"
+"""
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", sys.argv[2]],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"{attempts} {seconds}", result.stdout.strip())
+        return result.stderr
+
+    def test_retry_until_storage_is_ready_after_half_an_hour(self):
+        self.check_monitor(
+            'bootstrap_result() { [ "$simulated_seconds" -ge 1805 ]; }',
+            attempts=362, seconds=1805,
+        )
+
+    def test_follower_waits_without_reporting_failure(self):
+        log = self.check_monitor(
+            'bootstrap_result() { [ "$attempts" -gt 1 ] || return 2; }',
+            attempts=2, seconds=5,
+        )
+        self.assertNotIn("bootstrap failed", log)
+
+    def test_shutdown_during_retry_wait_stops_bootstrap(self):
+        self.check_monitor(
+            "bootstrap_result() { return 1; }\nsleep() { shutdown_requested=1; }",
+            attempts=1, seconds=0,
+        )
+
+    def test_server_exit_during_retry_wait_stops_bootstrap(self):
+        self.check_monitor(
+            'bootstrap_result() { return 1; }\nsleep() { server_pid=""; }',
+            attempts=1, seconds=0,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])
