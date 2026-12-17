@@ -143,6 +143,8 @@ TEST_F(OptimizerEventPublisherTest, TestForwardsCacheGetEvent) {
     ASSERT_TRUE(publisher_->Publish(MakeGetEvent("instance-a", {11, 22, 33}, std::vector<std::int64_t>(700, 5))));
     ASSERT_TRUE(publisher_->Init(""));
     ASSERT_TRUE(WaitForEvents(*sink_, 1));
+    // Send records the event before the worker increments its counters.
+    ASSERT_TRUE(publisher_->Stop());
 
     const auto events = sink_->Events();
     ASSERT_EQ(1u, events.size());
@@ -199,6 +201,7 @@ TEST_F(OptimizerEventPublisherTest, TestSkipsNonCacheGetEvents) {
     ASSERT_TRUE(publisher_->Publish(MakeGetEvent("instance-a", {7}, {1, 2})));
     ASSERT_TRUE(publisher_->Init(""));
     ASSERT_TRUE(WaitForEvents(*sink_, 1));
+    ASSERT_TRUE(publisher_->Stop());
 
     EXPECT_EQ(1u, sink_->EventCount());
     EXPECT_EQ(1u, publisher_->ForwardedCount());
@@ -335,6 +338,7 @@ TEST_F(OptimizerEventPublisherTest, TestDoesNotFilterQueryType) {
     ASSERT_TRUE(publisher_->Publish(MakeGetEvent("instance-a", {5, 6}, {1, 2}, "prefix_match_with_mamba")));
     ASSERT_TRUE(publisher_->Init(""));
     ASSERT_TRUE(WaitForEvents(*sink_, 3));
+    ASSERT_TRUE(publisher_->Stop());
 
     EXPECT_EQ(3u, sink_->EventCount());
     EXPECT_EQ(3u, publisher_->ForwardedCount());
@@ -354,6 +358,7 @@ TEST_F(OptimizerEventPublisherTest, TestForwardsEventWithoutBlockKeys) {
     ASSERT_TRUE(publisher_->Publish(MakeGetEvent("instance-a", {}, std::vector<std::int64_t>(100, 7))));
     ASSERT_TRUE(publisher_->Init(""));
     ASSERT_TRUE(WaitForEvents(*sink_, 1));
+    ASSERT_TRUE(publisher_->Stop());
 
     const auto request = sink_->Events()[0];
     EXPECT_EQ(0, request.block_keys_size());
