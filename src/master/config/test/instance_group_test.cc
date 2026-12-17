@@ -186,17 +186,19 @@ TEST_F(InstanceGroupTest, JsonRoundTripInvalidBuckets) {
 
 // --- Proto round-trip ---
 
-TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndServerDefault) {
+TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
+    static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimLocationsScaleFieldNumber == 16);
+    static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimBytesScaleFieldNumber == 17);
     InstanceGroup group;
+    EXPECT_TRUE(group.adaptive_reclaim_enabled());
     group.set_name("test_group");
     group.set_max_instance_count(10);
     group.set_version(1);
     InstanceGroup restored;
-    for (const std::optional<bool> enabled :
-         {std::optional<bool>{false}, std::optional<bool>{true}, std::optional<bool>{}}) {
+    for (const bool enabled : {false, true}) {
         group.set_adaptive_reclaim_enabled(enabled);
-        group.set_adaptive_reclaim_locations_per_provider(enabled.has_value() ? 123 : 0);
-        group.set_adaptive_reclaim_bytes_per_provider(enabled.has_value() ? 75ULL << 30 : 0);
+        group.set_adaptive_reclaim_locations_scale(enabled ? 0.5 : 0.0);
+        group.set_adaptive_reclaim_bytes_scale(enabled ? 2.5 : 0.0);
         proto::admin::InstanceGroup message;
         ProtoConvert::InstanceGroupToProto(group, &message);
         auto *indexer = message.mutable_cache_config()->mutable_meta_indexer_config();
@@ -207,12 +209,25 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndServerDefault)
         InstanceGroup persisted;
         ASSERT_TRUE(persisted.FromJsonString(restored.ToJsonString())) << restored.ToJsonString();
         EXPECT_EQ(enabled, persisted.adaptive_reclaim_enabled());
-        EXPECT_EQ(group.adaptive_reclaim_locations_per_provider(), persisted.adaptive_reclaim_locations_per_provider());
-        EXPECT_EQ(group.adaptive_reclaim_bytes_per_provider(), persisted.adaptive_reclaim_bytes_per_provider());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_locations_scale(), persisted.adaptive_reclaim_locations_scale());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_bytes_scale(), persisted.adaptive_reclaim_bytes_scale());
     }
+    proto::admin::InstanceGroup unset_proto;
+    unset_proto.set_name("test_group");
+    unset_proto.set_max_instance_count(10);
+    unset_proto.set_version(1);
+    auto *unset_indexer = unset_proto.mutable_cache_config()->mutable_meta_indexer_config();
+    unset_indexer->set_mutex_shard_num(16);
+    unset_indexer->mutable_meta_storage_backend_config()->set_storage_type("local");
+    restored.set_adaptive_reclaim_enabled(false);
+    ProtoConvert::InstanceGroupFromProto(&unset_proto, restored);
+    EXPECT_TRUE(restored.adaptive_reclaim_enabled());
     std::string invalid = restored.ToJsonString();
     invalid.insert(1, R"("adaptive_reclaim_enabled":"false",)");
     EXPECT_FALSE(group.FromJsonString(invalid));
+    std::string negative_scale = restored.ToJsonString();
+    negative_scale.insert(1, R"("adaptive_reclaim_locations_scale":-0.5,)");
+    EXPECT_FALSE(group.FromJsonString(negative_scale));
 }
 
 TEST_F(InstanceGroupTest, ProtoRoundTripWithBuckets) {

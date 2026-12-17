@@ -1852,11 +1852,25 @@ TEST_F(CacheGarbageCollectorTest, TickScansOneBatchAndSubmitsConditionalAsyncDel
     EXPECT_EQ(1, gc->pending_locations_.size());
 }
 
+class AdaptiveProbeTestBackend : public ProbeTestBackend {
+public:
+    AdaptiveProbeTestBackend(DataStorageType type, StorageReclaimCapacity capacity)
+        : ProbeTestBackend(type), capacity_(capacity) {}
+    bool SupportsAdaptiveReclaim() const override { return true; }
+    StorageReclaimCapacity GetReclaimCapacity() const override { return capacity_; }
+
+private:
+    StorageReclaimCapacity capacity_;
+};
+
 TEST_F(CacheGarbageCollectorTest, TickPicksUpGroupSwitchWhileEarlierDeleteIsInflight) {
     auto config = DefaultConfig();
     auto group = std::const_pointer_cast<InstanceGroup>(group_configs.at("group_a"));
     group->set_adaptive_reclaim_enabled(true);
-    group->set_adaptive_reclaim_locations_per_provider(1);
+    group->set_adaptive_reclaim_locations_scale(0.5);
+    storage_backends["pool"] = std::make_shared<AdaptiveProbeTestBackend>(
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        StorageReclaimCapacity{true, 2, 50ULL << 30, std::chrono::steady_clock::now()});
     const auto make_batch = [&](int64_t key, const std::string &cursor) {
         auto loc = MakeStoredLocation("loc",
                                       CLS_WRITING,

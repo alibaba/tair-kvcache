@@ -386,9 +386,11 @@ message InstanceGroup {
     oneof adaptive_reclaim_enabled_presence {
         bool adaptive_reclaim_enabled = 13;
     }
-    // In-flight work per healthy provider. Zero selects the default for that dimension.
-    uint64 adaptive_reclaim_locations_per_provider = 14;
-    uint64 adaptive_reclaim_bytes_per_provider = 15;
+    reserved 14, 15;
+    // Scale factors (> 0) applied to the backend-reported baseline reclaim capacity.
+    // Zero selects the default factor (1.0) for that dimension.
+    double adaptive_reclaim_locations_scale = 16;
+    double adaptive_reclaim_bytes_scale = 17;
 }
 
 message CreateInstanceGroupRequest {

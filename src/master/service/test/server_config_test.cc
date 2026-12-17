@@ -31,7 +31,6 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(128u, config.GetMetaQueryChunkSize());
         ASSERT_EQ(100, config.GetCacheReclaimerKeySamplingSizeTotal());
         ASSERT_EQ(60000, config.GetCacheReclaimerInflightDeleteTimeoutMs());
-        EXPECT_TRUE(config.GetFreeBusyEnabled());
         EXPECT_EQ(50, config.GetFreeBusyInitialBackoffMs());
         EXPECT_EQ(5000u, config.GetDeleteLimits().max_backoff_ms);
         EXPECT_EQ(512ULL << 20, config.GetFreeBusyRetryMemoryLimitBytes());
@@ -809,7 +808,7 @@ TEST_F(ServerConfigTest, DeleteAdmissionUsesEquivalentLegacyLimitsAndExplicitSou
                               {"kvcm.delete_admission.reclaimer_requests", "0"},
                               {"kvcm.delete_admission.trim_bytes", "99"}}));
     auto limits = config.GetDeleteLimits();
-    EXPECT_EQ(24576u, limits.cluster.locations);
+    EXPECT_EQ(40000u, limits.cluster.locations);
     EXPECT_EQ(2ULL << 40, limits.cluster.bytes);
     EXPECT_EQ(11u, limits.reclaimer_per_group_type.locations);
     EXPECT_EQ(44u, limits.sources[0].size.bytes);
@@ -835,11 +834,9 @@ TEST_F(ServerConfigTest, DeleteAdmissionUsesEquivalentLegacyLimitsAndExplicitSou
 TEST_F(ServerConfigTest, FreeBusyConfig) {
     ServerConfig config;
     EXPECT_TRUE(config.Parse("",
-                             {{"kvcm.cache_reclaimer.free_busy_enabled", "false"},
-                              {"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", "100"},
+                             {{"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", "100"},
                               {"kvcm.cache_reclaimer.free_busy_max_backoff_ms", "250"},
                               {"kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes", "4096"}}));
-    EXPECT_FALSE(config.GetFreeBusyEnabled());
     EXPECT_EQ(100, config.GetFreeBusyInitialBackoffMs());
     EXPECT_EQ(250u, config.GetDeleteLimits().max_backoff_ms);
     EXPECT_EQ(4096, config.GetFreeBusyRetryMemoryLimitBytes());
@@ -862,7 +859,6 @@ TEST_F(ServerConfigTest, FreeBusyConfig) {
         EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", value}}));
     }
     EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes", "0"}}));
-    EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_enabled", "yes"}}));
 }
 
 TEST_F(ServerConfigTest, TestCacheGcConfig) {

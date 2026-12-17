@@ -181,6 +181,7 @@ public:
 
     std::string ToJsonString() const noexcept;
     bool FromJsonString(const std::string &str);
+    [[nodiscard]] bool Equals(const CacheLocation &other, bool ignore_status = false) const noexcept;
 
     void set_status(CacheLocationStatus status) { status_ = status; }
     void set_type(DataStorageType type) { type_ = type; }

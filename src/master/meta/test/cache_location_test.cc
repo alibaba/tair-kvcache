@@ -507,3 +507,48 @@ TEST_F(CacheLocationTest, JsonPreservesChecksumAndSharesNames) {
         EXPECT_EQ(&source.SpecName(0), &parsed.SpecName(0));
     }
 }
+
+TEST_F(CacheLocationTest, StructuralEqualsMatchesSerializedSemanticsAndStatusIgnore) {
+    CacheLocation base("loc_eq",
+                       CacheLocationStatus::CLS_SERVING,
+                       DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                       2,
+                       {{"tp0", "pace://pool/1?size=64"}, {"tp1", "pace://pool/2?size=64"}});
+    base.set_create_time(123456);
+    base.set_cache_key_meta("meta_tag");
+    ASSERT_TRUE(base.set_location_spec_checksum("tp1", "crc:99"));
+    auto ud = std::make_shared<KvMetaObjectUserData>();
+    ud->userdata1 = 7;
+    ud->userdata2 = "u2";
+    base.set_object_user_data(ud);
+
+    EXPECT_TRUE(base.Equals(base));
+    CacheLocation cow_copy = base;
+    EXPECT_TRUE(base.Equals(cow_copy));
+    cow_copy.set_status(CacheLocationStatus::CLS_DELETING);
+    EXPECT_FALSE(base.Equals(cow_copy));
+    EXPECT_TRUE(base.Equals(cow_copy, /*ignore_status=*/true));
+
+    CacheLocation roundtrip;
+    ASSERT_TRUE(roundtrip.FromJsonString(base.ToJsonString()));
+    EXPECT_TRUE(base.Equals(roundtrip));
+
+    CacheLocation diff = roundtrip;
+    ASSERT_TRUE(diff.set_location_spec_checksum("tp1", "crc:00"));
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    diff.set_location_specs({{"tp0", "pace://pool/1?size=64"}, {"tp1", "pace://pool/9?size=64"}});
+    ASSERT_TRUE(diff.set_location_spec_checksum("tp1", "crc:99"));
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    diff.set_cache_key_meta("other");
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    auto ud2 = std::make_shared<KvMetaObjectUserData>(*ud);
+    ud2->userdata2 = "u3";
+    diff.set_object_user_data(ud2);
+    EXPECT_FALSE(base.Equals(diff));
+}

@@ -809,7 +809,6 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.compatibility_sources = limits.sources;
         limits.reclaimer_per_group_type = {cache_reclaimer_async_delete_config.pending_location_limit_per_group_type,
                                            cache_reclaimer_async_delete_config.pending_bytes_limit_per_group_type};
-        limits.protocol = cache_reclaimer_async_delete_config.free_busy_enabled;
         limits.initial_backoff_ms = cache_reclaimer_async_delete_config.free_busy_initial_backoff_ms;
         limits.retry_memory_bytes = cache_reclaimer_async_delete_config.free_busy_retry_memory_limit_bytes;
     }
@@ -2440,13 +2439,12 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     // A Trim keeps its original submission window across all pages, even during a group update.
     const auto &admission = schedule_plan_executor_->Deletes();
     bool adaptive = false;
-    DeleteSize per_provider;
+    ReclaimScale scale;
     if (!detached_indexer) {
         const auto group =
             registry_manager_->GetInstanceGroupConfig(registry_manager_->GetInstanceGroupName(instance_id));
-        adaptive =
-            group ? group->adaptive_reclaim_enabled().value_or(admission.limits.protocol) : admission.limits.protocol;
-        per_provider = ReclaimWindowPerProvider(group.get());
+        adaptive = group ? group->adaptive_reclaim_enabled() : true;
+        scale = ReclaimWindowScale(group.get());
     }
     constexpr std::size_t limit = 256;
     const auto generation = admission.Generation();
@@ -2498,7 +2496,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
                     return keep_going;
                 };
                 if (schedule_plan_executor_->SubmitTrimPage(
-                        request_context, request, meta_indexer, generation, collect, per_provider) != EC_OK) {
+                        request_context, request, meta_indexer, generation, collect, scale) != EC_OK) {
                     has_error = true;
                     stop_submit = true;
                 }
