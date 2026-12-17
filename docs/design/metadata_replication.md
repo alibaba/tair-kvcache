@@ -46,7 +46,7 @@ RocksDB 使用 Put 写完整字段、Merge 更新字段或删除指定位置、D
 
 [复制协议](../../src/master/protocol/protobuf/metadata_replication.proto)通过 Meta 的 gRPC 监听端口提供内部 RPC。两端需使用兼容的复制协议。
 
-- `OpenSession` 校验复制组、基线、源进程、租约代次、复制历史、Instance 代次、通道布局和哈希版本。
+- `OpenSession` 校验复制组、基线、源进程、租约代次、复制历史、Instance 代次、通道布局和哈希版本。首次建流时，备机须收到并校验通过该会话的首个 `ApplyBatch` 或 `GetProgress`，才能把新副本用于接管并记录磁盘恢复身份。主机在建流后立即查询进度，即使没有写入也能完成确认。已通过恢复流程安装的基线沿用恢复结果。
 - `ApplyBatch` 传输一个 Instance 的单个通道上的连续变更。接收端检查会话和来源授权，丢弃重复前缀，拒绝缺口和旧会话。
 - `GetProgress` 在没有新写入时也能查询内存进度、磁盘进度及备份质量。普通请求无需等待该 RPC。
 
@@ -62,7 +62,11 @@ RocksDB 使用 Put 写完整字段、Merge 更新字段或删除指定位置、D
 | 备盘不可用、写队列满或 I/O 失败 | 报告备份质量下降。内存已应用的批次仍可确认 |
 | 运行时增删或替换 Indexer | 当前复制历史失效，主机继续服务。需受控重建源历史，不能沿用旧窗口 |
 
-普通异步写允许丢失备份。对要求显式同步的删除或清理，`Sync(keys)` 先等待相关编码队列已接纳的工作完成本机提交，再执行本地同步。`SyncAll` 覆盖全部队列。关键提交失败时不得据此确认物理释放。这些操作均无需等待备机落盘。
+普通异步写允许丢失备份。对要求显式同步的删除或清理，`Sync(keys)` 先等待相关编码队列已接纳的工作完成本机提交，再执行本地同步。`SyncAll` 覆盖全部队列。无可用磁盘的热接管节点可继续处理普通内存读写和仅清理元数据的请求，但不能释放底层数据。这些操作均无需等待备机落盘。
+
+NFS 和 HF3FS 每次分配都生成新文件路径，同一 Key 的迟到写入或删除仅作用于原路径。旧版 URI 仍可读取，缺少分配标识的文件需另行清理。由元数据节点负责物理回收时，主备须挂载同一共享目录并使用相同的用户 ID。仅 SDK 挂载时需另行回收文件。
+
+多个块共用已创建的文件时，后端在同目录的 `.retired` 文件记录已回收的块，全部回收后才删除数据文件。部署前需确认共享挂载支持文件锁、按偏移读写和数据同步。若 SDK 可能在部分块回收后才创建文件，或挂载不支持这些操作，应配置 `key_count_per_file=1`，以免丢失回收进度。
 
 ## 5. 配置
 
@@ -76,17 +80,38 @@ kvcm.meta_replication.peer_endpoint=127.0.0.1:6381
 kvcm.meta_replication.replica_storage_uri=rocksdb:///var/lib/kvcm/meta?persistent_type=rocksdb&cache_type=local&capacity=1024
 ```
 
+**首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，两个节点需通过 `kvcm.registry_storage.uri` 指向同一个 Redis 注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
+
+```json
+{
+  "bootstrap_instance": {
+    "quota_group_name": "quota",
+    "instance_group_name": "replication-group",
+    "instance_id": "replication-instance",
+    "block_size": 128,
+    "location_spec_infos": [{"name": "tp0", "size": 1024}],
+    "model_deployment": {"model_name": "test-model", "dtype": "FP8", "pp_size": 1, "tp_size": 1, "dp_size": 1}
+  }
+}
+```
+
+该方式初始化一个存储、一个实例组和一个固定块实例。组名和配额组名必须匹配，实例组的唯一存储候选必须为配置中的存储，主索引目录须为空或不存在。候选只读检查配置和目录，获得租约并确认首次空基线后才写入 Registry，启动复制后再发布 Ready。备节点从共享 Registry 加载获选节点注册的实例。配置不完整、目录非空或已有基线标记时，不能按新集群初始化。
+
+默认开启自动恢复，空备机可以在主机已有写入后加入并拉取快照。若关闭自动恢复，首次写入前需等待主备进入 Streaming，否则空备机无法直接加入。可运行 [FreshClusterTest](../../integration_test/meta_replication/server_recovery_fault_test.py) 验证这两种启动方式及接管。
+
 | 配置后缀（前缀 `kvcm.meta_replication.`） | 默认值 | 用途 |
 |---|---:|---|
 | `enabled` | false | 启用复制 |
 | `buffer_bytes` | 67108864 | 源复制窗口总字节预算 |
-| `max_batch_bytes` | 4194304 | 单次 RPC 的变更字节预算 |
+| `max_batch_bytes` | 4194304 | 单次 RPC 的变更字节预算，不得超过 8 MiB、复制窗口或 `kvcm.service.grpc_max_receive_message_bytes` |
 | `max_batch_records` | 4096 | 单批最多记录数 |
 | `worker_count` | 2 | 后台发送并行度 |
 | `rpc_timeout_ms` | 1000 | 单次复制 RPC 超时 |
 | `retry_interval_ms` | 100 | 网络重试退避 |
 | `handoff_timeout_ms` | 2000 | 计划交接的准备时间上限 |
 | `restart_lease_file` | 空 | 可选的本机进程重启租约记录，使用节点独占的绝对路径 |
+
+正常复制和恢复增量共用单批记录数与字节限制。窗口按内存容量计费，发送前按字段实际长度和协议头上界估计传输量。若单条变更超过窗口或单批预算，主机仍为它分配序号，并淘汰该通道截至此序号的记录。主机继续处理写入，后续变更仍可进入窗口。备机检测到缺口后需重新加载快照，再恢复增量复制。恢复收件箱另按 `kvcm.meta_recovery.inbox_bytes` 限制待应用数据的内存总量。
 
 ## 6. 观测
 
