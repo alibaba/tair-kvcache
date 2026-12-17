@@ -9116,6 +9116,51 @@ TEST_F(CacheReclaimerTest, TestPendingLocationIndexInlineAndSpillLifecycle) {
     EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_b")));
 }
 
+TEST_F(CacheReclaimerTest, TestPendingLocationIndexInsertBatchDoesNotShrinkBuckets) {
+    CacheReclaimer::PendingLocationIndex index;
+    const std::string instance_id = "inst_steady";
+
+    constexpr int64_t kWarmupBlocks = 2048;
+    constexpr int64_t kRetainedBlocks = 512;
+    constexpr int64_t kBatchSize = 256;
+
+    std::vector<CacheReclaimer::PendingBlockLocation> initial_batch;
+    initial_batch.reserve(kWarmupBlocks);
+    for (int64_t k = 0; k < kWarmupBlocks; ++k) {
+        initial_batch.push_back({k, "loc"});
+    }
+    index.InsertBatch(instance_id, initial_batch, [](const CacheReclaimer::PendingBlockLocation &) {
+        ADD_FAILURE() << "unexpected duplicate during warmup";
+    });
+
+    const auto &block_map = index.by_instance_.at(instance_id);
+    const size_t peak_buckets = block_map.bucket_count();
+    ASSERT_GE(peak_buckets, static_cast<size_t>(kWarmupBlocks));
+
+    // Drain below peak capacity, then run steady-state insert/erase batches.
+    // Unconditional unordered_map::reserve(size + batch) would shrink buckets and rehash on libstdc++.
+    std::vector<CacheReclaimer::PendingBlockLocation> drain_batch(initial_batch.begin(),
+                                                                  initial_batch.end() - kRetainedBlocks);
+    index.EraseBatch(instance_id, drain_batch);
+    ASSERT_EQ(static_cast<size_t>(kRetainedBlocks), index.size());
+    EXPECT_EQ(peak_buckets, block_map.bucket_count());
+
+    int64_t next_key = kWarmupBlocks;
+    for (int round = 0; round < 16; ++round) {
+        std::vector<CacheReclaimer::PendingBlockLocation> batch;
+        batch.reserve(kBatchSize);
+        for (int64_t i = 0; i < kBatchSize; ++i) {
+            batch.push_back({next_key++, "loc"});
+        }
+        index.InsertBatch(instance_id, batch, [](const CacheReclaimer::PendingBlockLocation &) {
+            ADD_FAILURE() << "unexpected duplicate during steady state";
+        });
+        EXPECT_EQ(peak_buckets, block_map.bucket_count());
+        index.EraseBatch(instance_id, batch);
+        EXPECT_EQ(peak_buckets, block_map.bucket_count());
+    }
+}
+
 TEST_F(CacheReclaimerTest, TestGroupLruRecoveryCapsSamplingRatioAndSplitsTasks) {
     const auto group = SetUpGroupLruScenario({"big", "empty"});
     cache_reclaimer_->group_lru_config_ = CacheReclaimerGroupLruConfig{};
