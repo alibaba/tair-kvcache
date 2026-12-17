@@ -170,7 +170,7 @@ private:
     const RedisLocationCodec codec_{};
 
     // Async config
-    int32_t queue_count_ = 16;
+    int32_t queue_count_ = 64;
     int32_t open_concurrency_ = 8;
     int64_t max_batch_size_ = 204800;
     int64_t batch_wait_timeout_us_ = 1000000;

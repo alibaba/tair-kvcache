@@ -146,7 +146,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `sample_times` | 1024 | `local`、`cached` |
 | `persistent_type` | `async_redis` | `cached` |
 | `cache_type` | `local` | `cached` |
-| `async_queue_count` | 16 | `cached` 且使用 `async_redis` |
+| `async_queue_count` | 64 | `cached` 且使用 `async_redis` |
 | `async_max_batch` | 204800 | `cached` 且使用 `async_redis` |
 | `async_max_size` | 204800 | `cached` 且使用 `async_redis` |
 | `async_enqueue_timeout_ms` | 10 | `cached` 且使用 `async_redis` |
