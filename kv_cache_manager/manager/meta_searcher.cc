@@ -941,6 +941,7 @@ void BuildHostSpecNamesForOneKey(const LocationRange &locations,
                                  const CheckLocDataExistFunc &check_location,
                                  const MetaSearcher::HostCacheQueryCallbacks *callbacks,
                                  const MediumViewSet &medium_set,
+                                 const std::unordered_set<std::string_view> *required_specs,
                                  HostToSpecNames &host_specs,
                                  HostToSpecNames &vineyard_host_specs,
                                  HostToSpecNames *local_peers = nullptr) {
@@ -950,8 +951,12 @@ void BuildHostSpecNamesForOneKey(const LocationRange &locations,
         callbacks,
         medium_set,
         true,
-        [&host_specs, &vineyard_host_specs, local_peers](
+        [&host_specs, &vineyard_host_specs, local_peers, required_specs](
             std::string_view host, std::string_view spec_name, bool is_vineyard, std::string_view physical_reporter) {
+            // Filter before inserting the host so auxiliary-only hosts cannot occupy Top-K slots.
+            if (required_specs && !required_specs->count(spec_name)) {
+                return;
+            }
             auto &local_names = host_specs[std::string(host)];
             local_names.emplace(spec_name);
             if (is_vineyard && local_peers) {
@@ -992,16 +997,11 @@ ErrorCode ClassifySpecGroups(RequestContext *request_context,
             full_groups.push_back(&group);
         } else if (category == state_category) {
             state_groups.push_back(&group);
-        } else if (state_category == 'L') {
-            // Mamba evaluates only F/L groups. Other categories do not
-            // constrain its prefix or checkpoint, even when registered.
-            continue;
         } else {
-            const std::string error_msg = "expected F/" + std::string(1, state_category) +
-                                          " location spec groups, unexpected group: " + group_name;
-            request_context->error_tracer()->AddErrorMsg(error_msg);
-            KVCM_LOG_WARN("%s", error_msg.c_str());
-            return EC_BADARGS;
+            // Grouped prefix match evaluates only F and its state category
+            // (L for Mamba, W for SWA). Other registered groups (e.g. draft or
+            // auxiliary pools) do not constrain prefix matching.
+            continue;
         }
     }
     if (full_groups.empty() || state_groups.empty()) {
@@ -1322,6 +1322,12 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
 
     std::vector<HostCacheProjection> projection(key_count);
     const auto mediums = BuildMediumViewSet(medium_filter);
+    std::unordered_set<std::string_view> required_specs;
+    for (const auto *groups : {&full_groups, &state_groups}) {
+        for (const auto *group : *groups) {
+            required_specs.insert(group->spec_names().begin(), group->spec_names().end());
+        }
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostProjection);
     const bool projected = meta_indexer->ParallelForQuery(key_count, [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
@@ -1329,6 +1335,7 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
                                         check_location,
                                         callbacks,
                                         mediums,
+                                        full_groups.empty() ? nullptr : &required_specs,
                                         projection[i].hosts,
                                         projection[i].peers,
                                         enable_p2p ? &projection[i].local_peers : nullptr);
