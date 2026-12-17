@@ -588,7 +588,8 @@ TEST_F(ReplicationTriggerTest, TestAssembledRequestKeepsSourceOnSameStorage) {
     ASSERT_TRUE(replication_capture_stub::g_limit.instance_group_name.empty());
 }
 
-// 终态失败清去重键（后续读可重试）；EC_EXIST 表示 MigrationManager 已有活跃任务，保持粘性。
+// 提交非成功态（终态失败 / 背压 / EC_EXIST）都清去重键让后续读可重试；EC_OK 受理才粘性保留。
+// EC_EXIST 说明同块有活跃任务但本源未被受理，同样释放，避免本源 spec 随节点退出丢失。
 TEST_F(ReplicationTriggerTest, TestDedupLifecycleFollowsSubmissionResult) {
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
     Stub stub;
@@ -608,8 +609,30 @@ TEST_F(ReplicationTriggerTest, TestDedupLifecycleFollowsSubmissionResult) {
     replication_capture_stub::g_results = {EC_EXIST};
     trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 43, "loc_43"});
     trigger_->SubmitBatch(std::vector<ReplicationTrigger::ReplicationTask>{MakeTask(43, deadline_ms)});
+    // EC_EXIST 说明同块有活跃任务，但本源未被受理：释放本源去重键，允许后续读重试。
+    ASSERT_TRUE(trigger_->mark_dedup_.empty());
+}
+
+// 同块两个源一起提交：第一个受理（EC_OK）粘性保留；第二个因同块已有活跃任务被 EC_EXIST
+// 拒绝——本源并未在复制，须释放其去重键让后续读重试，而不是误以为本源已被覆盖。
+TEST_F(ReplicationTriggerTest, TestExistRejectedSourceReleasesDedup) {
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    Stub stub;
+    stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
+    const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
+    replication_capture_stub::g_results = {EC_OK, EC_EXIST};
+
+    auto task_a = MakeTask(44, deadline_ms);
+    task_a.src_location_id = "loc_44_a";
+    auto task_b = MakeTask(44, deadline_ms);
+    task_b.src_location_id = "loc_44_b";
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 44, "loc_44_a"});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 44, "loc_44_b"});
+    trigger_->SubmitBatch({task_a, task_b});
+
     ASSERT_EQ(1u, trigger_->mark_dedup_.size());
-    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 43, "loc_43"}));
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 44, "loc_44_a"}));
+    ASSERT_EQ(0u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 44, "loc_44_b"}));
 }
 
 // 受理后异步终态失败/取消须经回调释放去重键：SubmitReplicaBatch 返回 EC_OK 只代表受理，
