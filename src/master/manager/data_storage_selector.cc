@@ -299,20 +299,28 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
         return result;
     }
     const std::size_t group_used_byte_size = CalcGroupUsedSize(request_context, instance_infos);
+    if (quota.capacity() < -1) {
+        PREFIX_LOG(WARN, "invalid group quota capacity: [%" PRId64 "]", quota.capacity());
+        result.ec = ErrorCode::EC_ERROR;
+        return result;
+    }
     const auto limit = static_cast<std::uint64_t>(quota.capacity());
     // Auto-reclaim triggers below capacity; skip requested_bytes check to avoid stalling below watermark.
     const bool has_auto_reclaim = ig->cache_config() != nullptr &&
                                   ig->cache_config()->reclaim_strategy() != nullptr &&
                                   ig->cache_config()->reclaim_strategy()->trigger_strategy().used_percentage() < 1.0;
-    if (quota.capacity() != -1 &&
-        (quota.capacity() < 0 || group_used_byte_size >= limit ||
-         (!has_auto_reclaim && requested_bytes > limit - group_used_byte_size))) {
+    if (quota.capacity() >= 0 &&
+        (group_used_byte_size >= limit || (!has_auto_reclaim && requested_bytes > limit - group_used_byte_size))) {
         PREFIX_LOG(WARN,
-                   "instance group: [%s], quota capacity: [%" PRId64 "], has been reached or exceeded: [%zu]",
+                   "instance group: [%s], quota capacity: [%" PRId64 "], used: [%zu], requested: [%" PRIu64 "]",
                    instance_group.c_str(),
                    quota.capacity(),
-                   group_used_byte_size);
-        result.ec = ErrorCode::EC_ERROR;
+                   group_used_byte_size,
+                   requested_bytes);
+        request_context->error_tracer()->AddErrorMsg(
+            "Instance group quota exceeded (bytes): used=" + std::to_string(group_used_byte_size) +
+            ", requested=" + std::to_string(requested_bytes) + ", limit=" + std::to_string(limit));
+        result.ec = ErrorCode::EC_OUT_OF_LIMIT;
         return result;
     }
 

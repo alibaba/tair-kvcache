@@ -1,3 +1,4 @@
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -8,9 +9,9 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
-#include "src/master/config/effective_quota.h"
 #include "src/master/config/cache_config.h"
 #include "src/master/config/cache_reclaim_strategy.h"
+#include "src/master/config/effective_quota.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_group_quota.h"
 #include "src/master/config/instance_info.h"
@@ -25,12 +26,12 @@
 #include "src/master/data_storage/hf3fs_backend.h"
 #include "src/master/data_storage/nfs_backend.h"
 #include "src/master/data_storage/storage_config.h"
+#include "src/master/data_storage/tair_mempool_backend.h"
 #include "src/master/manager/data_storage_selector.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
-#include "src/master/data_storage/tair_mempool_backend.h"
 
 using namespace kv_cache_manager;
 
@@ -374,7 +375,7 @@ TEST_F(DataStorageSelectorTest, TestExplicitTypeKeepsQuotaAndWritableChecks) {
     EXPECT_EQ(EC_NOENT, select().ec);
     quota.set_capacity(0);
     instance_group_g->set_quota(quota);
-    EXPECT_EQ(EC_ERROR, select().ec);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, select().ec);
     quota.set_capacity(1024);
     quota.set_quota_config({});
     instance_group_g->set_quota(quota);
@@ -707,6 +708,26 @@ TEST_F(DataStorageSelectorTest, TestRequestedBytesRespectEffectiveReclaimWaterma
     EXPECT_NE(EC_OK, select());
 }
 
+TEST_F(DataStorageSelectorTest, TestQuotaRejectionReportsUsageAndRequestedBytes) {
+    InstanceGroupQuota quota;
+    quota.set_capacity(4096);
+    instance_group_g->set_quota(quota);
+    meta_indexer_g->SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 1024);
+    instance_group_g->cache_config()->reclaim_strategy()->set_trigger_strategy(TriggerStrategy{0, 1.0});
+    auto select = [&](std::uint64_t bytes) {
+        return data_storage_selector_
+            ->SelectCacheWriteDataStorageBackend(
+                request_context_.get(), "default_test_group", std::nullopt, {}, bytes)
+            .ec;
+    };
+    EXPECT_EQ(EC_OUT_OF_LIMIT, select(3073));
+    EXPECT_NE(std::string::npos,
+              request_context_->error_tracer()->ToJsonString().find("used=1024, requested=3073, limit=4096"));
+    EXPECT_EQ(EC_OK, select(3072));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, select(std::numeric_limits<std::uint64_t>::max()));
+
+}
+
 TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
     instance_group_g->set_storage_candidates({"nfs_storage_00", "3fs_storage_01"});
     instance_group_g->cache_config_->set_cache_prefer_strategy(CachePreferStrategy::CPS_PREFER_3FS);
@@ -719,7 +740,7 @@ TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
         instance_group_g->set_quota(quota);
         const auto result =
             data_storage_selector_->SelectCacheWriteDataStorageBackend(request_context_.get(), "default_test_group");
-        ASSERT_NE(ErrorCode::EC_OK, result.ec);
+        ASSERT_EQ(ErrorCode::EC_OUT_OF_LIMIT, result.ec);
     }
 
     {
@@ -729,7 +750,7 @@ TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
         instance_group_g->set_quota(quota);
         const auto result =
             data_storage_selector_->SelectCacheWriteDataStorageBackend(request_context_.get(), "default_test_group");
-        ASSERT_NE(ErrorCode::EC_OK, result.ec);
+        ASSERT_EQ(ErrorCode::EC_ERROR, result.ec);
     }
 
     {
@@ -739,7 +760,7 @@ TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
         instance_group_g->set_quota(quota);
         const auto result =
             data_storage_selector_->SelectCacheWriteDataStorageBackend(request_context_.get(), "default_test_group");
-        ASSERT_NE(ErrorCode::EC_OK, result.ec);
+        ASSERT_EQ(ErrorCode::EC_OUT_OF_LIMIT, result.ec);
     }
 
     {
@@ -749,7 +770,7 @@ TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
         instance_group_g->set_quota(quota);
         const auto result =
             data_storage_selector_->SelectCacheWriteDataStorageBackend(request_context_.get(), "default_test_group");
-        ASSERT_NE(ErrorCode::EC_OK, result.ec);
+        ASSERT_EQ(ErrorCode::EC_OUT_OF_LIMIT, result.ec);
     }
 
     {
