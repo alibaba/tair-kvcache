@@ -10,6 +10,8 @@
 
 本文档描述当前 V1 的行为契约和设计边界。历史实现与 PR 仅作为背景，实际行为以本文档及主干代码为准。
 
+本文描述来源自身的扫描、跟踪与收尾。当前删除准入由 Executor 统一执行，指向同一 Tair Mempool 集群的三路删除共用额度。配置迁移和整批 busy 的处理见 [三路删除统一流控](free_busy_backpressure.md#6-三路删除统一流控)。
+
 ## 1. 背景
 
 改造前，一次 Reclaimer 删除包含以下步骤：
@@ -115,6 +117,8 @@ SchedulePlanExecutor::SubmitAsync(const CacheMetaDelRequest &request);
 
 首次入队失败返回 `accepted=false` 和无效 Future，Reclaimer 不建立任何 pending、credit 或
 `DeleteHandler`。现有 `SubmitNonBlocking` 不满足这一契约，因为它不会向调用方返回内部 Future。
+
+Tair Mempool 水位驱逐收到 Meta 明确的整批拒收时，通过同一 Executor 延后重试。其他 storage 已完成的 Location 可以先 CAD，原 Future 在各批都收尾后完成，Reclaimer 届时统一释放 pending。[Free Busy 退避](free_busy_backpressure.md)
 
 #### 4.1.1 两类请求的选择语义
 
@@ -416,8 +420,8 @@ V1 默认参数：
 | 配置 | 默认值 | 说明 |
 |---|---:|---|
 | `inflight_delete_timeout_ms` | 60000 | 删除 delay 之外允许 credit 继续生效的时间 |
-| `pending_location_limit_per_group_type` | 40000 | 单 Group × BaseStorageType 的 pending Location 上限 |
-| `pending_bytes_limit_per_group_type` | 2 TiB | 单 Group × BaseStorageType 的 pending bytes 上限 |
+| `pending_location_limit_per_group_type` | 300000 | 单 Group × BaseStorageType（或自适应回收单物理存储）的 pending Location 硬上限 |
+| `pending_bytes_limit_per_group_type` | 2 TiB | 单 Group × BaseStorageType（或自适应回收单物理存储）的 pending bytes 硬上限 |
 | `pending_delete_handler_limit` | 1024 | 进程级 pending 请求上限 |
 | `pending_bytes_limit` | 4 TiB | 进程级 pending bytes 上限 |
 

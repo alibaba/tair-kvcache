@@ -68,6 +68,14 @@ def main():
         current._event_report_storage_candidates = args.event_report_storage_candidates
     if hasattr(args, "revisit_interval_buckets"):
         current._revisit_interval_buckets = args.revisit_interval_buckets
+    if hasattr(args, "adaptive_reclaim_enabled"):
+        current._adaptive_reclaim_enabled = args.adaptive_reclaim_enabled
+    if hasattr(args, "adaptive_reclaim_locations_scale"):
+        current._adaptive_reclaim_locations_scale = args.adaptive_reclaim_locations_scale
+    if hasattr(args, "adaptive_reclaim_bytes_scale"):
+        current._adaptive_reclaim_bytes_scale = args.adaptive_reclaim_bytes_scale
+    if hasattr(args, "adaptive_reclaim_decay_factor"):
+        current._adaptive_reclaim_decay_factor = args.adaptive_reclaim_decay_factor
     current.check()
     current_version = current._version
     current._version += 1

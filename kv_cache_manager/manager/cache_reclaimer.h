@@ -26,6 +26,8 @@
 
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
+#include "kv_cache_manager/manager/delete_admission.h"
+#include "kv_cache_manager/manager/delete_limits.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/meta/cache_location.h"
 #include "kv_cache_manager/meta/types.h"
@@ -72,10 +74,12 @@ struct PlanExecuteResult;
 
 struct CacheReclaimerAsyncDeleteConfig {
     std::uint64_t inflight_delete_timeout_ms{60000};
-    std::uint64_t pending_location_limit_per_group_type{40000};
-    std::uint64_t pending_bytes_limit_per_group_type{2ULL * 1024 * 1024 * 1024 * 1024};
+    std::uint64_t pending_location_limit_per_group_type{DeleteLimits::kDefaultPendingLocationLimitPerGroupType};
+    std::uint64_t pending_bytes_limit_per_group_type{DeleteLimits::kDefaultPendingBytesLimitPerGroupType};
     std::uint64_t pending_delete_handler_limit{1024};
     std::uint64_t pending_bytes_limit{4ULL * 1024 * 1024 * 1024 * 1024};
+    uint64_t free_busy_initial_backoff_ms{50};
+    uint64_t free_busy_retry_memory_limit_bytes{DeleteLimits::kDefaultRetryMemoryLimitBytes};
 };
 
 struct CacheReclaimerGroupLruConfig {
@@ -385,6 +389,7 @@ private:
     std::atomic<std::uint32_t> future_timeout_ms_;
 
     const CacheReclaimerAsyncDeleteConfig async_delete_config_;
+    const std::shared_ptr<FreeBusyResources> free_busy_resources_;
 
     std::mutex task_queue_mutex_;
     std::condition_variable cv_task_queue_;
@@ -615,6 +620,7 @@ private:
         bool outcome_unknown_reported_;
         std::future<PlanExecuteResult> fut_;
         std::shared_ptr<std::atomic<bool>> ready_;
+        std::shared_ptr<DeleteReservation> reservation_;
 
         DeleteHandler(std::shared_ptr<RequestContext> req_ctx,
                       std::string ins_id,
@@ -791,6 +797,7 @@ private:
         std::size_t target{0};
     };
 
+    // Retain the current window so a quota deferral can resume the same cold scan.
     struct GroupLruCandidatePool {
         explicit GroupLruCandidatePool(std::size_t size);
 
@@ -798,6 +805,7 @@ private:
         std::vector<GroupLruInstanceState> states;
         std::vector<GroupLruCandidate> samples;
         std::vector<GroupLruSelectedCandidate> selected;
+        std::deque<GroupLruSelectedCandidate> overflow;
         std::chrono::steady_clock::time_point deadline;
         std::size_t usable_samples{0};
         std::size_t next{0};
@@ -979,7 +987,8 @@ private:
     bool FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
-                                  GroupLruCandidatePool &pool) noexcept;
+                                  GroupLruCandidatePool &pool,
+                                  std::size_t refill = 0) noexcept;
 
     struct SamplingNotifier;
 
@@ -1059,6 +1068,8 @@ private:
                          AgeStats &out_create_age_stats,
                          bool eligibility_only,
                          bool maintenance_read,
+                         CacheLocationDelRequest *output = nullptr,
+                         std::size_t *out_quota_deferred_keys = nullptr,
                          CacheLocationMapVector *out_loc_maps = nullptr,
                          const CacheLocationMapVector *prefetched_loc_maps = nullptr) noexcept;
 
@@ -1079,7 +1090,6 @@ private:
 
     static std::uint64_t SaturatingSub(std::uint64_t lhs, std::uint64_t rhs) noexcept;
     static std::uint64_t SaturatingAdd(std::uint64_t lhs, std::uint64_t rhs) noexcept;
-    static std::uint64_t GetLocationBytes(const CacheLocation &location) noexcept;
     BytesByStorageType GetCreditedDeleteBytes(const std::string &instance_group) const noexcept;
     std::uint64_t GetPredictedDeletedKeys(const std::string &instance_group) const noexcept;
     void AddDeleteHandlerState(const DeleteHandler &handler) noexcept;
@@ -1102,6 +1112,9 @@ private:
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(location_del_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(credit_timeout_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(pending_limit_reject_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_retry_attempt_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_reject_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_budget_skip_location_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(duplicate_pending_location_filtered_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(maintenance_touch_key_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(reclaim_no_progress_backoff_count)
@@ -1160,6 +1173,7 @@ private:
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(credited_delete_bytes)
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(predicted_deleted_key_count)
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(oldest_pending_request_age_ms)
+    KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(free_busy_reserved_bytes)
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_effective_instance_count)
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_planned_instance_count)
     KVCM_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_sampled_instance_count)

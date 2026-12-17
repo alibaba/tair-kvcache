@@ -261,27 +261,40 @@ CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size)
 bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                               const WaterLevelExceed &scope,
                                               const GroupLruPlan &plan,
-                                              GroupLruCandidatePool &pool) noexcept {
+                                              GroupLruCandidatePool &pool,
+                                              std::size_t refill) noexcept {
     auto &states = pool.states;
     const auto &candidates = pool.samples;
     auto &selected = pool.selected;
+    auto &overflow = pool.overflow;
     auto &rotation = group_lru_rotation_by_group_[plan.items.front().instance_info->instance_group_name()];
     const auto deadline = pool.deadline;
     auto &stats = pool.stats;
-    auto &target = stats.target;
+    auto target = refill ? refill : stats.target;
+    const auto occupied = stats.target - target;
     selected.clear();
     selected.reserve(target);
+    while (!overflow.empty() && selected.size() < target) {
+        auto entry = std::move(overflow.front());
+        overflow.pop_front();
+        if (states[entry.candidate.instance_index].collected) {
+            selected.push_back(std::move(entry));
+        }
+    }
 
     // A failed Instance contributes neither victims nor sampling budget, even
     // when a previous window already contributed some of its keys.
     const auto trim_selection = [&]() {
-        selected.erase(
-            std::remove_if(selected.begin(),
-                           selected.end(),
-                           [&](const auto &entry) { return !states[entry.candidate.instance_index].collected; }),
-            selected.end());
-        target = GroupLruBatchSize(plan, pool.usable_samples);
+        const auto uncollected = [&](const auto &entry) { return !states[entry.candidate.instance_index].collected; };
+        selected.erase(std::remove_if(selected.begin(), selected.end(), uncollected), selected.end());
+        overflow.erase(std::remove_if(overflow.begin(), overflow.end(), uncollected), overflow.end());
+        // A failure during refill cannot undo slots already consumed at admission.
+        stats.target = GroupLruBatchSize(plan, pool.usable_samples);
+        target = stats.target > occupied ? stats.target - occupied : 0;
         if (selected.size() > target) {
+            overflow.insert(overflow.begin(),
+                            std::make_move_iterator(selected.begin() + target),
+                            std::make_move_iterator(selected.end()));
             selected.resize(target);
         }
     };
@@ -321,7 +334,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
             }
 
             // Rejected keys can bring the waiter into the required prefix between reads.
-            if (rotation.prioritize_location_waiter && waiter.checked == 0 && !waiter.positions.empty() &&
+            if (!refill && rotation.prioritize_location_waiter && waiter.checked == 0 && !waiter.positions.empty() &&
                 waiter.positions.front() - pos < target - selected.size()) {
                 index = 0;
             }
@@ -358,6 +371,8 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                                             ages,
                                             true,
                                             true,
+                                            nullptr,
+                                            nullptr,
                                             &batch_locations);
             if (!IsRunning() || IsPaused()) {
                 state.failed = true;
@@ -412,6 +427,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 }
             }
             trim_selection();
+            overflow.clear();
             pos = candidates.size();
             break;
         }
@@ -715,8 +731,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     result.water_level_exceeded = true;
     const auto process_full = [&]() {
-        return pending_delete_handler_count_ >= async_delete_config_.pending_delete_handler_limit ||
-               pending_delete_bytes_ >= async_delete_config_.pending_bytes_limit;
+        return !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer,
+                                                                  instance_group->adaptive_reclaim_enabled());
     };
     if (process_full()) {
         METRICS_(cache_reclaimer, group_lru_backpressure_stop_count) += 1;
@@ -751,7 +767,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         record_read_metrics();
         return result;
     }
-    METRICS_(cache_reclaimer, group_lru_selected_block_count) += candidates.size();
+    const auto top_count = candidates.size();
+    METRICS_(cache_reclaimer, group_lru_selected_block_count) += top_count;
 
     const auto scope_active = [&]() {
         const auto current = read_water_level();
@@ -771,7 +788,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     const auto request_limit = std::min(plan.configured_batch_size, kSizeLimit - 1);
     const auto submit_begin = TimestampUtil::GetSteadyTimeUs();
     std::size_t attempted_requests = 0;
-    for (std::size_t position = 0; position < candidates.size();) {
+    std::size_t refill = 0;
+    for (std::size_t position = 0; position < candidates.size() || refill > 0;) {
         if (!IsRunning() || IsPaused() || !scope_active()) {
             break;
         }
@@ -782,6 +800,16 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         if (attempted_requests >= group_lru_config_.max_delete_requests_per_round) {
             METRICS_(cache_reclaimer, group_lru_request_limit_count) += 1;
             break;
+        }
+        if (position == candidates.size()) {
+            // Only whole keys deferred by Tair Mempool free a slot. Continue with the
+            // same ordered sample, including results already read in the last window.
+            if (!FilterGroupLruCandidates(request_context, *initial, plan, pool, refill) || candidates.empty()) {
+                break;
+            }
+            position = 0;
+            refill = 0;
+            continue;
         }
         const auto index = candidates[position].candidate.instance_index;
         const auto &info = plan.items[index].instance_info;
@@ -801,6 +829,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         CountsByStorageType counts{};
         std::uint64_t predicted_keys = 0;
         AgeStats ages;
+        std::size_t quota_deferred_keys = 0;
         if (!FilterLocIDImpl(request_context.get(),
                              info,
                              request.block_keys,
@@ -812,10 +841,13 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                              ages,
                              false,
                              true,
+                             &request,
+                             &quota_deferred_keys,
                              nullptr,
                              &prefetched_locations)) {
             continue;
         }
+        refill += quota_deferred_keys;
         const auto nonempty_blocks = std::count_if(request.location_ids.begin(),
                                                    request.location_ids.end(),
                                                    [](const auto &locations) { return !locations.empty(); });
@@ -877,7 +909,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                    plan.partial,
                    plan.sampling_size,
                    stats.successful_sampling_size,
-                   candidates.size(),
+                   top_count,
                    attempted_requests,
                    stats.unique_sampled_keys,
                    stats.target,

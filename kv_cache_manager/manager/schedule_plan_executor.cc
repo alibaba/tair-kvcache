@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,6 +16,7 @@
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "kv_cache_manager/manager/free_busy.h"
 #include "kv_cache_manager/manager/meta_searcher.h"
 #include "kv_cache_manager/meta/cache_location.h"
 #include "kv_cache_manager/meta/meta_indexer.h"
@@ -35,6 +37,27 @@ PlanExecuteResult MakeErrorResult(ErrorCode error_code, std::string error_messag
         .status = error_code,
         .error_message = std::move(error_message),
     };
+}
+
+bool MatchesDeleteExpectation(const DeleteReservation *reservation,
+                              const CacheLocation &location,
+                              const std::string &expected) {
+    if (expected.empty()) {
+        return reservation && reservation->source == DeleteSource::Reclaimer &&
+               !reservation->UsesAdaptiveBackend(location);
+    }
+    return location.ToJsonString() == expected;
+}
+
+bool MatchesDeleteExpectation(const DeleteReservation *reservation,
+                              const CacheLocation &location,
+                              const CacheLocationConstPtr &expected,
+                              bool ignore_status) {
+    if (!expected) {
+        return reservation && reservation->source == DeleteSource::Reclaimer &&
+               !reservation->UsesAdaptiveBackend(location);
+    }
+    return location.Equals(*expected, ignore_status);
 }
 
 template <typename ResultType, typename... Args>
@@ -64,8 +87,9 @@ const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupR
 
 struct SchedulePlanExecutor::PromiseCompletion {
     explicit PromiseCompletion(std::shared_ptr<std::promise<PlanExecuteResult>> promise,
-                               std::shared_ptr<std::atomic<bool>> ready = nullptr)
-        : promise_(std::move(promise)), ready_(std::move(ready)) {}
+                               std::shared_ptr<std::atomic<bool>> ready = nullptr,
+                               std::shared_ptr<DeleteReservation> reservation = {})
+        : promise_(std::move(promise)), ready_(std::move(ready)), reservation_(std::move(reservation)) {}
 
     PromiseCompletion(const PromiseCompletion &) = delete;
     PromiseCompletion &operator=(const PromiseCompletion &) = delete;
@@ -86,6 +110,9 @@ struct SchedulePlanExecutor::PromiseCompletion {
             KVCM_LOG_ERROR("schedule plan executor promise completed more than once");
             return;
         }
+        if (reservation_) {
+            reservation_->Finish();
+        }
         try {
             promise_->set_value(std::move(result));
         } catch (const std::exception &e) {
@@ -105,6 +132,7 @@ struct SchedulePlanExecutor::PromiseCompletion {
 private:
     std::shared_ptr<std::promise<PlanExecuteResult>> promise_;
     std::shared_ptr<std::atomic<bool>> ready_;
+    std::shared_ptr<DeleteReservation> reservation_;
     std::atomic<bool> completed_{false};
 };
 
@@ -117,8 +145,10 @@ SchedulePlanExecutor::SchedulePlanExecutor(unsigned int thread_count,
                                            const std::shared_ptr<MetaIndexerManager> &meta_manager,
                                            const std::shared_ptr<DataStorageManager> &storage_manager,
                                            const std::shared_ptr<MetricsRegistry> &metrics_registry,
-                                           unsigned int migration_worker_budget)
-    : meta_manager_(meta_manager)
+                                           unsigned int migration_worker_budget,
+                                           DeleteLimits delete_limits)
+    : delete_admission_(std::make_shared<DeleteAdmission>(std::move(delete_limits), storage_manager, metrics_registry))
+    , meta_manager_(meta_manager)
     , data_storage_manager_(storage_manager)
     , metrics_registry_(metrics_registry)
     , stop_(false) {
@@ -144,6 +174,7 @@ SchedulePlanExecutor::SchedulePlanExecutor(unsigned int thread_count,
                   migration_worker_budget_);
 }
 void SchedulePlanExecutor::Stop() {
+    delete_admission_->SetPaused(true);
     KVCM_LOG_DEBUG("Stopping SchedulePlanExecutor...");
     std::vector<std::function<void()>> cancel_tasks;
     {
@@ -293,7 +324,8 @@ void SchedulePlanExecutor::WorkerRoutine() {
 }
 
 PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDelRequest &task,
-                                                          const std::shared_ptr<MetaIndexer> &indexer) {
+                                                          const std::shared_ptr<MetaIndexer> &indexer,
+                                                          ReclaimDeleteLocations *adaptive_locations) {
     PlanExecuteResult result;
     result.status = ErrorCode::EC_OK;
 
@@ -320,22 +352,43 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                                                         task.block_keys.size()));
     }
 
-    std::vector<int64_t> block_keys_to_delete;
-    std::vector<std::vector<MetaSearcher::LocationCADTask>> batch_cad_tasks;
-    size_t total_locations_to_delete = 0;
+    struct PendingCadCandidate {
+        size_t block_index{0};
+        int64_t block_key{0};
+        std::string location_id;
+        bool retained{false};
+    };
+    struct PendingStorageUri {
+        size_t candidate_index{0};
+        std::string raw_uri;
+        DataStorageUri uri;
+    };
 
-    std::map<std::string, std::vector<DataStorageUri>> delete_uris_by_unique_name;
+    const bool is_reclaim_task = static_cast<bool>(task.reservation) || adaptive_locations != nullptr;
+    std::vector<PendingCadCandidate> cad_candidates;
+    std::map<std::string, std::vector<PendingStorageUri>> delete_entries_by_unique_name;
     std::string cached_storage_name;
-    std::vector<DataStorageUri> *cached_storage_vec = nullptr;
+    std::vector<PendingStorageUri> *cached_storage_vec = nullptr;
+    std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> checked_backends;
+    const auto get_checked_backend = [&](std::string_view host) -> const std::shared_ptr<DataStorageBackend> & {
+        auto it = checked_backends.find(host);
+        if (it == checked_backends.end()) {
+            std::string key(host);
+            auto backend = data_storage_manager_->GetDataStorageBackend(key);
+            it = checked_backends.emplace(std::move(key), std::move(backend)).first;
+        }
+        return it->second;
+    };
+    std::vector<std::pair<std::string, DataStorageUri>> parsed_reclaim_specs;
     for (size_t i = 0; i < task.block_keys.size(); i++) {
         auto &block_key = task.block_keys[i];
         auto &location_map = location_maps[i];
         auto &need_delete_location_ids = task.location_ids[i];
 
-        std::vector<MetaSearcher::LocationCADTask> cad_tasks;
         std::string scratch;
 
-        for (auto &location_id : need_delete_location_ids) {
+        for (size_t location_idx = 0; location_idx < need_delete_location_ids.size(); ++location_idx) {
+            const auto &location_id = need_delete_location_ids[location_idx];
             auto iter = location_map.find(location_id);
             if (iter == location_map.end() || !iter->second) {
                 continue;
@@ -343,52 +396,238 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             if (iter->second->status() != CacheLocationStatus::CLS_DELETING) {
                 continue;
             }
-            if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
-                for (size_t j = 0; j < iter->second->SpecCount(); ++j) {
-                    DataStorageUri uri(iter->second->SpecUriView(j, scratch));
-                    if (uri.Valid()) {
-                        const std::string &storage_unique_name = uri.GetHostName();
-                        if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
-                            cached_storage_name = storage_unique_name;
-                            cached_storage_vec = &delete_uris_by_unique_name[cached_storage_name];
+            if (!task.expected_location_values.empty()) {
+                if (location_idx >= task.expected_location_values[i].size() ||
+                    !MatchesDeleteExpectation(
+                        task.reservation.get(), *iter->second, task.expected_location_values[i][location_idx])) {
+                    continue;
+                }
+            }
+            if (!task.expected_locations.empty()) {
+                if (location_idx >= task.expected_locations[i].size() ||
+                    !MatchesDeleteExpectation(task.reservation.get(),
+                                              *iter->second,
+                                              task.expected_locations[i][location_idx],
+                                              /*ignore_status=*/true)) {
+                    continue;
+                }
+            }
+            const size_t spec_count = iter->second->SpecCount();
+            parsed_reclaim_specs.clear();
+            if (!task.metadata_only && !IsEventReportStorageType(iter->second->type()) && is_reclaim_task) {
+                const auto any_spec_requires_adaptive = [&]() {
+                    if (spec_count == 0) {
+                        return true;
+                    }
+                    for (size_t j = 0; j < spec_count; ++j) {
+                        std::string_view host;
+                        if (!iter->second->TryGetSpecHostName(j, host)) {
+                            const DataStorageUri parsed(iter->second->SpecUriView(j, scratch));
+                            if (!parsed.Valid() || parsed.GetHostName().empty()) {
+                                return true;
+                            }
+                            const auto &backend = get_checked_backend(parsed.GetHostName());
+                            if (!backend || backend->SupportsAdaptiveReclaim()) {
+                                return true;
+                            }
+                            continue;
                         }
-                        cached_storage_vec->emplace_back(std::move(uri));
+                        if (host.empty()) {
+                            return true;
+                        }
+                        const auto &backend = get_checked_backend(host);
+                        if (!backend || backend->SupportsAdaptiveReclaim()) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                const bool use_adaptive =
+                    task.reservation ? task.reservation->UsesAdaptiveBackend(*iter->second) : any_spec_requires_adaptive();
+                if (adaptive_locations && use_adaptive) {
+                    adaptive_locations->emplace_back(block_key, iter->second);
+                    continue; // This storage batch owns its physical Delete and CAD.
+                }
+                bool invalid_spec = spec_count == 0;
+                bool missing_backend = false;
+                bool unsupported_ordinary_delete = false;
+                bool any_adaptive_backend = false;
+                std::string single_host;
+                bool multiple_hosts = false;
+                parsed_reclaim_specs.reserve(spec_count);
+                for (size_t j = 0; j < spec_count; ++j) {
+                    std::string raw_uri = iter->second->SpecUriString(j);
+                    DataStorageUri parsed(raw_uri);
+                    if (!parsed.Valid() || parsed.GetHostName().empty()) {
+                        invalid_spec = true;
+                        break;
+                    }
+                    const std::string &host = parsed.GetHostName();
+                    if (single_host.empty()) {
+                        single_host = host;
+                    } else if (single_host != host) {
+                        multiple_hosts = true;
+                    }
+                    const auto &backend = get_checked_backend(host);
+                    if (!backend) {
+                        missing_backend = true;
+                        break;
+                    }
+                    if (backend->SupportsAdaptiveReclaim()) {
+                        any_adaptive_backend = true;
+                    }
+                    if (!backend->SupportsOrdinaryDelete(raw_uri)) {
+                        unsupported_ordinary_delete = true;
+                    }
+                    parsed_reclaim_specs.emplace_back(std::move(raw_uri), std::move(parsed));
+                }
+                if (invalid_spec || (any_adaptive_backend && multiple_hosts)) {
+                    delete_admission_->resources->RecordRetained("invalid_uri", 1);
+                    result = {EC_PARTIAL_OK, "invalid reclaim Location", true};
+                    KVCM_LOG_WARN("Invalid reclaim target instance[%s] key[%ld] location[%s]",
+                                  task.instance_id.c_str(),
+                                  block_key,
+                                  location_id.c_str());
+                    continue;
+                }
+                if (missing_backend) {
+                    delete_admission_->resources->RecordRetained("backend_unavailable", 1);
+                    result = {EC_PARTIAL_OK, "storage backend unavailable", true};
+                    KVCM_LOG_WARN("Storage backend unavailable for reclaim delete, instance[%s] key[%ld] location[%s]",
+                                  task.instance_id.c_str(),
+                                  block_key,
+                                  location_id.c_str());
+                    continue;
+                }
+                if (unsupported_ordinary_delete) {
+                    // Ordinary Delete drops allocation identity on backends that reject it. Keep the whole Location.
+                    result.status = EC_PARTIAL_OK;
+                    result.error_message = "Reclaim delete requires allocation identity support";
+                    KVCM_LOG_WARN("%s, instance[%s] key[%ld] location[%s]",
+                                  result.error_message.c_str(),
+                                  task.instance_id.c_str(),
+                                  block_key,
+                                  location_id.c_str());
+                    continue;
+                }
+            }
+            const size_t candidate_index = cad_candidates.size();
+            cad_candidates.push_back({i, block_key, iter->first, false});
+            if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
+                const auto append_entry = [&](std::string &&raw_uri, DataStorageUri &&uri) {
+                    const std::string &storage_unique_name = uri.GetHostName();
+                    if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
+                        cached_storage_name = storage_unique_name;
+                        cached_storage_vec = &delete_entries_by_unique_name[cached_storage_name];
+                        if (cached_storage_vec->empty()) {
+                            cached_storage_vec->reserve(task.block_keys.size() * spec_count);
+                        }
+                    }
+                    cached_storage_vec->push_back({candidate_index, std::move(raw_uri), std::move(uri)});
+                };
+                if (!parsed_reclaim_specs.empty()) {
+                    for (auto &parsed_spec : parsed_reclaim_specs) {
+                        append_entry(std::move(parsed_spec.first), std::move(parsed_spec.second));
+                    }
+                } else {
+                    for (size_t j = 0; j < spec_count; ++j) {
+                        std::string raw_uri = iter->second->SpecUriString(j);
+                        DataStorageUri uri(raw_uri);
+                        if (uri.Valid()) {
+                            append_entry(std::move(raw_uri), std::move(uri));
+                        }
                     }
                 }
             }
-            cad_tasks.push_back({iter->first, CacheLocationStatus::CLS_DELETING});
-        }
-        if (!cad_tasks.empty()) {
-            block_keys_to_delete.push_back(block_key);
-            total_locations_to_delete += cad_tasks.size();
-            batch_cad_tasks.emplace_back(std::move(cad_tasks));
         }
     }
 
-    KVCM_LOG_DEBUG("Found %zu meta location(s) to delete", total_locations_to_delete);
+    KVCM_LOG_DEBUG("Found %zu meta location(s) to delete", cad_candidates.size());
 
     // delete storage uris
     auto request_context = std::make_shared<RequestContext>("location_del_task_trace");
-    for (auto &storage_uris_pair : delete_uris_by_unique_name) {
-        const std::string &storage_unique_name = storage_uris_pair.first;
-        auto &storage_uris = storage_uris_pair.second;
-        if (!task.confirmed_missing_uris.empty()) {
-            const auto backend = data_storage_manager_->GetDataStorageBackend(storage_unique_name);
-            if (!backend || backend->ShouldSkipConfirmedMissingBackendDelete()) {
-                storage_uris.erase(std::remove_if(storage_uris.begin(),
-                                                  storage_uris.end(),
-                                                  [&](const DataStorageUri &uri) {
-                                                      return task.confirmed_missing_uris.count(uri.ToUriString()) != 0;
-                                                  }),
-                                   storage_uris.end());
+    for (auto &storage_entries_pair : delete_entries_by_unique_name) {
+        const std::string &storage_unique_name = storage_entries_pair.first;
+        auto &entries = storage_entries_pair.second;
+        std::vector<DataStorageUri> storage_uris;
+        std::vector<ErrorCode> delete_results;
+        if (is_reclaim_task) {
+            std::vector<size_t> missing_candidates;
+            std::vector<size_t> unsupported_candidates;
+            data_storage_manager_->WithRegisteredBackend(
+                storage_unique_name, [&](const std::shared_ptr<DataStorageBackend> &backend) {
+                    if (!backend) {
+                        for (const auto &entry : entries) {
+                            if (!cad_candidates[entry.candidate_index].retained) {
+                                cad_candidates[entry.candidate_index].retained = true;
+                                missing_candidates.push_back(entry.candidate_index);
+                            }
+                        }
+                        return;
+                    }
+                    for (const auto &entry : entries) {
+                        if (!backend->SupportsOrdinaryDelete(entry.raw_uri) &&
+                            !cad_candidates[entry.candidate_index].retained) {
+                            cad_candidates[entry.candidate_index].retained = true;
+                            unsupported_candidates.push_back(entry.candidate_index);
+                        }
+                    }
+                    const bool skip_missing =
+                        !task.confirmed_missing_uris.empty() && backend->ShouldSkipConfirmedMissingBackendDelete();
+                    storage_uris.reserve(entries.size());
+                    for (const auto &entry : entries) {
+                        if (cad_candidates[entry.candidate_index].retained) {
+                            continue;
+                        }
+                        if (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()) != 0) {
+                            continue;
+                        }
+                        storage_uris.push_back(entry.uri);
+                    }
+                    if (!storage_uris.empty()) {
+                        KVCM_LOG_DEBUG(
+                            "Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
+                        delete_results = backend->Delete(storage_uris, request_context->trace_id(), nullptr);
+                    }
+                });
+            for (const size_t cand_idx : missing_candidates) {
+                delete_admission_->resources->RecordRetained("backend_unavailable", 1);
+                result.status = EC_PARTIAL_OK;
+                result.error_message = "storage backend unavailable";
+                KVCM_LOG_WARN("Storage backend unavailable for reclaim delete, instance[%s] key[%ld] location[%s]",
+                              task.instance_id.c_str(),
+                              cad_candidates[cand_idx].block_key,
+                              cad_candidates[cand_idx].location_id.c_str());
             }
+            for (const size_t cand_idx : unsupported_candidates) {
+                result.status = EC_PARTIAL_OK;
+                result.error_message = "Reclaim delete requires allocation identity support";
+                KVCM_LOG_WARN("%s, instance[%s] key[%ld] location[%s]",
+                              result.error_message.c_str(),
+                              task.instance_id.c_str(),
+                              cad_candidates[cand_idx].block_key,
+                              cad_candidates[cand_idx].location_id.c_str());
+            }
+            if (storage_uris.empty()) {
+                continue;
+            }
+        } else {
+            const bool skip_missing = !task.confirmed_missing_uris.empty() &&
+                                      data_storage_manager_->ShouldSkipConfirmedMissingDelete(storage_unique_name);
+            storage_uris.reserve(entries.size());
+            for (const auto &entry : entries) {
+                if (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()) != 0) {
+                    continue;
+                }
+                storage_uris.push_back(entry.uri);
+            }
+            if (storage_uris.empty()) {
+                continue;
+            }
+            KVCM_LOG_DEBUG("Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
+            delete_results =
+                data_storage_manager_->Delete(request_context.get(), storage_unique_name, storage_uris, nullptr);
         }
-        if (storage_uris.empty()) {
-            continue;
-        }
-        KVCM_LOG_DEBUG("Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
-        std::vector<ErrorCode> delete_results =
-            data_storage_manager_->Delete(request_context.get(), storage_unique_name, storage_uris, nullptr);
         if (delete_results.size() != storage_uris.size()) {
             result.status = ErrorCode::EC_PARTIAL_OK;
             result.error_message =
@@ -432,6 +671,22 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     }
 
     // delete locations
+    std::vector<int64_t> block_keys_to_delete;
+    std::vector<std::vector<MetaSearcher::LocationCADTask>> batch_cad_tasks;
+    for (size_t idx = 0; idx < cad_candidates.size();) {
+        const size_t block_idx = cad_candidates[idx].block_index;
+        std::vector<MetaSearcher::LocationCADTask> cad_tasks;
+        for (; idx < cad_candidates.size() && cad_candidates[idx].block_index == block_idx; ++idx) {
+            if (cad_candidates[idx].retained) {
+                continue;
+            }
+            cad_tasks.push_back({cad_candidates[idx].location_id, CacheLocationStatus::CLS_DELETING});
+        }
+        if (!cad_tasks.empty()) {
+            block_keys_to_delete.push_back(task.block_keys[block_idx]);
+            batch_cad_tasks.emplace_back(std::move(cad_tasks));
+        }
+    }
     if (!batch_cad_tasks.empty()) {
         std::vector<std::vector<ErrorCode>> delete_meta_results;
         ErrorCode delete_meta_ec =
@@ -646,8 +901,11 @@ bool SchedulePlanExecutor::FillActualTask(
     const std::vector<std::vector<MetaSearcher::LocationCASTask>> &batch_cas_tasks,
     const std::vector<std::vector<ErrorCode>> &batch_results,
     CacheLocationDelRequest &actual_task,
-    std::string &error_message) {
+    std::string &error_message,
+    const std::vector<const CacheLocationMap *> &batch_snapshots,
+    bool carry_expected_locations) {
 
+    assert(batch_snapshots.empty() || batch_snapshots.size() == batch_cas_tasks.size());
     if (batch_results.size() != batch_cas_block_keys.size() || batch_results.size() != batch_cas_tasks.size()) {
         error_message = StringUtil::FormatString(
             "Size mismatch between batch_results(%zu), batch_cas_block_keys(%zu) and batch_cas_tasks(%zu).",
@@ -670,6 +928,8 @@ bool SchedulePlanExecutor::FillActualTask(
             return false;
         }
         std::vector<std::string> location_ids;
+        std::vector<std::string> expected_values;
+        std::vector<CacheLocationConstPtr> expected_locs;
         for (size_t location_idx = 0; location_idx < results.size(); location_idx++) {
             if (results[location_idx] != EC_OK) {
                 KVCM_LOG_INFO("Location status CAS failed, block key: %ld, location_id: %s",
@@ -677,13 +937,33 @@ bool SchedulePlanExecutor::FillActualTask(
                               batch_cas_tasks[key_idx][location_idx].location_id.c_str());
                 continue;
             }
-            location_ids.push_back(batch_cas_tasks[key_idx][location_idx].location_id);
+            const auto &cas = batch_cas_tasks[key_idx][location_idx];
+            location_ids.push_back(cas.location_id);
+            if (!batch_snapshots.empty()) {
+                // Keep the CAS check mode for each admitted location, including mixed batches.
+                if (cas.expected_location_value.empty()) {
+                    expected_values.emplace_back();
+                } else {
+                    auto snapshot = *batch_snapshots[key_idx]->at(cas.location_id);
+                    snapshot.set_status(cas.new_status);
+                    expected_values.push_back(snapshot.ToJsonString());
+                }
+            }
+            if (carry_expected_locations) {
+                expected_locs.push_back(cas.expected_location);
+            }
         }
         if (location_ids.empty()) {
             continue;
         }
         actual_task.block_keys.push_back(batch_cas_block_keys[key_idx]);
         actual_task.location_ids.emplace_back(std::move(location_ids));
+        if (!batch_snapshots.empty()) {
+            actual_task.expected_location_values.emplace_back(std::move(expected_values));
+        }
+        if (carry_expected_locations) {
+            actual_task.expected_locations.emplace_back(std::move(expected_locs));
+        }
     }
     return true;
 }
@@ -724,9 +1004,11 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task) {
 }
 
 SchedulePlanExecutor::LocationDelAdmissionResult
-SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task) {
-    if (task.block_keys.size() != task.location_ids.size() ||
-        (!task.expected_location_values.empty() && task.block_keys.size() != task.expected_location_values.size())) {
+SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, const TrimBatch *trim_batch) {
+    if ((!task.expected_location_values.empty() && !task.expected_locations.empty()) ||
+        task.block_keys.size() != task.location_ids.size() ||
+        (!task.expected_location_values.empty() && task.block_keys.size() != task.expected_location_values.size()) ||
+        (!task.expected_locations.empty() && task.block_keys.size() != task.expected_locations.size())) {
         LocationDelAdmissionResult admission_result;
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_BADARGS, "block_keys, location_ids and expected_location_values sizes do not match");
@@ -744,14 +1026,32 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task) {
             }
         }
     }
+    if (!task.expected_locations.empty()) {
+        for (size_t i = 0; i < task.location_ids.size(); ++i) {
+            if (task.location_ids[i].size() != task.expected_locations[i].size()) {
+                LocationDelAdmissionResult admission_result;
+                admission_result.result = MakeErrorResult(
+                    ErrorCode::EC_BADARGS,
+                    StringUtil::FormatString("location_ids and expected_locations sizes do not match at index %zu", i));
+                return admission_result;
+            }
+        }
+    }
     const auto *expected_location_values =
         task.expected_location_values.empty() ? nullptr : &task.expected_location_values;
+    const auto *expected_locations = task.expected_locations.empty() ? nullptr : &task.expected_locations;
     auto result = PrepareDeleteTaskImpl(task.instance_id,
                                         task.block_keys,
                                         &task.location_ids,
                                         expected_location_values,
                                         task.delay,
-                                        task.authoritative_read);
+                                        task.authoritative_read,
+                                        task.free_busy.get(),
+                                        task.reservation.get(),
+                                        trim_batch,
+                                        expected_locations);
+    result.actual_task.reservation = task.reservation;
+    result.actual_task.free_busy = task.free_busy;
     result.actual_task.metadata_only = task.metadata_only;
     result.actual_task.confirmed_missing_uris = task.confirmed_missing_uris;
     return result;
@@ -763,7 +1063,11 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *target_location_ids,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
-                                            bool authoritative_read) {
+                                            bool authoritative_read,
+                                            const FreeBusyTask *free_busy,
+                                            const DeleteReservation *reservation,
+                                            const TrimBatch *trim_batch,
+                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
     LocationDelAdmissionResult admission_result;
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
 
@@ -772,19 +1076,20 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
     std::shared_ptr<MetaIndexer> indexer = meta_manager_->GetMetaIndexer(instance_id);
-    if (!indexer) {
+    if (!indexer || (trim_batch && trim_batch->indexer != indexer)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_NOENT, StringUtil::FormatString("MetaIndexer %s not found", instance_id.c_str()));
         return admission_result;
     }
     MetaSearcher meta_searcher(indexer);
-    std::vector<CacheLocationMap> location_maps;
+    CacheLocationMapVector loaded;
+    const auto &location_maps = trim_batch ? trim_batch->locations : loaded;
     BlockMask empty_mask;
     auto request_context = std::make_shared<RequestContext>("schedule_plan_executor_call");
     ErrorCode get_locations_ec = ErrorCode::EC_OK;
-    if (authoritative_read) {
+    if (!trim_batch && authoritative_read) {
         const MetaIndexer::Result get_result =
-            indexer->GetLocationsFromPrimary(request_context.get(), block_keys, location_maps);
+            indexer->GetLocationsFromPrimary(request_context.get(), block_keys, loaded);
         if (get_result.error_codes.size() != block_keys.size()) {
             get_locations_ec = ErrorCode::EC_ERROR;
         } else {
@@ -795,8 +1100,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 }
             }
         }
-    } else {
-        get_locations_ec = meta_searcher.BatchGetLocation(request_context.get(), block_keys, empty_mask, location_maps);
+    } else if (!trim_batch) {
+        get_locations_ec = meta_searcher.BatchGetLocation(request_context.get(), block_keys, empty_mask, loaded);
     }
     if (get_locations_ec != ErrorCode::EC_OK) {
         admission_result.result = MakeErrorResult(
@@ -813,8 +1118,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
 
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
+    std::vector<const CacheLocationMap *> batch_snapshots;
     size_t read_only_deferred_locations = 0;
     std::unordered_map<std::string, bool> read_only_by_storage;
+    const bool trim = reservation && reservation->source == DeleteSource::Trim;
     // A null target list represents CacheMetaDelRequest and selects every non-deleting location.
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::unordered_set<std::string> target_ids;
@@ -833,6 +1140,14 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 }
             }
         }
+        std::unordered_map<std::string_view, const CacheLocationConstPtr *> expected_locations_by_id;
+        if (expected_locations != nullptr) {
+            expected_locations_by_id.reserve((*target_location_ids)[block_key_idx].size());
+            for (size_t i = 0; i < (*target_location_ids)[block_key_idx].size(); ++i) {
+                expected_locations_by_id.emplace((*target_location_ids)[block_key_idx][i],
+                                                 &(*expected_locations)[block_key_idx][i]);
+            }
+        }
         const KeyType block_key = block_keys[block_key_idx];
         const CacheLocationMap &location_map = location_maps[block_key_idx];
         std::vector<MetaSearcher::LocationCASTask> location_cas_tasks;
@@ -841,23 +1156,34 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 continue;
             }
             const CacheLocation &location = *loc_kv.second;
-            if (location.status() == CacheLocationStatus::CLS_DELETING) {
+            if (!trim && location.status() == CacheLocationStatus::CLS_DELETING) {
                 continue;
             }
             if (target_location_ids != nullptr && target_ids.find(location.id()) == target_ids.end()) {
                 continue;
             }
-            if (IsLocationBlockedByReadOnlyStorage(location, read_only_by_storage)) {
+            if (!trim && IsLocationBlockedByReadOnlyStorage(location, read_only_by_storage)) {
                 // Preserve the serving location until its backend is writable.
                 // Reclaim/GC can retry without hiding readable data.
                 ++read_only_deferred_locations;
                 continue;
             }
             std::string expected_location_value;
-            if (expected_location_values != nullptr) {
+            CacheLocationConstPtr expected_location;
+            if (trim_batch) {
+                expected_location = loc_kv.second;
+            } else if (expected_locations != nullptr) {
+                const auto expected = expected_locations_by_id.find(location.id());
+                if (expected == expected_locations_by_id.end() ||
+                    !MatchesDeleteExpectation(reservation, location, *expected->second, /*ignore_status=*/false)) {
+                    continue; // stable location was refreshed after the cleanup scan
+                }
+                expected_location = *expected->second;
+            } else if (expected_location_values != nullptr) {
                 const std::unordered_map<std::string, std::string>::const_iterator expected =
                     expected_values_by_location.find(location.id());
-                if (expected == expected_values_by_location.end() || location.ToJsonString() != expected->second) {
+                if (expected == expected_values_by_location.end() ||
+                    !MatchesDeleteExpectation(reservation, location, expected->second)) {
                     continue; // stable location was refreshed after the cleanup scan
                 }
                 expected_location_value = expected->second;
@@ -865,13 +1191,17 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             location_cas_tasks.push_back({location.id(),
                                           location.status(),
                                           CacheLocationStatus::CLS_DELETING,
-                                          std::move(expected_location_value)});
+                                          std::move(expected_location_value),
+                                          std::move(expected_location)});
         }
         if (location_cas_tasks.empty()) {
             continue;
         }
         batch_cas_block_keys.push_back(block_key);
         batch_cas_tasks.emplace_back(std::move(location_cas_tasks));
+        if (expected_location_values) {
+            batch_snapshots.push_back(&location_map);
+        }
     }
     if (read_only_deferred_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,
@@ -884,6 +1214,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     if (batch_cas_block_keys.empty()) {
         return admission_result;
     }
+    if ((reservation && !reservation->Active()) || (free_busy && !free_busy->Active())) {
+        admission_result.result = MakeErrorResult(EC_ERROR, "Delete cancelled before metadata admission.");
+        return admission_result;
+    }
 
     std::vector<std::vector<ErrorCode>> batch_results;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
@@ -893,8 +1227,13 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::string error_message;
-    if (!FillActualTask(
-            batch_cas_block_keys, batch_cas_tasks, batch_results, admission_result.actual_task, error_message)) {
+    if (!FillActualTask(batch_cas_block_keys,
+                        batch_cas_tasks,
+                        batch_results,
+                        admission_result.actual_task,
+                        error_message,
+                        batch_snapshots,
+                        expected_locations != nullptr)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_ERROR, StringUtil::FormatString("FillActualTask error: %s", error_message.c_str()));
         return admission_result;
@@ -937,9 +1276,15 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                        static_cast<long long>(delay.count()));
         auto actual_task = std::move(admission_result.actual_task);
         auto indexer = std::move(admission_result.indexer);
-        auto execute_task = [this, completion, actual_task, indexer = std::move(indexer)]() {
+        auto execute_task = [this, completion, actual_task = std::move(actual_task), indexer = std::move(indexer)]() {
             try {
-                completion->Complete(DoLocationDelTask(actual_task, indexer));
+                if (actual_task.free_busy) {
+                    RunReclaimDeleteTask(actual_task, indexer, [completion](PlanExecuteResult done) {
+                        completion->Complete(std::move(done));
+                    });
+                } else {
+                    completion->Complete(DoLocationDelTask(actual_task, indexer));
+                }
             } catch (const std::exception &e) {
                 completion->Complete(ErrorCode::EC_ERROR,
                                      StringUtil::FormatString("location delete task threw exception: %s", e.what()));
@@ -966,17 +1311,81 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationD
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitLocationDelete(const CacheLocationDelRequest &task,
-                                                                          ScheduleTaskClass task_class) {
+                                                                          ScheduleTaskClass task_class,
+                                                                          const TrimBatch *trim_batch) {
     KVCM_LOG_DEBUG("Submitting location delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
-    auto completion = std::make_shared<PromiseCompletion>(promise);
+    auto completion = std::make_shared<PromiseCompletion>(promise, nullptr, task.reservation);
     RunDeleteAdmission(
-        completion, task.delay, [this, &task]() { return PrepareDeleteTask(task); }, task_class);
+        completion,
+        task.delay,
+        [this, &task, trim_batch]() { return PrepareDeleteTask(task, trim_batch); },
+        task_class);
     return future;
+}
+
+ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
+                                               const CacheMetaDelRequest &page,
+                                               const std::shared_ptr<MetaIndexer> &indexer,
+                                               uint64_t generation,
+                                               const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
+                                               ReclaimScale scale) {
+    MetaSearcher searcher(indexer);
+    CacheLocationMapVector maps;
+    auto ec = searcher.BatchGetLocation(ctx, page.block_keys, {}, maps);
+    if (ec != EC_OK || maps.size() != page.block_keys.size()) {
+        return ec == EC_OK ? EC_ERROR : ec;
+    }
+
+    ReclaimDeleteLocations targets;
+    std::vector<DeleteTargetCost> costs;
+    DeleteDemand page_cost;
+    page_cost.adaptive = true;
+    for (size_t i = 0; i < maps.size(); ++i) {
+        for (const auto &[id, loc] : maps[i]) {
+            if (loc) {
+                auto cost = Deletes().Describe(*loc, page.instance_id.size(), DeleteSource::Trim, {}, page_cost);
+                page_cost.Add(cost);
+                costs.push_back(std::move(cost));
+                targets.emplace_back(page.block_keys[i], loc);
+            }
+        }
+    }
+    maps.clear();
+
+    for (size_t begin = 0; begin < targets.size();) {
+        CacheLocationDelRequest batch{page.instance_id, {}, {}, page.delay};
+        size_t end = begin;
+        auto status = Deletes().ReserveTrim(costs, begin, generation, end, batch.reservation, scale);
+        if (status != DeleteAdmission::TrimResult::Accepted) {
+            KVCM_LOG_WARN("Trim admission stopped instance[%s] key[%ld] location[%s] reason[%s]",
+                          page.instance_id.c_str(),
+                          targets[begin].first,
+                          targets[begin].second->id().c_str(),
+                          status == DeleteAdmission::TrimResult::TooLarge ? "location exceeds limit" : "cancelled");
+            return EC_ERROR;
+        }
+        batch.free_busy = batch.reservation->protocol;
+        TrimBatch snapshot{indexer, {}};
+        for (; begin < end; ++begin) {
+            auto &[key, loc] = targets[begin];
+            if (batch.block_keys.empty() || batch.block_keys.back() != key) {
+                batch.block_keys.push_back(key);
+                batch.location_ids.emplace_back();
+                snapshot.locations.emplace_back();
+            }
+            batch.location_ids.back().push_back(loc->id());
+            snapshot.locations.back().emplace(batch.location_ids.back().back(), std::move(loc));
+        }
+        if (!on_submit(SubmitLocationDelete(batch, ScheduleTaskClass::kSystem, &snapshot))) {
+            return EC_ERROR;
+        }
+    }
+    return EC_OK;
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheMetaDelRequest &task) {
@@ -991,7 +1400,8 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDel
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
-    return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); });
+    return SubmitDeleteTaskAsync(
+        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetadataDelRequest &task) {
@@ -1024,9 +1434,13 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetad
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto ready = std::make_shared<std::atomic<bool>>(false);
-    auto completion = std::make_shared<PromiseCompletion>(promise, ready);
+    auto completion = std::make_shared<PromiseCompletion>(promise, ready, task.reservation);
     auto execute_task = [this, completion, task]() {
         try {
+            if (task.reservation && !task.reservation->Active()) {
+                completion->Complete(EC_ERROR, "GC metadata delete cancelled before admission.");
+                return;
+            }
             completion->Complete(DoEventReportMetadataDelTask(task));
         } catch (const std::exception &e) {
             completion->Complete(EC_ERROR,
@@ -1226,20 +1640,22 @@ PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const Event
         StringUtil::FormatString("EventReport metadata delete hard failures: %zu", hard_error_targets));
 }
 
-AsyncDeleteSubmitResult
-SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
-                                            std::function<LocationDelAdmissionResult()> prepare) {
+AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
+                                                                    std::function<LocationDelAdmissionResult()> prepare,
+                                                                    std::shared_ptr<DeleteReservation> reservation) {
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto ready = std::make_shared<std::atomic<bool>>(false);
-    auto completion = std::make_shared<PromiseCompletion>(promise, ready);
-    auto admission_task = [this, completion, delay, prepare = std::move(prepare)]() {
-        RunDeleteAdmission(completion, delay, prepare, ScheduleTaskClass::kReclaim);
+    auto completion = std::make_shared<PromiseCompletion>(promise, ready, reservation);
+    const auto task_class = reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem
+                                                                                     : ScheduleTaskClass::kReclaim;
+    auto admission_task = [this, completion, delay, task_class, prepare = std::move(prepare)]() {
+        RunDeleteAdmission(completion, delay, prepare, task_class);
     };
     auto cancel_task = [completion]() {
         completion->Complete(ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before delete admission.");
     };
-    if (!SubmitRaw(admission_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim)) {
+    if (!SubmitRaw(admission_task, std::chrono::microseconds::zero(), cancel_task, task_class)) {
         return AsyncDeleteSubmitResult{};
     }
     return AsyncDeleteSubmitResult{true, std::move(future), std::move(ready)};

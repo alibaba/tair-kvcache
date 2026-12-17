@@ -427,6 +427,55 @@ void CacheLocation::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     WriteCacheKeyMeta(writer);
 }
 
+bool CacheLocation::Equals(const CacheLocation &other, bool ignore_status) const noexcept {
+    if (this == &other) {
+        return true;
+    }
+    if ((!ignore_status && status_ != other.status_) || type_ != other.type_ || create_time_ != other.create_time_ ||
+        spec_size() != other.spec_size()) {
+        return false;
+    }
+    if (id_ != other.id_ && id() != other.id()) {
+        return false;
+    }
+    if (cache_key_meta() != other.cache_key_meta()) {
+        return false;
+    }
+    const size_t count = SpecCount();
+    if (count != other.SpecCount()) {
+        return false;
+    }
+    const bool lhs_has_checksums =
+        extended_key_meta_.value && !extended_key_meta_.value->spec_checksums.offsets.empty();
+    const bool rhs_has_checksums =
+        other.extended_key_meta_.value && !other.extended_key_meta_.value->spec_checksums.offsets.empty();
+    if (spec_storage_.get() == other.spec_storage_.get()) {
+        if (!lhs_has_checksums && !rhs_has_checksums) {
+            return true;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (SpecChecksum(i) != other.SpecChecksum(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    std::string lhs_uri;
+    std::string rhs_uri;
+    for (size_t i = 0; i < count; ++i) {
+        if (SpecNameId(i) != other.SpecNameId(i) && SpecName(i) != other.SpecName(i)) {
+            return false;
+        }
+        if ((lhs_has_checksums || rhs_has_checksums) && SpecChecksum(i) != other.SpecChecksum(i)) {
+            return false;
+        }
+        if (SpecUriView(i, lhs_uri) != other.SpecUriView(i, rhs_uri)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
     std::string id;
     ClearValidatedTotalSize();

@@ -214,7 +214,7 @@ Local 的 `SampleReclaimCandidates` 复用 `SampleReclaimKeys` 选择 key，再�
 
 对于本次请求的 `count > 0`，先计算 `R = min(sample_times, 分片总数, count)`，再选取最多 `K = min(R, 非空分片数)` 个冷分片。每个入选分片最多取 `ceil(count / R)` 个 key，且不超过剩余总预算；分片为空或 key 不足时不自动向其他分片补齐。因此 `sample_times` 控制单次采样的分片广度，增大它可能增加入选分片数、减少单分片份额，不代表轮转周期。`K=1` 时仍选最冷分片；同一批分片可以连续入选，不承诺跨轮覆盖全部分片，也不保证取到全局最冷的 `count` 个 key。
 
-采样本身不改变时间或 LRU 顺序，但旧前缀不能回收时，需要在后续过滤阶段让出位置：`FilterLocIDImpl` 完成维护性 Location 过滤后，将没有形成任何可删除 Location 的 key 交给 `TouchKeysForMaintenance`。该操作仅作用于完整的 Local 回收源，按名单更新时间和 LRU 位置，并通过尾部变化回调刷新分片冷度提示；不限于 EventReport-only key。仍有待删 Location 的 key 不 touch；读取失败或全局反压提前返回时也不触发。后续轮次因此有机会采到前缀之后的冷 key，但这不是游标续扫或同轮补采样的保证。
+采样保留访问时间和 LRU 顺序。对完整的 Local 回收源，`FilterLocIDImpl` 用 `TouchKeysForMaintenance` 让没有可删 Location 的 key 移到较热的一端，并通过尾部变化回调刷新分片冷度提示。普通和 EventReport key 均可因此让位。若至少一个可删的 Tair Mempool Location 能单独放进空窗口，只因本轮额度或冷却被挡住，整个 key 保留原时间和位置，后续轮次重新采样。已选中的 key、读取失败或全局反压提前退出的批次也保留原位置。[共享额度](free_busy_backpressure.md#6-三路删除统一流控)
 
 维护 touch 复用 `Lookup/Release`，不经过普通属性读取、不增加 revisit 观测样本，是采样读取之外的显式维护操作。三种逐出策略共用该 Local 采样与维护入口。Group LRU 只对实际检查过的 key 执行上述维护操作。后台 GC 的扫描逻辑不受此变更影响。
 
@@ -296,7 +296,9 @@ B_request = min(B_cfg, kSizeLimit - 1)
 4. accepted：立即沿用 `SubmitDelReq` 登记 pending、Group/Type bytes credit、predicted deleted keys 和 Future。
 5. 再检查水位；恢复即停止，不等物理删除完成，不要求执行完 Top B。
 
-已选 block 在提交前消失、状态改变或被反压裁剪时，不在同一轮从 Top B 以外重新补足；下一轮重新采样。因此提交仍可能不是严格的 LRU 前缀：较老项可能已不可删除或提交失败。必须区分“按顺序尝试准入”和“按顺序完成物理删除”，异步任务的完成顺序不作保证。
+如果一个 block 在复核时没有选中任何 Location，并且其中有可删的 Tair Mempool Location 单独能放进空窗口、只是暂时受限，就从同一份有序样本往后补一个 block。一个 block 只要选中了一个 Location，就占一个名额。样本用尽即止。本轮的 `group_lru_selected_block_count` 仍记初始 Top B 的大小，`group_lru_submitted_block_count` 记实际接纳的 block 数。
+
+候选消失、状态改变、单项超出硬上限或最终提交失败等情况，仍由下一轮重新采样。异步物理删除按各任务的实际进度完成。
 
 ### 7.3 请求数量上限
 
@@ -327,7 +329,7 @@ B_request = min(B_cfg, kSizeLimit - 1)
 - 全局排序耗时为 `O(U log U)`。合格率低时可能仍要检查全池，排序量也可能高于先过滤的做法。
 - 紧凑候选只保存 Instance 索引、key、时间。65536 个候选按典型 24～32 字节结构估算约 1.5～2 MiB，最终以实现的 `sizeof` 为准；该估算不含属性 map、临时 Location、Instance 字符串和未结束采样任务的内存。
 - 初筛仅持有当前窗口中一个 Instance 的一批 Location。调大窗口可能增加单批内存占用，实际读取量受该 Instance 的样本量限制。
-- 初筛每个 key 最多检查一次。默认窗口下，单 Instance 采样 4,000 个、全部合格、目标 1,000 个时，仅初筛 4 批共 1,024 个 key。多个 Instance 高度交错时，读取的 key 减少，调用次数可能增加。二次准入读取仅覆盖 Top B 中即将提交的部分。
+- 初筛每个 key 最多检查一次。默认窗口下，单 Instance 采样 4,000 个、全部合格、目标 1,000 个时，仅初筛 4 批共 1,024 个 key。多个 Instance 高度交错时，读取的 key 减少，调用次数可能增加。Tair Mempool 临时反压导致整 key 延后时，从原有序样本接着初筛并复核补位项。
 - 基础采样加按 key 数分配会改变各 Instance 的 metadata 访问分布；在不完整计划、超大 Group 或很低的采样放大倍数下，LRU 精度会下降。
 
 ### 9.2 可观测性
@@ -339,10 +341,10 @@ B_request = min(B_cfg, kSizeLimit - 1)
 | `group_lru_plan_count` / `group_lru_partial_plan_count` | 成功计划与因局部失败、deadline 等造成的不完整计划 |
 | 有效、已开始采样、收集成功的 Instance 累计数 | 选满后免读仍计成功，临时跳过记 partial，不重复记失败 |
 | 采样 key、可删除候选、选中 victim、accepted block 累计数 | `group_lru_sampled_key_count` 含重复项。`group_lru_candidate_count` 仅统计保留的 Instance 中已检查合格的 key，含末批未入选项，不能用两者相除估算全池合格率 |
-| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含失败和超时，不含提交复核 |
+| 初筛候选池、读取 key 和批次累计数 | `group_lru_unique_sampled_key_count` 统计进入初筛的唯一 key。`group_lru_eligibility_read_key_count` 和 `group_lru_eligibility_read_batch_count` 统计已发起的初筛读取，含补位、失败和超时，不含提交复核 |
 | 采样失败 / LRU 属性缺失或非法计数 | 识别近似排序质量退化；批量 I/O 失败不能伪装成属性缺失 |
 | 提前停止原因计数 | 区分水位恢复、范围变化、request 上限、deadline 和全局反压 |
-| 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和按需初筛。全局排序单独计时 |
+| 候选收集 / 排序 / 准入耗时 | 收集包括采样合并和首次选取。全局排序单独计时，补位耗时计入准入阶段 |
 | `maintenance_touch_key_count` | 跨策略累计实际完成的维护 touch 次数，观察被过滤候选让出位置的频率 |
 
 `cache_reclaimer.maintenance_touch_key_count` 是不带 Instance 标签的进程级 counter，直接累加 `TouchKeysForMaintenance` 返回的实际 touch 数，不把名单中的缺失 key 或不支持该操作的后端算作成功。同一 key 多次成功 touch 会重复计数；它不是去重 key 数、删除量或业务命中数。

@@ -113,6 +113,9 @@ DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(block_del_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(location_del_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(credit_timeout_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(pending_limit_reject_count);
+DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(free_busy_retry_attempt_count);
+DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(free_busy_reject_count);
+DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(free_busy_budget_skip_location_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(duplicate_pending_location_filtered_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(maintenance_touch_key_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(reclaim_no_progress_backoff_count);
@@ -171,6 +174,7 @@ DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(pending_delete_bytes);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(credited_delete_bytes);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(predicted_deleted_key_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(oldest_pending_request_age_ms);
+DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(free_busy_reserved_bytes);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(fair_effective_instance_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(fair_planned_instance_count);
 DEFINE_METRICS_NAME_FOR_CACHE_RECLAIMER(fair_sampled_instance_count);
@@ -273,20 +277,6 @@ std::uint64_t CacheReclaimer::SaturatingAdd(const std::uint64_t lhs, const std::
     return rhs > max - lhs ? max : lhs + rhs;
 }
 
-std::uint64_t CacheReclaimer::GetLocationBytes(const CacheLocation &location) noexcept {
-    std::uint64_t total = 0;
-    std::string scratch;
-    for (size_t i = 0; i < location.SpecCount(); ++i) {
-        std::uint64_t size = 0;
-        if (!location.TryGetSpecSize(i, size)) {
-            size = 0;
-            StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUriView(i, scratch), "size", size);
-        }
-        total = SaturatingAdd(total, size);
-    }
-    return total;
-}
-
 CacheReclaimer::BytesByStorageType
 CacheReclaimer::GetCreditedDeleteBytes(const std::string &instance_group) const noexcept {
     const auto it = credited_delete_bytes_by_group_.find(instance_group);
@@ -372,6 +362,10 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
 }
 
 void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept {
+    if (handler.reservation_) {
+        handler.reservation_->Finish();
+    }
+
     DisableCredit(handler, nullptr);
 
     pending_locations_.EraseBatch(handler.ins_id_, handler.pending_locations_);
@@ -441,6 +435,12 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
     METRICS_(cache_reclaimer, credited_delete_bytes) = static_cast<double>(credited_bytes);
     METRICS_(cache_reclaimer, predicted_deleted_key_count) = static_cast<double>(predicted_keys);
     METRICS_(cache_reclaimer, oldest_pending_request_age_ms) = static_cast<double>(oldest_age_ms);
+    if (free_busy_resources_) {
+        METRICS_(cache_reclaimer, free_busy_reject_count) += free_busy_resources_->busy_replies.exchange(0);
+        METRICS_(cache_reclaimer, free_busy_retry_attempt_count) += free_busy_resources_->retry_attempts.exchange(0);
+        METRICS_(cache_reclaimer, free_busy_reserved_bytes) =
+            static_cast<double>(free_busy_resources_->reserved.load());
+    }
 
     if (metrics_registry_ == nullptr) {
         return;
@@ -597,6 +597,7 @@ CacheReclaimer::CacheReclaimer(const std::size_t sampling_size_total,
     , sleep_interval_ms_(sleep_interval_ms)
     , future_timeout_ms_(kFutureTimeoutMs)
     , async_delete_config_(std::move(async_delete_config))
+    , free_busy_resources_(sched_plan_executor_ ? sched_plan_executor_->Deletes().resources : nullptr)
     , worker_stop_(false) {
     if (worker_size == 0) {
         worker_size = 1;
@@ -663,6 +664,9 @@ ErrorCode CacheReclaimer::Start() noexcept {
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(location_del_count);
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(credit_timeout_count);
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(pending_limit_reject_count);
+    REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_retry_attempt_count);
+    REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_reject_count);
+    REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(free_busy_budget_skip_location_count);
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(duplicate_pending_location_filtered_count);
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(maintenance_touch_key_count);
     REGISTER_COUNTER_METRICS_FOR_CACHE_RECLAIMER(reclaim_no_progress_backoff_count);
@@ -721,6 +725,7 @@ ErrorCode CacheReclaimer::Start() noexcept {
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(credited_delete_bytes);
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(predicted_deleted_key_count);
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(oldest_pending_request_age_ms);
+    REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(free_busy_reserved_bytes);
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_effective_instance_count);
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_planned_instance_count);
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(fair_sampled_instance_count);
@@ -1080,7 +1085,8 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
                          predicted_deleted_keys,
                          create_age_stats,
                          false,
-                         maintenance_read)) {
+                         maintenance_read,
+                         &request)) {
         LOG_WITH_ID(DEBUG, "filter location ID failed");
         return false;
     }
@@ -1534,6 +1540,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                      AgeStats &out_create_age_stats,
                                      bool eligibility_only,
                                      bool maintenance_read,
+                                     CacheLocationDelRequest *output,
+                                     std::size_t *out_quota_deferred_keys,
                                      CacheLocationMapVector *out_loc_maps,
                                      const CacheLocationMapVector *prefetched_loc_maps) noexcept {
     const std::string &ins_id = instance_info->instance_id();
@@ -1544,20 +1552,27 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     out_location_counts_by_type.fill(0);
     out_predicted_deleted_keys = 0;
     out_create_age_stats = AgeStats{};
+    if (out_quota_deferred_keys) {
+        *out_quota_deferred_keys = 0;
+    }
     if (out_loc_maps) {
         out_loc_maps->clear();
     }
 
-    if (!eligibility_only && (pending_delete_handler_count_ >= async_delete_config_.pending_delete_handler_limit ||
-                              pending_delete_bytes_ >= async_delete_config_.pending_bytes_limit)) {
+    DeleteDemand scratch;
+    auto &selected = output ? output->demand : scratch;
+    if (output) {
+        selected = {};
+        output->expected_location_values.clear();
+        output->expected_locations.assign(batch.size(), {});
+    }
+    const auto group =
+        registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
+    selected.adaptive = group ? group->adaptive_reclaim_enabled() : true;
+    selected.scale = ReclaimWindowScale(group.get());
+    if (!eligibility_only &&
+        !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer, selected.adaptive)) {
         RecordPendingLimitReject(ins_gr, "process");
-        LOG_WITH_ID(WARN,
-                    "process pending delete limit reached, handlers: [%" PRIu64 "/%" PRIu64 "], bytes: [%" PRIu64
-                    "/%" PRIu64 "]",
-                    pending_delete_handler_count_,
-                    async_delete_config_.pending_delete_handler_limit,
-                    pending_delete_bytes_,
-                    async_delete_config_.pending_bytes_limit);
         out_loc_ids.resize(batch.size());
         out_create_age_stats.Clear();
         return true;
@@ -1615,13 +1630,10 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     // 在"总水位超限"分支下，对同时拥有冷/热副本的 block 优先淘汰热(源)副本、保留冷副本，
     // 避免 LRU 不分层导致先淘汰冷副本而使 keep_both 失去读加速收益。类型超限(硬驱逐)分支不参与。
     std::unordered_set<std::string> cold_storages;
-    if (!in_storage_type_eviction_zone && registry_manager_ != nullptr) {
-        if (auto [ig_ec, ig] = registry_manager_->GetInstanceGroup(request_context, ins_gr);
-            ig_ec == ErrorCode::EC_OK && ig != nullptr && ig->cache_config() != nullptr) {
-            for (const auto &s : ig->cache_config()->migration_strategies()) {
-                if (s != nullptr && !s->target_storage_name().empty()) {
-                    cold_storages.insert(s->target_storage_name());
-                }
+    if (!in_storage_type_eviction_zone && group && group->cache_config()) {
+        for (const auto &s : group->cache_config()->migration_strategies()) {
+            if (s != nullptr && !s->target_storage_name().empty()) {
+                cold_storages.insert(s->target_storage_name());
             }
         }
     }
@@ -1671,10 +1683,27 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     };
 
+    struct DescribedCandidate {
+        std::size_t block_idx{0};
+        const CacheLocationConstPtr *loc_ptr{nullptr};
+        DataStorageType base_type{DataStorageType::DATA_STORAGE_TYPE_UNKNOWN};
+        std::size_t type_idx{0};
+        DeleteTargetCost cost;
+        bool admitted{false};
+        DeleteBlockReason reject_reason{DeleteBlockReason::Limit};
+    };
+
     const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
-    std::uint64_t selected_total_bytes = 0;
+    KeyVector keys_to_touch;
+    std::vector<std::size_t> valid_location_counts;
+    std::vector<DescribedCandidate> described_candidates;
+    if (!eligibility_only) {
+        out_loc_ids.resize(loc_maps.size());
+        valid_location_counts.assign(loc_maps.size(), 0);
+        described_candidates.reserve(loc_maps.size());
+    }
     for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
         const auto &loc_map = loc_maps[block_idx];
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
@@ -1786,73 +1815,93 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                     continue;
                 }
 
-                const auto quota_it = pending_quota_by_group_type_.find({ins_gr, base_type});
-                const PendingQuota current_quota =
-                    quota_it == pending_quota_by_group_type_.end() ? PendingQuota{} : quota_it->second;
-                const std::uint64_t location_bytes = GetLocationBytes(loc);
-
-                const bool location_limit_reached =
-                    current_quota.location_count >= async_delete_config_.pending_location_limit_per_group_type ||
-                    out_location_counts_by_type[type_idx] >=
-                        async_delete_config_.pending_location_limit_per_group_type -
-                            std::min(current_quota.location_count,
-                                     async_delete_config_.pending_location_limit_per_group_type);
-                const std::uint64_t current_and_selected_type_bytes =
-                    SaturatingAdd(current_quota.bytes, out_bytes_by_type[type_idx]);
-                const bool type_bytes_limit_reached =
-                    current_and_selected_type_bytes >= async_delete_config_.pending_bytes_limit_per_group_type ||
-                    location_bytes > async_delete_config_.pending_bytes_limit_per_group_type -
-                                         std::min(current_and_selected_type_bytes,
-                                                  async_delete_config_.pending_bytes_limit_per_group_type);
-                const std::uint64_t current_and_selected_process_bytes =
-                    SaturatingAdd(pending_delete_bytes_, selected_total_bytes);
-                const bool process_bytes_limit_reached =
-                    current_and_selected_process_bytes >= async_delete_config_.pending_bytes_limit ||
-                    location_bytes >
-                        async_delete_config_.pending_bytes_limit -
-                            std::min(current_and_selected_process_bytes, async_delete_config_.pending_bytes_limit);
-                if (location_limit_reached || type_bytes_limit_reached || process_bytes_limit_reached) {
-                    RecordPendingLimitReject(ins_gr, ToString(base_type));
-                    INTERVAL_LOG_WITH_ID(WARN,
-                                         10000,
-                                         "skip pending-limit location, block: [%ld], location: [%s], storage type: "
-                                         "[%d], bytes: [%" PRIu64 "]",
-                                         batch[block_idx],
-                                         loc.id().c_str(),
-                                         static_cast<int>(base_type),
-                                         location_bytes);
-                    continue;
-                }
-
-                loc_id_vec.emplace_back(loc.id());
-                out_location_counts_by_type[type_idx] = SaturatingAdd(out_location_counts_by_type[type_idx], 1);
-                out_bytes_by_type[type_idx] = SaturatingAdd(out_bytes_by_type[type_idx], location_bytes);
-                selected_total_bytes = SaturatingAdd(selected_total_bytes, location_bytes);
-                if (loc.create_time() > 0) {
-                    const int64_t age = now_us - loc.create_time();
-                    out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
-                    out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
-                    create_age_sum += age;
-                    ++create_age_count;
-                }
+                auto &admission = sched_plan_executor_->Deletes();
+                auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
+                described_candidates.push_back(
+                    {block_idx, &loc_ptr, base_type, type_idx, std::move(cost), false, DeleteBlockReason::Limit});
             }
         }
-        if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
-            out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+        if (eligibility_only) {
+            if (maintenance_read && loc_id_vec.empty()) {
+                keys_to_touch.push_back(block_key);
+            }
+            out_loc_ids.emplace_back(std::move(loc_id_vec));
+        } else {
+            valid_location_counts[block_idx] = valid_location_count;
         }
-        out_loc_ids.emplace_back(std::move(loc_id_vec));
     }
-    if (maintenance_read) {
-        KeyVector rejected_keys;
-        for (size_t i = 0; i < batch.size(); ++i) {
-            if (out_loc_ids[i].empty()) {
-                rejected_keys.push_back(batch[i]);
+    if (!eligibility_only) {
+        std::vector<uint8_t> block_deferred_by_quota(loc_maps.size(), 0);
+        if (!described_candidates.empty()) {
+            auto &admission = sched_plan_executor_->Deletes();
+            DeleteAdmission::BatchAppender appender(admission, DeleteSource::Reclaimer, selected);
+            for (auto &cand : described_candidates) {
+                bool fits_alone = false;
+                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) &&
+                                                !block_deferred_by_quota[cand.block_idx] &&
+                                                cand.cost.adaptive_backend && selected.adaptive;
+                cand.admitted =
+                    appender.TryAppend(cand.cost, &cand.reject_reason, check_empty_window ? &fits_alone : nullptr);
+                if (!cand.admitted && fits_alone) {
+                    block_deferred_by_quota[cand.block_idx] = 1;
+                }
             }
         }
-        // Yield keys with no deletable locations so later samples can reach
-        // other cold candidates, regardless of the rejected location types.
-        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer && !rejected_keys.empty()) {
-            METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(rejected_keys);
+        bool has_expected_location = false;
+        std::uint64_t memory_skip_count = 0;
+        for (const auto &cand : described_candidates) {
+            if (!cand.admitted) {
+                if (cand.reject_reason == DeleteBlockReason::Memory) {
+                    ++memory_skip_count;
+                } else if (cand.reject_reason == DeleteBlockReason::Limit) {
+                    RecordPendingLimitReject(ins_gr, ToString(cand.base_type));
+                }
+                continue;
+            }
+            const auto &loc = **cand.loc_ptr;
+            const auto location_bytes = cand.cost.size.bytes;
+            if (output) {
+                if (cand.cost.adaptive_backend) {
+                    has_expected_location = true;
+                    output->expected_locations[cand.block_idx].push_back(*cand.loc_ptr);
+                } else {
+                    output->expected_locations[cand.block_idx].push_back(nullptr);
+                }
+            }
+            out_loc_ids[cand.block_idx].emplace_back(loc.id());
+            out_location_counts_by_type[cand.type_idx] = SaturatingAdd(out_location_counts_by_type[cand.type_idx], 1);
+            out_bytes_by_type[cand.type_idx] = SaturatingAdd(out_bytes_by_type[cand.type_idx], location_bytes);
+            if (loc.create_time() > 0) {
+                const int64_t age = now_us - loc.create_time();
+                out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
+                out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
+                create_age_sum += age;
+                ++create_age_count;
+            }
+        }
+        if (memory_skip_count > 0) {
+            METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) += memory_skip_count;
+        }
+        if (output && !has_expected_location) {
+            output->expected_locations.clear();
+        }
+        for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
+            const auto &loc_id_vec = out_loc_ids[block_idx];
+            if (!loc_id_vec.empty() && loc_id_vec.size() == valid_location_counts[block_idx]) {
+                out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+            }
+            // Backpressure alone must not promote a cold key in the local metadata LRU.
+            if (maintenance_read && loc_id_vec.empty() && !block_deferred_by_quota[block_idx]) {
+                keys_to_touch.push_back(batch[block_idx]);
+            }
+            if (out_quota_deferred_keys && loc_id_vec.empty() && block_deferred_by_quota[block_idx]) {
+                ++*out_quota_deferred_keys;
+            }
+        }
+    }
+    if (!keys_to_touch.empty()) {
+        if (const std::shared_ptr<MetaIndexer> indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer) {
+            METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(keys_to_touch);
         }
     }
     if (out_loc_maps != nullptr && prefetched_loc_maps == nullptr) {
@@ -2118,6 +2167,12 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     CacheLocationDelRequest final_req{ins_id, {}, {}, req.delay};
     final_req.block_keys.reserve(req.block_keys.size());
     final_req.location_ids.reserve(req.location_ids.size());
+    if (!req.expected_location_values.empty()) {
+        final_req.expected_location_values.reserve(req.expected_location_values.size());
+    }
+    if (!req.expected_locations.empty()) {
+        final_req.expected_locations.reserve(req.expected_locations.size());
+    }
     std::vector<PendingBlockLocation> pending_locations;
     pending_locations.reserve(req.block_keys.size());
     PendingLocationIndex::BlockMap request_pending_locations;
@@ -2130,6 +2185,12 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
             loc_count = SaturatingAdd(loc_count, req.location_ids[i].size());
             final_req.block_keys.emplace_back(block_key);
             final_req.location_ids.emplace_back(req.location_ids[i]);
+            if (!req.expected_location_values.empty()) {
+                final_req.expected_location_values.push_back(req.expected_location_values[i]);
+            }
+            if (!req.expected_locations.empty()) {
+                final_req.expected_locations.push_back(req.expected_locations[i]);
+            }
             auto &seen_slot = request_pending_locations[block_key];
             for (const auto &location_id : req.location_ids[i]) {
                 if (!seen_slot.Insert(location_id)) {
@@ -2156,45 +2217,27 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
         LOG_WITH_ID(DEBUG, "skip empty reclaim request");
         return false;
     }
-    if (pending_delete_handler_count_ >= async_delete_config_.pending_delete_handler_limit) {
-        RecordPendingLimitReject(ins_gr, "process");
-        LOG_WITH_ID(WARN, "skip reclaim request: process pending handler limit reached");
+    if (req.demand.size.locations != loc_count) {
+        LOG_WITH_ID(ERROR, "reclaim admission target count does not match selected Locations");
         return false;
     }
-
-    std::uint64_t request_bytes = 0;
-    for (std::size_t idx = 0; idx < bytes_by_type.size(); ++idx) {
-        request_bytes = SaturatingAdd(request_bytes, bytes_by_type[idx]);
-        if (location_counts_by_type[idx] == 0 && bytes_by_type[idx] == 0) {
-            continue;
+    DeleteBlockReason reason = DeleteBlockReason::Limit;
+    final_req.reservation = sched_plan_executor_->Deletes().TryReserve(DeleteSource::Reclaimer, req.demand, &reason);
+    if (!final_req.reservation) {
+        if (reason == DeleteBlockReason::Memory) {
+            METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) += loc_count;
+        } else if (reason == DeleteBlockReason::Limit) {
+            RecordPendingLimitReject(ins_gr, "executor");
         }
-        const auto type = static_cast<DataStorageType>(idx);
-        const auto pending_it = pending_quota_by_group_type_.find({ins_gr, type});
-        const PendingQuota pending_quota =
-            pending_it == pending_quota_by_group_type_.end() ? PendingQuota{} : pending_it->second;
-        if (pending_quota.location_count >= async_delete_config_.pending_location_limit_per_group_type ||
-            location_counts_by_type[idx] > async_delete_config_.pending_location_limit_per_group_type -
-                                               std::min(pending_quota.location_count,
-                                                        async_delete_config_.pending_location_limit_per_group_type) ||
-            pending_quota.bytes >= async_delete_config_.pending_bytes_limit_per_group_type ||
-            bytes_by_type[idx] >
-                async_delete_config_.pending_bytes_limit_per_group_type -
-                    std::min(pending_quota.bytes, async_delete_config_.pending_bytes_limit_per_group_type)) {
-            RecordPendingLimitReject(ins_gr, ToString(type));
-            LOG_WITH_ID(WARN, "skip reclaim request: group/type pending limit reached for type [%zu]", idx);
-            return false;
-        }
-    }
-    if (pending_delete_bytes_ >= async_delete_config_.pending_bytes_limit ||
-        request_bytes > async_delete_config_.pending_bytes_limit -
-                            std::min(pending_delete_bytes_, async_delete_config_.pending_bytes_limit)) {
-        RecordPendingLimitReject(ins_gr, "process");
-        LOG_WITH_ID(WARN, "skip reclaim request: process pending bytes limit reached");
         return false;
     }
-
+    final_req.free_busy = final_req.reservation->protocol;
+    if (IsPaused() || !IsRunning() || !final_req.reservation->Active()) {
+        return false;
+    }
     auto submit_result = sched_plan_executor_->SubmitAsync(final_req);
     if (!submit_result.accepted) {
+        final_req.reservation->Finish();
         LOG_WITH_ID(WARN, "schedule plan executor rejected async reclaim request");
         return false;
     }
@@ -2216,6 +2259,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                    credit_deadline,
                                    std::move(submit_result.future),
                                    std::move(submit_result.ready));
+    delete_handlers_.front().reservation_ = std::move(final_req.reservation);
     AddDeleteHandlerState(delete_handlers_.front());
 
     METRICS_(cache_reclaimer, block_submit_count) += blk_count;
@@ -2235,7 +2279,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                 "cache location count: [%" PRIu64 "], bytes: [%" PRIu64 "]",
                 blk_count,
                 loc_count,
-                request_bytes);
+                req.demand.size.bytes);
     return true;
 }
 

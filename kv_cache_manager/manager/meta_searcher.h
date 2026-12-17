@@ -533,10 +533,11 @@ public:
         std::string location_id;
         CacheLocationStatus old_status;
         CacheLocationStatus new_status;
-        // Optional exact serialized value checked inside the metadata RMW.
-        // This closes the gap between a cleanup scan and its status CAS when
-        // a stable location id is refreshed by a newer snapshot.
+        // Optional exact serialized value or structural snapshot checked inside
+        // the metadata RMW. This closes the gap between a cleanup scan and its
+        // status CAS when a stable location id is refreshed by a newer snapshot.
         std::string expected_location_value;
+        CacheLocationConstPtr expected_location;
     };
     ErrorCode BatchCASLocationStatus(RequestContext *request_context,
                                      const KeyVector &keys,
@@ -565,7 +566,8 @@ public:
                                    bool adjust_storage_usage,
                                    bool adjust_reclaimed_key_count,
                                    bool maintenance_no_touch,
-                                   bool force_delete_on_noent);
+                                   bool force_delete_on_noent,
+                                   const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
     using LocationVisitor =
         std::function<void(KeyType block_key, const std::string &location_id, const CacheLocation &location)>;
     ErrorCode VisitAllLocations(RequestContext *request_context, size_t scan_batch_size, LocationVisitor visitor);

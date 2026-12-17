@@ -135,6 +135,7 @@ private:
     };
 
     struct InflightDelete {
+        std::shared_ptr<DeleteReservation> reservation;
         uint64_t round_id{0};
         std::string instance_id;
         std::string action_name;
@@ -166,7 +167,10 @@ private:
     };
 
     void RunOneTick() noexcept;
-    ErrorCode GetNextMaintenanceBatch(MetaIndexer &indexer, InstanceScanEntry &entry, MaintenanceScanBatch &out);
+    ErrorCode GetNextMaintenanceBatch(MetaIndexer &indexer,
+                                      InstanceScanEntry &entry,
+                                      MaintenanceScanBatch &out,
+                                      bool single_action);
     EventReportBackendRoute LookupEventReportBackend(const std::string &instance_id,
                                                       DataStorageType storage_type) const;
     void PollInflightDeletes() noexcept;
@@ -178,8 +182,10 @@ private:
     BuildSubmittedLocationSummary(const std::map<std::string, size_t> &reason_counts);
     void LogInstanceScanSummary(const InstanceScanEntry &entry) const;
     void AdvanceInstance(bool completed_current) noexcept;
-    ScanDeleteActions
-    BuildDeleteActions(const std::string &instance_id, const MaintenanceScanBatch &batch, int64_t now_us);
+    ScanDeleteActions BuildDeleteActions(const std::string &instance_id,
+                                         const MaintenanceScanBatch &batch,
+                                         int64_t now_us,
+                                         const InstanceGroup *group = nullptr);
     bool
     IsOrphanWriting(const std::string &map_location_id, const CacheLocation &location, int64_t now_us) const noexcept;
     void ResetWorkerState() noexcept;

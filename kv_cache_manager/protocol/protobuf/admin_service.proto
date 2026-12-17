@@ -382,6 +382,17 @@ message InstanceGroup {
     repeated string event_report_storage_candidates = 10; // backends that handle ReportEvent
     string revisit_interval_buckets = 11; // comma-separated bucket boundaries in seconds (e.g. "1,5,30,60")
     GroupQuotaStatus runtime_quota = 12; // read-only observations; never persisted or used as configuration
+    // Absent inherits the server default. Explicit false restores per-source deletion limits.
+    oneof adaptive_reclaim_enabled_presence {
+        bool adaptive_reclaim_enabled = 13;
+    }
+    reserved 14, 15;
+    // Scale factors (> 0) applied to the backend-reported baseline reclaim capacity.
+    // Zero selects the default factor (1.0) for that dimension.
+    double adaptive_reclaim_locations_scale = 16;
+    double adaptive_reclaim_bytes_scale = 17;
+    // Per-busy multiplicative decay factor in [0.5, 1.0] (1.0 disables decay; 0 selects default 0.95).
+    double adaptive_reclaim_decay_factor = 18;
 }
 
 message CreateInstanceGroupRequest {
