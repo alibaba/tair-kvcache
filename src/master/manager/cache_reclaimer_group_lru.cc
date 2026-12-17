@@ -130,6 +130,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
     out_plan = GroupLruPlan{};
     if (configured_sampling_size == 0 || configured_batch_size == 0 || group_lru_config_.max_sampling_size == 0 ||
         group_lru_config_.max_delete_requests_per_round == 0 || group_lru_config_.min_sampling_ratio == 0 ||
+        (group_lru_config_.recover_sampling_ratio_pct != 0 && group_lru_config_.recover_sampling_ratio_pct < 100) ||
         !scope.CheckGroupWaterLevelExceed()) {
         return false;
     }
@@ -148,6 +149,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
         std::uint64_t key_count;
     };
     std::map<std::string, EligibleInstance> eligible;
+    bool any_recovering = false;
     for (const auto &info : instance_infos) {
         if (!info) {
             continue;
@@ -171,12 +173,23 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
             }
         }
         if (usage > 0) {
+            any_recovering = any_recovering || (indexer->IsRecovering() && !indexer->PreferSingleTaskReclaimSampling());
             eligible.emplace(info->instance_id(), EligibleInstance{info, key_count});
         }
     }
     out_plan.eligible_instance_count = eligible.size();
     if (eligible.empty()) {
         return false;
+    }
+    if (any_recovering && group_lru_config_.recover_sampling_ratio_pct >= 100) {
+        const unsigned __int128 scaled_recover =
+            (static_cast<unsigned __int128>(configured_batch_size) * group_lru_config_.recover_sampling_ratio_pct +
+             99) /
+            100;
+        if (scaled_recover <= std::numeric_limits<std::size_t>::max()) {
+            out_plan.normalized_sampling_size =
+                std::min(out_plan.normalized_sampling_size, static_cast<std::size_t>(scaled_recover));
+        }
     }
     const auto n = eligible.size();
     if (configured_batch_size > std::numeric_limits<std::size_t>::max() / n ||
@@ -474,9 +487,13 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                 state.failed = true;
                 continue;
             }
-            const auto count = indexer->PreferSingleTaskReclaimSampling() || per_task == 0
+            const auto recover_per_task = group_lru_config_.recover_sampling_size_per_task;
+            const auto effective_per_task = (indexer->IsRecovering() && per_task > 0 && recover_per_task > 0)
+                                                ? std::min(per_task, recover_per_task)
+                                                : per_task;
+            const auto count = indexer->PreferSingleTaskReclaimSampling() || effective_per_task == 0
                                    ? state.remaining
-                                   : std::min(per_task, state.remaining);
+                                   : std::min(effective_per_task, state.remaining);
             state.remaining -= count;
             ++state.outstanding;
             if (state.remaining > 0 && state.outstanding < per_instance_tasks) {

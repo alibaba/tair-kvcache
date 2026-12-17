@@ -619,6 +619,8 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     EXPECT_EQ(65536, defaults.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(128, defaults.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
     EXPECT_EQ(4, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
+    EXPECT_EQ(125, defaults.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(250, defaults.GetCacheReclaimerRecoverKeySamplingSizePerTask());
     EXPECT_EQ(100, defaults.GetCacheReclaimerKeySamplingSizeTotal());
     EXPECT_EQ(1000, defaults.GetCacheReclaimerKeySamplingSizePerTask());
     EXPECT_EQ(1000, defaults.GetCacheReclaimerDelBatchSize());
@@ -626,11 +628,22 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     ASSERT_TRUE(configured.Parse("",
                                  {{"kvcm.cache_reclaimer.group_lru_max_sampling_size", "131072"},
                                   {"kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round", "256"},
-                                  {"kvcm.cache_reclaimer.group_lru_min_sampling_ratio", "5"}}));
+                                  {"kvcm.cache_reclaimer.group_lru_min_sampling_ratio", "5"},
+                                  {"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", "150"},
+                                  {"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", "128"}}));
     ASSERT_TRUE(configured.Check());
     EXPECT_EQ(131072, configured.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(256, configured.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
     EXPECT_EQ(5, configured.GetCacheReclaimerGroupLruMinSamplingRatio());
+    EXPECT_EQ(150, configured.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(128, configured.GetCacheReclaimerRecoverKeySamplingSizePerTask());
+    ServerConfig disabled_recovery_caps;
+    ASSERT_TRUE(disabled_recovery_caps.Parse("",
+                                             {{"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", "0"},
+                                              {"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", "0"}}));
+    ASSERT_TRUE(disabled_recovery_caps.Check());
+    EXPECT_EQ(0, disabled_recovery_caps.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(0, disabled_recovery_caps.GetCacheReclaimerRecoverKeySamplingSizePerTask());
     for (const auto &key : {"kvcm.cache_reclaimer.group_lru_max_sampling_size",
                             "kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round",
                             "kvcm.cache_reclaimer.group_lru_min_sampling_ratio"}) {
@@ -638,6 +651,15 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
             ServerConfig invalid;
             EXPECT_FALSE(invalid.Parse("", {{key, value}})) << key << "=" << value;
         }
+    }
+    for (const auto &value : {"1", "99", "-1", "", "1.25", "125x", "18446744073709551616"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", value}}))
+            << value;
+    }
+    for (const auto &value : {"-1", "", "1.5", "250x", "18446744073709551616"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", value}})) << value;
     }
 }
 
