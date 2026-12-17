@@ -1560,7 +1560,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     auto &selected = output ? output->demand : scratch;
     if (output) {
         selected = {};
-        output->expected_location_values.assign(batch.size(), {});
+        output->expected_location_values.clear();
+        output->expected_locations.assign(batch.size(), {});
     }
     const auto group =
         registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
@@ -1679,16 +1680,32 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     };
 
+    struct DescribedCandidate {
+        std::size_t block_idx{0};
+        const CacheLocationConstPtr *loc_ptr{nullptr};
+        DataStorageType base_type{DataStorageType::DATA_STORAGE_TYPE_UNKNOWN};
+        std::size_t type_idx{0};
+        DeleteTargetCost cost;
+        bool admitted{false};
+        DeleteBlockReason reject_reason{DeleteBlockReason::Limit};
+    };
+
     const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     KeyVector keys_to_touch;
+    std::vector<std::size_t> valid_location_counts;
+    std::vector<DescribedCandidate> described_candidates;
+    if (!eligibility_only) {
+        out_loc_ids.resize(loc_maps.size());
+        valid_location_counts.assign(loc_maps.size(), 0);
+        described_candidates.reserve(loc_maps.size());
+    }
     for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
         const auto &loc_map = loc_maps[block_idx];
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
-        bool deferred_by_quota = false;
 
         // 总水位超限分支：若 block 同时有冷层与非冷层(热/源)副本，则只淘汰已被冷层覆盖的热副本、保留冷副本。
         bool keep_cold_evict_hot = false;
@@ -1796,49 +1813,88 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 }
 
                 auto &admission = sched_plan_executor_->Deletes();
-                const auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
-                DeleteBlockReason reason = DeleteBlockReason::Limit;
+                auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
+                described_candidates.push_back(
+                    {block_idx, &loc_ptr, base_type, type_idx, std::move(cost), false, DeleteBlockReason::Limit});
+            }
+        }
+        if (eligibility_only) {
+            if (maintenance_read && loc_id_vec.empty()) {
+                keys_to_touch.push_back(block_key);
+            }
+            out_loc_ids.emplace_back(std::move(loc_id_vec));
+        } else {
+            valid_location_counts[block_idx] = valid_location_count;
+        }
+    }
+    if (!eligibility_only) {
+        std::vector<uint8_t> block_deferred_by_quota(loc_maps.size(), 0);
+        if (!described_candidates.empty()) {
+            auto &admission = sched_plan_executor_->Deletes();
+            DeleteAdmission::BatchAppender appender(admission, DeleteSource::Reclaimer, selected);
+            for (auto &cand : described_candidates) {
                 bool fits_alone = false;
-                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota &&
-                                                cost.adaptive_backend && selected.adaptive;
-                if (!admission.TryAppend(
-                        DeleteSource::Reclaimer, selected, cost, &reason, check_empty_window ? &fits_alone : nullptr)) {
-                    deferred_by_quota = deferred_by_quota || fits_alone;
-                    if (reason == DeleteBlockReason::Memory) {
-                        ++METRICS_(cache_reclaimer, free_busy_budget_skip_location_count);
-                    } else if (reason == DeleteBlockReason::Limit) {
-                        RecordPendingLimitReject(ins_gr, ToString(base_type));
-                    }
-                    continue;
-                }
-                const auto location_bytes = cost.size.bytes;
-                if (output) {
-                    output->expected_location_values[block_idx].push_back(cost.adaptive_backend ? loc.ToJsonString()
-                                                                                                : "");
-                }
-                loc_id_vec.emplace_back(loc.id());
-                out_location_counts_by_type[type_idx] = SaturatingAdd(out_location_counts_by_type[type_idx], 1);
-                out_bytes_by_type[type_idx] = SaturatingAdd(out_bytes_by_type[type_idx], location_bytes);
-                if (loc.create_time() > 0) {
-                    const int64_t age = now_us - loc.create_time();
-                    out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
-                    out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
-                    create_age_sum += age;
-                    ++create_age_count;
+                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) &&
+                                                !block_deferred_by_quota[cand.block_idx] &&
+                                                cand.cost.adaptive_backend && selected.adaptive;
+                cand.admitted =
+                    appender.TryAppend(cand.cost, &cand.reject_reason, check_empty_window ? &fits_alone : nullptr);
+                if (!cand.admitted && fits_alone) {
+                    block_deferred_by_quota[cand.block_idx] = 1;
                 }
             }
         }
-        if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
-            out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+        bool has_expected_location = false;
+        std::uint64_t memory_skip_count = 0;
+        for (const auto &cand : described_candidates) {
+            if (!cand.admitted) {
+                if (cand.reject_reason == DeleteBlockReason::Memory) {
+                    ++memory_skip_count;
+                } else if (cand.reject_reason == DeleteBlockReason::Limit) {
+                    RecordPendingLimitReject(ins_gr, ToString(cand.base_type));
+                }
+                continue;
+            }
+            const auto &loc = **cand.loc_ptr;
+            const auto location_bytes = cand.cost.size.bytes;
+            if (output) {
+                if (cand.cost.adaptive_backend) {
+                    has_expected_location = true;
+                    output->expected_locations[cand.block_idx].push_back(*cand.loc_ptr);
+                } else {
+                    output->expected_locations[cand.block_idx].push_back(nullptr);
+                }
+            }
+            out_loc_ids[cand.block_idx].emplace_back(loc.id());
+            out_location_counts_by_type[cand.type_idx] = SaturatingAdd(out_location_counts_by_type[cand.type_idx], 1);
+            out_bytes_by_type[cand.type_idx] = SaturatingAdd(out_bytes_by_type[cand.type_idx], location_bytes);
+            if (loc.create_time() > 0) {
+                const int64_t age = now_us - loc.create_time();
+                out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
+                out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
+                create_age_sum += age;
+                ++create_age_count;
+            }
         }
-        // Backpressure alone must not promote a cold key in the local metadata LRU.
-        if (maintenance_read && loc_id_vec.empty() && !deferred_by_quota) {
-            keys_to_touch.push_back(block_key);
+        if (memory_skip_count > 0) {
+            METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) += memory_skip_count;
         }
-        if (out_quota_deferred_keys && loc_id_vec.empty() && deferred_by_quota) {
-            ++*out_quota_deferred_keys;
+        if (output && !has_expected_location) {
+            output->expected_locations.clear();
         }
-        out_loc_ids.emplace_back(std::move(loc_id_vec));
+        for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
+            const auto &loc_id_vec = out_loc_ids[block_idx];
+            if (!loc_id_vec.empty() && loc_id_vec.size() == valid_location_counts[block_idx]) {
+                out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+            }
+            // Backpressure alone must not promote a cold key in the local metadata LRU.
+            if (maintenance_read && loc_id_vec.empty() && !block_deferred_by_quota[block_idx]) {
+                keys_to_touch.push_back(batch[block_idx]);
+            }
+            if (out_quota_deferred_keys && loc_id_vec.empty() && block_deferred_by_quota[block_idx]) {
+                ++*out_quota_deferred_keys;
+            }
+        }
     }
     if (!keys_to_touch.empty()) {
         if (const std::shared_ptr<MetaIndexer> indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer) {
@@ -2111,6 +2167,9 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     if (!req.expected_location_values.empty()) {
         final_req.expected_location_values.reserve(req.expected_location_values.size());
     }
+    if (!req.expected_locations.empty()) {
+        final_req.expected_locations.reserve(req.expected_locations.size());
+    }
     std::vector<PendingBlockLocation> pending_locations;
     pending_locations.reserve(req.block_keys.size());
     PendingLocationIndex::BlockMap request_pending_locations;
@@ -2125,6 +2184,9 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
             final_req.location_ids.emplace_back(req.location_ids[i]);
             if (!req.expected_location_values.empty()) {
                 final_req.expected_location_values.push_back(req.expected_location_values[i]);
+            }
+            if (!req.expected_locations.empty()) {
+                final_req.expected_locations.push_back(req.expected_locations[i]);
             }
             auto &seen_slot = request_pending_locations[block_key];
             for (const auto &location_id : req.location_ids[i]) {

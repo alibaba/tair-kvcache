@@ -118,6 +118,7 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     }
     const bool adaptive = selected.adaptive;
     std::string scratch;
+    std::string_view last_host;
     const size_t spec_count = loc.SpecCount();
     for (size_t i = 0; i < spec_count; ++i) {
         const bool need_host = !cost.adaptive_backend;
@@ -140,40 +141,55 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
         if (!has_validated_total) {
             cost.size.bytes = Sum(cost.size.bytes, bytes);
         }
-        if (!need_host || hostname.empty()) {
+        if (!need_host || hostname.empty() || hostname == last_host) {
             continue;
         }
-        const std::string host(hostname);
-        const auto known = selected.storages.find(host);
-        if (known != selected.storages.end()) {
-            if (cost.storage.empty() || known->second.adaptive_backend) {
-                cost.storage = host;
-                cost.bucket = known->second.bucket;
-                cost.capacity_source = known->second.capacity_source;
-                cost.adaptive_backend = known->second.adaptive_backend;
+        auto cached = selected.describe_cache.find(hostname);
+        if (cached == selected.describe_cache.end()) {
+            std::string host(hostname);
+            const auto known = selected.storages.find(host);
+            if (known != selected.storages.end()) {
+                std::string bucket = known->second.adaptive_backend && known->second.bucket.empty()
+                                         ? "storage/" + host
+                                         : known->second.bucket;
+                cached =
+                    selected.describe_cache
+                        .emplace(std::move(host),
+                                 DeleteDemand::CachedStorage{
+                                     std::move(bucket), known->second.capacity_source, known->second.adaptive_backend})
+                        .first;
+            } else {
+                const auto backend = storage_ ? storage_->GetDataStorageBackend(host) : nullptr;
+                const bool is_adaptive = backend && backend->SupportsAdaptiveReclaim();
+                std::string bucket = is_adaptive ? "storage/" + host : std::string{};
+                cached =
+                    selected.describe_cache
+                        .emplace(std::move(host),
+                                 DeleteDemand::CachedStorage{std::move(bucket),
+                                                             is_adaptive ? std::weak_ptr<DataStorageBackend>(backend)
+                                                                         : std::weak_ptr<DataStorageBackend>{},
+                                                             is_adaptive})
+                        .first;
             }
-        } else {
-            const auto backend = storage_ ? storage_->GetDataStorageBackend(host) : nullptr;
-            const bool is_adaptive = backend && backend->SupportsAdaptiveReclaim();
-            if (cost.storage.empty() || is_adaptive) {
-                cost.storage = host;
-                cost.adaptive_backend = is_adaptive;
-                if (adaptive && is_adaptive) {
-                    cost.bucket = "storage/" + host;
-                    cost.capacity_source = backend;
-                } else {
-                    cost.bucket.clear();
-                    cost.capacity_source.reset();
-                }
+        }
+        // Borrow from the stable std::map key rather than scratch.
+        last_host = cached->first;
+        if (cached->second.adaptive_backend) {
+            cost.storage = cached->first;
+            cost.adaptive_backend = true;
+            if (adaptive) {
+                cost.bucket = cached->second.bucket;
+                cost.capacity_source = cached->second.capacity_source;
+            } else {
+                cost.bucket.clear();
+                cost.capacity_source.reset();
             }
         }
     }
     if ((!adaptive || !cost.adaptive_backend) && source == DeleteSource::Reclaimer) {
         cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
     }
-    if (!cost.adaptive_backend) {
-        cost.storage.clear();
-    } else if (adaptive) {
+    if (cost.adaptive_backend && adaptive) {
         cost.retry_bytes = FreeBusyTask::RecordBytes(loc, instance_length);
     }
     return cost;
@@ -372,7 +388,8 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
                                      const DeleteTargetCost &next,
                                      bool empty,
                                      Clock::time_point now,
-                                     DeleteBlockReason *reason) {
+                                     DeleteBlockReason *reason,
+                                     bool observe_capacity) {
     auto total = selected.size;
     AddSize(total, next.size);
     if (!FitsSourceLocked(
@@ -387,10 +404,31 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
     if (it != selected.buckets.end()) {
         AddSize(wanted, it->second);
     }
-    if (!next.storage.empty() && !selected.storages.count(next.storage)) {
+    if (observe_capacity && !next.storage.empty() && !selected.storages.count(next.storage)) {
         ObserveCapacityLocked(next, now);
     }
     return FitsBucketLocked(source, next.bucket, wanted, selected.scale, empty, now, reason);
+}
+
+DeleteAdmission::BatchAppender::BatchAppender(DeleteAdmission &admission, DeleteSource source, DeleteDemand &selected)
+    : admission_(admission), source_(source), selected_(selected), lock_(admission.mutex_), now_(Clock::now()) {}
+
+bool DeleteAdmission::BatchAppender::TryAppend(const DeleteTargetCost &cost,
+                                               DeleteBlockReason *reason,
+                                               bool *fits_alone) {
+    const bool observe = !cost.storage.empty() && !selected_.storages.count(cost.storage) &&
+                         observed_storages_.insert(cost.storage).second;
+    if (admission_.paused_ || !admission_.FitsNextLocked(source_, selected_, cost, false, now_, reason, observe)) {
+        if (fits_alone) {
+            // A single Location may exceed the temporary byte ceiling once the bucket drains.
+            *fits_alone =
+                admission_.FitsSourceLocked(source_, selected_.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
+                (cost.bucket.empty() || Fits({}, cost.size, admission_.Hard(cost.bucket)));
+        }
+        return false;
+    }
+    selected_.Add(cost);
+    return true;
 }
 
 bool DeleteAdmission::TryAppend(DeleteSource source,
@@ -398,17 +436,8 @@ bool DeleteAdmission::TryAppend(DeleteSource source,
                                 const DeleteTargetCost &cost,
                                 DeleteBlockReason *reason,
                                 bool *fits_alone) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (paused_ || !FitsNextLocked(source, selected, cost, false, Clock::now(), reason)) {
-        if (fits_alone) {
-            // A single Location may exceed the temporary byte ceiling once the bucket drains.
-            *fits_alone = FitsSourceLocked(source, selected.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
-                          (cost.bucket.empty() || Fits({}, cost.size, Hard(cost.bucket)));
-        }
-        return false;
-    }
-    selected.Add(cost);
-    return true;
+    BatchAppender appender(*this, source, selected);
+    return appender.TryAppend(cost, reason, fits_alone);
 }
 
 DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
@@ -422,9 +451,10 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
     , owner_(std::move(owner))
     , demand_(std::move(demand))
     , submitted_at_(Clock::now()) {
+    demand_.describe_cache.clear();
     for (const auto &[name, part] : demand_.storages) {
         if (part.adaptive_backend) {
-            adaptive_storages_.insert(name);
+            adaptive_storages_.emplace(name, part.capacity_source);
         }
     }
 }
@@ -434,22 +464,28 @@ bool DeleteReservation::UsesAdaptiveBackend(const CacheLocation &location) const
         return false;
     }
     std::string scratch;
+    std::string_view last_host;
     const size_t spec_count = location.SpecCount();
     for (size_t i = 0; i < spec_count; ++i) {
         std::string_view host;
-        if ((location.TryGetSpecHostName(i, host) ||
-             StandardUri::ExtractHostName(location.SpecUriView(i, scratch), host)) &&
-            !host.empty() && adaptive_storages_.count(std::string(host)) != 0) {
+        const bool fast_host = location.TryGetSpecHostName(i, host);
+        if ((!fast_host && !StandardUri::ExtractHostName(location.SpecUriView(i, scratch), host)) || host.empty() ||
+            host == last_host) {
+            continue;
+        }
+        if (adaptive_storages_.find(host) != adaptive_storages_.end()) {
             return true;
+        }
+        if (fast_host) {
+            last_host = host;
         }
     }
     return false;
 }
 
 std::weak_ptr<DataStorageBackend> DeleteReservation::ExpectedBackend(const std::string &storage) const {
-    std::lock_guard<std::mutex> lock(owner_->mutex_);
-    const auto it = demand_.storages.find(storage);
-    return it != demand_.storages.end() ? it->second.capacity_source : std::weak_ptr<DataStorageBackend>{};
+    const auto it = adaptive_storages_.find(storage);
+    return it != adaptive_storages_.end() ? it->second : std::weak_ptr<DataStorageBackend>{};
 }
 
 std::shared_ptr<DeleteReservation>

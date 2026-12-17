@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,10 +40,16 @@ enum class DeleteBlockReason {
 };
 
 struct DeleteDemand {
+    struct CachedStorage {
+        std::string bucket;
+        std::weak_ptr<DataStorageBackend> capacity_source{};
+        bool adaptive_backend{false};
+    };
     DeleteSize size;
     uint64_t retry_bytes{0};
     std::map<std::string, DeleteSize> buckets;
     std::map<std::string, DeleteTargetCost> storages;
+    mutable std::map<std::string, CachedStorage, std::less<>> describe_cache;
     // Snapshot once per batch so a live group update cannot change its accounting at submission.
     bool adaptive{true};
     ReclaimScale scale{};
@@ -72,7 +79,8 @@ private:
                       std::shared_ptr<FreeBusyTask> protocol);
     const std::shared_ptr<DeleteAdmission> owner_;
     DeleteDemand demand_;
-    std::set<std::string> adaptive_storages_; // Fixed at admission, also when the protocol switch is off.
+    // Fixed at admission, also when the protocol switch is off.
+    std::map<std::string, std::weak_ptr<DataStorageBackend>, std::less<>> adaptive_storages_;
     std::chrono::steady_clock::time_point submitted_at_;
     bool charged_{false};
 };
@@ -81,6 +89,20 @@ private:
 // returns the source request slot exactly once, even on cancellation.
 class DeleteAdmission : public std::enable_shared_from_this<DeleteAdmission> {
 public:
+    class BatchAppender {
+    public:
+        BatchAppender(DeleteAdmission &admission, DeleteSource source, DeleteDemand &selected);
+        bool TryAppend(const DeleteTargetCost &target, DeleteBlockReason *reason = nullptr, bool *fits_alone = nullptr);
+
+    private:
+        DeleteAdmission &admission_;
+        DeleteSource source_;
+        DeleteDemand &selected_;
+        std::lock_guard<std::mutex> lock_;
+        std::chrono::steady_clock::time_point now_;
+        std::set<std::string, std::less<>> observed_storages_;
+    };
+
     DeleteAdmission(DeleteLimits limits,
                     std::shared_ptr<DataStorageManager> storage,
                     std::shared_ptr<MetricsRegistry> metrics);
@@ -118,6 +140,7 @@ public:
     const std::shared_ptr<FreeBusyResources> resources;
 
 private:
+    friend class BatchAppender;
     friend class DeleteReservation;
     using Clock = std::chrono::steady_clock;
     struct SizeGauges {
@@ -166,7 +189,8 @@ private:
                         const DeleteTargetCost &next,
                         bool empty,
                         Clock::time_point now,
-                        DeleteBlockReason *reason);
+                        DeleteBlockReason *reason,
+                        bool observe_capacity = true);
     std::shared_ptr<DeleteReservation>
     TryReserveLocked(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason = nullptr);
     DeleteSize Hard(const std::string &bucket) const;

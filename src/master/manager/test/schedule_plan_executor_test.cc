@@ -499,6 +499,7 @@ public:
         bool skip_missing{false};
         bool allow_ordinary_delete{true};
         bool omit_busy_count{false};
+        mutable size_t capacity_queries = 0;
         StorageReclaimCapacity capacity{true, 1800, 50ULL << 30, std::chrono::steady_clock::now()};
         bool SupportsAdaptiveReclaim() const override { return true; }
         bool SupportsOrdinaryDelete(const std::string &) const override {
@@ -507,7 +508,10 @@ public:
             }
             return allow_ordinary_delete;
         }
-        StorageReclaimCapacity GetReclaimCapacity() const override { return capacity; }
+        StorageReclaimCapacity GetReclaimCapacity() const override {
+            ++capacity_queries;
+            return capacity;
+        }
         bool ShouldSkipConfirmedMissingBackendDelete() const override { return skip_missing; }
         std::function<void()> on_first;
         std::function<void()> on_retry;
@@ -1386,6 +1390,72 @@ TEST_F(FreeBusyDeleteTest, CapacityGrowthRespectsBusyAndRecoveryUsesTheLatestBac
     EXPECT_EQ(0, bucket.interval.count());
     EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, demand_for({7200, 1})));
     EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand_for({7201, 1})));
+}
+
+TEST_F(FreeBusyDeleteTest, BatchAppenderAndStructuralExpectedLocationsPreserveAdmissionAndRefreshChecks) {
+    auto files = AddBackend("files", DataStorageType::DATA_STORAGE_TYPE_NFS);
+    auto backend = Backend("pool", {{ScriptedReply::kSuccess}});
+    backend->capacity = {true, 2, 100, std::chrono::steady_clock::now()};
+    SetLocation(
+        1, "nfs_multi", DataStorageType::DATA_STORAGE_TYPE_NFS, {"nfs://files/a?size=4", "nfs://files/b?size=6"});
+    SetLocation(1, "pace_1", type, {"pace://pool/1?size=10", "pace://pool/2?size=10"});
+    SetLocation(2, "pace_2", type, {"pace://pool/3?size=10"});
+    SetLocation(3, "pace_overflow", type, {"pace://pool/4?size=10"});
+
+    auto &admission = executor->Deletes();
+    DeleteDemand batch;
+    const auto nfs_loc = Locations(1).at("nfs_multi");
+    const auto pace_1 = Locations(1).at("pace_1");
+    const auto pace_2 = Locations(2).at("pace_2");
+    const auto pace_overflow = Locations(3).at("pace_overflow");
+
+    const auto c_nfs = admission.Describe(*nfs_loc, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", batch);
+    const auto c_p1 = admission.Describe(*pace_1, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", batch);
+    const auto c_p2 = admission.Describe(*pace_2, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", batch);
+    const auto c_p3 = admission.Describe(*pace_overflow, kTestInstanceName.size(), DeleteSource::Reclaimer, "g", batch);
+    EXPECT_FALSE(c_nfs.adaptive_backend);
+    EXPECT_EQ(10u, c_nfs.size.bytes);
+    // Both non-adaptive ("files") and adaptive ("pool") lookups are memoized for the batch.
+    EXPECT_EQ(2u, batch.describe_cache.size());
+
+    {
+        DeleteAdmission::BatchAppender appender(admission, DeleteSource::Reclaimer, batch);
+        EXPECT_TRUE(appender.TryAppend(c_nfs));
+        EXPECT_TRUE(appender.TryAppend(c_p1));
+        EXPECT_TRUE(appender.TryAppend(c_p2));
+        DeleteBlockReason reason = DeleteBlockReason::Limit;
+        bool fits_alone = false;
+        EXPECT_FALSE(appender.TryAppend(c_p3, &reason, &fits_alone));
+        EXPECT_EQ(DeleteBlockReason::Busy, reason);
+        EXPECT_TRUE(fits_alone);
+    }
+
+    CacheLocationDelRequest req{kTestInstanceName, {1, 2}, {{"nfs_multi", "pace_1"}, {"pace_2"}}};
+    req.expected_locations = {{nullptr, pace_1}, {pace_2}};
+    req.demand = batch;
+    req.reservation = admission.TryReserve(DeleteSource::Reclaimer, req.demand);
+    ASSERT_TRUE(req.reservation);
+    req.free_busy = req.reservation->protocol;
+
+    // While the window is full, rejecting an entire batch queries GetReclaimCapacity() only once.
+    backend->capacity_queries = 0;
+    DeleteDemand rejected_batch;
+    {
+        DeleteAdmission::BatchAppender appender(admission, DeleteSource::Reclaimer, rejected_batch);
+        EXPECT_FALSE(appender.TryAppend(c_p1));
+        EXPECT_FALSE(appender.TryAppend(c_p2));
+        EXPECT_FALSE(appender.TryAppend(c_p3));
+    }
+    EXPECT_EQ(1u, backend->capacity_queries);
+    // Refresh pace_2 before admission so structural expected_locations skips it while deleting pace_1 and nfs_multi.
+    SetLocation(2, "pace_2", type, {"pace://pool/999?size=10"});
+    EXPECT_EQ(EC_OK, Run(req).status);
+    EXPECT_TRUE(Locations(1).empty());
+    ASSERT_EQ(1u, files->delete_batches.size());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://pool/1?size=10", "pace://pool/2?size=10"}}),
+              backend->calls);
+    ASSERT_EQ(1u, Locations(2).count("pace_2"));
+    EXPECT_EQ("pace://pool/999?size=10", Locations(2).at("pace_2")->SpecUriString(0));
 }
 
 TEST_F(FreeBusyDeleteTest, TrimSplitsOversizedPageByLocationAndRetriesOnlyTheRefusedBatch) {
@@ -4524,13 +4594,14 @@ TEST_F(SchedulePlanExecutorTest, TestDeleteAdmissionAndRecordBytesSkipSpecMateri
             return true;
         }
     };
-    struct AdaptiveStubBackend final : DummyBackend {
-        explicit AdaptiveStubBackend(std::shared_ptr<MetricsRegistry> reg) : DummyBackend(std::move(reg)) {}
+    struct AdaptiveStubBackend final : public RecordingDeleteBackend {
+        AdaptiveStubBackend() : RecordingDeleteBackend("pace_s", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) {}
         bool SupportsAdaptiveReclaim() const override { return true; }
     };
 
-    data_storage_manager_->storage_map_["nfs_s"] = std::make_shared<DummyBackend>(metrics_registry_);
-    data_storage_manager_->storage_map_["pace_s"] = std::make_shared<AdaptiveStubBackend>(metrics_registry_);
+    data_storage_manager_->storage_map_["nfs_s"] =
+        std::make_shared<RecordingDeleteBackend>("nfs_s", DataStorageType::DATA_STORAGE_TYPE_NFS);
+    data_storage_manager_->storage_map_["pace_s"] = std::make_shared<AdaptiveStubBackend>();
 
     CacheLocation nfs_loc;
     nfs_loc.set_id("loc_nfs");
@@ -4560,4 +4631,9 @@ TEST_F(SchedulePlanExecutorTest, TestDeleteAdmissionAndRecordBytesSkipSpecMateri
     EXPECT_EQ(512u, pace_cost.size.bytes);
     EXPECT_EQ("pace_s", pace_cost.storage);
     EXPECT_EQ(expected_record_bytes, pace_cost.retry_bytes);
+    demand.Add(pace_cost);
+    const auto reservation = admission->TryReserve(DeleteSource::Reclaimer, demand);
+    ASSERT_TRUE(reservation);
+    EXPECT_TRUE(reservation->UsesAdaptiveBackend(pace_loc));
+    EXPECT_FALSE(reservation->UsesAdaptiveBackend(nfs_loc));
 }

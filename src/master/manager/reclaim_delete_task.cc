@@ -281,7 +281,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     bool Cad(const ReclaimDeleteLocations &targets, const std::shared_ptr<MetaIndexer> &idx, bool retry) {
         KeyVector keys;
         LocationIdsPerKey ids;
-        std::vector<std::vector<std::string>> expected;
+        std::vector<std::vector<CacheLocationConstPtr>> expected;
         std::vector<std::vector<MetaSearcher::LocationCADTask>> statuses;
         for (const auto &[key, loc] : targets) {
             if (keys.empty() || keys.back() != key) {
@@ -295,7 +295,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
             }
             if (retry) {
                 ids.back().push_back(loc->id());
-                expected.back().push_back(loc->ToJsonString());
+                expected.back().push_back(loc);
             } else {
                 statuses.back().push_back({loc->id(), CacheLocationStatus::CLS_DELETING});
             }
@@ -303,15 +303,17 @@ struct Batch : std::enable_shared_from_this<Batch> {
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
+        static const std::vector<std::vector<std::string>> kEmptyExpectedValues;
         const auto ec = retry ? searcher.BatchDeleteLocations(&ctx,
                                                               keys,
                                                               ids,
                                                               results,
-                                                              expected,
+                                                              kEmptyExpectedValues,
                                                               /*adjust_storage_usage=*/true,
                                                               /*adjust_reclaimed_key_count=*/true,
                                                               /*maintenance_no_touch=*/false,
-                                                              /*force_delete_on_noent=*/false)
+                                                              /*force_delete_on_noent=*/false,
+                                                              &expected)
                               : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
         if (ec != EC_OK || results.size() != keys.size()) {
             return false;
@@ -548,10 +550,31 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
     std::string scratch;
     for (const auto &[key, loc] : locations) {
         const size_t spec_count = loc->SpecCount();
-        const DataStorageUri first_uri(spec_count == 0 ? std::string_view{} : loc->SpecUriView(0, scratch));
-        const std::string name = first_uri.Valid() ? first_uri.GetHostName() : std::string{};
-        bool valid = spec_count > 0 && !name.empty();
-        for (size_t i = 0; valid && i < spec_count; ++i) {
+        std::string name;
+        bool valid = spec_count > 0;
+        if (valid) {
+            std::string_view first_host;
+            if (loc->TryGetSpecHostName(0, first_host)) {
+                name.assign(first_host);
+                valid = !name.empty();
+            } else {
+                const DataStorageUri first_uri(loc->SpecUriView(0, scratch));
+                if (first_uri.Valid() && !first_uri.GetHostName().empty()) {
+                    name = first_uri.GetHostName();
+                } else {
+                    valid = false;
+                }
+            }
+        }
+        for (size_t i = 1; valid && i < spec_count; ++i) {
+            std::string_view spec_host;
+            if (loc->TryGetSpecHostName(i, spec_host)) {
+                if (spec_host != name) {
+                    valid = false;
+                    break;
+                }
+                continue;
+            }
             const DataStorageUri parsed(loc->SpecUriView(i, scratch));
             if (!parsed.Valid() || parsed.GetHostName() != name) {
                 valid = false;
@@ -571,13 +594,16 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
         auto &group = groups[name];
         const bool skip_missing =
             !request.confirmed_missing_uris.empty() && data_storage_manager_->ShouldSkipConfirmedMissingDelete(name);
-        for (size_t i = 0; i < spec_count; ++i) {
-            const std::string raw_uri = loc->SpecUriString(i);
-            const bool skip = skip_missing && request.confirmed_missing_uris.count(DataStorageUri(raw_uri).ToUriString());
-            if (skip) {
-                group.skipped.insert(raw_uri);
-            } else {
-                group.has_requests = true;
+        if (!skip_missing) {
+            group.has_requests = true;
+        } else {
+            for (size_t i = 0; i < spec_count; ++i) {
+                const std::string raw_uri = loc->SpecUriString(i);
+                if (request.confirmed_missing_uris.count(DataStorageUri(raw_uri).ToUriString())) {
+                    group.skipped.insert(raw_uri);
+                } else {
+                    group.has_requests = true;
+                }
             }
         }
         group.locations.emplace_back(key, loc);
