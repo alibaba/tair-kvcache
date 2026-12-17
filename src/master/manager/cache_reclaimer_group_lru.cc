@@ -264,10 +264,11 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     // A failed Instance contributes neither victims nor sampling budget, even
     // when a previous window already contributed some of its keys.
     const auto trim_selection = [&]() {
-        selected.erase(std::remove_if(selected.begin(),
-                                      selected.end(),
-                                      [&](const auto &c) { return !states[c.instance_index].collected; }),
-                       selected.end());
+        selected.erase(
+            std::remove_if(selected.begin(),
+                           selected.end(),
+                           [&](const auto &entry) { return !states[entry.candidate.instance_index].collected; }),
+            selected.end());
         // A failure during refill cannot undo slots already consumed at admission.
         stats.target = GroupLruBatchSize(plan, pool.usable_samples);
         target = stats.target > occupied ? stats.target - occupied : 0;
@@ -279,10 +280,14 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     std::vector<std::int64_t> keys;
     auto &pos = pool.next;
     auto &eligible = pool.eligible;
+    auto &window_locations = pool.window_locations;
     while (pos < candidates.size() && selected.size() < target) {
         if (pos == pool.window_end) {
             pool.window_end = pos + std::min(pool.window_size, candidates.size() - pos);
-            eligible.assign(pool.window_end - pos, 0);
+            const auto span = pool.window_end - pos;
+            eligible.assign(span, 0);
+            window_locations.clear();
+            window_locations.resize(span);
             for (auto i = pos; i < pool.window_end; ++i) {
                 auto &state = states[candidates[i].instance_index];
                 if (state.collected) {
@@ -298,8 +303,9 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
         while (pos < end && selected.size() < target) {
             auto index = candidates[pos].instance_index;
             if (states[index].positions.empty()) {
-                if (eligible[pos - begin]) {
-                    selected.push_back(candidates[pos]);
+                const auto offset = pos - begin;
+                if (eligible[offset]) {
+                    selected.push_back({candidates[pos], std::move(window_locations[offset])});
                 }
                 ++pos;
                 continue;
@@ -331,6 +337,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
             // Account for work attempted even if the read fails or its results are discarded.
             stats.eligibility_read_keys += keys.size();
             ++stats.eligibility_read_batches;
+            CacheLocationMapVector batch_locations;
             const bool ok = FilterLocIDImpl(request_context.get(),
                                             info,
                                             keys,
@@ -341,7 +348,10 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                                             predicted_keys,
                                             ages,
                                             true,
-                                            true);
+                                            true,
+                                            nullptr,
+                                            nullptr,
+                                            &batch_locations);
             if (!IsRunning() || IsPaused()) {
                 state.failed = true;
                 return false;
@@ -370,7 +380,9 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 state.checked += keys.size();
                 for (std::size_t j = 0; j < keys.size(); ++j) {
                     if (!location_ids[j].empty()) {
-                        eligible[state.positions[j] - begin] = true;
+                        const auto offset = state.positions[j] - begin;
+                        eligible[offset] = 1;
+                        window_locations[offset] = std::move(batch_locations[j]);
                         ++state.eligible;
                     }
                 }
@@ -381,8 +393,9 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
             // Deadline: consume any prefetched results without more I/O, then
             // retain only Instances whose entire sample was checked in time.
             for (; pos < end; ++pos) {
-                if (eligible[pos - begin]) {
-                    selected.push_back(candidates[pos]);
+                const auto offset = pos - begin;
+                if (eligible[offset]) {
+                    selected.push_back({candidates[pos], std::move(window_locations[offset])});
                 }
             }
             for (auto &state : states) {
@@ -712,7 +725,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     METRICS_(cache_reclaimer, group_lru_plan_count) += 1;
     METRICS_(cache_reclaimer, group_lru_eligible_instance_count) += plan.eligible_instance_count;
     GroupLruCandidatePool pool(reclaim_strategy->group_lru_location_read_batch_size());
-    const auto &candidates = pool.selected;
+    auto &candidates = pool.selected;
     const auto &stats = pool.stats;
     const bool collected = CollectGroupLruCandidates(request_context, *initial, plan, pool);
     const auto record_read_metrics = [&]() {
@@ -771,15 +784,19 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
             refill = 0;
             continue;
         }
-        const auto index = candidates[position].instance_index;
+        const auto index = candidates[position].candidate.instance_index;
         const auto &info = plan.items[index].instance_info;
         CacheLocationDelRequest request;
         request.instance_id = info->instance_id();
         request.delay = std::chrono::milliseconds(delay);
         const auto request_begin = position;
-        while (position < candidates.size() && candidates[position].instance_index == index &&
+        CacheLocationMapVector prefetched_locations;
+        prefetched_locations.reserve(std::min(request_limit, candidates.size() - position));
+        while (position < candidates.size() && candidates[position].candidate.instance_index == index &&
                request.block_keys.size() < request_limit) {
-            request.block_keys.push_back(candidates[position++].block_key);
+            auto &entry = candidates[position++];
+            request.block_keys.push_back(entry.candidate.block_key);
+            prefetched_locations.push_back(std::move(entry.locations));
         }
         BytesByStorageType bytes{};
         CountsByStorageType counts{};
@@ -798,7 +815,9 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                              false,
                              true,
                              &request,
-                             &quota_deferred_keys)) {
+                             &quota_deferred_keys,
+                             nullptr,
+                             &prefetched_locations)) {
             continue;
         }
         refill += quota_deferred_keys;
@@ -822,7 +841,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
             __int128 age_sum = 0;
             std::size_t age_count = 0;
             for (std::size_t i = 0; i < request.block_keys.size(); ++i) {
-                const auto time_us = candidates[request_begin + i].lru_time_us;
+                const auto time_us = candidates[request_begin + i].candidate.lru_time_us;
                 if (request.location_ids[i].empty() || time_us <= 0) {
                     continue;
                 }
