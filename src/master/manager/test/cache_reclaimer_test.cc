@@ -9540,6 +9540,15 @@ TEST_F(CacheReclaimerTest, TestGroupLruRecoveryCapsSamplingRatioAndSplitsTasks) 
     EXPECT_EQ(1250u, pool.stats.unique_sampled_keys);
     EXPECT_EQ(1000u, pool.selected.size());
 
+    // per_task == 0 continues to disable task splitting even while recovering.
+    cache_reclaimer_->sampling_size_per_task_.store(0);
+    big_backend.cursor = 0;
+    big_backend.sampling_calls = 0;
+    CacheReclaimer::GroupLruCandidatePool single_task_pool(256);
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, single_task_pool));
+    EXPECT_EQ(1u, big_backend.sampling_calls);
+    EXPECT_EQ(1250u, single_task_pool.stats.unique_sampled_keys);
+
     // Disabling recovery caps with 0 restores full 4x sampling budget.
     cache_reclaimer_->group_lru_config_.recover_sampling_ratio_pct = 0;
     ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(

@@ -488,10 +488,9 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                 continue;
             }
             const auto recover_per_task = group_lru_config_.recover_sampling_size_per_task;
-            const auto effective_per_task =
-                indexer->IsRecovering() && recover_per_task > 0
-                    ? (per_task == 0 ? recover_per_task : std::min(per_task, recover_per_task))
-                    : per_task;
+            const auto effective_per_task = (indexer->IsRecovering() && per_task > 0 && recover_per_task > 0)
+                                                ? std::min(per_task, recover_per_task)
+                                                : per_task;
             const auto count = indexer->PreferSingleTaskReclaimSampling() || effective_per_task == 0
                                    ? state.remaining
                                    : std::min(effective_per_task, state.remaining);

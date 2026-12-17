@@ -1225,12 +1225,15 @@ RedisClient::Rand(const std::string &matching_prefix, const int64_t count, std::
     const size_t target_count = static_cast<size_t>(count);
     const size_t early_return_threshold =
         (randomkey_early_return_pct_ > 0 && randomkey_early_return_pct_ < 100)
-            ? (target_count * static_cast<size_t>(randomkey_early_return_pct_) + 99) / 100
+            ? static_cast<size_t>((static_cast<unsigned __int128>(target_count) *
+                                       static_cast<unsigned __int128>(randomkey_early_return_pct_) +
+                                   99) /
+                                  100)
             : target_count;
 
     std::vector<CmdArgs> randomkey_cmds(randomkey_batch_num_, CmdArgs{"RANDOMKEY"});
     std::unordered_set<std::string> seen;
-    seen.reserve(target_count);
+    seen.reserve(std::min<size_t>(target_count, static_cast<size_t>(randomkey_batch_num_)));
     size_t consecutive_misses = 0;
     while (out_keys.size() < target_count && consecutive_misses < 3) {
         std::vector<ReplyUPtr> randomkey_replies = CommandPipeline(randomkey_cmds);

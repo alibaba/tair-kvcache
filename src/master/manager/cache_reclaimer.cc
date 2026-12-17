@@ -1238,9 +1238,8 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
         return false;
     }
     const std::size_t recover_per_task = group_lru_config_.recover_sampling_size_per_task;
-    if (meta_indexer->IsRecovering() && recover_per_task > 0) {
-        sampling_sz_per_task =
-            sampling_sz_per_task == 0 ? recover_per_task : std::min(sampling_sz_per_task, recover_per_task);
+    if (meta_indexer->IsRecovering() && sampling_sz_per_task > 0 && recover_per_task > 0) {
+        sampling_sz_per_task = std::min(sampling_sz_per_task, recover_per_task);
     }
     if (meta_indexer->PreferSingleTaskReclaimSampling() || sampling_sz_per_task == 0 ||
         sampling_sz_per_task > total_sampling_sz) {

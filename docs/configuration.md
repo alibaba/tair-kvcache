@@ -559,14 +559,14 @@ python3 -m kvcm_ops update_instance_group -n test_group --group_lru_location_rea
 
 CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失此字段会恢复默认值。多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
 
-Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式：
+Group LRU 及恢复期采样相关进程级参数（未特别注明时均须为正整数）：
 
 | 参数 | 默认值 | 含义 |
 |---|---|---|
 | `kvcm.cache_reclaimer.group_lru_max_sampling_size` | `65536` | 单个 Group 一轮的总采样名额上限；不足以覆盖全部 Instance 时按队列轮转采样子集 |
 | `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
-| `kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct` | `125` | 组内存在处于持久层异步恢复中（`Recover`）的有效 Instance 时，将单 Instance 采样预算封顶在 `ceil(B_cfg * pct / 100)`（默认 1.25 倍，如 `1000 → 1250`），避免恢复期高 RTT 过度抽样；`0` 表示关闭封顶，非零须 `>= 100` |
-| `kvcm.cache_reclaimer.recover_key_sampling_size_per_task` | `250` | 处于异步恢复中（`Recover`）的 Instance 单采样任务 key 数上限，便于与 Redis `randomkey_batch_num`（默认 `250`，`randomkey_early_return_pct` 默认 `90`）对齐并提高采样并行度；`0` 表示关闭限制 |
+| `kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct` | `125` | 仅 Group LRU 生效：组内存在处于持久层异步恢复中（`Recover`）的有效 Instance 时，将单 Instance 采样预算封顶在 `ceil(B_cfg * pct / 100)`（默认 1.25 倍，如 `1000 → 1250`），避免恢复期高 RTT 过度抽样；`0` 表示关闭封顶，非零须 `>= 100` |
+| `kvcm.cache_reclaimer.recover_key_sampling_size_per_task` | `250` | 对 Group LRU 与旧/Fair 模式均生效：当 `key_sampling_size_per_task > 0` 时，将处于异步恢复中（`Recover`）的 Instance 单采样任务 key 数封顶为 `min(per_task, 250)`，便于与 Redis `randomkey_batch_num`（默认 `250`，`randomkey_early_return_pct` 默认 `90`）对齐并提高采样并行度；`0` 表示关闭限制 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
 Group LRU 按实际采到并去重的 key 数计算本轮删除目标。采样裁剪、采样不足、重复和 Instance 收集失败会缩小目标，非空样本至少有一个名额。先按全局 LRU 排序，再从最冷端分批检查 Location，选满即停。合格率低时不再按合格数缩批，合格 key 可能全部入选。提交前仍复核副本状态、水位和额度。
