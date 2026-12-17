@@ -1,7 +1,6 @@
 #include "kv_cache_manager/meta/meta_indexer.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -11,10 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <type_traits>
-#include <unordered_map>
 #include <unordered_set>
-#include <variant>
 #include <vector>
 
 #include "kv_cache_manager/common/common.h"
@@ -22,15 +18,12 @@
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/config/instance_info.h"
 #include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
 #include "kv_cache_manager/meta/meta_local_backend.h"
-#include "kv_cache_manager/meta/simple/simple_kv_cache_backend.h"
 #include "kv_cache_manager/meta/utils.h"
 #include "kv_cache_manager/metrics/metrics_collector.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
@@ -145,23 +138,12 @@ MetaIndexer::MetaIndexer(std::shared_ptr<const InstanceInfo> instance_info) : in
     storage_usage_data_.Reset();
 }
 
-bool MetaIndexer::SupportsWriteSession() const noexcept {
-    return !instance_info_ || !instance_info_->disable_write_session();
-}
-
 MetaIndexer::~MetaIndexer() {
-    // try to persist metadata when quit gracefully
+    // Flush changes since the last periodic save unless retired or initialization failed.
     if (backend_manager_) {
-        if (SupportsWriteSession()) {
-            PersistMetaData();
-        } else {
-            const ErrorCode ec = SaveMetaData();
-            if (ec != EC_OK) {
-                KVCM_LOG_WARN("instance[%s] shutdown metadata save failed, ec[%d]", instance_id_.c_str(), ec);
-            }
-            if (!backend_manager_->SyncAll()) {
-                KVCM_LOG_WARN("instance[%s] shutdown sync failed", instance_id_.c_str());
-            }
+        const ErrorCode ec = SaveMetaData();
+        if (ec != EC_OK) {
+            KVCM_LOG_WARN("meta indexer final metadata save failed, ec[%d]", ec);
         }
     }
 }
@@ -193,42 +175,6 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     if (instance_info_ && instance_info_->instance_id() != instance_id) {
         return EC_BADARGS;
     }
-    std::unique_ptr<MetaCacheBaseBackend> local;
-    SharedLocationSpecName simple_spec_name;
-    if (!SupportsWriteSession()) {
-        const std::vector<LocationSpecInfo> &specs = instance_info_->location_spec_infos();
-        if (specs.size() != 1 || specs.front().name().empty()) {
-            KVCM_LOG_ERROR("instance[%s] simple cache requires one named spec", instance_id.c_str());
-            return EC_BADARGS;
-        }
-        const std::shared_ptr<MetaStorageBackendConfig> &backend_config = config->GetMetaStorageBackendConfig();
-        const std::string &storage_type = backend_config->GetStorageType();
-        if ((storage_type != META_LOCAL_BACKEND_TYPE_STR && storage_type != META_CACHED_BACKEND_TYPE_STR) ||
-            backend_config->GetMemoryPrimary() || config->GetBatchKeySize() == 0) {
-            KVCM_LOG_ERROR(
-                "instance[%s] simple metadata requires local/cached, memory_primary=false and nonzero batch size",
-                instance_id.c_str());
-            return EC_CONFIG_ERROR;
-        }
-        const bool cached = storage_type == META_CACHED_BACKEND_TYPE_STR;
-        const std::string &storage_uri = backend_config->GetStorageUri();
-        StandardUri uri;
-        if ((cached || !storage_uri.empty()) && (!uri.Parse(storage_uri) || !uri.Valid())) {
-            return EC_BADARGS;
-        }
-        if (cached) {
-            const std::string persistent_type = uri.GetParam("persistent_type");
-            const std::string cache_type = uri.GetParam("cache_type");
-            if ((!persistent_type.empty() && persistent_type != META_REDIS_BACKEND_TYPE_STR &&
-                 persistent_type != META_ASYNC_REDIS_BACKEND_TYPE_STR) ||
-                (!cache_type.empty() && cache_type != META_LOCAL_BACKEND_TYPE_STR)) {
-                KVCM_LOG_ERROR("instance[%s] unsupported simple cached backend types", instance_id.c_str());
-                return EC_CONFIG_ERROR;
-            }
-        }
-        simple_spec_name = std::make_shared<const std::string>(specs.front().name());
-        local = std::make_unique<SimpleKVCacheBackend>(simple_spec_name);
-    }
     max_key_count_ = config->GetMaxKeyCount();
     const size_t mutex_shard_num = config->GetMutexShardNum();
     batch_key_size_ = config->GetBatchKeySize();
@@ -254,7 +200,7 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     storage_backend_config_ = {storage_backend_config->GetStorageType(), storage_backend_config->GetStorageUri()};
 
     backend_manager_ = std::make_unique<MetaStorageBackendManager>();
-    ErrorCode ec = backend_manager_->Init(instance_id_, storage_backend_config, std::move(local), simple_spec_name);
+    ErrorCode ec = backend_manager_->Init(instance_id_, storage_backend_config);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("instance[%s] meta storage backend manager init failed, ec[%d]", instance_id_.c_str(), ec);
         backend_manager_.reset();
@@ -301,92 +247,6 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     return EC_OK;
 }
 
-ErrorCode MetaIndexer::ValidateSimpleLocation(const CacheLocationReadView &location, bool validate_uri) const noexcept {
-    if (!location || location.status() != CLS_SERVING || location.SpecSize() != 1 || location.SpecCount() != 1) {
-        return EC_BADARGS;
-    }
-    std::string_view storage_type;
-    std::string_view medium;
-    std::string_view host;
-    if (!SnapshotUriUtils::ParseEventReportLocationIdView(location.id(), storage_type, medium, host)) {
-        return EC_BADARGS;
-    }
-    const DataStorageType expected_type = storage_type == "event_report_l1p5"
-                                              ? DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5
-                                              : DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
-    if (location.type() != expected_type || !location.HasSpecName(0) ||
-        location.SpecName(0) != instance_info_->location_spec_infos().front().name()) {
-        return EC_BADARGS;
-    }
-    if (!location.SpecChecksum(0).empty()) {
-        return EC_UNIMPLEMENTED;
-    }
-    if (location.SpecUri(0).size() > std::numeric_limits<uint32_t>::max()) {
-        return EC_OUT_OF_RANGE;
-    }
-    if (validate_uri && !location.HasValidatedLocationSpecs()) {
-        StandardUri uri;
-        if (!uri.Parse(location.SpecUri(0)) || !uri.Valid()) {
-            return EC_BADARGS;
-        }
-    }
-    return EC_OK;
-}
-
-void MetaIndexer::ValidateSimpleReadResults(size_t key_count,
-                                            CacheLocationMapVector &locations,
-                                            std::vector<ErrorCode> &errors) const noexcept {
-    if (SupportsWriteSession()) {
-        return;
-    }
-    if (errors.size() != key_count || locations.size() != key_count) {
-        errors.assign(key_count, EC_MISMATCH);
-        locations.assign(key_count, CacheLocationMap{});
-        return;
-    }
-    for (size_t i = 0; i < key_count; ++i) {
-        if (errors[i] == EC_OK) {
-            for (const CacheLocationMap::value_type &entry : locations[i]) {
-                errors[i] = entry.second && entry.first == entry.second->id()
-                                ? ValidateSimpleLocation(entry.second, false)
-                                : EC_MISMATCH;
-                if (errors[i] != EC_OK) {
-                    break;
-                }
-            }
-        }
-        if (errors[i] != EC_OK) {
-            locations[i].clear();
-        }
-    }
-}
-
-void MetaIndexer::ValidateSimpleReadResults(size_t key_count,
-                                            LocationsPerKey &locations,
-                                            std::vector<ErrorCode> &errors) const noexcept {
-    if (SupportsWriteSession()) {
-        return;
-    }
-    if (errors.size() != key_count || locations.size() != key_count) {
-        errors.assign(key_count, EC_MISMATCH);
-        locations.assign(key_count, CacheLocationVector{});
-        return;
-    }
-    for (size_t i = 0; i < key_count; ++i) {
-        if (errors[i] == EC_OK) {
-            for (const CacheLocationConstPtr &location : locations[i]) {
-                errors[i] = ValidateSimpleLocation(location, false);
-                if (errors[i] != EC_OK) {
-                    break;
-                }
-            }
-        }
-        if (errors[i] != EC_OK) {
-            locations[i].clear();
-        }
-    }
-}
-
 void MetaIndexer::SetRevisitHistogram(std::shared_ptr<RevisitIntervalHistogram> histogram) {
     if (backend_manager_) {
         backend_manager_->SetRevisitHistogram(histogram);
@@ -401,9 +261,6 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
                                      const KeyVector &keys,
                                      CacheLocationMapVector &location_maps,
                                      PropertyMapVector &properties) noexcept {
-    if (!SupportsWriteSession()) {
-        return Result(EC_UNIMPLEMENTED);
-    }
     if (keys.size() == 0) {
         return Result(EC_OK);
     }
@@ -829,9 +686,6 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
                                                           const KeyVector &keys,
                                                           const BlockIdsOnlyModifierFunc &ids_modifier,
                                                           const AllLocationsModifierFunc &all_modifier) noexcept {
-    if (!SupportsWriteSession()) {
-        return Result(EC_UNIMPLEMENTED);
-    }
     if (keys.empty()) {
         return Result(EC_OK);
     }
@@ -992,38 +846,20 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteTargetLocations(RequestC
     return ReadModifyWriteLocationImpl(request_context, keys, location_ids, modifier, false, true, false, false);
 }
 
-MetaIndexer::LocationResult
-MetaIndexer::ReadModifyWriteTargetLocations(RequestContext *request_context,
-                                            const KeyVector &keys,
-                                            const LocationIdsPerKey &location_ids,
-                                            const LocationViewModifierFunc &modifier) noexcept {
-    if (SupportsWriteSession()) {
-        return LocationResult(EC_UNIMPLEMENTED);
-    }
-    return ReadModifyWriteLocationImpl(request_context, keys, location_ids, modifier, false, true, false, false);
-}
-
-template <typename Modifier>
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestContext *request_context,
                                                                      const KeyVector &keys,
                                                                      const LocationIdsPerKey &location_ids,
-                                                                     const Modifier &modifier,
+                                                                     const LocationModifierFunc &modifier,
                                                                      bool adjust_reclaimed_key_count,
                                                                      bool track_created_key_count,
                                                                      bool fill_missing_cache,
                                                                      bool maintenance_no_touch) noexcept {
+    if (!modifier) {
+        return LocationResult(EC_BADARGS);
+    }
     const std::string &trace_id = request_context->trace_id();
-    const bool simple_mode = !SupportsWriteSession();
-    constexpr bool kViewModifier = std::is_same_v<Modifier, LocationViewModifierFunc>;
-    const bool convert_deleting = simple_mode && !track_created_key_count && !maintenance_no_touch;
-    // Ordinary simple writes fill a missing Recover key before validation.
-    // Maintenance retains its explicit hot-only read policy.
-    const bool fill_cache = fill_missing_cache || convert_deleting;
     if (keys.empty()) {
         return LocationResult(EC_OK);
-    }
-    if (simple_mode && (!modifier || keys.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))) {
-        return LocationResult(!modifier ? EC_BADARGS : EC_OUT_OF_RANGE);
     }
     if (keys.size() != location_ids.size()) {
         PREFIX_INDEXER_LOG(ERROR,
@@ -1048,14 +884,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
 
     LocationResult location_result(location_ids);
     Result rmw_result(keys.size());
-    Result delete_result(convert_deleting ? keys.size() : size_t{0});
-    Result &deletion_results = convert_deleting ? delete_result : rmw_result;
-    struct ConvertedDelete {
-        int32_t key_index;
-        size_t location_index;
-        CacheLocationConstPtr location;
-    };
-    std::vector<ConvertedDelete> converted_deletes;
     // The aggregate result reports whether the RMW machinery completed for
     // each key. Per-location semantic outcomes (for example, a CAS mismatch
     // or a rejected task in an otherwise valid batch) remain in
@@ -1067,7 +895,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
     KeyVector batch_keys;
     LocationIdsPerKey batch_location_ids;
     for (const IndexBatch &batch : batches) {
-        converted_deletes.clear();
         FillBatchKeys(batch.global_indices, keys, batch_keys);
         batch_location_ids.clear();
         batch_location_ids.reserve(batch.global_indices.size());
@@ -1101,45 +928,25 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         std::vector<ErrorCode> batch_key_get_ecs;
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
         std::vector<ErrorCode> fill_results;
-        if (fill_cache) {
+        if (fill_missing_cache) {
             // Ordinary GC may fill a missing Recover key under the same
             // shard lock as its CAS. Existing hot keys are never overwritten;
             // Running and tombstoned keys do not fall back to Redis.
             fill_results = backend_manager_->EnsureCacheForGc(ephemeral_request_context.get(), batch_keys);
         }
         std::vector<std::vector<ErrorCode>> get_ecs_per_key;
-        const bool read_views =
-            kViewModifier && (!backend_manager_->HasCacheBackend() ||
-                              backend_manager_->GetRecoverState() == MetaStorageBackendManager::RecoverState::kRunning);
-        std::conditional_t<kViewModifier, std::optional<CompactLocationsPerKey>, std::monostate> old_views;
-        if constexpr (kViewModifier) {
-            if (read_views) {
-                CompactLocationsPerKey &views = old_views.emplace(true);
-                batch_key_get_ecs = backend_manager_->GetLocationValuesCompact(
-                    ephemeral_request_context.get(), batch_keys.data(), batch_keys.size(), views);
-                get_ecs_per_key.resize(batch_keys.size());
-                batch_locations_per_key.resize(batch_keys.size());
-                for (size_t i = 0; i < batch_keys.size(); ++i) {
-                    get_ecs_per_key[i].assign(batch_location_ids[i].size(), EC_NOENT);
-                    batch_locations_per_key[i].resize(batch_location_ids[i].size());
-                }
-            }
-        }
-        if (!read_views) {
-            if (track_created_key_count) {
-                get_ecs_per_key = backend_manager_->GetLocationsWithKeyStatus(ephemeral_request_context.get(),
-                                                                              batch_keys,
-                                                                              batch_location_ids,
-                                                                              batch_locations_per_key,
-                                                                              batch_key_get_ecs);
-            } else {
-                get_ecs_per_key =
-                    (maintenance_no_touch || (fill_cache && backend_manager_->HasCacheBackend()))
-                        ? backend_manager_->GetLocationsForMaintenance(
-                              ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key)
-                        : backend_manager_->GetLocations(
-                              ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key);
-            }
+        if (track_created_key_count) {
+            get_ecs_per_key = backend_manager_->GetLocationsWithKeyStatus(ephemeral_request_context.get(),
+                                                                          batch_keys,
+                                                                          batch_location_ids,
+                                                                          batch_locations_per_key,
+                                                                          batch_key_get_ecs);
+        } else if (maintenance_no_touch || (fill_missing_cache && backend_manager_->HasCacheBackend())) {
+            get_ecs_per_key = backend_manager_->GetLocationsForMaintenance(
+                ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key);
+        } else {
+            get_ecs_per_key = backend_manager_->GetLocations(
+                ephemeral_request_context.get(), batch_keys, batch_location_ids, batch_locations_per_key);
         }
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
         int64_t v = 0;
@@ -1150,13 +957,9 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         stats.index_deserialize_time_us += v;
         stats.has_index_deserialize = true;
 
-        bool invalid_views = false;
-        if constexpr (kViewModifier) {
-            invalid_views = read_views && !old_views->IsValid(batch_keys.size());
-        }
         if (get_ecs_per_key.size() != batch_keys.size() || batch_locations_per_key.size() != batch_keys.size() ||
             (track_created_key_count && batch_key_get_ecs.size() != batch_keys.size()) ||
-            (fill_cache && fill_results.size() != batch_keys.size()) || invalid_views) {
+            (fill_missing_cache && fill_results.size() != batch_keys.size())) {
             PREFIX_INDEXER_LOG(ERROR,
                                "ReadModifyWriteLocation result size mismatch, keys[%lu], ecs[%lu], locations[%lu], "
                                "key_ecs[%lu]",
@@ -1172,7 +975,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             continue;
         }
 
-        if (fill_cache) {
+        if (fill_missing_cache) {
             for (size_t i = 0; i < batch_keys.size(); ++i) {
                 if (fill_results[i] == EC_OK) {
                     continue;
@@ -1188,56 +991,9 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         BatchMetaData upsert_batch;
         BatchMetaData delete_batch;
         std::vector<int32_t> put_global_indexs;
-        std::unordered_map<KeyType, std::unordered_set<std::string_view>> requested_ids;
-        std::unordered_map<KeyType, bool> invalid_keys;
-        std::unordered_map<KeyType, size_t> upsert_by_key;
-        std::unordered_map<KeyType, size_t> delete_by_key;
-        std::vector<std::vector<int32_t>> upsert_positions;
-        std::vector<std::vector<int32_t>> delete_positions;
-        if (simple_mode) {
-            for (size_t i = 0; i < batch_keys.size(); ++i) {
-                std::unordered_set<std::string_view> &seen = requested_ids[batch_keys[i]];
-                for (const LocationId &id : batch_location_ids[i]) {
-                    if (id.empty() || !seen.insert(id).second) {
-                        invalid_keys[batch_keys[i]] = true;
-                    }
-                }
-            }
-        }
-        auto append_delete = [&delete_batch, &delete_by_key, &delete_positions, &stats, simple_mode](
-                                 KeyType key, int32_t global_index, LocationIdVector ids, int64_t existing_count) {
-            if (ids.empty()) {
-                return;
-            }
-            if (simple_mode) {
-                const std::unordered_map<KeyType, size_t>::const_iterator existing = delete_by_key.find(key);
-                if (existing != delete_by_key.end()) {
-                    LocationIdVector &target = delete_batch.batch_location_ids[existing->second];
-                    target.insert(target.end(), ids.begin(), ids.end());
-                    delete_positions[existing->second].push_back(global_index);
-                    stats.delete_location_counts[existing->second] += existing_count;
-                    return;
-                }
-                [[maybe_unused]] const bool inserted =
-                    delete_by_key.emplace(key, delete_batch.batch_keys.size()).second;
-                assert(inserted);
-                delete_positions.push_back({global_index});
-            }
-            delete_batch.batch_keys.push_back(key);
-            delete_batch.batch_indexs.push_back(global_index);
-            delete_batch.batch_location_ids.push_back(std::move(ids));
-            stats.delete_location_counts.push_back(existing_count);
-        };
         for (size_t i = 0; i < batch_keys.size(); ++i) {
             const int32_t global_idx = batch.global_indices[i];
             const KeyType key = batch_keys[i];
-            if (simple_mode && invalid_keys.count(key) != 0) {
-                location_result.per_location_error_codes[global_idx].assign(location_ids[global_idx].size(),
-                                                                            EC_BADARGS);
-                key_level_failures[global_idx] = true;
-                continue;
-            }
-
             std::vector<ErrorCode> &get_ecs = get_ecs_per_key[i];
             const LocationIdVector &loc_ids = batch_location_ids[i];
             CacheLocationVector &loc_values = batch_locations_per_key[i];
@@ -1259,59 +1015,20 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 key_level_failures[global_idx] = true;
                 continue;
             }
-            std::conditional_t<kViewModifier, std::vector<CacheLocationReadView>, std::monostate> previous_views;
-            if constexpr (kViewModifier) {
-                previous_views.reserve(loc_ids.size());
-            }
-            using PreviousLocation =
-                std::conditional_t<kViewModifier, CacheLocationReadView, const CacheLocationConstPtr &>;
-            // EC_OK promises a usable value for the requested id. Treat a
-            // null or mis-keyed value as corruption and never let a modifier
-            // turn it into a write based on fabricated state.
+            // A successful read must contain the requested location.
+            // Reject null or mis-keyed values before invoking the modifier.
             for (size_t loc_index = 0; loc_index < loc_ids.size(); ++loc_index) {
-                PreviousLocation previous(loc_values[loc_index]);
-                if constexpr (kViewModifier) {
-                    if (read_views) {
-                        for (const CacheLocationReadView candidate : old_views->ReadViews(i)) {
-                            if (!candidate) {
-                                get_ecs[loc_index] = EC_MISMATCH;
-                                break;
-                            }
-                            if (candidate.id() == loc_ids[loc_index]) {
-                                previous = candidate;
-                                get_ecs[loc_index] = EC_OK;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (get_ecs[loc_index] == EC_OK) {
-                    bool id_matches;
-                    if constexpr (kViewModifier) {
-                        id_matches = previous && previous.id() == loc_ids[loc_index];
-                    } else {
-                        id_matches = previous && previous->id() == loc_ids[loc_index];
-                    }
-                    if (!id_matches) {
-                        PREFIX_INDEXER_LOG(ERROR,
-                                           "ReadModifyWriteLocation invalid EC_OK value, key[%ld], requested id[%s]",
-                                           key,
-                                           loc_ids[loc_index].c_str());
-                        get_ecs[loc_index] = EC_MISMATCH;
-                        loc_values[loc_index].reset();
-                    }
-                }
-                if (simple_mode && get_ecs[loc_index] == EC_OK) {
-                    get_ecs[loc_index] = ValidateSimpleLocation(previous, false);
-                    if (get_ecs[loc_index] != EC_OK) {
-                        loc_values[loc_index].reset();
-                    }
+                const CacheLocationConstPtr &previous = loc_values[loc_index];
+                if (get_ecs[loc_index] == EC_OK && (!previous || previous->id() != loc_ids[loc_index])) {
+                    PREFIX_INDEXER_LOG(ERROR,
+                                       "ReadModifyWriteLocation invalid EC_OK value, key[%ld], requested id[%s]",
+                                       key,
+                                       loc_ids[loc_index].c_str());
+                    get_ecs[loc_index] = EC_MISMATCH;
+                    loc_values[loc_index].reset();
                 }
                 if (get_ecs[loc_index] != EC_OK && get_ecs[loc_index] != EC_NOENT) {
                     key_level_failures[global_idx] = true;
-                }
-                if constexpr (kViewModifier) {
-                    previous_views.push_back(get_ecs[loc_index] == EC_OK ? previous : CacheLocationReadView(nullptr));
                 }
             }
             if (track_created_key_count && key_get_ec == EC_NOENT &&
@@ -1324,24 +1041,12 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 key_level_failures[global_idx] = true;
                 continue;
             }
-            const CacheLocationVector previous_locations =
-                convert_deleting || (kViewModifier && !read_views) ? loc_values : CacheLocationVector{};
             PropertyMap upsert_property_map;
-            LocationModifierResult modified = [&]() {
-                if constexpr (kViewModifier) {
-                    return modifier(get_ecs,
-                                    loc_ids,
-                                    static_cast<size_t>(global_idx),
-                                    previous_views,
-                                    loc_values,
-                                    upsert_property_map);
-                } else {
-                    return modifier(get_ecs, loc_ids, static_cast<size_t>(global_idx), loc_values, upsert_property_map);
-                }
-            }();
+            LocationModifierResult modified =
+                modifier(get_ecs, loc_ids, static_cast<size_t>(global_idx), loc_values, upsert_property_map);
             ModifierAction action = modified.first;
             std::vector<ErrorCode> &modifier_ecs = modified.second;
-            if (modifier_ecs.size() != loc_ids.size() || (simple_mode && loc_values.size() != loc_ids.size())) {
+            if (modifier_ecs.size() != loc_ids.size() || loc_values.size() != loc_ids.size()) {
                 modifier_ecs.assign(loc_ids.size(), EC_ERROR);
                 action = MA_FAIL;
                 key_level_failures[global_idx] = true;
@@ -1354,11 +1059,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                     modifier_ecs[loc_index] = get_ecs[loc_index];
                 }
             }
-            if (simple_mode && !upsert_property_map.empty()) {
-                modifier_ecs.assign(loc_ids.size(), EC_UNIMPLEMENTED);
-                action = MA_FAIL;
-                key_level_failures[global_idx] = true;
-            }
             if (action == MA_FAIL &&
                 std::all_of(modifier_ecs.begin(), modifier_ecs.end(), [](ErrorCode ec) { return ec == EC_OK; })) {
                 modifier_ecs.assign(loc_ids.size(), EC_ERROR);
@@ -1367,7 +1067,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             if (action == MA_OK) {
                 CacheLocationMap upsert_loc_map;
                 int64_t added_locations = 0;
-                LocationIdVector deleting_ids;
                 bool requires_secondary_admission = false;
                 for (size_t loc_index = 0; loc_index < loc_ids.size(); ++loc_index) {
                     if (modifier_ecs[loc_index] != EC_OK) {
@@ -1381,23 +1080,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                         key_level_failures[global_idx] = true;
                         continue;
                     }
-                    if (convert_deleting && working_loc->status() == CLS_DELETING) {
-                        if (get_ecs[loc_index] == EC_OK) {
-                            deleting_ids.push_back(loc_id);
-                            converted_deletes.push_back({global_idx, loc_index, previous_locations[loc_index]});
-                        } else {
-                            location_result.per_location_error_codes[global_idx][loc_index] = EC_NOENT;
-                        }
-                        continue;
-                    }
-                    if (simple_mode) {
-                        const ErrorCode ec = ValidateSimpleLocation(working_loc, true);
-                        if (ec != EC_OK) {
-                            location_result.per_location_error_codes[global_idx][loc_index] = ec;
-                            key_level_failures[global_idx] = true;
-                            continue;
-                        }
-                    }
                     requires_secondary_admission =
                         requires_secondary_admission || working_loc->status() == CacheLocationStatus::CLS_DELETING;
                     const bool inserted = upsert_loc_map.emplace(loc_id, working_loc).second;
@@ -1405,23 +1087,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                         ++added_locations;
                     }
                 }
-                const int64_t deleting_count = static_cast<int64_t>(deleting_ids.size());
-                append_delete(key, global_idx, std::move(deleting_ids), deleting_count);
                 if (!upsert_loc_map.empty() || !upsert_property_map.empty()) {
-                    if (simple_mode) {
-                        const std::unordered_map<KeyType, size_t>::const_iterator existing = upsert_by_key.find(key);
-                        if (existing != upsert_by_key.end()) {
-                            upsert_batch.batch_locations[existing->second].merge(upsert_loc_map);
-                            assert(upsert_loc_map.empty());
-                            upsert_positions[existing->second].push_back(global_idx);
-                            stats.upsert_location_deltas[existing->second] += added_locations;
-                            continue;
-                        }
-                        [[maybe_unused]] const bool inserted =
-                            upsert_by_key.emplace(key, upsert_batch.batch_keys.size()).second;
-                        assert(inserted);
-                        upsert_positions.push_back({global_idx});
-                    }
                     const size_t upsert_index = upsert_batch.batch_keys.size();
                     upsert_batch.batch_keys.emplace_back(key);
                     upsert_batch.batch_indexs.emplace_back(global_idx);
@@ -1446,7 +1112,12 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                     alive_ids.emplace_back(loc_ids[loc_index]);
                     existing_count += get_ecs[loc_index] == EC_OK ? 1 : 0;
                 }
-                append_delete(key, global_idx, std::move(alive_ids), existing_count);
+                if (!alive_ids.empty()) {
+                    delete_batch.batch_keys.push_back(key);
+                    delete_batch.batch_indexs.push_back(global_idx);
+                    delete_batch.batch_location_ids.push_back(std::move(alive_ids));
+                    stats.delete_location_counts.push_back(existing_count);
+                }
             } else {
                 // MA_FAIL / MA_SKIP / unknown: surface modifier_ec if any.
                 if (action == MA_FAIL) {
@@ -1459,49 +1130,6 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             }
         }
 
-        const bool mixed_writes = !converted_deletes.empty() && !upsert_batch.batch_keys.empty();
-        auto propagate_errors = [&location_result, &location_ids, &key_level_failures, simple_mode, mixed_writes](
-                                    const BatchMetaData &writes,
-                                    const std::vector<std::vector<int32_t>> &positions,
-                                    const Result &write_result) {
-            for (size_t i = 0; i < writes.batch_indexs.size(); ++i) {
-                const int32_t source = writes.batch_indexs[i];
-                auto apply = [&location_result,
-                              &location_ids,
-                              &key_level_failures,
-                              &writes,
-                              &write_result,
-                              mixed_writes,
-                              i,
-                              source](int32_t global) {
-                    if (write_result.error_codes[source] != EC_OK) {
-                        key_level_failures[global] = true;
-                    }
-                    for (size_t j = 0; j < location_ids[global].size(); ++j) {
-                        const LocationId &id = location_ids[global][j];
-                        if (mixed_writes &&
-                            (writes.batch_location_ids.empty() ? writes.batch_locations[i].count(id) == 0
-                                                               : std::find(writes.batch_location_ids[i].begin(),
-                                                                           writes.batch_location_ids[i].end(),
-                                                                           id) == writes.batch_location_ids[i].end())) {
-                            continue;
-                        }
-                        ErrorCode &ec = location_result.per_location_error_codes[global][j];
-                        if (ec == EC_OK) {
-                            ec = write_result.error_codes[source];
-                        }
-                    }
-                };
-                if (simple_mode) {
-                    for (const int32_t global : positions[i]) {
-                        apply(global);
-                    }
-                } else {
-                    apply(source);
-                }
-            }
-        };
-
         // 3. Dispatch upsert and delete sub-batches.
         const auto [upsert_errs, put_success_count] = ExecuteRmwUpsert(trace_id,
                                                                        ephemeral_request_context.get(),
@@ -1512,18 +1140,16 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                        rmw_result,
                                                                        track_created_key_count);
         (void)upsert_errs;
-        propagate_errors(upsert_batch, upsert_positions, rmw_result);
-        const bool maintenance_delete = maintenance_no_touch || !converted_deletes.empty();
         const std::pair<int32_t, int32_t> deleted = ExecuteRmwDelete(trace_id,
                                                                      ephemeral_request_context.get(),
                                                                      delete_batch,
                                                                      keys,
                                                                      stats,
-                                                                     deletion_results,
-                                                                     maintenance_delete,
+                                                                     rmw_result,
+                                                                     maintenance_no_touch,
                                                                      maintenance_write_local_primary);
         const int32_t delete_success_count = deleted.second;
-        const bool maintenance_delete_synced = !maintenance_delete || delete_batch.batch_keys.empty() ||
+        const bool maintenance_delete_synced = !maintenance_no_touch || delete_batch.batch_keys.empty() ||
                                                !backend_manager_->RequiresMaintenancePostDeleteSync() ||
                                                backend_manager_->Sync(delete_batch.batch_keys);
         if (!maintenance_delete_synced) {
@@ -1541,27 +1167,14 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             for (const int32_t global_idx : delete_batch.batch_indexs) {
                 key_level_failures[global_idx] = true;
             }
-            for (const std::vector<int32_t> &positions : delete_positions) {
-                for (const int32_t global : positions) {
-                    key_level_failures[global] = true;
-                }
-            }
         }
-        propagate_errors(delete_batch, delete_positions, deletion_results);
-        // Explicit deletes keep their caller's accounting contract.
-        for (const ConvertedDelete &entry : converted_deletes) {
-            if (location_result.per_location_error_codes[entry.key_index][entry.location_index] != EC_OK) {
-                continue;
+        for (const int32_t global_idx : batch.global_indices) {
+            const ErrorCode write_ec = rmw_result.error_codes[global_idx];
+            if (write_ec != EC_OK) {
+                key_level_failures[global_idx] = true;
+                std::vector<ErrorCode> &location_ecs = location_result.per_location_error_codes[global_idx];
+                std::replace(location_ecs.begin(), location_ecs.end(), EC_OK, write_ec);
             }
-            uint64_t bytes = 0;
-            if (!entry.location->GetValidatedTotalSize(bytes)) {
-                StandardUri uri;
-                if (uri.Parse(entry.location->location_specs().front().uri()) && uri.Valid()) {
-                    uri.GetParamAs("size", bytes);
-                }
-            }
-            const uint64_t remaining = SubStorageUsageByType(entry.location->type(), bytes);
-            PREFIX_INDEXER_LOG(DEBUG, "Delete storage usage remaining[%" PRIu64 "]", remaining);
         }
         AdjustKeyCountMeta(put_success_count - (adjust_reclaimed_key_count ? delete_success_count : 0));
     }
@@ -1589,9 +1202,6 @@ MetaIndexer::ReadModifyWriteSingleTargetLocations(RequestContext *request_contex
                                                   const KeyVector &keys,
                                                   const LocationIdRefVector &location_ids,
                                                   const SingleLocationModifierFunc &modifier) noexcept {
-    if (!SupportsWriteSession()) {
-        return SingleLocationResult(EC_UNIMPLEMENTED);
-    }
     const auto &trace_id = request_context->trace_id();
     if (keys.empty()) {
         return SingleLocationResult(EC_OK);
@@ -1936,10 +1546,6 @@ MetaIndexer::ReadModifyWriteSingleTargetLocations(RequestContext *request_contex
 
 MetaIndexer::Result
 MetaIndexer::Exist(RequestContext *request_context, const KeyVector &keys, std::vector<bool> &out_exists) noexcept {
-    if (!SupportsWriteSession()) {
-        out_exists.clear();
-        return Result(EC_UNIMPLEMENTED);
-    }
     const auto &trace_id = request_context->trace_id();
     out_exists.reserve(keys.size());
     std::vector<ErrorCode> error_codes = backend_manager_->Exists(request_context, keys, out_exists);
@@ -1954,11 +1560,6 @@ MetaIndexer::Result MetaIndexer::Get(RequestContext *request_context,
                                      const KeyVector &keys,
                                      CacheLocationMapVector &out_location_maps,
                                      PropertyMapVector &out_properties) noexcept {
-    if (!SupportsWriteSession()) {
-        out_location_maps.clear();
-        out_properties.clear();
-        return Result(EC_UNIMPLEMENTED);
-    }
     if (keys.empty()) {
         out_location_maps.clear();
         out_properties.clear();
@@ -1992,7 +1593,6 @@ MetaIndexer::Result MetaIndexer::GetLocations(RequestContext *request_context,
 
     int64_t begin_get_io_time = TimestampUtil::GetCurrentTimeUs();
     auto error_codes = backend_manager_->GetLocations(request_context, keys, out_location_maps);
-    ValidateSimpleReadResults(keys.size(), out_location_maps, error_codes);
     if (error_codes.size() != keys.size() || out_location_maps.size() != keys.size()) {
         PREFIX_INDEXER_LOG(ERROR,
                            "GetLocations result size mismatch, keys[%lu], ecs[%lu], locations[%lu]",
@@ -2024,7 +1624,6 @@ MetaIndexer::Result MetaIndexer::GetLocationsFromPrimary(RequestContext *request
 
     const int64_t begin_get_io_time = TimestampUtil::GetCurrentTimeUs();
     auto error_codes = backend_manager_->GetLocationsFromPrimary(request_context, keys, out_location_maps);
-    ValidateSimpleReadResults(keys.size(), out_location_maps, error_codes);
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, meta_indexer, get_io_time_us, TimestampUtil::GetCurrentTimeUs() - begin_get_io_time);
 
@@ -2095,7 +1694,6 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
         error_codes.assign(keys.size(), EC_MISMATCH);
         out_locations.assign(keys.size(), CacheLocationVector{});
     }
-    ValidateSimpleReadResults(keys.size(), out_locations, error_codes);
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, meta_indexer, get_io_time_us, TimestampUtil::GetCurrentTimeUs() - begin_get_io_time);
 
@@ -2122,8 +1720,7 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
                           backend_manager_->SupportsConcurrentLocationValueReads();
     if (parallel) {
         const size_t chunk_size = query_executor_->chunk_size();
-        std::vector<CompactLocationsPerKey> chunks(1 + (keys.size() - 1) / chunk_size,
-                                                   CompactLocationsPerKey(out_locations.ReadViewsRequested()));
+        std::vector<CompactLocationsPerKey> chunks(1 + (keys.size() - 1) / chunk_size);
         errors.assign(keys.size(), EC_ERROR);
         const bool completed =
             query_executor_->ParallelForWithChunkSize(keys.size(), chunk_size, [&](size_t begin, size_t end) {
@@ -2166,19 +1763,6 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
             out_locations.FinishKey();
         }
     }
-    if (!SupportsWriteSession()) {
-        for (size_t i = 0; i < keys.size(); ++i) {
-            if (errors[i] != EC_OK) {
-                continue;
-            }
-            for (const CacheLocationReadView location : out_locations.ReadViews(i)) {
-                errors[i] = ValidateSimpleLocation(location, false);
-                if (errors[i] != EC_OK) {
-                    break;
-                }
-            }
-        }
-    }
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         collector, meta_indexer, get_io_time_us, TimestampUtil::GetCurrentTimeUs() - started);
     Result result(keys.size());
@@ -2187,94 +1771,10 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
     return result;
 }
 
-MetaIndexer::PrefixLocationResult MetaIndexer::VisitLocationValuesForPrefix(RequestContext *request_context,
-                                                                            const KeyVector &keys,
-                                                                            const PrefixLocationVisitor &visitor,
-                                                                            bool allow_read_views) noexcept {
+MetaIndexer::PrefixLocationResult MetaIndexer::VisitLocationValuesForPrefix(
+    RequestContext *request_context, const KeyVector &keys, const PrefixLocationVisitor &visitor) noexcept {
     PrefixLocationResult prefix_result;
     if (keys.empty()) {
-        return prefix_result;
-    }
-
-    if (!SupportsWriteSession()) {
-        const std::string &trace_id = request_context->trace_id();
-        CompactLocationsPerKey locations(allow_read_views);
-        size_t batch_count = 0;
-        int64_t io_time_us = 0;
-        int64_t deserialize_time_us = 0;
-        ServiceMetricsCollector *query_metrics =
-            dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-        const size_t effective_batch_key_size = GetEffectiveBatchKeySize(/*is_write=*/false);
-        for (size_t begin = 0; begin < keys.size();) {
-            const size_t count = std::min(effective_batch_key_size, keys.size() - begin);
-            KVCM_METRICS_COLLECTOR_SET_METRICS(query_metrics, meta_searcher, index_deserialize_time_us, 0);
-            const int64_t start = TimestampUtil::GetCurrentTimeUs();
-            std::vector<ErrorCode> errors =
-                backend_manager_->GetLocationValuesCompact(request_context, keys.data() + begin, count, locations);
-            io_time_us += TimestampUtil::GetCurrentTimeUs() - start;
-            int64_t chunk_deserialize_us = 0;
-            KVCM_METRICS_COLLECTOR_GET_METRICS(
-                query_metrics, meta_searcher, index_deserialize_time_us, chunk_deserialize_us);
-            deserialize_time_us += chunk_deserialize_us;
-            ++batch_count;
-            prefix_result.read_key_count += count;
-            if (errors.size() != count || !locations.IsValid(count)) {
-                PREFIX_INDEXER_LOG(ERROR,
-                                   "simple prefix invalid result, begin[%zu] expected[%zu] errors[%zu]",
-                                   begin,
-                                   count,
-                                   errors.size());
-                prefix_result.terminal_ec = EC_MISMATCH;
-                break;
-            }
-            size_t valid = 0;
-            for (; valid < count && errors[valid] == EC_OK; ++valid) {
-                for (const CacheLocationReadView location : locations.ReadViews(valid)) {
-                    errors[valid] = ValidateSimpleLocation(location, false);
-                    if (errors[valid] != EC_OK) {
-                        break;
-                    }
-                }
-                if (errors[valid] != EC_OK) {
-                    break;
-                }
-            }
-            size_t requested_stop = keys.size();
-            if (valid != 0 && visitor) {
-                try {
-                    requested_stop = std::min(keys.size(), visitor(begin, locations, valid));
-                } catch (const std::exception &e) {
-                    PREFIX_INDEXER_LOG(ERROR, "location prefix visitor failed: %s", e.what());
-                    prefix_result.terminal_ec = EC_ERROR;
-                    break;
-                } catch (...) {
-                    PREFIX_INDEXER_LOG(ERROR, "location prefix visitor failed with unknown exception");
-                    prefix_result.terminal_ec = EC_ERROR;
-                    break;
-                }
-            }
-            prefix_result.valid_key_count = std::min(begin + valid, requested_stop);
-            if (requested_stop <= begin + valid && requested_stop < keys.size()) {
-                prefix_result.stopped_by_visitor = true;
-                break;
-            }
-            if (valid != count) {
-                prefix_result.terminal_ec = errors[valid];
-                if (prefix_result.terminal_ec != EC_NOENT) {
-                    PREFIX_INDEXER_LOG(ERROR,
-                                       "simple prefix read failed, index[%zu] ec[%d]",
-                                       begin + valid,
-                                       prefix_result.terminal_ec);
-                }
-                break;
-            }
-            begin += count;
-        }
-        KVCM_METRICS_COLLECTOR_SET_METRICS(query_metrics, meta_indexer, query_key_count, keys.size());
-        KVCM_METRICS_COLLECTOR_SET_METRICS(query_metrics, meta_indexer, query_batch_num, batch_count);
-        KVCM_METRICS_COLLECTOR_SET_METRICS(query_metrics, meta_indexer, get_io_time_us, io_time_us);
-        KVCM_METRICS_COLLECTOR_SET_METRICS(
-            query_metrics, meta_searcher, index_deserialize_time_us, deserialize_time_us);
         return prefix_result;
     }
 
@@ -2517,10 +2017,6 @@ MetaIndexer::LocationResult MetaIndexer::GetLocations(RequestContext *request_co
                                                       const KeyVector &keys,
                                                       const LocationIdsPerKey &location_ids,
                                                       LocationsPerKey &out_locations) noexcept {
-    if (!SupportsWriteSession()) {
-        out_locations.clear();
-        return LocationResult(EC_UNIMPLEMENTED);
-    }
     if (keys.size() != location_ids.size()) {
         out_locations.clear();
         KVCM_LOG_ERROR("instance[%s] | GetLocations keys size[%lu] != location_ids size[%lu]",
@@ -2632,7 +2128,6 @@ MetaIndexer::Result MetaIndexer::GetLocationMapsForMaintenance(RequestContext *r
                                                                const KeyVector &keys,
                                                                CacheLocationMapVector &out_locations) noexcept {
     auto codes = backend_manager_->GetLocationMapsForMaintenance(request_context, keys, out_locations);
-    ValidateSimpleReadResults(keys.size(), out_locations, codes);
     Result result(keys.size());
     if (keys.empty()) {
         result.ec = EC_OK;
@@ -2648,13 +2143,6 @@ MetaIndexer::Result MetaIndexer::GetProperties(RequestContext *request_context,
                                                const KeyVector &keys,
                                                const std::vector<std::string> &property_names,
                                                PropertyMapVector &out_properties) noexcept {
-    if (!SupportsWriteSession()) {
-        out_properties.assign(keys.size(), PropertyMap{});
-        Result result(keys.size());
-        result.ec = EC_UNIMPLEMENTED;
-        result.error_codes.assign(keys.size(), EC_UNIMPLEMENTED);
-        return result;
-    }
     if (keys.size() == 0) {
         return Result(EC_OK);
     }
@@ -2677,13 +2165,6 @@ ErrorCode MetaIndexer::Scan(RequestContext *request_context,
                             const size_t limit,
                             std::string &out_next_cursor,
                             KeyVector &out_keys) noexcept {
-    if (!SupportsWriteSession()) {
-        out_keys.clear();
-        out_next_cursor = SCAN_BASE_CURSOR;
-        if (limit == 0 || limit > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-            return EC_BADARGS;
-        }
-    }
     out_keys.reserve(limit);
     ErrorCode ec = backend_manager_->ListKeys(request_context, cursor, limit, out_next_cursor, out_keys);
     if (ec != EC_OK) {
@@ -2699,9 +2180,6 @@ ErrorCode MetaIndexer::Scan(RequestContext *request_context,
 }
 
 ErrorCode MetaIndexer::TrimResidues(RequestContext *request_context, const size_t scan_batch_size) noexcept {
-    if (!SupportsWriteSession() && scan_batch_size == 0) {
-        return EC_BADARGS;
-    }
     if (!backend_manager_->IsMemoryPrimary() ||
         backend_manager_->GetRecoverState() != MetaStorageBackendManager::RecoverState::kRunning) {
         return EC_OK;
@@ -2769,9 +2247,6 @@ ErrorCode MetaIndexer::ScanLocationsForMaintenance(RequestContext *request_conte
                        cursor.c_str(),
                        limit,
                        ec);
-    }
-    if (ec == EC_OK) {
-        ValidateSimpleReadResults(out.keys.size(), out.locations, out.location_results);
     }
     return ec;
 }
@@ -2948,18 +2423,8 @@ ErrorCode MetaIndexer::RecoverMetaData() noexcept {
     // METADATA_PROPERTY_KEY_COUNT *must* always be presented
     std::string key_count_str = metadata_map[METADATA_PROPERTY_KEY_COUNT];
     int64_t key_count = 0;
-    bool is_valid = false;
-    if (SupportsWriteSession()) {
-        is_valid = StringUtil::StrToInt64(key_count_str.c_str(), key_count);
-    } else {
-        const char *begin = key_count_str.data();
-        const char *end = begin + key_count_str.size();
-        const std::from_chars_result parsed = std::from_chars(begin, end, key_count);
-        is_valid = parsed.ec == std::errc{} && parsed.ptr == end && key_count >= 0;
-    }
-    if (!is_valid) {
-        KVCM_LOG_ERROR("meta indexer convert metadata from string to int64 failed, key_count[%s]",
-                       key_count_str.c_str());
+    if (!StringUtil::StrToInt64(key_count_str.c_str(), key_count) || key_count < 0) {
+        KVCM_LOG_ERROR("meta indexer invalid metadata key_count[%s]", key_count_str.c_str());
         return EC_ERROR;
     }
     key_count_ = key_count;

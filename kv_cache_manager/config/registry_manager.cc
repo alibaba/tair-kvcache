@@ -3,17 +3,13 @@
 #include <memory>
 #include <utility>
 
-#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
-#include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/config/account.h"
 #include "kv_cache_manager/config/effective_quota.h"
 #include "kv_cache_manager/config/instance_group.h"
 #include "kv_cache_manager/config/instance_info.h"
-#include "kv_cache_manager/config/meta_indexer_config.h"
-#include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/config/registry_storage_backend_factory.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
@@ -147,7 +143,8 @@ bool RegistryManager::ValidateAutomaticQuota(const InstanceGroup &group, std::st
         for (const auto &name : associated) {
             const auto backend = manager->GetDataStorageBackend(name);
             if (backend && ToBaseType(backend->GetType()) == type && !backend->SupportsStorageCapacity()) {
-                invalid_fields += "{quota: storage '" + name + "' does not support automatic capacity; use fixed quota}";
+                invalid_fields +=
+                    "{quota: storage '" + name + "' does not support automatic capacity; use fixed quota}";
                 return false;
             }
         }
@@ -312,22 +309,6 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
                                        instance_group.version(),
                                        iter->second->version());
     }
-    for (const std::pair<const std::string, std::shared_ptr<InstanceInfo>> &entry : instance_infos_) {
-        const std::shared_ptr<InstanceInfo> &info = entry.second;
-        if (info->instance_group_name() != instance_group_name || !info->disable_write_session()) {
-            continue;
-        }
-        std::string error_message;
-        if (!ValidateSimpleInstanceConfig(instance_group, info->location_spec_infos(), error_message)) {
-            request_context->error_tracer()->AddErrorMsg("update instance group failed: instance '" + entry.first +
-                                                         "': " + error_message);
-            PREFIX_LOG_G(WARN,
-                         "update instance group failed: simple instance [%s]: %s",
-                         entry.first.c_str(),
-                         error_message.c_str());
-            return EC_BADARGS;
-        }
-    }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
@@ -365,46 +346,6 @@ RegistryManager::ListInstanceGroup(RequestContext *request_context) const {
     return std::make_pair(ErrorCode::EC_OK, instance_groups);
 }
 
-bool RegistryManager::ValidateSimpleInstanceConfig(const InstanceGroup &instance_group,
-                                                   const std::vector<LocationSpecInfo> &location_spec_infos,
-                                                   std::string &error_message) {
-    const std::shared_ptr<const CacheConfig> cache_config = instance_group.cache_config();
-    const std::shared_ptr<MetaIndexerConfig> meta_config = cache_config ? cache_config->meta_indexer_config() : nullptr;
-    const std::shared_ptr<MetaStorageBackendConfig> backend_config =
-        meta_config ? meta_config->GetMetaStorageBackendConfig() : nullptr;
-    if (location_spec_infos.size() != 1 || location_spec_infos.front().name().empty() || !backend_config ||
-        backend_config->GetMemoryPrimary()) {
-        error_message = "simple metadata requires one named spec and memory_primary=false";
-        return false;
-    }
-    if (meta_config->GetBatchKeySize() == 0) {
-        error_message = "simple metadata requires nonzero batch_key_size";
-        return false;
-    }
-    const std::string &storage_type = backend_config->GetStorageType();
-    if (storage_type != "local" && storage_type != "cached") {
-        error_message = "simple metadata requires local or cached storage";
-        return false;
-    }
-    const bool cached = storage_type == "cached";
-    const std::string &storage_uri = backend_config->GetStorageUri();
-    StandardUri uri;
-    if ((cached || !storage_uri.empty()) && (!uri.Parse(storage_uri) || !uri.Valid())) {
-        error_message = "simple metadata has an invalid storage URI";
-        return false;
-    }
-    if (cached) {
-        const std::string persistent_type = uri.GetParam("persistent_type");
-        const std::string cache_type = uri.GetParam("cache_type");
-        if ((!persistent_type.empty() && persistent_type != "redis" && persistent_type != "async_redis") ||
-            (!cache_type.empty() && cache_type != "local")) {
-            error_message = "simple cached metadata requires Redis/async Redis and local cache";
-            return false;
-        }
-    }
-    return true;
-}
-
 ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                             const std::string &instance_group,
                                             const std::string &instance_id,
@@ -412,8 +353,7 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                             const std::vector<LocationSpecInfo> &location_spec_infos,
                                             const ModelDeployment &model_deployment,
                                             const std::vector<LocationSpecGroup> &location_spec_groups,
-                                            int32_t default_query_type,
-                                            std::optional<bool> disable_write_session) {
+                                            int32_t default_query_type) {
     const auto &trace_id = request_context->trace_id();
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (removing_instance_infos_.count(instance_id) != 0) {
@@ -432,9 +372,6 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         const auto &existing = it->second;
         auto mismatched = existing->MismatchFields(
             block_size, location_spec_infos, model_deployment, location_spec_groups, default_query_type);
-        if (disable_write_session.has_value() && existing->disable_write_session() != *disable_write_session) {
-            mismatched.emplace_back("disable_write_session");
-        }
         if (existing->instance_group_name() != instance_group) {
             mismatched.insert(mismatched.begin(), "instance_group_name");
         }
@@ -458,16 +395,6 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                                         model_deployment,
                                                         location_spec_groups,
                                                         default_query_type);
-    const bool simple = disable_write_session.value_or(
-        location_spec_infos.size() == 1 && EnvUtil::GetEnv<bool>("kvcm.disable_write_session_for_one_spec", false));
-    if (simple) {
-        std::string error_message;
-        if (!ValidateSimpleInstanceConfig(*instance_group_iter->second, location_spec_infos, error_message)) {
-            request_context->error_tracer()->AddErrorMsg(error_message);
-            return EC_BADARGS;
-        }
-    }
-    instance_info->set_disable_write_session(simple);
     // Keep the full info out of the shared instance index.
     auto ec = UpsertRegistryField(instance_id, instance_id, instance_info.get());
     if (ec != EC_OK) {

@@ -858,14 +858,28 @@ public:
         iter->second->cache_config_->set_migration_strategies({strategy});
     }
 
-    void expectEmptySpec(const CacheLocationView::LocationSpecViewVec &specs) {
-        for (auto &spec : specs) {
-            EXPECT_EQ("", spec.uri());
+    static void expectEmptySpec(const CacheLocationView &location) {
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            EXPECT_EQ("", location.SpecUriString(i));
         }
     }
-    void expectNonEmptySpec(const CacheLocationView::LocationSpecViewVec &specs) {
-        for (auto &spec : specs) {
-            EXPECT_NE("", spec.uri());
+    static void expectNonEmptySpec(const CacheLocationView &location) {
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            EXPECT_NE("", location.SpecUriString(i));
+        }
+    }
+
+    static std::map<std::string, std::string> SpecUrisByName(const CacheLocation &location) {
+        std::map<std::string, std::string> uris;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            uris[location.SpecName(i)] = location.SpecUriString(i);
+        }
+        return uris;
+    }
+
+    static void CollectSpecUris(const CacheLocationView &location, std::set<std::string> &uris) {
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            uris.insert(location.SpecUriString(i));
         }
     }
 
@@ -1000,21 +1014,30 @@ public:
         return {ec, std::move(response)};
     }
 
-    BatchLocationsView QueryEventReportLocations(const std::vector<int64_t> &keys) {
+    BatchLocationsView QueryEventReportLocations(const std::vector<int64_t> &keys,
+                                                 const std::vector<std::string> &spec_names = {}) {
         RequestContext context("query_report_event_ordering");
         const std::vector<BackendSelector> selectors = {
             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
-        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(
-            &context, "test_instance", CacheManager::QueryType::QT_BATCH_GET, keys, {}, BlockMask{}, 0, {}, selectors);
+        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(&context,
+                                                                          "test_instance",
+                                                                          CacheManager::QueryType::QT_BATCH_GET,
+                                                                          keys,
+                                                                          {},
+                                                                          BlockMask{},
+                                                                          0,
+                                                                          spec_names,
+                                                                          selectors);
         EXPECT_EQ(EC_OK, ec);
         return std::move(locations);
     }
 
     static void AppendEventReportUris(const CacheLocationViewVecWrapper &locations, std::vector<std::string> &uris) {
         for (const auto &location : locations.cache_locations_view()) {
-            for (const auto &spec : location.location_specs()) {
-                if (spec.uri().rfind("event_report://", 0) == 0) {
-                    uris.push_back(spec.uri());
+            for (size_t i = 0; i < location.SpecCount(); ++i) {
+                std::string uri = location.SpecUriString(i);
+                if (uri.rfind("event_report://", 0) == 0) {
+                    uris.push_back(std::move(uri));
                 }
             }
         }
@@ -1046,8 +1069,8 @@ public:
             if (!location || location->type() != DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2) {
                 continue;
             }
-            for (const auto &spec : location->location_specs()) {
-                uris.push_back(spec.uri());
+            for (size_t i = 0; i < location->SpecCount(); ++i) {
+                uris.push_back(location->SpecUriString(i));
             }
         }
         return uris;
@@ -1101,8 +1124,7 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
                                                                 createLocationSpecInfos(),
                                                                 createModelDeployment(),
                                                                 std::vector<LocationSpecGroup>(),
-                                                                CacheManager::QueryType::QT_UNSPECIFIED,
-                                                                std::nullopt);
+                                                                CacheManager::QueryType::QT_UNSPECIFIED);
                     EXPECT_EQ(EC_OK, ret.first);
                 });
             }
@@ -1134,8 +1156,7 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
                                                                 createLocationSpecInfos(),
                                                                 createModelDeployment(),
                                                                 std::vector<LocationSpecGroup>(),
-                                                                CacheManager::QueryType::QT_UNSPECIFIED,
-                                                                std::nullopt);
+                                                                CacheManager::QueryType::QT_UNSPECIFIED);
                     if (ret.first == EC_OK) {
                         ++success_count;
                     } else {
@@ -1152,41 +1173,6 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
     }
 }
 
-TEST_F(CacheManagerTest, DisableWriteSessionForOneSpecEnvRespectsExplicitRequest) {
-    ScopedEnv env("kvcm.disable_write_session_for_one_spec", "true");
-    const std::vector<LocationSpecInfo> specs{LocationSpecInfo("one_spec", 4096)};
-    for (size_t attempt = 0; attempt < 2; ++attempt) {
-        const std::pair<ErrorCode, std::string> result =
-            cache_manager_->RegisterInstance(request_context_.get(),
-                                             "default",
-                                             "one_spec_env",
-                                             64,
-                                             specs,
-                                             {},
-                                             {},
-                                             CacheManager::QueryType::QT_UNSPECIFIED,
-                                             std::nullopt);
-        ASSERT_EQ(EC_OK, result.first);
-        const std::shared_ptr<const InstanceInfo> info =
-            registry_manager_->GetInstanceInfo(request_context_.get(), "one_spec_env");
-        ASSERT_NE(nullptr, info);
-        EXPECT_TRUE(info->disable_write_session());
-    }
-    const std::pair<ErrorCode, std::string> explicit_false =
-        cache_manager_->RegisterInstance(request_context_.get(),
-                                         "default",
-                                         "one_spec_explicit_false",
-                                         64,
-                                         specs,
-                                         {},
-                                         {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         false);
-    ASSERT_EQ(EC_OK, explicit_false.first);
-    EXPECT_FALSE(
-        registry_manager_->GetInstanceInfo(request_context_.get(), "one_spec_explicit_false")->disable_write_session());
-}
-
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
     auto [ec, storage_configs] = cache_manager_->RegisterInstance(request_context_.get(),
                                                                   "different_group",
@@ -1195,8 +1181,7 @@ TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
                                                                   createLocationSpecInfos(),
                                                                   createModelDeployment(),
                                                                   {},
-                                                                  CacheManager::QueryType::QT_UNSPECIFIED,
-                                                                  std::nullopt);
+                                                                  CacheManager::QueryType::QT_UNSPECIFIED);
     EXPECT_EQ(EC_DUPLICATE_ENTITY, ec);
     EXPECT_TRUE(storage_configs.empty());
     const auto existing = registry_manager_->GetInstanceInfo(request_context_.get(), "test_instance");
@@ -1225,8 +1210,7 @@ TEST_F(CacheManagerTest, TestRegisterInstanceReturnsTieredMigrationStorageConfig
                                                                            createLocationSpecInfos(),
                                                                            createModelDeployment(),
                                                                            std::vector<LocationSpecGroup>(),
-                                                                           CacheManager::QueryType::QT_UNSPECIFIED,
-                                                                           std::nullopt);
+                                                                           CacheManager::QueryType::QT_UNSPECIFIED);
     ASSERT_EQ(EC_OK, register_ec);
 
     std::vector<std::shared_ptr<StorageConfig>> returned_configs;
@@ -1248,8 +1232,7 @@ TEST_F(CacheManagerTest, TestRemoveInstance) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     {
         auto [ec, ptr] = cache_manager_->GetInstanceInfo(request_context_.get(), "placeholder_id");
         ASSERT_EQ(ErrorCode::EC_OK, ec);
@@ -1301,8 +1284,7 @@ TEST_F(CacheManagerTest, TestRegisterSameInstanceRejectedWhileSearcherDrainsAndR
                                createLocationSpecInfos(),
                                createModelDeployment(),
                                std::vector<LocationSpecGroup>(),
-                               CacheManager::QueryType::QT_UNSPECIFIED,
-                               std::nullopt)
+                               CacheManager::QueryType::QT_UNSPECIFIED)
             .first;
     };
     ASSERT_EQ(EC_OK, register_instance());
@@ -1407,8 +1389,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceAllowsRegistrationDuringTrimButReject
                                createLocationSpecInfos(),
                                createModelDeployment(),
                                std::vector<LocationSpecGroup>(),
-                               CacheManager::QueryType::QT_UNSPECIFIED,
-                               std::nullopt)
+                               CacheManager::QueryType::QT_UNSPECIFIED)
             .first;
     });
     const auto other_status = register_other.wait_for(std::chrono::seconds(2));
@@ -1423,8 +1404,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceAllowsRegistrationDuringTrimButReject
                                createLocationSpecInfos(),
                                createModelDeployment(),
                                std::vector<LocationSpecGroup>(),
-                               CacheManager::QueryType::QT_UNSPECIFIED,
-                               std::nullopt)
+                               CacheManager::QueryType::QT_UNSPECIFIED)
             .first;
     });
     const auto same_status = register_same.wait_for(std::chrono::seconds(2));
@@ -1461,8 +1441,7 @@ TEST_F(CacheManagerTest, TestRemoveDistinctInstancesConcurrentlyButBlockStorageM
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     AddDummyLocationsForTrim(1, "hot_01");
     AddDummyLocationsForTrim(1, "hot_01", other_instance);
@@ -1528,8 +1507,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceRetriesAfterMetadataDeleteFailure) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
 
     RequestContext retry_ctx("remove_finalize_retry");
@@ -1632,8 +1610,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceDeletesPersistedMetadataBeforeSameIdR
                                createLocationSpecInfos(),
                                createModelDeployment(),
                                std::vector<LocationSpecGroup>(),
-                               CacheManager::QueryType::QT_UNSPECIFIED,
-                               std::nullopt)
+                               CacheManager::QueryType::QT_UNSPECIFIED)
             .first;
     };
     ASSERT_EQ(EC_OK, register_instance());
@@ -1670,8 +1647,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceTrimsAllPersistedDummyPages) {
                                createLocationSpecInfos(),
                                createModelDeployment(),
                                std::vector<LocationSpecGroup>(),
-                               CacheManager::QueryType::QT_UNSPECIFIED,
-                               std::nullopt)
+                               CacheManager::QueryType::QT_UNSPECIFIED)
             .first;
     };
     ASSERT_EQ(EC_OK, register_instance());
@@ -1759,8 +1735,7 @@ TEST_F(CacheManagerTest, TestRemoveInstanceKeepsRegistrationWhileCopyPrepareIsCa
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      {},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     const auto original = registry_manager_->GetInstanceInfo(request_context_.get(), instance_id);
     auto manager = cache_manager_->migration_manager_;
@@ -1884,8 +1859,7 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
     auto [ec, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1000);
@@ -1897,12 +1871,9 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
         const auto &cache_location = cache_locations_view[i];
         ASSERT_EQ(kDefaultStorageType, cache_location.type());
         ASSERT_EQ(4, cache_location.spec_size());
-        const auto &location_specs = cache_location.location_specs();
-        ASSERT_EQ(4, location_specs.size());
-        for (int j = 0; j < 4; ++j) {
-            ASSERT_EQ(std::string("tp") + std::to_string(j), location_specs[j].name());
-            // std::string expected = std::string("3fs://") + std::to_string(i) + "/" + std::to_string(j);
-            // ASSERT_EQ(expected, location_specs[j].location());
+        ASSERT_EQ(4u, cache_location.SpecCount());
+        for (size_t j = 0; j < cache_location.SpecCount(); ++j) {
+            ASSERT_EQ(std::string("tp") + std::to_string(j), cache_location.SpecName(j));
         }
     }
 }
@@ -1919,13 +1890,16 @@ TEST_F(CacheManagerTest, KeyMetaFollowsStoredBlocksThroughFilteredWritesAndQueri
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      {},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     const KeyVector keys{1, 2, 3};
-    EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P"}).first);
-    EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(
-                             ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P", std::string(257, 'X'), ""}).first);
+    EXPECT_EQ(EC_BADARGS,
+              cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P"}).first);
+    EXPECT_EQ(
+        EC_BADARGS,
+        cache_manager_
+            ->StartWriteCache(ctx, instance, keys, {}, {}, 1000, 1, std::nullopt, {"P", std::string(257, 'X'), ""})
+            .first);
     auto [first_ec, first] = cache_manager_->StartWriteCache(ctx, instance, {2}, {}, {}, 1000);
     ASSERT_EQ(EC_OK, first_ec);
     ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, first.write_session_id(), BlockMaskOffset{1}));
@@ -1968,8 +1942,7 @@ TEST_F(CacheManagerTest, StartWriteRefreshesExistingReplicaDuringExpansionAndSki
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      {},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
     ASSERT_NE(nullptr, searcher);
@@ -2021,8 +1994,7 @@ TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnap
                                          createLocationSpecInfos(),
                                          createModelDeployment(),
                                          {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::nullopt)
+                                         CacheManager::QueryType::QT_UNSPECIFIED)
                       .first);
         auto [ec, write] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 1000, 1, std::nullopt, {"D"});
         ASSERT_EQ(EC_OK, ec);
@@ -2038,7 +2010,8 @@ TEST_F(CacheManagerTest, StartWriteRefreshIsScopedToInstanceAndPreservesReadSnap
         cache_manager_->StartWriteCache(ctx, "consume_meta", {1}, {}, {}, 1000, 1, std::nullopt, {"P"}, "P");
     ASSERT_EQ(EC_OK, skip_ec);
     EXPECT_TRUE(skip.locations().cache_locations_view().empty());
-    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "consume_meta", skip.write_session_id(), BlockMaskOffset{0}));
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx, "consume_meta", skip.write_session_id(), BlockMaskOffset{0}));
     auto [ec, current] = query("consume_meta");
     ASSERT_EQ(EC_OK, ec);
     EXPECT_EQ("D", snapshot.cache_locations_view()[0].cache_key_meta());
@@ -2058,8 +2031,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheRollsBackPartialBatchAdd) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     std::shared_ptr<MetaIndexer> meta_indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
     ASSERT_TRUE(meta_indexer);
@@ -2120,8 +2092,7 @@ TEST_F(CacheManagerTest, TestStartWriteDuplicateCache) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     {
         std::vector<int64_t> keys{1, 2};
         auto [ec, start_write_cache_info] =
@@ -2175,8 +2146,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupNamesWithTokenIdsOnly) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // 3 blocks of tokens, no block_keys: the middle block carries no state.
     CacheManager::TokenIdsVector tokens;
@@ -2185,9 +2155,8 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupNamesWithTokenIdsOnly) {
     }
     const std::vector<std::string> group_names{"full", "attn", "full"};
     const std::vector<std::string> cache_key_metas{"D", "", "P"};
-    auto [ec, info] =
-        cache_manager_->StartWriteCache(
-            request_context_.get(), "token_only_sg", {}, tokens, group_names, 100000000, 0, std::nullopt, cache_key_metas);
+    auto [ec, info] = cache_manager_->StartWriteCache(
+        request_context_.get(), "token_only_sg", {}, tokens, group_names, 100000000, 0, std::nullopt, cache_key_metas);
     ASSERT_EQ(EC_OK, ec);
     const auto &locs = info.locations().cache_locations_view();
     ASSERT_EQ(3u, locs.size());
@@ -2196,7 +2165,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupNamesWithTokenIdsOnly) {
     ASSERT_EQ(2, locs[0].spec_size());
     ASSERT_EQ(1, locs[1].spec_size());
     ASSERT_EQ(2, locs[2].spec_size());
-    ASSERT_EQ("tp0_attn", locs[1].location_specs()[0].name());
+    ASSERT_EQ("tp0_attn", locs[1].SpecName(0));
     for (size_t i = 0; i < locs.size(); ++i) {
         EXPECT_EQ(cache_key_metas[i], locs[i].cache_key_meta());
     }
@@ -2217,8 +2186,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheRecordWriteBytes) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     // 取出统计的写入量
     auto get_write_bytes = [&]() {
         return metrics_registry_
@@ -2282,8 +2250,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithMinReplica) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     std::vector<int64_t> keys{1};
 
@@ -2354,8 +2321,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithMinReplica) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // Scenario D: fresh key, evict with group "F0", min=2 -> needs write; returned location has only F0 specs.
     std::vector<int64_t> keys_sg2{100};
@@ -2453,7 +2419,7 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementCountsOnlyTargetType) {
         const auto &locations = info.locations().cache_locations_view();
         ASSERT_EQ(1u, locations.size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_DUMMY, locations[0].type());
-        EXPECT_EQ("hot_01", DataStorageUri(locations[0].location_specs()[0].uri()).GetHostName());
+        EXPECT_EQ("hot_01", DataStorageUri(locations[0].SpecUriString(0)).GetHostName());
         sessions.push_back(info.write_session_id());
     }
     // Registered WRITING locations satisfy the threshold before Finish.
@@ -2559,8 +2525,7 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementSkipsDeletingAndPreservesB
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      {},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     auto [ec, info] = cache_manager_->StartWriteCache(
         request_context_.get(),
@@ -2636,7 +2601,7 @@ TEST_F(CacheManagerTest, TestExcludedStorageReplicasHonorMarkOutsideCandidates) 
     const auto &locations = info.locations().cache_locations_view();
     ASSERT_EQ(2u, locations.size());
     for (const auto &loc : locations) {
-        EXPECT_EQ("hot_01", DataStorageUri(loc.location_specs()[0].uri()).GetHostName());
+        EXPECT_EQ("hot_01", DataStorageUri(loc.SpecUriString(0)).GetHostName());
     }
     // Both the already-satisfied key and the EventReport-only key use the Mark
     // target, which is intentionally outside ordinary storage_candidates.
@@ -2771,7 +2736,7 @@ TEST_F(StorageReplicaIdentityTest, CountsConfiguredTypesWithoutChangingLocationP
         ASSERT_EQ(1u, info.locations().cache_locations_view().size());
         const auto &location = info.locations().cache_locations_view()[0];
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, location.type());
-        EXPECT_EQ(backend, DataStorageUri(location.location_specs()[0].uri()).GetHostName());
+        EXPECT_EQ(backend, DataStorageUri(location.SpecUriString(0)).GetHostName());
         auto [writing_ec, writing] =
             cache_manager_->StartWriteCache(request_context_.get(), "test_instance", {42}, {}, {}, 600, 0, requirement);
         ASSERT_EQ(EC_OK, writing_ec);
@@ -2791,8 +2756,7 @@ TEST_F(StorageReplicaIdentityTest, CountsConfiguredTypesWithoutChangingLocationP
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", {43}, {}, {}, 600);
     ASSERT_EQ(EC_OK, legacy_ec);
     ASSERT_EQ(1u, legacy.locations().cache_locations_view().size());
-    EXPECT_EQ("hot_01",
-              DataStorageUri(legacy.locations().cache_locations_view()[0].location_specs()[0].uri()).GetHostName());
+    EXPECT_EQ("hot_01", DataStorageUri(legacy.locations().cache_locations_view()[0].SpecUriString(0)).GetHostName());
 }
 
 TEST_F(StorageReplicaIdentityTest, MarkExclusionsUseConfiguredTypeAndPreserveFinishRules) {
@@ -2829,8 +2793,7 @@ TEST_F(StorageReplicaIdentityTest, MarkExclusionsUseConfiguredTypeAndPreserveFin
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", {43}, {}, {}, 600, 0, exclude_hf3fs);
     ASSERT_EQ(EC_OK, mark_ec);
     ASSERT_EQ(1u, mark.locations().cache_locations_view().size());
-    EXPECT_EQ("hot_01",
-              DataStorageUri(mark.locations().cache_locations_view()[0].location_specs()[0].uri()).GetHostName());
+    EXPECT_EQ("hot_01", DataStorageUri(mark.locations().cache_locations_view()[0].SpecUriString(0)).GetHostName());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, mark.locations().cache_locations_view()[0].type());
     ASSERT_EQ(EC_OK,
               cache_manager_->FinishWriteCache(
@@ -2970,8 +2933,7 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementPreservesSpecGroups) {
                                      {LocationSpecGroup("F", {"tp0_F"}),
                                       LocationSpecGroup("L", {"tp0_L"}),
                                       LocationSpecGroup("FL", {"tp0_F", "tp0_L"})},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     const CacheManager::StorageReplicaRequirement requirement{DataStorageType::DATA_STORAGE_TYPE_DUMMY, 1};
     auto [full_ec, full] =
@@ -2989,7 +2951,7 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementPreservesSpecGroups) {
         cache_manager_->StartWriteCache(request_context_.get(), "storage_specs", {42}, {}, {"L"}, 600, 0, requirement);
     ASSERT_EQ(EC_OK, linear_ec);
     ASSERT_EQ(1u, linear.locations().cache_locations_view().size());
-    EXPECT_EQ("tp0_L", linear.locations().cache_locations_view()[0].location_specs()[0].name());
+    EXPECT_EQ("tp0_L", linear.locations().cache_locations_view()[0].SpecName(0));
     auto [both_ec, both] =
         cache_manager_->StartWriteCache(request_context_.get(), "storage_specs", {42}, {}, {"FL"}, 600, 0, requirement);
     ASSERT_EQ(EC_OK, both_ec);
@@ -3012,8 +2974,7 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementKeepsMarkAndFinishRules) {
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", {42}, {}, {}, 600, 0, requirement);
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(1u, info.locations().cache_locations_view().size());
-    EXPECT_EQ("hot_01",
-              DataStorageUri(info.locations().cache_locations_view()[0].location_specs()[0].uri()).GetHostName());
+    EXPECT_EQ("hot_01", DataStorageUri(info.locations().cache_locations_view()[0].SpecUriString(0)).GetHostName());
     ASSERT_EQ(EC_OK,
               cache_manager_->FinishWriteCache(
                   request_context_.get(), "test_instance", info.write_session_id(), BlockMaskOffset{1}));
@@ -3060,8 +3021,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     // have been sorted
     ASSERT_EQ(
         std::string("F0"),
@@ -3083,8 +3043,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
             const auto &cache_location = cache_locations_view[i];
             ASSERT_EQ(kDefaultStorageType, cache_location.type());
             ASSERT_EQ(4, cache_location.spec_size());
-            const auto &location_specs = cache_location.location_specs();
-            ASSERT_EQ(4, location_specs.size());
+            ASSERT_EQ(4u, cache_location.SpecCount());
         }
     }
     {
@@ -3098,20 +3057,18 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
         for (size_t i = 0; i < 2; ++i) {
             const auto &cache_location = cache_locations_view[i];
             ASSERT_EQ(2, cache_location.spec_size());
-            const auto &location_specs = cache_location.location_specs();
-            ASSERT_EQ(2, location_specs.size());
-            ASSERT_EQ(std::string("tp0_F0"), location_specs[0].name());
-            ASSERT_EQ(std::string("tp1_F0"), location_specs[1].name());
+            ASSERT_EQ(2u, cache_location.SpecCount());
+            ASSERT_EQ(std::string("tp0_F0"), cache_location.SpecName(0));
+            ASSERT_EQ(std::string("tp1_F0"), cache_location.SpecName(1));
         }
         {
             const auto &cache_location = cache_locations_view[2];
             ASSERT_EQ(4, cache_location.spec_size());
-            const auto &location_specs = cache_location.location_specs();
-            ASSERT_EQ(4, location_specs.size());
-            ASSERT_EQ(std::string("tp0_F0"), location_specs[0].name());
-            ASSERT_EQ(std::string("tp1_F0"), location_specs[1].name());
-            ASSERT_EQ(std::string("tp0_L1"), location_specs[2].name());
-            ASSERT_EQ(std::string("tp1_L1"), location_specs[3].name());
+            ASSERT_EQ(4u, cache_location.SpecCount());
+            ASSERT_EQ(std::string("tp0_F0"), cache_location.SpecName(0));
+            ASSERT_EQ(std::string("tp1_F0"), cache_location.SpecName(1));
+            ASSERT_EQ(std::string("tp0_L1"), cache_location.SpecName(2));
+            ASSERT_EQ(std::string("tp1_L1"), cache_location.SpecName(3));
         }
     }
     {
@@ -3136,20 +3093,18 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
             for (size_t i : std::vector<size_t>({0, 2})) {
                 const auto &cache_location = cache_locations_view[i];
                 ASSERT_EQ(2, cache_location.spec_size());
-                const auto &location_specs = cache_location.location_specs();
-                ASSERT_EQ(2, location_specs.size());
-                ASSERT_EQ(std::string("tp0_F0"), location_specs[0].name());
-                ASSERT_EQ(std::string("tp1_F0"), location_specs[1].name());
+                ASSERT_EQ(2u, cache_location.SpecCount());
+                ASSERT_EQ(std::string("tp0_F0"), cache_location.SpecName(0));
+                ASSERT_EQ(std::string("tp1_F0"), cache_location.SpecName(1));
             }
             for (size_t i : std::vector<size_t>({1, 3})) {
                 const auto &cache_location = cache_locations_view[i];
                 ASSERT_EQ(4, cache_location.spec_size());
-                const auto &location_specs = cache_location.location_specs();
-                ASSERT_EQ(4, location_specs.size());
-                ASSERT_EQ(std::string("tp0_F0"), location_specs[0].name());
-                ASSERT_EQ(std::string("tp1_F0"), location_specs[1].name());
-                ASSERT_EQ(std::string("tp0_L1"), location_specs[2].name());
-                ASSERT_EQ(std::string("tp1_L1"), location_specs[3].name());
+                ASSERT_EQ(4u, cache_location.SpecCount());
+                ASSERT_EQ(std::string("tp0_F0"), cache_location.SpecName(0));
+                ASSERT_EQ(std::string("tp1_F0"), cache_location.SpecName(1));
+                ASSERT_EQ(std::string("tp0_L1"), cache_location.SpecName(2));
+                ASSERT_EQ(std::string("tp1_L1"), cache_location.SpecName(3));
             }
         }
     }
@@ -3166,8 +3121,7 @@ TEST_F(CacheManagerTest, TestWriteCacheTimeout) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2};
     auto [ec, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1);
@@ -3195,8 +3149,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationPrefixMatch) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3265,7 +3218,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationPrefixMatch) {
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(3, cache_locations_view.size());
         for (auto &cache_location_view : cache_locations_view) {
-            ASSERT_EQ(3, cache_location_view.location_specs().size());
+            ASSERT_EQ(3u, cache_location_view.SpecCount());
         }
     }
 }
@@ -3280,8 +3233,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationHitRateCounters) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // Write blocks {1, 2, 3}
     std::vector<int64_t> write_keys{1, 2, 3};
@@ -3348,8 +3300,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationHitRateCounters_BatchGet) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // Write blocks {1, 2, 3}
     std::vector<int64_t> write_keys{1, 2, 3};
@@ -3424,8 +3375,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3, 4};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3444,7 +3394,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
         for (auto &cache_location : cache_locations_view) {
-            ASSERT_EQ(4, cache_location.location_specs().size());
+            ASSERT_EQ(4u, cache_location.SpecCount());
         }
     }
     {
@@ -3466,14 +3416,13 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
-        ASSERT_EQ(4, cache_locations_view[0].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[1].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[2].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[3].location_specs().size());
-        for (size_t i = 0; i < 3; i++) {
-            expectNonEmptySpec(cache_locations_view[i].location_specs());
+        for (const CacheLocationView &location : cache_locations_view) {
+            ASSERT_EQ(4u, location.SpecCount());
         }
-        expectEmptySpec(cache_locations_view[3].location_specs());
+        for (size_t i = 0; i < 3; i++) {
+            expectNonEmptySpec(cache_locations_view[i]);
+        }
+        expectEmptySpec(cache_locations_view[3]);
     }
     {
         BlockMask block_mask = static_cast<size_t>(0);
@@ -3488,15 +3437,14 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
-        ASSERT_EQ(4, cache_locations_view[0].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[1].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[2].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[3].location_specs().size());
+        for (const CacheLocationView &location : cache_locations_view) {
+            ASSERT_EQ(4u, location.SpecCount());
+        }
         for (size_t i = 0; i < 2; i++) {
-            expectNonEmptySpec(cache_locations_view[i].location_specs());
+            expectNonEmptySpec(cache_locations_view[i]);
         }
         for (size_t i = 2; i < 4; i++) {
-            expectEmptySpec(cache_locations_view[i].location_specs());
+            expectEmptySpec(cache_locations_view[i]);
         }
     }
 }
@@ -3511,8 +3459,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationReverseRollSlideWindowMatch) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3, 4, 5, 6};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3530,11 +3477,9 @@ TEST_F(CacheManagerTest, TestGetCacheLocationReverseRollSlideWindowMatch) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(6, cache_locations_view.size());
-        for (auto &cache_location : cache_locations_view) {
-            ASSERT_EQ(4, cache_location.location_specs().size());
-            for (auto &spec : cache_location.location_specs()) {
-                ASSERT_EQ("", spec.uri());
-            }
+        for (const CacheLocationView &cache_location : cache_locations_view) {
+            ASSERT_EQ(4u, cache_location.SpecCount());
+            expectEmptySpec(cache_location);
         }
     }
     {
@@ -3556,12 +3501,9 @@ TEST_F(CacheManagerTest, TestGetCacheLocationReverseRollSlideWindowMatch) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(6, cache_locations_view.size());
-        ASSERT_EQ(4, cache_locations_view[0].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[1].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[2].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[3].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[4].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[5].location_specs().size());
+        for (const CacheLocationView &location : cache_locations_view) {
+            ASSERT_EQ(4u, location.SpecCount());
+        }
     }
     {
         BlockMask block_mask = static_cast<size_t>(0);
@@ -3576,21 +3518,17 @@ TEST_F(CacheManagerTest, TestGetCacheLocationReverseRollSlideWindowMatch) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(7, cache_locations_view.size());
-        ASSERT_EQ(4, cache_locations_view[0].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[1].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[2].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[3].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[4].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[5].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[6].location_specs().size());
+        for (const CacheLocationView &location : cache_locations_view) {
+            ASSERT_EQ(4u, location.SpecCount());
+        }
 
-        expectEmptySpec(cache_locations_view[0].location_specs());
-        expectEmptySpec(cache_locations_view[1].location_specs());
-        expectEmptySpec(cache_locations_view[2].location_specs());
-        expectNonEmptySpec(cache_locations_view[3].location_specs());
-        expectNonEmptySpec(cache_locations_view[4].location_specs());
-        expectEmptySpec(cache_locations_view[5].location_specs());
-        expectEmptySpec(cache_locations_view[6].location_specs());
+        expectEmptySpec(cache_locations_view[0]);
+        expectEmptySpec(cache_locations_view[1]);
+        expectEmptySpec(cache_locations_view[2]);
+        expectNonEmptySpec(cache_locations_view[3]);
+        expectNonEmptySpec(cache_locations_view[4]);
+        expectEmptySpec(cache_locations_view[5]);
+        expectEmptySpec(cache_locations_view[6]);
     }
     {
         BlockMask block_mask = static_cast<size_t>(0);
@@ -3605,21 +3543,17 @@ TEST_F(CacheManagerTest, TestGetCacheLocationReverseRollSlideWindowMatch) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(7, cache_locations_view.size());
-        ASSERT_EQ(4, cache_locations_view[0].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[1].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[2].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[3].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[4].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[5].location_specs().size());
-        ASSERT_EQ(4, cache_locations_view[6].location_specs().size());
+        for (const CacheLocationView &location : cache_locations_view) {
+            ASSERT_EQ(4u, location.SpecCount());
+        }
 
-        expectEmptySpec(cache_locations_view[0].location_specs());
-        expectNonEmptySpec(cache_locations_view[1].location_specs());
-        expectNonEmptySpec(cache_locations_view[2].location_specs());
-        expectEmptySpec(cache_locations_view[3].location_specs());
-        expectEmptySpec(cache_locations_view[4].location_specs());
-        expectEmptySpec(cache_locations_view[5].location_specs());
-        expectEmptySpec(cache_locations_view[6].location_specs());
+        expectEmptySpec(cache_locations_view[0]);
+        expectNonEmptySpec(cache_locations_view[1]);
+        expectNonEmptySpec(cache_locations_view[2]);
+        expectEmptySpec(cache_locations_view[3]);
+        expectEmptySpec(cache_locations_view[4]);
+        expectEmptySpec(cache_locations_view[5]);
+        expectEmptySpec(cache_locations_view[6]);
     }
 }
 
@@ -3633,8 +3567,7 @@ TEST_F(CacheManagerTest, TestGetCacheNotExistLocation) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3672,8 +3605,7 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheWithBlockMask) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     {
         std::vector<int64_t> keys{1, 2, 3};
         auto [ec1, start_write_cache_info] =
@@ -3721,16 +3653,16 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheWithBlockMask) {
             ASSERT_EQ(EC_OK, ec);
             const auto &cache_locations_view = cache_locations.cache_locations_view();
             ASSERT_EQ(2, cache_locations_view.size());
-            ASSERT_GE(cache_locations_view[0].location_specs().size(), 2u);
-            ASSERT_TRUE(cache_locations_view[0].location_specs()[0].has_checksum());
-            EXPECT_EQ("0x111", cache_locations_view[0].location_specs()[0].checksum());
-            ASSERT_TRUE(cache_locations_view[0].location_specs()[1].has_checksum());
-            EXPECT_EQ("0xAAA", cache_locations_view[0].location_specs()[1].checksum());
-            ASSERT_GE(cache_locations_view[1].location_specs().size(), 2u);
-            ASSERT_TRUE(cache_locations_view[1].location_specs()[0].has_checksum());
-            EXPECT_EQ("0", cache_locations_view[1].location_specs()[0].checksum());
-            ASSERT_FALSE(cache_locations_view[1].location_specs()[1].has_checksum());
-            EXPECT_EQ("", cache_locations_view[1].location_specs()[1].checksum());
+            ASSERT_GE(cache_locations_view[0].SpecCount(), 2u);
+            ASSERT_TRUE(cache_locations_view[0].HasSpecChecksum(0));
+            EXPECT_EQ("0x111", cache_locations_view[0].SpecChecksum(0));
+            ASSERT_TRUE(cache_locations_view[0].HasSpecChecksum(1));
+            EXPECT_EQ("0xAAA", cache_locations_view[0].SpecChecksum(1));
+            ASSERT_GE(cache_locations_view[1].SpecCount(), 2u);
+            ASSERT_TRUE(cache_locations_view[1].HasSpecChecksum(0));
+            EXPECT_EQ("0", cache_locations_view[1].SpecChecksum(0));
+            ASSERT_FALSE(cache_locations_view[1].HasSpecChecksum(1));
+            EXPECT_EQ("", cache_locations_view[1].SpecChecksum(1));
         }
 
         {
@@ -3741,16 +3673,16 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheWithBlockMask) {
             const auto &cache_locations_view = cache_metas.cache_locations_view();
             const auto &metas = cache_metas.metas();
             ASSERT_EQ(3, cache_locations_view.size());
-            ASSERT_GE(cache_locations_view[0].location_specs().size(), 2u);
-            ASSERT_TRUE(cache_locations_view[0].location_specs()[0].has_checksum());
-            EXPECT_EQ("0x111", cache_locations_view[0].location_specs()[0].checksum());
-            ASSERT_TRUE(cache_locations_view[0].location_specs()[1].has_checksum());
-            EXPECT_EQ("0xAAA", cache_locations_view[0].location_specs()[1].checksum());
-            ASSERT_GE(cache_locations_view[1].location_specs().size(), 2u);
-            ASSERT_TRUE(cache_locations_view[1].location_specs()[0].has_checksum());
-            EXPECT_EQ("0", cache_locations_view[1].location_specs()[0].checksum());
-            ASSERT_FALSE(cache_locations_view[1].location_specs()[1].has_checksum());
-            EXPECT_EQ("", cache_locations_view[1].location_specs()[1].checksum());
+            ASSERT_GE(cache_locations_view[0].SpecCount(), 2u);
+            ASSERT_TRUE(cache_locations_view[0].HasSpecChecksum(0));
+            EXPECT_EQ("0x111", cache_locations_view[0].SpecChecksum(0));
+            ASSERT_TRUE(cache_locations_view[0].HasSpecChecksum(1));
+            EXPECT_EQ("0xAAA", cache_locations_view[0].SpecChecksum(1));
+            ASSERT_GE(cache_locations_view[1].SpecCount(), 2u);
+            ASSERT_TRUE(cache_locations_view[1].HasSpecChecksum(0));
+            EXPECT_EQ("0", cache_locations_view[1].SpecChecksum(0));
+            ASSERT_FALSE(cache_locations_view[1].HasSpecChecksum(1));
+            EXPECT_EQ("", cache_locations_view[1].SpecChecksum(1));
             std::map<std::string, std::string> meta;
             ASSERT_TRUE(Jsonizable::FromJsonString(metas[2], meta));
             ASSERT_TRUE(
@@ -3835,8 +3767,7 @@ TEST_F(CacheManagerTest, TestGetCacheMeta) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3890,8 +3821,7 @@ TEST_F(CacheManagerTest, TestGetNotExistCacheMeta) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3, 4};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 100000000);
@@ -3957,8 +3887,7 @@ TEST_F(CacheManagerTest, TestRemoveCache) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
     auto [ec1, start_write_cache_info] =
         cache_manager_->StartWriteCache(request_context_.get(), "placeholder_id", keys, {}, {}, 100000000);
@@ -4019,8 +3948,7 @@ TEST_F(CacheManagerTest, TestTrimCache) {
                                          createLocationSpecInfos(),
                                          createModelDeployment(),
                                          std::vector<LocationSpecGroup>(),
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::nullopt);
+                                         CacheManager::QueryType::QT_UNSPECIFIED);
         std::vector<std::int64_t> keys{1, 2, 3};
         auto [ec0, _info] =
             cache_manager_->StartWriteCache(request_context_.get(), "placeholder_id", keys, {}, {}, 100000000);
@@ -4052,8 +3980,7 @@ TEST_F(CacheManagerTest, TestTrimCache) {
                                          createLocationSpecInfos(),
                                          createModelDeployment(),
                                          std::vector<LocationSpecGroup>(),
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::nullopt);
+                                         CacheManager::QueryType::QT_UNSPECIFIED);
         std::vector<std::int64_t> keys;
         for (std::int64_t i = 0; i < 65; ++i) {
             keys.push_back(i);
@@ -4327,8 +4254,7 @@ TEST_F(CacheManagerTest, TestUnavailableStorage) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     auto test_write_and_find_location = [this](int start,
                                                DataStorageType expect_type,
@@ -4342,8 +4268,8 @@ TEST_F(CacheManagerTest, TestUnavailableStorage) {
             ASSERT_EQ(4, start_write_cache_info.locations().cache_locations_view().size());
             for (const auto &start_write_location : start_write_cache_info.locations().cache_locations_view()) {
                 ASSERT_EQ(expect_type, start_write_location.type());
-                const auto &location_spec = start_write_location.location_specs().front();
-                ASSERT_THAT(location_spec.uri(), HasSubstr(expect_sub_path));
+                ASSERT_TRUE(start_write_location.HasSpecs());
+                ASSERT_THAT(start_write_location.SpecUriString(0), HasSubstr(expect_sub_path));
             }
             {
                 BlockMask block_mask = static_cast<size_t>(0);
@@ -4401,8 +4327,8 @@ TEST_F(CacheManagerTest, TestUnavailableStorage) {
             const auto &cache_locations_view = cache_locations.cache_locations_view();
             ASSERT_EQ(expect_location_size, cache_locations_view.size());
             for (const auto &cache_location : cache_locations_view) {
-                for (const auto &location : cache_location.location_specs()) {
-                    ASSERT_THAT(location.uri(), HasSubstr(expect_sub_path));
+                for (size_t j = 0; j < cache_location.SpecCount(); ++j) {
+                    ASSERT_THAT(cache_location.SpecUriString(j), HasSubstr(expect_sub_path));
                 }
             }
         }
@@ -4444,8 +4370,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithNoAvailableStorage) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     ASSERT_EQ(EC_OK, registry_manager_->DisableStorage(request_context_.get(), "nfs_01"));
 
@@ -4466,8 +4391,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationLen) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     std::vector<int64_t> keys{1, 2, 3, 4, 5, 6, 7};
     auto [ec1, start_write_cache_info] =
@@ -4711,6 +4635,52 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
 
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store"));
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
+}
+
+TEST_F(CacheManagerTest, TestMightExistSpecsProbesOncePerLocation) {
+    class SpecBackend final : public MockDataStorageBackend {
+    public:
+        using MockDataStorageBackend::MockDataStorageBackend;
+        bool SupportsMightExistSpecs() const noexcept override { return true; }
+        MOCK_METHOD(std::vector<bool>, MightExistSpecs, (const std::vector<const LocationSpecStorage *> &), (override));
+    };
+    class HostStorage final : public LocationSpecStorage {
+    public:
+        size_t SpecCount() const noexcept override { return 2; }
+        uint32_t SpecNameId(size_t index) const noexcept override { return static_cast<uint32_t>(index + 1); }
+        void AppendSpecUri(size_t, std::string &) const override { ADD_FAILURE(); }
+        bool TryGetSpecHostName(size_t, std::string_view &host) const noexcept override {
+            host = "spec_store";
+            return true;
+        }
+        size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
+    };
+    auto backend = std::make_shared<SpecBackend>(metrics_registry_);
+    const std::shared_ptr<DataStorageManager> dsm = registry_manager_->data_storage_manager_;
+    dsm->storage_map_["spec_store"] = backend;
+    CacheLocation first;
+    first.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
+    first.set_spec_storage(std::make_shared<HostStorage>());
+    CacheLocation second(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://spec_store/b"}});
+    EXPECT_CALL(*backend, MightExist(_)).Times(0);
+    EXPECT_CALL(*backend, MightExistSpecs(testing::ElementsAre(first.spec_storage(), second.spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{true, false}))
+        .WillOnce(testing::Return(std::vector<bool>{false}));
+    EXPECT_CALL(*backend, MightExistSpecs(testing::ElementsAre(first.spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{true}))
+        .WillOnce(testing::Return(std::vector<bool>{false}));
+
+    const MetaSearcher::CheckStorageLocationsExistFunc batch = cache_manager_->GetCheckStorageLocationsExistFunc();
+    const MetaSearcher::StorageLocationExistResult result = batch({&first, &second});
+    EXPECT_THAT(result.missing, testing::UnorderedElementsAre(&second));
+    EXPECT_TRUE(result.unknown.empty());
+    const CheckLocDataExistFunc single = cache_manager_->GetCheckLocDataExistFunc("test_instance");
+    EXPECT_TRUE(single(first));
+    EXPECT_FALSE(single(first));
+    const MetaSearcher::StorageLocationExistResult mismatch = batch({&first, &second});
+    EXPECT_TRUE(mismatch.missing.empty());
+    EXPECT_THAT(mismatch.unknown, testing::UnorderedElementsAre(&first, &second));
+    EXPECT_EQ(1u, dsm->storage_map_.erase("spec_store"));
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_UnregisteredBackend) {
@@ -5465,8 +5435,7 @@ TEST_F(ReportEventLifetimeTest, IsolatesInstancesAndRemovesOnlyRetiredSeries) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     InitializeEventReporter(other, host_, proto::meta::ST_EVENT_REPORT_L2);
 
@@ -5530,8 +5499,7 @@ TEST_F(ReportEventLifetimeTest, OtherInstanceRemovalDoesNotBlockDeletionForMetri
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      {},
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt)
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
                   .first);
     ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 101, "before_removal"), "lifetime_add").first);
     ASSERT_NE(
@@ -5715,15 +5683,17 @@ TEST_F(CacheManagerTest, TestReportEventFlatFoldMatchesReferenceAcrossBlocksMedi
             }
             ASSERT_TRUE(location_it->second);
             EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, location_it->second->type());
-            EXPECT_EQ(location_it->second->location_specs().size(), location_it->second->spec_size());
-            EXPECT_TRUE(std::is_sorted(location_it->second->location_specs().begin(),
-                                       location_it->second->location_specs().end(),
-                                       [](const auto &lhs, const auto &rhs) { return lhs.name() < rhs.name(); }));
-            for (const auto &spec : location_it->second->location_specs()) {
-                actual_specs[{medium, spec.name()}] = spec.uri();
-                const auto [it, inserted] = canonical_names.emplace(spec.name(), &spec.name());
+            const CacheLocation &location = *location_it->second;
+            EXPECT_EQ(location.SpecCount(), location.spec_size());
+            for (size_t i = 0; i < location.SpecCount(); ++i) {
+                const std::string &name = location.SpecName(i);
+                if (i > 0) {
+                    EXPECT_LE(location.SpecName(i - 1), name);
+                }
+                actual_specs[{medium, name}] = location.SpecUriString(i);
+                const auto [it, inserted] = canonical_names.emplace(name, &name);
                 if (!inserted) {
-                    EXPECT_EQ(it->second, &spec.name());
+                    EXPECT_EQ(it->second, &name);
                 }
             }
         }
@@ -5911,19 +5881,16 @@ TEST_F(CacheManagerTest, TestReportEventCrossRequestMultiReporterStateMatchesRef
                 ASSERT_TRUE(actual_location_it->second);
                 EXPECT_EQ(location_id, actual_location_it->second->id());
                 EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, actual_location_it->second->type());
-                EXPECT_EQ(expected_specs.size(), actual_location_it->second->location_specs().size());
+                const CacheLocation &actual = *actual_location_it->second;
+                EXPECT_EQ(expected_specs.size(), actual.SpecCount());
 
-                std::map<std::string, std::string> actual_specs;
-                for (const auto &spec : actual_location_it->second->location_specs()) {
-                    actual_specs[spec.name()] = spec.uri();
-                }
                 std::map<std::string, std::string> expected_spec_uris;
                 for (const auto &[name, expected_spec] : expected_specs) {
                     expected_spec_uris[name] = expected_spec.versioned_uri;
                     allowed_visible_uris.insert(expected_spec.versioned_uri);
                     expected_total_size += expected_spec.size;
                 }
-                EXPECT_EQ(expected_spec_uris, actual_specs)
+                EXPECT_EQ(expected_spec_uris, SpecUrisByName(actual))
                     << "round " << round << ", key " << keys[key_index] << ", location " << location_id;
             }
 
@@ -6029,9 +5996,9 @@ TEST_F(CacheManagerTest, TestReportEventRejectsMergeThatOverflowsExistingLocatio
     ASSERT_EQ(EC_OK, meta_searcher->BatchGetLocation(request_context_.get(), {key}, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    const auto &stored_specs = location_maps[0].begin()->second->location_specs();
-    ASSERT_EQ(1u, stored_specs.size());
-    EXPECT_EQ("tp0", stored_specs[0].name());
+    const CacheLocation &stored = *location_maps[0].begin()->second;
+    ASSERT_EQ(1u, stored.SpecCount());
+    EXPECT_EQ("tp0", stored.SpecName(0));
 
     std::shared_ptr<MetaIndexer> meta_indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
     ASSERT_NE(nullptr, meta_indexer);
@@ -6767,10 +6734,14 @@ TEST_F(CacheManagerTest, TestReportEventFirstDeleteWithoutSnapshotCreatesReusabl
     delete_event->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
     delete_event->mutable_block_delete()->set_block_key(std::to_string(key));
     delete_event->mutable_block_delete()->set_medium("mem");
-    delete_event->mutable_block_delete()->add_spec_names("tp0");
+    const std::string missing_name = "first_delete_unseen_spec";
+    delete_event->mutable_block_delete()->add_spec_names(missing_name);
 
+    uint32_t name_id = 0;
+    ASSERT_FALSE(SpecNameTable::Default().TryFind(missing_name, name_id));
     const auto [delete_ec, delete_response] = CallReportEvent(delete_request, "first_delete_without_snapshot");
     ASSERT_EQ(EC_OK, delete_ec);
+    EXPECT_FALSE(SpecNameTable::Default().TryFind(missing_name, name_id));
     const std::string version = delete_response.committed_snapshot_version();
     ASSERT_TRUE(SnapshotUriUtils::IsValidSnapshotVersionToken(version));
     EXPECT_TRUE(delete_response.snapshot_required());
@@ -7085,13 +7056,16 @@ TEST_F(CacheManagerTest, TestReportEventSnapshotReplacesCompleteSpecSetPerBlock)
     const auto snapshot_locations = QueryEventReportLocations({key});
     ASSERT_EQ(1u, snapshot_locations.size());
     ASSERT_EQ(1u, snapshot_locations[0].cache_locations_view().size());
-    for (const auto &location : snapshot_locations[0].cache_locations_view()) {
-        for (const auto &spec : location.location_specs()) {
-            const auto &spec_infos = instance_info->location_spec_infos();
-            const auto it = std::find_if(
-                spec_infos.begin(), spec_infos.end(), [&](const auto &info) { return info.name() == spec.name(); });
+    const std::vector<LocationSpecInfo> &spec_infos = instance_info->location_spec_infos();
+    for (const CacheLocationView &location : snapshot_locations[0].cache_locations_view()) {
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            const std::string &name = location.SpecName(i);
+            const std::vector<LocationSpecInfo>::const_iterator it =
+                std::find_if(spec_infos.begin(), spec_infos.end(), [&](const LocationSpecInfo &info) {
+                    return info.name() == name;
+                });
             ASSERT_NE(spec_infos.end(), it);
-            EXPECT_EQ(&it->name(), &spec.name());
+            EXPECT_EQ(&SpecNameTable::Default().Resolve(SpecNameTable::Default().Intern(it->name())), &name);
         }
     }
 
@@ -7154,11 +7128,13 @@ TEST_F(CacheManagerTest, TestReportEventPreservesCallerProvidedChecksum) {
             if (location == nullptr || location->type() != DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2) {
                 continue;
             }
-            const auto it = std::find_if(location->location_specs().begin(),
-                                         location->location_specs().end(),
-                                         [](const auto &spec) { return spec.name() == "tp0"; });
-            if (it != location->location_specs().end() && it->has_checksum()) {
-                return std::string(it->checksum());
+            for (size_t i = 0; i < location->SpecCount(); ++i) {
+                if (location->SpecName(i) == "tp0") {
+                    if (location->HasSpecChecksum(i)) {
+                        return std::string(location->SpecChecksum(i));
+                    }
+                    break;
+                }
             }
         }
         return std::nullopt;
@@ -7724,8 +7700,8 @@ TEST_F(CacheManagerTest, TestSnapshotCleanupCASPreservesLocationRefreshedAfterSc
                           return false;
                       }
                       SnapshotUriInfo info;
-                      return location.location_specs().size() == 1 &&
-                             SnapshotUriUtils::ParseSnapshotUriInfo(location.location_specs().front().uri(), info) &&
+                      return location.SpecCount() == 1 &&
+                             SnapshotUriUtils::ParseSnapshotUriInfo(location.SpecUriString(0), info) &&
                              info.version == baseline_token;
                   }));
     ASSERT_EQ((std::vector<int64_t>{key}), captured_keys);
@@ -8292,8 +8268,7 @@ TEST_F(CacheManagerTest, TestGetSubmitDelReqFunc_DeletesLocationMetadata) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     std::vector<std::int64_t> keys{1001, 1002};
     auto [ec1, start_write_cache_info] =
@@ -8367,8 +8342,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_NoStaleLocations) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // write keys {1,2} and finish them as CLS_SERVING
     std::vector<std::int64_t> write_keys{1, 2};
@@ -8424,8 +8398,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleBreaksPrefix) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // This test removes queued executor tasks for direct inspection. Stop the
     // supervisor first so it cannot wait on a packaged task that the test then
@@ -8464,9 +8437,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleBreaksPrefix) {
 
     // install interceptor: key 1 exists, key 2 stale, key 3 exists
     std::set<std::string> stale_uris;
-    for (const LocationSpecView &spec : swci1.locations().cache_locations_view()[1].location_specs()) {
-        stale_uris.insert(spec.uri());
-    }
+    CollectSpecUris(swci1.locations().cache_locations_view()[1], stale_uris);
     auto dsm = registry_manager_->data_storage_manager_;
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> call_count{0};
@@ -8528,8 +8499,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_AllStale) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // This test inspects the queued delete request directly. Stop the
     // supervisor so it cannot concurrently consume a future whose scheduled
@@ -8612,8 +8582,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleSuffix) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // This test removes queued executor tasks for direct inspection. Stop the
     // supervisor first so it cannot wait on a packaged task that the test then
@@ -8652,9 +8621,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleSuffix) {
 
     // install interceptor: key 1 valid, key 2 stale, key 3 stale
     std::set<std::string> valid_uris;
-    for (const LocationSpecView &spec : swci1.locations().cache_locations_view()[0].location_specs()) {
-        valid_uris.insert(spec.uri());
-    }
+    CollectSpecUris(swci1.locations().cache_locations_view()[0], valid_uris);
     auto dsm = registry_manager_->data_storage_manager_;
     auto original = dsm->storage_map_["nfs_01"];
     std::atomic<int> call_count{0};
@@ -8710,8 +8677,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleVsNonEmptyBlockMask) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     // write keys {1,2,3,4} and finish as CLS_SERVING
     std::vector<std::int64_t> write_keys{1, 2, 3, 4};
@@ -8728,9 +8694,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCache_StaleVsNonEmptyBlockMask) {
     // install interceptor: keys 1,3 valid; keys 2,4 stale
     std::set<std::string> valid_uris;
     for (size_t valid_idx : {0u, 2u}) {
-        for (const LocationSpecView &spec : swci1.locations().cache_locations_view()[valid_idx].location_specs()) {
-            valid_uris.insert(spec.uri());
-        }
+        CollectSpecUris(swci1.locations().cache_locations_view()[valid_idx], valid_uris);
     }
     auto dsm = registry_manager_->data_storage_manager_;
     auto original = dsm->storage_map_["nfs_01"];
@@ -8786,8 +8750,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupDedup) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{1, 2, 3};
 
     // First write: F0 group
@@ -8865,14 +8828,20 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     std::vector<int64_t> keys{100, 200, 300};
 
     // Write F0 group
     {
-        auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"F0", "F0", "F0"}, 100000000, 1, std::nullopt, {"P", "P", "D"});
+        auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(),
+                                                          "test_roundtrip",
+                                                          keys,
+                                                          {},
+                                                          {"F0", "F0", "F0"},
+                                                          100000000,
+                                                          1,
+                                                          std::nullopt,
+                                                          {"P", "P", "D"});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(
@@ -8882,8 +8851,15 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
 
     // Write L1 group
     {
-        auto [ec, info] = cache_manager_->StartWriteCache(
-            request_context_.get(), "test_roundtrip", keys, {}, {"L1", "L1", "L1"}, 100000000, 1, std::nullopt, {"P", "D", ""});
+        auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(),
+                                                          "test_roundtrip",
+                                                          keys,
+                                                          {},
+                                                          {"L1", "L1", "L1"},
+                                                          100000000,
+                                                          1,
+                                                          std::nullopt,
+                                                          {"P", "D", ""});
         ASSERT_EQ(EC_OK, ec);
         BlockMask block_mask = static_cast<size_t>(3);
         ec = cache_manager_->FinishWriteCache(
@@ -8911,11 +8887,9 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
         for (size_t i = 0; i < views.size(); ++i) {
             // Both F0 and L1 groups are on the same storage type (NFS),
             // so specs from both locations are merged → 4 specs total
-            ASSERT_EQ(4, views[i].location_specs().size())
+            ASSERT_EQ(4u, views[i].SpecCount())
                 << "key index " << i << " should have 4 specs merged from same storage type";
-            for (const auto &spec : views[i].location_specs()) {
-                EXPECT_FALSE(spec.uri().empty());
-            }
+            expectNonEmptySpec(views[i]);
         }
     }
 
@@ -8939,8 +8913,7 @@ TEST_F(CacheManagerTest, TestWriteThenReadRoundTripWithSpecGroups) {
         for (size_t i = 0; i < views.size(); ++i) {
             // All specs come from NFS (same type), so filtering by F0 spec names
             // should always yield 2 specs
-            ASSERT_EQ(2, views[i].location_specs().size())
-                << "key index " << i << " should have 2 F0 specs after filtering";
+            ASSERT_EQ(2u, views[i].SpecCount()) << "key index " << i << " should have 2 F0 specs after filtering";
         }
     }
 }
@@ -9140,8 +9113,7 @@ TEST_F(CacheManagerTest, TestRecoveryAndRegistrationShareSearcherInitialization)
                                                      createLocationSpecInfos(),
                                                      createModelDeployment(),
                                                      {},
-                                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                                     std::nullopt);
+                                                     CacheManager::QueryType::QT_UNSPECIFIED);
         return std::make_pair(result.first, manager.meta_searcher_manager_->GetMetaSearcher("test_instance"));
     });
     const auto started_status = registration_started.get_future().wait_for(std::chrono::seconds(5));
@@ -9195,34 +9167,6 @@ TEST_F(CacheManagerTest, TestDoRecoverPreservesRegisteredDefaultQueryType) {
         request_context_.get(), "test_instance", CacheManager::QueryType::QT_UNSPECIFIED, keys);
     EXPECT_EQ(EC_OK, ec);
     EXPECT_TRUE(hosts.empty());
-}
-
-TEST_F(CacheManagerTest, TestDoRecoverPreservesDisabledWriteSession) {
-    const std::string instance_id = "sessionless_recover";
-    const auto [registered_ec, storage_config] =
-        cache_manager_->RegisterInstance(request_context_.get(),
-                                         "default",
-                                         instance_id,
-                                         64,
-                                         {LocationSpecInfo("tp0", 4096)},
-                                         {},
-                                         {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         true);
-    ASSERT_EQ(EC_OK, registered_ec);
-    const auto instance_info = registry_manager_->GetInstanceInfo(request_context_.get(), instance_id);
-    ASSERT_NE(nullptr, instance_info);
-    ASSERT_TRUE(instance_info->disable_write_session());
-
-    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
-    ASSERT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance_id));
-    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
-
-    const auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance_id);
-    ASSERT_NE(nullptr, searcher);
-    ASSERT_NE(nullptr, searcher->meta_indexer_);
-    EXPECT_EQ(instance_info, searcher->meta_indexer_->instance_info_);
-    EXPECT_FALSE(searcher->meta_indexer_->SupportsWriteSession());
 }
 
 TEST_F(CacheManagerTest, TestDoRecoverOnceWithRegistryPartialFailureThenFix) {
@@ -9511,6 +9455,17 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
          [=](auto *event, int64_t key, const std::string &) {
              configure_valid_delete(event, key)->add_spec_names("tp0");
          }},
+        {"delete_duplicate_unknown_spec_name",
+         [=](proto::meta::EventItem *event, int64_t key, const std::string &) {
+             proto::meta::BlockDeleteEventParams *params = configure_valid_delete(event, key);
+             params->add_spec_names("unseen_duplicate");
+             params->add_spec_names("unseen_duplicate");
+         }},
+        {"delete_oversized_spec_name",
+         [=](proto::meta::EventItem *event, int64_t key, const std::string &) {
+             configure_valid_delete(event, key)
+                 ->set_spec_names(0, std::string(SpecNameTable::kMaxEventReportSpecNameBytes + 1, 'x'));
+         }},
         {"snapshot_non_numeric_key",
          [=](auto *event, int64_t key, const std::string &host) {
              configure_valid_snapshot(event, key, host)->set_block_key("not-a-number");
@@ -9593,28 +9548,54 @@ TEST_F(CacheManagerTest, TestReportEventMutationValidationMatrixHasNoSideEffects
     }
 }
 
-TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromLogicalSpec) {
+TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromCustomSpec) {
     const std::string host = "192.168.12.200:8080";
     const int64_t invalid_key = 95'900;
     const int64_t valid_key = 95'901;
-    auto event_backend = InstallEventReportBackend();
+    const std::shared_ptr<EventReportBackend> event_backend = InstallEventReportBackend();
     ASSERT_NE(nullptr, event_backend);
     ASSERT_EQ(EC_OK, event_backend->RegisterNode("test_instance", host, {"mem"}));
 
-    auto request = MakeAddRequest(host, invalid_key, "empty_spec");
+    proto::meta::ReportEventRequest request = MakeAddRequest(host, invalid_key, "empty_spec");
     request.mutable_events(0)->mutable_block_add()->mutable_specs(0)->clear_name();
-    auto *valid = request.add_events();
-    *valid = MakeAddRequest(host, valid_key, "logical_spec").events(0);
-    valid->mutable_block_add()->mutable_specs(0)->set_name("F");
+    *request.add_events() = MakeAddRequest(host, valid_key, "custom_add").events(0);
+    request.mutable_events(1)->mutable_block_add()->mutable_specs(0)->set_name("F");
 
-    const auto [ec, response] = CallReportEvent(request, "empty_spec_isolated");
-    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    const std::pair<ErrorCode, proto::meta::ReportEventResponse> result =
+        CallReportEvent(request, "empty_spec_isolated");
+    EXPECT_EQ(EC_PARTIAL_OK, result.first);
+    const proto::meta::ReportEventResponse &response = result.second;
     EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.header().status().code());
     ASSERT_EQ(2, response.item_results_size());
     EXPECT_EQ(proto::meta::INVALID_ARGUMENT, response.item_results(0));
     EXPECT_EQ(proto::meta::OK, response.item_results(1));
     EXPECT_TRUE(QueryRawEventReportUris(invalid_key).empty());
-    EXPECT_FALSE(QueryRawEventReportUris(valid_key).empty());
+
+    const KeyVector keys{valid_key};
+    const auto expect_custom_spec = [&](const std::string &source) {
+        const BatchLocationsView query = QueryEventReportLocations(keys, {"F"});
+        ASSERT_EQ(1u, query.size());
+        const CacheLocationViewVec &locations = query.front().cache_locations_view();
+        ASSERT_EQ(1u, locations.size());
+        ASSERT_EQ(1u, locations.front().SpecCount());
+        EXPECT_EQ("F", locations.front().SpecName(0));
+        EXPECT_THAT(locations.front().SpecUriString(0), testing::HasSubstr("source=" + source));
+    };
+    expect_custom_spec("custom_add");
+
+    request.clear_events();
+    proto::meta::EventItem *deletion = request.add_events();
+    deletion->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+    deletion->mutable_block_delete()->set_block_key(std::to_string(valid_key));
+    deletion->mutable_block_delete()->set_medium("mem");
+    deletion->mutable_block_delete()->add_spec_names("F");
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "custom_delete").first);
+    EXPECT_TRUE(QueryRawEventReportUris(valid_key).empty());
+
+    request = MakeSnapshotRequest(host, {{valid_key, "custom_snapshot"}});
+    request.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(0)->mutable_specs(0)->set_name("F");
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "custom_snapshot").first);
+    expect_custom_spec("custom_snapshot");
 }
 
 TEST_F(CacheManagerTest, TestReportEventDeleteMatchesLogicalSpecStoredByAddAndSnapshot) {
@@ -10027,8 +10008,7 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     auto event_backend = std::make_shared<EventReportBackend>(cache_manager_->metrics_registry_);
     {
@@ -10078,16 +10058,6 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
         EXPECT_EQ(1u, location_maps.size());
         return location_maps.empty() ? CacheLocationMap() : location_maps[0];
     };
-    auto get_spec_uris = [](const CacheLocationConstPtr &location) {
-        std::map<std::string, std::string> spec_uris;
-        if (!location) {
-            return spec_uris;
-        }
-        for (const auto &spec : location->location_specs()) {
-            spec_uris[spec.name()] = spec.uri();
-        }
-        return spec_uris;
-    };
     auto versioned_uri = [&](const std::string &raw_uri) {
         std::string result;
         EXPECT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(raw_uri, snapshot_version, result));
@@ -10110,7 +10080,7 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
         ASSERT_NE(location_map.end(), loc_it);
         ASSERT_TRUE(loc_it->second);
         EXPECT_EQ(2u, loc_it->second->spec_size());
-        auto spec_uris = get_spec_uris(loc_it->second);
+        std::map<std::string, std::string> spec_uris = SpecUrisByName(*loc_it->second);
         ASSERT_EQ(2u, spec_uris.size());
         EXPECT_EQ(mem_uri, spec_uris["linear_0"]);
         EXPECT_EQ(mem_uri, spec_uris["linear_1"]);
@@ -10127,7 +10097,7 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
         ASSERT_NE(location_map.end(), loc_it);
         ASSERT_TRUE(loc_it->second);
         EXPECT_EQ(3u, loc_it->second->spec_size());
-        auto spec_uris = get_spec_uris(loc_it->second);
+        std::map<std::string, std::string> spec_uris = SpecUrisByName(*loc_it->second);
         ASSERT_EQ(3u, spec_uris.size());
         EXPECT_EQ(mem_uri, spec_uris["linear_0"]);
         EXPECT_EQ(mem_uri, spec_uris["linear_1"]);
@@ -10149,7 +10119,7 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
         ASSERT_NE(location_map.end(), loc_it);
         ASSERT_TRUE(loc_it->second);
         EXPECT_EQ(2u, loc_it->second->spec_size());
-        auto spec_uris = get_spec_uris(loc_it->second);
+        std::map<std::string, std::string> spec_uris = SpecUrisByName(*loc_it->second);
         ASSERT_EQ(2u, spec_uris.size());
         EXPECT_EQ(mem_uri, spec_uris["linear_0"]);
         EXPECT_EQ(mem_uri, spec_uris["linear_1"]);
@@ -10172,8 +10142,8 @@ TEST_F(CacheManagerTest, TestReportEventBlockAddMergesLocationSpecs) {
         ASSERT_TRUE(mem_it->second);
         ASSERT_TRUE(disk_it->second);
 
-        auto mem_specs = get_spec_uris(mem_it->second);
-        auto disk_specs = get_spec_uris(disk_it->second);
+        std::map<std::string, std::string> mem_specs = SpecUrisByName(*mem_it->second);
+        std::map<std::string, std::string> disk_specs = SpecUrisByName(*disk_it->second);
         ASSERT_EQ(1u, mem_specs.size());
         ASSERT_EQ(1u, disk_specs.size());
         EXPECT_EQ(mem_uri, mem_specs["linear_0"]);
@@ -10227,8 +10197,7 @@ TEST_F(CacheManagerTest, TestReportEventL1P5L2BlockAddAreIsolated) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     auto make_backend = [&](const std::string &name, DataStorageType type) {
         auto backend = std::make_shared<EventReportBackend>(cache_manager_->metrics_registry_);
@@ -10295,18 +10264,18 @@ TEST_F(CacheManagerTest, TestReportEventL1P5L2BlockAddAreIsolated) {
 
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, l1p5_it->second->type());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, l2_it->second->type());
-    ASSERT_EQ(1u, l1p5_it->second->location_specs().size());
-    ASSERT_EQ(1u, l2_it->second->location_specs().size());
-    EXPECT_EQ("linear_0", l1p5_it->second->location_specs()[0].name());
+    ASSERT_EQ(1u, l1p5_it->second->SpecCount());
+    ASSERT_EQ(1u, l2_it->second->SpecCount());
+    EXPECT_EQ("linear_0", l1p5_it->second->SpecName(0));
     std::string expected_l1p5_uri;
     ASSERT_TRUE(SnapshotUriUtils::AddSnapshotVersionToUri(
         "event_report://10.0.0.11:8080/l1p5", l1p5_version, expected_l1p5_uri));
-    EXPECT_EQ(expected_l1p5_uri, l1p5_it->second->location_specs()[0].uri());
-    EXPECT_EQ("linear_1", l2_it->second->location_specs()[0].name());
+    EXPECT_EQ(expected_l1p5_uri, l1p5_it->second->SpecUriString(0));
+    EXPECT_EQ("linear_1", l2_it->second->SpecName(0));
     std::string expected_l2_uri;
     ASSERT_TRUE(
         SnapshotUriUtils::AddSnapshotVersionToUri("event_report://10.0.0.11:8080/l2", l2_version, expected_l2_uri));
-    EXPECT_EQ(expected_l2_uri, l2_it->second->location_specs()[0].uri());
+    EXPECT_EQ(expected_l2_uri, l2_it->second->SpecUriString(0));
 }
 
 TEST_F(CacheManagerTest, TestReportEventBlockDeleteRemovesLocationSpecs) {
@@ -10325,8 +10294,7 @@ TEST_F(CacheManagerTest, TestReportEventBlockDeleteRemovesLocationSpecs) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     auto event_backend = std::make_shared<EventReportBackend>(cache_manager_->metrics_registry_);
     {
@@ -10394,8 +10362,8 @@ TEST_F(CacheManagerTest, TestReportEventBlockDeleteRemovesLocationSpecs) {
         if (!location) {
             return spec_names;
         }
-        for (const auto &spec : location->location_specs()) {
-            spec_names.insert(spec.name());
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            spec_names.insert(location->SpecName(i));
         }
         return spec_names;
     };
@@ -10454,8 +10422,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
                                                location_spec_infos,
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     std::vector<int64_t> all_keys{300, 400, 500, 600, 700};
 
@@ -10636,28 +10603,28 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
             const auto &kl = locs[0].cache_locations_view();
             ASSERT_EQ(2u, kl.size());
             EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, kl[0].type());
-            EXPECT_NE(std::string::npos, kl[1].location_specs()[0].uri().find("192.168.1.2"));
+            EXPECT_NE(std::string::npos, kl[1].SpecUriString(0).find("192.168.1.2"));
         }
         // key 400 (index 1): event report only = 1 (no NFS for 400)
         {
             const auto &kl = locs[1].cache_locations_view();
             ASSERT_EQ(1u, kl.size());
             EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, kl[0].type());
-            EXPECT_NE(std::string::npos, kl[0].location_specs()[0].uri().find("192.168.1.2"));
+            EXPECT_NE(std::string::npos, kl[0].SpecUriString(0).find("192.168.1.2"));
         }
         // key 500 (index 2): event report + NFS = 2
         {
             const auto &kl = locs[2].cache_locations_view();
             ASSERT_EQ(2u, kl.size());
             EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, kl[0].type());
-            EXPECT_NE(std::string::npos, kl[1].location_specs()[0].uri().find("192.168.1.2"));
+            EXPECT_NE(std::string::npos, kl[1].SpecUriString(0).find("192.168.1.2"));
         }
         // key 600 (index 3): event report only = 1 (no NFS for 600)
         {
             const auto &kl = locs[3].cache_locations_view();
             ASSERT_EQ(1u, kl.size());
             EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, kl[0].type());
-            EXPECT_NE(std::string::npos, kl[0].location_specs()[0].uri().find("192.168.1.2"));
+            EXPECT_NE(std::string::npos, kl[0].SpecUriString(0).find("192.168.1.2"));
         }
         // key 700 (index 4): NFS only = 1 (no event report peer has this key)
         {
@@ -10691,7 +10658,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
         // key 300 (index 0): event report + NFS = 2
         ASSERT_EQ(2u, locs[0].cache_locations_view().size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, locs[0].cache_locations_view()[0].type());
-        EXPECT_NE(std::string::npos, locs[0].cache_locations_view()[1].location_specs()[0].uri().find("192.168.1.2"));
+        EXPECT_NE(std::string::npos, locs[0].cache_locations_view()[1].SpecUriString(0).find("192.168.1.2"));
         // key 400 (index 1): event report only = 1
         ASSERT_EQ(1u, locs[1].cache_locations_view().size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, locs[1].cache_locations_view()[0].type());
@@ -10765,11 +10732,11 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
         ASSERT_EQ(2u, locs[1].cache_locations_view().size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, locs[1].cache_locations_view()[0].type());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, locs[1].cache_locations_view()[1].type());
-        EXPECT_NE(std::string::npos, locs[1].cache_locations_view()[1].location_specs()[0].uri().find("192.168.1.1"));
+        EXPECT_NE(std::string::npos, locs[1].cache_locations_view()[1].SpecUriString(0).find("192.168.1.1"));
         // key 400 (index 2): peer_A continues the combined prefix
         ASSERT_EQ(1u, locs[2].cache_locations_view().size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, locs[2].cache_locations_view()[0].type());
-        EXPECT_NE(std::string::npos, locs[2].cache_locations_view()[0].location_specs()[0].uri().find("192.168.1.1"));
+        EXPECT_NE(std::string::npos, locs[2].cache_locations_view()[0].SpecUriString(0).find("192.168.1.1"));
     }
 
     // --- Test 6: COVERAGE skips keys with no event report, NFS fills gaps independently ---
@@ -10904,10 +10871,10 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
         for (size_t i = 0; i < 2; ++i) {
             const auto &key_locations = locs[i].cache_locations_view();
             ASSERT_EQ(1u, key_locations.size()) << "query index=" << i;
-            ASSERT_EQ(1u, key_locations[0].location_specs().size()) << "query index=" << i;
+            ASSERT_EQ(1u, key_locations[0].SpecCount()) << "query index=" << i;
             EXPECT_EQ(1u, key_locations[0].spec_size()) << "query index=" << i;
-            EXPECT_EQ("full_0", key_locations[0].location_specs()[0].name()) << "query index=" << i;
-            EXPECT_NE(std::string::npos, key_locations[0].location_specs()[0].uri().find(full_prefix_host))
+            EXPECT_EQ("full_0", key_locations[0].SpecName(0)) << "query index=" << i;
+            EXPECT_NE(std::string::npos, key_locations[0].SpecUriString(0).find(full_prefix_host))
                 << "query index=" << i;
         }
         EXPECT_TRUE(locs[2].cache_locations_view().empty());
@@ -10969,10 +10936,10 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
         for (size_t i = 0; i < expected_specs.size(); ++i) {
             const auto &key_locations = locs[i + 2].cache_locations_view();
             ASSERT_EQ(1u, key_locations.size()) << "query index=" << i + 2;
-            ASSERT_EQ(1u, key_locations[0].location_specs().size()) << "query index=" << i + 2;
+            ASSERT_EQ(1u, key_locations[0].SpecCount()) << "query index=" << i + 2;
             EXPECT_EQ(1u, key_locations[0].spec_size()) << "query index=" << i + 2;
-            EXPECT_EQ(expected_specs[i], key_locations[0].location_specs()[0].name()) << "query index=" << i + 2;
-            EXPECT_NE(std::string::npos, key_locations[0].location_specs()[0].uri().find(remaining_groups_host))
+            EXPECT_EQ(expected_specs[i], key_locations[0].SpecName(0)) << "query index=" << i + 2;
+            EXPECT_NE(std::string::npos, key_locations[0].SpecUriString(0).find(remaining_groups_host))
                 << "query index=" << i + 2;
         }
     }
@@ -11052,8 +11019,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateDoesNotExposeStartWriteBeforeFinis
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_PREFIX_MATCH,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH));
 
     const CacheManager::KeyVector keys = {8999};
     auto [start_ec, write_info] =
@@ -11228,8 +11194,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateForV6DAndSubscriberReportingModes)
                                                    createLocationSpecInfos(),
                                                    createModelDeployment(),
                                                    std::vector<LocationSpecGroup>(),
-                                                   CacheManager::QueryType::QT_PREFIX_MATCH,
-                                                   std::nullopt));
+                                                   CacheManager::QueryType::QT_PREFIX_MATCH));
     };
 
     auto report_block = [&](const std::string &instance_id,
@@ -11415,8 +11380,8 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateForV6DAndSubscriberReportingModes)
         ASSERT_EQ(1u, locations[0].cache_locations_view().size());
         const auto &shared_location = locations[0].cache_locations_view()[0];
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, shared_location.type());
-        ASSERT_EQ(1u, shared_location.location_specs().size());
-        EXPECT_NE(std::string::npos, shared_location.location_specs()[0].uri().find(shared_v6d_uri));
+        ASSERT_EQ(1u, shared_location.SpecCount());
+        EXPECT_NE(std::string::npos, shared_location.SpecUriString(0).find(shared_v6d_uri));
 
         // A rank lifecycle is isolated: after rank 0 goes down, shared L2 is only
         // projected onto the still-active rank 1.
@@ -11470,8 +11435,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheState) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_PREFIX_MATCH,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH));
 
     // Set up EventReportBackend so that location_ids carry host_ip_port
     auto metrics_registry = cache_manager_->metrics_registry_;
@@ -11704,10 +11668,9 @@ protected:
                  int64_t sliding_window_tokens = 0) {
         auto model = createModelDeployment();
         model.set_sliding_window_tokens(sliding_window_tokens);
-        ASSERT_EQ(
-            std::make_pair(EC_OK, default_storage_configs),
-            cache_manager_->RegisterInstance(
-                request_context_.get(), "default", instance_id_, 64, specs, model, groups, query_type, std::nullopt));
+        ASSERT_EQ(std::make_pair(EC_OK, default_storage_configs),
+                  cache_manager_->RegisterInstance(
+                      request_context_.get(), "default", instance_id_, 64, specs, model, groups, query_type));
         auto dsm = registry_manager_->data_storage_manager_;
         tair_ = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
         ON_CALL(*tair_, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
@@ -11849,11 +11812,11 @@ TEST_F(HostCacheStateWithoutP2PTest, GetCacheLocationExcludesReportedReplicasBef
         const auto &locations = result.cache_locations_view();
         ASSERT_EQ(qt == QueryType::QT_PREFIX_MATCH ? 1u : keys.size(), locations.size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, locations[0].type());
-        ASSERT_EQ(1u, locations[0].location_specs().size());
-        EXPECT_EQ("tair://" + tair_name_ + "/101/tp0", locations[0].location_specs()[0].uri());
+        ASSERT_EQ(1u, locations[0].SpecCount());
+        EXPECT_EQ("tair://" + tair_name_ + "/101/tp0", locations[0].SpecUriString(0));
         for (size_t i = 1; i < locations.size(); ++i) {
-            for (const auto &spec : locations[i].location_specs()) {
-                EXPECT_TRUE(spec.uri().empty());
+            for (size_t j = 0; j < locations[i].SpecCount(); ++j) {
+                EXPECT_TRUE(locations[i].SpecUriString(j).empty());
             }
         }
         auto [len_ec, len] =
@@ -12409,8 +12372,8 @@ TEST_F(HostCacheStateWithoutP2PTest, GetCacheLocationLenAndStartWriteCacheBatchO
         ASSERT_EQ(EC_OK, result.first);
         const CacheLocationViewVecWrapper &locs = result.second;
         ASSERT_EQ(3u, locs.cache_locations_view().size());
-        ASSERT_FALSE(locs.cache_locations_view()[1].location_specs().empty());
-        EXPECT_NE(std::string::npos, locs.cache_locations_view()[1].location_specs()[0].uri().find(second_tair));
+        ASSERT_TRUE(locs.cache_locations_view()[1].HasSpecs());
+        EXPECT_NE(std::string::npos, locs.cache_locations_view()[1].SpecUriString(0).find(second_tair));
         ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(tair_.get()));
         ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(second_backend.get()));
     }
@@ -12452,14 +12415,12 @@ TEST_F(HostCacheStateWithoutP2PTest, ShortMightExistReturnSkipsHitsAndNeverPrune
 
     auto expect_miss = [](const CacheLocationView &loc) {
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, loc.type());
-        for (const LocationSpecView &spec : loc.location_specs()) {
-            EXPECT_TRUE(spec.uri().empty());
-        }
+        expectEmptySpec(loc);
     };
     auto expect_hit = [](const CacheLocationView &loc) {
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, loc.type());
-        ASSERT_FALSE(loc.location_specs().empty());
-        EXPECT_FALSE(loc.location_specs()[0].uri().empty());
+        ASSERT_TRUE(loc.HasSpecs());
+        EXPECT_FALSE(loc.SpecUriString(0).empty());
     };
 
     // Short return (size 1 != 3): none of the 3 keys may hit, and none may transition to CLS_DELETING or be deleted.
@@ -13335,8 +13296,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateP2P) {
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_PREFIX_MATCH,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH));
 
     auto make_backend = [&](const std::string &name, DataStorageType type) {
         auto backend = std::make_shared<EventReportBackend>(cache_manager_->metrics_registry_);
@@ -13531,8 +13491,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateP2P) {
                                                mamba_location_spec_infos,
                                                createModelDeploymentWithEaglePop(),
                                                mamba_location_spec_groups,
-                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA));
 
     const std::string mamba_host = "10.0.3.1:8080";
     const std::string mamba_p2p_host = "10.0.3.2:8080";
@@ -13607,8 +13566,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateP2P) {
                                                coverage_spec_infos,
                                                createModelDeployment(),
                                                coverage_spec_groups,
-                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA));
 
     const std::string coverage_host = "10.0.4.1:8080";
     const std::string prefix_peer = "10.0.4.2:8080";
@@ -13763,8 +13721,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateUnspecifiedWithoutRegisteredQueryT
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
 
     CacheManager::KeyVector keys = {100};
     auto [ec, hosts] = cache_manager_->GetHostCacheState(
@@ -13794,8 +13751,7 @@ TEST_F(CacheManagerTest, TestGetHostCacheStatePrefixMatchWithMamba) {
                                                location_spec_infos,
                                                createModelDeploymentWithEaglePop(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA));
 
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto event_backend = std::make_shared<EventReportBackend>(metrics_registry);
@@ -13959,8 +13915,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredMarkPropagation) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("placeholder_id");
     ASSERT_TRUE(meta_searcher);
 
@@ -14011,8 +13966,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheFallsBackToOrdinaryPolicyOnMarkRead
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("mark_read_error");
     ASSERT_TRUE(meta_searcher);
 
@@ -14059,8 +14013,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheInvalidTieredTargetUsesOrdinaryPoli
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("invalid_tiered_target");
     ASSERT_TRUE(meta_searcher);
 
@@ -14110,8 +14063,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheUnavailableTieredTargetUsesOrdinary
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("unavailable_tiered_target");
     ASSERT_TRUE(meta_searcher);
 
@@ -14159,8 +14111,7 @@ TEST_F(CacheManagerTest, TestMigrationTargetsRespectGroupQuota) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto default_group = registry_manager_->instance_group_configs_["default"];
     ASSERT_NE(nullptr, default_group);
     default_group->set_quota(InstanceGroupQuota(0, {}));
@@ -14193,8 +14144,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheWithMinReplicaFallsBackOnMarkReadEr
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("min_replica_mark_read_error");
     ASSERT_TRUE(meta_searcher);
 
@@ -14244,8 +14194,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheWithMinReplicaInvalidTieredTargetUs
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("min_replica_invalid_target");
     ASSERT_TRUE(meta_searcher);
 
@@ -14301,8 +14250,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheSkipsTieredMarkWhenMigrationDisable
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("tiered_disabled");
     ASSERT_TRUE(meta_searcher);
 
@@ -14342,8 +14290,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredMarkSkipsExistingTarget) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("placeholder_id");
     ASSERT_TRUE(meta_searcher);
 
@@ -14405,8 +14352,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredStaleTargetTriggersRewrite) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("stale_tier_instance");
     ASSERT_TRUE(meta_searcher);
 
@@ -14469,8 +14415,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheWithMinReplicaUsesTieredMarkTarget)
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("min_replica_tiered");
     ASSERT_TRUE(meta_searcher);
 
@@ -14513,8 +14458,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheWithMinReplicaHonorsTieredMarkWhenR
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("min_replica_satisfied_tiered");
     ASSERT_TRUE(meta_searcher);
 
@@ -14585,8 +14529,7 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredMarkChecksSpecGroupOnTarget) 
                                                location_spec_infos,
                                                createModelDeployment(),
                                                location_spec_groups,
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("tiered_spec_group");
     ASSERT_TRUE(meta_searcher);
 
@@ -14734,13 +14677,13 @@ protected:
         for (size_t i = 0; i < keys.size(); ++i) {
             ASSERT_NE(nullptr, locations[i]);
             EXPECT_EQ(storage_type_, locations[i]->type());
-            const auto &specs = locations[i]->location_specs();
-            ASSERT_EQ(expected_specs[i].size(), specs.size());
-            EXPECT_EQ(specs.size(), locations[i]->spec_size());
-            for (size_t j = 0; j < specs.size(); ++j) {
-                EXPECT_EQ(expected_specs[i][j].name(), specs[j].name());
+            const CacheLocation &location = *locations[i];
+            ASSERT_EQ(expected_specs[i].size(), location.SpecCount());
+            EXPECT_EQ(location.SpecCount(), location.spec_size());
+            for (size_t j = 0; j < location.SpecCount(); ++j) {
+                EXPECT_EQ(expected_specs[i][j].name(), location.SpecName(j));
                 EXPECT_EQ(Uri(BlockKey(expected_specs[i][j], keys[i]), expected_specs[i][j].size()).ToUriString(),
-                          specs[j].uri());
+                          location.SpecUriString(j));
             }
         }
     }
@@ -14954,8 +14897,7 @@ TEST_F(CacheManagerTest, TestGenWriteLocationTieredRouting) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     // cold_01 由 fixture 注册（dummy + MightExist=true）。
 
     CacheManager::KeyVector new_keys = {1, 2};
@@ -14983,8 +14925,7 @@ TEST_F(CacheManagerTest, TestGenWriteLocationAllTieredDoesNotRequireDefaultStora
                                                createLocationSpecInfos(),
                                                createModelDeployment(),
                                                std::vector<LocationSpecGroup>(),
-                                               CacheManager::QueryType::QT_UNSPECIFIED,
-                                               std::nullopt));
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
     // cold_01 由 fixture 注册（dummy + MightExist=true）。
     ASSERT_EQ(EC_OK, registry_manager_->DisableStorage(request_context_.get(), "nfs_01"));
 
@@ -15000,8 +14941,8 @@ TEST_F(CacheManagerTest, TestGenWriteLocationAllTieredDoesNotRequireDefaultStora
     for (const auto &location : new_locations) {
         ASSERT_NE(nullptr, location);
         ASSERT_EQ(DataStorageType::DATA_STORAGE_TYPE_DUMMY, location->type());
-        for (const auto &spec : location->location_specs()) {
-            ASSERT_THAT(spec.uri(), HasSubstr("dummy://cold_01/"));
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            ASSERT_THAT(location->SpecUriString(i), HasSubstr("dummy://cold_01/"));
         }
     }
 }
@@ -15014,8 +14955,7 @@ TEST_F(CacheManagerTest, TestGenWriteLocationMissingTieredTargetDoesNotFallback)
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     ASSERT_EQ(EC_OK, registry_manager_->data_storage_manager()->UnRegisterStorage("cold_01"));
 
     CacheLocationVector new_locations;
@@ -15036,8 +14976,7 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheClearsTieredMark) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("placeholder_id");
     ASSERT_TRUE(meta_searcher);
     std::vector<std::string> source_ids;
@@ -15093,8 +15032,7 @@ TEST_F(CacheManagerTest, TestAdminMarkUsesMatchingStrategyTimeout) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("admin_mark_timeout_instance");
     ASSERT_TRUE(meta_searcher);
     auto source_loc =
@@ -15149,8 +15087,7 @@ TEST_F(CacheManagerTest, TestAdminMarkAllowsUnmatchedTargetWithDefaultTimeout) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("admin_mark_unmatched_target");
     ASSERT_TRUE(meta_searcher);
     auto source_loc =
@@ -15213,8 +15150,7 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheFullBlockPolicyKeepsPartialMark) {
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("full_policy_instance");
     ASSERT_TRUE(meta_searcher);
 
@@ -15283,8 +15219,7 @@ TEST_F(CacheManagerTest, TestFinishWriteCacheSkipsTieredMarkWhenMigrationDisable
                                      createLocationSpecInfos(),
                                      createModelDeployment(),
                                      std::vector<LocationSpecGroup>(),
-                                     CacheManager::QueryType::QT_UNSPECIFIED,
-                                     std::nullopt);
+                                     CacheManager::QueryType::QT_UNSPECIFIED);
     auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("tiered_disabled_finish");
     ASSERT_TRUE(meta_searcher);
 
@@ -15473,6 +15408,52 @@ TEST_F(SnapshotBatchTest, MiddleBatchFailureAbortsAndFullRetryConverges) {
     }
 }
 
+TEST_F(SnapshotBatchTest, SharesSpecStorageAcrossBlocksAndPreservesDeltaChecksums) {
+    const auto check_locations = [&](int64_t last_key, const std::string &source, bool expect_shared) {
+        LocationsPerKey locations;
+        ASSERT_EQ(EC_OK, indexer_->GetLocationValues(request_context_.get(), {101, 102, last_key}, locations).ec);
+        ASSERT_EQ(3u, locations.size());
+        for (const CacheLocationVector &row : locations) {
+            ASSERT_EQ(1u, row.size());
+            ASSERT_TRUE(row.front());
+            ASSERT_EQ(1u, row.front()->SpecCount());
+            EXPECT_NE(std::string::npos, row.front()->SpecUriString(0).find(source));
+        }
+        std::string first, last;
+        if (expect_shared) {
+            EXPECT_EQ(locations[0][0]->SpecUriView(0, first).data(), locations[2][0]->SpecUriView(0, last).data());
+        } else {
+            EXPECT_NE(locations[0][0]->SpecUriView(0, first).data(), locations[2][0]->SpecUriView(0, last).data());
+        }
+        EXPECT_FALSE(locations[0][0]->HasSpecChecksum(0));
+        EXPECT_EQ("crc", locations[1][0]->SpecChecksum(0));
+        EXPECT_FALSE(locations[2][0]->HasSpecChecksum(0));
+    };
+
+    const std::string snapshot_source = "shared_snapshot_src";
+    const std::string delta_source = "shared_delta_src";
+    proto::meta::ReportEventRequest snapshot =
+        MakeSnapshotRequest(host_, {{101, snapshot_source}, {102, snapshot_source}, {103, snapshot_source}});
+    snapshot.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(1)->mutable_specs(0)->set_checksum("crc");
+    ASSERT_EQ(EC_OK, CallReportEvent(snapshot, "shared_snapshot").first);
+    check_locations(103, snapshot_source, true);
+
+    proto::meta::ReportEventRequest delta = MakeAddRequest(host_, 101, delta_source);
+    *delta.add_events() = MakeAddRequest(host_, 102, delta_source).events(0);
+    *delta.add_events() = MakeAddRequest(host_, 104, delta_source).events(0);
+    ASSERT_EQ(EC_OK, CallReportEvent(delta, "shared_delta").first);
+    check_locations(104, delta_source, true);
+
+    // Oversized URIs bypass EventReportSpecPool and must not be shared across blocks to avoid double-charging.
+    const std::string oversized_source(513, 'o');
+    proto::meta::ReportEventRequest oversized_snapshot =
+        MakeSnapshotRequest(host_, {{101, oversized_source}, {102, oversized_source}, {105, oversized_source}});
+    oversized_snapshot.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(1)->mutable_specs(0)->set_checksum(
+        "crc");
+    ASSERT_EQ(EC_OK, CallReportEvent(oversized_snapshot, "oversized_snapshot").first);
+    check_locations(105, oversized_source, false);
+}
+
 TEST_F(SnapshotBatchTest, CompatibilityUrisKeepNormalizationAcrossBatches) {
     proto::meta::ReportEventRequest request =
         MakeSnapshotRequest(host_, {{105, "e"}, {102, "b"}, {104, "d"}, {101, "a"}, {103, "c"}});
@@ -15595,91 +15576,12 @@ TEST_F(SnapshotBatchTest, BlockedSnapshotDoesNotFenceOtherShardSnapshotReadOrBat
     }
 }
 
-TEST_F(SnapshotBatchTest, SimpleRejectsChecksumBeforeMutationAndSnapshotAdmission) {
-    const std::string instance = "simple_checksum_reject";
-    const std::pair<ErrorCode, std::string> registered =
-        cache_manager_->RegisterInstance(request_context_.get(),
-                                         "default",
-                                         instance,
-                                         64,
-                                         {LocationSpecInfo("tp0", 4096)},
-                                         {},
-                                         {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::optional<bool>(true));
-    ASSERT_EQ(EC_OK, registered.first);
-    const std::shared_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance);
-    ASSERT_NE(nullptr, indexer);
-    proto::meta::ReportEventRequest add = MakeAddRequest(host_, 101, "rejected_checksum");
-    add.set_instance_id(instance);
-    add.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_checksum("checksum");
-    const std::pair<ErrorCode, proto::meta::ReportEventResponse> add_result =
-        CallReportEvent(add, "checksum_add_reject");
-    EXPECT_EQ(EC_PARTIAL_OK, add_result.first);
-    EXPECT_EQ(proto::meta::UNSUPPORTED, add_result.second.header().status().code());
-    EXPECT_FALSE(event_backend_->IsNodeRegistered(instance, host_));
-    EXPECT_EQ(0u, indexer->GetKeyCount());
-
-    proto::meta::ReportEventRequest baseline = MakeSnapshotRequest(host_, {{101, "baseline"}});
-    baseline.set_instance_id(instance);
-    baseline.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(0)->mutable_specs(0)->set_checksum("");
-    const std::pair<ErrorCode, proto::meta::ReportEventResponse> baseline_result =
-        CallReportEvent(baseline, "checksum_empty_allowed");
-    ASSERT_EQ(EC_OK, baseline_result.first);
-    ASSERT_EQ(1u, indexer->GetKeyCount());
-    const uint64_t attempt = event_backend_->GetSnapshotAttemptEpoch({instance, host_});
-
-    proto::meta::ReportEventRequest snapshot =
-        MakeSnapshotRequest(host_, {{201, "a"}, {202, "b"}, {203, "c"}, {204, "d"}, {205, "e"}});
-    snapshot.set_instance_id(instance);
-    snapshot.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(4)->mutable_specs(0)->set_checksum(
-        "tail_checksum");
-    const std::pair<ErrorCode, proto::meta::ReportEventResponse> snapshot_result =
-        CallReportEvent(snapshot, "checksum_snapshot_tail_reject");
-    EXPECT_EQ(EC_PARTIAL_OK, snapshot_result.first);
-    EXPECT_EQ(proto::meta::UNSUPPORTED, snapshot_result.second.header().status().code());
-    EXPECT_EQ(baseline_result.second.committed_snapshot_version(), snapshot_result.second.committed_snapshot_version());
-    EXPECT_EQ(attempt, event_backend_->GetSnapshotAttemptEpoch({instance, host_}));
-    EXPECT_EQ(1u, indexer->GetKeyCount());
-}
-
-TEST_F(SnapshotBatchTest, OneSpecEnvUsesBatchedSnapshotWithUnchangedClientRequest) {
-    ScopedEnv env("kvcm.disable_write_session_for_one_spec", "true");
-    const std::pair<ErrorCode, std::string> registered =
-        cache_manager_->RegisterInstance(request_context_.get(),
-                                         "default",
-                                         "snapshot_one_spec",
-                                         64,
-                                         {LocationSpecInfo("tp0", 4096)},
-                                         {},
-                                         {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::nullopt);
-    ASSERT_EQ(EC_OK, registered.first);
-    const std::shared_ptr<const InstanceInfo> info =
-        registry_manager_->GetInstanceInfo(request_context_.get(), "snapshot_one_spec");
-    ASSERT_NE(nullptr, info);
-    ASSERT_TRUE(info->disable_write_session());
-    proto::meta::ReportEventRequest request =
-        MakeSnapshotRequest(host_, {{101, "a"}, {102, "b"}, {103, "c"}, {104, "d"}, {105, "e"}});
-    request.set_instance_id("snapshot_one_spec");
-    const std::pair<ErrorCode, proto::meta::ReportEventResponse> result = CallReportEvent(request, "batch_one_spec");
-    ASSERT_EQ(EC_OK, result.first);
-    EXPECT_FALSE(result.second.snapshot_required());
-    const std::shared_ptr<MetaIndexer> indexer =
-        cache_manager_->meta_indexer_manager_->GetMetaIndexer("snapshot_one_spec");
-    ASSERT_NE(nullptr, indexer);
-    EXPECT_EQ(5u, indexer->GetKeyCount());
-    EXPECT_EQ(5u, indexer->GetLocationCount());
-}
-
 TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDataAndLifetime) {
-    ScopedEnv env("kvcm.disable_write_session_for_one_spec", "true");
     registry_manager_->instance_group_configs_.at(registry_manager_->GetInstanceGroupName("test_instance"))
         ->cache_config_->meta_indexer_config_->SetMutexShardNum(64);
     registry_manager_->instance_group_configs_.at(registry_manager_->GetInstanceGroupName("test_instance"))
         ->cache_config_->meta_indexer_config_->SetBatchKeySize(64);
-    const std::string instance = "snapshot_concurrent_simple";
+    const std::string instance = "snapshot_concurrent";
     const std::pair<ErrorCode, std::string> registered =
         cache_manager_->RegisterInstance(request_context_.get(),
                                          "default",
@@ -15688,10 +15590,8 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
                                          {LocationSpecInfo("tp0", 4096)},
                                          {},
                                          {},
-                                         CacheManager::QueryType::QT_UNSPECIFIED,
-                                         std::nullopt);
+                                         CacheManager::QueryType::QT_UNSPECIFIED);
     ASSERT_EQ(EC_OK, registered.first);
-    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), instance)->disable_write_session());
     const std::shared_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance);
     ASSERT_NE(nullptr, indexer);
     const size_t reporter_count = 8;
@@ -15708,9 +15608,9 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
         }
         requests.push_back(MakeSnapshotRequest(hosts.back(), rows));
         requests.back().set_instance_id(instance);
-        ASSERT_EQ(EC_OK, CallReportEvent(requests.back(), "simple_snapshot_seed").first);
+        ASSERT_EQ(EC_OK, CallReportEvent(requests.back(), "snapshot_seed").first);
     }
-    RequestContext audit_context("simple_snapshot_audit");
+    RequestContext audit_context("snapshot_audit");
     LocationsPerKey initial;
     ASSERT_EQ(EC_OK, indexer->GetLocationValues(&audit_context, {20000}, initial).ec);
     ASSERT_EQ(1u, initial.size());
@@ -15723,7 +15623,7 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     const std::string writer_host = "192.168.16.100:8080";
     proto::meta::ReportEventRequest stable = MakeSnapshotRequest(writer_host, {{9000000, "stable"}});
     stable.set_instance_id(instance);
-    ASSERT_EQ(EC_OK, CallReportEvent(stable, "simple_stable_seed").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(stable, "stable_seed").first);
     std::promise<void> start;
     const std::shared_future<void> gate = start.get_future().share();
     std::vector<std::future<std::pair<ErrorCode, proto::meta::ReportEventResponse>>> snapshots;
@@ -15732,7 +15632,7 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
             gate.wait();
             std::pair<ErrorCode, proto::meta::ReportEventResponse> result{EC_ERROR, {}};
             for (size_t round = 0; round < 3; ++round) {
-                result = CallReportEvent(requests[reporter], "simple_concurrent_snapshot");
+                result = CallReportEvent(requests[reporter], "concurrent_snapshot");
                 if (result.first != EC_OK) {
                     return result;
                 }
@@ -15753,7 +15653,7 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
                 event->mutable_block_delete()->add_spec_names("tp0");
             }
             const std::pair<ErrorCode, proto::meta::ReportEventResponse> result =
-                CallReportEvent(request, "simple_concurrent_delta");
+                CallReportEvent(request, "concurrent_delta");
             if (result.first != EC_OK) {
                 return result.first;
             }
@@ -15763,7 +15663,7 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     std::future<ErrorCode> reader = std::async(std::launch::async, [&] {
         gate.wait();
         for (size_t round = 0; round < 128; ++round) {
-            RequestContext context("simple_concurrent_read");
+            RequestContext context("concurrent_read");
             const std::pair<ErrorCode, std::vector<CacheManager::HostCacheMatch>> result =
                 cache_manager_->GetHostCacheState(
                     &context, instance, CacheManager::QueryType::QT_PREFIX_MATCH, {9000000}, {}, 0, {});
@@ -15793,9 +15693,8 @@ TEST_F(SnapshotBatchTest, ConcurrentOneSpecSnapshotsWithReadsAndDeltasPreserveDa
     ASSERT_EQ(reporter_count, final.front().size());
     for (const CacheLocationConstPtr &location : final.front()) {
         EXPECT_EQ(create_times.at(location->id()), location->create_time());
-        ASSERT_EQ(1u, location->location_specs().size());
-        EXPECT_NE(std::string::npos,
-                  location->location_specs().front().uri().find("s_v=" + versions.at(location->id())));
+        ASSERT_EQ(1u, location->SpecCount());
+        EXPECT_NE(std::string::npos, location->SpecUriString(0).find("s_v=" + versions.at(location->id())));
     }
     EXPECT_EQ(1u, final[1].size());
     EXPECT_EQ(1u, final[2].size());

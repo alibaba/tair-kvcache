@@ -19,6 +19,7 @@ HOME_ADMIN_LOGGER_CONFIG=$CONFIG_PATH/home_admin_logger_config.conf
 KVCM_LOG_TARGET_DIR=/home/admin/logs/kvcm
 LOGGER_CONFIG=$DEFAULT_LOGGER_CONFIG
 BINARY=$BINARY_PATH/kv_cache_manager_bin
+DEFAULT_JEMALLOC_MALLOC_CONF="background_thread:true,dirty_decay_ms:3000,muzzy_decay_ms:0,metadata_thp:disabled,thp:never"
 BOOTSTRAP_RETRY_INTERVAL_SECONDS=5
 BOOTSTRAP_MAX_RETRIES=2
 BOOTSTRAP_FOLLOWER_EXIT_CODE=2
@@ -76,7 +77,9 @@ function configure_jemalloc() {
         *":$jemalloc_path:"*) ;;
         *) export LD_PRELOAD="$jemalloc_path${LD_PRELOAD:+:$LD_PRELOAD}" ;;
     esac
-    echo "jemalloc enabled: LD_PRELOAD=$LD_PRELOAD MALLOC_CONF=${MALLOC_CONF:-<unset>}"
+    # Prepend defaults so explicit MALLOC_CONF options take precedence.
+    export MALLOC_CONF="$DEFAULT_JEMALLOC_MALLOC_CONF${MALLOC_CONF:+,$MALLOC_CONF}"
+    echo "jemalloc enabled: LD_PRELOAD=$LD_PRELOAD MALLOC_CONF=$MALLOC_CONF"
 }
 
 function install_kvcm_ops() {
@@ -145,6 +148,7 @@ function use_home_admin_logger_config_if_writable() {
 }
 
 function start_server() {
+    configure_jemalloc
     echo "start server at: $BINARY"
     exec "$BINARY" -c "$DEFAULT_SERVER_CONFIG" -l "$LOGGER_CONFIG" "$@"
 }
@@ -335,7 +339,6 @@ function launch_server() {
 }
 
 function main() {
-    configure_jemalloc
     install_kvcm_ops
     use_home_admin_logger_config_if_writable || true
     ADMIN_URL=$(resolve_admin_url "$@") || return 1

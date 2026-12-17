@@ -275,13 +275,13 @@ std::uint64_t CacheReclaimer::SaturatingAdd(const std::uint64_t lhs, const std::
 
 std::uint64_t CacheReclaimer::GetLocationBytes(const CacheLocation &location) noexcept {
     std::uint64_t total = 0;
-    for (const auto &location_spec : location.location_specs()) {
-        DataStorageUri uri(location_spec.uri());
-        if (!uri.Valid()) {
-            continue;
-        }
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
         std::uint64_t size = 0;
-        uri.GetParamAs<std::uint64_t>("size", size);
+        if (!location.TryGetSpecSize(i, size)) {
+            size = 0;
+            StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUriView(i, scratch), "size", size);
+        }
         total = SaturatingAdd(total, size);
     }
     return total;
@@ -1220,8 +1220,8 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     const std::string &ins_gr = instance_info->instance_group_name();
 
     const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-    if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
-        LOG_WITH_ID(WARN, "meta indexer is nullptr or does not support write sessions");
+    if (meta_indexer == nullptr) {
+        LOG_WITH_ID(WARN, "meta indexer is nullptr");
         return false;
     }
 
@@ -1615,11 +1615,13 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
     }
     const auto loc_on_cold_storage = [&cold_storages](const CacheLocation &loc) -> bool {
-        if (cold_storages.empty() || loc.location_specs().empty()) {
+        if (cold_storages.empty() || !loc.HasSpecs()) {
             return false;
         }
+        std::string scratch;
         std::string_view hostname;
-        if (!StandardUri::ExtractHostName(loc.location_specs().front().uri(), hostname)) {
+        if (!loc.TryGetSpecHostName(0, hostname) &&
+            !StandardUri::ExtractHostName(loc.SpecUriView(0, scratch), hostname)) {
             return false;
         }
         return cold_storages.count(std::string(hostname)) > 0;
@@ -1631,26 +1633,26 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     const auto cold_locations_cover_specs =
         [&is_pending_location, &loc_on_cold_storage](
             const std::int64_t block_key, const CacheLocationMap &loc_map, const CacheLocation &source_loc) -> bool {
-        if (source_loc.location_specs().empty()) {
+        if (!source_loc.HasSpecs()) {
             return false;
         }
-        for (const auto &source_spec : source_loc.location_specs()) {
+        for (size_t i = 0; i < source_loc.SpecCount(); ++i) {
+            const std::string &name = source_loc.SpecName(i);
             const bool covered =
-                std::any_of(loc_map.begin(),
-                            loc_map.end(),
-                            [&is_pending_location, &loc_on_cold_storage, block_key, &source_spec](const auto &entry) {
-                                const auto &loc_ptr = entry.second;
-                                if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
-                                    IsEventReportStorageType(loc_ptr->type()) ||
-                                    is_pending_location(block_key, loc_ptr->id()) || !loc_on_cold_storage(*loc_ptr)) {
-                                    return false;
-                                }
-                                return std::any_of(loc_ptr->location_specs().begin(),
-                                                   loc_ptr->location_specs().end(),
-                                                   [&source_spec](const auto &cold_spec) {
-                                                       return cold_spec.name() == source_spec.name();
-                                                   });
-                            });
+                std::any_of(loc_map.begin(), loc_map.end(), [&](const CacheLocationMap::value_type &entry) {
+                    const CacheLocationConstPtr &loc_ptr = entry.second;
+                    if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
+                        IsEventReportStorageType(loc_ptr->type()) || is_pending_location(block_key, loc_ptr->id()) ||
+                        !loc_on_cold_storage(*loc_ptr)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < loc_ptr->SpecCount(); ++j) {
+                        if (loc_ptr->SpecName(j) == name) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
             if (!covered) {
                 return false;
             }
@@ -1838,8 +1840,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
         // Yield keys with no deletable locations so later samples can reach
         // other cold candidates, regardless of the rejected location types.
-        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-            indexer && indexer->SupportsWriteSession() && !rejected_keys.empty()) {
+        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer && !rejected_keys.empty()) {
             METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(rejected_keys);
         }
     }
@@ -1963,10 +1964,7 @@ void CacheReclaimer::TryMigrateOnGroup(
             }
             const std::shared_ptr<MetaIndexer> eligible_indexer =
                 meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-            if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
-                continue;
-            }
-            if (instance_info == nullptr) {
+            if (!eligible_indexer) {
                 continue;
             }
             // Copy-only route 没有 fallback Mark 可做。异步化后无法在本线程获知每个 Job
@@ -2230,17 +2228,11 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
         if (!instance_info) {
             continue;
         }
-        const std::shared_ptr<MetaIndexer> eligible_indexer =
-            meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-        if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
-            continue;
-        }
-
         const std::string &ins_id = instance_info->instance_id();
         const std::string &ins_gr = instance_info->instance_group_name();
         const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
-            LOG_WITH_ID(WARN, "meta indexer is nullptr or does not support write sessions");
+        if (meta_indexer == nullptr) {
+            LOG_WITH_ID(WARN, "meta indexer is nullptr");
             continue;
         }
 
@@ -2492,7 +2484,7 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
         const std::string &ins_id = instance_info->instance_id();
         const std::string &ins_gr = instance_info->instance_group_name();
         const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
+        if (meta_indexer == nullptr) {
             LOG_WITH_ID(WARN, "skip instance without meta indexer when building fair reclaim plan");
             continue;
         }
@@ -2819,7 +2811,7 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
         }
         const std::shared_ptr<MetaIndexer> eligible_indexer =
             meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-        if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
+        if (!eligible_indexer) {
             continue;
         }
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();

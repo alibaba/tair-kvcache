@@ -333,6 +333,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         auto &need_delete_location_ids = task.location_ids[i];
 
         std::vector<MetaSearcher::LocationCADTask> cad_tasks;
+        std::string scratch;
 
         for (auto &location_id : need_delete_location_ids) {
             auto iter = location_map.find(location_id);
@@ -343,17 +344,13 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 continue;
             }
             if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
-                for (const auto &loc_spec : iter->second->location_specs()) {
-                    DataStorageUri uri(loc_spec.uri());
+                for (size_t j = 0; j < iter->second->SpecCount(); ++j) {
+                    DataStorageUri uri(iter->second->SpecUriView(j, scratch));
                     if (uri.Valid()) {
                         const std::string &storage_unique_name = uri.GetHostName();
                         if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
                             cached_storage_name = storage_unique_name;
                             cached_storage_vec = &delete_uris_by_unique_name[cached_storage_name];
-                            if (cached_storage_vec->empty()) {
-                                cached_storage_vec->reserve(task.block_keys.size() *
-                                                            iter->second->location_specs().size());
-                            }
                         }
                         cached_storage_vec->emplace_back(std::move(uri));
                     }
@@ -696,9 +693,11 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
     if (!data_storage_manager_ || IsEventReportStorageType(location.type())) {
         return false;
     }
-    for (const auto &loc_spec : location.location_specs()) {
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
         std::string_view hostname;
-        if (!StandardUri::ExtractHostName(loc_spec.uri(), hostname)) {
+        if (!location.TryGetSpecHostName(i, hostname) &&
+            !StandardUri::ExtractHostName(location.SpecUriView(i, scratch), hostname)) {
             continue;
         }
         std::string storage_unique_name(hostname);

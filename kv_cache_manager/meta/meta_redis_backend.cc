@@ -203,8 +203,7 @@ std::vector<ErrorCode> MetaRedisBackend::Get(RequestContext *request_context,
         if (results[i] != EC_OK) {
             continue;
         }
-        ErrorCode ec = codec_.DeserializeFieldMap(
-            field_maps[i], out_locations[i], &out_properties[i], &id_interner_, &name_interner_);
+        ErrorCode ec = codec_.DeserializeFieldMap(field_maps[i], out_locations[i], &out_properties[i]);
         if (ec != EC_OK) {
             KVCM_LOG_ERROR("get deserialize failed, key[%ld], instance[%s]", keys[i], instance_id_.c_str());
             results[i] = ec;
@@ -236,8 +235,7 @@ std::vector<ErrorCode> MetaRedisBackend::GetLocations(RequestContext *request_co
         if (results[i] != EC_OK) {
             continue;
         }
-        ErrorCode ec =
-            codec_.DeserializeFieldMap(field_maps[i], out_locations[i], nullptr, &id_interner_, &name_interner_);
+        ErrorCode ec = codec_.DeserializeFieldMap(field_maps[i], out_locations[i], nullptr);
         if (ec != EC_OK) {
             KVCM_LOG_ERROR("get locations deserialize failed, key[%ld], instance[%s]", keys[i], instance_id_.c_str());
             results[i] = ec;
@@ -296,8 +294,7 @@ std::vector<std::vector<ErrorCode>> MetaRedisBackend::GetLocations(RequestContex
                 continue;
             }
             auto location = std::make_shared<CacheLocation>();
-            if (!codec_.DeserializeLocation(
-                    location_ids[i][j], it->second, &id_interner_, &name_interner_, *location)) {
+            if (!codec_.DeserializeLocation(location_ids[i][j], it->second, *location)) {
                 results[i][j] = EC_CORRUPTION;
                 continue;
             }

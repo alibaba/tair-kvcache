@@ -17,6 +17,8 @@
 
 namespace kv_cache_manager {
 
+class LocationSpecStorage;
+
 struct StorageCapacitySnapshot {
     // -1 is unknown; a successful zero is authoritative.
     int64_t capacity = -1;
@@ -197,6 +199,11 @@ public:
     // not be retained after returning or captured by asynchronous callbacks.
     virtual std::vector<bool> MightExist(const std::vector<std::string_view> &storage_uris) {
         return std::vector<bool>(storage_uris.size(), true);
+    }
+    virtual bool SupportsMightExistSpecs() const noexcept { return false; }
+    // Return one result per location in input order. The pointers are borrowed only for this call.
+    virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        return std::vector<bool>(storages.size(), true);
     }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;

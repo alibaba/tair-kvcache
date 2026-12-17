@@ -59,9 +59,6 @@ cc_library(
         "meta_storage_backend_factory.h",
     ],
     deps = [
-        "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
-        "//kv_cache_manager/meta/simple:simple_kv_cache_backend",
         ":cache_location",
         ":common",
         ":meta_storage_backend_manager",
@@ -150,7 +147,6 @@ cc_library(
         "//kv_cache_manager/common",
         "//kv_cache_manager/common/hash",
         "//kv_cache_manager/common:standard_uri",
-        "//kv_cache_manager/data_storage:snapshot_uri_utils",
     ],
 )
 
@@ -165,9 +161,12 @@ cc_library(
     deps = [
         ":common",
         "//kv_cache_manager/common",
-        "//kv_cache_manager/common:string_util",
+        "//kv_cache_manager/common:logger",
         "//kv_cache_manager/data_storage:common_define",
+        "//kv_cache_manager/meta/spec_storage:location_spec_storage",
+        "//kv_cache_manager/meta/spec_storage:location_spec_storage_api",
         "@com_google_protobuf//:protobuf",
+        "@rapidjson",
     ],
 )
 
@@ -238,6 +237,7 @@ cc_library(
         ":meta_cache_base_backend",
         ":utils",
         "//kv_cache_manager/common:lru_cache",
+        "//kv_cache_manager/common:memory_util",
         "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/common:string_util",
         "//kv_cache_manager/metrics:revisit_interval_histogram",

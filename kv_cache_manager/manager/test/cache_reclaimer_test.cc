@@ -150,6 +150,7 @@ using ins_group_ptr_vec = std::vector<std::shared_ptr<const InstanceGroup>>;
 ErrorCode list_ins_group_result;
 ins_group_ptr_vec instance_groups;
 int list_ins_group_call_counter;
+std::vector<std::chrono::steady_clock::time_point> list_ins_group_call_times;
 std::mutex list_ins_group_mut;
 
 std::shared_ptr<InstanceGroup> InstanceGroupFactory() {
@@ -217,6 +218,7 @@ std::shared_ptr<InstanceGroup> InstanceGroupFactory() {
 std::pair<ErrorCode, ins_group_ptr_vec> RegistryManager_ListInstanceGroup_stub(void *obj, RequestContext *rc) {
     std::lock_guard<std::mutex> lock(list_ins_group_mut);
     ++list_ins_group_call_counter;
+    list_ins_group_call_times.push_back(std::chrono::steady_clock::now());
     return std::make_pair(list_ins_group_result, instance_groups);
 }
 
@@ -623,6 +625,7 @@ public:
         // set up the global testing facilities
         list_ins_group_result = ErrorCode::EC_OK;
         list_ins_group_call_counter = 0;
+        list_ins_group_call_times.clear();
         instance_groups.emplace_back(InstanceGroupFactory());
 
         list_ins_info_result = ErrorCode::EC_OK;
@@ -3490,48 +3493,19 @@ TEST_F(CacheReclaimerTest, TestCronJobAdaptiveSleepIntervalRecovery) {
     batch_get_loc_out_maps = MakeServingLocationMaps(cache_reclaimer_->GetBatchingSize(request_context_.get()));
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
 
-    // worker thread should first sleep for 10ms then do the reclaiming
-    // multiple times with 0 sleep interval in between
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-
+    ASSERT_TRUE(WaitUntilSubmittedDelRequests());
     {
-        // worker thread still running
         std::lock_guard<std::mutex> lock(list_ins_group_mut);
-
-        // update the trigger strategy to *not* trigger the reclaiming
-        instance_groups.clear();
-        const auto ins_group = InstanceGroupFactory();
-        instance_groups.emplace_back(ins_group);
-
-        // reset the stub call counter
+        instance_groups = {InstanceGroupFactory()};
         list_ins_group_call_counter = 0;
-        KVCM_LOG_INFO("list_ins_group_call_counter reset to: %d", list_ins_group_call_counter);
+        list_ins_group_call_times.clear();
     }
 
-    // verify the sleep interval is recovered to 10ms
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    cache_reclaimer_->Stop(); // join the worker thread
-
-    // the worker thread is synchronised by join(), so the count should
-    // be (at most) 2 if sleep interval reverting is working
-    //
-    // [1st turn to not triggered]
-    // <sleep interval recovered to 10ms>
-    //       |
-    //       |
-    //   sleep 10ms
-    //       |
-    //       |
-    //       V
-    // [2nd not triggered]
-    //       |
-    //       |
-    // sleep 6ms (stopping requested by main thread)
-    //       |
-    //       |
-    //       V
-    //    [finish]
-    ASSERT_GE(2, list_ins_group_call_counter);
+    // Measure the worker's interval even if the test thread misses several rounds.
+    EXPECT_TRUE(WaitUntil([this] { return ListInstanceGroupCallCount() >= 2; }));
+    cache_reclaimer_->Stop();
+    ASSERT_GE(list_ins_group_call_times.size(), 2u);
+    EXPECT_GE(list_ins_group_call_times[1] - list_ins_group_call_times[0], std::chrono::milliseconds(10));
 }
 
 TEST_F(CacheReclaimerTest, TestGenTraceID) {
@@ -3767,14 +3741,27 @@ TEST_F(CacheReclaimerTest, TestAsyncDeleteStateIsInstanceIsolatedAndReleasedOnTe
 }
 
 TEST_F(CacheReclaimerTest, TestFilterLocationCreditsNormalizeTypeAndPredictKeysConservatively) {
+    struct SizeStorage final : LocationSpecStorage {
+        size_t SpecCount() const noexcept override { return 2; }
+        uint32_t SpecNameId(size_t i) const noexcept override { return name_ids[i]; }
+        bool TryGetSpecSize(size_t i, uint64_t &size) const noexcept override {
+            size = 10;
+            return i == 0;
+        }
+        void AppendSpecUri(size_t i, std::string &out) const override {
+            EXPECT_EQ(1u, i);
+            out.append("nfs://store/unknown?size=not-a-number");
+        }
+        size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
+        uint32_t name_ids[2] = {SpecNameTable::Default().Intern("tp0"), SpecNameTable::Default().Intern("tp1")};
+    };
     const auto instance = InstanceInfoFactory();
+    auto hf3fs = std::make_shared<CacheLocation>(
+        "hf3fs", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_HF3FS, 2, std::vector<LocationSpec>{});
+    hf3fs->set_spec_storage(std::make_shared<SizeStorage>());
     batch_get_loc_out_maps = {
         CacheLocationMap{
-            {"hf3fs",
-             MakeCacheLocation("hf3fs",
-                               CacheLocationStatus::CLS_SERVING,
-                               DataStorageType::DATA_STORAGE_TYPE_HF3FS,
-                               "nfs://store/hf3fs?size=10")},
+            {"hf3fs", hf3fs},
             {"vcns",
              MakeCacheLocation("vcns",
                                CacheLocationStatus::CLS_SERVING,

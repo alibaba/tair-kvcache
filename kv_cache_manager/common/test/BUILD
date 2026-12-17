@@ -301,3 +301,12 @@ cc_test(
         "//kv_cache_manager/common:unittest",
     ],
 )
+
+cc_test(
+    name = "MemoryUtilTest",
+    srcs = ["memory_util_test.cc"],
+    deps = [
+        "//kv_cache_manager/common:memory_util",
+        "//kv_cache_manager/common:unittest",
+    ],
+)

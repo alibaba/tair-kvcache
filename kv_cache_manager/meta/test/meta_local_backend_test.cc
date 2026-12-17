@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "kv_cache_manager/common/cache/lru_cache.h"
+#include "kv_cache_manager/common/memory_util.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/meta/common.h"
@@ -393,7 +394,12 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUri) {
     auto backend = std::make_shared<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, backend->Init("test_instance_uri_all", config));
     ASSERT_EQ(EC_OK, backend->Open());
-    ASSERT_EQ(1024 * 1024 * 1024, backend->cache_->GetCapacity());
+    size_t expected_capacity = 1024 * 1024 * 1024;
+    uint64_t total_memory_bytes = 0;
+    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
+        expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
+    }
+    ASSERT_EQ(expected_capacity, backend->cache_->GetCapacity());
     uint32_t expected_shard_mask = (1 << 4) - 1;
     ASSERT_EQ(expected_shard_mask, backend->shard_mask_);
     ASSERT_EQ(31u, backend->item_mutex_shard_mask_);
@@ -414,7 +420,12 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUriEmpty) {
     auto backend = std::make_shared<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, backend->Init("test_instance_uri_empty", config));
     ASSERT_EQ(EC_OK, backend->Open());
-    ASSERT_EQ(META_LOCAL_BACKEND_DEFAULT_CAPACITY * 1024 * 1024, backend->cache_->GetCapacity());
+    size_t expected_capacity = META_LOCAL_BACKEND_DEFAULT_CAPACITY * 1024 * 1024;
+    uint64_t total_memory_bytes = 0;
+    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
+        expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
+    }
+    ASSERT_EQ(expected_capacity, backend->cache_->GetCapacity());
     uint32_t expected_shard_mask = (1 << META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS) - 1;
     ASSERT_EQ(expected_shard_mask, backend->shard_mask_);
     ASSERT_EQ((1u << META_LOCAL_BACKEND_DEFAULT_NUM_ITEM_MUTEX_SHARD_BITS) - 1, backend->item_mutex_shard_mask_);
@@ -423,6 +434,34 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUriEmpty) {
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), PutWithFieldMaps(backend.get(), {1}, {{{PROPERTY_URI, "uri1"}}}));
     AssertGetProperties(backend.get(), {1}, {PROPERTY_URI}, {EC_OK}, {{{PROPERTY_URI, "uri1"}}});
 
+    ASSERT_EQ(EC_OK, backend->Close());
+}
+
+TEST_F(MetaLocalBackendTest, TestClampCapacityToSystemMemory) {
+    constexpr uint64_t kGiB = uint64_t{1} << 30;
+    EXPECT_EQ(40 * kGiB, MetaLocalBackend::ClampCapacityBytes(40 * kGiB, 100 * kGiB));
+    EXPECT_EQ(85 * kGiB, MetaLocalBackend::ClampCapacityBytes(85 * kGiB, 100 * kGiB));
+    EXPECT_EQ(85 * kGiB, MetaLocalBackend::ClampCapacityBytes(120 * kGiB, 100 * kGiB));
+    EXPECT_EQ(4 * kGiB, MetaLocalBackend::ClampCapacityBytes(4 * kGiB, 0));
+    EXPECT_EQ(1u, MetaLocalBackend::ClampCapacityBytes(1024, 1));
+
+    auto overflow_config = std::make_shared<MetaStorageBackendConfig>();
+    overflow_config->SetStorageUri("local://?capacity=18446744073709551615");
+    auto overflow_backend = std::make_shared<MetaLocalBackend>();
+    ASSERT_EQ(EC_BADARGS, overflow_backend->Init("test_instance_capacity_overflow", overflow_config));
+
+    uint64_t total_memory_bytes = 0;
+    ASSERT_TRUE(ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes));
+    const size_t oversized_mb = static_cast<size_t>(total_memory_bytes / (1024ULL * 1024ULL)) + 1024;
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetStorageUri("local://?capacity=" + std::to_string(oversized_mb));
+    auto backend = std::make_shared<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, backend->Init("test_instance_capacity_clamp", config));
+    ASSERT_EQ(EC_OK, backend->Open());
+    const size_t configured_bytes = oversized_mb * 1024ULL * 1024ULL;
+    const size_t expected_bytes = MetaLocalBackend::ClampCapacityBytes(configured_bytes, total_memory_bytes);
+    EXPECT_LT(expected_bytes, configured_bytes);
+    EXPECT_EQ(expected_bytes, backend->cache_->GetCapacity());
     ASSERT_EQ(EC_OK, backend->Close());
 }
 

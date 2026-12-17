@@ -22,8 +22,10 @@ public:
         std::string unique_name;
     };
 
-    CacheLocationConstPtr SelectForMatchFromMap(const SelectLocationPolicy &policy, const CacheLocationMap &locations,
-                                                const CheckLocDataExistFunc &check, std::vector<std::string> &prune_ids) {
+    CacheLocationConstPtr SelectForMatchFromMap(const SelectLocationPolicy &policy,
+                                                const CacheLocationMap &locations,
+                                                const CheckLocDataExistFunc &check,
+                                                std::vector<std::string> &prune_ids) {
         CacheLocationVector values;
         values.reserve(locations.size());
         for (const auto &entry : locations) {
@@ -113,7 +115,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatch) {
             CacheLocationConstPtr location =
                 SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
-            ASSERT_THAT(location->location_specs().front().uri(),
+            ASSERT_THAT(location->SpecUriString(0),
                         AnyOf(HasSubstr("3fs_01"), HasSubstr("3fs_02"), HasSubstr("nfs_01")));
         }
     }
@@ -128,7 +130,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
         for (const auto &id : prune_loc_ids) {
             ASSERT_EQ(location_map.at(id)->status(), CLS_SERVING);
@@ -146,7 +148,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
             CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-            ASSERT_FALSE(location->location_specs().empty());
+            ASSERT_TRUE(location->HasSpecs());
             ASSERT_THAT(location->type(), AnyOf(D_NFS, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
             ASSERT_EQ(location_map.at(prune_loc_ids[0])->type(), D_3FS);
@@ -161,7 +163,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
         // only the CLS_SERVING entry is checked; it is stale and pruned
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 1u);
         ASSERT_EQ(location_map.at(prune_loc_ids[0])->status(), CLS_SERVING);
     }
@@ -172,7 +174,7 @@ TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatchWithStale
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 1u);
     }
 }
@@ -314,7 +316,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatch) {
             CacheLocationConstPtr location =
                 SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_MOONCAKE));
-            ASSERT_THAT(location->location_specs().front().uri(),
+            ASSERT_THAT(location->SpecUriString(0),
                         AnyOf(HasSubstr("3fs_01"), HasSubstr("mooncake_01"), HasSubstr("mooncake_02")));
         }
     }
@@ -335,7 +337,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
     // (b) mix of stale and valid ->
@@ -351,7 +353,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
             CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-            ASSERT_FALSE(location->location_specs().empty());
+            ASSERT_TRUE(location->HasSpecs());
             ASSERT_THAT(location->type(), AnyOf(D_MOONCAKE, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
             ASSERT_EQ(location_map.at(prune_loc_ids[0])->type(), D_3FS);
@@ -364,7 +366,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         // only the CLS_SERVING mooncake entry is pruned
         ASSERT_EQ(prune_loc_ids.size(), 1u);
         ASSERT_EQ(location_map.at(prune_loc_ids[0])->status(), CLS_SERVING);
@@ -376,7 +378,7 @@ TEST_F(SelectLocationPolicyTest, TestDynamicWeightSLPolicySelectForMatchWithStal
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         // both are CLS_SERVING and stale, both pruned (weight check
         // happens after the stale-data check)
         ASSERT_EQ(prune_loc_ids.size(), 2u);
@@ -495,7 +497,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
             CacheLocationConstPtr location =
                 SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_MEMPOOL, D_3FS, D_NFS));
-            ASSERT_THAT(location->location_specs().front().uri(),
+            ASSERT_THAT(location->SpecUriString(0),
                         AnyOf(HasSubstr("pace_01"), HasSubstr("3fs_01"), HasSubstr("nfs_01")));
         }
     }
@@ -506,7 +508,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
             CacheLocationConstPtr location =
                 SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
-            ASSERT_THAT(location->location_specs().front().uri(), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
+            ASSERT_THAT(location->SpecUriString(0), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
         }
     }
     {
@@ -518,7 +520,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatch)
             CacheLocationConstPtr location =
                 SelectForMatchFromMap(policy, location_map, dummy_check_loc_data_exist, dummy_loc_ids);
             ASSERT_THAT(location->type(), AnyOf(D_3FS, D_NFS));
-            ASSERT_THAT(location->location_specs().front().uri(), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
+            ASSERT_THAT(location->SpecUriString(0), AnyOf(HasSubstr("3fs_01"), HasSubstr("nfs_01")));
         }
     }
 }
@@ -547,7 +549,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         }
         const CacheLocationVector values{locations.at("first"), locations.at("zero")};
         EXPECT_THAT(policy.SelectForMatch({values.begin() + 1, values.end()}, nullptr, dummy_loc_ids),
-                    Pointee(Property(&CacheLocation::location_specs, IsEmpty())));
+                    Pointee(Property(&CacheLocation::HasSpecs, false)));
     }
     // (a) all CLS_SERVING stale ->
     //     all pruned, returns nullptr
@@ -556,7 +558,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
     // (b) mix of stale and valid ->
@@ -571,7 +573,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         for (int i = 0; i < 100; ++i) {
             std::vector<std::string> prune_loc_ids;
             CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-            ASSERT_FALSE(location->location_specs().empty());
+            ASSERT_TRUE(location->HasSpecs());
             ASSERT_THAT(location->type(), AnyOf(D_NFS, D_MEMPOOL));
             ASSERT_EQ(prune_loc_ids.size(), 1u);
             ASSERT_EQ(location_map.at(prune_loc_ids[0])->type(), D_3FS);
@@ -584,7 +586,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         // only the CLS_SERVING nfs entry is pruned
         ASSERT_EQ(prune_loc_ids.size(), 1u);
         ASSERT_EQ(location_map.at(prune_loc_ids[0])->status(), CLS_SERVING);
@@ -596,7 +598,7 @@ TEST_F(SelectLocationPolicyTest, TestNamedStorageWeightedSLPolicySelectForMatchW
         auto stale_check = [](const CacheLocation &) -> bool { return false; };
         std::vector<std::string> prune_loc_ids;
         CacheLocationConstPtr location = SelectForMatchFromMap(policy, location_map, stale_check, prune_loc_ids);
-        ASSERT_TRUE(location->location_specs().empty());
+        ASSERT_FALSE(location->HasSpecs());
         ASSERT_EQ(prune_loc_ids.size(), 2u);
     }
 }

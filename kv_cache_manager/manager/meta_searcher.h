@@ -71,7 +71,7 @@ public:
         const std::vector<std::string> *logical_hosts = nullptr;
     };
     using CheckEventReportLocationFunc =
-        std::function<bool(const CacheLocationReadView &location, HostCacheLocationInfo &out_info)>;
+        std::function<bool(const CacheLocation &location, HostCacheLocationInfo &out_info)>;
     using ListHostCacheCandidateHostsFunc =
         std::function<std::vector<std::string>(const std::vector<std::string> &medium_filter)>;
     using MissingStorageLocations = std::unordered_set<const CacheLocation *>;
@@ -184,15 +184,16 @@ public:
                                   const std::vector<std::string> &requested_spec_names,
                                   const BlockMask &input_mask,
                                   const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
-    ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
-                                            const KeyVector &keys,
-                                            LocationsPerKey &out_locations,
-                                            SelectLocationPolicy *policy,
-                                            const std::vector<BackendSelector> &selectors,
-                                            const std::vector<std::string> &requested_spec_names,
-                                            const BlockMask &input_mask,
-                                            const CheckLocDataExistFunc &check_loc_data_exist,
-                                            const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
+    ErrorCode
+    BatchGetBestLocationByBackend(RequestContext *request_context,
+                                  const KeyVector &keys,
+                                  LocationsPerKey &out_locations,
+                                  SelectLocationPolicy *policy,
+                                  const std::vector<BackendSelector> &selectors,
+                                  const std::vector<std::string> &requested_spec_names,
+                                  const BlockMask &input_mask,
+                                  const CheckLocDataExistFunc &check_loc_data_exist,
+                                  const FindMissingStorageLocationsFunc &find_missing_storage_locations) const;
     ErrorCode BatchGetBestLocationByBackendWithStorageCheck(
         RequestContext *request_context,
         const KeyVector &keys,
@@ -264,8 +265,14 @@ public:
                                        const std::vector<std::string> &medium_filter,
                                        const std::vector<LocationSpecGroup> &location_spec_groups,
                                        std::vector<HostCacheMatch> &out_matches) const {
-        return PrefixMatchWithSwaByHost(
-            request_context, keys, window_blocks, use_eagle_pop, medium_filter, location_spec_groups, out_matches, nullptr);
+        return PrefixMatchWithSwaByHost(request_context,
+                                        keys,
+                                        window_blocks,
+                                        use_eagle_pop,
+                                        medium_filter,
+                                        location_spec_groups,
+                                        out_matches,
+                                        nullptr);
     }
     ErrorCode PrefixMatchWithSwaByHost(RequestContext *request_context,
                                        const KeyVector &keys,
@@ -342,6 +349,9 @@ public:
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
         std::optional<PrevalidatedTotalSize> prevalidated_total_size;
+        bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] size_t SpecCount() const noexcept { return specs.size(); }
         [[nodiscard]] const LocationSpec &SpecAt(size_t index) const noexcept { return specs[index]; }
@@ -404,6 +414,9 @@ public:
         // value inline so a 20K-block request does not allocate 20K one-item
         // vectors; generic/multi-spec callers continue using specs unchanged.
         std::optional<LocationSpec> inline_spec;
+        bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -475,6 +488,7 @@ public:
         std::vector<std::string> spec_names;
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
+        bool location_id_retained = false;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -506,10 +520,7 @@ public:
     struct LocationUpdateTask {
         std::string location_id;
         CacheLocationStatus new_status;
-        struct SpecChecksum {
-            std::string location_spec_name;
-            std::string checksum;
-        };
+        using SpecChecksum = CacheLocation::SpecChecksumUpdate;
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;
