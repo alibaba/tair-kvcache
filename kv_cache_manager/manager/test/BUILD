@@ -95,6 +95,23 @@ cc_test(
 )
 
 cc_test(
+    name = "ReplicationTriggerTest",
+    srcs = [
+        "replication_trigger_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    data = [],
+    linkstatic = True,
+    deps = [
+        "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/event:event_publisher",
+        "//kv_cache_manager/manager:migration_manager",
+        "//kv_cache_manager/manager:replication_trigger",
+        "@cpp_stub",
+    ],
+)
+
+cc_test(
     name = "MetaSearcherTest",
     srcs = [
         "meta_searcher_test.cc",

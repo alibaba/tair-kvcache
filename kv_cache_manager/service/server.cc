@@ -184,6 +184,8 @@ void Server::OnBecomeLeader() {
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
+    // 副本复制通过 MigrationManager 提交，必须在它之后启动。
+    cache_manager_->StartReplicationTrigger();
 
     if (leader_elector_->RunIfCurrentPromotionValid([this]() {
             meta_impl_->EnableLeaderOnlyRequests();
@@ -213,6 +215,8 @@ void Server::OnNoLongerLeader() {
     admin_impl_->WaitForAllLeaderOnlyRequestsToComplete();
 
     cache_manager_->JoinCacheGarbageCollector();
+    // 先停打标（不再产生新的复制提交），再停它依赖的 MigrationManager。
+    cache_manager_->StopReplicationTrigger();
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
     cache_manager_->StopMigrationManager();

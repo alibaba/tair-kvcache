@@ -40,6 +40,7 @@
 #include "kv_cache_manager/manager/meta_searcher_manager.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
+#include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/manager/startup_config_loader.h"
 #include "kv_cache_manager/manager/write_location_manager.h"
@@ -294,6 +295,34 @@ bool CountPerLocState(void * /*obj*/,
 namespace remove_instance_trim_stub {
 ErrorCode Fail(void * /*obj*/, RequestContext * /*request_context*/, size_t /*scan_batch_size*/) { return EC_ERROR; }
 } // namespace remove_instance_trim_stub
+
+// 捕获 GetCacheLocationsByBackend 的副本复制打标入参。FilterLocationSpecByName 是 COW
+// （另建对象再替换指针），因此这里持有的 shared_ptr 在钩子返回后仍指向未过滤的原始
+// location，可直接用来断言「打标发生在过滤之前」。
+namespace replication_batch_hook_stub {
+bool called = false;
+std::string instance_id;
+KeyVector query_keys;
+LocationsPerKey locations_per_key;
+
+void Reset() {
+    called = false;
+    instance_id.clear();
+    query_keys.clear();
+    locations_per_key.clear();
+}
+
+void OnCacheLocationBatchServed_stub(void * /*obj*/,
+                                     const std::string &captured_instance_id,
+                                     const KeyVector &captured_query_keys,
+                                     const LocationsPerKey &captured_locations,
+                                     const std::string & /*trace_id*/) {
+    called = true;
+    instance_id = captured_instance_id;
+    query_keys = captured_query_keys;
+    locations_per_key = captured_locations;
+}
+} // namespace replication_batch_hook_stub
 
 class FailFinalIndexDeleteRegistryBackend : public RegistryLocalBackend {
 public:
@@ -10991,6 +11020,106 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
     }
 
     dsm->storage_map_.erase("event_report_default");
+}
+
+// GetCacheLocationsByBackend 不经过 GetCacheLocation，必须自带副本复制打标；打标还要
+// 发生在逐 key 的 FilterLocationSpecByName 与 std::move 之前，排空判定才看得到完整的
+// spec 集合，且看到的正是最终交给调用方的那批 location 对象。
+TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendMarksBeforeSpecFilter) {
+    const std::string instance_id = "replication_mark_instance";
+    auto expected_reg = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
+    ASSERT_EQ(expected_reg,
+              cache_manager_->RegisterInstance(request_context_.get(),
+                                               "default",
+                                               instance_id,
+                                               64,
+                                               createLocationSpecInfos(),
+                                               createModelDeployment(),
+                                               std::vector<LocationSpecGroup>(),
+                                               CacheManager::QueryType::QT_UNSPECIFIED));
+
+    const std::vector<int64_t> keys{11, 12};
+    {
+        auto [write_ec, swci] =
+            cache_manager_->StartWriteCache(request_context_.get(), instance_id, keys, {}, {}, 100000000);
+        ASSERT_EQ(EC_OK, write_ec);
+        BlockMask bm = static_cast<size_t>(keys.size());
+        ASSERT_EQ(EC_OK,
+                  cache_manager_->FinishWriteCache(request_context_.get(), instance_id, swci.write_session_id(), bm));
+    }
+
+    replication_batch_hook_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(ReplicationTrigger, OnCacheLocationBatchServed),
+             replication_batch_hook_stub::OnCacheLocationBatchServed_stub);
+
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
+    };
+    const BlockMask query_mask = static_cast<size_t>(0);
+
+    // 第一次不带 spec 过滤：打标看到完整 spec 集合，且与返回值是同一批对象。
+    auto [ec, locs] = cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                                 instance_id,
+                                                                 CacheManager::QueryType::QT_BATCH_GET,
+                                                                 keys,
+                                                                 {},
+                                                                 query_mask,
+                                                                 0,
+                                                                 {},
+                                                                 selectors);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_TRUE(replication_batch_hook_stub::called);
+    ASSERT_EQ(instance_id, replication_batch_hook_stub::instance_id);
+    ASSERT_EQ(keys, replication_batch_hook_stub::query_keys);
+    ASSERT_EQ(keys.size(), replication_batch_hook_stub::locations_per_key.size());
+    ASSERT_EQ(keys.size(), locs.size());
+
+    const auto &marked_first = replication_batch_hook_stub::locations_per_key[0];
+    ASSERT_EQ(1u, marked_first.size());
+    ASSERT_TRUE(marked_first[0] != nullptr);
+    const size_t full_spec_count = marked_first[0]->SpecCount();
+    ASSERT_GT(full_spec_count, 1u);
+    const std::string spec_name = marked_first[0]->SpecName(0);
+    ASSERT_FALSE(spec_name.empty());
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &marked = replication_batch_hook_stub::locations_per_key[i];
+        ASSERT_EQ(1u, marked.size()) << "key index=" << i;
+        ASSERT_TRUE(marked[0] != nullptr) << "key index=" << i;
+        ASSERT_EQ(full_spec_count, marked[0]->SpecCount()) << "key index=" << i;
+        ASSERT_EQ(1u, locs[i].cache_locations_view().size()) << "key index=" << i;
+        // 钩子拿到的就是随后被 std::move 进返回值的那个对象：打标发生在交出所有权之前。
+        ASSERT_EQ(marked[0].get(), locs[i].raw_cache_locations_[0].get()) << "key index=" << i;
+    }
+
+    // 第二次逐 key 点名一个 spec：manager 层的 FilterLocationSpecByName 是 COW，会另建
+    // 对象替换指针，因此「钩子看到的对象 != 返回值里的对象」即证明打标在过滤之前。
+    replication_batch_hook_stub::Reset();
+    const std::vector<std::string> spec_names(keys.size(), spec_name);
+    auto [ec2, locs2] = cache_manager_->GetCacheLocationsByBackend(request_context_.get(),
+                                                                   instance_id,
+                                                                   CacheManager::QueryType::QT_BATCH_GET,
+                                                                   keys,
+                                                                   {},
+                                                                   query_mask,
+                                                                   0,
+                                                                   spec_names,
+                                                                   selectors);
+    ASSERT_EQ(EC_OK, ec2);
+    ASSERT_TRUE(replication_batch_hook_stub::called);
+    ASSERT_EQ(keys.size(), replication_batch_hook_stub::locations_per_key.size());
+    ASSERT_EQ(keys.size(), locs2.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &marked = replication_batch_hook_stub::locations_per_key[i];
+        ASSERT_EQ(1u, marked.size()) << "key index=" << i;
+        ASSERT_TRUE(marked[0] != nullptr) << "key index=" << i;
+        const auto &served = locs2[i].cache_locations_view();
+        ASSERT_EQ(1u, served.size()) << "key index=" << i;
+        ASSERT_EQ(1u, served[0].SpecCount()) << "key index=" << i;
+        EXPECT_EQ(spec_name, served[0].SpecName(0)) << "key index=" << i;
+        ASSERT_NE(marked[0].get(), locs2[i].raw_cache_locations_[0].get()) << "key index=" << i;
+    }
 }
 
 // =============================================================
