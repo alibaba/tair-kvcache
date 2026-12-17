@@ -525,7 +525,6 @@ private:
                 return;
             }
             auto &block_map = by_instance_[instance_id];
-            block_map.reserve(block_map.size() + locations.size());
             for (const auto &location : locations) {
                 if (!InsertInBlockMap(block_map, location.block_key, location.location_id)) {
                     on_duplicate(location);
