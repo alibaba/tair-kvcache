@@ -550,7 +550,10 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
             continue; // 成功态粘性保留去重键
         }
         if (ec == EC_EXIST) {
-            // MigrationManager 自己的活跃任务表已经有这个 block，等价于已在复制中，保持粘性去重。
+            // 该 block 已有活跃任务，但按源 location 去重下本源并未被受理（活跃任务属同块
+            // 另一个源或非副本迁移）：不能把「同块有任务」当作「本源已在复制」。释放本源
+            // 去重键，让后续读在活跃任务结束后重试，否则本源的 spec 会随节点退出丢失。
+            EraseDedup(submitted_keys[i].instance_id, submitted_keys[i].block_key, submitted_keys[i].src_location_id);
             continue;
         }
         // 其余（含 EC_OUT_OF_LIMIT 背压）按终态失败处理：清掉去重键，让后续读能重新触发。
