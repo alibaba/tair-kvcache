@@ -11024,7 +11024,8 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {
 
 // GetCacheLocationsByBackend 不经过 GetCacheLocation，必须自带副本复制打标；打标还要
 // 发生在逐 key 的 FilterLocationSpecByName 与 std::move 之前，排空判定才看得到完整的
-// spec 集合，且看到的正是最终交给调用方的那批 location 对象。
+// spec 集合。钩子收到的是「真正参与合并」的真实 serving 候选（完整 spec、非 "_merged"），
+// 而非返回值本身——多候选合并时返回值是合成对象，与源候选指针必然不同。
 TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendMarksBeforeSpecFilter) {
     const std::string instance_id = "replication_mark_instance";
     auto expected_reg = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
@@ -11052,6 +11053,11 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendMarksBeforeSpecFilter) {
     Stub stub;
     stub.set(ADDR(ReplicationTrigger, OnCacheLocationBatchServed),
              replication_batch_hook_stub::OnCacheLocationBatchServed_stub);
+    // 打开收集开关：生产里由 running_ + 排空快照驱动，这里直接置位两个原子量让查询链路
+    // 收集真实候选（钩子被 stub 拦截，不会真正打标）。否则 WantSourceCandidates 为 false，
+    // 查询跳过收集，钩子只会收到空候选。
+    cache_manager_->replication_trigger_->running_.store(true, std::memory_order_relaxed);
+    cache_manager_->replication_trigger_->has_draining_.store(true, std::memory_order_relaxed);
 
     const std::vector<BackendSelector> selectors = {
         {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM},
@@ -11089,8 +11095,11 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendMarksBeforeSpecFilter) {
         ASSERT_TRUE(marked[0] != nullptr) << "key index=" << i;
         ASSERT_EQ(full_spec_count, marked[0]->SpecCount()) << "key index=" << i;
         ASSERT_EQ(1u, locs[i].cache_locations_view().size()) << "key index=" << i;
-        // 钩子拿到的就是随后被 std::move 进返回值的那个对象：打标发生在交出所有权之前。
-        ASSERT_EQ(marked[0].get(), locs[i].raw_cache_locations_[0].get()) << "key index=" << i;
+        // 钩子收到的是真实 serving 候选（完整 spec、非 "_merged" 合成对象），不再断言与
+        // 返回值指针同一：多候选合并时返回值是合成对象，指针必然不同。
+        EXPECT_FALSE(marked[0]->id().empty()) << "key index=" << i;
+        EXPECT_EQ(marked[0]->id().find("_merged"), std::string::npos) << "key index=" << i;
+        EXPECT_EQ(CLS_SERVING, marked[0]->status()) << "key index=" << i;
     }
 
     // 第二次逐 key 点名一个 spec：manager 层的 FilterLocationSpecByName 是 COW，会另建
@@ -11114,10 +11123,14 @@ TEST_F(CacheManagerTest, TestGetCacheLocationsByBackendMarksBeforeSpecFilter) {
         const auto &marked = replication_batch_hook_stub::locations_per_key[i];
         ASSERT_EQ(1u, marked.size()) << "key index=" << i;
         ASSERT_TRUE(marked[0] != nullptr) << "key index=" << i;
+        // 钩子看到的是过滤前的真实候选：完整 spec、非 "_merged"。
+        EXPECT_EQ(full_spec_count, marked[0]->SpecCount()) << "key index=" << i;
+        EXPECT_EQ(marked[0]->id().find("_merged"), std::string::npos) << "key index=" << i;
         const auto &served = locs2[i].cache_locations_view();
         ASSERT_EQ(1u, served.size()) << "key index=" << i;
         ASSERT_EQ(1u, served[0].SpecCount()) << "key index=" << i;
         EXPECT_EQ(spec_name, served[0].SpecName(0)) << "key index=" << i;
+        // 返回值是 COW 过滤后的对象，与钩子看到的真实候选不同：打标在过滤之前。
         ASSERT_NE(marked[0].get(), locs2[i].raw_cache_locations_[0].get()) << "key index=" << i;
     }
 }

@@ -45,7 +45,7 @@ class MigrationManager;
  * 线程模型：打标在读请求线程上执行，只做内存查表 + 满了就丢的入队；快照刷新与提交各自
  * 独占一个线程。切主时随 leader 生命周期 Start/Stop，内存态不跨 leader 恢复。
  */
-class ReplicationTrigger {
+class ReplicationTrigger : public std::enable_shared_from_this<ReplicationTrigger> {
 public:
     ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
                  std::shared_ptr<DataStorageManager> data_storage_manager,
@@ -61,7 +61,15 @@ public:
     void Stop();
     [[nodiscard]] bool IsRunning() const { return running_.load(std::memory_order_acquire); }
 
-    // 读热路径钩子，由 CacheManager::GetCacheLocation 调用。
+    // 读热路径收集开关：仅当触发器运行中且确有 storage 排空时才值得收集真实候选。
+    // 两次 relaxed load，常态（未开启 / 无排空）返回 false，查询链路据此完全跳过
+    // vector 构造与逐候选 shared_ptr 拷贝，兑现零开销契约。
+    [[nodiscard]] bool WantSourceCandidates() const {
+        return running_.load(std::memory_order_relaxed) && has_draining_.load(std::memory_order_relaxed);
+    }
+
+    // 遗留 / 仅测试用的扁平钩子：生产读路径已改走 OnCacheLocationBatchServed（GetCacheLocation
+    // 与 GetCacheLocationsByBackend 都用它），本入口不再有生产调用方，保留供单测直接驱动。
     // 严格非阻塞：不做网络 / Redis / 元数据调用，不等待任何可能跨 I/O 持有的锁，
     // 只有内存查表加一次「满则丢弃」的入队。GetCacheLocation 的延迟不得因此产生可测量变化。
     // 必须在 FilterLocationSpecByName 之前调用，排空判定需要看到完整的 spec 集合。
@@ -70,12 +78,12 @@ public:
                                 const CacheLocationVector &cache_locations,
                                 const std::string &trace_id);
 
-    // 读热路径钩子，由 CacheManager::GetCacheLocationsByBackend 调用。该入口自带一套
-    // 校验 / 选点策略 / 查询实现，完全不经过 GetCacheLocation，因此必须独立打标，
+    // 读热路径钩子，由 CacheManager::GetCacheLocation 与 GetCacheLocationsByBackend 调用。
+    // 后者自带一套校验 / 选点策略 / 查询实现，完全不经过 GetCacheLocation，因此必须独立打标，
     // 否则经它读到的热块会随排空节点终止一起丢失。
-    // locations_per_key 与 query_keys 逐项对齐，每项是该 key 的一组候选 location；
-    // 同一个 block key 可以合法地出现多次。约束同上：非阻塞，且必须在逐 key 的
-    // FilterLocationSpecByName 与交出所有权之前调用。
+    // locations_per_key 与 query_keys 逐项对齐，每项是该 key 真正参与合并/被服务的真实候选；
+    // 同一个 block key 可以合法地出现多次（不同源 location 各持不相交 spec）。约束同上：
+    // 非阻塞，且必须在逐 key 的 FilterLocationSpecByName 与交出所有权之前调用。
     void OnCacheLocationBatchServed(const std::string &instance_id,
                                     const KeyVector &query_keys,
                                     const LocationsPerKey &locations_per_key,
@@ -97,12 +105,16 @@ private:
         int64_t src_create_time = 0;
     };
 
+    // 去重粒度到源 location：同一排空节点上同一 block 可能有多行持久化 location，
+    // 各持不相交的 spec（"_merged" 场景）。只按 (instance, block) 去重会丢掉其余行的 spec。
     struct DedupKey {
         std::string instance_id;
         int64_t block_key = 0;
+        std::string src_location_id;
 
         bool operator==(const DedupKey &other) const {
-            return block_key == other.block_key && instance_id == other.instance_id;
+            return block_key == other.block_key && instance_id == other.instance_id &&
+                   src_location_id == other.src_location_id;
         }
     };
     struct DedupKeyHash {
@@ -138,9 +150,13 @@ private:
     };
     EnqueueResult EnqueueTask(ReplicationTask task);
     // 终态失败与窗口过期都要清掉去重键，让后续读能重新触发；成功态保留（粘性），
-    // 否则热块的每次读都会重新入队并白白消耗一次提交准入。
-    void EraseDedup(const std::string &instance_id, int64_t block_key);
+    // 否则热块的每次读都会重新入队并白白消耗一次提交准入。按源 location 精确清除。
+    void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
     void ClearMarksAndQueue();
+
+    // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。
+    // 捕获 weak_ptr，避免 trigger↔manager 循环引用，也避免收尾线程回调已析构的 trigger。
+    void RegisterReplicaTerminalCallback();
 
     std::shared_ptr<MigrationManager> migration_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
@@ -169,6 +185,9 @@ private:
     std::shared_ptr<LoopThread> snapshot_loop_;
     std::thread worker_thread_;
     std::atomic<bool> running_{false};
+    // 快照非空的廉价镜像，供读热路径 WantSourceCandidates 判定；随 RefreshDrainingSnapshot
+    // 与 Stop 更新，避免读侧为判断「是否有排空」去拿快照锁。
+    std::atomic<bool> has_draining_{false};
 
     Counter m_marked_total_;
     Counter m_mark_dropped_total_;
