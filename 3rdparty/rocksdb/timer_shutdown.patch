@@ -1,0 +1,12 @@
+--- a/util/timer.h
++++ b/util/timer.h
+@@ -48 +48,8 @@
+-  ~Timer() { Shutdown(); }
++  ~Timer() {
++    // Start and Shutdown are serialized by the owner. A stopped timer
++    // must not initialize perf_context through the instrumented mutex
++    // during static destruction, after thread-local cleanup.
++    if (running_) {
++      Shutdown();
++    }
++  }
