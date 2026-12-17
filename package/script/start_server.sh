@@ -21,7 +21,6 @@ LOGGER_CONFIG=$DEFAULT_LOGGER_CONFIG
 BINARY=$BINARY_PATH/kv_cache_manager_bin
 DEFAULT_JEMALLOC_MALLOC_CONF="background_thread:true,dirty_decay_ms:3000,muzzy_decay_ms:0,metadata_thp:disabled,thp:never"
 BOOTSTRAP_RETRY_INTERVAL_SECONDS=5
-BOOTSTRAP_MAX_RETRIES=2
 BOOTSTRAP_FOLLOWER_EXIT_CODE=2
 ADMIN_URL=""
 server_pid=""
@@ -282,7 +281,7 @@ function wait_for_admin_health() {
 function wait_for_bootstrap_retry() {
     local elapsed=0
     while [ "$elapsed" -lt "$BOOTSTRAP_RETRY_INTERVAL_SECONDS" ]; do
-        if ! kill -0 "$server_pid" 2>/dev/null; then
+        if [ "$shutdown_requested" -eq 1 ] || ! kill -0 "$server_pid" 2>/dev/null; then
             return 1
         fi
         sleep 1
@@ -305,28 +304,15 @@ function run_bootstrap_monitor() {
         return 0
     fi
 
-    local retry_count=0
-    while kill -0 "$server_pid" 2>/dev/null; do
+    while [ "$shutdown_requested" -eq 0 ] && kill -0 "$server_pid" 2>/dev/null; do
         local bootstrap_status=0
         run_bootstrap_command || bootstrap_status=$?
-        if [ "$shutdown_requested" -eq 1 ]; then
+        if [ "$shutdown_requested" -eq 1 ] || [ "$bootstrap_status" -eq 0 ]; then
             return 0
         fi
-        if [ "$bootstrap_status" -eq 0 ]; then
-            return 0
+        if [ "$bootstrap_status" -ne "$BOOTSTRAP_FOLLOWER_EXIT_CODE" ]; then
+            echo "ERROR: KVCM bootstrap failed; retrying in $BOOTSTRAP_RETRY_INTERVAL_SECONDS seconds" >&2
         fi
-        if [ "$bootstrap_status" -eq "$BOOTSTRAP_FOLLOWER_EXIT_CODE" ]; then
-            if ! wait_for_bootstrap_retry; then
-                return 0
-            fi
-            continue
-        fi
-        if [ "$retry_count" -ge "$BOOTSTRAP_MAX_RETRIES" ]; then
-            echo "ERROR: KVCM bootstrap failed after $BOOTSTRAP_MAX_RETRIES retries; automatic bootstrap stopped and KVCM remains running" >&2
-            return 0
-        fi
-        retry_count=$((retry_count + 1))
-        echo "ERROR: KVCM bootstrap failed; retry $retry_count/$BOOTSTRAP_MAX_RETRIES in $BOOTSTRAP_RETRY_INTERVAL_SECONDS seconds" >&2
         if ! wait_for_bootstrap_retry; then
             return 0
         fi
