@@ -933,7 +933,7 @@ TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
         std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
     const std::string uri = "redis://localhost:6379/?db=4&cluster_name=test";
     const std::string options = "&timeout_ms=1000&retry_count=3&capacity=65536&num_shard_bits=15&sample_times=1024"
-                                "&persistent_type=async_redis&cache_type=local&async_queue_count=16"
+                                "&persistent_type=async_redis&cache_type=local&async_queue_count=64"
                                 "&async_max_batch=204800&async_max_size=204800&async_enqueue_timeout_ms=10"
                                 "&async_wait_us=1000000";
     for (const std::string &storage_uri : {uri, uri + options}) {
@@ -953,7 +953,7 @@ TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
         EXPECT_EQ(1024, local->sample_times_);
         const MetaAsyncRedisBackend *redis = dynamic_cast<MetaAsyncRedisBackend *>(mgr.persistent_backend_.get());
         ASSERT_NE(nullptr, redis);
-        EXPECT_EQ(16, redis->queue_count_);
+        EXPECT_EQ(64, redis->queue_count_);
         EXPECT_EQ(204800, redis->max_batch_size_);
         EXPECT_EQ(204800, redis->queue_max_size_);
         EXPECT_EQ(10, redis->enqueue_timeout_ms_);
