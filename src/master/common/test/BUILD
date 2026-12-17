@@ -300,3 +300,12 @@ cc_test(
         "//src/master/common:unittest",
     ],
 )
+
+cc_test(
+    name = "MemoryUtilTest",
+    srcs = ["memory_util_test.cc"],
+    deps = [
+        "//src/master/common:memory_util",
+        "//src/master/common:unittest",
+    ],
+)

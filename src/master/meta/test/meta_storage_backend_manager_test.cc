@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "src/master/common/env_util.h"
+#include "src/master/common/memory_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -26,7 +27,6 @@
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/meta_redis_backend.h"
 #include "src/master/meta/meta_storage_backend_manager.h"
-#include "src/master/meta/simple/simple_kv_cache_backend.h"
 #include "src/master/meta/test/meta_storage_backend_test_base.h"
 #include "src/master/meta/types.h"
 
@@ -783,6 +783,8 @@ protected:
                             bool memory_primary,
                             std::unique_ptr<MetaLocalBackend> local = std::make_unique<MetaLocalBackend>()) {
         auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+        // Keep 2 MiB per shard while avoiding the 85% system-memory clamp on smaller CI hosts.
+        config->SetStorageUri("local://?capacity=16&num_shard_bits=3");
         ASSERT_EQ(EC_OK, persistent->Init("maintenance_recover", config));
         ASSERT_EQ(EC_OK, persistent->Open());
         ASSERT_EQ(EC_OK, local->Init("maintenance_recover", config));
@@ -926,8 +928,6 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
     }
 }
 
-
-
 TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
     auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
     const std::string uri = "redis://localhost:6379/?db=4&cluster_name=test";
@@ -942,7 +942,12 @@ TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
         ASSERT_EQ(EC_OK, mgr.Init("test", config));
         auto *local = dynamic_cast<MetaLocalBackend *>(mgr.cache_backend_.get());
         ASSERT_NE(nullptr, local);
-        EXPECT_EQ(64ULL << 30, local->cache_->GetCapacity());
+        size_t expected_capacity = 64ULL << 30;
+        uint64_t total_memory_bytes = 0;
+        if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
+            expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
+        }
+        EXPECT_EQ(expected_capacity, local->cache_->GetCapacity());
         EXPECT_EQ((1u << 15) - 1, local->shard_mask_);
         EXPECT_EQ(1024, local->sample_times_);
         auto *redis = dynamic_cast<MetaAsyncRedisBackend *>(mgr.persistent_backend_.get());
@@ -1604,7 +1609,7 @@ TEST_F(MetaStorageBackendManagerTest, TestPureLocalHashSeedIsNotExposedForCached
 TEST_F(MetaStorageBackendManagerTest, RunningCacheUsesCompactReads) {
     MetaStorageBackendManager mgr;
     const auto config = MakeDualConfig(GetPrivateTestRuntimeDataPath() + "compact");
-    ASSERT_EQ(EC_OK, mgr.Init("compact", config, std::make_unique<MalformedMetaCacheBackend>(), {}));
+    ASSERT_EQ(EC_OK, mgr.Init("compact", config, std::make_unique<MalformedMetaCacheBackend>()));
     ASSERT_EQ(EC_OK, mgr.Open());
     ASSERT_NO_FATAL_FAILURE(WaitRunning(mgr));
 
@@ -2065,7 +2070,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverConfigurationBounds) {
 
 TEST_F(MetaStorageBackendManagerTest, TestRecoverEstimateBatchBytes) {
     auto loc = std::make_shared<CacheLocation>();
-    loc->mutable_location_specs().resize(2);
+    loc->set_location_specs({LocationSpec(), LocationSpec()});
     const CacheLocationMapVector locations{{{"id", loc}, {"empty", nullptr}}};
     PropertyMapVector properties{{{"p", ""}}};
     auto bytes = [&] { return MetaAsyncRecoverer::EstimateBatchBytes({1}, locations, properties); };
@@ -2077,8 +2082,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverEstimateBatchBytes) {
     loc->set_cache_key_meta("meta");
     EXPECT_EQ(base + 7 + 8, bytes());
     loc->set_id("id");
-    loc->mutable_location_specs()[1].set_name("name");
-    loc->mutable_location_specs()[1].set_uri(std::string(4096, 'u'));
+    loc->set_location_specs({LocationSpec(), LocationSpec("name", std::string(4096, 'u'))});
     properties[0]["p"] = std::string(2048, 'v');
     EXPECT_EQ(base + 7 + 8 + 2 + 4 + 4096 + 2048, bytes());
 }
@@ -2652,12 +2656,12 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverDeleteTombstonesOnlyCommittedKe
     EXPECT_EQ(1u, mgr.deleted_keys_.count(2));
 }
 
-TEST_F(MetaStorageBackendManagerTest, ReadViewsPreserveRecoveryFallbackAndDeletedKeyFiltering) {
+TEST_F(MetaStorageBackendManagerTest, CompactReadsPreserveRecoveryFallbackAndDeletedKeyFiltering) {
     MetaStorageBackendManager manager;
     auto config = std::make_shared<MetaStorageBackendConfig>();
     config->SetStorageUri("local://?capacity=1&num_shard_bits=0");
     manager.persistent_backend_ = std::make_unique<MetaLocalBackend>();
-    manager.cache_backend_ = std::make_unique<SimpleKVCacheBackend>(std::make_shared<const std::string>("spec"));
+    manager.cache_backend_ = std::make_unique<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, manager.persistent_backend_->Init("view_persistent", config));
     ASSERT_EQ(EC_OK, manager.cache_backend_->Init("view_cache", config));
     ASSERT_EQ(EC_OK, manager.persistent_backend_->Open());
@@ -2683,21 +2687,22 @@ TEST_F(MetaStorageBackendManagerTest, ReadViewsPreserveRecoveryFallbackAndDelete
     manager.deleted_keys_.insert(3);
     manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
     const KeyType keys[]{1, 2, 3, 4};
-    CompactLocationsPerKey locations(true);
+    CompactLocationsPerKey locations;
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT, EC_NOENT}),
               manager.GetLocationValuesCompact(nullptr, keys, 4, locations));
     ASSERT_TRUE(locations.IsValid(4));
-    EXPECT_EQ(2u, locations.values.size());
-    EXPECT_EQ(new_uri, (*locations.ReadViews(0).begin()).SpecUri(0));
-    EXPECT_EQ(old_uri, (*locations.ReadViews(1).begin()).SpecUri(0));
-    EXPECT_TRUE(locations.ReadViews(2).empty());
+    ASSERT_EQ(1u, locations[0].size());
+    ASSERT_EQ(1u, locations[1].size());
+    EXPECT_EQ(new_uri, locations.values[0]->SpecUriString(0));
+    EXPECT_EQ(old_uri, locations.values[1]->SpecUriString(0));
+    EXPECT_TRUE(locations[2].empty());
     manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_NOENT, EC_NOENT}),
               manager.GetLocationValuesCompact(nullptr, keys, 4, locations));
     ASSERT_TRUE(locations.IsValid(4));
-    EXPECT_TRUE(locations.values.empty());
-    EXPECT_EQ(new_uri, (*locations.ReadViews(0).begin()).SpecUri(0));
-    EXPECT_TRUE(locations.ReadViews(1).empty());
+    ASSERT_EQ(1u, locations[0].size());
+    EXPECT_EQ(new_uri, locations.values[0]->SpecUriString(0));
+    EXPECT_TRUE(locations[1].empty());
     EXPECT_EQ(EC_OK, manager.Close());
 }
 
@@ -2736,10 +2741,10 @@ TEST_F(MetaStorageBackendManagerTest, TestTargetedRecoveryReadDoesNotOverwriteCa
     ASSERT_EQ(2u, locations[0].size());
     EXPECT_FALSE(locations[0][0]);
     ASSERT_TRUE(locations[0][1]);
-    EXPECT_EQ("cache_current", locations[0][1]->location_specs().front().uri());
+    EXPECT_EQ("cache_current", locations[0][1]->SpecUriString(0));
     ASSERT_EQ(1u, locations[1].size());
     ASSERT_TRUE(locations[1][0]);
-    EXPECT_EQ("persistent_fallback", locations[1][0]->location_specs().front().uri());
+    EXPECT_EQ("persistent_fallback", locations[1][0]->SpecUriString(0));
 
     locations.clear();
     std::vector<ErrorCode> key_error_codes;
@@ -2754,9 +2759,9 @@ TEST_F(MetaStorageBackendManagerTest, TestTargetedRecoveryReadDoesNotOverwriteCa
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT}), key_error_codes);
     ASSERT_EQ(3u, locations.size());
     ASSERT_TRUE(locations[0][1]);
-    EXPECT_EQ("cache_current", locations[0][1]->location_specs().front().uri());
+    EXPECT_EQ("cache_current", locations[0][1]->SpecUriString(0));
     ASSERT_TRUE(locations[1][0]);
-    EXPECT_EQ("persistent_fallback", locations[1][0]->location_specs().front().uri());
+    EXPECT_EQ("persistent_fallback", locations[1][0]->SpecUriString(0));
     EXPECT_FALSE(locations[2][0]);
 
     ASSERT_EQ(EC_OK, mgr.cache_backend_->Close());
@@ -2798,7 +2803,7 @@ TEST_F(MetaStorageBackendManagerTest, TestPutAndGetLocationsRoundTrip) {
         ASSERT_EQ(1u, out_locations[i].size());
         auto it = out_locations[i].find(loc_id);
         ASSERT_TRUE(it != out_locations[i].end());
-        ASSERT_EQ("uri_" + std::to_string(keys[i]), it->second->location_specs().front().uri());
+        ASSERT_EQ("uri_" + std::to_string(keys[i]), it->second->SpecUriString(0));
     }
 
     LocationsPerKey location_values;
@@ -3751,7 +3756,7 @@ TEST_F(MetaStorageBackendManagerTest, TestSingleBackendCrud) {
 
     CacheLocationMapVector out_locs;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), mgr.GetLocations(request_context_.get(), keys, out_locs));
-    ASSERT_EQ("uri_1", out_locs[0].at("loc_1")->location_specs().front().uri());
+    ASSERT_EQ("uri_1", out_locs[0].at("loc_1")->SpecUriString(0));
 
     // Delete location field -> reclaim path resolves emptiness via persistent.
     LocationIdsPerKey loc_ids = {{"loc_1"}, {"loc_2"}};
@@ -3812,7 +3817,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverReadFallbackToPersistent) {
     CacheLocationMapVector locs;
     auto loc_ecs = mgr.GetLocations(request_context_.get(), KeyVector{1, 2}, locs);
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), loc_ecs);
-    ASSERT_EQ("uri_2", locs[1].at("loc_2")->location_specs().front().uri());
+    ASSERT_EQ("uri_2", locs[1].at("loc_2")->SpecUriString(0));
 
     // Targeted GetLocations(keys, location_ids) also falls back on miss.
     LocationIdsPerKey ids = {{"loc_1"}, {"loc_2"}};
@@ -3820,7 +3825,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverReadFallbackToPersistent) {
     auto per_ecs = mgr.GetLocations(request_context_.get(), KeyVector{1, 2}, ids, per_key_locs);
     ASSERT_EQ(EC_OK, per_ecs[0][0]);
     ASSERT_EQ(EC_OK, per_ecs[1][0]);
-    ASSERT_EQ("uri_2", per_key_locs[1][0]->location_specs().front().uri());
+    ASSERT_EQ("uri_2", per_key_locs[1][0]->SpecUriString(0));
 
     ASSERT_EQ(EC_OK, mgr.Close());
 }
@@ -3946,8 +3951,8 @@ TEST_F(MetaStorageBackendManagerTest, TestGetLocationsPerLocationIdSemantics) {
     ASSERT_EQ(2u, ecs.size());
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), ecs[0]);
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), ecs[1]);
-    ASSERT_EQ("uri_5", out_locs[0][0]->location_specs().front().uri());
-    ASSERT_EQ("uri_6", out_locs[1][0]->location_specs().front().uri());
+    ASSERT_EQ("uri_5", out_locs[0][0]->SpecUriString(0));
+    ASSERT_EQ("uri_6", out_locs[1][0]->SpecUriString(0));
 
     ASSERT_EQ(EC_OK, mgr.Close());
 }

@@ -23,20 +23,22 @@ bool IsSnapshotLocationStaleForCleanup(const EventReportBackend *event_backend,
     std::string committed_version;
     std::string in_flight_version;
     event_backend->GetSnapshotVersionTokens(reporter_key, committed_version, in_flight_version);
-    if (location.location_specs().empty()) {
+    if (!location.HasSpecs()) {
         return true;
     }
     bool contains_committed = false;
     bool contains_in_flight = false;
-    for (const auto &spec : location.location_specs()) {
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        const std::string_view uri = location.SpecUriView(i, scratch);
         const size_t version_param_count =
-            SnapshotUriUtils::CountUriParam(spec.uri(), SnapshotUriUtils::kSnapshotVersionParam) +
-            SnapshotUriUtils::CountUriParam(spec.uri(), SnapshotUriUtils::kLegacySnapshotVersionParam);
+            SnapshotUriUtils::CountUriParam(uri, SnapshotUriUtils::kSnapshotVersionParam) +
+            SnapshotUriUtils::CountUriParam(uri, SnapshotUriUtils::kLegacySnapshotVersionParam);
         if (version_param_count == 0) {
             continue;
         }
         SnapshotUriInfo info;
-        if (version_param_count != 1 || !SnapshotUriUtils::ParseSnapshotUriInfo(spec.uri(), info)) {
+        if (version_param_count != 1 || !SnapshotUriUtils::ParseSnapshotUriInfo(uri, info)) {
             // Legacy cleanup has only a boolean keep/delete contract. Treat
             // malformed metadata fail-closed: a malformed sibling must never
             // authorize deleting a Location that may also contain a current

@@ -78,10 +78,12 @@ struct FreeBusyTask {
     }
     static uint64_t RecordBytes(const CacheLocation &loc, size_t instance_size) {
         // A batch also retains the storage name from the first URI.
-        const auto &specs = loc.location_specs();
-        uint64_t bytes = IdBytes(loc.id(), instance_size, specs.empty() ? 0 : specs.front().uri().size());
-        for (const auto &spec : loc.location_specs()) {
-            bytes += sizeof(std::string) + 32 + 2 * spec.uri().size();
+        std::string scratch;
+        const size_t spec_count = loc.SpecCount();
+        const size_t first_uri_size = spec_count == 0 ? 0 : loc.SpecUriView(0, scratch).size();
+        uint64_t bytes = IdBytes(loc.id(), instance_size, first_uri_size);
+        for (size_t i = 0; i < spec_count; ++i) {
+            bytes += sizeof(std::string) + 32 + 2 * loc.SpecUriView(i, scratch).size();
         }
         return bytes;
     }
@@ -98,7 +100,6 @@ struct FreeBusyTask {
     const uint64_t initial_ms;
     const uint64_t max_ms;
     uint64_t unassigned{0};
-
 };
 
 } // namespace kv_cache_manager

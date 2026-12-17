@@ -373,6 +373,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
 
         std::vector<MetaSearcher::LocationCADTask> cad_tasks;
         std::vector<std::uint64_t> location_sizes;
+        std::string scratch;
 
         for (size_t location_idx = 0; location_idx < need_delete_location_ids.size(); ++location_idx) {
             const auto &location_id = need_delete_location_ids[location_idx];
@@ -397,13 +398,18 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     adaptive_locations->emplace_back(block_key, iter->second);
                     continue; // This storage batch owns its physical Free and CAD.
                 }
-                const auto &specs = iter->second->location_specs();
+                const auto has_reclaim_protocol = [](const CacheLocation &loc) {
+                    for (size_t i = 0; i < loc.SpecCount(); ++i) {
+                        if (RequiresReclaimProtocol(loc.SpecUriString(i))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
                 // If the name changed after admission, a protocol-enabled task still cannot
                 // send an identified Location down an unreserved ordinary path.
                 if ((legacy || (task.reservation && task.reservation->adaptive)) &&
-                    std::any_of(specs.begin(), specs.end(), [](const auto &spec) {
-                        return RequiresReclaimProtocol(spec.uri());
-                    })) {
+                    has_reclaim_protocol(*iter->second)) {
                     // Ordinary Delete sends only the address. Keep the whole Location, including bare siblings.
                     result.status = EC_PARTIAL_OK;
                     result.error_message = "Reclaim delete requires allocation identity support";
@@ -416,25 +422,21 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 }
             }
             if (!task.metadata_only && !IsEventReportStorageType(iter->second->type())) {
-                for (const auto &loc_spec : iter->second->location_specs()) {
-                    DataStorageUri uri(loc_spec.uri());
+                for (size_t j = 0; j < iter->second->SpecCount(); ++j) {
+                    DataStorageUri uri(iter->second->SpecUriView(j, scratch));
                     if (uri.Valid()) {
                         const std::string &storage_unique_name = uri.GetHostName();
                         if (cached_storage_vec == nullptr || storage_unique_name != cached_storage_name) {
                             cached_storage_name = storage_unique_name;
                             cached_storage_vec = &delete_uris_by_unique_name[cached_storage_name];
-                            if (cached_storage_vec->empty()) {
-                                cached_storage_vec->reserve(task.block_keys.size() *
-                                                            iter->second->location_specs().size());
-                            }
                         }
                         cached_storage_vec->emplace_back(std::move(uri));
                     }
                 }
             }
             std::uint64_t size = 0;
-            if (IsTairMempoolStorageType(iter->second->type()) && iter->second->location_specs().size() == 1) {
-                if (!IsValidKvMetaLocation(iter->second->location_specs().front().uri(), size)) {
+            if (IsTairMempoolStorageType(iter->second->type()) && iter->second->SpecCount() == 1) {
+                if (!IsValidKvMetaLocation(iter->second->SpecUriView(0, scratch), size)) {
                     size = 0;
                 }
             }
@@ -556,8 +558,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     const auto size = batch_location_sizes[block_key_idx][location_idx];
                     const auto &id = batch_cad_tasks[block_key_idx][location_idx].location_id;
                     result.reclaimed_bytes += size;
-                    if (size == 0 && std::string_view(id).compare(0, kKvMetaLocationIdPrefix.size(),
-                                                                  kKvMetaLocationIdPrefix) == 0) {
+                    if (size == 0 &&
+                        std::string_view(id).compare(0, kKvMetaLocationIdPrefix.size(), kKvMetaLocationIdPrefix) == 0) {
                         ++result.reclaimed_unknown_size_locations;
                     }
                 } else {
@@ -816,9 +818,11 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
     if (!data_storage_manager_ || IsEventReportStorageType(location.type())) {
         return false;
     }
-    for (const auto &loc_spec : location.location_specs()) {
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
         std::string_view hostname;
-        if (!StandardUri::ExtractHostName(loc_spec.uri(), hostname)) {
+        if (!location.TryGetSpecHostName(i, hostname) &&
+            !StandardUri::ExtractHostName(location.SpecUriView(i, scratch), hostname)) {
             continue;
         }
         std::string storage_unique_name(hostname);
@@ -915,7 +919,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     auto request_context = std::make_shared<RequestContext>("schedule_plan_executor_call");
     ErrorCode get_locations_ec = ErrorCode::EC_OK;
     if (!trim_batch && authoritative_read) {
-        const MetaIndexer::Result get_result = indexer->GetLocationsFromPrimary(request_context.get(), block_keys, loaded);
+        const MetaIndexer::Result get_result =
+            indexer->GetLocationsFromPrimary(request_context.get(), block_keys, loaded);
         if (get_result.error_codes.size() != block_keys.size()) {
             get_locations_ec = ErrorCode::EC_ERROR;
         } else {
@@ -1208,7 +1213,8 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDel
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
-    return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation);
+    return SubmitDeleteTaskAsync(
+        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetadataDelRequest &task) {

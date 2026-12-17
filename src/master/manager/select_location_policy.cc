@@ -14,6 +14,25 @@ namespace {
 bool IsExcludedFromWriteCount(CacheLocationStatus status) {
     return status == CacheLocationStatus::CLS_NOT_FOUND || status == CacheLocationStatus::CLS_DELETING;
 }
+
+bool CoversAllSpecs(const CacheLocation &location, const std::vector<std::string> &names) {
+    return std::all_of(names.begin(), names.end(), [&location](const std::string &name) {
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            if (location.SpecName(i) == name) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+std::pair<std::string_view, int64_t> GetSpecHostPort(const CacheLocation &location, std::string &scratch) {
+    std::string_view host;
+    if (location.TryGetSpecHostName(0, host)) {
+        return {host, 0};
+    }
+    return StandardUri::ExtractHostPortOrEmpty(location.SpecUriView(0, scratch));
+}
 } // namespace
 
 CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView locations,
@@ -116,13 +135,7 @@ bool WeightSLPolicy::ExistsForWrite(const CacheLocationMap &location_map,
         if (GetWeight(*kv.second) <= 0) {
             continue;
         }
-        const auto &loc_specs = kv.second->location_specs();
-        bool covers_all = std::all_of(
-            requested_spec_names.begin(), requested_spec_names.end(), [&loc_specs](const std::string &name) {
-                return std::any_of(
-                    loc_specs.begin(), loc_specs.end(), [&name](const auto &spec) { return spec.name() == name; });
-            });
-        if (covers_all) {
+        if (CoversAllSpecs(*kv.second, requested_spec_names)) {
             exists = true;
         }
     }
@@ -153,13 +166,7 @@ bool WeightSLPolicy::ExistsForWriteWithMinCount(const CacheLocationMap &location
         if (GetWeight(*kv.second) == 0) {
             continue;
         }
-        const auto &loc_specs = kv.second->location_specs();
-        bool covers_all = std::all_of(
-            requested_spec_names.begin(), requested_spec_names.end(), [&loc_specs](const std::string &name) {
-                return std::any_of(
-                    loc_specs.begin(), loc_specs.end(), [&name](const auto &spec) { return spec.name() == name; });
-            });
-        if (covers_all) {
+        if (CoversAllSpecs(*kv.second, requested_spec_names)) {
             ++count;
         }
     }
@@ -177,11 +184,11 @@ uint32_t StaticWeightSLPolicy::GetWeight(const CacheLocation &location) const {
 }
 
 uint32_t NamedStorageWeightedSLPolicy::GetWeight(const CacheLocation &location) const {
-    if (location.location_specs().empty()) {
+    if (!location.HasSpecs()) {
         return 0;
     }
-    const std::pair<std::string_view, int64_t> host_port =
-        StandardUri::ExtractHostPortOrEmpty(location.location_specs().front().uri());
+    std::string scratch;
+    const std::pair<std::string_view, int64_t> host_port = GetSpecHostPort(location, scratch);
     const WeightMap::const_iterator iter =
         host_port.second == 0 ? weight_map_.find(host_port.first)
                               : weight_map_.find(std::string(host_port.first) + ":" + std::to_string(host_port.second));
@@ -195,11 +202,12 @@ bool SelectLocationPolicy::IsSameDataStorage(const CacheLocation &candidate, con
     if (candidate.type() != reference.type()) {
         return false;
     }
-    if (candidate.location_specs().empty() || reference.location_specs().empty()) {
-        return candidate.location_specs().empty() == reference.location_specs().empty();
+    if (!candidate.HasSpecs() || !reference.HasSpecs()) {
+        return candidate.HasSpecs() == reference.HasSpecs();
     }
-    return StandardUri::ExtractHostPortOrEmpty(candidate.location_specs().front().uri()) ==
-           StandardUri::ExtractHostPortOrEmpty(reference.location_specs().front().uri());
+    std::string candidate_scratch;
+    std::string reference_scratch;
+    return GetSpecHostPort(candidate, candidate_scratch) == GetSpecHostPort(reference, reference_scratch);
 }
 
 } // namespace kv_cache_manager

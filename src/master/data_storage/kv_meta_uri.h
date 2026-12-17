@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "src/master/common/kv_meta_constants.h"
 #include "src/master/data_storage/data_storage_uri.h"
@@ -50,7 +51,7 @@ inline bool GetKvMetaObjectSize(const DataStorageUri &uri, std::uint64_t &size) 
            (!uri.HasParam("range_id") || ParseKvMetaUriNumber(uri, "range_id", range_id));
 }
 
-inline bool ParseKvMetaLocation(const std::string &uri_text, DataStorageUri &uri, std::uint64_t &size) noexcept {
+inline bool ParseKvMetaLocation(std::string_view uri_text, DataStorageUri &uri, std::uint64_t &size) noexcept {
     if (uri_text.empty() || uri_text.size() > kKvMetaMaxLocationUriBytes) {
         return false;
     }
@@ -63,7 +64,7 @@ inline bool ParseKvMetaLocation(const std::string &uri_text, DataStorageUri &uri
     return uri.ToUriString() == uri_text && GetKvMetaObjectSize(uri, size);
 }
 
-inline bool IsValidKvMetaLocation(const std::string &uri_text, std::uint64_t &size) noexcept {
+inline bool IsValidKvMetaLocation(std::string_view uri_text, std::uint64_t &size) noexcept {
     DataStorageUri uri;
     return ParseKvMetaLocation(uri_text, uri, size);
 }

@@ -1,13 +1,9 @@
-#include <optional>
-
-#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/account.h"
 #include "src/master/config/cache_config.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
-#include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/config/registry_local_backend.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_manager.h"
@@ -108,7 +104,7 @@ void RegistryManagerLocalBackendTest::RegisterInstance(const std::string &instan
     LocationSpecInfo info;
     ModelDeployment model_deployment;
     auto ec = registry_manager_->RegisterInstance(
-        request_context_.get(), instance_group, instance_id, 1024, {info}, model_deployment, {}, 0, std::nullopt);
+        request_context_.get(), instance_group, instance_id, 1024, {info}, model_deployment, {}, 0);
     ASSERT_EQ(EC_OK, ec);
 }
 
@@ -159,15 +155,8 @@ TEST_F(RegistryManagerLocalBackendTest, TestRemovingInstanceIntentSurvivesRecove
     updated_group.set_version(group->version() + 1);
     EXPECT_NE(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated_group, group->version()));
     EXPECT_NE(EC_OK,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "group1",
-                                                  "instance1",
-                                                  1024,
-                                                  {LocationSpecInfo{}},
-                                                  ModelDeployment{},
-                                                  {},
-                                                  0,
-                                                  std::nullopt));
+              registry_manager_->RegisterInstance(
+                  request_context_.get(), "group1", "instance1", 1024, {LocationSpecInfo{}}, ModelDeployment{}, {}, 0));
 
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
@@ -444,159 +433,6 @@ TEST_F(RegistryManagerLocalBackendTest, TestInstanceGroupManagement) {
     ASSERT_EQ(1, instance_groups_after_remove.size());
 }
 
-TEST_F(RegistryManagerLocalBackendTest, SimpleRocksInstancesCanRegisterUpdateAndRecover) {
-    const std::string uri = "local://" + GetPrivateTestRuntimeDataPath() + "_simple_rocks?cluster_name=simple_rocks";
-    const std::string rocks_uri =
-        "rocksdb://" + GetPrivateTestRuntimeDataPath() + "/metadata?persistent_type=rocksdb&cache_type=local";
-    ASSERT_TRUE(InitRegistryManager(uri));
-    CreateInstanceGroup("simple_rocks");
-    const auto [ec, original] = registry_manager_->GetInstanceGroup(request_context_.get(), "simple_rocks");
-    ASSERT_EQ(EC_OK, ec);
-    InstanceGroup group;
-    ASSERT_TRUE(group.FromJsonString(original->ToJsonString()));
-    group.set_version(1);
-    auto backend = group.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
-    backend->SetStorageType("cached");
-    backend->SetStorageUri(rocks_uri);
-    backend->SetMemoryPrimary(false);
-    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, 0));
-    ASSERT_EQ(EC_OK,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "simple_rocks",
-                                                  "simple_rocks_instance",
-                                                  1024,
-                                                  {LocationSpecInfo("spec", 4096)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  true));
-    group.set_version(2);
-    group.set_user_data("updated with an existing simple instance");
-    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, 1));
-
-    registry_manager_.reset();
-    ASSERT_TRUE(InitRegistryManager(uri));
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
-    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "simple_rocks_instance");
-    ASSERT_NE(nullptr, instance);
-    EXPECT_TRUE(instance->disable_write_session());
-    const auto [recovered_ec, recovered] = registry_manager_->GetInstanceGroup(request_context_.get(), "simple_rocks");
-    ASSERT_EQ(EC_OK, recovered_ec);
-    EXPECT_EQ(group.ToJsonString(), recovered->ToJsonString());
-    const auto recovered_backend = recovered->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
-    EXPECT_EQ("cached", recovered_backend->GetStorageType());
-    EXPECT_EQ(rocks_uri, recovered_backend->GetStorageUri());
-}
-
-TEST_F(RegistryManagerLocalBackendTest, TestInstanceGroupUpdateValidatesExistingSimpleInstances) {
-    const std::string uri =
-        "local://" + GetPrivateTestRuntimeDataPath() + "_simple_group_update?cluster_name=simple_group_update";
-    ASSERT_TRUE(InitRegistryManager(uri));
-    CreateInstanceGroup("simple");
-    ASSERT_EQ(EC_OK,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "simple",
-                                                  "simple_instance",
-                                                  1024,
-                                                  {LocationSpecInfo("spec", 4096)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  true));
-    const std::pair<ErrorCode, std::shared_ptr<const InstanceGroup>> original =
-        registry_manager_->GetInstanceGroup(request_context_.get(), "simple");
-    ASSERT_EQ(EC_OK, original.first);
-    const std::string original_json = original.second->ToJsonString();
-    const std::vector<std::string> invalid_backends{
-        R"({"storage_type":"local","memory_primary":true})",
-        R"({"storage_type":"redis"})",
-        R"({"storage_type":"cached","storage_uri":""})",
-        R"({"storage_type":"cached","storage_uri":"redis://127.0.0.1:6379?persistent_type=dummy&cache_type=local"})",
-        R"({"storage_type":"cached","storage_uri":"redis://127.0.0.1:6379?persistent_type=async_redis&cache_type=redis"})"};
-    for (const std::string &backend_json : invalid_backends) {
-        SCOPED_TRACE(backend_json);
-        InstanceGroup updated;
-        ASSERT_TRUE(updated.FromJsonString(original_json));
-        updated.set_version(1);
-        updated.set_user_data("must not be saved");
-        const std::shared_ptr<MetaStorageBackendConfig> backend =
-            updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
-        ASSERT_TRUE(backend->FromJsonString(backend_json));
-        EXPECT_EQ(EC_BADARGS, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated, 0));
-        const std::pair<ErrorCode, std::shared_ptr<const InstanceGroup>> unchanged =
-            registry_manager_->GetInstanceGroup(request_context_.get(), "simple");
-        ASSERT_EQ(EC_OK, unchanged.first);
-        EXPECT_EQ(original_json, unchanged.second->ToJsonString());
-    }
-    EXPECT_NE(std::string::npos, request_context_->error_tracer()->ToJsonString().find("simple_instance"));
-
-    InstanceGroup zero_batch;
-    ASSERT_TRUE(zero_batch.FromJsonString(original_json));
-    zero_batch.set_version(1);
-    zero_batch.cache_config()->meta_indexer_config()->SetBatchKeySize(0);
-    EXPECT_EQ(EC_BADARGS, registry_manager_->UpdateInstanceGroup(request_context_.get(), zero_batch, 0));
-    zero_batch.set_name("zero_batch");
-    zero_batch.set_version(0);
-    ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(request_context_.get(), zero_batch));
-    EXPECT_EQ(EC_BADARGS,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "zero_batch",
-                                                  "rejected_simple",
-                                                  1024,
-                                                  {LocationSpecInfo("spec", 4096)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  true));
-    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "rejected_simple"));
-    EXPECT_EQ(EC_OK,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "zero_batch",
-                                                  "accepted_ordinary",
-                                                  1024,
-                                                  {LocationSpecInfo("spec", 4096)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  false));
-
-    ASSERT_TRUE(InitRegistryManager(uri));
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
-    const std::pair<ErrorCode, std::shared_ptr<const InstanceGroup>> recovered =
-        registry_manager_->GetInstanceGroup(request_context_.get(), "simple");
-    ASSERT_EQ(EC_OK, recovered.first);
-    EXPECT_EQ(original_json, recovered.second->ToJsonString());
-
-    InstanceGroup valid;
-    ASSERT_TRUE(valid.FromJsonString(original_json));
-    valid.set_version(1);
-    valid.set_user_data("valid update");
-    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), valid, 0));
-    const std::pair<ErrorCode, std::shared_ptr<const InstanceGroup>> accepted =
-        registry_manager_->GetInstanceGroup(request_context_.get(), "simple");
-    ASSERT_EQ(EC_OK, accepted.first);
-    EXPECT_EQ(1, accepted.second->version());
-    EXPECT_EQ("valid update", accepted.second->user_data());
-
-    CreateInstanceGroup("ordinary");
-    ASSERT_EQ(EC_OK,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "ordinary",
-                                                  "ordinary_instance",
-                                                  1024,
-                                                  {LocationSpecInfo("spec", 4096)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  false));
-    InstanceGroup ordinary;
-    ASSERT_TRUE(ordinary.FromJsonString(original_json));
-    ordinary.set_name("ordinary");
-    ordinary.set_version(1);
-    ordinary.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetMemoryPrimary(true);
-    EXPECT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), ordinary, 0));
-}
-
 TEST_F(RegistryManagerLocalBackendTest, TestInstanceRegistration) {
     std::string local_path = GetPrivateTestRuntimeDataPath() + "_registry_local_backend_instance_test";
     std::string uri = "local://" + local_path + "?cluster_name=test";
@@ -649,10 +485,9 @@ TEST_F(RegistryManagerLocalBackendTest, DuplicateInstanceCannotMoveToAnotherGrou
 
     LocationSpecInfo info;
     ModelDeployment model_deployment;
-    EXPECT_EQ(
-        EC_DUPLICATE_ENTITY,
-        registry_manager_->RegisterInstance(
-            request_context_.get(), "group2", "shared_instance", 1024, {info}, model_deployment, {}, 0, std::nullopt));
+    EXPECT_EQ(EC_DUPLICATE_ENTITY,
+              registry_manager_->RegisterInstance(
+                  request_context_.get(), "group2", "shared_instance", 1024, {info}, model_deployment, {}, 0));
     const auto existing = registry_manager_->GetInstanceInfo(request_context_.get(), "shared_instance");
     ASSERT_NE(nullptr, existing);
     EXPECT_EQ("group1", existing->instance_group_name());
@@ -1022,15 +857,8 @@ TEST_F(RegistryManagerLocalBackendTest, RecoveryRetryPreservesFailedRemovalInten
     EXPECT_EQ(pending, registry_manager_->GetRemovingInstanceInfo("instance1"));
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
     EXPECT_EQ(EC_ERROR,
-              registry_manager_->RegisterInstance(request_context_.get(),
-                                                  "group1",
-                                                  "instance1",
-                                                  1024,
-                                                  {LocationSpecInfo{}},
-                                                  ModelDeployment{},
-                                                  {},
-                                                  0,
-                                                  std::nullopt));
+              registry_manager_->RegisterInstance(
+                  request_context_.get(), "group1", "instance1", 1024, {LocationSpecInfo{}}, ModelDeployment{}, {}, 0));
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "instance1"));
     ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance("instance1"));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("instance1"));
@@ -1196,43 +1024,6 @@ TEST_F(RegistryManagerLocalBackendTest, TestRecoverRetryLoopLifecycle) {
         rm->StartRecoverRetryLoop();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         rm.reset(); // destructor -> DoCleanup -> StopRecoverRetryLoop
-    }
-}
-
-TEST_F(RegistryManagerLocalBackendTest, DisableWriteSessionForOneSpecEnv) {
-    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=one_spec_env"));
-    CreateInstanceGroup("group");
-    const std::vector<LocationSpecInfo> one{LocationSpecInfo("spec", 4096)};
-    const std::vector<LocationSpecInfo> many{LocationSpecInfo("spec", 4096), LocationSpecInfo("other", 4096)};
-    {
-        ScopedEnv env("kvcm.disable_write_session_for_one_spec", "false");
-        ASSERT_EQ(EC_OK,
-                  registry_manager_->RegisterInstance(
-                      request_context_.get(), "group", "default", 1024, one, {}, {}, 0, std::nullopt));
-        ASSERT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "default")->disable_write_session());
-    }
-    {
-        ScopedEnv env("kvcm.disable_write_session_for_one_spec", "true");
-        for (const std::optional<bool> requested :
-             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
-            const std::string id = requested.has_value() ? (*requested ? "explicit_true" : "explicit_false") : "auto";
-            ASSERT_EQ(EC_OK,
-                      registry_manager_->RegisterInstance(
-                          request_context_.get(), "group", id, 1024, one, {}, {}, 0, requested));
-            EXPECT_EQ(requested.value_or(true),
-                      registry_manager_->GetInstanceInfo(request_context_.get(), id)->disable_write_session());
-            ASSERT_EQ(EC_OK,
-                      registry_manager_->RegisterInstance(
-                          request_context_.get(), "group", id, 1024, one, {}, {}, 0, requested));
-        }
-        ASSERT_EQ(EC_OK,
-                  registry_manager_->RegisterInstance(
-                      request_context_.get(), "group", "many", 1024, many, {}, {}, 0, std::nullopt));
-        ASSERT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "many")->disable_write_session());
-        ASSERT_EQ(EC_OK,
-                  registry_manager_->RegisterInstance(
-                      request_context_.get(), "group", "default", 1024, one, {}, {}, 0, std::nullopt));
-        ASSERT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "default")->disable_write_session());
     }
 }
 
