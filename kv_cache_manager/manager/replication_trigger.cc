@@ -83,7 +83,7 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
     , metrics_registry_(std::move(metrics_registry))
     , enabled_(ReadBoolEnv("kvcm.replication.enabled", "kvcm_replication_enabled", kDefaultEnabled))
     , max_concurrency_(
-          ReadBoundedInt32("kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 16))
+          ReadBoundedInt32("kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 64))
     , batch_size_(ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
     , min_remaining_ms_(
           ReadPositiveInt64("kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))

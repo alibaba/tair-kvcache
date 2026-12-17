@@ -438,7 +438,7 @@ TEST_F(ReplicationTriggerTest, TestWindowBoundarySubmits) {
 // worker 组装出的 MigrationRequest：源与目标同 storage、保留源端、同步执行、带完整源快照。
 TEST_F(ReplicationTriggerTest, TestAssembledRequestKeepsSourceOnSameStorage) {
     ScopedEnv enabled("kvcm.replication.enabled", "true");
-    ScopedEnv concurrency("kvcm.replication.max_concurrency", "4");
+    ScopedEnv concurrency("kvcm.replication.max_concurrency", "64");
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
     Stub stub;
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
@@ -463,7 +463,7 @@ TEST_F(ReplicationTriggerTest, TestAssembledRequestKeepsSourceOnSameStorage) {
     ASSERT_EQ(4321, request.src_create_time);
     // 复制请求不带 group 名：额度按「全部复制任务」统计，配额准入由 MigrationManager 自行解析。
     ASSERT_TRUE(request.instance_group_name.empty());
-    ASSERT_EQ(4u, replication_capture_stub::g_limit.max_concurrency);
+    ASSERT_EQ(64u, replication_capture_stub::g_limit.max_concurrency);
     ASSERT_TRUE(replication_capture_stub::g_limit.instance_group_name.empty());
 }
 
@@ -518,7 +518,7 @@ TEST_F(ReplicationTriggerTest, TestStartStopIdempotent) {
 // 越界配置落回默认值，而不是被夹到边界上。
 TEST_F(ReplicationTriggerTest, TestOutOfRangeConfigFallsBackToDefault) {
     ScopedEnv enabled("kvcm.replication.enabled", "true");
-    ScopedEnv concurrency("kvcm.replication.max_concurrency", "64");
+    ScopedEnv concurrency("kvcm.replication.max_concurrency", "65");
     ScopedEnv batch_size("kvcm.replication.batch_size", "0");
     ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "-5");
     ScopedEnv dedup("kvcm.replication.mark_dedup_capacity", "0");
@@ -534,8 +534,8 @@ TEST_F(ReplicationTriggerTest, TestOutOfRangeConfigFallsBackToDefault) {
 // 下划线形式的 key 是点号形式的回退，两者都遵循同一套默认值与范围校验。
 TEST_F(ReplicationTriggerTest, TestUnderscoreEnvFallback) {
     ScopedEnv enabled("kvcm_replication_enabled", "true");
-    ScopedEnv concurrency("kvcm_replication_max_concurrency", "8");
+    ScopedEnv concurrency("kvcm_replication_max_concurrency", "64");
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
     ASSERT_TRUE(trigger_->enabled_);
-    ASSERT_EQ(8, trigger_->max_concurrency_);
+    ASSERT_EQ(64, trigger_->max_concurrency_);
 }
