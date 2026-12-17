@@ -262,6 +262,31 @@ void ReplicationTrigger::EraseDedup(const std::string &instance_id, int64_t bloc
     mark_dedup_.erase(DedupKey{instance_id, block_key});
 }
 
+void ReplicationTrigger::OnBackendCacheLocationsServed(const std::string &instance_id,
+                                                       const KeyVector &query_keys,
+                                                       const LocationsPerKey &locations_per_key,
+                                                       const std::string &trace_id) {
+    if (!running_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto snapshot = GetSnapshot();
+    if (snapshot == nullptr || snapshot->first_seen_ms.empty()) {
+        return; // Avoid flattening ordinary reads when no storage is draining.
+    }
+    KeyVector flattened_keys;
+    CacheLocationVector flattened_locations;
+    flattened_keys.reserve(query_keys.size());
+    flattened_locations.reserve(query_keys.size());
+    const std::size_t count = std::min(query_keys.size(), locations_per_key.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        for (const auto &location : locations_per_key[i]) {
+            flattened_keys.push_back(query_keys[i]);
+            flattened_locations.push_back(location);
+        }
+    }
+    OnCacheLocationsServed(instance_id, flattened_keys, flattened_locations, trace_id);
+}
+
 void ReplicationTrigger::OnCacheLocationsServed(const std::string &instance_id,
                                           const KeyVector &query_keys,
                                           const CacheLocationVector &cache_locations,

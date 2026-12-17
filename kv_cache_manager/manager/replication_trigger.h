@@ -69,6 +69,13 @@ public:
                                 const CacheLocationVector &cache_locations,
                                 const std::string &trace_id);
 
+    // GetCacheLocationsByBackend returns zero or more locations per key. Keep
+    // that association when feeding the same draining and deduplication logic.
+    void OnBackendCacheLocationsServed(const std::string &instance_id,
+                                       const KeyVector &query_keys,
+                                       const LocationsPerKey &locations_per_key,
+                                       const std::string &trace_id);
+
 private:
     // 一条待复制的副本请求。deadline_ms 为已解析的绝对截止时间（epoch ms），
     // src_specs/src_create_time 在打标时从 CacheLocation 就地拷出：BatchSubmit 要求

@@ -235,6 +235,42 @@ TEST_F(ReplicationTriggerTest, TestDisabledByDefaultDoesNothing) {
     ASSERT_EQ(0, draining_backend_->deadline_call_count());
 }
 
+TEST_F(ReplicationTriggerTest, TestBackendReadsPreserveKeysAndCompleteSourceSpecs) {
+    const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
+    ASSERT_TRUE(MakeTrigger(true, deadline_ms) != nullptr);
+    const auto other = MakeLocation("other", "pace://" + std::string(kOtherStorage) + "/7?node_id=9");
+    const auto first = MakeMultiSpecLocation("loc_7", {MakePaceUri(7, 3), MakePaceUri(7, 4)});
+    const auto second = MakeLocation("loc_42", MakePaceUri(42, 3));
+    // A miss, multiple backends, and a null location must not shift key alignment.
+    const LocationsPerKey locations = {{}, {other, first}, {nullptr, second}};
+    trigger_->OnBackendCacheLocationsServed(kInstance, {99, 7, 42}, locations, "backend_read");
+    trigger_->OnBackendCacheLocationsServed(kInstance, {99, 7, 42}, locations, "backend_read_again");
+
+    ASSERT_EQ(2u, trigger_->queue_.size());
+    EXPECT_EQ(7, trigger_->queue_[0].block_key);
+    EXPECT_EQ("loc_7", trigger_->queue_[0].src_location_id);
+    EXPECT_EQ(2u, trigger_->queue_[0].src_specs.size());
+    EXPECT_EQ(deadline_ms, trigger_->queue_[0].deadline_ms);
+    EXPECT_EQ(42, trigger_->queue_[1].block_key);
+    EXPECT_EQ("loc_42", trigger_->queue_[1].src_location_id);
+    EXPECT_EQ(2u, CounterValue("replication.marked_total"));
+}
+
+TEST_F(ReplicationTriggerTest, TestBackendReadsSkipStoppedAndNonDrainingTriggers) {
+    ASSERT_TRUE(MakeTrigger(false) != nullptr);
+    const LocationsPerKey locations = {{MakeLocation("loc_7", MakePaceUri(7, 3))}};
+    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, locations, "no_draining");
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_EQ(0, draining_backend_->deadline_call_count());
+
+    draining_backend_->SetDraining(true);
+    trigger_->RefreshDrainingSnapshot();
+    trigger_->running_.store(false, std::memory_order_release);
+    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, locations, "stopped");
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_EQ(0, draining_backend_->deadline_call_count());
+}
+
 // 同一个 block 被读 100 次只入队一次：热 key 放大必须被去重挡在队列之外。
 TEST_F(ReplicationTriggerTest, TestMarkDeduplicatesRepeatedReads) {
     const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;

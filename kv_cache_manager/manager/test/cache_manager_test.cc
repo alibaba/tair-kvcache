@@ -40,6 +40,7 @@
 #include "kv_cache_manager/manager/meta_searcher_manager.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/reclaimer_task_supervisor.h"
+#include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
 #include "kv_cache_manager/manager/startup_config_loader.h"
 #include "kv_cache_manager/manager/write_location_manager.h"
@@ -10436,6 +10437,81 @@ TEST_F(CacheManagerTest, TestReportEventBlockDeleteRemovesLocationSpecs) {
         ASSERT_NE(location_map.end(), disk_it);
         EXPECT_EQ((std::set<std::string>{"linear_1"}), get_spec_names(disk_it->second));
     }
+}
+
+namespace backend_replication_hook_stub {
+int calls = 0;
+std::string instance;
+KeyVector keys;
+std::vector<size_t> row_sizes;
+std::vector<size_t> spec_counts;
+
+void Capture(void *,
+             const std::string &instance_id,
+             const KeyVector &query_keys,
+             const LocationsPerKey &locations,
+             const std::string &) {
+    ++calls;
+    instance = instance_id;
+    keys = query_keys;
+    row_sizes.clear();
+    spec_counts.clear();
+    for (const auto &row : locations) {
+        row_sizes.push_back(row.size());
+        for (const auto &location : row) {
+            spec_counts.push_back(location ? location->location_specs().size() : 0);
+        }
+    }
+}
+} // namespace backend_replication_hook_stub
+
+TEST_F(CacheManagerTest, TestBackendReadTriggersReplicationBeforeSpecFiltering) {
+    const std::string instance_id = "backend_replication";
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(request_context_.get(),
+                                     "default",
+                                     instance_id,
+                                     64,
+                                     createLocationSpecInfos(),
+                                     createModelDeployment(),
+                                     {},
+                                     CacheManager::QueryType::QT_UNSPECIFIED,
+                                     std::nullopt)
+                  .first);
+    auto [write_ec, session] =
+        cache_manager_->StartWriteCache(request_context_.get(), instance_id, {300, 500}, {}, {}, 100000000);
+    ASSERT_EQ(EC_OK, write_ec);
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance_id, session.write_session_id(), BlockMask(size_t{2})));
+    ASSERT_NE(nullptr, cache_manager_->replication_trigger_);
+    backend_replication_hook_stub::calls = 0;
+    Stub stub;
+    stub.set(ADDR(ReplicationTrigger, OnBackendCacheLocationsServed), backend_replication_hook_stub::Capture);
+    const KeyVector keys = {999, 500, 300};
+    const BlockMask mask = BlockMaskVector{false, false, true};
+    auto [ec, result] = cache_manager_->GetCacheLocationsByBackend(
+        request_context_.get(),
+        instance_id,
+        CacheManager::QueryType::QT_BATCH_GET,
+        keys,
+        {},
+        mask,
+        0,
+        {"tp0", "tp1", "tp2"},
+        {{DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}});
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_EQ(1, backend_replication_hook_stub::calls);
+    EXPECT_EQ(instance_id, backend_replication_hook_stub::instance);
+    EXPECT_EQ(keys, backend_replication_hook_stub::keys);
+    EXPECT_EQ((std::vector<size_t>{0, 1, 0}), backend_replication_hook_stub::row_sizes);
+    EXPECT_EQ((std::vector<size_t>{4}), backend_replication_hook_stub::spec_counts);
+    ASSERT_EQ(3u, result.size());
+    const auto &selected = result[1].cache_locations_view();
+    ASSERT_EQ(1u, selected.size());
+    ASSERT_EQ(1u, selected[0].location_specs().size());
+    EXPECT_EQ("tp1", selected[0].location_specs()[0].name());
 }
 
 TEST_F(CacheManagerTest, TestGetCacheLocationsByBackend) {

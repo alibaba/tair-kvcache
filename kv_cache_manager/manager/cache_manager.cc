@@ -1648,6 +1648,11 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     for (auto &key_locs : locations_per_key) {
         FillEmptyLocationSpecs(instance_info, key_locs);
     }
+    // Preserve every backend location's key and complete source specs before
+    // per-key spec filtering; this is the read entry point used by V6D.
+    if (replication_trigger_) {
+        replication_trigger_->OnBackendCacheLocationsServed(instance_id, query_keys, locations_per_key, trace_id);
+    }
     if (!location_spec_names.empty()) {
         for (size_t i = 0; i < locations_per_key.size(); ++i) {
             FilterLocationSpecByName(locations_per_key[i], {location_spec_names[i]});
