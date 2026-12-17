@@ -329,10 +329,11 @@ TEST_F(ReplicationTriggerTest, TestUnknownDeadlineFallsBackToGrace) {
 }
 
 // 一个 location 的多 spec 可能落在不同节点：只要任一 spec 排空就复制，
-// 截止时间取非零值的最大值（0 表示该 spec 所在节点未排空）。
-TEST_F(ReplicationTriggerTest, TestDeadlineIsMaxOverDrainingSpecs) {
+// 截止时间取非零值的最小值——复制要读全部源 spec，最早排空的节点先退出，窗口由它约束；
+// 取 max 会放行「最早源已来不及读完」的复制（0 表示该 spec 所在节点未排空）。
+TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
-    draining_backend_->SetDeadlinePattern({0, 5000, 0});
+    draining_backend_->SetDeadlinePattern({9000, 5000, 7000});
 
     const auto location = MakeMultiSpecLocation("loc_12",
                                                 {MakeBackendUri(12, 1), MakeBackendUri(12, 2), MakeBackendUri(12, 3)});
@@ -347,10 +348,16 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMaxOverDrainingSpecs) {
         EXPECT_EQ(MakeBackendUri(12, static_cast<int>(i) + 1), task.src_specs[i].uri());
     }
 
+    // 混合：0 哨兵（未排空）须被跳过，取非零最小值而非最大值。
+    draining_backend_->SetDeadlinePattern({0, 7000, 9000});
+    Serve({14}, {MakeMultiSpecLocation("loc_14", {MakeBackendUri(14, 1), MakeBackendUri(14, 2), MakeBackendUri(14, 3)})});
+    ASSERT_EQ(2u, trigger_->queue_.size());
+    ASSERT_EQ(7000, trigger_->queue_.back().deadline_ms);
+
     // 全部 spec 都未排空时不复制。
     draining_backend_->SetDeadlinePattern({0, 0, 0});
     Serve({13}, {MakeMultiSpecLocation("loc_13", {MakeBackendUri(13, 1), MakeBackendUri(13, 2)})});
-    ASSERT_EQ(1u, trigger_->queue_.size());
+    ASSERT_EQ(2u, trigger_->queue_.size());
 }
 
 // GetCacheLocationsByBackend 是独立的读入口：它的钩子同样要把落在排空节点上的
@@ -383,9 +390,10 @@ TEST_F(ReplicationTriggerTest, TestBatchHookMarksDrainingLocation) {
     ASSERT_TRUE(request.is_replica_request);
 }
 
-// 一个 key 可以有多个候选 location，其中多个都够格：按 (instance_id, block_key)
-// 去重后只入队一个任务，且是第一个够格的候选。
-TEST_F(ReplicationTriggerTest, TestBatchHookDeduplicatesMultipleCandidates) {
+// 一个 key 可以有多个源 location，各持不相交 spec（"_merged" 场景）：按
+// (instance_id, block_key, src_location_id) 去重，每个源 location 各入队一个任务，
+// 不能只留第一个而丢掉其余行的 spec；重复读同一组源不再新增。
+TEST_F(ReplicationTriggerTest, TestBatchHookDeduplicatesPerSourceLocation) {
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
 
     CacheLocationVector candidates;
@@ -397,14 +405,19 @@ TEST_F(ReplicationTriggerTest, TestBatchHookDeduplicatesMultipleCandidates) {
     locations_per_key.push_back(std::move(candidates));
     ServeBatch({61}, locations_per_key);
 
-    ASSERT_EQ(1u, trigger_->queue_.size());
-    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
-    ASSERT_EQ(1u, CounterValue("replication.marked_total"));
+    // 三个不同源 location 各入队一个任务（nullptr 跳过）。
+    ASSERT_EQ(3u, trigger_->queue_.size());
+    ASSERT_EQ(3u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(3u, CounterValue("replication.marked_total"));
     ASSERT_EQ(0u, CounterValue("replication.mark_dropped_total"));
-    ASSERT_EQ("loc_61_a", trigger_->queue_.front().src_location_id);
-    ASSERT_EQ(61, trigger_->queue_.front().block_key);
     // 三个候选同属一个 storage，因此仍然只发一次批量 deadline 查询。
     ASSERT_EQ(1, draining_backend_->deadline_call_count());
+
+    // 重复读同一组源：按源 location 去重，不再新增任务。
+    ServeBatch({61}, locations_per_key);
+    ASSERT_EQ(3u, trigger_->queue_.size());
+    ASSERT_EQ(3u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(3u, CounterValue("replication.marked_total"));
 }
 
 // 候选全部落在健康节点上不打标；空指针与非 SERVING / 空 id / 空 spec 一律跳过，
@@ -453,6 +466,37 @@ TEST_F(ReplicationTriggerTest, TestBatchHookNoopWithoutDrainingStorage) {
     ASSERT_EQ(0, draining_backend_->deadline_call_count());
 }
 
+// 读热路径收集开关：未运行或无排空时为 false（查询链路据此零开销跳过收集），
+// 运行中且确有排空时为 true；排空结束或 Stop 后回到 false。
+TEST_F(ReplicationTriggerTest, TestWantSourceCandidatesGate) {
+    // 未开启：Start 不置 running_，开关恒 false。
+    trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
+    trigger_->Start();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 运行中但无排空：仍 false。
+    ASSERT_TRUE(MakeTrigger(false, 0) != nullptr);
+    ASSERT_TRUE(trigger_->IsRunning());
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 运行中且有排空：true。
+    draining_backend_->SetDraining(true);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_TRUE(trigger_->WantSourceCandidates());
+
+    // 排空结束：回到 false。
+    draining_backend_->SetDraining(false);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 重新排空后 Stop：回到 false。
+    draining_backend_->SetDraining(true);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_TRUE(trigger_->WantSourceCandidates());
+    trigger_->Stop();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+}
+
 // 排空快照变空即窗口结束：去重键与排队任务一起清掉。
 TEST_F(ReplicationTriggerTest, TestEmptySnapshotClearsMarksAndQueue) {
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
@@ -486,7 +530,7 @@ TEST_F(ReplicationTriggerTest, TestWindowCutoffDropsBeforeSubmission) {
     // min_remaining_ms 默认 90000：deadline 差 1ms 即判窗口不足。
     std::vector<ReplicationTrigger::ReplicationTask> batch;
     batch.push_back(MakeTask(21, now_ms + trigger_->min_remaining_ms_ - 1));
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 21});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 21, "loc_21"});
     trigger_->SubmitBatch(std::move(batch));
 
     ASSERT_EQ(0, replication_capture_stub::g_calls);
@@ -503,7 +547,7 @@ TEST_F(ReplicationTriggerTest, TestWindowBoundarySubmits) {
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
     std::vector<ReplicationTrigger::ReplicationTask> batch;
     batch.push_back(MakeTask(22, now_ms + trigger_->min_remaining_ms_ + 1));
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 22});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 22, "loc_22"});
     trigger_->SubmitBatch(std::move(batch));
 
     ASSERT_EQ(1, replication_capture_stub::g_calls);
@@ -552,20 +596,81 @@ TEST_F(ReplicationTriggerTest, TestDedupLifecycleFollowsSubmissionResult) {
     const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
 
     replication_capture_stub::g_results = {EC_ERROR};
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 41});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 41, "loc_41"});
     trigger_->SubmitBatch(std::vector<ReplicationTrigger::ReplicationTask>{MakeTask(41, deadline_ms)});
     ASSERT_TRUE(trigger_->mark_dedup_.empty());
 
     replication_capture_stub::g_results = {EC_OUT_OF_LIMIT};
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 42});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 42, "loc_42"});
     trigger_->SubmitBatch(std::vector<ReplicationTrigger::ReplicationTask>{MakeTask(42, deadline_ms)});
     ASSERT_TRUE(trigger_->mark_dedup_.empty());
 
     replication_capture_stub::g_results = {EC_EXIST};
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 43});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 43, "loc_43"});
     trigger_->SubmitBatch(std::vector<ReplicationTrigger::ReplicationTask>{MakeTask(43, deadline_ms)});
     ASSERT_EQ(1u, trigger_->mark_dedup_.size());
-    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 43}));
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 43, "loc_43"}));
+}
+
+// 受理后异步终态失败/取消须经回调释放去重键：SubmitReplicaBatch 返回 EC_OK 只代表受理，
+// 拷贝随后失败时若不清去重键，排空窗口内的后续读会被永久抑制、块拿不到副本。
+// 去重粒度到源 location：同一 block 的不同源各持不相交 spec，回调只清对应那一个。
+TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    trigger_->RegisterReplicaTerminalCallback();
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"});
+    ASSERT_EQ(2u, trigger_->mark_dedup_.size());
+
+    // 受理后终态失败：只释放对应源 location 的去重键，另一个源保留。
+    migration_manager_->NotifyReplicaTerminalFailure(kInstance, 61, "loc_61_a");
+    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(0u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"}));
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"}));
+
+    // Stop 注销回调并清空去重表：此后终态失败不再触碰去重表（weak_ptr 亦防回调已析构的 trigger）。
+    trigger_->Stop();
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 62, "loc_62"});
+    migration_manager_->NotifyReplicaTerminalFailure(kInstance, 62, "loc_62");
+    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 62, "loc_62"}));
+}
+
+// 回调 wiring 经 Start() 建立，并走真实终态收尾路径 FinishCopyTaskAsFailed 验证：
+// 受理后失败释放去重键；受理前拒绝（record_completion=false）与「副本已存在」
+// （promotion_sync_unconfirmed，notify_replica_failure=false）都不释放，保持粘性。
+TEST_F(ReplicationTriggerTest, TestReplicaTerminalCallbackThroughStartAndRealFailure) {
+    ScopedEnv enabled("kvcm.replication.enabled", "true");
+    draining_backend_->SetDraining(true);
+    draining_backend_->SetDeadlineMs(TimestampUtil::GetCurrentTimeMs() + 600000);
+    trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
+    trigger_->Start(); // Start 内部注册终态回调
+    ASSERT_TRUE(trigger_->IsRunning());
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 71;
+    ctx.src_location_id = "loc_71";
+    ctx.is_replica_request = true;
+    const ReplicationTrigger::DedupKey key{kInstance, 71, "loc_71"};
+
+    // 真实受理后失败：经 Start 注册的回调释放去重键。
+    trigger_->mark_dedup_.insert(key);
+    migration_manager_->FinishCopyTaskAsFailed(ctx, "copy_failed", /*record_completion=*/true);
+    ASSERT_EQ(0u, trigger_->mark_dedup_.count(key));
+
+    // 受理前拒绝（record_completion=false）：不是终态，不通知，去重键保留。
+    trigger_->mark_dedup_.insert(key);
+    migration_manager_->FinishCopyTaskAsFailed(ctx, "rejected_before_acceptance", /*record_completion=*/false);
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(key));
+
+    // 副本已存在（promotion_sync_unconfirmed）：notify_replica_failure=false，保持粘性，
+    // 否则会反复重复复制。成功终态同理不通知（CompleteCopyTaskAsSucceeded 无 notify）。
+    migration_manager_->FinishCopyTaskAsFailed(
+        ctx, "promotion_sync_unconfirmed", /*record_completion=*/true, /*notify_replica_failure=*/false);
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(key));
+
+    trigger_->Stop();
 }
 
 // Start/Stop 幂等，且 Stop 会 join 掉 worker 与快照线程。

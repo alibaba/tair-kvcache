@@ -1596,14 +1596,35 @@ void MigrationManager::CompleteCopyTaskAsUnknown(const CopyTaskContext &ctx,
 
 void MigrationManager::CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
                                                 const std::string &fail_reason,
-                                                bool record_completion) {
+                                                bool record_completion,
+                                                bool notify_replica_failure) {
     SubmitTargetLocationDelete(ctx);
-    FinishCopyTaskAsFailed(ctx, fail_reason, record_completion);
+    FinishCopyTaskAsFailed(ctx, fail_reason, record_completion, notify_replica_failure);
+}
+
+void MigrationManager::SetReplicaTerminalFailureCallback(
+    std::function<void(const std::string &, int64_t, const std::string &)> callback) {
+    std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
+    replica_terminal_failure_cb_ = std::move(callback);
+}
+
+void MigrationManager::NotifyReplicaTerminalFailure(const std::string &instance_id,
+                                                    int64_t block_key,
+                                                    const std::string &src_location_id) {
+    std::function<void(const std::string &, int64_t, const std::string &)> callback;
+    {
+        std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
+        callback = replica_terminal_failure_cb_;
+    }
+    if (callback) {
+        callback(instance_id, block_key, src_location_id);
+    }
 }
 
 void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
                                               const std::string &fail_reason,
-                                              bool record_completion) {
+                                              bool record_completion,
+                                              bool notify_replica_failure) {
     LogReplicationAudit(record_completion ? "copy_failed" : "copy_rejected",
                         ctx.instance_id,
                         ctx.block_key,
@@ -1637,6 +1658,11 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
         } else {
             ++m_tasks_completed_failed_;
         }
+    }
+    if (ctx.is_replica_request && notify_replica_failure) {
+        // 受理后失败：通知触发器释放去重键，让后续读能重新触发复制（受理≠复制成功）。
+        // notify_replica_failure=false 的路径（promotion_sync_unconfirmed）副本已存在，不通知。
+        NotifyReplicaTerminalFailure(ctx.instance_id, ctx.block_key, ctx.src_location_id);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -1675,7 +1701,9 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
         // CAS is already visible. Keep both copies and the mark, release the
         // operation, and report an unconfirmed publication once. Never clean
         // the SERVING target or treat this metadata failure as backend UNKNOWN.
-        return FinishCopyTaskAsFailed(ctx, "promotion_sync_unconfirmed");
+        // 副本已 SERVING、两份都保留：不通知触发器释放去重键，否则会反复重复复制。
+        return FinishCopyTaskAsFailed(ctx, "promotion_sync_unconfirmed", /*record_completion=*/true,
+                                      /*notify_replica_failure=*/false);
     }
 
     if (!promoted) {
@@ -2256,6 +2284,10 @@ void MigrationManager::CompleteCancelledTask(const CopyTaskContext &ctx, bool re
         } else {
             ++m_tasks_completed_cancelled_;
         }
+    }
+    if (ctx.is_replica_request) {
+        // 受理后被取消：同样释放去重键，允许后续读重新触发复制。
+        NotifyReplicaTerminalFailure(ctx.instance_id, ctx.block_key, ctx.src_location_id);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);

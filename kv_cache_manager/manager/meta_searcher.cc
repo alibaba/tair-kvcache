@@ -356,7 +356,12 @@ template <typename IncludesSpec>
 CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidates,
                                                  const CacheLocationConstPtr &winner,
                                                  const SelectLocationPolicy &policy,
-                                                 IncludesSpec includes_spec) {
+                                                 IncludesSpec includes_spec,
+                                                 CacheLocationVector *out_merge_sources = nullptr) {
+    // 收集器只装真正参与合并的候选；任何提前返回（miss）都保持空槽。
+    if (out_merge_sources != nullptr) {
+        out_merge_sources->clear();
+    }
     if (!winner || !winner->HasSpecs()) {
         return nullptr;
     }
@@ -367,6 +372,11 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     for (const CacheLocationConstPtr &candidate : candidates) {
         if (!candidate || (candidate != winner && !policy.IsSameDataStorage(*candidate, *winner))) {
             continue;
+        }
+        // 旁路收集与合并完全相同的候选集（winner + 同 storage 候选）：副本复制要按
+        // 真实 location id 回查源，未参与合并的候选（如健康副本）绝不能混入。
+        if (out_merge_sources != nullptr) {
+            out_merge_sources->push_back(candidate);
         }
         if (pending_location) {
             AppendLocationSpecs(*pending_location, unique_specs);
@@ -427,13 +437,14 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
 
 CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy,
                                                    CacheLocationValueView locations,
-                                                   const std::vector<std::string> &requested_specs) {
+                                                   const std::vector<std::string> &requested_specs,
+                                                   CacheLocationVector *out_merge_sources = nullptr) {
     std::vector<std::string> unused_prune_ids;
     const CacheLocationConstPtr winner = policy->SelectForMatch(locations, nullptr, unused_prune_ids);
     CacheLocationConstPtr merged = MergeSelectedLocationSpecs(locations, winner, *policy, [&](const std::string &name) {
         return requested_specs.empty() ||
                std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
-    });
+    }, out_merge_sources);
     if (!merged) {
         return std::make_shared<CacheLocation>();
     }
@@ -483,7 +494,12 @@ CacheLocationConstPtr SelectBackendLocation(CacheLocationValueView locations,
                                             DataStorageType target_type,
                                             std::string_view requested_spec_name,
                                             SelectLocationPolicy *policy,
-                                            CacheLocationVector &scratch) {
+                                            CacheLocationVector &scratch,
+                                            CacheLocationVector *out_merge_sources = nullptr) {
+    // 早退（无候选 / 无 winner）即 miss，收集器必须保持空槽。
+    if (out_merge_sources != nullptr) {
+        out_merge_sources->clear();
+    }
     const CacheLocationValueView candidates = FilterLocations(
         locations,
         [target_type, requested_spec_name](const CacheLocationConstPtr &location) {
@@ -501,7 +517,7 @@ CacheLocationConstPtr SelectBackendLocation(CacheLocationValueView locations,
     }
     return MergeSelectedLocationSpecs(candidates, winner, *policy, [&](const std::string &name) {
         return requested_spec_name.empty() || requested_spec_name == name;
-    });
+    }, out_merge_sources);
 }
 
 std::string ExtractPeerAddrFromLocation(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -701,19 +717,26 @@ CacheLocationValueView FilterValidLocations(CacheLocationValueView locations,
         scratch);
 }
 
+// out_source_candidates 非空时抄出「真正参与合并」的真实候选（winner + 同 storage 候选）。
+// 合并会生成 id 带 "_merged" 后缀的合成 location，元数据索引里并不存在，副本复制必须拿
+// 真实候选回查源；未命中 / 被选点策略拒绝的 key 保持空槽。
 CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
                                              CacheLocationValueView locations,
                                              const CheckLocDataExistFunc &check_loc_data_exist,
                                              std::vector<std::string> &out_prune_loc_ids,
                                              CacheLocationVector &scratch,
                                              const MetaSearcher::StorageLocationExistResult *storage_exist_result,
-                                             const std::vector<std::string> &requested_specs) {
+                                             const std::vector<std::string> &requested_specs,
+                                             CacheLocationVector *out_source_candidates = nullptr) {
     const CacheLocationValueView valid =
         FilterValidLocations(locations, check_loc_data_exist, out_prune_loc_ids, scratch, storage_exist_result);
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+    }
     if (valid.empty()) {
         return std::make_shared<CacheLocation>();
     }
-    return SelectAndMergeValidLocations(policy, valid, requested_specs);
+    return SelectAndMergeValidLocations(policy, valid, requested_specs, out_source_candidates);
 }
 
 bool HasAnyServingLocation(CacheLocationValueView locations) {
@@ -2048,8 +2071,13 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
                                                     SelectLocationPolicy *policy,
                                                     const CheckLocDataExistFunc &check_loc_data_exist,
                                                     const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                                    const std::vector<std::string> &requested_specs) const {
+                                                    const std::vector<std::string> &requested_specs,
+                                                    LocationsPerKey *out_source_candidates) const {
     out_locations.clear();
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
@@ -2096,12 +2124,17 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
                                    prune_loc_ids,
                                    scratch,
                                    check_storage_locations_exist ? &storage_exist_result : nullptr,
-                                   requested_specs);
+                                   requested_specs,
+                                   out_source_candidates != nullptr ? &(*out_source_candidates)[i] : nullptr);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
         }
         if (!merged->HasSpecs()) {
+            // miss 即中断前缀：该 key 没有 served 结果，收集槽必须留空。
+            if (out_source_candidates != nullptr) {
+                (*out_source_candidates)[i].clear();
+            }
             KVCM_LOG_DEBUG("prefix match end because keys[%lu] no serving location", i);
             break;
         }
@@ -2182,14 +2215,25 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     SelectLocationPolicy *policy,
                                     const CheckLocDataExistFunc &check_loc_data_exist,
                                     const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                    const std::vector<std::string> &requested_specs) const {
+                                    const std::vector<std::string> &requested_specs,
+                                    LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     KeyVector query_keys;
+    // 被 mask 的 key 不进查询，impl 的下标因此与原始 keys 错位；旁路出参必须按
+    // 原始 keys 对齐，这里同步记下「查询下标 -> 原始下标」的映射。
+    std::vector<size_t> query_to_original_index;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!IsIndexInMaskRange(input_mask, i)) {
             query_keys.push_back(keys[i]);
+            if (out_source_candidates != nullptr) {
+                query_to_original_index.push_back(i);
+            }
         }
+    }
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
     }
 
     if (query_keys.empty()) {
@@ -2198,13 +2242,22 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
+    LocationsPerKey query_source_candidates;
     const ErrorCode ec = PrefixMatchBestLocationImpl(request_context,
                                                      query_keys,
                                                      out_locations,
                                                      policy,
                                                      check_loc_data_exist,
                                                      check_storage_locations_exist,
-                                                     requested_specs);
+                                                     requested_specs,
+                                                     out_source_candidates != nullptr ? &query_source_candidates
+                                                                                      : nullptr);
+    if (out_source_candidates != nullptr) {
+        // impl 只填命中的未 mask 前缀；散射回原始下标，其余 key 保持空 vector。
+        for (size_t i = 0; i < query_source_candidates.size() && i < query_to_original_index.size(); ++i) {
+            (*out_source_candidates)[query_to_original_index[i]] = std::move(query_source_candidates[i]);
+        }
+    }
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
     }
@@ -2232,11 +2285,16 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
                                              SelectLocationPolicy *policy,
                                              const CheckLocDataExistFunc &check_loc_data_exist,
                                              const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                             const std::vector<std::string> &requested_specs) const {
+                                             const std::vector<std::string> &requested_specs,
+                                             LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
     out_locations.reserve(keys.size());
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
     ServiceMetricsCollector *service_metrics_collector =
         dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     std::int64_t candidate_check_us = 0;
@@ -2301,7 +2359,13 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         }
         CacheLocationConstPtr merged;
         if (!valid.empty()) {
-            merged = SelectAndMergeValidLocations(policy, valid, requested_specs);
+            // 收集器在合并处按「真正参与合并的候选」填充；valid 可能借 scratch，
+            // 但收集发生在 SelectAndMergeValidLocations 内部、scratch 复用之前。
+            merged = SelectAndMergeValidLocations(policy,
+                                                  valid,
+                                                  requested_specs,
+                                                  out_source_candidates != nullptr ? &(*out_source_candidates)[i]
+                                                                                   : nullptr);
             if (service_metrics_collector) {
                 select_merge_us += TimestampUtil::GetSteadyTimeUs() - select_begin_us;
             }
@@ -2311,6 +2375,10 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
         }
         if (!merged || !merged->HasSpecs()) {
+            // miss：该 key 没有 served 结果，收集槽留空。
+            if (out_source_candidates != nullptr) {
+                (*out_source_candidates)[i].clear();
+            }
             out_locations.push_back(std::make_shared<CacheLocation>());
             continue;
         }
@@ -2390,11 +2458,16 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     const BlockMask &input_mask,
     const CheckLocDataExistFunc &check_loc_data_exist,
     const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-    const std::string &audit_instance_id) const {
+    const std::string &audit_instance_id,
+    LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
     out_locations.resize(keys.size());
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
     if (!requested_spec_names.empty() &&
         (requested_spec_names.size() != keys.size() ||
          std::any_of(requested_spec_names.begin(), requested_spec_names.end(), [](const std::string &name) {
@@ -2569,6 +2642,10 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
                         continue;
                     }
                     out_locations[query_to_output_index[idx]].push_back(loc_it->second);
+                    if (out_source_candidates != nullptr) {
+                        // 事件上报分支直接服务真实 location（不合并），同样计入收集器。
+                        (*out_source_candidates)[query_to_output_index[idx]].push_back(loc_it->second);
+                    }
                 }
             }
 
@@ -2577,12 +2654,24 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
             for (size_t i = 0; i < valid_key_count; ++i) {
                 const std::string_view requested_spec_name =
                     requested_spec_names.empty() ? std::string_view{} : requested_spec_names[query_to_output_index[i]];
+                // 收集器只装本 selector 真正合并的候选；miss 时 merge_sources 为空。
+                CacheLocationVector merge_sources;
                 CacheLocationConstPtr merged =
-                    SelectBackendLocation(locations[i], target_type, requested_spec_name, policy, scratch);
+                    SelectBackendLocation(locations[i],
+                                          target_type,
+                                          requested_spec_name,
+                                          policy,
+                                          scratch,
+                                          out_source_candidates != nullptr ? &merge_sources : nullptr);
                 if (!merged) {
                     continue;
                 }
                 out_locations[query_to_output_index[i]].push_back(std::move(merged));
+                if (out_source_candidates != nullptr) {
+                    // 多个 selector 可为同一 key 各贡献一份合并结果，收集器按贡献累加。
+                    CacheLocationVector &dst = (*out_source_candidates)[query_to_output_index[i]];
+                    dst.insert(dst.end(), merge_sources.begin(), merge_sources.end());
+                }
                 base_hits[i] = true;
             }
         }
@@ -2687,7 +2776,8 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                                     SelectLocationPolicy *policy,
                                                     const CheckLocDataExistFunc &check_loc_data_exist,
                                                     const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                                    const std::vector<std::string> &requested_specs) const {
+                                                    const std::vector<std::string> &requested_specs,
+                                                    LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     assert(keys.size() >= sw_size);
@@ -2697,6 +2787,10 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     out_locations.reserve(keys.size());
     for (size_t idx = 0; idx < keys.size(); ++idx) {
         out_locations.push_back(std::make_shared<CacheLocation>());
+    }
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
     }
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
@@ -2715,6 +2809,12 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     bool is_match = false;
     CacheLocationVector temp_sw_locations;
     temp_sw_locations.reserve(sw_size);
+    // 与 temp_sw_locations 同步攒当前窗口的真实候选；窗口失败即整体作废，
+    // 只有命中窗口才落到出参，因此未命中的 key 保持空 vector。
+    LocationsPerKey temp_sw_candidates;
+    if (out_source_candidates != nullptr) {
+        temp_sw_candidates.resize(sw_size);
+    }
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     CacheLocationVector scratch;
@@ -2763,7 +2863,8 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
                                        prune_loc_ids,
                                        scratch,
                                        check_storage_locations_exist ? &storage_exist_result : nullptr,
-                                       requested_specs);
+                                       requested_specs,
+                                       out_source_candidates != nullptr ? &temp_sw_candidates[offset] : nullptr);
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[base + offset]);
                 prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -2778,6 +2879,12 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
         }
         if (is_match) {
             std::move(temp_sw_locations.begin(), temp_sw_locations.end(), out_locations.begin() + base);
+            if (out_source_candidates != nullptr) {
+                // 命中窗口的每个 offset 本轮都已重新赋值，直接覆盖到对齐 keys 的下标。
+                for (size_t offset = 0; offset < static_cast<size_t>(sw_size); ++offset) {
+                    (*out_source_candidates)[base + offset] = std::move(temp_sw_candidates[offset]);
+                }
+            }
             break;
         }
     }
