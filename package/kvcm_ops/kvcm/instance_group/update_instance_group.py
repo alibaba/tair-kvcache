@@ -74,6 +74,8 @@ def main():
         current._adaptive_reclaim_locations_scale = args.adaptive_reclaim_locations_scale
     if hasattr(args, "adaptive_reclaim_bytes_scale"):
         current._adaptive_reclaim_bytes_scale = args.adaptive_reclaim_bytes_scale
+    if hasattr(args, "adaptive_reclaim_decay_factor"):
+        current._adaptive_reclaim_decay_factor = args.adaptive_reclaim_decay_factor
     current.check()
     current_version = current._version
     current._version += 1

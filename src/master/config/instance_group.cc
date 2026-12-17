@@ -41,6 +41,17 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
         !parse_scale("adaptive_reclaim_bytes_scale", adaptive_reclaim_bytes_scale_)) {
         return false;
     }
+    adaptive_reclaim_decay_factor_ = 0.0;
+    if (const auto it = rapid_value.FindMember("adaptive_reclaim_decay_factor"); it != rapid_value.MemberEnd()) {
+        if (!it->value.IsNumber()) {
+            return false;
+        }
+        const double value = it->value.GetDouble();
+        if (!std::isfinite(value) || (value != 0.0 && (value < 0.5 || value > 1.0))) {
+            return false;
+        }
+        adaptive_reclaim_decay_factor_ = value;
+    }
     adaptive_reclaim_enabled_ = true;
     if (const auto it = rapid_value.FindMember("adaptive_reclaim_enabled"); it != rapid_value.MemberEnd()) {
         if (!it->value.IsBool()) {
@@ -69,6 +80,9 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     }
     if (adaptive_reclaim_bytes_scale_ > 0.0) {
         Put(writer, "adaptive_reclaim_bytes_scale", adaptive_reclaim_bytes_scale_);
+    }
+    if (adaptive_reclaim_decay_factor_ > 0.0) {
+        Put(writer, "adaptive_reclaim_decay_factor", adaptive_reclaim_decay_factor_);
     }
     if (!adaptive_reclaim_enabled_) {
         Put(writer, "adaptive_reclaim_enabled", false);
@@ -116,6 +130,12 @@ bool InstanceGroup::ValidateRequiredFields(std::string &invalid_fields) const {
     if (!std::isfinite(adaptive_reclaim_bytes_scale_) || adaptive_reclaim_bytes_scale_ < 0.0) {
         valid = false;
         local_invalid_fields += "{adaptive_reclaim_bytes_scale}";
+    }
+    if (!std::isfinite(adaptive_reclaim_decay_factor_) ||
+        (adaptive_reclaim_decay_factor_ != 0.0 &&
+         (adaptive_reclaim_decay_factor_ < 0.5 || adaptive_reclaim_decay_factor_ > 1.0))) {
+        valid = false;
+        local_invalid_fields += "{adaptive_reclaim_decay_factor}";
     }
 
     if (!valid) {

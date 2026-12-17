@@ -416,6 +416,7 @@ class InstanceGroup(JsonData):
                  adaptive_reclaim_enabled: bool = True,
                  adaptive_reclaim_locations_scale: float = 0.0,
                  adaptive_reclaim_bytes_scale: float = 0.0,
+                 adaptive_reclaim_decay_factor: float = 0.0,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -431,6 +432,7 @@ class InstanceGroup(JsonData):
         self._adaptive_reclaim_enabled = adaptive_reclaim_enabled
         self._adaptive_reclaim_locations_scale = adaptive_reclaim_locations_scale
         self._adaptive_reclaim_bytes_scale = adaptive_reclaim_bytes_scale
+        self._adaptive_reclaim_decay_factor = adaptive_reclaim_decay_factor
         self.check()
 
     def check(self):
@@ -449,6 +451,10 @@ class InstanceGroup(JsonData):
             value = getattr(self, "_" + name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise RuntimeError(f"{name} must be a non-negative finite number")
+        decay = self._adaptive_reclaim_decay_factor
+        if (isinstance(decay, bool) or not isinstance(decay, (int, float)) or not math.isfinite(decay)
+                or (decay != 0 and not 0.5 <= decay <= 1.0)):
+            raise RuntimeError("adaptive_reclaim_decay_factor must be 0 or a finite number in [0.5, 1.0]")
         if self._revisit_interval_buckets:
             try:
                 parse_bucket_boundaries(self._revisit_interval_buckets)
@@ -475,6 +481,8 @@ class InstanceGroup(JsonData):
             data["adaptive_reclaim_locations_scale"] = float(self._adaptive_reclaim_locations_scale)
         if self._adaptive_reclaim_bytes_scale > 0:
             data["adaptive_reclaim_bytes_scale"] = float(self._adaptive_reclaim_bytes_scale)
+        if self._adaptive_reclaim_decay_factor > 0:
+            data["adaptive_reclaim_decay_factor"] = float(self._adaptive_reclaim_decay_factor)
         if self._event_report_storage_candidates:
             data["event_report_storage_candidates"] = self._event_report_storage_candidates
         return data
@@ -504,7 +512,8 @@ class InstanceGroup(JsonData):
                    cache_config, user_data, version, extra_info, event_report_storage_candidates,
                    revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled", True),
                    float(json_data.get("adaptive_reclaim_locations_scale", 0.0)),
-                   float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)))
+                   float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)),
+                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)))
 
 # create or update
 
@@ -702,6 +711,13 @@ def parse_instance_group_args(is_create: bool):
     parser.add_argument(
         "--adaptive_reclaim_bytes_scale", type=float, default=0.0 if is_create else argparse.SUPPRESS,
         help="Scale factor (> 0) applied to backend-reported baseline reclaim bytes. Set 0 to use default (1.0)."
+    )
+    parser.add_argument(
+        "--adaptive_reclaim_decay_factor", type=float, default=0.0 if is_create else argparse.SUPPRESS,
+        help=(
+            "Per-busy multiplicative decay factor in [0.5, 1.0] (1.0 disables decay; "
+            "set 0 to use default 0.95)."
+        )
     )
     args = parser.parse_args()
     if hasattr(args, "adaptive_reclaim_enabled"):

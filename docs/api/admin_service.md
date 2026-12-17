@@ -229,14 +229,15 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 
 使用 `kvcm_ops` 更新时，`--adaptive_reclaim_enabled` 支持 `true` 和 `false`。省略该参数会保留当前设置。
 
-开启自适应回收的组可以在线调整对存储后端上报基准回收负载能力（Location 数与字节数）的缩放倍率（有限正数）。
+开启自适应回收的组可以在线调整对存储后端上报基准回收负载能力（Location 数与字节数）的缩放倍率（有限正数），以及收到明确 busy 反馈时的乘性衰减系数。
 
-| `instance_group` 顶层字段 | 默认倍率 | `kvcm_ops` 参数 |
+| `instance_group` 顶层字段 | 默认值 | `kvcm_ops` 参数 |
 |---|---:|---|
 | `adaptive_reclaim_locations_scale` | `1.0` | `--adaptive_reclaim_locations_scale` |
 | `adaptive_reclaim_bytes_scale` | `1.0` | `--adaptive_reclaim_bytes_scale` |
+| `adaptive_reclaim_decay_factor` | `0.95` | `--adaptive_reclaim_decay_factor` |
 
-两项独立生效，支持小于 `1.0` 压低并发或大于 `1.0` 放大并发（最终仍受进程级集群硬上限约束）。提交完整组配置时，省略字段或设为 `0` 恢复默认倍率 `1.0`。用 CLI 更新时，省略参数保留现值，传 `0` 恢复默认。
+缩放倍率独立生效，支持小于 `1.0` 压低并发或大于 `1.0` 放大并发（最终仍受进程级在途硬上限 `pending_location_limit_per_group_type` / `pending_bytes_limit_per_group_type` 约束）。`adaptive_reclaim_decay_factor` 显式取值范围为 `[0.5, 1.0]`：每次收到明确 busy 时将当前有效窗口乘以该系数（最低衰减至初始基准窗口的 `50%` 后不再继续降低），观察期成功后按其倒数对称恢复；设为 `1.0` 时遇到 busy 保持原窗口不降速。提交完整组配置时，省略字段或设为 `0` 恢复默认值。用 CLI 更新时，省略参数保留现值，传 `0` 恢复默认。
 
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/updateInstanceGroup \

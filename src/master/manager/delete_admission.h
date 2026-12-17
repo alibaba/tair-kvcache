@@ -161,8 +161,11 @@ private:
         DeleteSize used;
         StorageReclaimCapacity capacity;
         bool adaptive{false};
+        ReclaimScale last_scale{};
+        bool has_last_scale{false};
         // Only used to bound recovery. A reporting request never supplies its group settings.
         ReclaimScale recovery_scale{0.0, 0.0};
+        double decay_factor{ReclaimScale::kDefaultDecayFactor};
         DeleteSize baseline;
         DeleteSize effective;
         Clock::time_point changed{}, cooldown{}, observe{};

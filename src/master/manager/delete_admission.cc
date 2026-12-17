@@ -21,6 +21,35 @@ DeleteSize MinSize(DeleteSize a, DeleteSize b) {
     return {std::min(a.locations, b.locations), std::min(a.bytes, b.bytes)};
 }
 double NormalizeScale(double scale) { return (std::isfinite(scale) && scale > 0.0) ? scale : 1.0; }
+double NormalizeDecayFactor(double decay) {
+    if (!std::isfinite(decay) || decay <= 0.0) {
+        return ReclaimScale::kDefaultDecayFactor;
+    }
+    return std::clamp(decay, ReclaimScale::kMinDecayFactor, ReclaimScale::kMaxDecayFactor);
+}
+uint64_t DecayDimension(uint64_t current, uint64_t base, double factor) {
+    const uint64_t floor = std::max<uint64_t>(1, base / 2);
+    if (current <= floor) {
+        return std::max<uint64_t>(1, current);
+    }
+    const long double eps = std::min<long double>(1e-3L, static_cast<long double>(current) * 1e-13L);
+    const long double scaled = static_cast<long double>(current) * static_cast<long double>(factor) + eps;
+    const uint64_t decayed =
+        scaled >= static_cast<long double>(current) ? current - 1 : static_cast<uint64_t>(std::floor(scaled));
+    return std::max<uint64_t>(floor, decayed);
+}
+uint64_t RecoverDimension(uint64_t current, uint64_t base, double factor) {
+    if (current >= base || factor <= 0.0 || factor >= 1.0) {
+        return base;
+    }
+    const long double eps = std::min<long double>(1e-3L, static_cast<long double>(current) * 1e-13L);
+    const long double grown = static_cast<long double>(current) / static_cast<long double>(factor) - eps;
+    if (grown >= static_cast<long double>(base)) {
+        return base;
+    }
+    const auto recovered = static_cast<uint64_t>(std::ceil(grown));
+    return std::min<uint64_t>(base, std::max<uint64_t>(current + 1, recovered));
+}
 uint64_t ScaleDimension(uint64_t base, double scale, uint64_t hard) {
     if (hard == 0 || base == 0) {
         return 0;
@@ -57,6 +86,10 @@ ReclaimScale ReclaimWindowScale(const InstanceGroup *group) {
         }
         if (const double bytes = group->adaptive_reclaim_bytes_scale(); std::isfinite(bytes) && bytes > 0.0) {
             scale.bytes = bytes;
+        }
+        if (const double decay = group->adaptive_reclaim_decay_factor();
+            std::isfinite(decay) && decay >= ReclaimScale::kMinDecayFactor && decay <= ReclaimScale::kMaxDecayFactor) {
+            scale.decay_factor = decay;
         }
     }
     return scale;
@@ -195,9 +228,7 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     return cost;
 }
 
-DeleteSize DeleteAdmission::Hard(const std::string &key) const {
-    return key.compare(0, 6, "group/") == 0 ? limits.reclaimer_per_group_type : limits.cluster;
-}
+DeleteSize DeleteAdmission::Hard(const std::string &) const { return limits.reclaimer_per_group_type; }
 
 DeleteSize
 DeleteAdmission::Baseline(const std::string &key, const StorageReclaimCapacity &capacity, ReclaimScale scale) const {
@@ -311,9 +342,11 @@ DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, ReclaimScale s
     if (!b.adaptive) {
         return Hard(key);
     }
-    scale = {NormalizeScale(scale.locations), NormalizeScale(scale.bytes)};
+    scale = {NormalizeScale(scale.locations), NormalizeScale(scale.bytes), NormalizeDecayFactor(scale.decay_factor)};
     const auto group_limit = Baseline(key, b.capacity, scale);
     if (b.interval.count() == 0) {
+        b.last_scale = scale;
+        b.has_last_scale = true;
         // Display the current caller's cap without changing the shared window.
         b.effective_gauges.Set(group_limit);
         return group_limit;
@@ -327,13 +360,18 @@ DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, ReclaimScale s
     const auto &base = b.baseline;
     b.effective = MinSize(b.effective, base);
     if (b.success && now >= b.observe) {
-        b.effective = {std::min(base.locations, Sum(b.effective.locations, b.effective.locations)),
-                       std::min(base.bytes, Sum(b.effective.bytes, b.effective.bytes))};
+        const double factor =
+            scale.decay_factor >= ReclaimScale::kMaxDecayFactor ? ReclaimScale::kMaxDecayFactor : b.decay_factor;
+        b.effective = {RecoverDimension(b.effective.locations, base.locations, factor),
+                       RecoverDimension(b.effective.bytes, base.bytes, factor)};
         b.changed = now;
         b.success = false;
         if (b.effective.locations == base.locations && b.effective.bytes == base.bytes) {
             b.interval = std::chrono::milliseconds::zero();
             b.recovery_scale = {0.0, 0.0};
+            b.decay_factor = ReclaimScale::kDefaultDecayFactor;
+            b.last_scale = scale;
+            b.has_last_scale = true;
         }
         auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
         b.observe = now + std::min(b.interval, room);
@@ -601,7 +639,10 @@ void DeleteAdmission::SetPaused(bool value) {
             } else {
                 bucket.changed = bucket.cooldown = bucket.observe = {};
                 bucket.interval = {};
+                bucket.last_scale = {};
+                bucket.has_last_scale = false;
                 bucket.recovery_scale = {0.0, 0.0};
+                bucket.decay_factor = ReclaimScale::kDefaultDecayFactor;
                 bucket.success = false;
                 ++it;
             }
@@ -641,6 +682,8 @@ void DeleteReservation::RetainStorageBatches(const std::set<std::string> &names)
         return;
     }
     DeleteDemand remaining;
+    remaining.adaptive = demand_.adaptive;
+    remaining.scale = demand_.scale;
     for (const auto &name : names) {
         auto it = demand_.storages.find(name);
         if (it != demand_.storages.end()) {
@@ -720,11 +763,14 @@ void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
             bucket.success = true;
         }
     } else {
-        // A late reply must not reinstall the submitting group's old limits.
-        auto current = bucket.used;
+        const double factor = NormalizeDecayFactor(demand_.scale.decay_factor);
+        if (factor >= ReclaimScale::kMaxDecayFactor) {
+            return;
+        }
+        DeleteSize current{};
         if (bucket.interval.count() == 0) {
-            // Keep the pre-busy load as a floor for the recovery target, even if
-            // a much smaller group is the first to check this storage again.
+            // Anchor initial decay at the latest configured group window while keeping
+            // pre-busy in-flight load as a floor when multiple groups share one storage.
             const auto hard = owner_->Hard(key);
             const uint64_t base_locs = bucket.capacity.reported && bucket.capacity.max_inflight_locations > 0
                                            ? bucket.capacity.max_inflight_locations
@@ -732,13 +778,24 @@ void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
             const uint64_t base_bytes = bucket.capacity.reported && bucket.capacity.max_inflight_bytes > 0
                                             ? bucket.capacity.max_inflight_bytes
                                             : std::max<uint64_t>(1, hard.bytes);
-            bucket.recovery_scale = {
-                static_cast<double>(std::max<uint64_t>(1, current.locations)) / static_cast<double>(base_locs),
-                static_cast<double>(std::max<uint64_t>(1, current.bytes)) / static_cast<double>(base_bytes)};
+            const double used_loc_scale =
+                static_cast<double>(std::max<uint64_t>(1, bucket.used.locations)) / static_cast<double>(base_locs);
+            const double used_byte_scale =
+                static_cast<double>(std::max<uint64_t>(1, bucket.used.bytes)) / static_cast<double>(base_bytes);
+            const ReclaimScale reference = bucket.has_last_scale ? bucket.last_scale
+                                                                 : ReclaimScale{NormalizeScale(demand_.scale.locations),
+                                                                                NormalizeScale(demand_.scale.bytes)};
+            bucket.recovery_scale = {std::max(reference.locations, used_loc_scale),
+                                     std::max(reference.bytes, used_byte_scale)};
+            bucket.baseline = owner_->Baseline(key, bucket.capacity, bucket.recovery_scale);
+            current = bucket.baseline;
         } else {
-            current = MinSize(bucket.effective, current);
+            bucket.baseline = owner_->Baseline(key, bucket.capacity, bucket.recovery_scale);
+            current = MinSize(bucket.effective, bucket.baseline);
         }
-        bucket.effective = {std::max<uint64_t>(1, current.locations / 2), std::max<uint64_t>(1, current.bytes / 2)};
+        bucket.decay_factor = factor;
+        bucket.effective = {DecayDimension(current.locations, bucket.baseline.locations, factor),
+                            DecayDimension(current.bytes, bucket.baseline.bytes, factor)};
         bucket.effective_gauges.Set(bucket.effective);
         const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now).count();
         bucket.interval = std::chrono::milliseconds(std::min<uint64_t>(busy_ms, room / 2));

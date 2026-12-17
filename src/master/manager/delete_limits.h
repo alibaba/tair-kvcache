@@ -22,16 +22,23 @@ struct DeleteSourceLimit {
 };
 
 struct ReclaimScale {
+    static constexpr double kDefaultDecayFactor = 0.95;
+    static constexpr double kMinDecayFactor = 0.5;
+    static constexpr double kMaxDecayFactor = 1.0;
+
     double locations{1.0};
     double bytes{1.0};
+    double decay_factor{kDefaultDecayFactor};
 };
 
-// Zero disables that source ceiling. Cluster and per-group/type ceilings are positive.
+// Zero disables that source ceiling. Shared storage and per-group/type ceilings are positive.
 struct DeleteLimits {
+    static constexpr uint64_t kDefaultPendingLocationLimitPerGroupType = 300000;
+    static constexpr uint64_t kDefaultPendingBytesLimitPerGroupType = 2ULL << 40;
     static constexpr uint32_t kDefaultMaxBackoffMs = 5000;
     static constexpr uint64_t kDefaultRetryMemoryLimitBytes = 512ULL << 20;
-    DeleteSize cluster{40000, 2ULL << 40};
-    DeleteSize reclaimer_per_group_type{40000, 2ULL << 40};
+    DeleteSize reclaimer_per_group_type{kDefaultPendingLocationLimitPerGroupType,
+                                        kDefaultPendingBytesLimitPerGroupType};
     std::array<DeleteSourceLimit, 3> sources{{{1024, {0, 4ULL << 40}}, {32, {}}, {32, {}}}};
     // Before kvcm.delete_admission.* overrides. Both modes share the same process counters.
     std::array<DeleteSourceLimit, 3> compatibility_sources = sources;

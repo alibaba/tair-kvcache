@@ -865,12 +865,12 @@ TEST_F(FreeBusyDeleteTest, LegacyGuardedBackendDeletesBareLocationsAndRetainsIde
 
 TEST_F(FreeBusyDeleteTest, AdaptiveAndCompatibilityModesShareOutstandingSourceUsage) {
     DeleteLimits limits;
-    limits.cluster = {1, 10};
     limits.reclaimer_per_group_type = {2, 20};
     limits.sources[1].size.bytes = 1;
     limits.compatibility_sources[1].requests = 2;
     auto admission = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
-    Backend("pool", {});
+    auto pool = Backend("pool", {});
+    pool->capacity = {true, 1, 10, std::chrono::steady_clock::now()};
     CacheLocation loc("loc", CLS_SERVING, type, 1, {LocationSpec("spec", "pace://pool/1?size=10")});
     auto reserve = [&](DeleteSource source, const std::string &group, bool enabled) {
         DeleteDemand demand;
@@ -1142,8 +1142,8 @@ TEST_F(FreeBusyDeleteTest, CapacityWindowTracksBackendLoadAndKeepsConfiguredCeil
     auto first = reserve(admission, {7200, 200ULL << 30});
     ASSERT_TRUE(first);
     EXPECT_FALSE(reserve(admission, {1, 1}));
-    backend->capacity = {true, 72000, 2000ULL << 30, Clock::now()};
-    auto more = reserve(admission, {40000 - 7200, 1800ULL << 30});
+    backend->capacity = {true, 360000, 2000ULL << 30, Clock::now()};
+    auto more = reserve(admission, {300000 - 7200, 1800ULL << 30});
     ASSERT_TRUE(more);
     EXPECT_FALSE(reserve(admission, {1, 1}));
     backend->capacity = {true, 1800, 50ULL << 30, Clock::now()};
@@ -1158,8 +1158,8 @@ TEST_F(FreeBusyDeleteTest, CapacityWindowTracksBackendLoadAndKeepsConfiguredCeil
     EXPECT_TRUE(reserve(admission, {2, 2ULL << 40}));
     EXPECT_FALSE(reserve(admission, {1, (2ULL << 40) + 1}));
     backend->capacity = {true, UINT64_MAX, UINT64_MAX, Clock::now()};
-    EXPECT_TRUE(reserve(admission, admission.limits.cluster));
-    EXPECT_FALSE(reserve(admission, {admission.limits.cluster.locations + 1, 1}));
+    EXPECT_TRUE(reserve(admission, admission.limits.reclaimer_per_group_type));
+    EXPECT_FALSE(reserve(admission, {admission.limits.reclaimer_per_group_type.locations + 1, 1}));
     backend->capacity = {true, 0, 50ULL << 30, Clock::now()};
     auto probe = reserve(admission, {1, 1});
     ASSERT_TRUE(probe);
@@ -1175,12 +1175,13 @@ TEST_F(FreeBusyDeleteTest, CapacityWindowTracksBackendLoadAndKeepsConfiguredCeil
 
     // Unreported capacity imposes no dynamic limit below the hard ceiling.
     backend->capacity = {false, 0, 0, {}};
-    EXPECT_TRUE(reserve(admission, admission.limits.cluster));
+    EXPECT_TRUE(reserve(admission, admission.limits.reclaimer_per_group_type));
 
     DeleteDemand disabled;
     disabled.adaptive = false;
     auto cost = admission.Describe(loc, 1, DeleteSource::GC, {}, disabled);
-    cost.size = {admission.limits.cluster.locations + 1, admission.limits.cluster.bytes + 1};
+    cost.size = {admission.limits.reclaimer_per_group_type.locations + 1,
+                 admission.limits.reclaimer_per_group_type.bytes + 1};
     disabled.Add(cost);
     auto ordinary = admission.TryReserve(DeleteSource::GC, disabled);
     ASSERT_TRUE(ordinary);
@@ -1216,8 +1217,8 @@ TEST_F(FreeBusyDeleteTest, PerGroupScalesShareStorageUsageAndBusyRecovery) {
     pending->Feedback("pool", 100);
     pending->Finish();
     auto &bucket = admission.buckets_.at("storage/pool");
-    EXPECT_EQ(4u, bucket.effective.locations);
-    EXPECT_EQ(40u, bucket.effective.bytes);
+    EXPECT_EQ(7u, bucket.effective.locations);
+    EXPECT_EQ(76u, bucket.effective.bytes);
     EXPECT_FALSE(admission.TryAppend(DeleteSource::GC, small, cost));
     bucket.cooldown = bucket.observe = Clock::now();
     cost.size = {2, 21};
@@ -1238,6 +1239,11 @@ TEST_F(FreeBusyDeleteTest, PerGroupScalesShareStorageUsageAndBusyRecovery) {
     EXPECT_DOUBLE_EQ(0.25, ReclaimWindowScale(&group).bytes);
     group.set_adaptive_reclaim_bytes_scale(0.0);
     EXPECT_DOUBLE_EQ(1.0, ReclaimWindowScale(&group).bytes);
+    EXPECT_DOUBLE_EQ(0.95, ReclaimWindowScale(&group).decay_factor);
+    group.set_adaptive_reclaim_decay_factor(0.8);
+    EXPECT_DOUBLE_EQ(0.8, ReclaimWindowScale(&group).decay_factor);
+    group.set_adaptive_reclaim_decay_factor(0.0);
+    EXPECT_DOUBLE_EQ(0.95, ReclaimWindowScale(&group).decay_factor);
 }
 
 TEST_F(FreeBusyDeleteTest, ScaleSettingsCanAmplifyBeyondBaselineAndCapWithoutOverflow) {
@@ -1256,7 +1262,7 @@ TEST_F(FreeBusyDeleteTest, ScaleSettingsCanAmplifyBeyondBaselineAndCapWithoutOve
     EXPECT_FALSE(reserve({3.0, 2.0}, {1, 1}));
     amplified->Finish();
 
-    const auto cap = admission.limits.cluster;
+    const auto cap = admission.limits.reclaimer_per_group_type;
     EXPECT_FALSE(reserve({1e30, 0.02}, {2, 21}));
     EXPECT_FALSE(reserve({0.02, 1e30}, {3, 1}));
     auto full = reserve({1e30, 1e30}, cap);
@@ -1288,8 +1294,8 @@ TEST_F(FreeBusyDeleteTest, SmallGroupBusyHalvesStorageUsageRegardlessOfLastAdmis
     EXPECT_EQ(1u, blocks("gc", "group"));
     small->Feedback("pool", 60000);
     auto &bucket = admission.buckets_.at("storage/pool");
-    EXPECT_EQ(600u, bucket.effective.locations);
-    EXPECT_EQ(6000u, bucket.effective.bytes);
+    EXPECT_EQ(1140u, bucket.effective.locations);
+    EXPECT_EQ(11400u, bucket.effective.bytes);
     small->Finish();
     large->Finish();
 
@@ -1298,14 +1304,14 @@ TEST_F(FreeBusyDeleteTest, SmallGroupBusyHalvesStorageUsageRegardlessOfLastAdmis
     bucket.cooldown = bucket.observe = Clock::now();
     EXPECT_FALSE(admission.TryReserve(DeleteSource::GC, demand(small_scale, 101)));
     EXPECT_EQ(2u, blocks("gc", "group"));
-    EXPECT_FALSE(admission.TryReserve(DeleteSource::Reclaimer, demand(1.0, 601)));
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Reclaimer, demand(1.0, 1141)));
     EXPECT_EQ(1u, blocks("reclaimer", "recovery"));
     auto second = admission.TryReserve(DeleteSource::GC, demand(small_scale, 10));
-    auto rest = admission.TryReserve(DeleteSource::Reclaimer, demand(1.0, 590));
+    auto rest = admission.TryReserve(DeleteSource::Reclaimer, demand(1.0, 1130));
     ASSERT_TRUE(second && rest);
     second->Feedback("pool", 60000);
-    EXPECT_EQ(300u, bucket.effective.locations);
-    EXPECT_EQ(3000u, bucket.effective.bytes);
+    EXPECT_EQ(1083u, bucket.effective.locations);
+    EXPECT_EQ(10830u, bucket.effective.bytes);
     admission.SetPaused(true);
     EXPECT_DOUBLE_EQ(0.0, bucket.recovery_scale.locations);
     EXPECT_DOUBLE_EQ(0.0, bucket.recovery_scale.bytes);
@@ -1333,10 +1339,17 @@ TEST_F(FreeBusyDeleteTest, BusyAfterGroupUpdateDoesNotRestoreTheReservationsOldW
     previous->Feedback("pool", 60000);
     previous->Finish();
     auto &bucket = admission.buckets_.at("storage/pool");
-    EXPECT_EQ(40u, bucket.effective.locations);
-    EXPECT_EQ(400u, bucket.effective.bytes);
+    EXPECT_EQ(95u, bucket.effective.locations);
+    EXPECT_EQ(950u, bucket.effective.bytes);
     bucket.cooldown = bucket.observe = Clock::now();
-    for (uint64_t expected : {80u, 100u}) {
+    auto second_busy = reserve(1);
+    ASSERT_TRUE(second_busy);
+    second_busy->Feedback("pool", 60000);
+    second_busy->Finish();
+    EXPECT_EQ(90u, bucket.effective.locations);
+    EXPECT_EQ(902u, bucket.effective.bytes);
+    bucket.cooldown = bucket.observe = Clock::now();
+    for (uint64_t expected : {95u, 100u}) {
         auto fresh = reserve(1);
         ASSERT_TRUE(fresh);
         fresh->Feedback("pool", 0);
@@ -1371,13 +1384,13 @@ TEST_F(FreeBusyDeleteTest, CapacityGrowthRespectsBusyAndRecoveryUsesTheLatestBac
     ASSERT_TRUE(first);
     first->Feedback("pool", 60000);
     first->Finish();
-    pool->capacity = {true, 7200, 200ULL << 30, Clock::now()};
+    pool->capacity = {true, 2000, 55ULL << 30, Clock::now()};
     EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, small));
     auto &bucket = admission.buckets_.at("storage/pool");
-    EXPECT_EQ(900u, bucket.effective.locations);
-    EXPECT_EQ(7200u, bucket.baseline.locations);
+    EXPECT_EQ(1710u, bucket.effective.locations);
+    EXPECT_EQ(2000u, bucket.baseline.locations);
     bucket.cooldown = bucket.observe = Clock::now();
-    for (size_t expected : {1800u, 3600u, 7200u}) {
+    for (size_t expected : {1800u, 1895u, 1995u, 2000u}) {
         auto fresh = admission.TryReserve(DeleteSource::GC, small);
         ASSERT_TRUE(fresh);
         fresh->Feedback("pool", 0);
@@ -1386,10 +1399,93 @@ TEST_F(FreeBusyDeleteTest, CapacityGrowthRespectsBusyAndRecoveryUsesTheLatestBac
         ASSERT_TRUE(admission.TryReserve(DeleteSource::Reclaimer, small));
         EXPECT_EQ(expected, bucket.effective.locations);
     }
-    EXPECT_EQ(200ULL << 30, bucket.effective.bytes);
+    EXPECT_EQ(55ULL << 30, bucket.effective.bytes);
     EXPECT_EQ(0, bucket.interval.count());
-    EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, demand_for({7200, 1})));
-    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand_for({7201, 1})));
+    EXPECT_TRUE(admission.TryReserve(DeleteSource::Trim, demand_for({2000, 1})));
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::Trim, demand_for({2001, 1})));
+}
+
+TEST_F(FreeBusyDeleteTest, SmoothDecayFloorsAtHalfOfInitialBaselineAndFactorOneDisablesRateDrop) {
+    using Clock = std::chrono::steady_clock;
+    auto pool = Backend("pool", {});
+    pool->capacity = {true, 1000, 10000, Clock::now()};
+    auto &admission = executor->Deletes();
+    InstanceGroup group;
+    const auto reserve = [&](uint64_t count) {
+        DeleteDemand request;
+        request.scale = ReclaimWindowScale(&group);
+        request.Add({"pool", "storage/pool", {count, 10 * count}, 0, pool, true});
+        return admission.TryReserve(DeleteSource::Reclaimer, request);
+    };
+
+    // Decay starts from the 1000/10000 baseline (even with only 10 in-flight) and stops at 500/5000.
+    std::vector<uint64_t> decayed;
+    for (int i = 0; i < 18; ++i) {
+        auto lease = reserve(10);
+        ASSERT_TRUE(lease);
+        lease->RetainStorageBatches({"pool"});
+        lease->Feedback("pool", 60000);
+        lease->Finish();
+        auto &bucket = admission.buckets_.at("storage/pool");
+        decayed.push_back(bucket.effective.locations);
+        EXPECT_GE(bucket.effective.locations, 500u);
+        EXPECT_GE(bucket.effective.bytes, 5000u);
+        bucket.cooldown = bucket.observe = Clock::now();
+    }
+    EXPECT_EQ(950u, decayed[0]);
+    EXPECT_EQ(902u, decayed[1]);
+    EXPECT_EQ(500u, decayed.back());
+    EXPECT_EQ(500u, decayed[decayed.size() - 2]);
+    EXPECT_FALSE(reserve(501));
+
+    // Symmetric recovery climbs monotonically back to 1000/10000.
+    auto &bucket = admission.buckets_.at("storage/pool");
+    uint64_t prev = bucket.effective.locations;
+    while (bucket.interval.count() != 0) {
+        auto lease = reserve(1);
+        ASSERT_TRUE(lease);
+        lease->Feedback("pool", 0);
+        lease->Finish();
+        bucket.observe = Clock::now();
+        ASSERT_TRUE(reserve(1));
+        EXPECT_GT(bucket.effective.locations, prev);
+        prev = bucket.effective.locations;
+    }
+    EXPECT_EQ(1000u, bucket.effective.locations);
+    EXPECT_EQ(10000u, bucket.effective.bytes);
+
+    // Custom decay factor 0.8 also floors at 50% and recovers symmetrically.
+    group.set_adaptive_reclaim_decay_factor(0.8);
+    for (uint64_t expected : {800u, 640u, 512u, 500u, 500u}) {
+        auto lease = reserve(5);
+        ASSERT_TRUE(lease);
+        lease->RetainStorageBatches({"pool"});
+        lease->Feedback("pool", 60000);
+        lease->Finish();
+        EXPECT_EQ(expected, bucket.effective.locations);
+        EXPECT_EQ(expected * 10, bucket.effective.bytes);
+        bucket.cooldown = bucket.observe = Clock::now();
+    }
+    for (uint64_t expected : {625u, 782u, 978u, 1000u}) {
+        auto lease = reserve(1);
+        ASSERT_TRUE(lease);
+        lease->Feedback("pool", 0);
+        lease->Finish();
+        bucket.observe = Clock::now();
+        ASSERT_TRUE(reserve(1));
+        EXPECT_EQ(expected, bucket.effective.locations);
+    }
+    EXPECT_EQ(0, bucket.interval.count());
+
+    // Factor 1.0 disables window decay and cooldown on busy feedback.
+    group.set_adaptive_reclaim_decay_factor(1.0);
+    auto no_decay = reserve(10);
+    ASSERT_TRUE(no_decay);
+    no_decay->RetainStorageBatches({"pool"});
+    no_decay->Feedback("pool", 60000);
+    no_decay->Finish();
+    EXPECT_EQ(0, bucket.interval.count());
+    EXPECT_TRUE(reserve(1000));
 }
 
 TEST_F(FreeBusyDeleteTest, BatchAppenderAndStructuralExpectedLocationsPreserveAdmissionAndRefreshChecks) {
@@ -1460,7 +1556,7 @@ TEST_F(FreeBusyDeleteTest, BatchAppenderAndStructuralExpectedLocationsPreserveAd
 
 TEST_F(FreeBusyDeleteTest, TrimSplitsOversizedPageByLocationAndRetriesOnlyTheRefusedBatch) {
     DeleteLimits limits;
-    limits.cluster = {2, 20};
+    limits.reclaimer_per_group_type = {2, 20};
     limits.initial_backoff_ms = 1;
     limits.sources[2].requests = 1;
     executor =
@@ -1512,7 +1608,7 @@ TEST_F(FreeBusyDeleteTest, BothTrimModesCanCleanUpAnAlreadyDeletingLocation) {
 
 TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) {
     DeleteLimits limits;
-    limits.cluster.locations = 2;
+    limits.reclaimer_per_group_type.locations = 2;
     executor =
         std::make_unique<SchedulePlanExecutor>(1, meta_manager_, data_storage_manager_, metrics_registry_, 1, limits);
     auto backend = Backend("t", {{ScriptedReply::kSuccess}, {ScriptedReply::kSuccess}});
@@ -1543,7 +1639,7 @@ TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) 
 
 TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
     DeleteLimits limits;
-    limits.cluster = {1, 10};
+    limits.reclaimer_per_group_type = {1, 10};
     executor =
         std::make_unique<SchedulePlanExecutor>(1, meta_manager_, data_storage_manager_, metrics_registry_, 1, limits);
     auto backend = Backend("t", {});
@@ -1562,7 +1658,7 @@ TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
 
 TEST_F(FreeBusyDeleteTest, TrimWaitsForAnIntactPageAndWakesOnDemotion) {
     DeleteLimits limits;
-    limits.cluster = {3, 30};
+    limits.reclaimer_per_group_type = {3, 30};
     auto admission = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
     DeleteTargetCost target{"t", "storage/m", {1, 10}};
     DeleteDemand occupied;

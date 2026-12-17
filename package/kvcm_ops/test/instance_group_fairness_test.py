@@ -121,10 +121,14 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
 
     def test_reclaim_scale_creation_and_update(self):
         args = self._parse(True, "--adaptive_reclaim_locations_scale", "0.5",
-                           "--adaptive_reclaim_bytes_scale", "2.25")
+                           "--adaptive_reclaim_bytes_scale", "2.25",
+                           "--adaptive_reclaim_decay_factor", "0.8")
         self.assertEqual(0.5, args.adaptive_reclaim_locations_scale)
         self.assertEqual(2.25, args.adaptive_reclaim_bytes_scale)
+        self.assertEqual(0.8, args.adaptive_reclaim_decay_factor)
+        self.assertEqual(0.0, self._parse(True).adaptive_reclaim_decay_factor)
         self.assertFalse(hasattr(self._parse(False), "adaptive_reclaim_bytes_scale"))
+        self.assertFalse(hasattr(self._parse(False), "adaptive_reclaim_decay_factor"))
 
     def test_update_omitted_keeps_no_attribute(self):
         self.assertFalse(hasattr(self._parse(False), "instance_reclaim_budget_policy"))
@@ -171,7 +175,9 @@ class UpdateInstanceGroupTest(unittest.TestCase):
         group = _make_instance_group().to_json_data()
         group["adaptive_reclaim_locations_scale"] = 0.5
         group["adaptive_reclaim_bytes_scale"] = 2.0
-        with patch("sys.argv", ["prog", "--name", "g1", "--adaptive_reclaim_locations_scale", "0"]), \
+        group["adaptive_reclaim_decay_factor"] = 0.85
+        with patch("sys.argv", ["prog", "--name", "g1", "--adaptive_reclaim_locations_scale", "0",
+                                "--adaptive_reclaim_decay_factor", "1.0"]), \
              patch.object(update_instance_group, "http_post") as post:
             post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
                                 {"header": {"status": {"code": "OK"}}}]
@@ -179,11 +185,22 @@ class UpdateInstanceGroupTest(unittest.TestCase):
             updated = post.call_args_list[1].args[2]["instance_group"]
             self.assertNotIn("adaptive_reclaim_locations_scale", updated)
             self.assertEqual(2.0, updated["adaptive_reclaim_bytes_scale"])
+            self.assertEqual(1.0, updated["adaptive_reclaim_decay_factor"])
+        with patch("sys.argv", ["prog", "--name", "g1", "--adaptive_reclaim_decay_factor", "0"]), \
+             patch.object(update_instance_group, "http_post") as post:
+            post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
+                                {"header": {"status": {"code": "OK"}}}]
+            update_instance_group.main()
+            updated = post.call_args_list[1].args[2]["instance_group"]
+            self.assertNotIn("adaptive_reclaim_decay_factor", updated)
 
     def test_invalid_reclaim_scale_is_not_submitted(self):
         for value in ("-0.1", "nan", "inf"):
             with self.assertRaises(RuntimeError):
                 self._run_update("GROUP_LRU", "--adaptive_reclaim_bytes_scale", value)
+        for value in ("-0.1", "0.1", "0.49", "1.01", "nan", "inf"):
+            with self.assertRaises(RuntimeError):
+                self._run_update("GROUP_LRU", "--adaptive_reclaim_decay_factor", value)
 
     def test_adaptive_reclaim_off_survives_unrelated_updates(self):
         group = _make_instance_group().to_json_data()

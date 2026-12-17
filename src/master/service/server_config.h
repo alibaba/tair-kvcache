@@ -211,9 +211,8 @@ private:
 
 private:
     using SettingFunction = std::function<bool(const std::string &, ServerConfig *config)>;
-    static SettingFunction DeleteLimitSetting(const char *name, bool require_positive = false);
+    static SettingFunction DeleteLimitSetting(const char *name);
     std::unordered_map<std::string, uint64_t> delete_limit_overrides_;
-    bool explicit_group_delete_limit_{false};
     static std::unordered_map<std::string, SettingFunction> kSettingsMap;
 };
 

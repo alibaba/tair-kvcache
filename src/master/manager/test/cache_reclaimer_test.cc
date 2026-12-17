@@ -3986,7 +3986,7 @@ TEST_F(CacheReclaimerTest, TestCreditDeadlineDisablesCreditButKeepsPendingAndHar
 
 TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     DeleteLimits limits;
-    limits.cluster = {8, 800};
+    limits.reclaimer_per_group_type = {8, 800};
     auto admission = std::make_shared<DeleteAdmission>(limits, dsm_, mr_);
     auto submit = [&](DeleteSource source, const std::string &storage, const std::string &endpoint, DeleteSize size) {
         DeleteDemand demand;
@@ -4006,8 +4006,8 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(800, used_bytes.Get());
     first->Feedback("dram", 1);
     other->Feedback("ssd", 60000); // both leases pre-date the drop
-    EXPECT_EQ(4, effective_locations.Get());
-    EXPECT_EQ(400, effective_bytes.Get());
+    EXPECT_EQ(7, effective_locations.Get());
+    EXPECT_EQ(760, effective_bytes.Get());
     EXPECT_FALSE(submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 100}));
     EXPECT_TRUE(submit(DeleteSource::Trim, "ssd2", "endpoint/b", {8, 800}));
     first->Finish();
@@ -4016,9 +4016,9 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(0, used_bytes.Get());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
-    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {5, 400}));
-    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 600}));
-    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 600});
+    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {8, 760}));
+    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 761}));
+    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 780});
     ASSERT_TRUE(single);
     single->Feedback("ssd", 0);
     single->Finish();
@@ -4130,7 +4130,9 @@ TEST_F(CacheReclaimerTest, DefaultFreeBusyBudgetAdmitsMultipleGroupsOfTwentySpec
     }
     const CacheLocation location(
         "12345678", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
-    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * config.pending_location_limit_per_group_type;
+    // 512 MiB covers multiple typical 40k-Location adaptive storage windows while 300k is the hard ceiling.
+    constexpr uint64_t kTypicalAdaptiveWindowLocations = 40000;
+    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * kTypicalAdaptiveWindowLocations;
     FreeBusyResources budget(config.free_busy_retry_memory_limit_bytes);
     ASSERT_TRUE(budget.Reserve(group_bytes));
     ASSERT_TRUE(budget.Reserve(group_bytes));
@@ -4867,7 +4869,7 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
     const auto group = SetUpGroupLruScenario({"a"});
     auto &admission = spe_->Deletes();
     auto *backend = UseRealLocalReclaimBackend("a", 0, false, [&](KeyType key) {
-        const auto bytes = key == 1 ? admission.limits.cluster.bytes + 1 : 1;
+        const auto bytes = key == 1 ? admission.limits.reclaimer_per_group_type.bytes + 1 : 1;
         return MakeCacheLocation("loc",
                                  CLS_SERVING,
                                  DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
@@ -4878,7 +4880,7 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
     cache_reclaimer_->group_lru_config_.max_sampling_size = 3;
 
     DeleteDemand occupied;
-    occupied.Add({"store", "storage/store", {1, admission.limits.cluster.bytes}});
+    occupied.Add({"store", "storage/store", {1, admission.limits.reclaimer_per_group_type.bytes}});
     auto gc = admission.TryReserve(DeleteSource::GC, occupied);
     ASSERT_TRUE(gc);
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);

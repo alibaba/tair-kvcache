@@ -95,7 +95,9 @@ def create_instance_group(args) -> InstanceGroup:
                                    adaptive_reclaim_locations_scale=getattr(
                                        args, "adaptive_reclaim_locations_scale", 0.0),
                                    adaptive_reclaim_bytes_scale=getattr(
-                                       args, "adaptive_reclaim_bytes_scale", 0.0))
+                                       args, "adaptive_reclaim_bytes_scale", 0.0),
+                                   adaptive_reclaim_decay_factor=getattr(
+                                       args, "adaptive_reclaim_decay_factor", 0.0))
     return instance_group
 
 

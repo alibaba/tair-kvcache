@@ -47,6 +47,8 @@ public:
     void set_adaptive_reclaim_locations_scale(double value) { adaptive_reclaim_locations_scale_ = value; }
     double adaptive_reclaim_bytes_scale() const { return adaptive_reclaim_bytes_scale_; }
     void set_adaptive_reclaim_bytes_scale(double value) { adaptive_reclaim_bytes_scale_ = value; }
+    double adaptive_reclaim_decay_factor() const { return adaptive_reclaim_decay_factor_; }
+    void set_adaptive_reclaim_decay_factor(double value) { adaptive_reclaim_decay_factor_ = value; }
     const std::string &extra_info() const { return extra_info_; }
     void set_extra_info(const std::string &extra_info) { extra_info_ = extra_info; }
     const std::vector<std::string> &event_report_storage_candidates() const { return event_report_storage_candidates_; }
@@ -77,6 +79,7 @@ private:
     bool adaptive_reclaim_enabled_{true};
     double adaptive_reclaim_locations_scale_{0.0};
     double adaptive_reclaim_bytes_scale_{0.0};
+    double adaptive_reclaim_decay_factor_{0.0};
     std::string extra_info_;
     std::vector<std::string> event_report_storage_candidates_;
     std::string revisit_interval_buckets_str_;            // raw string for JSON wire format
