@@ -88,6 +88,14 @@ struct CacheReclaimerGroupLruConfig {
     // Group LRU needs more candidates than victims, even when the shared
     // per-Instance sampling and deletion baselines are configured equally.
     std::size_t min_sampling_ratio{4};
+    // While any eligible Instance is recovering from persistent metadata
+    // (e.g. async Redis), cap the Group LRU sampling ratio to avoid high-RTT
+    // persistent oversampling on stale/missing timestamps. Expressed in percent
+    // (125 = 1.25x del_batch_size; 0 disables the recovery cap).
+    std::size_t recover_sampling_ratio_pct{125};
+    // Upper bound on per-task sampling count for recovering Instances so one
+    // task aligns with a single Redis RANDOMKEY batch (0 disables the cap).
+    std::size_t recover_sampling_size_per_task{250};
 };
 
 /**
