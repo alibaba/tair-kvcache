@@ -236,8 +236,10 @@ std::unordered_set<std::string> CollectCoveredSpecNames(const CacheLocationMap &
             continue;
         }
         for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
-            const DataStorageUri uri(loc_ptr->SpecUriView(i, scratch));
-            if (uri.Valid() && uri.GetHostName() == storage_name) {
+            std::string_view host;
+            if ((loc_ptr->TryGetSpecHostName(i, host) ||
+                 StandardUri::ExtractHostName(loc_ptr->SpecUriView(i, scratch), host)) &&
+                host == storage_name) {
                 covered.insert(loc_ptr->SpecName(i));
             }
         }
@@ -264,8 +266,10 @@ std::vector<const CacheLocation *> FindLocationsOnStorage(const CacheLocationMap
             continue;
         }
         for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
-            const DataStorageUri uri(loc_ptr->SpecUriView(i, scratch));
-            if (uri.Valid() && uri.GetHostName() == storage_name) {
+            std::string_view host;
+            if ((loc_ptr->TryGetSpecHostName(i, host) ||
+                 StandardUri::ExtractHostName(loc_ptr->SpecUriView(i, scratch), host)) &&
+                host == storage_name) {
                 locations.push_back(loc_ptr.get());
                 break;
             }

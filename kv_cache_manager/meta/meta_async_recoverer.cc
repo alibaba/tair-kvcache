@@ -367,8 +367,11 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
             if (const CacheLocationConstPtr &loc = entry.second) {
                 bytes += kLocation + loc->id().size() + 4 * ((loc->cache_key_meta().size() + 2) / 3);
                 for (size_t i = 0; i < loc->SpecCount(); ++i) {
-                    bytes += kSpec + loc->SpecUriView(i, scratch).size() + loc->SpecChecksum(i).size() +
-                             loc->SpecName(i).size();
+                    size_t uri_size = 0;
+                    if (!loc->TryGetSpecUriSize(i, uri_size)) {
+                        uri_size = loc->SpecUriView(i, scratch).size();
+                    }
+                    bytes += kSpec + uri_size + loc->SpecChecksum(i).size() + loc->SpecName(i).size();
                 }
             }
         }

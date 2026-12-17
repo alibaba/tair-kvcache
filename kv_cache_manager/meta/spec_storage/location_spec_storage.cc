@@ -15,6 +15,10 @@ public:
     uint32_t SpecNameId(size_t index) const noexcept override { return entries_[index].name_id; }
     void AppendSpecUri(size_t index, std::string &out) const override { out.append(entries_[index].uri); }
     std::string_view SpecUriView(size_t index, std::string &) const override { return entries_[index].uri; }
+    bool TryGetSpecUriSize(size_t index, size_t &out_size) const noexcept override {
+        out_size = entries_[index].uri.size();
+        return true;
+    }
     size_t EstimateMemUsage() const noexcept override {
         size_t usage =
             sizeof(GenericLocationSpecStorage) + sizeof(void *) * 2 + entries_.capacity() * sizeof(LocationSpecEntry);

@@ -20,5 +20,6 @@ cc_library(
     deps = [
         ":location_spec_storage_api",
         ":spec_storage_extension",
+        "//kv_cache_manager/common:standard_uri",
     ],
 )

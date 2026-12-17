@@ -37,6 +37,10 @@ public:
     // and is available only when GetHostName() and GetHostPort() agree.
     virtual bool TryGetSpecHostName(size_t index, std::string_view &out_host) const noexcept { return false; }
     virtual bool TryGetSpecSize(size_t index, uint64_t &out_size) const noexcept { return false; }
+    virtual bool TryGetSpecUriSize(size_t index, size_t &out_size) const noexcept { return false; }
+    virtual bool TryHasSpecParam(size_t index, std::string_view key, bool &out_has_param) const noexcept {
+        return false;
+    }
     virtual size_t EstimateMemUsage() const noexcept = 0;
 };
 
