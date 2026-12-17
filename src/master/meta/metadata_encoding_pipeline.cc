@@ -187,13 +187,18 @@ struct MetadataEncodingPipeline::Impl {
                                                        keys,
                                                        mutations,
                                                        std::vector<ErrorCode>(keys.size(), EC_OK),
-                                                       (!job.replicate && !options.best_effort_backup) ||
-                                                           (must_persist && options.force_enqueue));
+                                                       !job.replicate || (must_persist && options.force_enqueue));
             if (must_persist) {
                 const auto error =
                     std::find_if(results.begin(), results.end(), [](ErrorCode value) { return value != EC_OK; });
                 if (results.size() != keys.size() || error != results.end()) {
-                    Fail(error == results.end() ? EC_ERROR : *error, job.replicate);
+                    if (rocks->HasPersistentFailure()) {
+                        // Sync already rejects physical deletion. Keep the successful capture drainable.
+                        std::lock_guard lock(mutex);
+                        ++pipeline_errors;
+                    } else {
+                        Fail(error == results.end() ? EC_ERROR : *error, job.replicate);
+                    }
                 }
             }
             begin = end;
@@ -403,6 +408,9 @@ std::vector<ErrorCode> MetadataEncodingPipeline::Submit(MetadataMutationKind kin
 
 std::vector<ErrorCode> MetadataEncodingPipeline::SubmitDiskDeletes(const KeyVector &keys) noexcept {
     try {
+        if (!impl_->rocks || impl_->rocks->HasPersistentFailure()) {
+            return std::vector<ErrorCode>(keys.size(), EC_IO_ERROR);
+        }
         return SubmitImpl(MetadataMutationKind::kDelete,
                           keys,
                           nullptr,

@@ -61,6 +61,8 @@ public:
     using CallBack = std::function<void(std::unique_ptr<WriteLocationInfo>)>;
     void Start();
     void Stop();
+    // Pause before the next scan. A scan already invoking callbacks must finish first.
+    bool SetExpirationPaused(bool paused);
     void DoCleanup();
     // The caller stops expiration and drains requests before dropping obsolete sessions.
     void ClearSessionsWithoutCallbacks();
@@ -191,6 +193,8 @@ private:
     alignas(64) std::atomic_int64_t next_sleep_time_us_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
+    bool expiration_paused_ = false;
+    bool expiring_ = false;
 };
 
 } // namespace kv_cache_manager

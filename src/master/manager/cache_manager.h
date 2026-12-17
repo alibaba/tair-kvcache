@@ -311,6 +311,8 @@ public:
     // without running session-abort or event-cleanup mutations.
     void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider);
     bool PrimaryEpochIsCurrent(uint64_t epoch) const noexcept;
+    // During a planned handoff, retain pending work and poll until active callbacks have finished.
+    bool SetPrimaryTasksPaused(bool paused);
     void StopPrimaryCallbacks();
     ErrorCode ResumePrimaryCallbacks();
     void SuspendEventCleanupCallbacks(bool suspended);
@@ -407,7 +409,8 @@ private:
                               const std::string &instance_id,
                               const KeyVector &keys,
                               const CacheLocationVector &locations,
-                              const std::vector<MetaSearcher::AddLocationResult> &add_results);
+                              const std::vector<MetaSearcher::AddLocationResult> &add_results,
+                              uint64_t primary_epoch);
     ErrorCode CreateInSingleBatch(RequestContext *request_context,
                                   const std::string &instance_id,
                                   const CacheManager::KeyVector &keys,

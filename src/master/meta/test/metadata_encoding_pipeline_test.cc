@@ -294,6 +294,30 @@ TEST_F(MetadataEncodingPipelineTest, DiskOnlyDeleteFollowsPendingUpdatesWithoutR
     EXPECT_FALSE(observer_->failed.load());
 }
 
+TEST_F(MetadataEncodingPipelineTest, DiskFailureAfterTrimAdmissionBlocksSyncButNotReplicationDrain) {
+    Open();
+    auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    pipeline_->SetBeforeEncodeHookForTesting([gate] { gate->Wait(); });
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, pipeline_->SubmitDiskDeletes({11}));
+    ASSERT_TRUE(gate->Entered());
+    rocks_.SetBeforeWriteHookForTesting([] { return EC_IO_ERROR; });
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              rocks_.Put(nullptr, {12}, CacheLocationMapVector(1), {{{"BP#value", "fail"}}}));
+    ASSERT_FALSE(rocks_.SyncAll());
+    gate->Release();
+    ASSERT_TRUE(pipeline_->Drain());
+    EXPECT_FALSE(pipeline_->Sync({11}));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, pipeline_->SubmitDiskDeletes({11}));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, Upsert(13, CacheLocationMapVector(1), {{{"BP#value", "deleting"}}}, {0}));
+    ASSERT_TRUE(pipeline_->Drain());
+    EXPECT_TRUE(pipeline_->IsReplicationDrained());
+    EXPECT_FALSE(pipeline_->SyncAll());
+    EXPECT_FALSE(observer_->failed.load());
+    ASSERT_EQ(1, observer_->Records().size());
+    EXPECT_EQ(13, observer_->Records()[0]->mutation.key);
+}
+
 TEST_F(MetadataEncodingPipelineTest, DisabledForceStillReportsDroppedCriticalWritesAsSyncFailure) {
     MetaRocksBackend bounded;
     auto config = std::make_shared<MetaStorageBackendConfig>(META_ROCKS_BACKEND_TYPE_STR);

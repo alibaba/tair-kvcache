@@ -59,6 +59,8 @@ void RollbackAddedLocations(RequestContext *request_context,
                             const std::shared_ptr<MetaIndexer> &indexer,
                             const std::shared_ptr<DataStorageManager> &data_storage_manager,
                             const std::shared_ptr<SchedulePlanExecutor> &schedule_plan_executor,
+                            const PrimaryEpochGuard &epoch_guard,
+                            uint64_t primary_epoch,
                             const std::vector<AddLocationRollbackItem> &items) {
     MetaSearcher::AddLocationRollbackPlan plan;
     KeyVector keys;
@@ -68,6 +70,9 @@ void RollbackAddedLocations(RequestContext *request_context,
     for (const auto &item : items) {
         keys.push_back(item.block_key);
         add_results.push_back({item.ec, item.location_id});
+    }
+    if (!epoch_guard.IsCurrent(primary_epoch)) {
+        return;
     }
     if (!indexer) {
         // 无元数据访问时无法 reconcile uncertain 项，只能保留其 URI；但
@@ -98,6 +103,9 @@ void RollbackAddedLocations(RequestContext *request_context,
         for (const auto &location_id : plan.pipeline_location_ids) {
             known_success_request.location_ids.push_back({location_id});
         }
+        if (!epoch_guard.IsCurrent(primary_epoch)) {
+            return;
+        }
         if (!schedule_plan_executor || !schedule_plan_executor->SubmitNonBlocking(
                                            known_success_request, ScheduleTaskClass::kMigrationContinuation)) {
             KVCM_LOG_WARN("[%s] rollback known successful migration locations failed to submit delete, instance %s, "
@@ -127,6 +135,9 @@ void RollbackAddedLocations(RequestContext *request_context,
         return;
     }
     for (const auto &[storage_name, uris] : direct_delete_uris) {
+        if (!epoch_guard.IsCurrent(primary_epoch)) {
+            return;
+        }
         const auto delete_results = data_storage_manager->Delete(request_context, storage_name, uris, nullptr);
         if (delete_results.size() != uris.size()) {
             KVCM_LOG_WARN("[%s] rollback migration URI result count mismatch, instance %s, storage %s, expected %zu, "
@@ -574,7 +585,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     const std::uint64_t total_bytes = *total_bytes_result;
 
     auto rollback = [&]() {
-        if (!allocated_for_rollback.empty()) {
+        if (!allocated_for_rollback.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
             data_storage_manager_->Delete(ctx.get(), request.dst_storage_name, allocated_for_rollback, nullptr);
         }
     };
@@ -625,6 +636,9 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     }
     ErrorCode ec = meta_searcher.BatchAddLocation(
         ctx.get(), {request.block_key}, {dst_location}, add_results, {request.src_location_id});
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return EC_ERROR;
+    }
     if (add_results.size() != 1) {
         KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for block_key %ld: expected 1, got %zu; "
                       "retaining allocated URIs",
@@ -646,6 +660,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                                indexer,
                                data_storage_manager_,
                                schedule_plan_executor_,
+                               primary_epoch_guard_,
+                               primary_epoch,
                                {{request.block_key,
                                  request.dst_storage_name,
                                  allocated_for_rollback,
@@ -1174,7 +1190,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
         }
     }
-    if (!unowned_created_uris.empty()) {
+    if (!unowned_created_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
         data_storage_manager_->Delete(batch_ctx.get(), first_req.dst_storage_name, unowned_created_uris, nullptr);
     }
 
@@ -1183,7 +1199,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         if (item.eligible) {
             continue;
         }
-        if (!item.dst_uris.empty()) {
+        if (!item.dst_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
             data_storage_manager_->Delete(batch_ctx.get(), item.request.dst_storage_name, item.dst_uris, nullptr);
             item.dst_uris.clear();
             item.src_uris.clear();
@@ -1204,7 +1220,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         if (item.dst_specs.size() != item.request.src_specs.size()) {
             // spec 数不对（Create 返回的结果数和请求数不匹配）
-            if (!item.dst_uris.empty()) {
+            if (!item.dst_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
                 data_storage_manager_->Delete(batch_ctx.get(), item.request.dst_storage_name, item.dst_uris, nullptr);
             }
             item.MarkFailed(EC_ERROR);
@@ -1231,6 +1247,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         ErrorCode add_ec = meta_searcher.BatchAddLocation(
             batch_ctx.get(), add_block_keys, add_locations, add_results, metadata_source_ids);
+        if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+            release_all_preparing();
+            return std::vector<ErrorCode>(items.size(), EC_ERROR);
+        }
         if (add_results.size() != add_items.size()) {
             KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for migration batch: expected %zu, "
                           "got %zu, aggregate ec %d; retaining allocated URIs",
@@ -1296,6 +1316,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                    indexer,
                                    data_storage_manager_,
                                    schedule_plan_executor_,
+                                   primary_epoch_guard_,
+                                   primary_epoch,
                                    rollback_items);
             for (auto *item : rollback_add_items) {
                 release_preparing(*item);

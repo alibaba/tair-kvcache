@@ -1312,8 +1312,8 @@ TEST_F(MetaRocksBackendTest, CheckpointSymlinkFilesAreRejected) {
     ASSERT_NE(EC_OK, MetaRocksBackend::ValidateCheckpoint(checkpoint));
 }
 
-TEST_F(MetaRocksBackendTest, RecoveryOriginSubmissionNeverWaitsForWalAndSurvivesRestart) {
-    auto config = Config(root);
+TEST_F(MetaRocksBackendTest, RecoveryOriginSurvivesFullQueueAndRestartWithoutWaitingForWal) {
+    auto config = Config(root, "&async_max_size=1");
     config->SetMemoryPrimary(true);
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", config));
@@ -1323,6 +1323,7 @@ TEST_F(MetaRocksBackendTest, RecoveryOriginSubmissionNeverWaitsForWalAndSurvives
     backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
     ASSERT_EQ(EC_OK, backend.Put(nullptr, {1}, {{}}, {{{"BP#value", "base"}}})[0]);
     ASSERT_TRUE(gate->Entered());
+    EXPECT_EQ(EC_OUT_OF_LIMIT, backend.PutMetaData({{"key_count", "1"}}));
     auto submitted = std::async(std::launch::async, [&] { return backend.SubmitRecoveryOrigin(RecoveryOrigin()); });
     const auto ready = submitted.wait_for(1s);
     gate->Release();

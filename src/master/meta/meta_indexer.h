@@ -255,6 +255,7 @@ public:
 
     // Synchronously flush pending writes for the given keys to persistent storage.
     bool Sync(const KeyVector &keys) noexcept;
+    bool CanSyncBeforeRelease() const noexcept { return backend_manager_->CanSyncBeforeRelease(); }
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;

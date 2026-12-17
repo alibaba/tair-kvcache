@@ -265,6 +265,15 @@ std::size_t SchedulePlanExecutor::WaitingTaskCountLocked() const {
     return total;
 }
 
+bool SchedulePlanExecutor::SetWorkersPaused(bool paused) {
+    std::lock_guard lock(queue_mutex_);
+    workers_paused_ = paused;
+    if (!paused) {
+        condition_.notify_all();
+    }
+    return running_tasks_.load() == 0;
+}
+
 void SchedulePlanExecutor::WorkerRoutine() {
     while (true) {
         std::function<void()> task;
@@ -275,6 +284,7 @@ void SchedulePlanExecutor::WorkerRoutine() {
         {
             auto wait_until_time = std::chrono::steady_clock::time_point::max();
             std::unique_lock<std::mutex> lock(queue_mutex_);
+            condition_.wait(lock, [this] { return stop_ || !workers_paused_; });
             if (stop_) {
                 return;
             }
@@ -318,6 +328,7 @@ void SchedulePlanExecutor::WorkerRoutine() {
                 }
                 continue;
             }
+            ++running_tasks_;
         }
 
         if (task) {
@@ -339,6 +350,7 @@ void SchedulePlanExecutor::WorkerRoutine() {
             } catch (...) {
                 KVCM_LOG_ERROR("schedule plan executor task threw unknown exception");
             }
+            --running_tasks_;
             METRICS_(schedule_plan_executor, executing_task_count) -= 1;
             if (is_migration_task) {
                 METRICS_(schedule_plan_executor, executing_migration_task_count) -= 1;
@@ -729,6 +741,10 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
             if (!loc_kv.second) {
                 continue;
             }
+            if (!indexer->CanSyncBeforeRelease() && !IsEventReportStorageType(loc_kv.second->type())) {
+                HandleErrorPromise(promise, EC_ERROR, "Cannot persist deletion before physical release");
+                return future;
+            }
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
         }
         if (cas_tasks.empty()) {
@@ -930,6 +946,7 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         expected_location_values,
                                         task.delay,
                                         task.authoritative_read,
+                                        task.metadata_only,
                                         task.free_busy.get(),
                                         task.reservation.get(),
                                         trim_batch);
@@ -949,6 +966,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
                                             bool authoritative_read,
+                                            bool metadata_only,
                                             const FreeBusyTask *free_busy,
                                             const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch) {
@@ -1054,6 +1072,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                     continue; // stable location was refreshed after the cleanup scan
                 }
                 expected_location_value = expected->second;
+            }
+            if (!metadata_only && !indexer->CanSyncBeforeRelease() && !IsEventReportStorageType(location.type())) {
+                admission_result.result = MakeErrorResult(EC_ERROR, "Cannot persist deletion before physical release");
+                return admission_result;
             }
             location_cas_tasks.push_back({location.id(),
                                           location.status(),

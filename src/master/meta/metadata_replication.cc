@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "src/master/common/logger.h"
 #include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
@@ -41,28 +42,43 @@ bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOri
                                                             b.registration_fingerprint);
 }
 
-size_t RecordBytes(const MetadataMutation &mutation) {
-    size_t bytes = sizeof(MetadataReplicationRecord) + 128;
-    const auto add = [&bytes](size_t value) {
-        if (value > std::numeric_limits<size_t>::max() - bytes) {
-            bytes = std::numeric_limits<size_t>::max();
-        } else {
-            bytes += value;
-        }
+size_t CappedAdd(size_t total, size_t value, size_t limit) { return value > limit - total ? limit : total + value; }
+
+// Upper bounds for the current protobuf layout. The transport also checks the
+// serialized size. Never charge reserved string capacity against the RPC limit.
+constexpr size_t kDelimitedHeaderBytes = 6; // one tag and a uint32 length
+size_t BatchHeaderBytes(const std::string &instance_id) {
+    // ApplyBatchRequest: 32-byte session, instance ID, lane and first sequence.
+    constexpr size_t overhead = 32 + 2 * kDelimitedHeaderBytes + 6 + 11;
+    return CappedAdd(instance_id.size(), overhead, std::numeric_limits<size_t>::max());
+}
+
+struct RecordSize {
+    size_t memory = sizeof(MetadataReplicationRecord) + 128;
+    size_t wire = kDelimitedHeaderBytes + 2 + 11; // repeated mutation, kind and key
+};
+
+RecordSize RecordBytes(const MetadataMutation &mutation) {
+    RecordSize bytes;
+    const auto add = [](size_t &total, size_t value) {
+        total = CappedAdd(total, value, std::numeric_limits<size_t>::max());
     };
     for (const auto &[field, value] : mutation.Fields()) {
-        add(sizeof(FieldMap::value_type) + 4 * sizeof(void *));
-        add(field.capacity());
-        add(value.capacity());
+        add(bytes.memory, sizeof(FieldMap::value_type) + 4 * sizeof(void *));
+        add(bytes.memory, field.capacity());
+        add(bytes.memory, value.capacity());
+        add(bytes.wire, 3 * kDelimitedHeaderBytes);
+        add(bytes.wire, field.size());
+        add(bytes.wire, value.size());
     }
-    add(mutation.EraseFields().capacity() * sizeof(std::string));
+    add(bytes.memory, mutation.EraseFields().capacity() * sizeof(std::string));
     for (const auto &field : mutation.EraseFields()) {
-        add(field.capacity());
+        add(bytes.memory, field.capacity());
+        add(bytes.wire, kDelimitedHeaderBytes);
+        add(bytes.wire, field.size());
     }
     return bytes;
 }
-
-size_t CappedAdd(size_t total, size_t value, size_t limit) { return value > limit - total ? limit : total + value; }
 
 } // namespace
 
@@ -76,6 +92,7 @@ struct MetadataReplicationBuffer::Impl {
         uint32_t lane_id = 0;
         std::shared_ptr<const MetadataReplicationRecord> record;
         size_t bytes = 0;
+        size_t wire_bytes = 0;
     };
     using Entries = std::list<Entry>;
     struct alignas(64) Stripe {
@@ -98,6 +115,8 @@ struct MetadataReplicationBuffer::Impl {
     struct PreparedRecord {
         std::shared_ptr<MetadataReplicationRecord> record;
         size_t bytes = 0;
+        size_t wire_bytes = 0;
+        bool gap = false;
     };
     struct Budget {
         size_t records = 0;
@@ -235,6 +254,32 @@ struct MetadataReplicationBuffer::Impl {
         Notify(stream, std::numeric_limits<uint32_t>::max());
     }
 
+    // Keep the published sequence usable as a new checkpoint boundary. A reader
+    // still on the old baseline must see a gap, never a silently skipped update.
+    bool PublishGap(const std::shared_ptr<Stream> &stream, MetadataReplicationRecord &record) {
+        auto &stripe = stripes[StripeIndex(*stream, record.lane_id)];
+        Entries retired;
+        std::unique_lock lock(stripe.mutex);
+        if (!Active(*stream)) {
+            return false;
+        }
+        auto &lane = stream->lanes[record.lane_id];
+        if (lane.published == std::numeric_limits<uint64_t>::max() - 1) {
+            lock.unlock();
+            Fail(stream);
+            return false;
+        }
+        record.sequence = ++lane.published;
+        const auto bytes = lane.bytes;
+        while (!lane.entries.empty()) {
+            Retire(stripe, lane.entries.front(), retired);
+        }
+        if (!retired.empty()) {
+            Release(retired.size(), bytes);
+        }
+        return true;
+    }
+
     bool Publish(const std::shared_ptr<Stream> &stream,
                  size_t stripe_id,
                  const std::vector<PreparedRecord> &records,
@@ -271,7 +316,8 @@ struct MetadataReplicationBuffer::Impl {
                         return false;
                     }
                     record->sequence = lane.published + 1;
-                    stripe.entries.push_back(Entry{stream.get(), record->lane_id, record, prepared.bytes});
+                    stripe.entries.push_back(
+                        Entry{stream.get(), record->lane_id, record, prepared.bytes, prepared.wire_bytes});
                     const auto entry = std::prev(stripe.entries.end());
                     try {
                         lane.entries.push_back(entry);
@@ -319,7 +365,7 @@ ErrorCode MetadataReplicationBuffer::RegisterInstance(const std::string &instanc
             origin.source_id.empty() || origin.history_id.empty() || origin.instance_generation.empty() ||
             origin.baseline_id.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
             origin.lane_count > 2048 || origin.hash_version != 1 || impl_->options.max_records == 0 ||
-            impl_->options.max_bytes == 0 || impl_->options.max_instances == 0) {
+            impl_->options.max_bytes == 0 || impl_->options.max_instances == 0 || impl_->options.max_batch_bytes == 0) {
             return EC_BADARGS;
         }
         std::unique_lock lock(impl_->directory_mutex);
@@ -408,16 +454,16 @@ MetadataReplicationReadResult MetadataReplicationBuffer::ReadAfter(const std::st
         result.status = MetadataReplicationReadStatus::kWait;
         return result;
     }
-    size_t bytes = 0;
-    for (const auto entry : lane.entries) {
-        if (entry->record->sequence <= after_sequence) {
-            continue;
-        }
-        if (result.records.size() == max_records || entry->bytes > max_bytes - bytes) {
+    // A lane is contiguous and eviction/acknowledgment only removes its prefix.
+    const auto start = static_cast<size_t>(after_sequence + 1 - result.first_available_sequence);
+    size_t bytes = BatchHeaderBytes(instance_id);
+    for (size_t i = start; i < lane.entries.size() && result.records.size() < max_records; ++i) {
+        const auto entry = lane.entries[i];
+        if (bytes > max_bytes || entry->wire_bytes > max_bytes - bytes) {
             break;
         }
         result.records.push_back(entry->record);
-        bytes += entry->bytes;
+        bytes += entry->wire_bytes;
     }
     result.status = result.records.empty() ? MetadataReplicationReadStatus::kInvalidArgument
                                            : MetadataReplicationReadStatus::kBatch;
@@ -561,6 +607,7 @@ void MetadataReplicationBuffer::OnPreparedMutations(const std::string &instance_
         std::bitset<2048> changed_lanes;
         size_t first_stripe = Impl::kStripeCount;
         bool single_stripe = true;
+        const auto header = BatchHeaderBytes(instance_id);
         for (auto &record : mutations) {
             bool claimed = false;
             if (!record || !record->claimed.compare_exchange_strong(claimed, true)) {
@@ -569,9 +616,18 @@ void MetadataReplicationBuffer::OnPreparedMutations(const std::string &instance_
             }
             record->lane_id = HashKey(record->mutation.key) % stream->origin.lane_count;
             const auto bytes = RecordBytes(record->mutation);
-            if (bytes > impl_->options.max_bytes) {
-                impl_->Fail(stream);
-                return;
+            const bool gap = bytes.memory > impl_->options.max_bytes || header > impl_->options.max_batch_bytes ||
+                             bytes.wire > impl_->options.max_batch_bytes - header;
+            if (gap) {
+                KVCM_LOG_ERROR("metadata replication record exceeds budget, instance=%s, lane=%u, memory=%zu/%zu, "
+                               "wire=%zu+%zu/%zu, checkpoint required",
+                               instance_id.c_str(),
+                               record->lane_id,
+                               bytes.memory,
+                               impl_->options.max_bytes,
+                               header,
+                               bytes.wire,
+                               impl_->options.max_batch_bytes);
             }
             changed_lanes.set(record->lane_id);
             const auto stripe = impl_->StripeIndex(*stream, record->lane_id);
@@ -580,13 +636,20 @@ void MetadataReplicationBuffer::OnPreparedMutations(const std::string &instance_
             } else {
                 single_stripe = single_stripe && first_stripe == stripe;
             }
-            prepared.push_back({std::move(record), bytes});
+            prepared.push_back({std::move(record), bytes.memory, bytes.wire, gap});
         }
         const auto publish = [&](size_t stripe, const std::vector<Impl::PreparedRecord> &records) {
             size_t begin = 0;
             while (begin < records.size()) {
+                if (records[begin].gap) {
+                    if (!impl_->PublishGap(stream, *records[begin].record)) {
+                        return false;
+                    }
+                    ++begin;
+                    continue;
+                }
                 size_t end = begin, bytes = 0;
-                while (end < records.size() && end - begin < impl_->options.max_records &&
+                while (end < records.size() && !records[end].gap && end - begin < impl_->options.max_records &&
                        records[end].bytes <= impl_->options.max_bytes - bytes) {
                     bytes += records[end].bytes;
                     ++end;

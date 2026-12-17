@@ -80,6 +80,24 @@ TEST(MetadataRecoveryInboxTest, HoldsBudgetUntilAnApplyingBatchIsReleased) {
     EXPECT_EQ(EC_OK, reusable.Push(0, 2, {Upsert(1, "next")}));
 }
 
+TEST(MetadataRecoveryInboxTest, UsesConfiguredBatchLimitsIndependentlyOfRetainedMemory) {
+    MetadataRecoveryInbox::Options options;
+    options.max_batch_records = 8192;
+    options.max_batch_bytes = 8u << 20;
+    MetadataRecoveryInbox inbox({0}, options);
+    std::vector<MetadataMutation> batch(4097, Upsert(1, std::string(1024, 'a')));
+    EXPECT_EQ(EC_OK, inbox.Push(0, 1, batch));
+    EXPECT_EQ((std::vector<uint64_t>{4097}), inbox.Received());
+
+    options.max_batch_records = 1;
+    options.max_batch_bytes = 64;
+    MetadataRecoveryInbox limited({0}, options);
+    EXPECT_EQ(EC_BADARGS, limited.Push(0, 1, {Upsert(1, "a"), Upsert(1, "b")}));
+    EXPECT_EQ(EC_OK, limited.Push(0, 1, {Upsert(1, "a")}));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, limited.Push(0, 2, {Upsert(1, std::string(65, 'b'))}));
+    EXPECT_EQ((std::vector<uint64_t>{1}), limited.Received());
+}
+
 class MetadataRecoveryTest : public testing::Test {
 protected:
     void SetUp() override {

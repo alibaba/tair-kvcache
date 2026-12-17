@@ -84,7 +84,9 @@ ErrorCode MetaStorageBackendManager::CreateCheckpoint(const std::string &directo
 void MetaStorageBackendManager::RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept {
     std::lock_guard lifecycle(lifecycle_mutex_);
     if (auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get()); opened_ && rocks) {
-        (void)rocks->SubmitRecoveryOrigin(origin);
+        if (const auto ec = rocks->SubmitRecoveryOrigin(origin); ec != EC_OK) {
+            KVCM_LOG_WARN("cannot queue recovery origin for instance[%s], ec=%d", origin.instance_id.c_str(), ec);
+        }
     }
 }
 
@@ -241,8 +243,9 @@ ErrorCode MetaStorageBackendManager::AdoptHotRuntime(MetadataStoreRuntime &runti
         replication_lane_count_ = runtime.origin.lane_count;
         replication_rocks_ = static_cast<bool>(runtime.rocks);
         memory_primary_ = replication_rocks_;
-        hot_best_effort_backup_ = true;
-        force_deleting_async_enqueue_ = false;
+        // A lagging or incomplete backup can still persist new DELETING markers.
+        hot_best_effort_backup_ = !runtime.rocks || runtime.rocks->HasPersistentFailure();
+        force_deleting_async_enqueue_ = !runtime.config || runtime.config->GetForceDeletingAsyncEnqueue();
         if (runtime.rocks) {
             persistent_backend_ = std::move(runtime.rocks);
             cache_backend_ = std::move(runtime.local);

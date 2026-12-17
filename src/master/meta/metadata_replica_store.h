@@ -31,7 +31,9 @@ public:
     MetadataReplicaStore(const MetadataReplicaStore &) = delete;
     MetadataReplicaStore &operator=(const MetadataReplicaStore &) = delete;
 
-    ErrorCode OpenInstance(const MetadataReplicationOrigin &origin) noexcept;
+    ErrorCode OpenInstance(const MetadataReplicationOrigin &origin,
+                           const std::function<bool()> &admitted = {}) noexcept;
+    void ConfirmInitialOrigin(const MetadataReplicationOrigin &origin) noexcept;
     struct RecoveryProgress {
         std::vector<uint64_t> received;
         std::vector<uint64_t> memory;

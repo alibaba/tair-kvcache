@@ -17,6 +17,8 @@ public:
     struct Options {
         size_t max_records = 1024000;
         size_t max_bytes = 256u << 20;
+        size_t max_batch_records = 4096;
+        size_t max_batch_bytes = 4u << 20;
     };
     struct Batch {
         uint32_t lane_id = 0;

@@ -286,6 +286,50 @@ TEST_F(MetadataHotAdoptionTest, FullBlockedBackupQueueDoesNotRejectNativeRequest
     EXPECT_EQ("new-role", properties[1].at("BP#value"));
 }
 
+TEST_F(MetadataHotAdoptionTest, HotDeletingAndOrphanCleanupSurviveBackupQueueLimit) {
+    auto options = Options();
+    options.storage_uri += "&async_max_size=1";
+    MetadataReplicaStore store(options);
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin_));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Mutation(1, "serving")}));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    MetaStorageBackendManager backend;
+    ASSERT_EQ(EC_OK, backend.AdoptHotRuntime(runtime));
+    auto window = std::make_shared<MetadataReplicationBuffer>();
+    ASSERT_EQ(EC_OK, window->RegisterInstance("instance", origin_));
+    ASSERT_EQ(EC_OK, backend.SetMutationObserver(window));
+
+    // Each two-key job exceeds the ordinary one-key RocksDB queue limit.
+    auto deleting = std::make_shared<CacheLocation>(*Location("first"));
+    deleting->set_status(CLS_DELETING);
+    BatchMetaData batch;
+    batch.batch_keys = {1, 2};
+    batch.batch_locations = {{{"first", deleting}}, {{"first", deleting}}};
+    batch.batch_secondary_admission_indices = {0, 1};
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), backend.Upsert(nullptr, batch));
+    ASSERT_TRUE(backend.CanSyncBeforeRelease());
+    ASSERT_TRUE(backend.Sync(batch.batch_keys));
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              backend.persistent_backend_->Get(nullptr, batch.batch_keys, locations, properties));
+    for (const auto &record : locations) {
+        ASSERT_EQ(1, record.count("first"));
+        EXPECT_EQ(CLS_DELETING, record.at("first")->status());
+    }
+
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), backend.cache_backend_->Delete(nullptr, batch.batch_keys));
+    KeyVector trimmed;
+    ASSERT_EQ(EC_OK, backend.TrimPersistentOrphans(nullptr, batch.batch_keys, trimmed));
+    EXPECT_EQ(batch.batch_keys, trimmed);
+    ASSERT_TRUE(backend.Sync(trimmed));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}),
+              backend.persistent_backend_->Get(nullptr, batch.batch_keys, locations, properties));
+    EXPECT_TRUE(backend.ReplicationEncodingDrained());
+    EXPECT_FALSE(window->Stats("instance").capture_failed);
+}
+
 TEST_F(MetadataHotAdoptionTest, HotActivationRespectsLocalBatchLimit) {
     ScopedEnv batch_limit("KVCM_META_LOCAL_BATCH_KEY_SIZE", "3");
     MetadataReplicaStore store(Options());
@@ -398,6 +442,7 @@ TEST_F(MetadataHotAdoptionTest, FailedDiskDoesNotRejectHotDeletingUpdates) {
     ASSERT_EQ(1, locations[0].count("first"));
     EXPECT_EQ(CLS_DELETING, locations[0].at("first")->status());
     EXPECT_EQ("deleting", properties[0].at("BP#value"));
+    EXPECT_FALSE(backend.CanSyncBeforeRelease());
 }
 
 TEST_F(MetadataHotAdoptionTest, MissingDiskSupportsManagerRegistrationAndNativeRequests) {
@@ -420,6 +465,9 @@ TEST_F(MetadataHotAdoptionTest, MissingDiskSupportsManagerRegistrationAndNativeR
     EXPECT_EQ(local, ServingLocal(*indexer));
     EXPECT_EQ(1, manager.GetIndexerSize());
     EXPECT_TRUE(ExerciseServingIndexer(*indexer));
+    EXPECT_TRUE(indexer->Sync({1}));
+    EXPECT_TRUE(indexer->SyncAll());
+    EXPECT_FALSE(indexer->CanSyncBeforeRelease());
 }
 
 TEST_F(MetadataHotAdoptionTest, AdoptionDoesNotReopenOrScanLocal) {

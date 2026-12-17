@@ -52,6 +52,25 @@ TEST_F(PrimaryEpochFencingTest, DelayedOldTaskIsCancelledWhenTheEpochChanges) {
     EXPECT_EQ(std::future_status::ready, completed.wait_for(2s));
 }
 
+TEST_F(PrimaryEpochFencingTest, HandoffKeepsPendingTasksUntilRollbackOrDemotion) {
+    for (const uint64_t next_epoch : {1, 2}) {
+        executor->SetWorkersPaused(true);
+        auto promise = std::make_shared<std::promise<bool>>();
+        auto done = promise->get_future();
+        ASSERT_TRUE(executor->SubmitTask(
+            ScheduleTaskClass::kSystem,
+            [promise] { promise->set_value(true); },
+            1ms,
+            [promise] { promise->set_value(false); }));
+        epoch.store(0);
+        EXPECT_EQ(std::future_status::timeout, done.wait_for(30ms));
+        epoch.store(next_epoch);
+        executor->SetWorkersPaused(false);
+        ASSERT_EQ(std::future_status::ready, done.wait_for(2s));
+        EXPECT_EQ(next_epoch == 1, done.get());
+    }
+}
+
 TEST_F(PrimaryEpochFencingTest, NestedContinuationCannotBorrowANewerEpoch) {
     struct Gate {
         std::mutex mutex;

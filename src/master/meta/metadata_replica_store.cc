@@ -138,7 +138,8 @@ struct MetadataReplicaStore::Impl {
 MetadataReplicaStore::MetadataReplicaStore(Options options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 MetadataReplicaStore::~MetadataReplicaStore() { Stop(); }
 
-ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &origin) noexcept {
+ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &origin,
+                                             const std::function<bool()> &admitted) noexcept {
     try {
         if (origin.instance_id.empty() || origin.instance_generation.empty() || origin.group_id.empty() ||
             origin.baseline_id.empty() || origin.source_id.empty() || origin.history_id.empty() ||
@@ -150,6 +151,9 @@ ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &or
             return *existing;
         }
         std::lock_guard opening(impl_->open_mutex);
+        if (admitted && !admitted()) {
+            return EC_MISMATCH;
+        }
         if (const auto existing = impl_->CheckOpen(origin)) {
             return *existing;
         }
@@ -191,12 +195,10 @@ ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &or
         if (ec != EC_OK) {
             instance->backup->quality.store(MetadataBackupQuality::kUnavailable);
             instance->rocks.reset();
-        } else if (!origin.registration_fingerprint.empty() && instance->rocks->SubmitRecoveryOrigin(origin) != EC_OK) {
-            instance->backup->Drop();
         }
         {
             std::lock_guard lock(impl_->mutex);
-            if (impl_->stopped) {
+            if (impl_->stopped || (admitted && !admitted())) {
                 return EC_ERROR;
             }
             impl_->instances.emplace(origin.instance_id, std::move(instance));
@@ -204,6 +206,20 @@ ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &or
         return EC_OK;
     } catch (...) {
         return EC_ERROR;
+    }
+}
+
+void MetadataReplicaStore::ConfirmInitialOrigin(const MetadataReplicationOrigin &origin) noexcept {
+    const auto instance = impl_->Find(origin.instance_id);
+    if (!instance || origin.registration_fingerprint.empty()) {
+        return;
+    }
+    std::shared_lock lifecycle(instance->lifecycle);
+    // Recovery establishes its own identity. A fresh OpenSession alone is not a recoverable copy.
+    if (instance->rocks && instance->recovery_token.empty() && !instance->admission_closed.load() &&
+        !instance->failed.load() && SameOrigin(instance->origin, origin) &&
+        instance->rocks->SubmitRecoveryOrigin(instance->origin) != EC_OK) {
+        instance->backup->Drop();
     }
 }
 

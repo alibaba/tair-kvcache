@@ -1,6 +1,5 @@
 #include "src/master/meta/metadata_recovery.h"
 
-#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -29,8 +28,8 @@ MetadataRecoveryInbox::Push(uint32_t lane_id, uint64_t first_sequence, const std
     if (complete_) {
         return EC_EXIST;
     }
-    if (lane_id >= received_.size() || mutations.empty() || mutations.size() > 4096 || first_sequence == 0 ||
-        mutations.size() - 1 > std::numeric_limits<uint64_t>::max() - first_sequence) {
+    if (lane_id >= received_.size() || mutations.empty() || mutations.size() > options_.max_batch_records ||
+        first_sequence == 0 || mutations.size() - 1 > std::numeric_limits<uint64_t>::max() - first_sequence) {
         return EC_BADARGS;
     }
     const auto last_sequence = first_sequence + mutations.size() - 1;
@@ -45,7 +44,10 @@ MetadataRecoveryInbox::Push(uint32_t lane_id, uint64_t first_sequence, const std
     const size_t skip = received >= first_sequence ? static_cast<size_t>(received - first_sequence + 1) : 0;
     const auto count = mutations.size() - skip;
     size_t bytes = sizeof(Batch);
-    const auto max_bytes = std::min(options_.max_bytes, size_t{4u << 20});
+    // The RPC layer validates the full protobuf size. Payload and retained
+    // memory have separate budgets; object overhead is not part of the wire.
+    size_t payload = 0;
+    const auto max_bytes = options_.max_bytes;
     bool fits = count <= options_.max_records && records_ <= options_.max_records - count &&
                 count <= std::numeric_limits<size_t>::max() / sizeof(MetadataMutation) &&
                 AddBytes(count * sizeof(MetadataMutation), max_bytes, bytes);
@@ -60,13 +62,17 @@ MetadataRecoveryInbox::Push(uint32_t lane_id, uint64_t first_sequence, const std
         }
         for (const auto &[name, value] : mutation.Fields()) {
             fits = fits && AddBytes(sizeof(FieldMap::value_type) + 2 * sizeof(void *), max_bytes, bytes) &&
-                   AddBytes(name.size(), max_bytes, bytes) && AddBytes(value.size(), max_bytes, bytes);
+                   AddBytes(name.size(), max_bytes, bytes) && AddBytes(value.size(), max_bytes, bytes) &&
+                   AddBytes(name.size(), options_.max_batch_bytes, payload) &&
+                   AddBytes(value.size(), options_.max_batch_bytes, payload);
         }
         for (const auto &field : mutation.EraseFields()) {
-            fits = fits && AddBytes(sizeof(std::string), max_bytes, bytes) && AddBytes(field.size(), max_bytes, bytes);
+            fits = fits && AddBytes(sizeof(std::string), max_bytes, bytes) &&
+                   AddBytes(field.size(), max_bytes, bytes) &&
+                   AddBytes(field.size(), options_.max_batch_bytes, payload);
         }
     }
-    if (!fits || bytes > max_bytes || bytes > options_.max_bytes || bytes_ > options_.max_bytes - bytes) {
+    if (!fits || bytes > max_bytes || bytes_ > max_bytes - bytes) {
         failed_ = true;
         return EC_OUT_OF_LIMIT;
     }

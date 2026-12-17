@@ -177,16 +177,72 @@ TEST(MetadataReplicationTest, AcknowledgmentReleasesOwnedWindowWithoutInvalidati
     EXPECT_EQ(0, window.Stats().buffered_records);
 }
 
-TEST(MetadataReplicationTest, OversizedMutationInvalidatesStreamInsteadOfHidingGap) {
+TEST(MetadataReplicationTest, OversizedMutationLeavesAGapAndReleasesTheLaneBudget) {
     MetadataReplicationBuffer window({10, 1024});
     ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
     window.OnMutations("instance", {Mutation(1)});
+    ASSERT_EQ(1, window.Stats().buffered_records);
+    int notifications = 0;
+    window.SetWakeCallback([&](const auto &, uint32_t lane) {
+        EXPECT_EQ(0, lane);
+        ++notifications;
+    });
     window.OnMutations("instance", {Mutation(2, std::string(4096, 'x'))});
-    EXPECT_TRUE(window.Stats("instance").capture_failed);
+    EXPECT_EQ(1, notifications);
+    EXPECT_FALSE(window.Stats("instance").capture_failed);
     EXPECT_EQ(0, window.Stats().buffered_records);
-    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap, window.ReadAfter("instance", 0, 0, 10, 4096).status);
+    EXPECT_EQ(0, window.Stats().buffered_bytes);
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap, window.ReadAfter("instance", 0, 1, 10, 4096).status);
+    EXPECT_EQ(MetadataReplicationReadStatus::kWait, window.ReadAfter("instance", 0, 2, 10, 4096).status);
     window.OnMutations("instance", {Mutation(3)});
-    EXPECT_EQ(0, window.Stats().buffered_records);
+    EXPECT_EQ(2, notifications);
+    const auto tail = window.ReadAfter("instance", 0, 2, 10, 4096);
+    ASSERT_EQ(1, tail.records.size());
+    EXPECT_EQ(3, tail.records.front()->sequence);
+}
+
+TEST(MetadataReplicationTest, WireBudgetUsesPayloadNotReservedCapacityAndRetainsTheTailAfterAGap) {
+    MetadataReplicationBuffer::Options options;
+    options.max_batch_bytes = 1024;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
+    auto mutation = Mutation(1);
+    mutation.fields.at("BP#property").reserve(4096);
+    auto record = std::make_shared<MetadataReplicationRecord>(std::move(mutation));
+    window.OnPreparedMutations("instance", {record});
+    EXPECT_GE(window.Stats().buffered_bytes, 4096);
+    ASSERT_EQ(MetadataReplicationReadStatus::kBatch, window.ReadAfter("instance", 0, 0, 1, 1024).status);
+    window.OnMutations("instance", {Mutation(2), Mutation(3, std::string(1024, 'x')), Mutation(4)});
+    const auto stats = window.Stats("instance");
+    EXPECT_FALSE(stats.capture_failed);
+    ASSERT_EQ(1, stats.lanes.size());
+    EXPECT_EQ(4, stats.lanes.front().published_sequence);
+    EXPECT_EQ(4, stats.lanes.front().first_available_sequence);
+    EXPECT_EQ(0, stats.lanes.front().acknowledged_sequence);
+    EXPECT_EQ(1, stats.buffered_records);
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap, window.ReadAfter("instance", 0, 2, 10, 1024).status);
+    const auto tail = window.ReadAfter("instance", 0, 3, 10, 1024);
+    ASSERT_EQ(1, tail.records.size());
+    EXPECT_EQ(4, tail.records.front()->mutation.key);
+    ASSERT_TRUE(window.Acknowledge("instance", 0, 4));
+    EXPECT_EQ(0, window.Stats().buffered_bytes);
+}
+
+TEST(MetadataReplicationTest, ReadAfterUsesRetainedLaneOffsetAndBatchBudget) {
+    MetadataReplicationBuffer window({8, 1u << 20});
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
+    for (int key = 1; key <= 10; ++key) {
+        window.OnMutations("instance", {Mutation(key, std::string(600, 'a'))});
+    }
+    const auto batch = window.ReadAfter("instance", 0, 8, 10, 1024);
+    ASSERT_EQ(MetadataReplicationReadStatus::kBatch, batch.status);
+    EXPECT_EQ(3, batch.first_available_sequence);
+    ASSERT_EQ(1, batch.records.size());
+    EXPECT_EQ(9, batch.records.front()->sequence);
+    ASSERT_TRUE(window.Acknowledge("instance", 0, 6));
+    const auto tail = window.ReadAfter("instance", 0, 9, 10, 1024);
+    ASSERT_EQ(1, tail.records.size());
+    EXPECT_EQ(10, tail.records.front()->sequence);
 }
 
 TEST(MetadataReplicationTest, CaptureFailureIsStickyAndIsolatedToRegisteredInstance) {
@@ -267,6 +323,19 @@ KeyType KeyForLane(uint32_t lane, uint32_t lane_count) {
         ++key;
     }
     return key;
+}
+
+TEST(MetadataReplicationTest, OversizedRecordRetiresOnlyItsLaneWithinASharedStripe) {
+    MetadataReplicationBuffer window({10, 8192, 1, 1024});
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin("instance", 128)));
+    const auto a = KeyForLane(0, 128), b = KeyForLane(64, 128);
+    window.OnMutations("instance", {Mutation(a), Mutation(b), Mutation(a, std::string(1024, 'x')), Mutation(b)});
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap, window.ReadAfter("instance", 0, 1, 10, 1024).status);
+    const auto other = window.ReadAfter("instance", 64, 0, 10, 1024);
+    ASSERT_EQ(2, other.records.size());
+    EXPECT_EQ(1, other.records[0]->sequence);
+    EXPECT_EQ(2, other.records[1]->sequence);
+    EXPECT_EQ(2, window.Stats().buffered_records);
 }
 
 TEST(MetadataReplicationTest, OneStripeBatchKeepsCollidingLaneSequencesIndependent) {

@@ -3027,7 +3027,7 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
     }
     bool metadata_synced = true;
     if (!sync_keys.empty()) {
-        metadata_synced = meta_indexer_->Sync(sync_keys);
+        metadata_synced = meta_indexer_->CanSyncBeforeRelease() && meta_indexer_->Sync(sync_keys);
         if (!metadata_synced) {
             KVCM_LOG_WARN("ReconcileAddLocationRollback failed to sync deleted metadata, key_count[%zu]",
                           sync_keys.size());

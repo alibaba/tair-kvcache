@@ -338,6 +338,14 @@ MetaIndexer::Result ReadModifyWriteAllLocationsFail_stub(void * /*obj*/,
     return result;
 }
 
+MetaIndexer::Result RevokeAndFailAdd(void *obj,
+                                     RequestContext *context,
+                                     const KeyVector &keys,
+                                     const AllLocationsModifierFunc &modifier) noexcept {
+    g_manager->SetPrimaryEpochProvider([] { return uint64_t{8}; });
+    return ReadModifyWriteAllLocationsFail_stub(obj, context, keys, modifier);
+}
+
 MetaIndexer::Result ReadModifyWriteAllLocationsPartialFail_stub(void *obj,
                                                                RequestContext *rc,
                                                                const KeyVector &keys,
@@ -2595,6 +2603,31 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationFailureReleasesPreparingReserva
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     ASSERT_EQ(0u, mgr.ActiveTaskCount());
     ASSERT_EQ(1u, LocationCount(block_key));
+}
+
+TEST_F(MigrationManagerTest, RevokedAddLocationFailureReleasesReservationsWithoutDeletingStorage) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "revoked_add_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "revoked_add_cold/"));
+    auto request = MakeSizedAsyncMigrationRequest(813, 7);
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    mgr.SetPrimaryEpochProvider([] { return uint64_t{7}; });
+    preparing_reservation_stub::Reset();
+    preparing_reservation_stub::g_manager = &mgr;
+    Stub stub;
+    stub.set(ADDR(MetaIndexer, ReadModifyWriteAllLocations), preparing_reservation_stub::RevokeAndFailAdd);
+    stub.set(ADDR(DataStorageManager, Create), preparing_reservation_stub::Create_stub);
+    stub.set(ADDR(DataStorageManager, Delete), preparing_reservation_stub::Delete_stub);
+    const auto results = mgr.BatchSubmit("batch_add_location_revoked", {request});
+    EXPECT_EQ(8u, mgr.primary_epoch_guard_.Capture());
+    EXPECT_EQ(1, preparing_reservation_stub::g_create_calls);
+    EXPECT_EQ(0u, mgr.ActiveTaskCount());
+    EXPECT_TRUE(preparing_reservation_stub::g_deleted_uris.empty());
+    preparing_reservation_stub::Reset();
+    ASSERT_EQ(1u, results.size());
+    EXPECT_NE(EC_OK, results.front());
 }
 
 // batch AddLocation 部分成功时，成功项继续进入 copy，失败项按其 rollback-only ID 精确清理；

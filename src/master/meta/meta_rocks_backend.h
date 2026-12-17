@@ -133,6 +133,8 @@ public:
     ErrorCode SealReplication(const std::string &history_id) noexcept;
     // Configuration is fixed by Init; this check never waits for disk health.
     bool IsMemoryPrimaryBackup() const noexcept;
+    // Once set, subsequent Sync calls fail for the lifetime of this writer.
+    bool HasPersistentFailure() const noexcept;
     ErrorCode GetReplicationProgress(uint32_t lane_id, std::string &history_id, uint64_t &sequence) noexcept;
 
     // Checkpoints include only writes already accepted by RocksDB, without draining backup queues.

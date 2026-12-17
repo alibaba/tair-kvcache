@@ -905,6 +905,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
                                        const std::string & /*instance_group*/,
                                        const std::string &instance_id) {
     SPAN_TRACER(request_context);
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (primary_epoch == 0) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     InstanceRemovalGuard instance_removal_guard(*metrics_lifecycle_, instance_id);
     if (!instance_removal_guard.acquired()) {
         request_context->error_tracer()->AddErrorMsg("instance removal already in progress: " + instance_id);
@@ -919,7 +923,8 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Retire already removed persistent metadata; retry only the registry tail.
     if (registry_manager_->IsInstanceRemovalRetired(instance_id)) {
-        return registry_manager_->CompleteRemoveInstance(instance_id);
+        return PrimaryEpochIsCurrent(primary_epoch) ? registry_manager_->CompleteRemoveInstance(instance_id)
+                                                    : EC_SERVICE_NOT_LEADER;
     }
 
     // drain 活跃迁移 copy 后再 trim，避免 trim 与 backend copy 竞态。
@@ -970,6 +975,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
 
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     auto ec = registry_manager_->BeginRemoveInstance(request_context, instance_id);
     if (ec != EC_OK) {
         // A failed registry write may already have persisted the deletion
@@ -999,6 +1007,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     lifecycle_guard.lock();
 
     InvalidateInstanceMetrics(instance_id);
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     if (!meta_indexer) {
@@ -1030,6 +1041,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     // cannot establish that an object's DMA stopped, so never free its remote
     // allocations here (including SERVING objects still held by readers).
     for (size_t trim_round = 1; !is_kv_meta && trim_round <= kMaxTrimRounds; ++trim_round) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            ec = EC_SERVICE_NOT_LEADER;
+            break;
+        }
         ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
         if (ec != EC_OK) {
             failure_reason = "trim cache";
@@ -1038,6 +1053,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         if (!WaitForOtherOwners(meta_indexer, /*timeout_seconds*/ 30)) {
             ec = EC_TIMEOUT;
             failure_reason = "indexer drain timeout";
+            break;
+        }
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            ec = EC_SERVICE_NOT_LEADER;
             break;
         }
 
@@ -1062,7 +1081,8 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
                 }
             }
             if (!empty_keys.empty()) {
-                ec = meta_indexer->Delete(request_context, empty_keys).ec;
+                ec = PrimaryEpochIsCurrent(primary_epoch) ? meta_indexer->Delete(request_context, empty_keys).ec
+                                                          : EC_SERVICE_NOT_LEADER;
                 deleted_empty_keys = ec == EC_OK;
             }
         }
@@ -1089,6 +1109,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         previous_residual = deleted_empty_keys ? std::nullopt : std::optional<KeyType>(remaining.front());
     }
 
+    if (ec == EC_OK && !PrimaryEpochIsCurrent(primary_epoch)) {
+        ec = EC_SERVICE_NOT_LEADER;
+    }
     if (ec == EC_OK) {
         ec = is_kv_meta ? meta_indexer->RetireKvMeta(request_context) : meta_indexer->Retire();
         failure_reason = "delete metadata";
@@ -1100,6 +1123,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
     if (ec != EC_OK) {
+        if (ec == EC_SERVICE_NOT_LEADER) {
+            failure_reason = "leadership changed";
+        }
         if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 ERROR, EC_ERROR, "remove instance failed: restore meta indexer, instance[%s]", instance_id.c_str());
@@ -1110,6 +1136,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Keep registration out until the tombstone and draining gate are retired.
     lifecycle_guard.lock();
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     ec = registry_manager_->CompleteRemoveInstance(instance_id);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: complete registry removal");
     PREFIX_LOG(INFO, "remove instance OK");
@@ -1802,6 +1831,10 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               const std::vector<std::string> &cache_key_metas,
                               const std::string &refresh_existing_key_meta) {
     SPAN_TRACER(request_context);
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (primary_epoch == 0) {
+        return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+    }
     if (const auto ec = CheckFixedBlockInstance(request_context, instance_id); ec != EC_OK) {
         return {ec, StartWriteCacheInfo{}};
     }
@@ -1939,6 +1972,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
     if (!refresh.keys.empty()) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+        }
         // Revalidate the live locations under the index lock before replacing their metadata.
         const auto refresh_ec = operation_indexer
                                     ? operation_indexer->UpdateCacheKeyMeta(request_context, refresh.keys, refresh.target).ec
@@ -1976,12 +2012,15 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               new_key_metas);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+        }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
         ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
         if (ec != EC_OK) {
-            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
+            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results, primary_epoch);
         } else {
             location_ids.reserve(add_results.size());
             for (const auto &add_result : add_results) {
@@ -2002,7 +2041,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             write_location_spec_names.insert(spec.name());
         }
     }
-    const auto primary_epoch = CapturePrimaryEpoch();
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+    }
     write_location_manager_->Put(
         write_session_id,
         instance_id,
@@ -2043,7 +2084,8 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
                                         const std::string &instance_id,
                                         const KeyVector &keys,
                                         const CacheLocationVector &locations,
-                                        const std::vector<MetaSearcher::AddLocationResult> &add_results) {
+                                        const std::vector<MetaSearcher::AddLocationResult> &add_results,
+                                        uint64_t primary_epoch) {
     const std::string &trace_id = request_context->trace_id();
     if (keys.size() != locations.size() || keys.size() != add_results.size()) {
         PREFIX_LOG(ERROR,
@@ -2056,6 +2098,9 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
 
     auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
     MetaSearcher::AddLocationRollbackPlan plan;
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return;
+    }
     if (!meta_searcher) {
         // 无元数据访问时无法 reconcile uncertain 项，只能保留其 URI；但
         // confirmed-success 与无 ID 项的清理不依赖元数据，照常执行。
@@ -2077,6 +2122,9 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
         metadata_rollback.location_ids.reserve(plan.pipeline_location_ids.size());
         for (const auto &location_id : plan.pipeline_location_ids) {
             metadata_rollback.location_ids.push_back({location_id});
+        }
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return;
         }
         reclaimer_task_supervisor_->Submit(trace_id, std::move(metadata_rollback));
     }
@@ -2114,6 +2162,9 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
     }
     // 已确认元数据无引用的项直接释放其已分配 URI。
     for (const auto &[storage_name, uris] : direct_delete_uris) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return;
+        }
         const auto delete_results = data_storage_manager->Delete(request_context, storage_name, uris, nullptr);
         if (delete_results.size() != uris.size()) {
             PREFIX_LOG(WARN,
@@ -2524,6 +2575,12 @@ uint64_t CacheManager::CapturePrimaryEpoch() const noexcept { return primary_epo
 
 bool CacheManager::PrimaryEpochIsCurrent(uint64_t epoch) const noexcept {
     return primary_epoch_guard_->IsCurrent(epoch);
+}
+
+bool CacheManager::SetPrimaryTasksPaused(bool paused) {
+    const bool expiration_idle = write_location_manager_->SetExpirationPaused(paused);
+    const bool workers_idle = schedule_plan_executor_->SetWorkersPaused(paused);
+    return expiration_idle && workers_idle;
 }
 
 void CacheManager::StopPrimaryCallbacks() {

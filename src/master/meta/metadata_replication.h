@@ -116,6 +116,7 @@ public:
         size_t max_records = 102400;
         size_t max_bytes = 64u << 20;
         size_t max_instances = 1024;
+        size_t max_batch_bytes = 4u << 20;
     };
 
     MetadataReplicationBuffer();

@@ -1808,6 +1808,8 @@ bool MetaRocksBackend::IsMemoryPrimaryBackup() const noexcept {
     return impl_->state->memory_primary && impl_->state->asynchronous;
 }
 
+bool MetaRocksBackend::HasPersistentFailure() const noexcept { return impl_->state->failure.load() != EC_OK; }
+
 ErrorCode
 MetaRocksBackend::GetReplicationProgress(uint32_t lane_id, std::string &history_id, uint64_t &sequence) noexcept {
     try {
@@ -2206,7 +2208,8 @@ ErrorCode MetaRocksBackend::SubmitRecoveryOrigin(const MetadataReplicationOrigin
             return EC_BADARGS;
         }
         job->bytes = sizeof(Impl::Job) + sizeof(Impl::Entry) + job->entries.front().payload.capacity() + 128;
-        return impl_->Enqueue(impl_->lanes.front(), job, false);
+        // One identity marker per transition must not be dropped behind a full backup queue.
+        return impl_->Enqueue(impl_->lanes.front(), job, true);
     } catch (...) {
         return EC_ERROR;
     }
@@ -2241,6 +2244,7 @@ ErrorCode MetaRocksBackend::RebaseReplication(const MetadataReplicationOrigin &o
             batch.Put("R/" + std::to_string(lane), "0");
         }
         rocksdb::WriteOptions options;
+        options.sync = true;
         const auto error = StatusCode(runtime.database->Write(options, &batch));
         if (error != EC_OK) {
             return error;

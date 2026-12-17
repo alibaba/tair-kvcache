@@ -219,6 +219,8 @@ public:
     // Synchronously flush pending writes for the given keys to persistent storage.
     // Returns true on success, false on failure/timeout.
     bool Sync(const KeyVector &keys) noexcept;
+    // A diskless hot standby can drain memory work, but cannot authorize freeing physical storage.
+    bool CanSyncBeforeRelease() const noexcept { return !hot_best_effort_backup_; }
     // Callers must fence same-key mutations until this check completes.
     // An async barrier alone cannot prove that an earlier failed/dropped delete persisted.
     bool SyncDeletedLocations(RequestContext *request_context,
