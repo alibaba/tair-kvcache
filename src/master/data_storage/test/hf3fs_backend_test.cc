@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -23,6 +24,18 @@ public:
 private:
     std::string BuildUri(const std::string &suffix) { return "hf3fs://" + mountpoint_ + "/" + root_dir_ + suffix; }
 
+    void CheckUri(const DataStorageUri &uri, const std::string &key, size_t size, int block = -1) {
+        const auto path = std::filesystem::path(mountpoint_) / root_dir_ / key;
+        EXPECT_EQ("hf3fs", uri.GetProtocol());
+        EXPECT_EQ(0u, uri.GetPath().find(path.string() + ".kvcm-"));
+        EXPECT_EQ(std::to_string(size), uri.GetParam("size"));
+        EXPECT_EQ(block >= 0, uri.HasParam("blkid"));
+        if (block >= 0) {
+            EXPECT_EQ(std::to_string(block), uri.GetParam("blkid"));
+        }
+        EXPECT_EQ(uri.GetPath(), Hf3fsDataStorageItem::FromUri(DataStorageUri(uri.ToUriString())).file_path);
+    }
+
     std::shared_ptr<ThreeFSStorageSpec> GetDefaultStorageSpec() {
         std::shared_ptr<ThreeFSStorageSpec> spec(new ThreeFSStorageSpec);
         spec->set_cluster_name(cluster_name_);
@@ -38,42 +51,63 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 };
 
-// TestSimple参考版，使用Open(StorageConfig)初始化，其他测试用例都调整如下：
-TEST_F(Hf3fsBackendTest, TestSimple) {
-    // 一个key是一个文件的形式
-    {
-        Hf3fsBackend backend(metrics_registry_);
+TEST_F(Hf3fsBackendTest, RepeatedAllocationsAreIsolatedAcrossPrimaries) {
+    for (int batch_size : {1, 2}) {
+        Hf3fsBackend previous(metrics_registry_);
+        Hf3fsBackend current(metrics_registry_);
         auto spec = GetDefaultStorageSpec();
-        spec->set_key_count_per_file(1);
-        StorageConfig storage_config(DataStorageType::DATA_STORAGE_TYPE_HF3FS, "test", spec);
-        storage_config.set_check_storage_available_when_open(true);
-        ASSERT_EQ(EC_OK, backend.Open(storage_config, "fake_trace_id_1"));
-        std::vector<std::string> keys = {"key1", "key2", "key3", "key4", "key5"};
-        auto results = backend.Create(keys, 128, "fake_trace_id_2", []() {});
-        ASSERT_EQ(results.size(), keys.size());
-        ASSERT_EQ(BuildUri("key1?size=128"), results[0].second.ToUriString());
-        ASSERT_EQ(BuildUri("key2?size=128"), results[1].second.ToUriString());
-        ASSERT_EQ(BuildUri("key3?size=128"), results[2].second.ToUriString());
-        ASSERT_EQ(BuildUri("key4?size=128"), results[3].second.ToUriString());
-        ASSERT_EQ(BuildUri("key5?size=128"), results[4].second.ToUriString());
+        spec->set_key_count_per_file(batch_size);
+        spec->set_touch_file_when_create(true);
+        StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_HF3FS, "test", spec);
+        config.set_check_storage_available_when_open(true);
+        ASSERT_EQ(EC_OK, previous.Open(config, "old"));
+        ASSERT_EQ(EC_OK, current.Open(config, "new"));
+        const std::vector<std::string> keys = {"key1", "key2", "key3"};
+        const auto first = previous.Create(keys, 128, "old", nullptr);
+        const auto second = current.Create(keys, 128, "new", nullptr);
+        ASSERT_EQ(keys.size(), first.size());
+        ASSERT_EQ(keys.size(), second.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const size_t start = i / batch_size * batch_size;
+            const int block = batch_size == 1 ? -1 : static_cast<int>(i - start);
+            ASSERT_EQ(EC_OK, first[i].first);
+            ASSERT_EQ(EC_OK, second[i].first);
+            CheckUri(first[i].second, keys[start], 128, block);
+            CheckUri(second[i].second, keys[start], 128, block);
+            EXPECT_EQ(first[start].second.GetPath(), first[i].second.GetPath());
+            EXPECT_EQ(second[start].second.GetPath(), second[i].second.GetPath());
+            EXPECT_NE(first[i].second.GetPath(), second[i].second.GetPath());
+        }
+        const auto &old_path = first.front().second.GetPath();
+        const auto &new_path = second.front().second.GetPath();
+        ASSERT_TRUE(std::filesystem::exists(old_path));
+        ASSERT_TRUE(std::filesystem::exists(new_path));
+        std::ofstream(new_path) << "current";
+        std::ofstream(old_path) << "late";
+        const auto deleted = previous.Delete({first.front().second}, "old", nullptr);
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, deleted);
+        if (batch_size == 2) {
+            EXPECT_TRUE(std::filesystem::exists(old_path));
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, current.Delete({first[1].second}, "new", nullptr));
+        }
+        EXPECT_FALSE(std::filesystem::exists(old_path));
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, previous.Delete({first.front().second}, "old", nullptr));
+        std::string contents;
+        std::ifstream(new_path) >> contents;
+        EXPECT_EQ("current", contents);
     }
-    // 多个key一个文件的形式
-    {
-        Hf3fsBackend backend(metrics_registry_);
-        auto spec = GetDefaultStorageSpec();
-        spec->set_key_count_per_file(2);
-        StorageConfig storage_config(DataStorageType::DATA_STORAGE_TYPE_HF3FS, "test", spec);
-        storage_config.set_check_storage_available_when_open(true);
-        ASSERT_EQ(EC_OK, backend.Open(storage_config, "fake_trace_id_3"));
-        std::vector<std::string> keys = {"key1", "key2", "key3", "key4", "key5"};
-        auto results = backend.Create(keys, 128, "fake_trace_id_4", []() {});
-        ASSERT_EQ(results.size(), keys.size());
-        EXPECT_EQ(BuildUri("key1_5a560a3d977cc6f2?blkid=0&size=128"), results[0].second.ToUriString());
-        EXPECT_EQ(BuildUri("key1_5a560a3d977cc6f2?blkid=1&size=128"), results[1].second.ToUriString());
-        EXPECT_EQ(BuildUri("key3_1184f2d3fc112241?blkid=0&size=128"), results[2].second.ToUriString());
-        EXPECT_EQ(BuildUri("key3_1184f2d3fc112241?blkid=1&size=128"), results[3].second.ToUriString());
-        EXPECT_EQ(BuildUri("key5?blkid=0&size=128"), results[4].second.ToUriString());
-    }
+}
+
+TEST_F(Hf3fsBackendTest, LegacyFilesRemainReadableAndAreNotDeletedByUnfencedUris) {
+    Hf3fsBackend backend(metrics_registry_);
+    auto spec = GetDefaultStorageSpec();
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_HF3FS, "test", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    const DataStorageUri legacy(BuildUri("key1_5a560a3d977cc6f2?blkid=0&size=128"));
+    std::ofstream(legacy.GetPath()) << "legacy";
+    ASSERT_EQ(std::vector<bool>{true}, backend.Exist({legacy}));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({legacy}, "test", nullptr));
+    EXPECT_TRUE(std::filesystem::exists(legacy.GetPath()));
 }
 
 TEST_F(Hf3fsBackendTest, TestGetTypeAndAvailableStatus) {
@@ -100,11 +134,11 @@ TEST_F(Hf3fsBackendTest, TestCreateWithBatchingAndCallbackInvocation) {
     auto results = backend.Create(keys, 100, "fake_trace_id_3", callback);
     ASSERT_TRUE(callback_called);
     ASSERT_EQ(results.size(), keys.size());
-    EXPECT_EQ(BuildUri("key1_5a560a3d977cc6f2?blkid=0&size=100"), results[0].second.ToUriString());
-    EXPECT_EQ(BuildUri("key1_5a560a3d977cc6f2?blkid=1&size=100"), results[1].second.ToUriString());
-    EXPECT_EQ(BuildUri("key3_1184f2d3fc112241?blkid=0&size=100"), results[2].second.ToUriString());
-    EXPECT_EQ(BuildUri("key3_1184f2d3fc112241?blkid=1&size=100"), results[3].second.ToUriString());
-    EXPECT_EQ(BuildUri("key5?blkid=0&size=100"), results[4].second.ToUriString());
+    CheckUri(results[0].second, "key1", 100, 0);
+    CheckUri(results[1].second, "key1", 100, 1);
+    CheckUri(results[2].second, "key3", 100, 0);
+    CheckUri(results[3].second, "key3", 100, 1);
+    CheckUri(results[4].second, "key5", 100, 0);
     for (size_t i = 0; i < results.size(); ++i) {
         ASSERT_EQ(results[i].first, EC_OK);
     }
@@ -127,8 +161,8 @@ TEST_F(Hf3fsBackendTest, TestCreateWithBatchSizeOneAndEmptyKeys) {
     auto results = backend.Create(keys, 100, "fake_trace_id_3", [&callback_called]() { callback_called = true; });
     ASSERT_TRUE(callback_called);
     ASSERT_EQ(results.size(), keys.size());
-    EXPECT_EQ(BuildUri("a?size=100"), results[0].second.ToUriString());
-    EXPECT_EQ(BuildUri("b?size=100"), results[1].second.ToUriString());
+    CheckUri(results[0].second, "a", 100);
+    CheckUri(results[1].second, "b", 100);
 }
 
 TEST_F(Hf3fsBackendTest, TestDeleteNotExistFile) {
@@ -157,8 +191,8 @@ TEST_F(Hf3fsBackendTest, TestExistAndDelete) {
     std::vector<std::string> keys = {"key1", "key2"};
     auto results = backend.Create(keys, 100, "fake_trace_id_1", []() {});
     ASSERT_EQ(results.size(), keys.size());
-    ASSERT_EQ(BuildUri("key1?size=100"), results[0].second.ToUriString());
-    ASSERT_EQ(BuildUri("key2?size=100"), results[1].second.ToUriString());
+    CheckUri(results[0].second, "key1", 100);
+    CheckUri(results[1].second, "key2", 100);
     {
         std::vector<DataStorageUri> uris;
         uris.emplace_back(results[0].second);
@@ -213,8 +247,8 @@ TEST_F(Hf3fsBackendTest, TestCreateHandlesInvalidBatchSize) {
     auto results = backend.Create(keys, 50, "fake_trace_id_3", [&cb_called]() { cb_called = true; });
     ASSERT_TRUE(cb_called);
     ASSERT_EQ(results.size(), keys.size());
-    EXPECT_EQ(BuildUri("k1?size=50"), results[0].second.ToUriString());
-    EXPECT_EQ(BuildUri("k2?size=50"), results[1].second.ToUriString());
+    CheckUri(results[0].second, "k1", 50);
+    CheckUri(results[1].second, "k2", 50);
 }
 
 TEST_F(Hf3fsBackendTest, TestCreateSingleKeyBatch) {
@@ -228,5 +262,5 @@ TEST_F(Hf3fsBackendTest, TestCreateSingleKeyBatch) {
     auto results = backend.Create(keys, 10, "fake_trace_id_5", [&cb_called]() { cb_called = true; });
     ASSERT_TRUE(cb_called);
     ASSERT_EQ(results.size(), keys.size());
-    EXPECT_EQ(BuildUri("singlekey?blkid=0&size=10"), results[0].second.ToUriString());
+    CheckUri(results[0].second, "singlekey", 10, 0);
 }

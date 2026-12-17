@@ -105,13 +105,49 @@ TEST_F(NfsBackendTest, TestDeleteOnlyReclaimsCompleteNewFiles) {
     std::ofstream(last.GetPath()) << "last";
     std::ofstream(legacy.GetPath()) << "legacy";
     ASSERT_TRUE(std::filesystem::exists(last.GetPath()));
-    backend.Delete({first, first, last, legacy}, "test", nullptr);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK, EC_OK}),
+              backend.Delete({first, first, last, legacy}, "test", nullptr));
     EXPECT_TRUE(std::filesystem::exists(first.GetPath()));
     EXPECT_TRUE(std::filesystem::exists(legacy.GetPath()));
     EXPECT_FALSE(std::filesystem::exists(last.GetPath()));
-    backend.Delete({second, first}, "test", nullptr);
+    ASSERT_EQ(EC_OK, backend.Close());
+    NfsBackend replacement(metrics_registry_);
+    ASSERT_EQ(EC_OK, replacement.Open(config, "test"));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, replacement.Delete({first}, "test", nullptr));
+    auto invalid = second;
+    invalid.SetParam("blkid", "2");
+    EXPECT_EQ(std::vector<ErrorCode>{EC_BADARGS}, replacement.Delete({invalid}, "test", nullptr));
+    EXPECT_TRUE(std::filesystem::exists(first.GetPath()));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, replacement.Delete({second}, "test", nullptr));
     EXPECT_FALSE(std::filesystem::exists(first.GetPath()));
-    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({last}, "test", nullptr));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, replacement.Delete({second}, "test", nullptr));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, replacement.Delete({last}, "test", nullptr));
+    EXPECT_EQ(1, std::distance(std::filesystem::directory_iterator(root), std::filesystem::directory_iterator{}));
+}
+
+TEST_F(NfsBackendTest, TestPackedFileFailureCanBeRetriedWithOneSibling) {
+    NfsBackend backend(metrics_registry_);
+    auto spec = std::make_shared<NfsStorageSpec>();
+    spec->set_key_count_per_file(2);
+    const auto root = GetPrivateTestRuntimeDataPath() + "/shared/";
+    std::filesystem::create_directories(root);
+    spec->set_root_path(root);
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "test", spec);
+    ASSERT_EQ(EC_OK, backend.Open(config, "test"));
+    const auto batch = backend.Create({"first", "second"}, 128, "test", nullptr);
+    ASSERT_EQ(2u, batch.size());
+    const auto &first = batch[0].second;
+    const auto &second = batch[1].second;
+    // A directory causes unlinkat(..., 0) to fail even when the test runs as root.
+    ASSERT_TRUE(std::filesystem::create_directory(first.GetPath()));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_IO_ERROR, EC_IO_ERROR, EC_IO_ERROR}),
+              backend.Delete({first, second, first}, "test", nullptr));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_IO_ERROR}, backend.Delete({second}, "test", nullptr));
+    ASSERT_TRUE(std::filesystem::remove(first.GetPath()));
+    std::ofstream(first.GetPath()) << "shared";
+    ASSERT_TRUE(std::filesystem::exists(first.GetPath()));
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, backend.Delete({second}, "test", nullptr));
+    EXPECT_TRUE(std::filesystem::is_empty(root));
 }
 
 TEST_F(NfsBackendTest, TestDeleteStaysWithinMountedRoot) {
