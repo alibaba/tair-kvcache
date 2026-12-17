@@ -9115,3 +9115,93 @@ TEST_F(CacheReclaimerTest, TestPendingLocationIndexInlineAndSpillLifecycle) {
     EXPECT_TRUE(index.empty());
     EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_b")));
 }
+
+TEST_F(CacheReclaimerTest, TestGroupLruRecoveryCapsSamplingRatioAndSplitsTasks) {
+    const auto group = SetUpGroupLruScenario({"big", "empty"});
+    cache_reclaimer_->group_lru_config_ = CacheReclaimerGroupLruConfig{};
+    AddMetaIndexerForInstance("big", 10000, 10000);
+    AddMetaIndexerForInstance("empty", 0, 0);
+
+    auto make_cached_backend = [](MetaStorageBackendManager::RecoverState state) {
+        auto mgr = std::make_unique<MetaStorageBackendManager>();
+        mgr->persistent_backend_ = std::make_unique<MetaLocalBackend>();
+        mgr->cache_backend_ = std::make_unique<MetaLocalBackend>();
+        mgr->recover_state_.store(state, std::memory_order_release);
+        return mgr;
+    };
+
+    // An empty recovering instance (usage == 0) must not cap steady-state sampling.
+    meta_indexers_by_instance.at("big")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRunning);
+    meta_indexers_by_instance.at("empty")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRecover);
+    ASSERT_FALSE(meta_indexers_by_instance.at("big")->IsRecovering());
+    ASSERT_TRUE(meta_indexers_by_instance.at("empty")->IsRecovering());
+
+    CacheReclaimer::WaterLevelExceed scope;
+    scope.SetGroupBytesWaterLevelExceed(true);
+    CacheReclaimer::GroupLruPlan plan;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
+    EXPECT_EQ(1u, plan.eligible_instance_count);
+    EXPECT_EQ(4000u, plan.normalized_sampling_size);
+    EXPECT_EQ(4000u, plan.sampling_size);
+
+    // When the active instance is recovering, cap sampling ratio to 125% (1250) even if configured higher.
+    meta_indexers_by_instance.at("big")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRecover);
+    ASSERT_TRUE(meta_indexers_by_instance.at("big")->IsRecovering());
+    ASSERT_FALSE(meta_indexers_by_instance.at("big")->PreferSingleTaskReclaimSampling());
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 4000, 1000, plan));
+    EXPECT_EQ(1250u, plan.normalized_sampling_size);
+    EXPECT_EQ(1250u, plan.sampling_size);
+    EXPECT_EQ(1000u, CacheReclaimer::GroupLruBatchSize(plan, 1250));
+    EXPECT_EQ(900u, CacheReclaimer::GroupLruBatchSize(plan, 1125));
+
+    // Recovering instance splits the 1250 sample budget into 5 tasks of 250 despite per_task=1000.
+    cache_reclaimer_->sampling_size_.store(100);
+    cache_reclaimer_->sampling_size_per_task_.store(1000);
+    cache_reclaimer_->batching_size_.store(1000);
+    auto &big_backend = group_lru_test_backends.at("big");
+    big_backend.keys.clear();
+    big_backend.times.clear();
+    big_backend.locations.clear();
+    for (std::int64_t k = 1; k <= 2000; ++k) {
+        const std::string loc_id = "loc_" + std::to_string(k);
+        big_backend.keys.push_back(k);
+        big_backend.times[k] = std::to_string(k);
+        big_backend.locations[k] = {
+            {loc_id,
+             MakeCacheLocation(
+                 loc_id, CacheLocationStatus::CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, "nfs://s/k?size=10")}};
+    }
+    big_backend.cursor = 0;
+    big_backend.sampling_calls = 0;
+
+    CacheReclaimer::GroupLruCandidatePool pool(256);
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, pool));
+    EXPECT_EQ(5u, big_backend.sampling_calls);
+    EXPECT_EQ(1250u, pool.stats.unique_sampled_keys);
+    EXPECT_EQ(1000u, pool.selected.size());
+
+    // per_task == 0 continues to disable task splitting even while recovering.
+    cache_reclaimer_->sampling_size_per_task_.store(0);
+    big_backend.cursor = 0;
+    big_backend.sampling_calls = 0;
+    CacheReclaimer::GroupLruCandidatePool single_task_pool(256);
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, single_task_pool));
+    EXPECT_EQ(1u, big_backend.sampling_calls);
+    EXPECT_EQ(1250u, single_task_pool.stats.unique_sampled_keys);
+
+    // Disabling recovery caps with 0 restores full 4x sampling budget.
+    cache_reclaimer_->group_lru_config_.recover_sampling_ratio_pct = 0;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
+    EXPECT_EQ(4000u, plan.normalized_sampling_size);
+
+    // Invalid recovery ratio pct in (0, 100) is rejected.
+    cache_reclaimer_->group_lru_config_.recover_sampling_ratio_pct = 50;
+    EXPECT_FALSE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
+}

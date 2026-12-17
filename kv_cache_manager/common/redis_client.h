@@ -13,6 +13,9 @@ namespace kv_cache_manager {
 
 class RedisClient {
 public:
+    static constexpr int64_t kDefaultRandomKeyBatchNum = 250;
+    static constexpr int64_t kDefaultRandomKeyEarlyReturnPct = 90;
+
     enum class ConnectionType {
         kDefault,
         kCoordination,
@@ -126,6 +129,7 @@ private:
     int64_t db_ = 0;
     int64_t timeout_ms_ = 2000;
     int64_t retry_count_ = 2;
-    int64_t randomkey_batch_num_ = 20;
+    int64_t randomkey_batch_num_ = kDefaultRandomKeyBatchNum;
+    int64_t randomkey_early_return_pct_ = kDefaultRandomKeyEarlyReturnPct;
 };
 } // namespace kv_cache_manager

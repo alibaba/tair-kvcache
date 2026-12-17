@@ -26,10 +26,13 @@ public:
 };
 
 TEST_F(RedisClientRandomKeyBatchNumTest, TestDefaultRandomKeyBatchNum) {
-    // Test that the default value is 20 when randomkey_batch_num is not specified
+    // Test that the default values are used when params are not specified
     auto redis_client = CreateRedisClientWithParams({});
 
-    EXPECT_EQ(20, redis_client->randomkey_batch_num_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyBatchNum, redis_client->randomkey_batch_num_);
+    EXPECT_EQ(250, redis_client->randomkey_batch_num_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyEarlyReturnPct, redis_client->randomkey_early_return_pct_);
+    EXPECT_EQ(90, redis_client->randomkey_early_return_pct_);
 }
 
 TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyBatchNumParsing) {
@@ -43,14 +46,14 @@ TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyBatchNumWithZero) {
     // Test that when randomkey_batch_num is 0, the default value is used
     auto redis_client = CreateRedisClientWithParams({{"randomkey_batch_num", "0"}});
 
-    EXPECT_EQ(20, redis_client->randomkey_batch_num_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyBatchNum, redis_client->randomkey_batch_num_);
 }
 
 TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyBatchNumWithNegative) {
     // Test that when randomkey_batch_num is negative, the default value is used
     auto redis_client = CreateRedisClientWithParams({{"randomkey_batch_num", "-10"}});
 
-    EXPECT_EQ(20, redis_client->randomkey_batch_num_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyBatchNum, redis_client->randomkey_batch_num_);
 }
 
 TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyBatchNumWithLargeValue) {
@@ -64,8 +67,15 @@ TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyBatchNumInRandMethod) {
     // Test that the Rand method uses the configured randomkey_batch_num value
     auto redis_client = CreateRedisClientWithParams({{"randomkey_batch_num", "10"}});
 
-    // Since we can't easily mock the Rand method behavior without complex setup,
-    // we'll test that the configuration is properly set, which is the main purpose
-    // of this commit.
     EXPECT_EQ(10, redis_client->randomkey_batch_num_);
+}
+
+TEST_F(RedisClientRandomKeyBatchNumTest, TestRandomKeyEarlyReturnPctParsing) {
+    EXPECT_EQ(50, CreateRedisClientWithParams({{"randomkey_early_return_pct", "50"}})->randomkey_early_return_pct_);
+    EXPECT_EQ(0, CreateRedisClientWithParams({{"randomkey_early_return_pct", "0"}})->randomkey_early_return_pct_);
+    EXPECT_EQ(100, CreateRedisClientWithParams({{"randomkey_early_return_pct", "100"}})->randomkey_early_return_pct_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyEarlyReturnPct,
+              CreateRedisClientWithParams({{"randomkey_early_return_pct", "-1"}})->randomkey_early_return_pct_);
+    EXPECT_EQ(RedisClient::kDefaultRandomKeyEarlyReturnPct,
+              CreateRedisClientWithParams({{"randomkey_early_return_pct", "101"}})->randomkey_early_return_pct_);
 }
