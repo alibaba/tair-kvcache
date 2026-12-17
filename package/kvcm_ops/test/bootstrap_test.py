@@ -290,7 +290,7 @@ class EnvironmentParsingTest(unittest.TestCase):
             "sample_times": ["1024"],
             "persistent_type": ["async_redis"],
             "cache_type": ["local"],
-            "async_queue_count": ["16"],
+            "async_queue_count": ["64"],
             "async_max_batch": ["204800"],
             "async_max_size": ["204800"],
             "async_enqueue_timeout_ms": ["10"],
@@ -409,7 +409,7 @@ class EnvironmentParsingTest(unittest.TestCase):
 
         self.assertEqual("redis.example", config.redis_host)
         self.assertTrue(config.meta_storage_uri.startswith(raw_uri + "&"))
-        self.assertIn("async_queue_count=16", config.meta_storage_uri)
+        self.assertIn("async_queue_count=64", config.meta_storage_uri)
         self.assertEqual(
             config.meta_storage_uri,
             group["cache_config"]["meta_indexer_config"]
