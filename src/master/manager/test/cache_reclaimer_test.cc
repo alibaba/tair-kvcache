@@ -3583,7 +3583,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes01) {
                                                      "test_instance_group",
                                                      2,
                                                      3,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -3619,7 +3619,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes02) {
                                                          "test_instance_group" + std::to_string(i),
                                                          0,
                                                          0,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -3670,7 +3670,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes03) {
                                                      "test_instance_group",
                                                      0,
                                                      0,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -3704,7 +3704,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes04) {
                                                      "test_instance_group",
                                                      0,
                                                      0,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -6964,7 +6964,7 @@ TEST_F(CacheReclaimerTest, TestReclaimCronHandlesReadyFutureBeforeReadingOfficia
         group->name(),
         1,
         1,
-        std::vector<CacheReclaimer::PendingLocationKey>{{instance_infos.front()->instance_id(), 999, "old"}},
+        std::vector<CacheReclaimer::PendingBlockLocation>{{999, "old"}},
         bytes_by_type,
         counts_by_type,
         0,
@@ -6997,7 +6997,7 @@ TEST_F(CacheReclaimerTest, TestPausedCronStillReleasesTerminalFutureState) {
         instance_groups.front()->name(),
         1,
         1,
-        std::vector<CacheReclaimer::PendingLocationKey>{{instance_infos.front()->instance_id(), 1, "paused"}},
+        std::vector<CacheReclaimer::PendingBlockLocation>{{1, "paused"}},
         bytes_by_type,
         counts_by_type,
         1,
@@ -9315,7 +9315,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelResUsesReadySignalAndHandlesBrokenPromis
                                                          "test_instance_group",
                                                          4,
                                                          5,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -9353,7 +9353,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelResUsesReadySignalAndHandlesBrokenPromis
                                                          "test_instance_group",
                                                          1,
                                                          1,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -9406,4 +9406,67 @@ TEST_F(CacheReclaimerTest, TestSubmitSamplingTaskSignalsReadyOnCompletionAndDrop
         // Compensate the in_flight_sampling_tasks_ increment for the dropped task.
         cache_reclaimer_->in_flight_sampling_tasks_.fetch_sub(1);
     }
+}
+
+TEST_F(CacheReclaimerTest, TestPendingLocationIndexInlineAndSpillLifecycle) {
+    CacheReclaimer::PendingLocationIndex index;
+    EXPECT_TRUE(index.empty());
+    EXPECT_EQ(0u, index.size());
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_a")));
+
+    // Inline-1 insertion, duplicate rejection, and multi-location spill into extra.
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_c"}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 10, "loc_c"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_a"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_b"}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 10, "loc_b"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 20, ""}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 20, ""}).second);
+    EXPECT_TRUE(index.insert({"inst_b", 10, "loc_a"}).second);
+    EXPECT_EQ(5u, index.size());
+
+    // Snapshot returns sorted locations for spilled blocks and stays scoped by instance.
+    const auto inst_a = index.FindInstance("inst_a");
+    ASSERT_TRUE(static_cast<bool>(inst_a));
+    std::vector<std::string> snap_10;
+    inst_a.SnapshotBlock(10, snap_10);
+    EXPECT_EQ((std::vector<std::string>{"loc_a", "loc_b", "loc_c"}), snap_10);
+    std::vector<std::string> snap_20{"stale"};
+    inst_a.SnapshotBlock(20, snap_20);
+    EXPECT_EQ((std::vector<std::string>{""}), snap_20);
+    EXPECT_TRUE(inst_a.Contains(10, "loc_a"));
+    EXPECT_TRUE(inst_a.Contains(20, ""));
+    EXPECT_FALSE(inst_a.Contains(10, "missing"));
+
+    // Erasing the inline `first` slot promotes from `extra`; erasing missing is a no-op.
+    EXPECT_EQ(0u, index.erase({"inst_a", 10, "missing"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_c"}));
+    EXPECT_EQ(4u, index.size());
+    EXPECT_EQ(0u, index.count({"inst_a", 10, "loc_c"}));
+    EXPECT_EQ(1u, index.count({"inst_a", 10, "loc_a"}));
+    EXPECT_EQ(1u, index.count({"inst_a", 10, "loc_b"}));
+
+    // Erasing all entries in an instance prunes the empty instance bucket.
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_a"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_b"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 20, ""}));
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_a")));
+    EXPECT_EQ(1u, index.size());
+    EXPECT_EQ(1u, index.count({"inst_b", 10, "loc_a"}));
+
+    // InsertBatch reports duplicates via callback; EraseBatch prunes the instance when empty.
+    std::vector<std::string> duplicates;
+    const std::vector<CacheReclaimer::PendingBlockLocation> batch{
+        {10, "loc_a"},
+        {10, "loc_b"},
+        {30, "loc_x"},
+    };
+    index.InsertBatch("inst_b", batch, [&](const CacheReclaimer::PendingBlockLocation &dup) {
+        duplicates.push_back(dup.location_id);
+    });
+    EXPECT_EQ((std::vector<std::string>{"loc_a"}), duplicates);
+    EXPECT_EQ(3u, index.size());
+    index.EraseBatch("inst_b", batch);
+    EXPECT_TRUE(index.empty());
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_b")));
 }

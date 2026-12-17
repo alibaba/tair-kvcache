@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <climits>
@@ -17,8 +18,10 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "src/master/common/error_code.h"
@@ -396,6 +399,206 @@ private:
     // workers; incremented on submit, decremented on task completion
     std::atomic<std::size_t> in_flight_sampling_tasks_{0};
 
+    struct PendingBlockLocation {
+        std::int64_t block_key{0};
+        std::string location_id;
+    };
+
+    // Two-level hash index (instance_id -> block_key -> inline-1 location slot)
+    // replacing a large std::set<PendingLocationKey> RB-tree on the single-threaded
+    // ReclaimCron hot path. Most blocks have a single pending location (stored inline
+    // without allocating a vector); multi-location blocks spill into `extra`.
+    class PendingLocationIndex {
+    public:
+        struct BlockLocations {
+            std::string first;
+            std::vector<std::string> extra;
+            bool has_first{false};
+
+            bool Contains(std::string_view location_id) const noexcept {
+                if (has_first && first == location_id) {
+                    return true;
+                }
+                for (const auto &id : extra) {
+                    if (id == location_id) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool Insert(std::string_view location_id) {
+                if (!has_first) {
+                    first.assign(location_id.data(), location_id.size());
+                    has_first = true;
+                    return true;
+                }
+                if (Contains(location_id)) {
+                    return false;
+                }
+                extra.emplace_back(location_id.data(), location_id.size());
+                return true;
+            }
+
+            bool Erase(std::string_view location_id) noexcept {
+                if (has_first && first == location_id) {
+                    if (extra.empty()) {
+                        first.clear();
+                        has_first = false;
+                    } else {
+                        first = std::move(extra.back());
+                        extra.pop_back();
+                    }
+                    return true;
+                }
+                for (std::size_t i = 0; i < extra.size(); ++i) {
+                    if (extra[i] == location_id) {
+                        extra[i] = std::move(extra.back());
+                        extra.pop_back();
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool Empty() const noexcept { return !has_first && extra.empty(); }
+        };
+
+        using BlockMap = std::unordered_map<std::int64_t, BlockLocations>;
+
+        // Non-owning read-only view bound to one instance's block map.
+        // Valid until the next mutation of PendingLocationIndex.
+        class InstanceView {
+        public:
+            InstanceView() = default;
+            explicit InstanceView(const BlockMap *map) noexcept : map_(map) {}
+
+            explicit operator bool() const noexcept { return map_ != nullptr; }
+
+            bool Contains(std::int64_t block_key, std::string_view location_id) const noexcept {
+                if (!map_) {
+                    return false;
+                }
+                const auto it = map_->find(block_key);
+                return it != map_->end() && it->second.Contains(location_id);
+            }
+
+            void SnapshotBlock(std::int64_t block_key, std::vector<std::string> &out) const {
+                out.clear();
+                if (!map_) {
+                    return;
+                }
+                const auto it = map_->find(block_key);
+                if (it == map_->end() || !it->second.has_first) {
+                    return;
+                }
+                const auto &slot = it->second;
+                out.reserve(1 + slot.extra.size());
+                out.push_back(slot.first);
+                if (!slot.extra.empty()) {
+                    out.insert(out.end(), slot.extra.begin(), slot.extra.end());
+                    std::sort(out.begin(), out.end());
+                }
+            }
+
+        private:
+            const BlockMap *map_{nullptr};
+        };
+
+        InstanceView FindInstance(const std::string &instance_id) const noexcept {
+            const auto it = by_instance_.find(instance_id);
+            return it == by_instance_.end() ? InstanceView() : InstanceView(&it->second);
+        }
+
+        template <typename OnDuplicate>
+        void InsertBatch(const std::string &instance_id,
+                         const std::vector<PendingBlockLocation> &locations,
+                         OnDuplicate &&on_duplicate) {
+            if (locations.empty()) {
+                return;
+            }
+            auto &block_map = by_instance_[instance_id];
+            block_map.reserve(block_map.size() + locations.size());
+            for (const auto &location : locations) {
+                if (!InsertInBlockMap(block_map, location.block_key, location.location_id)) {
+                    on_duplicate(location);
+                }
+            }
+        }
+
+        void EraseBatch(const std::string &instance_id,
+                        const std::vector<PendingBlockLocation> &locations) noexcept {
+            if (locations.empty()) {
+                return;
+            }
+            const auto inst_it = by_instance_.find(instance_id);
+            if (inst_it == by_instance_.end()) {
+                return;
+            }
+            auto &block_map = inst_it->second;
+            for (const auto &location : locations) {
+                EraseInBlockMap(block_map, location.block_key, location.location_id);
+            }
+            if (block_map.empty()) {
+                by_instance_.erase(inst_it);
+            }
+        }
+
+        std::size_t size() const noexcept { return total_count_; }
+        bool empty() const noexcept { return total_count_ == 0; }
+        void clear() noexcept {
+            by_instance_.clear();
+            total_count_ = 0;
+        }
+        bool Contains(const std::string &instance_id,
+                      std::int64_t block_key,
+                      std::string_view location_id) const noexcept {
+            return FindInstance(instance_id).Contains(block_key, location_id);
+        }
+        std::size_t count(const PendingLocationKey &key) const noexcept {
+            return Contains(key.instance_id, key.block_key, key.location_id) ? 1 : 0;
+        }
+        std::pair<bool, bool> insert(const PendingLocationKey &key) {
+            const bool inserted = InsertInBlockMap(by_instance_[key.instance_id], key.block_key, key.location_id);
+            return {inserted, inserted};
+        }
+        std::size_t erase(const PendingLocationKey &key) {
+            const auto inst_it = by_instance_.find(key.instance_id);
+            if (inst_it == by_instance_.end()) {
+                return 0;
+            }
+            const bool erased = EraseInBlockMap(inst_it->second, key.block_key, key.location_id);
+            if (erased && inst_it->second.empty()) {
+                by_instance_.erase(inst_it);
+            }
+            return erased ? 1 : 0;
+        }
+
+    private:
+        bool InsertInBlockMap(BlockMap &block_map, std::int64_t block_key, std::string_view location_id) {
+            if (!block_map[block_key].Insert(location_id)) {
+                return false;
+            }
+            ++total_count_;
+            return true;
+        }
+
+        bool EraseInBlockMap(BlockMap &block_map, std::int64_t block_key, std::string_view location_id) noexcept {
+            const auto block_it = block_map.find(block_key);
+            if (block_it == block_map.end() || !block_it->second.Erase(location_id)) {
+                return false;
+            }
+            if (block_it->second.Empty()) {
+                block_map.erase(block_it);
+            }
+            --total_count_;
+            return true;
+        }
+
+        std::unordered_map<std::string, BlockMap> by_instance_;
+        std::size_t total_count_{0};
+    };
+
     // a singly-linked list to help inspect the deleting result in a
     // non-blocking way
     struct DeleteHandler {
@@ -404,7 +607,7 @@ private:
         const std::string ins_gr_;
         const std::uint64_t blk_count_;
         const std::uint64_t loc_count_;
-        const std::vector<PendingLocationKey> pending_locations_;
+        const std::vector<PendingBlockLocation> pending_locations_;
         const BytesByStorageType bytes_by_type_;
         const CountsByStorageType location_counts_by_type_;
         const std::uint64_t predicted_deleted_keys_;
@@ -421,7 +624,7 @@ private:
                       std::string ins_gr,
                       std::uint64_t blk_count,
                       std::uint64_t loc_count,
-                      std::vector<PendingLocationKey> pending_locations,
+                      std::vector<PendingBlockLocation> pending_locations,
                       BytesByStorageType bytes_by_type,
                       CountsByStorageType location_counts_by_type,
                       std::uint64_t predicted_deleted_keys,
@@ -446,7 +649,7 @@ private:
         std::uint64_t bytes{0};
     };
 
-    std::set<PendingLocationKey> pending_locations_;
+    PendingLocationIndex pending_locations_;
     std::map<std::string, BytesByStorageType> credited_delete_bytes_by_group_;
     std::map<std::string, std::uint64_t> predicted_deleted_keys_by_group_;
     std::map<GroupStorageTypeKey, PendingQuota> pending_quota_by_group_type_;
