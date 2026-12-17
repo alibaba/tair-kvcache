@@ -1555,19 +1555,204 @@ TEST_F(MetaSearcherTest, TestSwaWindowsRequireAllSpecsAndAllowShortHistory) {
     }
 }
 
-TEST_F(MetaSearcherTest, TestSwaRejectsUnsupportedOrMissingGroups) {
+TEST_F(MetaSearcherTest, TestSwaIgnoresOtherGroupsAndPreservesFullAndStateRequirements) {
+    const MetaSearcher::KeyVector keys = {120300, 120301, 120302, 120303, 120304, 120305};
+    const std::string host = "swa-extra-groups:80";
+    const std::vector<std::vector<std::string>> specs_by_key = {
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "draft", "draft_swa"},     // Auxiliary specs cannot replace W.
+        {"fa", "fb", "wa"},                     // Window restarts here (len 1).
+        {"fa", "fb", "wa", "draft", "indexer"}, // Complete 2-block window (keys[3..4]).
+        {"fa", "wa", "draft", "draft_swa"},     // Auxiliary specs cannot replace missing F spec fb.
+    };
+    CacheLocationMapVector locations(keys.size());
+    const std::string id = "kvs#event_report_l1p5#mem#" + host;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : specs_by_key[i]) {
+            specs.emplace_back(name, "event_report://" + host + "/mem");
+        }
+        locations[i][id] = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, specs.size(), specs);
+    }
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+    const std::vector<LocationSpecGroup> fw_groups = {
+        LocationSpecGroup("Full", {"fa", "fb"}),
+        LocationSpecGroup("WindowSWA", {"wa"}),
+    };
+    struct Case {
+        MetaSearcher::KeyVector keys;
+        size_t window_blocks;
+        bool eagle;
+        int64_t expected;
+    };
+    const std::vector<Case> cases = {
+        {keys, 2, false, 5},
+        {keys, 2, true, 2},
+        {keys, 3, false, 2},
+        {{keys[5]}, 1, false, 0},
+    };
+    for (size_t extra_groups : {0u, 1u, 2u, 3u}) {
+        SCOPED_TRACE(extra_groups);
+        auto groups = fw_groups;
+        if (extra_groups >= 1) {
+            groups.emplace_back("Draft", std::vector<std::string>{"draft"});
+        }
+        if (extra_groups >= 2) {
+            groups.emplace_back("DraftSWA", std::vector<std::string>{"draft_swa"});
+        }
+        if (extra_groups >= 3) {
+            groups.emplace_back("Indexer", std::vector<std::string>{"indexer"});
+            groups.emplace_back("Linear", std::vector<std::string>{"la"});
+        }
+        for (const auto &test : cases) {
+            SCOPED_TRACE(test.keys.size());
+            SCOPED_TRACE(test.window_blocks);
+            SCOPED_TRACE(test.eagle);
+            for (size_t top_k : {0u, 1u}) {
+                SCOPED_TRACE(top_k);
+                std::vector<MetaSearcher::HostCacheMatch> matches;
+                ASSERT_EQ(
+                    EC_OK,
+                    meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                             test.keys,
+                                                             test.window_blocks,
+                                                             test.eagle,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             top_k,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
+                if (test.expected == 0) {
+                    EXPECT_TRUE(matches.empty());
+                } else {
+                    ASSERT_EQ(1u, matches.size());
+                    EXPECT_EQ(host, matches[0].host_ip_port);
+                    EXPECT_EQ(test.expected, matches[0].local);
+                    EXPECT_EQ(test.expected, matches[0].global);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MetaSearcherTest, TestSwaRejectsMissingRequiredGroups) {
     const std::vector<std::vector<LocationSpecGroup>> invalid_groups = {
         {},
         {LocationSpecGroup("F0", {"f"})},
         {LocationSpecGroup("W0", {"w"})},
         {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("L0", {"w"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("L0", {"l"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("X0", {"x"})},
+        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("Draft", {"d"}), LocationSpecGroup("DraftSWA", {"ds"})},
     };
     for (const auto &groups : invalid_groups) {
         std::vector<MetaSearcher::HostCacheMatch> matches;
         EXPECT_EQ(EC_BADARGS,
                   meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(), {1}, 3, false, {}, groups, matches));
+    }
+}
+
+TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
+    const MetaSearcher::KeyVector keys = {120400};
+    const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
+    const std::string host_b = "10.0.0.2:8080";
+    const auto make_loc = [](const std::string &id,
+                             DataStorageType type,
+                             const std::string &uri,
+                             const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            specs.emplace_back(name, uri);
+        }
+        return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
+    };
+
+    // SWA: A holds only auxiliary Draft, B holds Full, Tair holds Window.
+    // With top_k_host_count=1, A must not crowd out B.
+    {
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"draft"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#swa"] = make_loc(
+            "tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+            LocationSpecGroup("Draft", {"draft"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                           keys,
+                                                           1,
+                                                           false,
+                                                           {"mem"},
+                                                           groups,
+                                                           matches,
+                                                           nullptr,
+                                                           1,
+                                                           {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                           &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
+    }
+
+    // Mamba: A holds only ignored W, B holds Full, Tair holds Linear.
+    {
+        const MetaSearcher::KeyVector mamba_keys = {120401};
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#linear"] = make_loc(
+            "tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), mamba_keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("Linear", {"linear"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
+                                                             mamba_keys,
+                                                             false,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             1,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                             &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
     }
 }
 
