@@ -29,6 +29,8 @@ def _rocksdb_repository_impl(ctx):
         type = "tar.gz",
     )
 
+    ctx.patch(Label("//3rdparty/rocksdb:timer_shutdown.patch"), strip = 1)
+
     # Upstream's library manifest excludes benchmark and standalone tool mains.
     # Include the range-lock implementation required by the transaction sources.
     manifest = ctx.read("src.mk")
