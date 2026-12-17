@@ -11,7 +11,7 @@ namespace kv_cache_manager {
 namespace {
 
 constexpr std::string_view kEventReportPrefix = "event_report://";
-constexpr size_t kShardCount = 16;
+constexpr size_t kShardCount = 256;
 constexpr size_t kMaxEntriesPerShard = 1024;
 constexpr size_t kMaxInternedUriBytes = 512;
 constexpr size_t kMaxInternedTotalUriBytes = 4096;

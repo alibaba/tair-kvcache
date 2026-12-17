@@ -2092,7 +2092,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverEstimateBatchBytes) {
     loc->set_cache_key_meta("meta");
     EXPECT_EQ(base + 7 + 8, bytes());
     loc->set_id("id");
-    loc->set_location_specs({loc->CopySpec(0), LocationSpec("name", std::string(4096, 'u'))});
+    loc->set_location_specs({loc->CopyLocationSpec(0), LocationSpec("name", std::string(4096, 'u'))});
     properties[0]["p"] = std::string(2048, 'v');
     EXPECT_EQ(base + 7 + 8 + 2 + 4 + 4096 + 2048, bytes());
 
