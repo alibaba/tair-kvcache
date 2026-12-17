@@ -243,7 +243,8 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
     RequestContext *request_context,
     const std::string &instance_group,
     std::optional<DataStorageType> target_type,
-    const std::vector<DataStorageType> &excluded_storage_types) const noexcept {
+    const std::vector<DataStorageType> &excluded_storage_types,
+    std::uint64_t requested_bytes) const noexcept {
     SPAN_TRACER(request_context);
     DataStorageSelectResult result{ErrorCode::EC_UNKNOWN, DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, ""};
     if (!request_context) {
@@ -298,8 +299,14 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
         return result;
     }
     const std::size_t group_used_byte_size = CalcGroupUsedSize(request_context, instance_infos);
+    const auto limit = static_cast<std::uint64_t>(quota.capacity());
+    // Auto-reclaim triggers below capacity; skip requested_bytes check to avoid stalling below watermark.
+    const bool has_auto_reclaim = ig->cache_config() != nullptr &&
+                                  ig->cache_config()->reclaim_strategy() != nullptr &&
+                                  ig->cache_config()->reclaim_strategy()->trigger_strategy().used_percentage() < 1.0;
     if (quota.capacity() != -1 &&
-        (quota.capacity() < 0 || group_used_byte_size >= static_cast<std::size_t>(quota.capacity()))) {
+        (quota.capacity() < 0 || group_used_byte_size >= limit ||
+         (!has_auto_reclaim && requested_bytes > limit - group_used_byte_size))) {
         PREFIX_LOG(WARN,
                    "instance group: [%s], quota capacity: [%" PRId64 "], has been reached or exceeded: [%zu]",
                    instance_group.c_str(),

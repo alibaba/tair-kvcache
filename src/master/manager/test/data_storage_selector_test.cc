@@ -679,6 +679,34 @@ TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendNormal02) {
     }
 }
 
+TEST_F(DataStorageSelectorTest, TestRequestedBytesRespectEffectiveReclaimWatermark) {
+    auto quota = instance_group_g->quota();
+    quota.set_capacity(4096);
+    instance_group_g->set_quota(quota);
+    meta_indexer_g->SetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_HF3FS, 1024);
+    const auto config = instance_group_g->cache_config_;
+    const auto reclaim = config->reclaim_strategy();
+    auto select = [&] {
+        return data_storage_selector_->SelectCacheWriteDataStorageBackend(
+            request_context_.get(), "default_test_group", std::nullopt, {}, 3073).ec;
+    };
+
+    // used_size is ignored by CacheReclaimer; only the percentage controls its watermark.
+    for (const auto policy : {ReclaimPolicy::POLICY_LRU, ReclaimPolicy::POLICY_UNSPECIFIED}) {
+        reclaim->set_reclaim_policy(policy);
+        reclaim->set_trigger_strategy(TriggerStrategy{8192, 0.8});
+        EXPECT_EQ(EC_OK, select());
+        reclaim->set_trigger_strategy(TriggerStrategy{1, 1.0});
+        EXPECT_NE(EC_OK, select());
+        reclaim->set_trigger_strategy(TriggerStrategy{1, 0x1p65});
+        EXPECT_NE(EC_OK, select());
+    }
+    config->set_reclaim_strategy(nullptr);
+    EXPECT_NE(EC_OK, select());
+    instance_group_g->set_cache_config(nullptr);
+    EXPECT_NE(EC_OK, select());
+}
+
 TEST_F(DataStorageSelectorTest, TestSelectCacheWriteStorageBackendQuota00) {
     instance_group_g->set_storage_candidates({"nfs_storage_00", "3fs_storage_01"});
     instance_group_g->cache_config_->set_cache_prefer_strategy(CachePreferStrategy::CPS_PREFER_3FS);
