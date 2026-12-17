@@ -626,8 +626,9 @@ CacheReclaimer::~CacheReclaimer() {
 
 ErrorCode CacheReclaimer::Start() noexcept {
     if (group_lru_config_.max_sampling_size == 0 || group_lru_config_.max_delete_requests_per_round == 0 ||
-        group_lru_config_.min_sampling_ratio == 0) {
-        KVCM_LOG_ERROR("Group LRU resource limits and sampling ratio must be positive");
+        group_lru_config_.min_sampling_ratio == 0 ||
+        (group_lru_config_.recover_sampling_ratio_pct != 0 && group_lru_config_.recover_sampling_ratio_pct < 100)) {
+        KVCM_LOG_ERROR("Group LRU resource limits and sampling ratios are invalid");
         return ErrorCode::EC_BADARGS;
     }
     if (registry_manager_ == nullptr) {
@@ -1235,6 +1236,11 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     if (total_sampling_sz == 0) {
         KVCM_LOG_ERROR("sampling size == 0");
         return false;
+    }
+    const std::size_t recover_per_task = group_lru_config_.recover_sampling_size_per_task;
+    if (meta_indexer->IsRecovering() && recover_per_task > 0) {
+        sampling_sz_per_task =
+            sampling_sz_per_task == 0 ? recover_per_task : std::min(sampling_sz_per_task, recover_per_task);
     }
     if (meta_indexer->PreferSingleTaskReclaimSampling() || sampling_sz_per_task == 0 ||
         sampling_sz_per_task > total_sampling_sz) {

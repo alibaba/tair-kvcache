@@ -117,6 +117,11 @@ RedisClient::RedisClient(const StandardUri &storage_uri, ConnectionType connecti
     if (tmp_randomkey_batch_num > 0) {
         randomkey_batch_num_ = tmp_randomkey_batch_num;
     }
+    int64_t tmp_randomkey_early_return_pct = -1;
+    storage_uri.GetParamAs("randomkey_early_return_pct", tmp_randomkey_early_return_pct);
+    if (tmp_randomkey_early_return_pct >= 0 && tmp_randomkey_early_return_pct <= 100) {
+        randomkey_early_return_pct_ = tmp_randomkey_early_return_pct;
+    }
 }
 
 RedisClient::~RedisClient() { Close(); }
@@ -1213,11 +1218,21 @@ RedisClient::ExecuteScan(const CmdArgs &cmd, std::string &out_next_cursor, std::
 ErrorCode
 RedisClient::Rand(const std::string &matching_prefix, const int64_t count, std::vector<std::string> &out_keys) {
     out_keys.clear();
+    if (count <= 0) {
+        return EC_OK;
+    }
+
+    const size_t target_count = static_cast<size_t>(count);
+    const size_t early_return_threshold =
+        (randomkey_early_return_pct_ > 0 && randomkey_early_return_pct_ < 100)
+            ? (target_count * static_cast<size_t>(randomkey_early_return_pct_) + 99) / 100
+            : target_count;
 
     std::vector<CmdArgs> randomkey_cmds(randomkey_batch_num_, CmdArgs{"RANDOMKEY"});
     std::unordered_set<std::string> seen;
+    seen.reserve(target_count);
     size_t consecutive_misses = 0;
-    while (out_keys.size() < count && consecutive_misses < 3) {
+    while (out_keys.size() < target_count && consecutive_misses < 3) {
         std::vector<ReplyUPtr> randomkey_replies = CommandPipeline(randomkey_cmds);
         if (randomkey_cmds.size() != randomkey_replies.size()) {
             KVCM_REDIS_LOG_ERROR("redis rand fail, pipeline randomkey_cmds.size[%lu] != randomkey_replies.size[%lu]",
@@ -1239,7 +1254,7 @@ RedisClient::Rand(const std::string &matching_prefix, const int64_t count, std::
                 if (seen.insert(key).second) {
                     out_keys.emplace_back(std::move(key));
                     found = true;
-                    if (out_keys.size() >= count) {
+                    if (out_keys.size() >= target_count) {
                         break;
                     }
                 }
@@ -1247,6 +1262,9 @@ RedisClient::Rand(const std::string &matching_prefix, const int64_t count, std::
         }
         if (found) {
             consecutive_misses = 0;
+            if (out_keys.size() >= early_return_threshold) {
+                break;
+            }
         } else {
             ++consecutive_misses;
         }
