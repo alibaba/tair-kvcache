@@ -935,15 +935,21 @@ void BuildHostSpecNamesForOneKey(const LocationRange &locations,
                                  const MediumViewSet &medium_set,
                                  HostToSpecNames &host_specs,
                                  HostToSpecNames &vineyard_host_specs,
-                                 HostToSpecNames *local_peers = nullptr) {
+                                 HostToSpecNames *local_peers = nullptr,
+                                 const std::vector<std::string_view> *relevant_specs = nullptr) {
     VisitHostSpecsForOneKey(
         locations,
         check_location,
         callbacks,
         medium_set,
         true,
-        [&host_specs, &vineyard_host_specs, local_peers](
+        [&host_specs, &vineyard_host_specs, local_peers, relevant_specs](
             std::string_view host, std::string_view spec_name, bool is_vineyard, std::string_view physical_reporter) {
+            if (relevant_specs && !std::binary_search(relevant_specs->begin(), relevant_specs->end(), spec_name)) {
+                // Ignore auxiliary specs outside the query's required groups so hosts
+                // carrying only ignored specs do not occupy Top-K candidate slots.
+                return;
+            }
             auto &local_names = host_specs[std::string(host)];
             local_names.emplace(spec_name);
             if (is_vineyard && local_peers) {
@@ -984,16 +990,11 @@ ErrorCode ClassifySpecGroups(RequestContext *request_context,
             full_groups.push_back(&group);
         } else if (category == state_category) {
             state_groups.push_back(&group);
-        } else if (state_category == 'L') {
-            // Mamba evaluates only F/L groups. Other categories do not
-            // constrain its prefix or checkpoint, even when registered.
-            continue;
         } else {
-            const std::string error_msg = "expected F/" + std::string(1, state_category) +
-                                          " location spec groups, unexpected group: " + group_name;
-            request_context->error_tracer()->AddErrorMsg(error_msg);
-            KVCM_LOG_WARN("%s", error_msg.c_str());
-            return EC_BADARGS;
+            // Grouped prefix match evaluates only F and its state category
+            // (L for Mamba, W for SWA). Other registered groups (e.g. draft or
+            // auxiliary pools) do not constrain prefix matching.
+            continue;
         }
     }
     if (full_groups.empty() || state_groups.empty()) {
@@ -1312,6 +1313,18 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
         return EC_OK;
     }
 
+    std::vector<std::string_view> relevant_specs;
+    if (!full_groups.empty()) {
+        for (const auto *groups : {&full_groups, &state_groups}) {
+            for (const auto *group : *groups) {
+                relevant_specs.insert(relevant_specs.end(), group->spec_names().begin(), group->spec_names().end());
+            }
+        }
+        std::sort(relevant_specs.begin(), relevant_specs.end());
+        relevant_specs.erase(std::unique(relevant_specs.begin(), relevant_specs.end()), relevant_specs.end());
+    }
+    const std::vector<std::string_view> *relevant_specs_ptr = full_groups.empty() ? nullptr : &relevant_specs;
+
     std::vector<HostCacheProjection> projection(key_count);
     const auto mediums = BuildMediumViewSet(medium_filter);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostProjection);
@@ -1323,7 +1336,8 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
                                         mediums,
                                         projection[i].hosts,
                                         projection[i].peers,
-                                        enable_p2p ? &projection[i].local_peers : nullptr);
+                                        enable_p2p ? &projection[i].local_peers : nullptr,
+                                        relevant_specs_ptr);
         }
     });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherHostProjection);
