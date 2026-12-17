@@ -1458,7 +1458,9 @@ TEST_F(KvMetaLimitedReclaimerTest, SlowDeleteHonorsLimitsAndExpiresCreditWithout
     const MetricsTags tags{{"instance_group", "limited"}};
     const bool timed_out = WaitUntil(
         [&]() {
-            return metrics_registry_
+            // The timeout starts at submission. The delete worker may still be queued.
+            return pace_backend_->delete_calls() > 0 &&
+                   metrics_registry_
                            ->GetCounter(
                                "kv_meta.reclaim.stage_count",
                                {{"instance_group", "limited"}, {"stage", "delete_timeout"}, {"status", "error"}})
