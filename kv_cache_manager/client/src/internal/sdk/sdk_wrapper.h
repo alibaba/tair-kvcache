@@ -76,7 +76,8 @@ private:
                                const BlockBuffers &local_buffers,
                                std::vector<SdkGroup> &groups);
 
-    ClientErrorCode RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t deadline_ms,
+    ClientErrorCode RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
+                                          int64_t return_deadline_ms,
                                           const std::shared_ptr<const std::atomic<bool>> &cancelled,
                                           ReadRecovery *recovery) const;
     std::string getOpTypeString(OpType op_type) const;
