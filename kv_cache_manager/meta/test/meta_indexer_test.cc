@@ -5,12 +5,14 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "kv_cache_manager/common/env_util.h"
@@ -2108,5 +2110,206 @@ TEST_F(MetaIndexerTest, TestEffectiveBatchKeySizeLocalAndRecover) {
             "meta_storage_backend_config": {"storage_type": "local"}
         })"));
         EXPECT_EQ(8u, meta_indexer_->GetEffectiveBatchKeySize(true));
+    }
+}
+
+TEST_F(MetaIndexerTest, TestMakeBatchesFlatSortMatchesShardGroupingAndOrder) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count": 2048,
+        "mutex_shard_num": 16,
+        "batch_key_size": 5,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })"));
+
+    // Empty and single-key boundaries.
+    EXPECT_TRUE(meta_indexer_->MakeBatches({}).empty());
+    {
+        const auto single = meta_indexer_->MakeBatches({42});
+        ASSERT_EQ(1u, single.size());
+        EXPECT_EQ((std::vector<int32_t>{meta_indexer_->GetMutexShardIndex(42)}), single[0].shard_indices);
+        EXPECT_EQ((std::vector<int32_t>{0}), single[0].global_indices);
+    }
+
+    // Interleaved keys across multiple shards with duplicate keys.
+    KeyVector keys;
+    keys.reserve(40);
+    for (int64_t k = 30; k >= 1; --k) {
+        keys.push_back(k);
+    }
+    for (int64_t k = 1; k <= 10; ++k) {
+        keys.push_back(k); // duplicates to verify in-shard input order preservation
+    }
+
+    const auto batches = meta_indexer_->MakeBatches(keys);
+    ASSERT_GT(batches.size(), 1u);
+
+    // Build reference batches using std::map<shard, vector<index>> semantics.
+    std::map<int32_t, std::vector<int32_t>> expected_by_shard;
+    for (int32_t i = 0; i < static_cast<int32_t>(keys.size()); ++i) {
+        expected_by_shard[meta_indexer_->GetMutexShardIndex(keys[i])].push_back(i);
+    }
+    const size_t limit = meta_indexer_->GetEffectiveBatchKeySize(true);
+    std::vector<std::vector<int32_t>> expected_shards;
+    std::vector<std::vector<int32_t>> expected_indices;
+    std::vector<int32_t> cur_shards;
+    std::vector<int32_t> cur_indices;
+    size_t shards_emitted = 0;
+    for (const auto &[shard, indices] : expected_by_shard) {
+        cur_shards.push_back(shard);
+        cur_indices.insert(cur_indices.end(), indices.begin(), indices.end());
+        ++shards_emitted;
+        if (cur_indices.size() >= limit || shards_emitted == expected_by_shard.size()) {
+            expected_shards.push_back(std::move(cur_shards));
+            expected_indices.push_back(std::move(cur_indices));
+            cur_shards.clear();
+            cur_indices.clear();
+        }
+    }
+
+    ASSERT_EQ(expected_shards.size(), batches.size());
+    for (size_t i = 0; i < batches.size(); ++i) {
+        EXPECT_EQ(expected_shards[i], batches[i].shard_indices);
+        EXPECT_EQ(expected_indices[i], batches[i].global_indices);
+    }
+}
+
+TEST_F(MetaIndexerTest, TestEphemeralRmwMetricsReuseHandlesMultiBatchAndReentrancy) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count": 2048,
+        "mutex_shard_num": 16,
+        "batch_key_size": 2,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })"));
+
+    // Pick keys that land on distinct shards so nested RMW in the modifier never deadlocks.
+    KeyVector outer_keys;
+    std::unordered_set<int32_t> outer_shards;
+    int64_t inner_key = -1;
+    for (int64_t k = 1; k <= 512; ++k) {
+        const int32_t shard = meta_indexer_->GetMutexShardIndex(k);
+        if (outer_keys.size() < 6) {
+            if (outer_shards.insert(shard).second) {
+                outer_keys.push_back(k);
+            }
+        } else if (outer_shards.count(shard) == 0) {
+            inner_key = k;
+            break;
+        }
+    }
+    ASSERT_EQ(6u, outer_keys.size());
+    ASSERT_NE(-1, inner_key);
+
+    auto make_loc = [](const std::string &id) {
+        auto loc = std::make_shared<CacheLocation>();
+        loc->set_id(id);
+        loc->set_status(CLS_SERVING);
+        loc->set_type(DataStorageType::DATA_STORAGE_TYPE_HF3FS);
+        return loc;
+    };
+
+    auto make_metrics_context = [](const std::string &trace_id) {
+        auto registry = std::make_shared<MetricsRegistry>();
+        auto collector = std::make_shared<ServiceMetricsCollector>(registry);
+        EXPECT_TRUE(collector->Init());
+        return std::make_pair(collector, std::make_unique<RequestContext>(trace_id, collector));
+    };
+
+    // Multi-batch ReadModifyWriteBlock + nested re-entrant ReadModifyWriteBlock (exercises TLS fallback).
+    auto [put_collector, put_ctx] = make_metrics_context("rmw_outer_put");
+    bool nested_invoked = false;
+    auto outer_add = [&](const LocationIdVector &,
+                         ErrorCode,
+                         size_t idx,
+                         PropertyMap &,
+                         CacheLocationMap &out_new_locations) -> ModifierResult {
+        if (idx == 0 && !nested_invoked) {
+            nested_invoked = true;
+            auto inner_add = [&](const LocationIdVector &,
+                                 ErrorCode,
+                                 size_t,
+                                 PropertyMap &,
+                                 CacheLocationMap &inner_locs) -> ModifierResult {
+                inner_locs.emplace("L_inner", make_loc("L_inner"));
+                return {MA_OK, EC_OK};
+            };
+            const auto nested_res = meta_indexer_->ReadModifyWriteBlock(request_context_.get(), {inner_key}, inner_add);
+            EXPECT_EQ(EC_OK, nested_res.ec);
+        }
+        out_new_locations.emplace("L0", make_loc("L0"));
+        return {MA_OK, EC_OK};
+    };
+    ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteBlock(put_ctx.get(), outer_keys, outer_add).ec);
+    EXPECT_TRUE(nested_invoked);
+    int64_t put_batches = 0;
+    int64_t put_keys = 0;
+    KVCM_METRICS_COLLECTOR_GET_METRICS(put_collector.get(), meta_indexer, query_batch_num, put_batches);
+    KVCM_METRICS_COLLECTOR_GET_METRICS(put_collector.get(), meta_indexer, read_modify_write_put_key_count, put_keys);
+    EXPECT_GE(put_batches, 2);
+    EXPECT_EQ(static_cast<int64_t>(outer_keys.size()), put_keys);
+
+    // Repeated multi-batch ReadModifyWriteLocation calls reuse the TLS collector cleanly.
+    const LocationIdsPerKey loc_ids(outer_keys.size(), {"L0"});
+    for (int round = 0; round < 2; ++round) {
+        auto [noop_collector, noop_ctx] = make_metrics_context("rmw_noop_" + std::to_string(round));
+        auto noop_modifier = [](const std::vector<ErrorCode> &get_ecs,
+                                const LocationIdVector &,
+                                size_t,
+                                CacheLocationVector &,
+                                PropertyMap &) -> LocationModifierResult {
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, get_ecs);
+            return LocationModifierResult{MA_SKIP, {EC_OK}};
+        };
+        const auto res = meta_indexer_->ReadModifyWriteLocation(
+            noop_ctx.get(), outer_keys, loc_ids, noop_modifier, false, false);
+        EXPECT_EQ(EC_OK, res.ec);
+        int64_t noop_batches = 0;
+        KVCM_METRICS_COLLECTOR_GET_METRICS(noop_collector.get(), meta_indexer, query_batch_num, noop_batches);
+        EXPECT_GE(noop_batches, 2);
+    }
+
+    // Normal location delete followed by maintenance location delete on the same thread:
+    // DeleteLocationsForMaintenance does not write cache_backend_delete_time_us, so
+    // resetting transient gauges per backend call prevents stale values from leaking.
+    auto delete_modifier = [](const std::vector<ErrorCode> &get_ecs,
+                              const LocationIdVector &,
+                              size_t,
+                              CacheLocationVector &,
+                              PropertyMap &) -> LocationModifierResult {
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, get_ecs);
+        return LocationModifierResult{MA_DELETE, {EC_OK}};
+    };
+    {
+        auto [normal_del_collector, normal_del_ctx] = make_metrics_context("rmw_normal_del");
+        const auto res = meta_indexer_->ReadModifyWriteLocation(
+            normal_del_ctx.get(), {inner_key}, {{"L_inner"}}, delete_modifier, false, false);
+        ASSERT_EQ(EC_OK, res.ec);
+        int64_t del_keys = 0;
+        KVCM_METRICS_COLLECTOR_GET_METRICS(
+            normal_del_collector.get(), meta_indexer, read_modify_write_delete_key_count, del_keys);
+        EXPECT_EQ(1, del_keys);
+    }
+    {
+        auto [maint_del_collector, maint_del_ctx] = make_metrics_context("rmw_maint_del");
+        const auto res = meta_indexer_->ReadModifyWriteLocationsForMaintenance(
+            maint_del_ctx.get(), outer_keys, loc_ids, delete_modifier, true);
+        ASSERT_EQ(EC_OK, res.ec);
+        int64_t maint_batches = 0;
+        int64_t maint_del_keys = 0;
+        int64_t cache_del_us = -1;
+        int64_t async_timeout = -1;
+        int64_t async_us = -1;
+        KVCM_METRICS_COLLECTOR_GET_METRICS(maint_del_collector.get(), meta_indexer, query_batch_num, maint_batches);
+        KVCM_METRICS_COLLECTOR_GET_METRICS(
+            maint_del_collector.get(), meta_indexer, read_modify_write_delete_key_count, maint_del_keys);
+        KVCM_METRICS_COLLECTOR_GET_METRICS(
+            maint_del_collector.get(), meta_indexer, cache_backend_delete_time_us, cache_del_us);
+        KVCM_METRICS_COLLECTOR_GET_METRICS(
+            maint_del_collector.get(), meta_indexer, async_enqueue_timeout_key_count, async_timeout);
+        KVCM_METRICS_COLLECTOR_GET_METRICS(maint_del_collector.get(), meta_indexer, async_enqueue_time_us, async_us);
+        EXPECT_GE(maint_batches, 2);
+        EXPECT_EQ(static_cast<int64_t>(outer_keys.size()), maint_del_keys);
+        EXPECT_EQ(0, cache_del_us);
+        EXPECT_EQ(0, async_timeout);
+        EXPECT_EQ(0, async_us);
     }
 }
