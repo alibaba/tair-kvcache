@@ -84,7 +84,6 @@ public:
 
     // Read-only snapshot of the backend recovery state; deletion still revalidates it.
     bool IsRecovering() const noexcept;
-    bool SupportsWriteSession() const noexcept;
 
     // Preserve the global RMW shard boundaries when materializing write payloads lazily.
     std::vector<std::vector<int32_t>> GetWriteBatches(const KeyVector &keys) const;
@@ -105,20 +104,15 @@ public:
                                 const KeyVector &keys,
                                 const BlockIdsOnlyModifierFunc &modifier) noexcept;
     Result ReadModifyWriteAllLocations(RequestContext *request_context,
-                                      const KeyVector &keys,
-                                      const AllLocationsModifierFunc &modifier) noexcept;
+                                       const KeyVector &keys,
+                                       const AllLocationsModifierFunc &modifier) noexcept;
     // Only current SERVING/WRITING replicas change. Missing keys are no-ops;
     // replacement is copy-on-write so previously returned snapshots stay valid.
     Result UpdateCacheKeyMeta(RequestContext *request_context,
                               const KeyVector &keys,
                               std::string_view cache_key_meta) noexcept;
-    // Location-level RMW for updates and deletes of existing keys.
-    // Use targeted RMW for upserts that can create keys.
-    // Simple DELETING transitions remove metadata immediately; explicit
-    // deletes retain the caller's storage-usage accounting contract.
-    // fill_missing_cache requests complete-key filling only for
-    // missing Recover keys; existing hot data is never overwritten. The
-    // modifier then sees actual hot values (or the sole backend without cache).
+    // Update or delete existing keys. Use targeted RMW to create keys.
+    // During recovery, fill_missing_cache loads only missing keys and preserves existing hot values.
     LocationResult ReadModifyWriteLocation(RequestContext *request_context,
                                            const KeyVector &keys,
                                            const LocationIdsPerKey &location_ids,
@@ -138,17 +132,6 @@ public:
                                                   const KeyVector &keys,
                                                   const LocationIdsPerKey &location_ids,
                                                   const LocationModifierFunc &modifier) noexcept;
-    using LocationViewModifierFunc = std::function<LocationModifierResult(const std::vector<ErrorCode> &,
-                                                                          const LocationIdVector &,
-                                                                          size_t,
-                                                                          const std::vector<CacheLocationReadView> &,
-                                                                          CacheLocationVector &,
-                                                                          PropertyMap &)>;
-    // Simple snapshots borrow old fields; recovery retains the targeted object read.
-    LocationResult ReadModifyWriteTargetLocations(RequestContext *request_context,
-                                                  const KeyVector &keys,
-                                                  const LocationIdsPerKey &location_ids,
-                                                  const LocationViewModifierFunc &modifier) noexcept;
     // Pure-local fast path for one target location per unique key. It keeps
     // ids and results flat, avoids per-key temporary maps/vectors, and retains
     // the same metadata shard locking and key-count semantics as the generic
@@ -169,17 +152,15 @@ public:
     Result GetLocations(RequestContext *request_context,
                         const KeyVector &keys,
                         CacheLocationMapVector &out_location_maps) noexcept;
-    // GetHostCacheState uses bounded prefix reads for pure local and simple cached modes.
-    // Pure local additionally reads the needed suffix through the shared query executor.
     Result
     GetLocationValues(RequestContext *request_context, const KeyVector &keys, LocationsPerKey &out_locations) noexcept;
     Result GetLocationValues(RequestContext *request_context,
                              const KeyVector &keys,
                              CompactLocationsPerKey &out_locations) noexcept;
+    // Pure-local prefix reads probe a bounded window before querying the suffix in parallel.
     PrefixLocationResult VisitLocationValuesForPrefix(RequestContext *request_context,
                                                       const KeyVector &keys,
-                                                      const PrefixLocationVisitor &visitor,
-                                                      bool allow_read_views) noexcept;
+                                                      const PrefixLocationVisitor &visitor) noexcept;
     // Source-of-truth read used by maintenance admission. It never backfills
     // or touches the optional hot-cache backend.
     Result GetLocationsFromPrimary(RequestContext *request_context,
@@ -271,19 +252,10 @@ private:
                                     const BlockIdsOnlyModifierFunc &ids_modifier,
                                     const AllLocationsModifierFunc &all_modifier) noexcept;
 
-    ErrorCode ValidateSimpleLocation(const CacheLocationReadView &location, bool validate_uri) const noexcept;
-    void ValidateSimpleReadResults(size_t key_count,
-                                   CacheLocationMapVector &locations,
-                                   std::vector<ErrorCode> &errors) const noexcept;
-    void ValidateSimpleReadResults(size_t key_count,
-                                   LocationsPerKey &locations,
-                                   std::vector<ErrorCode> &errors) const noexcept;
-
-    template <typename Modifier>
     LocationResult ReadModifyWriteLocationImpl(RequestContext *request_context,
                                                const KeyVector &keys,
                                                const LocationIdsPerKey &location_ids,
-                                               const Modifier &modifier,
+                                               const LocationModifierFunc &modifier,
                                                bool adjust_reclaimed_key_count,
                                                bool track_created_key_count,
                                                bool fill_missing_cache,

@@ -28,8 +28,8 @@ cc_library(
     srcs = ["report_event_body_budget.cc"],
     hdrs = ["report_event_body_budget.h"],
     deps = [
+        "//src/master/common:memory_util",
         "//src/master/common:timestamp_util",
-        "@havenask//aios/autil:string_helper",
     ],
 )
 

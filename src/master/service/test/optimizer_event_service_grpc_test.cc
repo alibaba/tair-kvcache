@@ -3,7 +3,6 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <memory>
-#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -325,8 +324,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReportsOptimizerEventWithoutCacheLocat
                                                   {LocationSpecInfo("tp0", 128)},
                                                   ModelDeployment(),
                                                   {LocationSpecGroup("full_cache", {"tp0"})},
-                                                  0,
-                                                  std::nullopt));
+                                                  0));
     ASSERT_EQ(nullptr, cache_manager_->meta_searcher_manager_->GetMetaSearcher("report-instance"));
 
     grpc::ClientContext subscription_context;
@@ -443,8 +441,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReturnsInstanceConfigurationSnapshot) 
                                                   {LocationSpecInfo("tp0", 128)},
                                                   ModelDeployment(),
                                                   {LocationSpecGroup("full_cache", {"tp0"})},
-                                                  0,
-                                                  std::nullopt));
+                                                  0));
 
     grpc::ClientContext context;
     proto::optimizer::KvcmConfigurationRequest request;

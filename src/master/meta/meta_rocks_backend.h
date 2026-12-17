@@ -6,14 +6,12 @@
 #include <string>
 
 #include "src/master/meta/meta_storage_backend.h"
-#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 
 class MetaRocksBackend : public MetaStorageBackend {
 public:
     MetaRocksBackend();
-    explicit MetaRocksBackend(RedisLocationCodec codec);
     ~MetaRocksBackend() override;
 
     std::string GetStorageType() noexcept override;

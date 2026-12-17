@@ -88,7 +88,7 @@ ErrorCode MetaIndexerManager::CreateMetaIndexer(const std::string &instance_id,
         KVCM_LOG_ERROR("Init meta indexer failed, instance[%s] ec[%d]", instance_id.c_str(), ec);
         return ec;
     }
-    if (indexer->SupportsWriteSession() && metrics_registry_ && !resolved.empty()) {
+    if (metrics_registry_ && !resolved.empty()) {
         auto histogram = std::make_shared<RevisitIntervalHistogram>();
         if (histogram->Init(metrics_registry_, resolved, instance_id)) {
             indexer->SetRevisitHistogram(std::move(histogram));

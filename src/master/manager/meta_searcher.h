@@ -71,7 +71,7 @@ public:
         const std::vector<std::string> *logical_hosts = nullptr;
     };
     using CheckEventReportLocationFunc =
-        std::function<bool(const CacheLocationReadView &location, HostCacheLocationInfo &out_info)>;
+        std::function<bool(const CacheLocation &location, HostCacheLocationInfo &out_info)>;
     using ListHostCacheCandidateHostsFunc =
         std::function<std::vector<std::string>(const std::vector<std::string> &medium_filter)>;
     enum class StorageLocationExistState : uint8_t {
@@ -256,6 +256,9 @@ public:
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
         std::optional<PrevalidatedTotalSize> prevalidated_total_size;
+        bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] size_t SpecCount() const noexcept { return specs.size(); }
         [[nodiscard]] const LocationSpec &SpecAt(size_t index) const noexcept { return specs[index]; }
@@ -318,6 +321,9 @@ public:
         // value inline so a 20K-block request does not allocate 20K one-item
         // vectors; generic/multi-spec callers continue using specs unchanged.
         std::optional<LocationSpec> inline_spec;
+        bool location_id_retained = false;
+        // ReportEvent owns the matching checksum-free storage until the synchronous batch returns.
+        const std::shared_ptr<const LocationSpecStorage> *borrowed_spec_storage = nullptr;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -389,6 +395,7 @@ public:
         std::vector<std::string> spec_names;
         InternedLocationId interned_location_id;
         const InternedLocationId *borrowed_interned_location_id = nullptr;
+        bool location_id_retained = false;
 
         [[nodiscard]] const std::string &ResolvedLocationId() const noexcept {
             const auto *interned = ResolvedInternedLocationId();
@@ -420,10 +427,7 @@ public:
     struct LocationUpdateTask {
         std::string location_id;
         CacheLocationStatus new_status;
-        struct SpecChecksum {
-            std::string location_spec_name;
-            std::string checksum;
-        };
+        using SpecChecksum = CacheLocation::SpecChecksumUpdate;
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;

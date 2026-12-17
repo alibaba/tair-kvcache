@@ -75,8 +75,7 @@ public:
                                const std::vector<LocationSpecInfo> &location_spec_infos,
                                const ModelDeployment &model_deployment,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
-                               int32_t default_query_type,
-                               std::optional<bool> disable_write_session);
+                               int32_t default_query_type);
 
     ErrorCode
     RemoveInstance(RequestContext *request_context, const std::string &instance_group, const std::string &instance_id);
@@ -108,9 +107,6 @@ public:
 
 private:
     bool ValidateAutomaticQuota(const InstanceGroup &group, std::string &invalid_fields) const;
-    static bool ValidateSimpleInstanceConfig(const InstanceGroup &instance_group,
-                                             const std::vector<LocationSpecInfo> &location_spec_infos,
-                                             std::string &error_message);
     ErrorCode UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable);
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);

@@ -92,9 +92,9 @@ void MetaIndexerTestBase::AssertGet(const KeyVector &keys,
             // Compare on the round-trippable projection (id/uri) instead of the
             // full object to avoid coupling to every CacheLocation field.
             ASSERT_EQ(kv.second->id(), it->second->id());
-            ASSERT_EQ(kv.second->location_specs().size(), it->second->location_specs().size());
-            if (!kv.second->location_specs().empty()) {
-                ASSERT_EQ(kv.second->location_specs().front().uri(), it->second->location_specs().front().uri());
+            ASSERT_EQ(kv.second->SpecCount(), it->second->SpecCount());
+            if (kv.second->HasSpecs()) {
+                ASSERT_EQ(kv.second->SpecUriString(0), it->second->SpecUriString(0));
             }
         }
     }

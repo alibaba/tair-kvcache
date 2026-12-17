@@ -1261,7 +1261,7 @@ TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) 
     EXPECT_EQ((std::vector<std::vector<uint64_t>>{{1, 2}, {4}}), backend->calls);
     EXPECT_EQ(CLS_DELETING, Locations(3).at("target")->status());
     EXPECT_TRUE(Locations(4).empty());
-    EXPECT_EQ("pace://t/50", Locations(5).at("target")->location_specs().front().uri());
+    EXPECT_EQ("pace://t/50", Locations(5).at("target")->SpecUriString(0));
     EXPECT_EQ(0u, executor->Deletes().resources->reserved.load());
 }
 
@@ -1406,9 +1406,8 @@ TEST_F(FreeBusyDeleteTest, OversizedRetryHintExpiresBatchButBoundsClusterCooldow
 }
 
 TEST_F(FreeBusyDeleteTest, SuccessWithoutProviderAcknowledgementCompletesCadWithoutRecoveryFeedback) {
-    auto backend = Backend("t", {{PaceReclaimFreeResult::kSuccess},
-                                 {PaceReclaimFreeResult::kBusy, 1},
-                                 {PaceReclaimFreeResult::kSuccess}});
+    auto backend = Backend(
+        "t", {{PaceReclaimFreeResult::kSuccess}, {PaceReclaimFreeResult::kBusy, 1}, {PaceReclaimFreeResult::kSuccess}});
     SetLocation(1, "first", type, {"pace://t/11"});
     auto first = Evict(1, {"first"});
     EXPECT_EQ(EC_OK, Run(first).status);
@@ -1529,7 +1528,7 @@ TEST_F(FreeBusyDeleteTest, GrownLocationStopsBeforeFreeWhenItsUrisCannotBeReserv
     resources->reserved.fetch_sub(held_by_other_tasks);
     EXPECT_EQ(EC_PARTIAL_OK, submitted.future.get().status);
     EXPECT_TRUE(backend->calls.empty());
-    EXPECT_EQ("pace://t/502", Locations(1).at("big")->location_specs().front().uri());
+    EXPECT_EQ("pace://t/502", Locations(1).at("big")->SpecUriString(0));
     EXPECT_EQ(0, resources->busy_replies);
     EXPECT_EQ(0, resources->retry_attempts);
     EXPECT_EQ(0, resources->reserved);
@@ -1578,7 +1577,7 @@ TEST_F(FreeBusyDeleteTest, ChangedTargetReturnsItsBudgetWhileSiblingStillRetries
     backend->on_retry = [&] { EXPECT_EQ(keep_bytes, resources->reserved.load()); };
     EXPECT_EQ(EC_OK, Run(Evict(1, {"drop", "keep"})).status);
     EXPECT_EQ((std::vector<std::vector<uint64_t>>{{601, 602}, {602}, {602}}), backend->calls);
-    EXPECT_EQ("pace://t/603", Locations(1).at("drop")->location_specs().front().uri());
+    EXPECT_EQ("pace://t/603", Locations(1).at("drop")->SpecUriString(0));
     EXPECT_EQ(0, resources->reserved);
 }
 
@@ -1615,7 +1614,7 @@ TEST_F(FreeBusyDeleteTest, DropsChangedTargetAndCancelsWaitingRetry) {
     backend->on_first = [&] { SetLocation(1, "target", type, {"pace://t/2"}); };
     EXPECT_EQ(EC_OK, Run(Evict(1, {"target"})).status);
     EXPECT_EQ(1, backend->calls.size());
-    EXPECT_EQ("pace://t/2", Locations(1).at("target")->location_specs()[0].uri());
+    EXPECT_EQ("pace://t/2", Locations(1).at("target")->SpecUriString(0));
     backend = Backend("t", {{PaceReclaimFreeResult::kBusy, 10}});
     backend->on_first = [&] { ++resources->generation; };
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"target"})).status);
@@ -1747,7 +1746,7 @@ TEST_F(BackendGcDeleteTest, RefreshedSnapshotAndCasLoserKeepTheirLocationsAndUsa
     SetLocation(100, "target", type, {fresh_uri}); // Same id and SERVING status, different complete value.
     EXPECT_EQ(EC_OK, Run(stale_request).status);
     EXPECT_TRUE(backend->delete_batches.empty());
-    EXPECT_EQ(fresh_uri, Locations(100).at("target")->location_specs().front().uri());
+    EXPECT_EQ(fresh_uri, Locations(100).at("target")->SpecUriString(0));
     EXPECT_EQ(13u, indexer->GetStorageUsage());
 
     SetLocation(101, "unchanged", type, {old_uri});
@@ -1776,7 +1775,7 @@ TEST_F(BackendGcDeleteTest, FinalCadKeepsLocationRefreshedDuringBackendDelete) {
     backend->on_delete = [&] { SetLocation(100, "target", type, {fresh_uri}); };
     EXPECT_EQ(EC_PARTIAL_OK, Run(Request(100, {"target"}, {old_uri})).status);
     EXPECT_EQ((std::vector<std::string>{old_uri}), DeletedUris(*backend));
-    EXPECT_EQ(fresh_uri, Locations(100).at("target")->location_specs().front().uri());
+    EXPECT_EQ(fresh_uri, Locations(100).at("target")->SpecUriString(0));
     EXPECT_EQ(13u, indexer->GetStorageUsage());
 }
 
@@ -2548,55 +2547,50 @@ TEST_F(SchedulePlanExecutorTest, TestSubmitLocationDelRequest) {
     ASSERT_EQ(untouched_location_status, location_maps[0].at(original_location_ids[2])->status());
 }
 
-TEST_F(SchedulePlanExecutorTest, TestMetaDeleteDeduplicatesKeysForOrdinaryAndSimpleInstances) {
-    for (const bool simple : {false, true}) {
-        SCOPED_TRACE(simple);
-        const std::string instance = simple ? "simple_duplicate_meta_delete" : "ordinary_duplicate_meta_delete";
-        const std::vector<LocationSpecInfo> specs{LocationSpecInfo("tp0", 4096)};
-        auto info = std::make_shared<InstanceInfo>(
-            "", "group", instance, 1024, specs, ModelDeployment{}, std::vector<LocationSpecGroup>{}, 0);
-        info->set_disable_write_session(simple);
-        auto config = std::make_shared<MetaIndexerConfig>();
-        ASSERT_EQ(EC_OK, meta_manager_->CreateMetaIndexer(instance, config, {}, info));
-        const std::shared_ptr<MetaIndexer> indexer = meta_manager_->GetMetaIndexer(instance);
-        ASSERT_NE(nullptr, indexer);
-        MetaSearcher searcher(indexer);
-        RequestContext context("duplicate_meta_delete");
-        const KeyVector keys{1, 2, 3};
-        const std::string location_id = "kvs#event_report_l2#mem#127.0.0.1:1";
-        std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks;
-        for (const int64_t key : keys) {
-            tasks.push_back({MetaSearcher::ReplaceLocationSpecsTask{
-                location_id,
-                DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
-                CLS_SERVING,
-                {LocationSpec("tp0",
-                              "event_report://127.0.0.1:1/mem?s_v=11111111&size=7&block=" + std::to_string(key))}}});
-        }
-        std::vector<ErrorCode> seed_results;
-        ASSERT_EQ(EC_OK, searcher.BatchReplaceLocationSpecs(&context, keys, tasks, seed_results, nullptr));
-        ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), seed_results);
-
-        SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
-        CacheMetaDelRequest request{.instance_id = instance, .block_keys = {2, 1, 2, 1}};
-        std::future<PlanExecuteResult> pending = executor.Submit(request);
-        ASSERT_TRUE(pending.valid());
-        ASSERT_EQ(std::future_status::ready, pending.wait_for(std::chrono::seconds(3)));
-        const PlanExecuteResult deleted = pending.get();
-        ASSERT_EQ(EC_OK, deleted.status) << deleted.error_message;
-        EXPECT_EQ((KeyVector{2, 1, 2, 1}), request.block_keys);
-
-        CacheLocationMapVector locations;
-        const MetaIndexer::Result read = indexer->GetLocations(&context, keys, locations);
-        ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT, EC_OK}), read.error_codes);
-        ASSERT_EQ(3u, locations.size());
-        EXPECT_TRUE(locations[0].empty());
-        EXPECT_TRUE(locations[1].empty());
-        EXPECT_EQ(1u, locations[2].count(location_id));
-        EXPECT_EQ(1u, indexer->GetKeyCount());
-        EXPECT_EQ(1u, indexer->GetLocationCount());
-        EXPECT_EQ(7u, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
+TEST_F(SchedulePlanExecutorTest, TestMetaDeleteDeduplicatesKeys) {
+    const std::string instance = "ordinary_duplicate_meta_delete";
+    const std::vector<LocationSpecInfo> specs{LocationSpecInfo("tp0", 4096)};
+    const std::shared_ptr<InstanceInfo> info = std::make_shared<InstanceInfo>(
+        "", "group", instance, 1024, specs, ModelDeployment{}, std::vector<LocationSpecGroup>{}, 0);
+    const std::shared_ptr<MetaIndexerConfig> config = std::make_shared<MetaIndexerConfig>();
+    ASSERT_EQ(EC_OK, meta_manager_->CreateMetaIndexer(instance, config, {}, info));
+    const std::shared_ptr<MetaIndexer> indexer = meta_manager_->GetMetaIndexer(instance);
+    ASSERT_NE(nullptr, indexer);
+    MetaSearcher searcher(indexer);
+    RequestContext context("duplicate_meta_delete");
+    const KeyVector keys{1, 2, 3};
+    const std::string location_id = "kvs#event_report_l2#mem#127.0.0.1:1";
+    std::vector<std::vector<MetaSearcher::ReplaceLocationSpecsTask>> tasks;
+    for (const int64_t key : keys) {
+        tasks.push_back({MetaSearcher::ReplaceLocationSpecsTask{
+            location_id,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+            CLS_SERVING,
+            {LocationSpec("tp0", "event_report://127.0.0.1:1/mem?s_v=11111111&size=7&block=" + std::to_string(key))}}});
     }
+    std::vector<ErrorCode> seed_results;
+    ASSERT_EQ(EC_OK, searcher.BatchReplaceLocationSpecs(&context, keys, tasks, seed_results, nullptr));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), seed_results);
+
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    CacheMetaDelRequest request{.instance_id = instance, .block_keys = {2, 1, 2, 1}};
+    std::future<PlanExecuteResult> pending = executor.Submit(request);
+    ASSERT_TRUE(pending.valid());
+    ASSERT_EQ(std::future_status::ready, pending.wait_for(std::chrono::seconds(3)));
+    const PlanExecuteResult deleted = pending.get();
+    ASSERT_EQ(EC_OK, deleted.status) << deleted.error_message;
+    EXPECT_EQ((KeyVector{2, 1, 2, 1}), request.block_keys);
+
+    CacheLocationMapVector locations;
+    const MetaIndexer::Result read = indexer->GetLocations(&context, keys, locations);
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT, EC_OK}), read.error_codes);
+    ASSERT_EQ(3u, locations.size());
+    EXPECT_TRUE(locations[0].empty());
+    EXPECT_TRUE(locations[1].empty());
+    EXPECT_EQ(1u, locations[2].count(location_id));
+    EXPECT_EQ(1u, indexer->GetKeyCount());
+    EXPECT_EQ(1u, indexer->GetLocationCount());
+    EXPECT_EQ(7u, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 }
 
 TEST_F(SchedulePlanExecutorTest, TestEventReportLocationDeleteSkipsPhysicalBackend) {
@@ -3945,8 +3939,7 @@ TEST_F(SchedulePlanExecutorTest, TestLocationRefreshWinsBeforeConditionalAsyncAd
 
 TEST_F(SchedulePlanExecutorTest, DelayedDeleteCannotRemoveReplacementWithSameLocationId) {
     ASSERT_EQ(EC_OK, CreateMetaIndexer(kTestInstanceName, "local"));
-    auto storage = std::make_shared<RecordingDeleteBackend>(
-        "nfs_01", DataStorageType::DATA_STORAGE_TYPE_NFS, false);
+    auto storage = std::make_shared<RecordingDeleteBackend>("nfs_01", DataStorageType::DATA_STORAGE_TYPE_NFS, false);
     data_storage_manager_->storage_map_["nfs_01"] = storage;
     auto indexer = meta_manager_->GetMetaIndexer(kTestInstanceName);
     MetaSearcher searcher(indexer);
@@ -3960,8 +3953,8 @@ TEST_F(SchedulePlanExecutorTest, DelayedDeleteCannotRemoveReplacementWithSameLoc
     ASSERT_EQ(EC_OK, searcher.BatchUpdateLocationStatus(&context, {914}, {{{ids[0], CLS_SERVING}}}, statuses));
 
     CacheLocationMapVector before;
-    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), indexer->backend_manager_->persistent_backend_->GetLocations(
-                                                  &context, {914}, before));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              indexer->backend_manager_->persistent_backend_->GetLocations(&context, {914}, before));
     const auto expected = before[0].at(ids[0])->ToJsonString();
     SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
     CacheLocationDelRequest request{
@@ -3995,7 +3988,7 @@ TEST_F(SchedulePlanExecutorTest, DelayedDeleteCannotRemoveReplacementWithSameLoc
     CacheLocationMapVector after;
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
               indexer->backend_manager_->persistent_backend_->GetLocations(&context, {914}, after));
-    EXPECT_EQ("nfs://nfs_01/new?size=1", after[0].at(ids[0])->location_specs()[0].uri());
+    EXPECT_EQ("nfs://nfs_01/new?size=1", after[0].at(ids[0])->SpecUriString(0));
 }
 
 TEST_F(SchedulePlanExecutorTest, TestGcAdmissionOnlyFillsRecoverMissingKeysAndNeverDeletesSkippedTargets) {
@@ -4115,11 +4108,11 @@ public:
     }
     bool SupportsAsyncCopy() const override { return true; }
     AsyncCopySubmitResult CopyAsync(const std::vector<DataStorageUri> &,
-                                     const std::vector<DataStorageUri> &,
-                                     const std::string &operation_id,
-                                     const std::string &,
-                                     const AsyncCopyOptions &,
-                                     AsyncCopyCompletion completion) override {
+                                    const std::vector<DataStorageUri> &,
+                                    const std::string &operation_id,
+                                    const std::string &,
+                                    const AsyncCopyOptions &,
+                                    AsyncCopyCompletion completion) override {
         completion_ = std::move(completion);
         AsyncCopySubmitResult accepted;
         accepted.status = EC_OK;

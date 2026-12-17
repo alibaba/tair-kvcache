@@ -1,15 +1,6 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_test(
-    name = "SimpleKVCacheChargeTest",
-    srcs = ["simple_kv_cache_charge_test.cc"],
-    deps = [
-        "//src/master/common:unittest",
-        "//src/master/meta/simple:simple_kv_cache_backend",
-    ],
-)
-
-cc_test(
     name = "MetaDeleteConfirmationTest",
     srcs = ["meta_delete_confirmation_test.cc"],
     copts = ["-fno-access-control"],
@@ -154,6 +145,7 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
+        "//src/master/common:memory_util",
         "//src/master/common:unittest",
         "//src/master/meta:meta_local_backend",
     ],
@@ -220,6 +212,7 @@ cc_test(
     deps = [
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
+        "//src/master/common:memory_util",
         "//src/master/common:unittest",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
@@ -229,7 +222,6 @@ cc_test(
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",
-        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -253,6 +245,7 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    linkstatic = True,
     deps = [
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
@@ -299,7 +292,6 @@ cc_test(
         "//src/master/common/test:redis_test_environment",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
-        "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",

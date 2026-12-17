@@ -360,6 +360,7 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
     // Approximate RESP framing and the fixed JSON overhead. Cache key metadata is Base64 encoded.
     constexpr int64_t kKey = 64, kField = 16, kLocation = 96, kSpec = 24;
     int64_t bytes = keys.size() * kKey;
+    std::string scratch;
     for (const CacheLocationMap &map : locations) {
         for (const CacheLocationMap::value_type &entry : map) {
             bytes += kField + PROPERTY_LOCATION_PREFIX.size() + entry.first.size();
@@ -367,8 +368,9 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
                 bytes += kLocation + loc->id().size() + 4 * ((loc->cache_key_meta().size() + 2) / 3);
                 const std::shared_ptr<const KvMetaObjectUserData> data = loc->object_user_data();
                 bytes += data && data->userdata2 ? data->userdata2->size() : 0;
-                for (const LocationSpec &s : loc->location_specs()) {
-                    bytes += kSpec + s.uri().size() + s.checksum().size() + (s.name_handle() ? s.name().size() : 0);
+                for (size_t i = 0; i < loc->SpecCount(); ++i) {
+                    bytes += kSpec + loc->SpecUriView(i, scratch).size() + loc->SpecChecksum(i).size() +
+                             loc->SpecName(i).size();
                 }
             }
         }

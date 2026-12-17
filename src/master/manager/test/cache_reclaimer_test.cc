@@ -3538,48 +3538,19 @@ TEST_F(CacheReclaimerTest, TestCronJobAdaptiveSleepIntervalRecovery) {
     batch_get_loc_out_maps = MakeServingLocationMaps(cache_reclaimer_->GetBatchingSize(request_context_.get()));
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
 
-    // worker thread should first sleep for 10ms then do the reclaiming
-    // multiple times with 0 sleep interval in between
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-
+    ASSERT_TRUE(WaitUntilSubmittedDelRequests());
     {
-        // worker thread still running
         std::lock_guard<std::mutex> lock(list_ins_group_mut);
-
-        // update the trigger strategy to *not* trigger the reclaiming
-        instance_groups.clear();
-        const auto ins_group = InstanceGroupFactory();
-        instance_groups.emplace_back(ins_group);
-
-        // reset the stub call counter
+        instance_groups = {InstanceGroupFactory()};
         list_ins_group_call_counter = 0;
-        KVCM_LOG_INFO("list_ins_group_call_counter reset to: %d", list_ins_group_call_counter);
+        list_ins_group_call_times.clear();
     }
 
-    // verify the sleep interval is recovered to 10ms
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    cache_reclaimer_->Stop(); // join the worker thread
-
-    // the worker thread is synchronised by join(), so the count should
-    // be (at most) 2 if sleep interval reverting is working
-    //
-    // [1st turn to not triggered]
-    // <sleep interval recovered to 10ms>
-    //       |
-    //       |
-    //   sleep 10ms
-    //       |
-    //       |
-    //       V
-    // [2nd not triggered]
-    //       |
-    //       |
-    // sleep 6ms (stopping requested by main thread)
-    //       |
-    //       |
-    //       V
-    //    [finish]
-    ASSERT_GE(2, list_ins_group_call_counter);
+    // Measure the worker's interval even if the test thread misses several rounds.
+    EXPECT_TRUE(WaitUntil([this] { return ListInstanceGroupCallCount() >= 2; }));
+    cache_reclaimer_->Stop();
+    ASSERT_GE(list_ins_group_call_times.size(), 2u);
+    EXPECT_GE(list_ins_group_call_times[1] - list_ins_group_call_times[0], std::chrono::milliseconds(10));
 }
 
 TEST_F(CacheReclaimerTest, TestGenTraceID) {

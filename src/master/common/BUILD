@@ -81,6 +81,16 @@ cc_library(
 )
 
 cc_library(
+    name = "memory_util",
+    srcs = [
+        "memory_util.cc",
+    ],
+    hdrs = [
+        "memory_util.h",
+    ],
+)
+
+cc_library(
     name = "scoped_jemalloc_arena_rotation",
     srcs = ["scoped_jemalloc_arena_rotation.cc"],
     hdrs = ["scoped_jemalloc_arena_rotation.h"],

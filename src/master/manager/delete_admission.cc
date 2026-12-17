@@ -95,15 +95,24 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     cost.size.locations = 1;
     const auto type = ToBaseType(loc.type());
     const bool uses_cluster_quota = UsesReclaimClusterQuota(type);
-    for (const auto &spec : loc.location_specs()) {
+    std::string scratch;
+    for (size_t i = 0; i < loc.SpecCount(); ++i) {
         uint64_t bytes = 0;
-        StandardUri::ExtractValidParamAs<uint64_t>(spec.uri(), "size", bytes);
-        cost.size.bytes = Sum(cost.size.bytes, bytes);
-        if (uses_cluster_quota && cost.storage.empty()) {
-            std::string_view hostname;
-            if (StandardUri::ExtractHostName(spec.uri(), hostname)) {
-                cost.storage.assign(hostname.data(), hostname.size());
+        std::string_view host;
+        const bool need_host = uses_cluster_quota && cost.storage.empty();
+        if (loc.TryGetSpecSize(i, bytes) && (!need_host || loc.TryGetSpecHostName(i, host))) {
+            cost.size.bytes = Sum(cost.size.bytes, bytes);
+            if (need_host) {
+                cost.storage.assign(host.data(), host.size());
             }
+            continue;
+        }
+        bytes = 0;
+        const std::string_view uri_view = loc.SpecUriView(i, scratch);
+        StandardUri::ExtractValidParamAs<uint64_t>(uri_view, "size", bytes);
+        cost.size.bytes = Sum(cost.size.bytes, bytes);
+        if (need_host && StandardUri::ExtractHostName(uri_view, host)) {
+            cost.storage.assign(host.data(), host.size());
         }
     }
     const bool adaptive = selected.adaptive.value_or(limits.protocol);
@@ -386,15 +395,16 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
 }
 
 bool DeleteReservation::UsesLegacyBackend(const CacheLocation &location) const {
-    const auto &specs = location.location_specs();
-    if (legacy_storages_.empty() || specs.empty()) {
+    if (legacy_storages_.empty() || !location.HasSpecs()) {
         return false;
     }
-    std::string_view hostname;
-    if (!StandardUri::ExtractHostName(specs.front().uri(), hostname)) {
+    std::string scratch;
+    std::string_view host;
+    if (!location.TryGetSpecHostName(0, host) &&
+        !StandardUri::ExtractHostName(location.SpecUriView(0, scratch), host)) {
         return false;
     }
-    return legacy_storages_.count(std::string(hostname)) != 0;
+    return legacy_storages_.count(std::string(host)) != 0;
 }
 
 std::shared_ptr<DeleteReservation>

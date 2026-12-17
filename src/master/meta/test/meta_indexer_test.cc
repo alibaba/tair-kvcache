@@ -16,7 +16,6 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
-#include "src/master/config/instance_info.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/meta//test/meta_indexer_test_base.h"
 #include "src/master/meta/common.h"
@@ -323,7 +322,7 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaPreservesSnapshotsAndOnlyChangesLiveRe
         auto loc = std::make_shared<CacheLocation>(*MakeLocation(std::to_string(i), "uri_" + std::to_string(i)));
         loc->set_status(statuses[i]);
         loc->set_cache_key_meta("D");
-        loc->mutable_location_specs()[0].set_checksum("checksum");
+        ASSERT_TRUE(loc->set_location_spec_checksum(loc->SpecName(0), "checksum"));
         maps[0].emplace(loc->id(), loc);
     }
     PropertyMapVector props(1);
@@ -350,8 +349,8 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaPreservesSnapshotsAndOnlyChangesLiveRe
         EXPECT_EQ(i < 2 ? binary_meta : "D", new_loc->cache_key_meta());
         EXPECT_EQ(old_loc->status(), new_loc->status());
         EXPECT_EQ(old_loc->create_time(), new_loc->create_time());
-        EXPECT_EQ(old_loc->location_specs()[0].uri(), new_loc->location_specs()[0].uri());
-        EXPECT_EQ("checksum", new_loc->location_specs()[0].checksum());
+        EXPECT_EQ(old_loc->SpecUriString(0), new_loc->SpecUriString(0));
+        EXPECT_EQ("checksum", new_loc->SpecChecksum(0));
     }
     std::vector<bool> exists;
     ASSERT_EQ(EC_OK, meta_indexer_->Exist(request_context_.get(), {11}, exists).ec);
@@ -394,7 +393,7 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaDrainsAcceptedAsyncWritesBeforeReadAnd
     CacheLocationMapVector persisted;
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->GetLocations(nullptr, {42}, persisted));
     EXPECT_EQ("P", persisted[0].at("live")->cache_key_meta());
-    EXPECT_EQ("new-uri", persisted[0].at("live")->location_specs()[0].uri());
+    EXPECT_EQ("new-uri", persisted[0].at("live")->SpecUriString(0));
     EXPECT_EQ(CLS_WRITING, persisted[0].at("live")->status());
 }
 
@@ -549,130 +548,62 @@ TEST_F(MetaIndexerTest, TestParallelLocalLocationValuesMatchSerialAndPreserveErr
     }
 }
 
-TEST_F(MetaIndexerTest, TestSimpleReadViewsPreserveResultsAndVisitorErrors) {
-    const std::string instance_id = "simple_prefix_visitor_error";
-    const std::vector<LocationSpecInfo> specs{LocationSpecInfo("tp0", 4096)};
-    auto info = std::make_shared<InstanceInfo>(
-        "", "group", instance_id, 1024, specs, ModelDeployment{}, std::vector<LocationSpecGroup>{}, 0);
-    info->set_disable_write_session(true);
-    meta_indexer_ = std::make_shared<MetaIndexer>(info);
-    auto config = std::make_shared<MetaIndexerConfig>();
-    config->SetMaxKeyCount(100);
-    config->SetMutexShardNum(8);
-    config->SetBatchKeySize(1);
-    ASSERT_EQ(EC_OK, meta_indexer_->Init(instance_id, config));
-    const std::string location_id = "kvs#event_report_l2#mem#127.0.0.1:1";
-    auto location = std::make_shared<CacheLocation>(
-        location_id,
-        CLS_SERVING,
-        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
-        1,
-        std::vector<LocationSpec>{LocationSpec("tp0", "event_report://127.0.0.1:1/mem?s_v=11111111&size=7")});
-    const KeyVector keys{1, 2, 3};
-    const auto upsert = [location](const std::vector<ErrorCode> &,
-                                   const LocationIdVector &ids,
-                                   size_t key_index,
-                                   CacheLocationVector &locations,
-                                   PropertyMap &) {
-        auto per_key = std::make_shared<CacheLocation>(*location);
-        per_key->set_create_time(100 + key_index);
-        per_key->mutable_location_specs().front().set_uri(location->location_specs().front().uri() +
-                                                          "&key=" + std::to_string(key_index + 1));
-        locations.assign(ids.size(), per_key);
-        return LocationModifierResult{MA_OK, std::vector<ErrorCode>(ids.size(), EC_OK)};
-    };
-    ASSERT_EQ(
-        EC_OK,
-        meta_indexer_
-            ->ReadModifyWriteTargetLocations(request_context_.get(), keys, LocationIdsPerKey(3, {location_id}), upsert)
-            .ec);
-    EXPECT_EQ(EC_UNIMPLEMENTED, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {1}, "P").ec);
+TEST_F(MetaIndexerTest, TestCompactReadsPreserveResultsAndVisitorErrors) {
+    const std::string config = R"({
+        "max_key_count" : 100, "mutex_shard_num" : 8, "batch_key_size" : 1,
+        "meta_storage_backend_config" : { "storage_type" : "local" }
+    })";
+    ASSERT_EQ(EC_OK, InitIndexer(config));
+    KVData data;
+    MakeKVData(1, 4, data);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
     const KeyVector query{3, 999, 1, 2, 3, 2, 1};
     for (const size_t workers : {1u, 4u}) {
         meta_indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(workers, 1, 2, 8));
         LocationsPerKey legacy;
         const MetaIndexer::Result expected = meta_indexer_->GetLocationValues(request_context_.get(), query, legacy);
-        for (const bool read_views : {false, true}) {
-            const auto verify = [&] {
-                RequestContext context("simple_compact_read");
-                CompactLocationsPerKey batch(read_views);
-                const MetaIndexer::Result actual = meta_indexer_->GetLocationValues(&context, query, batch);
-                EXPECT_EQ(expected.ec, actual.ec);
-                EXPECT_EQ(expected.error_codes, actual.error_codes);
-                ASSERT_TRUE(batch.IsValid(query.size()));
-                EXPECT_EQ(read_views, batch.values.empty());
-                for (size_t i = 0; i < query.size(); ++i) {
-                    ASSERT_EQ(legacy[i].size(), batch.ReadViews(i).size()) << i;
-                    if (legacy[i].empty()) {
-                        continue;
-                    }
-                    const CacheLocationReadView view = *batch.ReadViews(i).begin();
-                    EXPECT_EQ(legacy[i][0]->id(), view.id());
-                    EXPECT_EQ(legacy[i][0]->status(), view.status());
-                    EXPECT_EQ(legacy[i][0]->create_time(), view.create_time());
-                    EXPECT_EQ(legacy[i][0]->type(), view.type());
-                    EXPECT_EQ(legacy[i][0]->location_specs().front().name(), view.SpecName(0));
-                    EXPECT_EQ(legacy[i][0]->location_specs().front().uri(), view.SpecUri(0));
-                    EXPECT_NE(std::string::npos, view.SpecUri(0).find("&key=" + std::to_string(query[i])));
+        const auto verify = [&] {
+            RequestContext context("compact_read");
+            CompactLocationsPerKey batch;
+            const MetaIndexer::Result actual = meta_indexer_->GetLocationValues(&context, query, batch);
+            EXPECT_EQ(expected.ec, actual.ec);
+            EXPECT_EQ(expected.error_codes, actual.error_codes);
+            ASSERT_TRUE(batch.IsValid(query.size()));
+            for (size_t i = 0; i < query.size(); ++i) {
+                ASSERT_EQ(legacy[i].size(), batch[i].size()) << i;
+                if (legacy[i].empty()) {
+                    continue;
                 }
-            };
-            verify();
-            EXPECT_TRUE(meta_indexer_->ParallelForQuery(16, [&](size_t begin, size_t end) {
-                for (size_t i = begin; i < end; ++i) {
-                    verify();
-                }
-            }));
-        }
+                const CacheLocationConstPtr &location = *batch[i].begin();
+                ASSERT_TRUE(location);
+                EXPECT_EQ(legacy[i][0]->ToJsonString(), location->ToJsonString());
+                ASSERT_EQ(1u, location->SpecCount());
+                EXPECT_EQ("uri_" + std::to_string(query[i]), location->SpecUriString(0));
+            }
+        };
+        verify();
+        EXPECT_TRUE(meta_indexer_->ParallelForQuery(16, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                verify();
+            }
+        }));
     }
-    for (const bool read_views : {false, true}) {
-        for (const bool standard_exception : {true, false}) {
-            SCOPED_TRACE(standard_exception);
-            const auto visitor = [&keys, standard_exception, read_views](
-                                     size_t begin, const CompactLocationsPerKey &batch, size_t) -> size_t {
-                EXPECT_EQ(read_views, batch.values.empty());
-                EXPECT_EQ(1u, batch.ReadViews(0).size());
-                if (begin == 0) {
-                    return keys.size();
-                }
-                if (standard_exception) {
-                    throw std::runtime_error("visitor failed");
-                }
-                throw 1;
-            };
-            const MetaIndexer::PrefixLocationResult result =
-                meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), keys, visitor, read_views);
-            EXPECT_EQ(EC_ERROR, result.terminal_ec);
-            EXPECT_EQ(1u, result.valid_key_count);
-            EXPECT_EQ(2u, result.read_key_count);
-            EXPECT_FALSE(result.stopped_by_visitor);
-        }
+    for (const bool standard_exception : {true, false}) {
+        SCOPED_TRACE(standard_exception);
+        const auto visitor = [standard_exception](size_t, const CompactLocationsPerKey &batch, size_t) -> size_t {
+            EXPECT_EQ(1u, batch[0].size());
+            if (standard_exception) {
+                throw std::runtime_error("visitor failed");
+            }
+            throw 1;
+        };
+        const MetaIndexer::PrefixLocationResult result =
+            meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), data.keys, visitor);
+        EXPECT_EQ(EC_ERROR, result.terminal_ec);
+        EXPECT_EQ(0u, result.valid_key_count);
+        EXPECT_EQ(data.keys.size(), result.read_key_count);
+        EXPECT_FALSE(result.stopped_by_visitor);
     }
-    CompactLocationsPerKey borrowed(true);
-    ASSERT_EQ(EC_OK, meta_indexer_->GetLocationValues(request_context_.get(), {1}, borrowed).ec);
-    ASSERT_TRUE(borrowed.IsValid(1));
-    const CacheLocationReadView pinned = *borrowed.ReadViews(0).begin();
-    const MetaIndexer::LocationViewModifierFunc overwrite = [&](const std::vector<ErrorCode> &errors,
-                                                                const LocationIdVector &ids,
-                                                                size_t,
-                                                                const std::vector<CacheLocationReadView> &previous,
-                                                                CacheLocationVector &locations,
-                                                                PropertyMap &) {
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), errors);
-        EXPECT_EQ(1u, previous.size());
-        EXPECT_FALSE(locations.front());
-        EXPECT_EQ(pinned.SpecUri(0).data(), previous.front().SpecUri(0).data());
-        EXPECT_EQ(100, previous.front().create_time());
-        auto updated = std::make_shared<CacheLocation>(*location);
-        updated->set_create_time(previous.front().create_time());
-        locations.front() = std::move(updated);
-        EXPECT_EQ(pinned.SpecUri(0), previous.front().SpecUri(0));
-        return LocationModifierResult{MA_OK, std::vector<ErrorCode>(ids.size(), EC_OK)};
-    };
-    EXPECT_EQ(
-        EC_OK,
-        meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), {1}, {{location_id}}, overwrite).ec);
-    EXPECT_EQ(3u, meta_indexer_->GetKeyCount());
-    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
 }
 
 TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesStopsAtFirstMissingChunk) {
@@ -711,7 +642,8 @@ TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesStopsAtFirstMissingChunk)
         }
         return query_keys.size();
     };
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), query_keys, visitor, false);
+    const MetaIndexer::PrefixLocationResult prefix =
+        meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), query_keys, visitor);
     EXPECT_EQ(EC_NOENT, prefix.terminal_ec);
     EXPECT_EQ(kMissingIndex, prefix.valid_key_count);
     EXPECT_EQ(kLocalReadWindow, prefix.read_key_count);
@@ -742,14 +674,13 @@ TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesHonorsVisitorStop) {
     ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
 
     std::atomic<size_t> visited_key_count(0);
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+    const MetaIndexer::PrefixLocationResult prefix = meta_indexer_->VisitLocationValuesForPrefix(
         request_context_.get(),
         data.keys,
         [&data, &visited_key_count](size_t begin, const CompactLocationsPerKey &, size_t valid_count) {
             visited_key_count.fetch_add(valid_count, std::memory_order_relaxed);
             return begin <= kVisitorStop && kVisitorStop < begin + valid_count ? kVisitorStop : data.keys.size();
-        },
-        false);
+        });
     EXPECT_EQ(EC_OK, prefix.terminal_ec);
     EXPECT_EQ(kVisitorStop, prefix.valid_key_count);
     EXPECT_TRUE(prefix.stopped_by_visitor);
@@ -782,7 +713,8 @@ TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesReturnsEveryAllHitKey) {
         }
         return data.keys.size();
     };
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), data.keys, visitor, false);
+    const MetaIndexer::PrefixLocationResult prefix =
+        meta_indexer_->VisitLocationValuesForPrefix(request_context_.get(), data.keys, visitor);
     EXPECT_EQ(EC_OK, prefix.terminal_ec);
     EXPECT_EQ(kKeyCount, prefix.valid_key_count);
     EXPECT_EQ(kKeyCount, prefix.read_key_count);
@@ -813,15 +745,14 @@ TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesClampsOversizedConfigured
     ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), data.keys, data.location_maps, data.properties).ec);
 
     std::vector<size_t> chunk_begins;
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
+    const MetaIndexer::PrefixLocationResult prefix = meta_indexer_->VisitLocationValuesForPrefix(
         request_context_.get(),
         data.keys,
         [&data, &chunk_begins](size_t begin, const CompactLocationsPerKey &locations, size_t valid_count) {
             chunk_begins.push_back(begin);
             EXPECT_EQ(valid_count, locations.size());
             return data.keys.size();
-        },
-        false);
+        });
     EXPECT_EQ(EC_OK, prefix.terminal_ec);
     EXPECT_EQ(kKeyCount, prefix.valid_key_count);
     EXPECT_EQ(kKeyCount, prefix.read_key_count);
@@ -850,15 +781,12 @@ TEST_F(MetaIndexerTest, TestCompactPrefixGetIoMetricExcludesPipelinedVisitorTime
     RequestContext metrics_context("prefix_metric_test", metrics_collector);
     size_t visitor_calls = 0;
     const auto begin = std::chrono::steady_clock::now();
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
-        &metrics_context,
-        data.keys,
-        [&data, &visitor_calls](size_t, const CompactLocationsPerKey &, size_t) {
+    const MetaIndexer::PrefixLocationResult prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        &metrics_context, data.keys, [&data, &visitor_calls](size_t, const CompactLocationsPerKey &, size_t) {
             ++visitor_calls;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             return data.keys.size();
-        },
-        false);
+        });
     const auto elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
 
@@ -927,14 +855,11 @@ TEST_F(MetaIndexerTest, TestCompactPrefixLocationValuesRejectsMalformedShape) {
 
     const KeyVector keys{1, 2, 3, 4};
     std::atomic<size_t> visitor_calls(0);
-    const auto prefix = meta_indexer_->VisitLocationValuesForPrefix(
-        request_context_.get(),
-        keys,
-        [&visitor_calls, &keys](size_t, const CompactLocationsPerKey &, size_t) {
+    const MetaIndexer::PrefixLocationResult prefix = meta_indexer_->VisitLocationValuesForPrefix(
+        request_context_.get(), keys, [&visitor_calls, &keys](size_t, const CompactLocationsPerKey &, size_t) {
             visitor_calls.fetch_add(1, std::memory_order_relaxed);
             return keys.size();
-        },
-        false);
+        });
     EXPECT_EQ(EC_MISMATCH, prefix.terminal_ec);
     EXPECT_EQ(0u, prefix.valid_key_count);
     EXPECT_EQ(0u, visitor_calls.load(std::memory_order_relaxed));
@@ -1025,6 +950,22 @@ TEST_F(MetaIndexerTest, TestReadModifyWriteLocationPreservesPartialModifierResul
 
     const KeyVector keys{124};
     const LocationIdsPerKey location_ids{{"good", "bad"}};
+    EXPECT_EQ(EC_BADARGS,
+              meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, {}, true, false).ec);
+    const auto shrink = [](const std::vector<ErrorCode> &,
+                           const LocationIdVector &,
+                           size_t,
+                           CacheLocationVector &locations,
+                           PropertyMap &) {
+        locations.clear();
+        return LocationModifierResult{MA_OK, {EC_OK, EC_OK}};
+    };
+    const auto invalid =
+        meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, shrink, true, false);
+    EXPECT_EQ(EC_ERROR, invalid.ec);
+    ASSERT_EQ(1u, invalid.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_ERROR}), invalid.per_location_error_codes[0]);
+
     const auto modifier = [](const std::vector<ErrorCode> &get_ecs,
                              const LocationIdVector &ids,
                              size_t,
@@ -1705,6 +1646,11 @@ TEST_F(MetaIndexerTest, TestLegacyMetadataStartsLogicalLocationCountAtZero) {
     ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->PutMetaData(metadata));
     ASSERT_EQ(EC_OK, meta_indexer_->RecoverMetaData());
     EXPECT_EQ(7u, meta_indexer_->GetLocationCount());
+
+    metadata[METADATA_PROPERTY_KEY_COUNT] = "-1";
+    ASSERT_EQ(EC_OK, meta_indexer_->backend_manager_->PutMetaData(metadata));
+    EXPECT_EQ(EC_ERROR, meta_indexer_->RecoverMetaData());
+    EXPECT_EQ(3u, meta_indexer_->GetKeyCount());
 }
 
 TEST_F(MetaIndexerTest, TestMetadataPersistAndRecover) {
@@ -1739,14 +1685,17 @@ TEST_F(MetaIndexerTest, TestMetadataPersistAndRecover) {
         meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).store(expected_usage_vec.at(i));
     }
     meta_indexer_->PersistMetaData();
+    meta_indexer_->persist_metadata_interval_time_ms_ = 1000;
+    meta_indexer_->key_count_.store(4);
+    meta_indexer_->location_count_.store(6);
 
     // verify recovery behavior
     {
         meta_indexer_ = std::make_shared<MetaIndexer>();
         ASSERT_EQ(ErrorCode::EC_OK, meta_indexer_->Init(/* instance_id */ "test_instance_01", meta_indexer_config));
 
-        ASSERT_EQ(3, meta_indexer_->GetKeyCount());
-        ASSERT_EQ(5u, meta_indexer_->GetLocationCount());
+        ASSERT_EQ(4, meta_indexer_->GetKeyCount());
+        ASSERT_EQ(6u, meta_indexer_->GetLocationCount());
         for (std::size_t i = 0; i != meta_indexer_->storage_usage_data_.storage_usage_by_type_.size(); ++i) {
             ASSERT_EQ(expected_usage_vec.at(i), meta_indexer_->storage_usage_data_.storage_usage_by_type_.at(i).load());
         }
