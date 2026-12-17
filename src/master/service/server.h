@@ -6,7 +6,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "src/master/common/error_code.h"
@@ -150,10 +149,6 @@ private:
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
-
-    std::thread meta_http_thread_;
-    std::thread admin_http_thread_;
-    std::thread debug_http_thread_;
 
     RestartLeaseFile restart_lease_file_;
     std::atomic<int64_t> restart_campaign_after_us_{0};

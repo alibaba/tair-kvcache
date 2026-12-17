@@ -116,8 +116,8 @@ TEST_F(FilterWriteCachePredicateTest, StaleCheckRemovesUnhealthyReplica) {
         {CLS_SERVING, D_EVENT_REPORT, "er_stale"},
     });
     auto stale_check = [](const CacheLocation &loc) -> bool {
-        for (const auto &spec : loc.location_specs()) {
-            if (spec.uri().find("er_stale") != std::string::npos) {
+        for (size_t i = 0; i < loc.SpecCount(); ++i) {
+            if (loc.SpecUriString(i).find("er_stale") != std::string::npos) {
                 return false;
             }
         }

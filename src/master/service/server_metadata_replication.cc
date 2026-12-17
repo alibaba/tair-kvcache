@@ -287,7 +287,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
         instance->instance_group_name() != group.name() ||
         instance->quota_group_name() != group.global_quota_group_name() ||
         instance->state() != InstanceInfo::State::kServing || instance->instance_id().empty() ||
-        instance->disable_write_session() || IsKvMetaInstance(*instance) || instance->block_size() <= 0 ||
+        IsKvMetaInstance(*instance) || instance->block_size() <= 0 ||
         !instance->model_deployment().ValidateRequiredFields(invalid) || instance->location_spec_infos().empty() ||
         !std::all_of(instance->location_spec_infos().begin(),
                      instance->location_spec_infos().end(),
@@ -634,8 +634,7 @@ bool Server::PromoteMetadataPrimary() {
                                                     instance->location_spec_infos(),
                                                     instance->model_deployment(),
                                                     instance->location_spec_groups(),
-                                                    instance->default_query_type(),
-                                                    instance->disable_write_session()) != EC_OK) {
+                                                    instance->default_query_type()) != EC_OK) {
                 return fail();
             }
         }

@@ -18,6 +18,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "kv_cache_manager/client/include/transfer_client.h"
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
@@ -85,6 +86,11 @@ TEST_F(KvMetaTransferConfigTest, RejectsBadGpuRegistrationInStandaloneTransferCl
     EXPECT_EQ(ER_INVALID_PARAMS, client.Init(config_, init_params_, 4096, &registrations));
 }
 
+TEST_F(KvMetaTransferConfigTest, RejectsNonPaceBeforeRegistration) {
+    config_.replace(config_.find("\"pace\""), 6, "\"file\"");
+    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, ValidateKvMetaTransferClientConfig(config_, init_params_));
+}
+
 TEST_F(KvMetaTransferConfigTest, AcceptsExistingSmallSdkQueue) {
     const std::string group = "group";
     const std::string instance = "instance";
@@ -121,6 +127,8 @@ public:
     }
 
     SdkType Type() override { return SdkType::TAIR_MEMPOOL; }
+    bool SupportsTransferRanges() const override { return supports_ranges; }
+    bool supports_ranges{true};
 
     ClientErrorCode Get(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers) override {
         if (before_io) {
@@ -156,6 +164,17 @@ public:
         return result;
     }
 
+    ClientErrorCode TransferRanges(TransferDirection direction, const std::vector<DataStorageUri> &uris,
+                                   const BlockBuffers &buffers, const std::vector<uint64_t> &offsets,
+                                   int64_t deadline_ms, WriteDrainProbe *late_drain) override {
+        if (late_drain && proof_for) *late_drain = proof_for(uris.front().GetHostName());
+        EXPECT_EQ(std::vector<uint64_t>(uris.size(), 0), offsets);
+        EXPECT_GT(deadline_ms, 0);
+        return direction == TransferDirection::Read ? Get(uris, buffers)
+            : Put(uris, buffers, std::make_shared<std::vector<DataStorageUri>>());
+    }
+
+    std::function<WriteDrainProbe(const std::string &)> proof_for;
     void *registered_base{nullptr};
     std::size_t registered_size{0};
     ClientErrorCode load_result = ER_OK;
@@ -233,7 +252,7 @@ std::unique_ptr<KvMetaTransferClientImpl> MakeTransferClient(RecordingSdkFactory
     auto wrapper = std::make_unique<SdkWrapper>();
     wrapper->sdk_factory_ = &factory;
     EXPECT_EQ(ER_OK,
-              wrapper->Init(config, params, registrations, /*wait_for_completion=*/true, /*exact_object_sizes=*/true));
+              wrapper->Init(config, params, registrations, /*wait_for_completion=*/true));
     recording = factory.sdk.get();
 
     auto client = std::make_unique<KvMetaTransferClientImpl>();
@@ -252,8 +271,8 @@ TEST(KvMetaTransferClientTest, ValidatesEachRequestWithoutMutatingTheFixedSpecTa
     char first[5]{};
     char second[9]{};
     const UriStrVec uris{
-        "pace://pace/1?media_type=0&node_id=1&range_id=0&size=5",
-        "pace://pace/2?media_type=0&node_id=1&range_id=0&size=9",
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=5",
+        "pace://pace/2?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=9",
     };
     BlockBuffer first_buffer;
     first_buffer.iovs.push_back({MemoryType::CPU, first, sizeof(first), false});
@@ -262,6 +281,20 @@ TEST(KvMetaTransferClientTest, ValidatesEachRequestWithoutMutatingTheFixedSpecTa
     const BlockBuffers buffers{first_buffer, second_buffer};
     const std::vector<std::uint64_t> sizes{sizeof(first), sizeof(second)};
 
+    for (const auto &query : {"node_id=1&size=9",
+                              "alloc_instance=provider-a&node_id=1&size=9",
+                              "alloc_generation=42&node_id=1&size=9",
+                              "alloc_generation=42&alloc_instance=&node_id=1&size=9",
+                              "alloc_generation=0&alloc_instance=provider-a&node_id=1&size=9",
+                              "alloc_generation=2x&alloc_instance=provider-a&node_id=1&size=9",
+                              "alloc_generation=18446744073709551616&alloc_instance=p&node_id=1&size=9",
+                              "alloc_epoch=11&node_id=1&read_generation=42&size=9"}) {
+        const auto invalid = std::string("pace://pace/2?") + query;
+        EXPECT_EQ(ER_SERVICE_UNSUPPORTED, client->LoadObjects({uris.front(), invalid}, sizes, buffers));
+        EXPECT_TRUE(recording->loaded.empty());
+        EXPECT_EQ(ER_SERVICE_UNSUPPORTED, client->SaveObjects({uris.front(), invalid}, sizes, buffers).first);
+        EXPECT_TRUE(recording->saved.empty());
+    }
     EXPECT_EQ(ER_OK, client->LoadObjects(uris, sizes, buffers));
     EXPECT_EQ(uris, recording->loaded);
     EXPECT_EQ((std::map<std::string, std::int64_t>{{"value", 1}}), recording->seen_sizes);
@@ -272,6 +305,9 @@ TEST(KvMetaTransferClientTest, ValidatesEachRequestWithoutMutatingTheFixedSpecTa
     EXPECT_EQ((std::map<std::string, std::int64_t>{{"value", 1}}), recording->seen_sizes);
 
     EXPECT_EQ(ER_INVALID_PARAMS, client->LoadObjects(uris, {5, 8}, buffers));
+    auto mixed = buffers;
+    mixed[1].iovs[0].type = MemoryType::GPU;
+    EXPECT_EQ(ER_INVALID_LOCAL_BUFFERS, client->SaveObjects(uris, sizes, mixed).first);
     auto short_buffers = buffers;
     short_buffers[1].iovs[0].size = 8;
     EXPECT_EQ(ER_INVALID_LOCAL_BUFFERS, client->LoadObjects(uris, sizes, short_buffers));
@@ -287,7 +323,8 @@ TEST(KvMetaTransferClientTest, PropagatesSdkErrors) {
     recording->save_result = ER_SDKWRITE_ERROR;
 
     char value[5]{};
-    const UriStrVec uris{"pace://pace/1?media_type=0&node_id=1&range_id=0&size=5"};
+    const UriStrVec uris{
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=5"};
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, value, sizeof(value), false});
     const BlockBuffers buffers{buffer};
@@ -302,15 +339,47 @@ TEST(KvMetaTransferClientTest, BackendErrorsCannotMasqueradeAsPreIoRejections) {
     auto client = MakeTransferClient(factory, recording);
     ASSERT_NE(nullptr, recording);
     char value[5]{};
-    const UriStrVec uris{"pace://pace/1?media_type=0&node_id=1&range_id=0&size=5"};
+    const UriStrVec uris{
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=5"};
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, value, sizeof(value), false});
     const BlockBuffers buffers{buffer};
-    for (const auto ec : {ER_INVALID_PARAMS, ER_INVALID_LOCAL_BUFFERS, ER_INVALID_SDKWRAPPER_CONFIG}) {
+    for (const auto ec : {ER_INVALID_PARAMS, ER_INVALID_LOCAL_BUFFERS, ER_INVALID_SDKWRAPPER_CONFIG,
+                          ER_SERVICE_UNSUPPORTED}) {
         recording->save_result = ec;
         EXPECT_EQ(ER_SDKWRITE_ERROR, client->SaveObjects(uris, {sizeof(value)}, buffers).first);
         EXPECT_EQ(uris, recording->saved);
     }
+}
+
+TEST(KvMetaTransferClientTest, BackendUnsupportedCannotHideUnconfirmedPeerRead) {
+    RecordingSdkFactory factory;
+    RecordingSdk *recording = nullptr;
+    auto client = MakeTransferClient(factory, recording, 32, 5000, 2);
+    ASSERT_NE(nullptr, recording);
+    client->sdk_wrapper_->sdk_map_["peer"] = factory.sdk;
+    std::promise<void> peer_started;
+    auto started = peer_started.get_future();
+    recording->before_io = [&](const auto &uris) {
+        if (uris.front().GetHostName() == "peer") {
+            peer_started.set_value();
+        } else {
+            EXPECT_EQ(std::future_status::ready, started.wait_for(std::chrono::seconds(2)));
+        }
+    };
+    recording->result_for = [](const auto &uris) {
+        return uris.front().GetHostName() == "peer" ? ER_SDKREAD_ERROR : ER_SERVICE_UNSUPPORTED;
+    };
+    char values[2]{};
+    BlockBuffers buffers(2);
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        buffers[i].iovs.push_back({MemoryType::CPU, &values[i], 1, false});
+    }
+    const UriStrVec uris{
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
+        "pace://peer/2?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
+    };
+    EXPECT_EQ(ER_SDKREAD_ERROR, client->LoadObjects(uris, {1, 1}, buffers));
 }
 
 TEST(KvMetaTransferClientTest, CompletedBackendFailuresPreserveRegistrationForReadAndWrite) {
@@ -333,7 +402,8 @@ TEST(KvMetaTransferClientTest, CompletedBackendFailuresPreserveRegistrationForRe
                 released.wait();
             };
             char value[5]{};
-            const UriStrVec uris{"pace://pace/1?media_type=0&node_id=1&range_id=0&size=5"};
+            const UriStrVec uris{
+                "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=5"};
             BlockBuffer buffer;
             buffer.iovs.push_back({MemoryType::CPU, value, sizeof(value), false});
             const BlockBuffers buffers{buffer};
@@ -365,13 +435,56 @@ TEST(KvMetaTransferClientTest, RejectsAdvisoryModeBeforeSubmittingAnyIo) {
     auto client = MakeTransferClient(factory, recording);
     client->sdk_wrapper_->wait_for_completion_ = false;
     char value[5]{};
-    const UriStrVec uris{"pace://pace/1?media_type=0&node_id=1&range_id=0&size=5"};
+    const UriStrVec uris{
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=5"};
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, value, sizeof(value), false});
     EXPECT_EQ(ER_INVALID_SDKWRAPPER_CONFIG, client->LoadObjects(uris, {5}, {buffer}));
     EXPECT_EQ(ER_INVALID_SDKWRAPPER_CONFIG, client->SaveObjects(uris, {5}, {buffer}).first);
     EXPECT_TRUE(recording->loaded.empty());
     EXPECT_TRUE(recording->saved.empty());
+}
+
+TEST(KvMetaTransferClientTest, DeferredRollbackNeedsProofFromEverySubmittedGroup) {
+    RecordingSdkFactory factory;
+    RecordingSdk *recording = nullptr;
+    auto client = MakeTransferClient(factory, recording, 32, 5000, 2);
+    client->sdk_wrapper_->sdk_map_["peer"] = factory.sdk;
+    recording->save_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    const UriStrVec uris{
+        "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
+        "pace://peer/2?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
+    };
+    char data[2]{};
+    BlockBuffers buffers(2);
+    for (size_t i = 0; i < 2; ++i) buffers[i].iovs.push_back({MemoryType::CPU, data+i, 1, false});
+    for (bool unknown : {false, true}) {
+        std::atomic<int> entered{0};
+        std::atomic<bool> first{false}, second{false};
+        recording->proof_for = [&](const std::string &peer) -> WriteDrainProbe {
+            if (peer == "pace") return [&] { return first.load(); };
+            if (unknown) return {};
+            return [&] { return second.load(); };
+        };
+        recording->before_io = [&](const auto &) {
+            ++entered;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (entered < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        };
+        WriteDrainProbe proof;
+        EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, client->SaveWithDrain(uris, {1, 1}, buffers, proof).first);
+        ASSERT_EQ(entered.load(), 2);
+        if (unknown) {
+            EXPECT_FALSE(proof);
+            continue;
+        }
+        ASSERT_TRUE(proof);
+        EXPECT_FALSE(proof());
+        first = true;
+        EXPECT_FALSE(proof());
+        second = true;
+        EXPECT_TRUE(proof());
+    }
 }
 
 TEST(KvMetaTransferClientTest, ExceptionDrainsItsOwnPeersAndPreservesTheSharedWrapper) {
@@ -404,8 +517,8 @@ TEST(KvMetaTransferClientTest, ExceptionDrainsItsOwnPeersAndPreservesTheSharedWr
         second.iovs.push_back({MemoryType::CPU, &values[1], 1, false});
         const BlockBuffers buffers{first, second};
         const UriStrVec uris{
-            "pace://pace/1?media_type=0&node_id=1&range_id=0&size=1",
-            "pace://peer/2?media_type=0&node_id=1&range_id=0&size=1",
+            "pace://pace/1?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
+            "pace://peer/2?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=1",
         };
         auto operation = std::async(std::launch::async, [&] {
             return save ? client->SaveObjects(uris, {1, 1}, buffers).first : client->LoadObjects(uris, {1, 1}, buffers);
@@ -444,6 +557,7 @@ public:
                                                                   const std::vector<std::uint64_t> &sizes,
                                                                   std::int32_t) override {
         std::lock_guard<std::mutex> lock(mutex);
+        ++start_count;
         for (const auto &key : keys) {
             if (active_keys.count(key)) {
                 return {ER_SERVICE_WRITE_IN_PROGRESS, {}};
@@ -475,9 +589,10 @@ public:
         location.value_size = size;
         location.location_specs.push_back({"value",
                                            "pace://pace/" + std::to_string(size) +
-                                               "?media_type=0&node_id=1&range_id=0&size=" + std::to_string(size)});
+                                               "?alloc_generation=42&alloc_instance=provider-a&media_type=0&node_id=1&range_id=0&size=" + std::to_string(size)});
         return location;
     }
+    std::atomic<int> start_count{0};
     std::atomic<int> finish_count{0};
 
 private:
@@ -490,6 +605,54 @@ BlockBuffer RegionBuffer(char *base, std::size_t size) {
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, base, size, false});
     return buffer;
+}
+
+class LegacyWorker final : public RangeTransfer {
+public:
+    ClientErrorCode TransferRanges(TransferDirection, const UriStrVec &, const BlockBuffers &,
+                                   const std::vector<uint64_t> &, int64_t, WriteDrainProbe *) override {
+        ADD_FAILURE() << "unsupported worker should not receive I/O";
+        return ER_SERVICE_UNSUPPORTED;
+    }
+};
+
+TEST(KvMetaTransferClientTest, RequiresEveryAdapterBeforePutStart) {
+    RecordingSdkFactory factory;
+    RecordingSdk *recording = nullptr;
+    auto standalone = MakeTransferClient(factory, recording);
+    ASSERT_TRUE(standalone->SupportsTransferRanges());
+    auto legacy = std::make_shared<RecordingSdk>();
+    legacy->supports_ranges = false;
+    standalone->sdk_wrapper_->sdk_map_["legacy"] = legacy;
+    auto shared = std::make_unique<KvMetaTransferClientImpl>(std::make_shared<LegacyWorker>(), 32);
+    for (auto *worker : {&standalone, &shared}) {
+        auto metadata = std::make_unique<ConcurrentMetadata>();
+        auto *calls = metadata.get();
+        KvMetaObjectClientImpl client(std::move(metadata), std::move(*worker), 32, 30);
+        char value{};
+        auto result = client.SaveObjectsWithTransferState("trace", {"1"}, {1}, {RegionBuffer(&value, 1)});
+        EXPECT_EQ(ER_SERVICE_UNSUPPORTED, result.ec);
+        EXPECT_FALSE(result.data_transfer_may_be_inflight);
+        EXPECT_EQ(0, calls->start_count.load());
+        EXPECT_EQ(0, calls->finish_count.load());
+    }
+}
+
+TEST(KvMetaTransferClientTest, UnsupportedAfterSubmissionDoesNotAbortSession) {
+    RecordingSdkFactory factory;
+    RecordingSdk *recording = nullptr;
+    auto transfer = MakeTransferClient(factory, recording);
+    recording->save_result = ER_SERVICE_UNSUPPORTED;
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    auto *calls = metadata.get();
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    char value{};
+    auto result = client.SaveObjectsWithTransferState("trace", {"1"}, {1}, {RegionBuffer(&value, 1)});
+    EXPECT_EQ(ER_SDKWRITE_ERROR, result.ec);
+    EXPECT_TRUE(result.data_transfer_may_be_inflight);
+    EXPECT_EQ(1u, recording->saved.size());
+    EXPECT_EQ(1, calls->start_count.load());
+    EXPECT_EQ(0, calls->finish_count.load());
 }
 
 TEST(KvMetaTransferClientConcurrencyTest, SingleClientHasMultipleDifferentSizeReadsAndWritesInFlight) {

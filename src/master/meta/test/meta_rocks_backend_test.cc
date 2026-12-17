@@ -17,6 +17,7 @@
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_rocks_codec.h"
+#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -266,8 +267,9 @@ TEST_F(MetaRocksBackendTest, SynchronousWritesWaitForTheirWalBeyondTheExplicitSy
     ASSERT_EQ(EC_OK, backend.Open());
     const auto gate = std::make_shared<Gate>();
     backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
-    auto write = std::async(std::launch::async,
-                            [&] { return backend.Upsert(nullptr, {1}, {{}}, {{{"BP#value", "committed"}}}); });
+    auto write = std::async(std::launch::async, [&] {
+        return backend.Upsert(nullptr, {1}, {{}}, {{{"BP#value", "committed"}}});
+    });
     ReleaseOnExit release{gate};
     ASSERT_TRUE(gate->Entered());
     EXPECT_EQ(std::future_status::timeout, write.wait_for(60ms));
@@ -572,39 +574,35 @@ TEST_F(MetaRocksBackendTest, MalformedLocationValueAlsoFencesTheBackend) {
                   backend.ForceUpsert(nullptr, {2}, {{}}, {{{"BP#value", "reject"}}}));
     }
 }
-TEST_F(MetaRocksBackendTest, NormalAndCompactLocationFormatsRoundTripTransparently) {
-    const auto name = std::make_shared<const std::string>("tp0");
-    auto location = std::make_shared<CacheLocation>(
+TEST_F(MetaRocksBackendTest, JsonLocationRoundTrip) {
+    const std::shared_ptr<CacheLocation> location = std::make_shared<CacheLocation>(
         "kvs#event_report_l2#mem#127.0.0.1:11",
         CLS_SERVING,
         DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
         1,
-        std::vector<LocationSpec>{LocationSpec(name, "event_report://127.0.0.1:11/mem?s_v=22222222&size=8192")});
+        std::vector<LocationSpec>{LocationSpec("tp0", "event_report://127.0.0.1:11/mem?s_v=22222222&size=8192")});
     location->set_create_time(0x01000200030004LL);
-    for (const bool compact : {false, true}) {
-        MetaRocksBackend backend(compact ? RedisLocationCodec(name) : RedisLocationCodec{});
-        ASSERT_EQ(EC_OK, backend.Init(compact ? "compact" : "normal", Config(root)));
-        ASSERT_EQ(EC_OK, backend.Open());
-        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
-                  backend.Upsert(nullptr, {1}, {{{location->id(), location}}}, {{{"BP#f", "keep"}}}));
-        PropertyMapVector fields;
-        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
-                  backend.GetProperties(nullptr, {1}, {PROPERTY_LOCATION_PREFIX + location->id()}, fields));
-        ASSERT_FALSE(fields[0].begin()->second.empty());
-        EXPECT_EQ(compact ? '\0' : '{', fields[0].begin()->second.front());
-        CacheLocationMapVector locations;
-        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetLocations(nullptr, {1}, locations));
-        EXPECT_EQ(location->ToJsonString(), locations[0].at(location->id())->ToJsonString());
-        LocationsPerKey selected;
-        EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}}),
-                  backend.GetLocations(nullptr, {1}, {{location->id(), "missing"}}, selected));
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.DeleteLocations(nullptr, {1}, {{location->id()}}));
-        std::vector<bool> exists;
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.ExistsLocation(nullptr, {1}, exists));
-        EXPECT_FALSE(exists[0]);
-        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#f"}, fields));
-        EXPECT_EQ("keep", fields[0].at("BP#f"));
-    }
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("normal", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              backend.Upsert(nullptr, {1}, {{{location->id(), location}}}, {{{"BP#f", "keep"}}}));
+    PropertyMapVector fields;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              backend.GetProperties(nullptr, {1}, {PROPERTY_LOCATION_PREFIX + location->id()}, fields));
+    EXPECT_EQ(location->ToJsonString(), fields.at(0).at(PROPERTY_LOCATION_PREFIX + location->id()));
+    CacheLocationMapVector locations;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetLocations(nullptr, {1}, locations));
+    EXPECT_EQ(location->ToJsonString(), locations[0].at(location->id())->ToJsonString());
+    LocationsPerKey selected;
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK, EC_NOENT}}),
+              backend.GetLocations(nullptr, {1}, {{location->id(), "missing"}}, selected));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.DeleteLocations(nullptr, {1}, {{location->id()}}));
+    std::vector<bool> exists;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.ExistsLocation(nullptr, {1}, exists));
+    EXPECT_FALSE(exists[0]);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {1}, {"BP#f"}, fields));
+    EXPECT_EQ("keep", fields[0].at("BP#f"));
 }
 TEST_F(MetaRocksBackendTest, EmptyFieldsRemainRecoverableAndTargetedReadsMatchRedis) {
     MetaRocksBackend backend;

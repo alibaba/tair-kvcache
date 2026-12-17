@@ -10,8 +10,6 @@
 #include "src/master/data_storage/common_define.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/dummy_backend.h"
-#include "src/master/data_storage/pace_uri.h"
-#include "src/master/data_storage/reclaim_storage.h"
 #ifdef ENABLE_MOONCAKE
 #include "src/master/data_storage/mooncake_backend.h"
 #endif
@@ -374,15 +372,55 @@ TEST_F(DataStorageManagerTest, TestOptionalBackendsFollowBuildConfig) {
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD, pace_ssd_backend->GetType());
 }
 
-TEST_F(DataStorageManagerTest, TestPaceReclaimRejectsMalformedGAPaths) {
-    auto batch = CreateReclaimStorageBatch(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pool");
-    ASSERT_TRUE(batch);
-    for (const std::string text : {"pace://pool/123abc", "pace://pool/18446744073709551616"}) {
-        const DataStorageUri uri(text);
-        EXPECT_EQ(0u, ParsePaceGAPath(uri.GetPath())) << text;
-        EXPECT_FALSE(batch->AddLocation({{text, false}})) << text;
-    }
-    EXPECT_FALSE(batch->HasRequests());
+TEST_F(DataStorageManagerTest, TestDefaultReclaimCapabilitiesAndStructuredDelete) {
+    DataStorageManager manager(metrics_registry_);
+    auto dummy = manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    ASSERT_NE(nullptr, dummy);
+    EXPECT_FALSE(dummy->SupportsAdaptiveReclaim());
+    EXPECT_FALSE(dummy->GetReclaimCapacity().reported);
+    EXPECT_TRUE(dummy->SupportsOrdinaryDelete("dummy://pool/1?guarded=1"));
+    EXPECT_EQ(1u, dummy->Delete({DataStorageUri("dummy://pool/1")}, "trace", {}).size());
+
+    const DataStorageUri uri("dummy://pool/key1");
+    auto blocked = dummy->Delete({uri}, "trace", DataStorageDeleteOptions{[] { return false; }});
+    EXPECT_EQ(0u, blocked.requests_sent);
+    ASSERT_EQ(1u, blocked.items.size());
+    EXPECT_EQ(DataStorageDeleteOutcome::kRetained, blocked.items[0].outcome);
+
+    struct GuardedDeleteBackend : DummyBackend {
+        using DataStorageBackend::Delete;
+        using DummyBackend::DummyBackend;
+        bool SupportsOrdinaryDelete(const std::string &raw_uri) const override {
+            return raw_uri.find("guarded=1") == std::string::npos;
+        }
+    };
+    GuardedDeleteBackend guarded_backend(metrics_registry_);
+    EXPECT_TRUE(guarded_backend.SupportsOrdinaryDelete("dummy://pool/1"));
+    EXPECT_FALSE(guarded_backend.SupportsOrdinaryDelete("dummy://pool/1?guarded=1"));
+    const auto guarded = guarded_backend.Delete(
+        {DataStorageUri("dummy://pool/1?guarded=1")}, "trace", DataStorageDeleteOptions{nullptr});
+    EXPECT_EQ(0u, guarded.requests_sent);
+    ASSERT_EQ(1u, guarded.items.size());
+    EXPECT_EQ(DataStorageDeleteOutcome::kRetained, guarded.items[0].outcome);
+    EXPECT_STREQ("ordinary_delete_unsupported", guarded.items[0].retain_reason);
+
+    struct ShortDeleteBackend : DummyBackend {
+        using DataStorageBackend::Delete;
+        using DummyBackend::DummyBackend;
+        std::vector<ErrorCode>
+        Delete(const std::vector<DataStorageUri> &, const std::string &, std::function<void()>) override {
+            return {EC_OK};
+        }
+    };
+    ShortDeleteBackend short_backend(metrics_registry_);
+    const auto partial = short_backend.Delete({DataStorageUri("dummy://pool/a"), DataStorageUri("dummy://pool/b")},
+                                              "trace",
+                                              DataStorageDeleteOptions{nullptr});
+    ASSERT_EQ(2u, partial.items.size());
+    EXPECT_EQ(DataStorageDeleteOutcome::kDeleted, partial.items[0].outcome);
+    EXPECT_EQ(EC_OK, partial.items[0].error);
+    EXPECT_EQ(DataStorageDeleteOutcome::kRetained, partial.items[1].outcome);
+    EXPECT_STREQ("incomplete_result", partial.items[1].retain_reason);
 }
 
 #ifdef ENABLE_MOONCAKE

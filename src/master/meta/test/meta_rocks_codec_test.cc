@@ -88,7 +88,7 @@ bool Merge(const std::string *base, const std::vector<std::string> &edits, std::
     return CreateFieldMergeOperator()->FullMergeV2(input, &output);
 }
 TEST(MetaRocksCodecTest, OpaqueBytesAndSequentialFieldChanges) {
-    const FieldMap original{{"L#location", std::string("\0KV\1\0raw", 8)}, {"BP#property", "not JSON"}, {"", ""}};
+    const FieldMap original{{"L#location", std::string("raw\0data", 8)}, {"BP#property", "not JSON"}, {"", ""}};
     std::string full;
     ASSERT_TRUE(EncodeFields(original, &full));
     FieldMap decoded;

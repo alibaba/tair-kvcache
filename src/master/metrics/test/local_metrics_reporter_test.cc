@@ -4,7 +4,6 @@
 #include <future>
 #include <map>
 #include <memory>
-#include <optional>
 #include <thread>
 #include <vector>
 
@@ -480,7 +479,6 @@ TEST_F(LocalMetricsReporterTest, TestReportInterval01) {
     }
 }
 
-
 namespace {
 // NfsBackend with a controllable usage ratio, used to verify how
 // ReportInterval handles valid readings, default zero and negative values.
@@ -584,9 +582,11 @@ TEST_F(LocalMetricsReporterTest, StorageUsageRatioPreservesZeroAndSkipsNegativeV
     be->SetAvailable(false);
     reporter_->ReportInterval();
     EXPECT_DOUBLE_EQ(0.0, published_ratio());
-    EXPECT_DOUBLE_EQ(0.0,
-                     metrics_registry_->GetGauge("data_storage.healthy_status",
-                                                 MetricsTags{{"type", "file"}, {"unique_name", "ratio_store"}}).Get());
+    EXPECT_DOUBLE_EQ(
+        0.0,
+        metrics_registry_
+            ->GetGauge("data_storage.healthy_status", MetricsTags{{"type", "file"}, {"unique_name", "ratio_store"}})
+            .Get());
     be->SetUsageRatio(0.75);
     be->SetAvailable(true);
     reporter_->ReportInterval();
@@ -696,8 +696,8 @@ TEST_F(LocalMetricsReporterTest, FollowerUsageIsAbsentAcrossRolesAndStorageState
             backend->SetAvailable(available);
             backend->SetWritable(writable);
             for (double ratio : {-1.0, 0.0, 0.75, 1.0}) {
-                SCOPED_TRACE(::testing::Message() << "available=" << available << " writable=" << writable
-                                                 << " ratio=" << ratio);
+                SCOPED_TRACE(::testing::Message()
+                             << "available=" << available << " writable=" << writable << " ratio=" << ratio);
                 // A real full reading must remain visible on the leader.
                 leader = true;
                 backend->SetUsageRatio(1.0);
@@ -812,15 +812,8 @@ TEST_F(LocalMetricsReporterTest, TestReportIntervalCacheManagerMetrics) {
     ASSERT_EQ(ErrorCode::EC_OK, registry_manager_->CreateInstanceGroup(&request_context, instance_group));
 
     ASSERT_EQ(ErrorCode::EC_OK,
-              registry_manager_->RegisterInstance(&request_context,
-                                                  "test_group",
-                                                  "test_instance_id",
-                                                  8,
-                                                  {LocationSpecInfo("tp0", 1024)},
-                                                  {},
-                                                  {},
-                                                  0,
-                                                  std::nullopt));
+              registry_manager_->RegisterInstance(
+                  &request_context, "test_group", "test_instance_id", 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
 
     auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
     ASSERT_EQ(
@@ -909,7 +902,7 @@ TEST_F(LocalMetricsReporterTest, UnlimitedQuotaMetricsUseReferenceAndExposeUnkno
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context, group));
     ASSERT_EQ(EC_OK,
               registry_manager_->RegisterInstance(
-                  &context, group.name(), "instance", 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0, std::nullopt));
+                  &context, group.name(), "instance", 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
     ASSERT_EQ(EC_OK,
               cache_manager_->meta_indexer_manager_->CreateMetaIndexer(
                   "instance", std::make_shared<MetaIndexerConfig>(), {}, nullptr));
@@ -992,7 +985,7 @@ TEST_F(LocalMetricsReporterTest, InstanceLocalMetadataMetricsTrackEntriesAndLife
     for (const auto &[instance_id, group] : instance_groups) {
         ASSERT_EQ(EC_OK,
                   registry_manager_->RegisterInstance(
-                      &context, group, instance_id, 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0, std::nullopt));
+                      &context, group, instance_id, 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
         ASSERT_EQ(EC_OK,
                   cache_manager_->meta_indexer_manager_->CreateMetaIndexer(
                       instance_id, std::make_shared<MetaIndexerConfig>(), {}, nullptr));

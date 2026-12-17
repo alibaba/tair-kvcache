@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <map>
@@ -153,12 +154,18 @@ struct ServingProbe {
     CandidateKey key;
     CacheLocationConstPtr location;
     std::set<std::string> confirmed_missing_uris;
+    bool missing = false;
 };
 
 struct StorageProbeBatch {
+    StorageProbeBatch(const DataStorageManager &manager, std::string_view name)
+        : supports_specs(manager.SupportsMightExistSpecs(name)) {}
+
+    bool supports_specs;
+    std::vector<size_t> spec_probe_indexes;
     std::vector<std::string_view> uris;
     // Parallel to uris; multiple specs can refer to the same Location.
-    std::vector<size_t> serving_probe_indexes;
+    std::vector<size_t> uri_probe_indexes;
 };
 
 struct EventReportProbeEntry {
@@ -459,7 +466,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
 
         InstanceScanEntry &entry = instances_[instance_index_];
         const auto group = registry_manager_->GetInstanceGroupConfig(entry.instance_group);
-        const auto adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
+        const bool adaptive = group ? group->adaptive_reclaim_enabled() : true;
         const auto remaining = schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive);
         if (!remaining) {
             ++entry.inflight_throttled_tick_count;
@@ -922,8 +929,8 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                                                                                    const InstanceGroup *group) {
     ScanDeleteActions actions;
     auto &demand = actions.executor_request.demand;
-    demand.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
-    demand.per_provider = ReclaimWindowPerProvider(group);
+    demand.adaptive = group ? group->adaptive_reclaim_enabled() : true;
+    demand.scale = ReclaimWindowScale(group);
     actions.event_report_request.demand.adaptive = demand.adaptive;
     actions.executor_request.instance_id = instance_id;
     actions.executor_request.authoritative_read = true;
@@ -945,6 +952,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
     std::map<CandidateKey, DeleteCandidate> candidates;
     std::vector<ServingProbe> serving_probes;
+    // Both probe keys and URI views borrow from this batch until MightExist completes.
+    std::deque<std::string> probe_uris;
+    std::string scratch;
     std::map<StorageProbeKey, StorageProbeBatch> storage_probe_batches;
     std::vector<EventReportProbeEntry> event_report_probe_entries;
     std::map<DataStorageType, EventReportProbeBatch> event_report_probe_batches;
@@ -1020,9 +1030,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                     .instance_id = instance_id,
                     .location_id = location_id,
                 };
-                probe.storage_uris.reserve(location->location_specs().size());
-                for (const auto &spec : location->location_specs()) {
-                    probe.storage_uris.push_back(spec.uri());
+                probe.storage_uris.reserve(location->SpecCount());
+                for (size_t j = 0; j < location->SpecCount(); ++j) {
+                    probe.storage_uris.push_back(location->SpecUriString(j));
                 }
                 const size_t probe_index = event_report_probe_entries.size();
                 event_report_probe_entries.push_back({candidate_key, location});
@@ -1032,17 +1042,44 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             }
 
             const size_t serving_probe_index = serving_probes.size();
-            for (const LocationSpec &spec : location->location_specs()) {
+            const size_t spec_count = location->SpecCount();
+            std::string_view uniform_host;
+            bool all_uniform_direct_host =
+                spec_count > 0 && location->TryGetSpecHostName(0, uniform_host) && !uniform_host.empty();
+            for (size_t j = 1; all_uniform_direct_host && j < spec_count; ++j) {
+                std::string_view spec_host;
+                all_uniform_direct_host = location->TryGetSpecHostName(j, spec_host) && spec_host == uniform_host;
+            }
+            if (all_uniform_direct_host) {
+                StorageProbeBatch &probe_batch =
+                    storage_probe_batches
+                        .try_emplace(StorageProbeKey{uniform_host, storage_type}, *data_storage_manager_, uniform_host)
+                        .first->second;
+                if (probe_batch.supports_specs) {
+                    serving_probes.push_back({candidate_key, location});
+                    probe_batch.spec_probe_indexes.push_back(serving_probe_index);
+                    continue;
+                }
+            }
+            for (size_t j = 0; j < spec_count; ++j) {
+                std::string_view uri = location->SpecUriView(j, scratch);
+                if (!scratch.empty() && uri.data() == scratch.data()) {
+                    probe_uris.push_back(std::move(scratch));
+                    scratch.clear();
+                    uri = probe_uris.back();
+                }
                 std::string_view host;
-                if (!StandardUri::ExtractHostName(spec.uri(), host) || host.empty()) {
+                if (!StandardUri::ExtractHostName(uri, host) || host.empty()) {
                     continue;
                 }
                 if (serving_probe_index == serving_probes.size()) {
                     serving_probes.push_back({candidate_key, location});
                 }
-                StorageProbeBatch &probe_batch = storage_probe_batches[{host, storage_type}];
-                probe_batch.uris.push_back(spec.uri());
-                probe_batch.serving_probe_indexes.push_back(serving_probe_index);
+                StorageProbeBatch &probe_batch =
+                    storage_probe_batches.try_emplace(StorageProbeKey{host, storage_type}, *data_storage_manager_, host)
+                        .first->second;
+                probe_batch.uris.push_back(uri);
+                probe_batch.uri_probe_indexes.push_back(serving_probe_index);
             }
         }
     }
@@ -1081,14 +1118,60 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 RecordOperationError("might_exist_storage_read_only");
                 KVCM_INTERVAL_LOG_WARN(10,
                                        "cache gc skips existence probe on read-only storage, round[%lu] instance[%s] "
-                                       "storage[%s] uris[%zu]",
+                                       "storage[%s] inputs[%zu]",
                                        round_id_,
                                        instance_id.c_str(),
                                        storage_name.c_str(),
-                                       probe_batch.uris.size());
+                                       probe_batch.spec_probe_indexes.size() + probe_batch.uris.size());
                 continue;
             }
 
+            const auto valid_shape = [&](size_t offset, size_t inputs, size_t results) {
+                if (inputs == results) {
+                    return true;
+                }
+                RecordOperationError("might_exist_shape");
+                KVCM_LOG_WARN("cache gc MightExist result shape mismatch, round[%lu] instance[%s] storage[%s] "
+                              "offset[%zu] inputs[%zu] results[%zu]",
+                              round_id_,
+                              instance_id.c_str(),
+                              storage_name.c_str(),
+                              offset,
+                              inputs,
+                              results);
+                return false;
+            };
+            const std::vector<size_t> &spec_indexes = probe_batch.spec_probe_indexes;
+            for (size_t offset = 0; offset < spec_indexes.size(); offset += kMightExistProbeBatchSize) {
+                if (stop_requested_.load(std::memory_order_acquire)) {
+                    return actions;
+                }
+                const size_t end = std::min(offset + kMightExistProbeBatchSize, spec_indexes.size());
+                std::vector<const LocationSpecStorage *> storages;
+                storages.reserve(end - offset);
+                for (size_t i = offset; i < end; ++i) {
+                    storages.push_back(serving_probes[spec_indexes[i]].location->spec_storage());
+                }
+                const std::vector<bool> might_exist = data_storage_manager_->MightExistSpecs(storage_name, storages);
+                if (stop_requested_.load(std::memory_order_acquire)) {
+                    return actions;
+                }
+                if (!valid_shape(offset, storages.size(), might_exist.size())) {
+                    continue;
+                }
+                for (size_t i = 0; i < might_exist.size(); ++i) {
+                    if (might_exist[i]) {
+                        continue;
+                    }
+                    ServingProbe &probe = serving_probes[spec_indexes[offset + i]];
+                    // A location-level miss identifies a specific URI only for a single-spec location.
+                    if (probe.location->SpecCount() == 1) {
+                        const DataStorageUri uri(probe.location->SpecUriView(0, scratch));
+                        probe.confirmed_missing_uris.insert(uri.ToUriString());
+                    }
+                    probe.missing = true;
+                }
+            }
             for (size_t offset = 0; offset < probe_batch.uris.size(); offset += kMightExistProbeBatchSize) {
                 if (stop_requested_.load(std::memory_order_acquire)) {
                     return actions;
@@ -1100,22 +1183,14 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 if (stop_requested_.load(std::memory_order_acquire)) {
                     return actions;
                 }
-                if (might_exist.size() != uris.size()) {
-                    RecordOperationError("might_exist_shape");
-                    KVCM_LOG_WARN("cache gc MightExist result shape mismatch, round[%lu] instance[%s] storage[%s] "
-                                  "offset[%zu] uris[%zu] results[%zu]",
-                                  round_id_,
-                                  instance_id.c_str(),
-                                  storage_name.c_str(),
-                                  offset,
-                                  uris.size(),
-                                  might_exist.size());
+                if (!valid_shape(offset, uris.size(), might_exist.size())) {
                     continue;
                 }
                 for (size_t i = 0; i < might_exist.size(); ++i) {
                     if (!might_exist[i]) {
-                        serving_probes[probe_batch.serving_probe_indexes[offset + i]].confirmed_missing_uris.insert(
-                            DataStorageUri(uris[i]).ToUriString());
+                        ServingProbe &probe = serving_probes[probe_batch.uri_probe_indexes[offset + i]];
+                        probe.confirmed_missing_uris.insert(DataStorageUri(uris[i]).ToUriString());
+                        probe.missing = true;
                     }
                 }
             }
@@ -1203,8 +1278,8 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
         }
     }
 
-    for (auto &probe : serving_probes) {
-        if (!probe.confirmed_missing_uris.empty()) {
+    for (ServingProbe &probe : serving_probes) {
+        if (probe.missing) {
             candidates.emplace(std::move(probe.key),
                                DeleteCandidate{
                                    .location = probe.location,

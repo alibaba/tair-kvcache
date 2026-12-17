@@ -11,6 +11,7 @@
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
+#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -315,6 +316,36 @@ TEST_F(MetadataReplicaStoreTest, HotCountersFollowReplacementsMergesAndIdempoten
     EXPECT_EQ(1, runtime.key_count);
     EXPECT_EQ(1, runtime.location_count);
     EXPECT_EQ(30, runtime.storage_usage_by_type[ToIndex(DataStorageType::DATA_STORAGE_TYPE_DUMMY)]);
+}
+
+TEST_F(MetadataReplicaStoreTest, HotTransferPreservesSharedSpecsChecksumsAndUsage) {
+    MetadataStoreRuntime runtime;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    const std::string checksum("tag\0bytes", 9);
+    {
+        MetadataReplicaStore store(Options());
+        ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+        auto location = std::make_shared<CacheLocation>();
+        location->set_id("reporter#mem");
+        location->set_type(type);
+        location->set_status(CLS_SERVING);
+        location->set_spec_size(2);
+        location->set_location_specs(
+            {{"tp0", "event_report://host/a?size=10"}, {"tp1", "event_report://host/b?size=20"}});
+        ASSERT_TRUE(location->set_location_spec_checksum("tp1", checksum));
+        auto fields = RedisLocationCodec().SerializeToFieldMap({{location->id(), location}}, {});
+        ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {{MetadataMutationKind::kPut, 1, std::move(fields)}}));
+        ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    }
+    EXPECT_EQ(30u, runtime.storage_usage_by_type[ToIndex(type)]);
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, runtime.local->Get(nullptr, {1}, locations, properties));
+    const auto &location = locations.at(0).at("reporter#mem");
+    ASSERT_EQ(2u, location->SpecCount());
+    EXPECT_EQ("tp1", location->SpecName(1));
+    EXPECT_EQ("event_report://host/b?size=20", location->SpecUriString(1));
+    EXPECT_EQ(checksum, location->SpecChecksum(1));
 }
 
 TEST_F(MetadataReplicaStoreTest, MemoryApplyFailureStillInvalidatesTheStream) {

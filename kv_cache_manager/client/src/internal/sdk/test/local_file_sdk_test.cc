@@ -313,52 +313,46 @@ TEST_F(LocalFileSdkTest, TestGetTimeoutStopsEarly) {
     FreeBuffers(buffers);
 }
 
-// 布局：块 0..7 为 1KB 快块（预算内必被搬完，读稀疏文件得全零）；块 8 为 512MB 大块
-// （首次触碰稀疏文件 + 写 512MB 目标页，至少 ~10ms，预算 8ms 内必然搬不完）；
-// 块 9..16 为 1KB 哨兵块（超时后必须保持完好）。
-// 预算 8ms 的选择依据：远大于 open/mmap + 8KB 头块搬运（~0.1-0.5ms），
-// 远小于 512MB 搬运时间，两个方向的裕度都 >10 倍，避免机器快慢导致抖动。
 TEST_F(LocalFileSdkTest, TestGetTimeoutMidway) {
     constexpr size_t kBlockSize = 1024;
     constexpr size_t kHeadBlocks = 8;
     constexpr size_t kTailBlocks = 8;
-    constexpr size_t kBigBlockSize = 512 * 1024 * 1024;
-    std::string file_path = root_path_ + "/local_file/timeout_midway.txt";
-    size_t file_size = kHeadBlocks * kBlockSize + kBigBlockSize + kTailBlocks * kBlockSize;
-    CreateSparseFile(file_path, file_size);
+    constexpr int kTimeoutMs = 8;
+    const std::string file_path = root_path_ + "/local_file/timeout_midway.txt";
+    CreateSparseFile(file_path, (kHeadBlocks + kTailBlocks) * kBlockSize);
 
     std::vector<DataStorageUri> remote_uris;
     BlockBuffers buffers;
-    for (uint64_t i = 0; i < kHeadBlocks; ++i) {
+    for (size_t i = 0; i < kHeadBlocks + kTailBlocks; ++i) {
         remote_uris.push_back(MakeUri(file_path, i));
-        buffers.push_back(MakeCpuBuffer(kBlockSize, 0x5A)); // 头块：会被搬成 0x00
-    }
-    remote_uris.push_back(MakeUri(file_path, kHeadBlocks));
-    buffers.push_back(MakeCpuBuffer(kBigBlockSize, 0x5A)); // 大块：预算内搬不完
-    for (uint64_t i = kHeadBlocks + 1; i < kHeadBlocks + 1 + kTailBlocks; ++i) {
-        remote_uris.push_back(MakeUri(file_path, i));
-        buffers.push_back(MakeCpuBuffer(kBlockSize, 0xA5)); // 尾块：必须保持哨兵完好
+        buffers.push_back(MakeCpuBuffer(kBlockSize, 0xA5));
     }
 
-    LocalFileSdk sdk;
+    // Advance time to the deadline only after the last head block has actually been copied.
+    // The CPU copy is synchronous, so this also works when GPU support is compiled in.
+    class ProgressClockSdk final : public LocalFileSdk {
+    public:
+        explicit ProgressClockSdk(const BlockBuffer &last_head) : last_head_(last_head) {}
+
+    private:
+        int64_t NowMs() const override {
+            const auto &iov = last_head_.iovs.front();
+            const auto *data = static_cast<const unsigned char *>(iov.base);
+            return 1000 + (data[iov.size - 1] == 0 ? kTimeoutMs : 0);
+        }
+
+        const BlockBuffer &last_head_;
+    };
+
+    ProgressClockSdk sdk(buffers[kHeadBlocks - 1]);
     auto cfg = std::make_shared<NfsSdkConfig>(*sdk_backend_config_);
     SdkTimeoutConfig timeout;
-    timeout.set_get_timeout_ms(8); // 预算 8ms（从 SDK 入口起算，与旧参数语义一致）
+    timeout.set_get_timeout_ms(kTimeoutMs);
     cfg->set_timeout_config(timeout);
     ASSERT_EQ(ER_OK, sdk.Init(cfg, nullptr));
-    { ASSERT_EQ(ER_SDK_TIMEOUT, sdk.Get(remote_uris, buffers)); }
-    // 头块已搬（稀疏文件读回全零）→ 证明是"中途停下"而不是"入口就返回"。
-    // 注意：仅非 CUDA 构建可断言 —— GPU 构建下 Init 会对 512MB mmap 做
-    // cudaHostRegister（本机实测 ~224ms），预算在第一个 block 之前就被注册消耗掉，
-    // 此时"零块已搬"同样是正确的准入行为（入口即超时场景由 TestGetTimeoutStopsEarly 覆盖）。
-#ifndef USING_CUDA
-    for (size_t i = 0; i < kHeadBlocks; ++i) {
-        AssertBufferAllBytes(buffers[i], 0x00);
-    }
-#endif
-    // 尾块哨兵完好 → 证明超时后没有继续搬运（逐 block 检查真的停下来了）。
-    for (size_t i = kHeadBlocks + 1; i < buffers.size(); ++i) {
-        AssertBufferAllBytes(buffers[i], 0xA5);
+    EXPECT_EQ(ER_SDK_TIMEOUT, sdk.Get(remote_uris, buffers));
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        AssertBufferAllBytes(buffers[i], i < kHeadBlocks ? 0x00 : 0xA5);
     }
     FreeBuffers(buffers);
 }

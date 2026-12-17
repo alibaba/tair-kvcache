@@ -88,8 +88,8 @@ struct MetadataEncodingPipeline::Impl {
         }
     };
 
-    Impl(std::string id, SharedLocationSpecName name, MetaRocksBackend *backend, Options limits)
-        : instance_id(std::move(id)), codec(std::move(name)), rocks(backend), options(limits) {}
+    Impl(std::string id, MetaRocksBackend *backend, Options limits)
+        : instance_id(std::move(id)), rocks(backend), options(limits) {}
 
     size_t WorkerIndex(KeyType key) const { return (HashKey(key) % options.lane_count) % workers.size(); }
 
@@ -327,11 +327,8 @@ struct MetadataEncodingPipeline::Impl {
     ErrorCode failure = EC_OK;
 };
 
-MetadataEncodingPipeline::MetadataEncodingPipeline(std::string instance_id,
-                                                   SharedLocationSpecName simple_spec_name,
-                                                   MetaRocksBackend *rocks,
-                                                   Options options)
-    : impl_(std::make_unique<Impl>(std::move(instance_id), std::move(simple_spec_name), rocks, options)) {}
+MetadataEncodingPipeline::MetadataEncodingPipeline(std::string instance_id, MetaRocksBackend *rocks, Options options)
+    : impl_(std::make_unique<Impl>(std::move(instance_id), rocks, options)) {}
 
 MetadataEncodingPipeline::~MetadataEncodingPipeline() { (void)Close(); }
 

@@ -418,8 +418,8 @@ V1 默认参数：
 | 配置 | 默认值 | 说明 |
 |---|---:|---|
 | `inflight_delete_timeout_ms` | 60000 | 删除 delay 之外允许 credit 继续生效的时间 |
-| `pending_location_limit_per_group_type` | 40000 | 单 Group × BaseStorageType 的 pending Location 上限 |
-| `pending_bytes_limit_per_group_type` | 2 TiB | 单 Group × BaseStorageType 的 pending bytes 上限 |
+| `pending_location_limit_per_group_type` | 300000 | 单 Group × BaseStorageType（或自适应回收单物理存储）的 pending Location 硬上限 |
+| `pending_bytes_limit_per_group_type` | 2 TiB | 单 Group × BaseStorageType（或自适应回收单物理存储）的 pending bytes 硬上限 |
 | `pending_delete_handler_limit` | 1024 | 进程级 pending 请求上限 |
 | `pending_bytes_limit` | 4 TiB | 进程级 pending bytes 上限 |
 

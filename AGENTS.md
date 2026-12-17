@@ -3,6 +3,7 @@
 项目文档见 [docs/README.md](docs/README.md)。
 提交前检查和 commit message 格式见 [docs/develop/commit_requirements.md](docs/develop/commit_requirements.md)。
 参与 PR 协作时的可评审性、表达、标题和双语正文要求见 [docs/develop/pull_request_guidelines.md](docs/develop/pull_request_guidelines.md)。
+性能指南见 [docs/develop/performance_guidelines.md](docs/develop/performance_guidelines.md)。
 
 ## 模块关系（缩略图）
 
@@ -23,7 +24,7 @@ flowchart TD
     meta --> config["config（注册表/租约/Ready）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
-    manager -->|"回收任务按 Location 获取存储删除结果"| data_storage
+    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
 
     manager --> event["event"]
     event --> protocol["protocol（proto/grpc）"]
@@ -59,6 +60,7 @@ flowchart TD
 
 - **Instance 隔离**：KVCache 仅在同一个 `instance_id` 内复用，跨 Instance 不匹配。
 - **主备复制**：备机内存应用与尽力磁盘备份分开；磁盘失败不等于内存失败。`MetadataStoreRuntime` 的热接入只转交存储；Server 必须先取得当前 Redis epoch lease，条件激活 Ready 后才能开放请求。普通请求使用本地租约/epoch 守卫，旧主与无合法非空基线的节点保持待恢复，不能绕过主权或把空 Local 冒充恢复完成。恢复期 Q 仅表示临时接收，不能替代基线加载和内存应用完成；D/S 不代表可完整恢复的持久化前缀。
+- **热路径性能要求**：改动主读写链路或异步回收链路的热路径代码前，参考 [性能指南](docs/develop/performance_guidelines.md)。
 
 <!--
 约束收录原则：只放会导致方向性错误的系统级约束，不放通用工程实践。

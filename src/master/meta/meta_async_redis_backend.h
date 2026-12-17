@@ -6,7 +6,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "src/master/common/client_pool.h"
@@ -20,7 +19,6 @@ namespace kv_cache_manager {
 class MetaAsyncRedisBackend : public MetaStorageBackend {
 public:
     MetaAsyncRedisBackend() = default;
-    explicit MetaAsyncRedisBackend(RedisLocationCodec codec) : codec_(std::move(codec)) {}
     ~MetaAsyncRedisBackend() override;
 
     std::string GetStorageType() noexcept override;
@@ -169,12 +167,10 @@ private:
     std::string cache_key_prefix_;
     std::string metadata_key_;
     int64_t timeout_ms_ = 1000;
-    const RedisLocationCodec codec_;
-    LocationIdInterner id_interner_;
-    LocationSpecNameInterner name_interner_;
+    const RedisLocationCodec codec_{};
 
     // Async config
-    int32_t queue_count_ = 16;
+    int32_t queue_count_ = 64;
     int32_t open_concurrency_ = 8;
     int64_t max_batch_size_ = 204800;
     int64_t batch_wait_timeout_us_ = 1000000;

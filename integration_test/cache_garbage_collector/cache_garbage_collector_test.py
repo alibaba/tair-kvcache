@@ -306,16 +306,19 @@ class CacheGarbageCollectorTest(TestBase, unittest.TestCase):
                 ],
             }
         )
-        visible = self._client.get_cache_location(
+        visible = self._client.get_cache_locations_by_backend(
             {
                 "trace_id": f"{self._trace_id}_event_visible",
                 "instance_id": instance_id,
                 "query_type": "QT_BATCH_GET",
                 "block_keys": [self._block_key],
                 "block_mask": {"offset": 0},
+                "backend_selectors": [
+                    {"backend_type": "ST_EVENT_REPORT_L2", "strategy": "LSS_WEIGHTED_RANDOM"}
+                ],
             }
         )
-        self.assertTrue(visible.get("locations"))
+        self.assertTrue(visible["key_locations"][0]["locations"])
 
         self._client.report_event(
             {

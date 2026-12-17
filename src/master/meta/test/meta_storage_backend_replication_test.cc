@@ -20,6 +20,7 @@
 #include "src/master/meta/meta_storage_backend_manager.h"
 #include "src/master/meta/metadata_encoding_pipeline.h"
 #include "src/master/meta/metadata_replication.h"
+#include "src/master/meta/test/metadata_encoding_test_util.h"
 #include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
@@ -191,7 +192,7 @@ TEST_F(MetaStorageBackendReplicationTest, CapturesLocalResultBeforeFailedBackupA
     EXPECT_EQ("instance", observer_->InstanceId());
     EXPECT_EQ(std::string("a\0b", 3), mutation.Fields().at("BP#note"));
     CacheLocationMap decoded;
-    EXPECT_EQ(EC_OK, RedisLocationCodec().DeserializeFieldMap(mutation.Fields(), decoded, nullptr, nullptr, nullptr));
+    EXPECT_EQ(EC_OK, RedisLocationCodec().DeserializeFieldMap(mutation.Fields(), decoded, nullptr));
     ASSERT_EQ(1, decoded.count("one"));
     EXPECT_EQ(CLS_SERVING, decoded.at("one")->status());
     batch.batch_properties[0]["BP#note"] = "modified";
@@ -293,25 +294,6 @@ TEST_F(MetaStorageBackendReplicationTest, UnconfiguredOrRecoveringManagerDoesNot
     EXPECT_TRUE(observer_->Records().empty());
 }
 
-class CountingLocation : public CacheLocation {
-public:
-    CountingLocation(std::string id, std::shared_ptr<std::atomic<size_t>> count) : count_(std::move(count)) {
-        set_id(id);
-        set_status(CLS_SERVING);
-        set_type(DataStorageType::DATA_STORAGE_TYPE_HF3FS);
-        set_spec_size(1);
-        set_location_specs({LocationSpec("default", "file:///cache/" + id)});
-    }
-
-    void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept override {
-        count_->fetch_add(1);
-        CacheLocation::ToRapidWriter(writer);
-    }
-
-private:
-    std::shared_ptr<std::atomic<size_t>> count_;
-};
-
 class SharedMetadataEncodingTest : public TESTBASE {
 protected:
     static void SetUpTestSuite() {
@@ -354,7 +336,7 @@ protected:
         batch.batch_properties.resize(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto id = "location-" + std::to_string(keys[i]);
-            batch.batch_locations[i].emplace(id, std::make_shared<CountingLocation>(id, serializations_));
+            batch.batch_locations[i].emplace(id, MakeCountingLocation(id, serializations_));
             batch.batch_properties[i].emplace("BP#note", std::string("a\0b", 3));
         }
         return batch;
@@ -364,14 +346,14 @@ protected:
     MetaStorageBackendManager manager_;
     MetaRocksBackend *rocks_ = nullptr;
     std::shared_ptr<RecordingObserver> observer_;
-    std::shared_ptr<std::atomic<size_t>> serializations_ = std::make_shared<std::atomic<size_t>>(0);
+    std::shared_ptr<SerializationStats> serializations_ = std::make_shared<SerializationStats>();
 };
 
 TEST_F(SharedMetadataEncodingTest, UpsertSharesOneEncodingWithRocksAndOwnsFieldBytes) {
     auto batch = Batch({11});
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, batch));
     ASSERT_TRUE(manager_.SyncAll());
-    EXPECT_EQ(1, serializations_->load());
+    EXPECT_EQ(1, serializations_->count.load());
     ASSERT_EQ(1, observer_->Records().size());
     const auto snapshot = observer_->Records().front();
     batch.batch_locations.clear();
@@ -389,7 +371,7 @@ TEST_F(SharedMetadataEncodingTest, PutSharesOneEncodingWithRocks) {
     auto batch = Batch({11});
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Put(nullptr, batch));
     ASSERT_TRUE(manager_.SyncAll());
-    EXPECT_EQ(1, serializations_->load());
+    EXPECT_EQ(1, serializations_->count.load());
     ASSERT_EQ(1, observer_->Records().size());
     EXPECT_EQ(MetadataMutationKind::kPut, observer_->Records().front()->mutation.kind);
 }
@@ -405,13 +387,11 @@ TEST_F(SharedMetadataEncodingTest, SharedEncodingPreservesOpaqueLocationMetadata
     location->set_object_user_data(user_data);
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, batch));
     ASSERT_TRUE(manager_.SyncAll());
-    EXPECT_EQ(1, serializations_->load());
+    EXPECT_EQ(1, serializations_->count.load());
     const auto records = observer_->Records();
     ASSERT_EQ(1, records.size());
     CacheLocationMap decoded;
-    ASSERT_EQ(
-        EC_OK,
-        RedisLocationCodec().DeserializeFieldMap(records[0]->mutation.Fields(), decoded, nullptr, nullptr, nullptr));
+    ASSERT_EQ(EC_OK, RedisLocationCodec().DeserializeFieldMap(records[0]->mutation.Fields(), decoded, nullptr));
     ASSERT_EQ(1, decoded.count("location-11"));
     const auto &replicated = decoded.at("location-11");
     EXPECT_EQ(producer_meta, replicated->cache_key_meta());
@@ -453,7 +433,7 @@ TEST_F(SharedMetadataEncodingTest, QueueDropStillPublishesEverySuccessfulLocalMu
     auto batch = Batch({11, 12});
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager_.Upsert(nullptr, batch));
     ASSERT_TRUE(manager_.SyncAll());
-    EXPECT_EQ(2, serializations_->load());
+    EXPECT_EQ(2, serializations_->count.load());
     ASSERT_EQ(2, observer_->Records().size());
     EXPECT_FALSE(observer_->failed.load());
     std::vector<bool> exists;
@@ -470,7 +450,7 @@ TEST_F(SharedMetadataEncodingTest, ForcedDeletingSubsetReusesOriginalEncoding) {
     std::const_pointer_cast<CacheLocation>(batch.batch_locations[0].begin()->second)->set_status(CLS_DELETING);
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager_.Upsert(nullptr, batch));
     ASSERT_TRUE(manager_.SyncAll());
-    EXPECT_EQ(2, serializations_->load());
+    EXPECT_EQ(2, serializations_->count.load());
     ASSERT_EQ(2, observer_->Records().size());
     CacheLocationMapVector locations;
     PropertyMapVector properties;
@@ -489,7 +469,7 @@ TEST_F(SharedMetadataEncodingTest, UnhealthyBackupDoesNotSuppressCaptureOrChange
     auto second = Batch({12});
     EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, second));
     EXPECT_FALSE(manager_.SyncAll());
-    EXPECT_EQ(2, serializations_->load());
+    EXPECT_EQ(2, serializations_->count.load());
     ASSERT_EQ(2, observer_->Records().size());
     EXPECT_EQ(12, observer_->Records().back()->mutation.key);
     EXPECT_FALSE(observer_->failed.load());

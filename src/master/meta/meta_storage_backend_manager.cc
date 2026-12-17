@@ -92,13 +92,12 @@ void MetaStorageBackendManager::RecordRecoveryOrigin(const MetadataReplicationOr
 
 ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
                                           const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
-    return Init(instance_id, config, nullptr, {});
+    return Init(instance_id, config, nullptr);
 }
 
 ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
                                           const std::shared_ptr<MetaStorageBackendConfig> &config,
-                                          std::unique_ptr<MetaCacheBaseBackend> injected_local,
-                                          const SharedLocationSpecName &simple_spec_name) noexcept {
+                                          std::unique_ptr<MetaCacheBaseBackend> injected_local) noexcept {
     try {
         std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
         if (instance_id.empty()) {
@@ -173,7 +172,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         persistent_config->SetStorageUri(storage_uri);
         persistent_config->SetMemoryPrimary(config->GetMemoryPrimary());
         std::unique_ptr<MetaStorageBackend> persistent_backend =
-            MetaStorageBackendFactory::CreatePersistentBackend(instance_id, persistent_config, simple_spec_name);
+            MetaStorageBackendFactory::CreatePersistentBackend(instance_id, persistent_config);
         if (!persistent_backend) {
             KVCM_LOG_ERROR("fail to create persistent backend uri[%s]", storage_uri.c_str());
             return EC_ERROR;
@@ -202,7 +201,6 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
             StandardUri::FromUri(storage_uri).GetParamAs("async_queue_count", replication_lanes);
         }
         instance_id_ = instance_id;
-        replication_simple_spec_name_ = simple_spec_name;
         persistent_backend_ = std::move(persistent_backend);
         cache_backend_ = std::move(cache_backend);
         if (persistent_type == META_REDIS_BACKEND_TYPE_STR || persistent_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
@@ -698,8 +696,7 @@ ErrorCode MetaStorageBackendManager::SetMutationObserver(std::shared_ptr<Metadat
                 options.sync_timeout_ms = replication_sync_timeout_ms_;
                 options.force_enqueue = force_deleting_async_enqueue_;
                 options.best_effort_backup = hot_best_effort_backup_;
-                pipeline = std::make_shared<MetadataEncodingPipeline>(
-                    instance_id_, replication_simple_spec_name_, rocks, options);
+                pipeline = std::make_shared<MetadataEncodingPipeline>(instance_id_, rocks, options);
                 const auto ec = pipeline->Open();
                 if (ec != EC_OK) {
                     return ec;
@@ -804,7 +801,7 @@ MetaStorageBackendManager::SubmitMutation(MetadataMutationKind kind,
             observer->OnCaptureFailure(instance_id_);
             return std::nullopt;
         }
-        RedisLocationCodec codec(replication_simple_spec_name_);
+        RedisLocationCodec codec;
         PreparedMetadataMutations captured;
         captured.reserve(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {

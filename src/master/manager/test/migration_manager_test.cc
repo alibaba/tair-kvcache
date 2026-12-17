@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -35,6 +36,15 @@
 using namespace kv_cache_manager;
 
 namespace {
+std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
+    std::vector<LocationSpec> specs;
+    specs.reserve(location.SpecCount());
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        specs.push_back(location.CopyLocationSpec(i));
+    }
+    return specs;
+}
+
 ErrorCode BatchAddLocationForTest(MetaSearcher *meta_searcher,
                                   RequestContext *request_context,
                                   const KeyVector &keys,
@@ -81,13 +91,9 @@ void Install(Stub &stub, bool accept = true) {
 } // namespace cleanup_submission_stub
 
 namespace destination_specs_capture_stub {
-std::vector<std::pair<size_t, size_t>> g_sizes_and_capacities;
-std::vector<std::vector<SharedLocationSpecName>> g_name_handles;
+std::vector<std::vector<uint32_t>> g_name_ids;
 
-void Reset() {
-    g_sizes_and_capacities.clear();
-    g_name_handles.clear();
-}
+void Reset() { g_name_ids.clear(); }
 
 ErrorCode BatchAddLocation_stub(void * /*obj*/,
                                 RequestContext * /*request_context*/,
@@ -95,13 +101,18 @@ ErrorCode BatchAddLocation_stub(void * /*obj*/,
                                 const CacheLocationVector &locations,
                                 std::vector<MetaSearcher::AddLocationResult> &out_results,
                                 const LocationIdVector & /*metadata_source_ids*/) {
-    g_sizes_and_capacities.reserve(g_sizes_and_capacities.size() + locations.size());
-    for (const auto &location : locations) {
-        g_sizes_and_capacities.emplace_back(location->location_specs().size(), location->location_specs().capacity());
-        auto &names = g_name_handles.emplace_back();
-        for (const auto &spec : location->location_specs()) {
-            names.push_back(spec.name_handle());
+    for (const CacheLocationConstPtr &location : locations) {
+        EXPECT_EQ(location->spec_size(), location->SpecCount());
+        std::vector<uint32_t> &names = g_name_ids.emplace_back();
+        std::vector<LocationSpecEntry> entries;
+        entries.reserve(location->SpecCount());
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
+            names.push_back(location->SpecNameId(i));
+            entries.push_back({names.back(), DataStorageUri(location->SpecUriString(i)).ToUriString()});
         }
+        const std::shared_ptr<const LocationSpecStorage> compact = CreateLocationSpecStorage(std::move(entries));
+        EXPECT_EQ(sizeof(CacheLocation) + sizeof(void *) * 2 + (compact ? compact->EstimateMemUsage() : 0),
+                  location->EstimateMemUsage());
     }
     out_results.assign(keys.size(), {});
     for (size_t i = 0; i < out_results.size(); ++i) {
@@ -330,9 +341,9 @@ std::vector<ErrorCode> Delete_stub(void * /*obj*/,
 }
 
 MetaIndexer::Result ReadModifyWriteAllLocationsFail_stub(void * /*obj*/,
-                                                  RequestContext * /*rc*/,
-                                                  const KeyVector &keys,
-                                                  const AllLocationsModifierFunc & /*modifier*/) noexcept {
+                                                         RequestContext * /*rc*/,
+                                                         const KeyVector &keys,
+                                                         const AllLocationsModifierFunc & /*modifier*/) noexcept {
     MetaIndexer::Result result(EC_ERROR);
     result.error_codes.assign(keys.size(), EC_ERROR);
     return result;
@@ -347,13 +358,16 @@ MetaIndexer::Result RevokeAndFailAdd(void *obj,
 }
 
 MetaIndexer::Result ReadModifyWriteAllLocationsPartialFail_stub(void *obj,
-                                                               RequestContext *rc,
-                                                               const KeyVector &keys,
-                                                               const AllLocationsModifierFunc &modifier) noexcept {
+                                                                RequestContext *rc,
+                                                                const KeyVector &keys,
+                                                                const AllLocationsModifierFunc &modifier) noexcept {
     // Exercise real shard locking and source validation. Inject a failure only
     // after admission has produced a rollback-only destination location ID.
-    const auto fail_selected = [&](const CacheLocationMap &existing, ErrorCode ec, size_t index,
-                                    PropertyMap &properties, CacheLocationMap &locations) -> ModifierResult {
+    const auto fail_selected = [&](const CacheLocationMap &existing,
+                                   ErrorCode ec,
+                                   size_t index,
+                                   PropertyMap &properties,
+                                   CacheLocationMap &locations) -> ModifierResult {
         const auto result = modifier(existing, ec, index, properties, locations);
         if (result.first == MA_OK && g_fail_admission_key == keys[index]) {
             return {MA_FAIL, EC_NOSPC};
@@ -665,8 +679,8 @@ public:
         request.dst_storage_name = "cold_01";
         request.copy_execution_mode = MigrationCopyExecutionMode::ASYNC_REQUIRED;
         request.copy_max_inflight_bytes = 100 * 1024 * 1024;
-        request.src_specs.emplace_back("TP0", "dummy://hot_01/source_" + std::to_string(block_key) +
-                                                 "?size=" + std::to_string(bytes));
+        request.src_specs.emplace_back(
+            "TP0", "dummy://hot_01/source_" + std::to_string(block_key) + "?size=" + std::to_string(bytes));
 
         // Real source metadata, without allocating large payloads.
         RequestContext rc("byte_slot_source");
@@ -679,9 +693,10 @@ public:
             return request;
         }
         std::vector<std::vector<ErrorCode>> cas_results;
-        EXPECT_EQ(EC_OK,
-                  searcher.BatchCASLocationStatus(
-                      &rc, {block_key}, {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}}, cas_results));
+        EXPECT_EQ(
+            EC_OK,
+            searcher.BatchCASLocationStatus(
+                &rc, {block_key}, {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}}, cas_results));
         const auto persisted = GetLocation(block_key, ids[0]);
         EXPECT_NE(nullptr, persisted);
         if (persisted) {
@@ -836,9 +851,8 @@ public:
                 ASSERT_EQ(std::vector<ErrorCode>({EC_OK}), mgr.BatchSubmit("existing", {existing}, limit));
             }
             if (scenario.existing_mark) {
-                SetRawMark(rejected.block_key,
-                           "existing_target",
-                           std::to_string(TimestampUtil::GetCurrentTimeMs() + 60000));
+                SetRawMark(
+                    rejected.block_key, "existing_target", std::to_string(TimestampUtil::GetCurrentTimeMs() + 60000));
             }
             // Repeated inputs must not turn an accepted COPY into a MARK fallback.
             const std::vector<int64_t> batch{first.block_key, second.block_key, second.block_key, first.block_key};
@@ -910,7 +924,8 @@ public:
         }
     }
 
-    void CheckDefaultAsyncCopyAdmission(uint64_t bytes_per_copy, size_t expected_admitted, bool check_mode_switch = false) {
+    void
+    CheckDefaultAsyncCopyAdmission(uint64_t bytes_per_copy, size_t expected_admitted, bool check_mode_switch = false) {
         ASSERT_TRUE(CreateMetaIndexer(kInstance));
         ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "default_limit_hot/"));
         ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "default_limit_cold/"));
@@ -1587,14 +1602,14 @@ TEST_F(MigrationManagerTest, TestAsyncAcceptedMissingFutureAccounting) {
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(request.block_key, request.src_location_id));
 }
 
-TEST_F(MigrationManagerTest, TestDestinationLocationSpecsReusePreparedCapacityAndNames) {
+TEST_F(MigrationManagerTest, TestDestinationLocationSpecsPreserveNameIdsAndCharge) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
     ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "spec_move_hot/"));
     ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "spec_move_cold/"));
 
-    std::vector<SharedLocationSpecName> spec_names;
+    std::vector<uint32_t> spec_names;
     for (size_t i = 0; i < 3; ++i) {
-        spec_names.push_back(std::make_shared<const std::string>("TP" + std::to_string(i)));
+        spec_names.push_back(SpecNameTable::Default().Intern("TP" + std::to_string(i)));
     }
     auto make_request = [this, &spec_names](int64_t block_key) {
         MigrationManager::MigrationRequest request;
@@ -1620,17 +1635,9 @@ TEST_F(MigrationManagerTest, TestDestinationLocationSpecsReusePreparedCapacityAn
     const auto batch_results = mgr.BatchSubmit("batch", {make_request(11)});
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), batch_results);
 
-    std::vector<LocationSpec> reserved_specs;
-    reserved_specs.reserve(3);
-    const size_t reserved_capacity = reserved_specs.capacity();
-    EXPECT_EQ((std::vector<std::pair<size_t, size_t>>{{3, reserved_capacity}, {3, reserved_capacity}}),
-              destination_specs_capture_stub::g_sizes_and_capacities);
-    ASSERT_EQ(2u, destination_specs_capture_stub::g_name_handles.size());
-    for (const auto &names : destination_specs_capture_stub::g_name_handles) {
-        ASSERT_EQ(spec_names.size(), names.size());
-        for (size_t i = 0; i < names.size(); ++i) {
-            EXPECT_EQ(spec_names[i].get(), names[i].get());
-        }
+    ASSERT_EQ(2u, destination_specs_capture_stub::g_name_ids.size());
+    for (const std::vector<uint32_t> &names : destination_specs_capture_stub::g_name_ids) {
+        EXPECT_EQ(spec_names, names);
     }
 }
 
@@ -1739,9 +1746,9 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
             kInstance, block_key, "hot_01", true, "checksum-data", 0, checksum, key_meta);
         const auto source = GetLocation(block_key, src_loc);
         ASSERT_NE(nullptr, source);
-        ASSERT_EQ(1u, source->location_specs().size());
-        ASSERT_EQ(!checksum.empty(), source->location_specs()[0].has_checksum());
-        ASSERT_EQ(checksum, source->location_specs()[0].checksum());
+        ASSERT_EQ(1u, source->SpecCount());
+        ASSERT_EQ(!checksum.empty(), source->HasSpecChecksum(0));
+        ASSERT_EQ(checksum, source->SpecChecksum(0));
 
         MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
         mgr.DebugEnableCopySubmissionsForTest();
@@ -1759,18 +1766,18 @@ TEST_F(MigrationManagerTest, TestMigrationPreservesChecksumAndKeepsEmptyAbsent) 
 
         const auto writing_destination = GetLocation(block_key, dst_loc);
         ASSERT_NE(nullptr, writing_destination);
-        ASSERT_EQ(1u, writing_destination->location_specs().size());
-        EXPECT_EQ(!checksum.empty(), writing_destination->location_specs()[0].has_checksum());
-        EXPECT_EQ(checksum, writing_destination->location_specs()[0].checksum());
+        ASSERT_EQ(1u, writing_destination->SpecCount());
+        EXPECT_EQ(!checksum.empty(), writing_destination->HasSpecChecksum(0));
+        EXPECT_EQ(checksum, writing_destination->SpecChecksum(0));
 
         mgr.OnTaskSuccess(kInstance, block_key);
         const auto serving_destination = GetLocation(block_key, dst_loc);
         ASSERT_NE(nullptr, serving_destination);
         EXPECT_EQ(CLS_SERVING, serving_destination->status());
         EXPECT_EQ(key_meta, serving_destination->cache_key_meta());
-        ASSERT_EQ(1u, serving_destination->location_specs().size());
-        EXPECT_EQ(!checksum.empty(), serving_destination->location_specs()[0].has_checksum());
-        EXPECT_EQ(checksum, serving_destination->location_specs()[0].checksum());
+        ASSERT_EQ(1u, serving_destination->SpecCount());
+        EXPECT_EQ(!checksum.empty(), serving_destination->HasSpecChecksum(0));
+        EXPECT_EQ(checksum, serving_destination->SpecChecksum(0));
     }
 }
 
@@ -1789,7 +1796,7 @@ TEST_F(MigrationManagerTest, MigrationRefreshesMetadataAfterAdmissionAndKeepsUpd
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_01";
     req.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
-    req.src_specs = source->location_specs();
+    req.src_specs = CopySourceSpecs(*source);
     req.src_create_time = source->create_time();
     req.src_cache_key_meta = "D"; // Slow admission snapshot predates consumption.
     RequestContext ctx("consume_during_migration");
@@ -2197,7 +2204,7 @@ TEST_F(MigrationManagerTest, TestEndToEndCopySuccess) {
     ASSERT_EQ(1u, maps[0].size());
     const auto &dst_location = maps[0].begin()->second;
     ASSERT_EQ(CLS_SERVING, dst_location->status());
-    DataStorageUri dst_uri(dst_location->location_specs()[0].uri());
+    DataStorageUri dst_uri(dst_location->SpecUriString(0));
     ASSERT_TRUE(std::filesystem::exists(dst_uri.GetPath()));
 
     mgr.Stop();
@@ -2437,7 +2444,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmit) {
         req.src_create_time = src->create_time();
         req.src_storage_name = "hot_01";
         req.dst_storage_name = "cold_01";
-        req.src_specs = src->location_specs();
+        req.src_specs = CopySourceSpecs(*src);
         reqs.push_back(req);
     }
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
@@ -2537,7 +2544,7 @@ TEST_F(MigrationManagerTest, TestBatchReservesAllBeforeCreateAndDeduplicates) {
         req.src_storage_name = "hot_01";
         req.dst_storage_name = "cold_01";
         if (src != nullptr) {
-            req.src_specs = src->location_specs();
+            req.src_specs = CopySourceSpecs(*src);
         }
         return req;
     };
@@ -2589,7 +2596,7 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationFailureReleasesPreparingReserva
     req.src_create_time = src->create_time();
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_01";
-    req.src_specs = src->location_specs();
+    req.src_specs = CopySourceSpecs(*src);
 
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
     mgr.DebugEnableCopySubmissionsForTest();
@@ -2661,12 +2668,12 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationPartialFailureKeepsSuccessfulCo
         req.dst_storage_name = "cold_01";
         if (source) {
             req.src_create_time = source->create_time();
-            req.src_specs = source->location_specs();
+            req.src_specs = CopySourceSpecs(*source);
         }
         return req;
     };
-    const std::vector<MigrationManager::MigrationRequest> requests{
-        make_request(block_keys[0]), make_request(block_keys[1])};
+    const std::vector<MigrationManager::MigrationRequest> requests{make_request(block_keys[0]),
+                                                                   make_request(block_keys[1])};
 
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_, nullptr);
     mgr.DebugEnableCopySubmissionsForTest();
@@ -2693,7 +2700,7 @@ TEST_F(MigrationManagerTest, TestBatchAddLocationPartialFailureKeepsSuccessfulCo
     EXPECT_EQ(1u, mgr.ActiveTaskCount());
     EXPECT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
     EXPECT_EQ(2u, LocationCount(block_keys[success_index])); // live source + successful destination
-    EXPECT_EQ(1u, LocationCount(block_keys[failed_index])); // only the live source survives rollback
+    EXPECT_EQ(1u, LocationCount(block_keys[failed_index]));  // only the live source survives rollback
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_keys[success_index], requests[success_index].src_location_id));
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_keys[failed_index], requests[failed_index].src_location_id));
     ASSERT_EQ(1u, preparing_reservation_stub::g_deleted_uris.size());
@@ -2729,7 +2736,7 @@ TEST_F(MigrationManagerTest, TestBatchCancelDuringPrepareStopsBeforeCopy) {
     req.src_create_time = src->create_time();
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_01";
-    req.src_specs = src->location_specs();
+    req.src_specs = CopySourceSpecs(*src);
 
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
     mgr.DebugEnableCopySubmissionsForTest();
@@ -2926,7 +2933,7 @@ TEST_F(MigrationManagerTest, TestConcurrentBatchSubmitDoesNotOverissueGroupLimit
         req.src_storage_name = "hot_01";
         req.dst_storage_name = "cold_01";
         if (src_location != nullptr) {
-            req.src_specs = src_location->location_specs();
+            req.src_specs = CopySourceSpecs(*src_location);
         }
         return req;
     };
@@ -2990,7 +2997,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmitSuccessDoesNotClearMarkForDifferentT
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_02";
     req.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
-    req.src_specs = src_location->location_specs(); // 非空：强制走 BatchSubmit 真批量路径。
+    req.src_specs = CopySourceSpecs(*src_location); // 非空：强制走 BatchSubmit 真批量路径。
 
     auto results = mgr.BatchSubmit("batch_mark_target_mismatch", {req});
     ASSERT_EQ(1u, results.size());
@@ -3027,7 +3034,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmitMarkSnapshotsStayAlignedPerItem) {
         request.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
         if (src_location != nullptr) {
             request.src_create_time = src_location->create_time();
-            request.src_specs = src_location->location_specs();
+            request.src_specs = CopySourceSpecs(*src_location);
         }
         return request;
     };
@@ -3082,7 +3089,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmitPartialFailure) {
         r.src_create_time = src->create_time();
         r.src_storage_name = "hot_01";
         r.dst_storage_name = "cold_01";
-        r.src_specs = src->location_specs();
+        r.src_specs = CopySourceSpecs(*src);
         reqs.push_back(std::move(r));
     }
 
@@ -3174,7 +3181,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmitShortCreateResultRollsBackWholeGroup
         request.src_location_id = src_location_id;
         request.src_storage_name = "hot_01";
         request.dst_storage_name = "cold_01";
-        request.src_specs = src_location->location_specs();
+        request.src_specs = CopySourceSpecs(*src_location);
         requests.push_back(std::move(request));
     }
 
@@ -3218,7 +3225,7 @@ TEST_F(MigrationManagerTest, TestBatchSubmitLongCreateResultDeletesEveryReturned
         request.src_location_id = src_location_id;
         request.src_storage_name = "hot_01";
         request.dst_storage_name = "cold_01";
-        request.src_specs = src_location->location_specs();
+        request.src_specs = CopySourceSpecs(*src_location);
         requests.push_back(std::move(request));
     }
 
@@ -3429,9 +3436,8 @@ TEST_F(MigrationManagerTest, TestCopyWriteBytesRecorded) {
 
 namespace {
 
-std::shared_ptr<CacheLocation> MakeLocation(const std::string &id,
-                                            const std::string &storage_name,
-                                            CacheLocationStatus status) {
+std::shared_ptr<CacheLocation>
+MakeLocation(const std::string &id, const std::string &storage_name, CacheLocationStatus status) {
     std::string uri = "dummy://" + storage_name + "/blk?size=8";
     auto loc = std::make_shared<CacheLocation>(
         DataStorageType::DATA_STORAGE_TYPE_DUMMY, 1, std::vector<LocationSpec>{LocationSpec("TP0", uri)});
@@ -3809,12 +3815,12 @@ TEST_F(MigrationManagerTest, TestDispatchWithoutGroupHardLimitStillHonorsSoftSlo
     ASSERT_NE(nullptr, source1);
     ASSERT_NE(nullptr, source2);
     const auto result = mgr.DispatchMigrationBatch("soft_slot",
-                                                    kInstance,
-                                                    "hot_01",
-                                                    "cold_01",
-                                                    {first.block_key, second.block_key},
-                                                    {{{source1->id(), source1}}, {{source2->id(), source2}}},
-                                                    params);
+                                                   kInstance,
+                                                   "hot_01",
+                                                   "cold_01",
+                                                   {first.block_key, second.block_key},
+                                                   {{{source1->id(), source1}}, {{source2->id(), source2}}},
+                                                   params);
     EXPECT_EQ(1, result.copy_submitted);
     EXPECT_EQ(0, result.copy_failed);
     EXPECT_EQ(1, result.mark_submitted);
@@ -4062,9 +4068,10 @@ TEST_F(MigrationManagerTest, TestStopDiscardsOldCompletionWithoutRecoveryOrPromo
     constexpr int64_t block_key = 874;
     MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
     RequestContext rc("stop_async_copy");
-    auto target = std::make_shared<CacheLocation>(
-        DataStorageType::DATA_STORAGE_TYPE_DUMMY, 1,
-        std::vector<LocationSpec>{LocationSpec("TP0", "dummy://cold_01/stop?size=7")});
+    auto target =
+        std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("TP0", "dummy://cold_01/stop?size=7")});
     std::vector<std::string> target_ids;
     ASSERT_EQ(EC_OK, BatchAddLocationForTest(&searcher, &rc, {block_key}, {target}, target_ids));
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
@@ -4322,7 +4329,7 @@ TEST_F(MigrationManagerTest, TestDrainingInstanceGateRejectsSubmit) {
     const auto src2_location = GetLocation(902, src2);
     ASSERT_NE(nullptr, src2_location);
     prepared.src_create_time = src2_location->create_time();
-    prepared.src_specs = src2_location->location_specs();
+    prepared.src_specs = CopySourceSpecs(*src2_location);
     auto batch_res = mgr.BatchSubmit("t", {prepared});
     ASSERT_EQ(1u, batch_res.size());
     ASSERT_NE(ErrorCode::EC_OK, batch_res[0]);

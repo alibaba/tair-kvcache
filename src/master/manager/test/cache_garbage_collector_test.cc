@@ -1507,6 +1507,73 @@ TEST_F(CacheGarbageCollectorTest, ServingMissingSpecIsBatchedAndSubmittedWithExa
         2, metrics_registry_->GetCounter("cache_gc.candidate_count", MetricsTags{{"reason", "storage_missing"}}).Get());
 }
 
+TEST_F(CacheGarbageCollectorTest, MightExistSpecsRequiresUniformHostAndOneResultPerLocation) {
+    class SpecBackend final : public ProbeTestBackend {
+    public:
+        using ProbeTestBackend::ProbeTestBackend;
+        bool SupportsMightExistSpecs() const noexcept override { return true; }
+        MOCK_METHOD(std::vector<bool>, MightExistSpecs, (const std::vector<const LocationSpecStorage *> &), (override));
+        MOCK_METHOD(std::vector<bool>, MightExist, (const std::vector<std::string_view> &), (override));
+    };
+    class HostStorage final : public LocationSpecStorage {
+    public:
+        HostStorage(std::string_view first, std::string_view second) : hosts_{first, second} {}
+        size_t SpecCount() const noexcept override { return 2; }
+        uint32_t SpecNameId(size_t i) const noexcept override { return name_ids_[i]; }
+        bool TryGetSpecHostName(size_t i, std::string_view &host) const noexcept override {
+            host = hosts_[i];
+            return true;
+        }
+        void AppendSpecUri(size_t i, std::string &out) const override {
+            out.append("dummy://").append(hosts_[i]).append(i == 0 ? "/0" : "/1");
+        }
+        size_t EstimateMemUsage() const noexcept override { return sizeof(*this); }
+
+    private:
+        std::string_view hosts_[2];
+        uint32_t name_ids_[2] = {SpecNameTable::Default().Intern("tp0"), SpecNameTable::Default().Intern("tp1")};
+    };
+
+    std::unique_ptr<CacheGarbageCollector> gc = MakeGc(DefaultConfig());
+    PrepareForSingleStep(*gc);
+    stub_.reset(ADDR(DataStorageManager, GetDataStorageBackend));
+    stub_.reset(ADDR(DataStorageManager, MightExist));
+    constexpr DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend_a = std::make_shared<SpecBackend>(type);
+    auto backend_b = std::make_shared<SpecBackend>(type);
+    data_storage_manager_->storage_map_["a"] = backend_a;
+    data_storage_manager_->storage_map_["b"] = backend_b;
+    const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
+    const auto make_location = [&](const std::string &id, std::string_view first, std::string_view second) {
+        std::shared_ptr<CacheLocation> location = MakeLocation(id, CLS_SERVING, now_us);
+        location->set_type(type);
+        location->set_spec_size(2);
+        location->set_spec_storage(std::make_shared<HostStorage>(first, second));
+        return location;
+    };
+    const CacheLocationMap locations{{"missing", make_location("missing", "a", "a")},
+                                     {"mixed", make_location("mixed", "a", "b")},
+                                     {"mismatch", make_location("mismatch", "b", "b")}};
+    EXPECT_CALL(*backend_a, MightExistSpecs(testing::ElementsAre(locations.at("missing")->spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{false}));
+    EXPECT_CALL(*backend_b, MightExistSpecs(testing::ElementsAre(locations.at("mismatch")->spec_storage())))
+        .WillOnce(testing::Return(std::vector<bool>{false, false}));
+    EXPECT_CALL(*backend_a, MightExist(testing::ElementsAre("dummy://a/0")))
+        .WillOnce(testing::Return(std::vector<bool>{true}));
+    EXPECT_CALL(*backend_b, MightExist(testing::ElementsAre("dummy://b/1")))
+        .WillOnce(testing::Return(std::vector<bool>{true}));
+
+    const MaintenanceScanBatch batch = MakeBatch(SCAN_BASE_CURSOR, {10}, {locations});
+    const CacheLocationDelRequest request = gc->BuildDeleteActions("instance_a", batch, now_us).executor_request;
+    EXPECT_EQ((KeyVector{10}), request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"missing"}}), request.location_ids);
+    EXPECT_TRUE(request.confirmed_missing_uris.empty());
+    EXPECT_EQ(
+        1,
+        metrics_registry_->GetCounter("cache_gc.operation_error_count", MetricsTags{{"stage", "might_exist_shape"}})
+            .Get());
+}
+
 TEST_F(CacheGarbageCollectorTest, ServingProbeErrorsAreUnknownButOtherDefinitiveMissingStillWins) {
     auto config = DefaultConfig();
     config.scan_batch_size = 10;
@@ -1785,11 +1852,25 @@ TEST_F(CacheGarbageCollectorTest, TickScansOneBatchAndSubmitsConditionalAsyncDel
     EXPECT_EQ(1, gc->pending_locations_.size());
 }
 
+class AdaptiveProbeTestBackend : public ProbeTestBackend {
+public:
+    AdaptiveProbeTestBackend(DataStorageType type, StorageReclaimCapacity capacity)
+        : ProbeTestBackend(type), capacity_(capacity) {}
+    bool SupportsAdaptiveReclaim() const override { return true; }
+    StorageReclaimCapacity GetReclaimCapacity() const override { return capacity_; }
+
+private:
+    StorageReclaimCapacity capacity_;
+};
+
 TEST_F(CacheGarbageCollectorTest, TickPicksUpGroupSwitchWhileEarlierDeleteIsInflight) {
     auto config = DefaultConfig();
     auto group = std::const_pointer_cast<InstanceGroup>(group_configs.at("group_a"));
     group->set_adaptive_reclaim_enabled(true);
-    group->set_adaptive_reclaim_locations_per_provider(1);
+    group->set_adaptive_reclaim_locations_scale(0.5);
+    storage_backends["pool"] = std::make_shared<AdaptiveProbeTestBackend>(
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        StorageReclaimCapacity{true, 2, 50ULL << 30, std::chrono::steady_clock::now()});
     const auto make_batch = [&](int64_t key, const std::string &cursor) {
         auto loc = MakeStoredLocation("loc",
                                       CLS_WRITING,
@@ -2258,7 +2339,15 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     EXPECT_EQ(1, scan_calls.size());
 
     release_blocker.set_value();
-    ASSERT_EQ(std::future_status::ready, gc->inflight_deletes_.front().future.wait_for(std::chrono::seconds(1)));
+    // The executor fulfills the promise before publishing the flag polled by GC.
+    const auto &pending = gc->inflight_deletes_.front();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (PollAsyncDeleteStatus(pending.future, pending.ready) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(std::future_status::ready, PollAsyncDeleteStatus(pending.future, pending.ready));
+    ASSERT_EQ(std::future_status::ready, pending.future.wait_for(std::chrono::seconds::zero()));
     gc->RunOneTick();
     EXPECT_TRUE(gc->inflight_deletes_.empty());
     EXPECT_EQ(2, scan_calls.size());

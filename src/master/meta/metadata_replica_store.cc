@@ -34,13 +34,14 @@ void AddLocationUsage(const CacheLocationConstPtr &location, Usage &usage) {
     }
     uint64_t bytes = 0;
     if (!location->GetValidatedTotalSize(bytes)) {
-        for (const auto &spec : location->location_specs()) {
-            StandardUri uri;
+        std::string scratch;
+        for (size_t i = 0; i < location->SpecCount(); ++i) {
             uint64_t size = 0;
-            if (uri.Parse(spec.uri()) && uri.Valid()) {
-                uri.GetParamAs("size", size);
-                bytes += size;
+            if (!location->TryGetSpecSize(i, size)) {
+                size = 0;
+                StandardUri::ExtractValidParamAs<uint64_t>(location->SpecUriView(i, scratch), "size", size);
             }
+            bytes += size;
         }
     }
     usage[index] += bytes;
@@ -631,8 +632,7 @@ ErrorCode MetadataReplicaStore::ApplyBatchInternal(const std::string &instance_i
             if (bytes > (16u << 20)) {
                 return EC_OUT_OF_LIMIT;
             }
-            if (codec.DeserializeFieldMap(
-                    mutation.Fields(), decoded[i].locations, &decoded[i].properties, nullptr, nullptr) != EC_OK) {
+            if (codec.DeserializeFieldMap(mutation.Fields(), decoded[i].locations, &decoded[i].properties) != EC_OK) {
                 return EC_BADARGS;
             }
             switch (mutation.kind) {

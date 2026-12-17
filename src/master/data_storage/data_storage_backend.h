@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,6 +18,8 @@
 
 namespace kv_cache_manager {
 
+class LocationSpecStorage;
+
 struct StorageCapacitySnapshot {
     // -1 is unknown; a successful zero is authoritative.
     int64_t capacity = -1;
@@ -25,6 +28,58 @@ struct StorageCapacitySnapshot {
     DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
 
     bool HasKnownCapacity() const { return capacity >= 0 && (refresh_code == EC_OK || last_success_time_s > 0); }
+};
+
+// Cached observation of the backend's baseline in-flight reclaim load capacity.
+// Backends without dynamic reclaim load reporting keep `reported == false`,
+// meaning no backend-reported baseline limit is imposed (KVCM static limits apply).
+// When `reported == true`:
+//   - A zero value on either dimension (`max_inflight_locations == 0` or
+//     `max_inflight_bytes == 0`, e.g., zero healthy storage nodes) enters
+//     single-Location probe mode (admitting at most 1 Location at a time).
+//   - Use `UINT64_MAX` on a dimension when reporting the other dimension
+//     without imposing a backend cap on that dimension (KVCM hard limits apply).
+struct StorageReclaimCapacity {
+    bool reported = false;
+    uint64_t max_inflight_locations = 0;
+    uint64_t max_inflight_bytes = 0;
+    std::chrono::steady_clock::time_point observed_at{};
+};
+
+enum class DataStorageDeleteOutcome : uint8_t {
+    // Deleted or terminal ordinary error; caller may proceed with metadata cleanup.
+    kDeleted = 0,
+    // Refused due to backend backpressure without side effects; caller should back off and retry.
+    kBusy = 1,
+    // Physical release stopped. Only an active reclaim task may conditionally clean up admitted metadata.
+    kRetained = 2,
+    // Terminal storage failure. Report it, then conditionally retire the original metadata.
+    kFailed = 3,
+    // Transient route failure, explicitly not dispatched. Retry without capacity feedback.
+    kRouteUnavailable = 4,
+};
+
+struct DataStorageDeleteItemResult {
+    DataStorageDeleteOutcome outcome = DataStorageDeleteOutcome::kDeleted;
+    ErrorCode error = EC_OK;
+    const char *retain_reason = nullptr; // Stable diagnostic label for retained and failed targets.
+};
+
+struct DataStorageDeleteResult {
+    std::vector<DataStorageDeleteItemResult> items; // 1:1 with input storage_uris.
+    size_t requests_sent = 0;
+    size_t busy_count = 0;
+    uint64_t retry_after_ms = 0;
+    bool recovery_confirmed = false;
+};
+
+// Explicit 1-argument constructor prevents `{}` or `nullptr` from becoming ambiguous
+// with the ordinary `Delete(uris, trace_id, std::function<void()> cb)` overload.
+struct DataStorageDeleteOptions {
+    explicit DataStorageDeleteOptions(std::function<bool()> can_send_cb) : can_send(std::move(can_send_cb)) {}
+    std::function<bool()> can_send;
+    // A backend that checks the dispatch gate per request can report an expired retry explicitly.
+    std::chrono::steady_clock::time_point retry_deadline = std::chrono::steady_clock::time_point::max();
 };
 
 struct DataStorageCreateRequest {
@@ -125,6 +180,17 @@ public:
         snapshot.refresh_code = EC_UNIMPLEMENTED;
         return snapshot;
     }
+    // Whether this backend participates in adaptive reclaim admission and backpressure-aware Delete.
+    virtual bool SupportsAdaptiveReclaim() const { return false; }
+    // Read a cached observation of the backend's baseline in-flight reclaim load capacity.
+    // Must perform no network/disk I/O.
+    virtual StorageReclaimCapacity GetReclaimCapacity() const { return {}; }
+    // Whether ordinary Delete(uris, trace_id, cb) can safely release `raw_uri`.
+    // Backends whose ordinary Delete drops allocation identity override this to reject identified URIs.
+    virtual bool SupportsOrdinaryDelete(const std::string &raw_uri) const {
+        (void)raw_uri;
+        return true;
+    }
     inline bool IsOpen() const { return is_open_.load(std::memory_order_relaxed); }
     inline void SetOpen(bool open) { is_open_.store(open, std::memory_order_relaxed); }
     virtual void SetAvailable(bool available) { is_available_.store(available, std::memory_order_release); }
@@ -137,10 +203,9 @@ public:
 
     // True while the backend still serves reads but can no longer reclaim
     // physical objects because its write path is down (read-only degradation).
-    // Existence verdicts are untrustworthy in this state and a delete cannot
-    // free space, so callers must defer metadata cleanup instead of dropping
-    // metadata and leaking storage. Backends without a read-only degraded mode
-    // keep the default false, which preserves their existing cleanup behaviour.
+    // Defer new eviction and GC candidates while existence verdicts are
+    // untrustworthy. Degradation after admission stops further Free requests
+    // but does not prevent conditional cleanup of the original metadata.
     virtual bool InReadOnlyMode() { return false; }
 
     std::shared_ptr<DataStorageMetricsCollector> GetMetricsCollector() { return metrics_collector_; }
@@ -190,6 +255,50 @@ public:
     }
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
+    // Structured Delete overload supporting backpressure feedback and per-item outcomes.
+    // The default implementation delegates to ordinary Delete() when `options.can_send` permits dispatch.
+    virtual DataStorageDeleteResult Delete(const std::vector<DataStorageUri> &storage_uris,
+                                           const std::string &trace_id,
+                                           const DataStorageDeleteOptions &options) {
+        DataStorageDeleteResult result;
+        result.items.resize(storage_uris.size());
+        if (storage_uris.empty()) {
+            return result;
+        }
+        if (options.can_send && !options.can_send()) {
+            for (auto &item : result.items) {
+                item = {DataStorageDeleteOutcome::kRetained, EC_ERROR, nullptr};
+            }
+            return result;
+        }
+        std::vector<DataStorageUri> ordinary_uris;
+        std::vector<size_t> ordinary_indices;
+        ordinary_uris.reserve(storage_uris.size());
+        ordinary_indices.reserve(storage_uris.size());
+        for (size_t i = 0; i < storage_uris.size(); ++i) {
+            if (!SupportsOrdinaryDelete(storage_uris[i].ToUriString())) {
+                result.items[i] = {
+                    DataStorageDeleteOutcome::kRetained, EC_UNIMPLEMENTED, "ordinary_delete_unsupported"};
+                continue;
+            }
+            ordinary_uris.push_back(storage_uris[i]);
+            ordinary_indices.push_back(i);
+        }
+        if (ordinary_uris.empty()) {
+            return result;
+        }
+        result.requests_sent = 1;
+        const auto codes = Delete(ordinary_uris, trace_id, nullptr);
+        for (size_t j = 0; j < ordinary_indices.size(); ++j) {
+            if (j >= codes.size()) {
+                result.items[ordinary_indices[j]] = {
+                    DataStorageDeleteOutcome::kRetained, EC_ERROR, "incomplete_result"};
+                continue;
+            }
+            result.items[ordinary_indices[j]] = {DataStorageDeleteOutcome::kDeleted, codes[j], nullptr};
+        }
+        return result;
+    }
     virtual std::vector<bool> Exist(const std::vector<DataStorageUri> &storage_uris) = 0;
     // A low-latency version of Exist(). Implementations must return ASAP, or conservatively
     // return false-positive results (e.g., all true) when low latency cannot be guaranteed.
@@ -197,6 +306,11 @@ public:
     // not be retained after returning or captured by asynchronous callbacks.
     virtual std::vector<bool> MightExist(const std::vector<std::string_view> &storage_uris) {
         return std::vector<bool>(storage_uris.size(), true);
+    }
+    virtual bool SupportsMightExistSpecs() const noexcept { return false; }
+    // Return one result per location in input order. The pointers are borrowed only for this call.
+    virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        return std::vector<bool>(storages.size(), true);
     }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;

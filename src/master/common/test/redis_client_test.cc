@@ -713,6 +713,58 @@ TEST_F(RedisClientTest, TestRand) {
     }
 }
 
+TEST_F(RedisClientTest, TestRandEarlyReturn) {
+    EXPECT_CALL(*redis_client_, IsContextOk()).WillRepeatedly(Return(true));
+    const std::vector<CmdArgs> expected_cmds(20, CmdArgs{"RANDOMKEY"});
+    {
+        // Default 90%: count=10 -> threshold=9; 9 hits in round 1 returns without a 2nd RTT.
+        redis_client_->randomkey_early_return_pct_ = RedisClient::kDefaultRandomKeyEarlyReturnPct;
+        std::vector<ReplyUPtr> replies;
+        for (int i = 0; i < 9; ++i) {
+            replies.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "instance1:key" + std::to_string(i)));
+        }
+        for (int i = 9; i < 20; ++i) {
+            replies.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "other:key" + std::to_string(i)));
+        }
+        EXPECT_CALL(*redis_client_, TryExecPipeline(ElementsAreArray(expected_cmds)))
+            .WillOnce(Return(ByMove(std::move(replies))));
+
+        std::vector<std::string> keys;
+        ASSERT_EQ(EC_OK, redis_client_->Rand("instance1:", 10, keys));
+        EXPECT_EQ(9u, keys.size());
+    }
+    {
+        // Disabled (0): 9 hits out of 10 still triggers a 2nd pipeline round to fill the remaining key.
+        redis_client_->randomkey_early_return_pct_ = 0;
+        std::vector<ReplyUPtr> round1;
+        for (int i = 0; i < 9; ++i) {
+            round1.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "instance1:key" + std::to_string(i)));
+        }
+        for (int i = 9; i < 20; ++i) {
+            round1.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "other:key" + std::to_string(i)));
+        }
+        std::vector<ReplyUPtr> round2;
+        round2.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "instance1:key9"));
+        for (int i = 1; i < 20; ++i) {
+            round2.emplace_back(MakeFakeReply(REDIS_REPLY_STRING, "other:key" + std::to_string(i)));
+        }
+        EXPECT_CALL(*redis_client_, TryExecPipeline(ElementsAreArray(expected_cmds)))
+            .WillOnce(Return(ByMove(std::move(round1))))
+            .WillOnce(Return(ByMove(std::move(round2))));
+
+        std::vector<std::string> keys;
+        ASSERT_EQ(EC_OK, redis_client_->Rand("instance1:", 10, keys));
+        EXPECT_EQ(10u, keys.size());
+    }
+    {
+        // Non-positive count returns immediately with no Redis calls.
+        std::vector<std::string> keys{"stale"};
+        EXPECT_CALL(*redis_client_, TryExecPipeline(_)).Times(0);
+        ASSERT_EQ(EC_OK, redis_client_->Rand("instance1:", 0, keys));
+        EXPECT_TRUE(keys.empty());
+    }
+}
+
 TEST_F(RedisClientTest, TestKeysAndFieldsWithSpaces) {
     EXPECT_CALL(*redis_client_, IsContextOk()).WillRepeatedly(Return(true));
 

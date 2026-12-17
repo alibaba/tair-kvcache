@@ -238,32 +238,49 @@ static MarkInfo ParseMarkFromProperties(const PropertyMap &props, int64_t now_ms
 // 收集目标 storage 上指定 status 的 location 联合覆盖的 spec name 集合。
 // 一次 O(L·S) 扫描替代旧的 per-location 全覆盖判断（O(L²·S²)）。
 std::unordered_set<std::string> CollectCoveredSpecNames(const CacheLocationMap &loc_map,
-    const std::string &storage_name,
-    std::initializer_list<CacheLocationStatus> statuses) {
+                                                        const std::string &storage_name,
+                                                        std::initializer_list<CacheLocationStatus> statuses) {
+    std::string scratch;
     std::unordered_set<std::string> covered;
     for (const auto &[_, loc_ptr] : loc_map) {
         if (!loc_ptr || std::find(statuses.begin(), statuses.end(), loc_ptr->status()) == statuses.end()) {
             continue;
         }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            if (DataStorageUri uri(spec.uri()); uri.Valid() && uri.GetHostName() == storage_name) {
-                covered.insert(spec.name());
+        for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
+            std::string_view host;
+            if ((loc_ptr->TryGetSpecHostName(i, host) ||
+                 StandardUri::ExtractHostName(loc_ptr->SpecUriView(i, scratch), host)) &&
+                host == storage_name) {
+                covered.insert(loc_ptr->SpecName(i));
             }
         }
     }
     return covered;
 }
 
+std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
+    std::vector<LocationSpec> specs;
+    specs.reserve(location.SpecCount());
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        specs.push_back(location.CopyLocationSpec(i));
+    }
+    return specs;
+}
+
 std::vector<const CacheLocation *> FindLocationsOnStorage(const CacheLocationMap &loc_map,
                                                           const std::string &storage_name,
                                                           std::initializer_list<CacheLocationStatus> statuses) {
+    std::string scratch;
     std::vector<const CacheLocation *> locations;
     for (const auto &[_, loc_ptr] : loc_map) {
         if (!loc_ptr || std::find(statuses.begin(), statuses.end(), loc_ptr->status()) == statuses.end()) {
             continue;
         }
-        for (const auto &spec : loc_ptr->location_specs()) {
-            if (DataStorageUri uri(spec.uri()); uri.Valid() && uri.GetHostName() == storage_name) {
+        for (size_t i = 0; i < loc_ptr->SpecCount(); ++i) {
+            std::string_view host;
+            if ((loc_ptr->TryGetSpecHostName(i, host) ||
+                 StandardUri::ExtractHostName(loc_ptr->SpecUriView(i, scratch), host)) &&
+                host == storage_name) {
                 locations.push_back(loc_ptr.get());
                 break;
             }
@@ -332,11 +349,6 @@ ErrorCode MigrationManager::CheckTargetStorageAdmission(const std::string &trace
                                                         const std::string &instance_group_name,
                                                         const std::string &instance_id,
                                                         const std::string &target_storage_name) const {
-    const std::shared_ptr<MetaIndexer> operation_indexer = GetIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        return EC_UNIMPLEMENTED;
-    }
-
     if (data_storage_manager_ == nullptr || target_storage_name.empty()) {
         return EC_BADARGS;
     }
@@ -503,10 +515,6 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
         return EC_INSTANCE_NOT_EXIST;
     }
 
-    if (!indexer->SupportsWriteSession()) {
-        return EC_UNIMPLEMENTED;
-    }
-
     // 1. 读取源 location specs + create_time。
     // 如果调用方已在 admission 阶段取得 src_specs，直接使用并跳过冗余 BatchGetLocation；
     // public 单条 Submit 仍允许不带快照，此时在这里重读源 location。private BatchSubmit 不走本函数。
@@ -546,11 +554,11 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                           src_location.status());
             return EC_MISMATCH;
         }
-        if (src_location.location_specs().empty()) {
+        if (!src_location.HasSpecs()) {
             KVCM_LOG_WARN("[%s] source location %s has no specs", trace_id.c_str(), request.src_location_id.c_str());
             return EC_ERROR;
         }
-        request.src_specs = src_location.location_specs();
+        request.src_specs = CopySourceSpecs(src_location);
         request.src_cache_key_meta = src_location.cache_key_meta();
         request.src_create_time = src_location.create_time();
         src_specs_ptr = &request.src_specs;
@@ -620,7 +628,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
         allocated_for_rollback.push_back(dst_uri);
         out_src_uris.push_back(src_uri);
         out_dst_uris.push_back(dst_uri);
-        LocationSpec dst_spec(src_spec.name_handle(), dst_uri.ToUriString());
+        LocationSpec dst_spec(src_spec.name_id(), dst_uri.ToUriString());
         dst_spec.set_checksum(src_spec.checksum());
         dst_specs.push_back(std::move(dst_spec));
     }
@@ -1084,7 +1092,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     // 收集 eligible requests 的 src_specs → 构建 dst_key 列表 → 按 (dst_storage, size) 分组 batch Create。
     // 每个 item 的 src_uris/dst_uris 按原 request 的 spec 顺序保存。
     auto indexer = meta_indexer_manager_ ? meta_indexer_manager_->GetMetaIndexer(first_req.instance_id) : nullptr;
-    if (!indexer || !indexer->SupportsWriteSession()) {
+    if (!indexer) {
         release_all_preparing();
         return collect_results();
     }
@@ -1182,7 +1190,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item.src_uris.push_back(e.src_uri);
                 item.dst_uris.push_back(create_results[j].second);
                 const auto &src_spec = item.request.src_specs[e.spec_idx];
-                LocationSpec dst_spec(src_spec.name_handle(), create_results[j].second.ToUriString());
+                LocationSpec dst_spec(src_spec.name_id(), create_results[j].second.ToUriString());
                 dst_spec.set_checksum(src_spec.checksum());
                 item.dst_specs.push_back(std::move(dst_spec));
             } else {
@@ -1528,7 +1536,7 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
     // 便于区分"快速失败"与"跑很久才失败"。
     const int64_t duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
-                                    .count();
+            .count();
     if (metrics_enabled_) {
         ++m_tasks_completed_failed_;
     }
@@ -1600,7 +1608,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     stat_copy_completed_.fetch_add(1, std::memory_order_relaxed);
     const int64_t duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
-                                    .count();
+            .count();
     if (metrics_enabled_) {
         ++m_tasks_completed_success_;
         m_copy_bytes_total_ += ctx.total_bytes;
@@ -1810,10 +1818,6 @@ ErrorCode MigrationManager::MarkForTieredWrite(const std::string &instance_id,
     }
     if (dst_storage_name.empty() || block_keys.empty()) {
         return EC_OK;
-    }
-    const std::shared_ptr<MetaIndexer> operation_indexer = GetIndexer(instance_id);
-    if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
-        return EC_UNIMPLEMENTED;
     }
     // 新 Mark 只写入当前可分配的 target；已存在 Mark 遇到 quota 满或 unavailable 时由消费
     // 路径暂时忽略并保留，待容量/可用性恢复后自愈。
@@ -2156,7 +2160,7 @@ void MigrationManager::CompleteCancelledTask(const CopyTaskContext &ctx, bool re
     // 被取消任务无论底层 copy 成/败一律记 cancelled（用户意图优先）。
     const int64_t duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ctx.submit_time)
-                                    .count();
+            .count();
     if (metrics_enabled_) {
         ++m_tasks_completed_cancelled_;
     }
@@ -2537,9 +2541,12 @@ MigrationManager::CopyAdmission MigrationManager::CheckCopyAdmission(const std::
         loc_map, dst_storage_name, {CacheLocationStatus::CLS_SERVING, CacheLocationStatus::CLS_WRITING});
 
     auto specs_covered_by = [](const CacheLocation &src, const std::unordered_set<std::string> &covered) {
-        return std::all_of(src.location_specs().begin(), src.location_specs().end(), [&covered](const auto &spec) {
-            return covered.count(spec.name()) > 0;
-        });
+        for (size_t i = 0; i < src.SpecCount(); ++i) {
+            if (covered.count(src.SpecName(i)) == 0) {
+                return false;
+            }
+        }
+        return true;
     };
 
     bool all_sources_covered_by_serving = true;
@@ -2609,10 +2616,10 @@ std::size_t MigrationManager::PendingAsyncMigrationPrepareCountForTest() const {
 std::size_t MigrationManager::PendingAsyncMigrationPrepareCountForGroup(const std::string &instance_group_name) const {
     std::lock_guard<std::mutex> lock(async_prepare_mutex_);
     return static_cast<std::size_t>(std::count_if(pending_async_prepare_jobs_.begin(),
-                      pending_async_prepare_jobs_.end(),
-                      [&instance_group_name](const AsyncMigrationPrepareKey &key) {
-                          return key.instance_group_name == instance_group_name;
-                      }));
+                                                  pending_async_prepare_jobs_.end(),
+                                                  [&instance_group_name](const AsyncMigrationPrepareKey &key) {
+                                                      return key.instance_group_name == instance_group_name;
+                                                  }));
 }
 
 void MigrationManager::FinishAsyncMigrationPrepare(const AsyncMigrationPrepareKey &key) {
@@ -2886,12 +2893,12 @@ MigrationManager::MigrateResult MigrationManager::MigrateCache(RequestContext *r
 
 MigrationManager::DispatchBatchResult
 MigrationManager::DispatchMigrationBatch(const std::string &trace_id,
-    const std::string &instance_id,
-    const std::string &src_name,
-    const std::string &dst_name,
-    const std::vector<int64_t> &batch,
-    const std::vector<CacheLocationMap> &loc_maps,
-    const DispatchBatchParams &params) {
+                                         const std::string &instance_id,
+                                         const std::string &src_name,
+                                         const std::string &dst_name,
+                                         const std::vector<int64_t> &batch,
+                                         const std::vector<CacheLocationMap> &loc_maps,
+                                         const DispatchBatchParams &params) {
     DispatchBatchResult result;
     if (batch.empty() || loc_maps.size() != batch.size()) {
         return result;
@@ -2911,12 +2918,12 @@ MigrationManager::DispatchMigrationBatch(const std::string &trace_id,
 
 MigrationManager::DispatchBatchResult
 MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string &trace_id,
-    const std::string &instance_id,
-    const std::string &src_name,
-    const std::string &dst_name,
-    const std::vector<int64_t> &batch,
-    const std::vector<CacheLocationMap> &loc_maps,
-    const DispatchBatchParams &params) {
+                                                              const std::string &instance_id,
+                                                              const std::string &src_name,
+                                                              const std::string &dst_name,
+                                                              const std::vector<int64_t> &batch,
+                                                              const std::vector<CacheLocationMap> &loc_maps,
+                                                              const DispatchBatchParams &params) {
     DispatchBatchResult result;
     if (batch.empty() || loc_maps.size() != batch.size()) {
         return result;
@@ -2965,9 +2972,9 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
         // byte admission succeed. Let BatchSubmit inspect the remaining batch
         // after an oversized candidate, while retaining the soft cap for legacy
         // internal callers that do not provide a group hard limit.
-        const bool try_copy = params.do_copy &&
-                              (params.copy_limit.enabled() ? params.max_copy_slots != 0
-                                                           : copy_reqs.size() < params.max_copy_slots);
+        const bool try_copy =
+            params.do_copy &&
+            (params.copy_limit.enabled() ? params.max_copy_slots != 0 : copy_reqs.size() < params.max_copy_slots);
         const auto admission = CheckCopyAdmission(instance_id, block_key, loc_maps[i], src_name, dst_name);
         if (admission.status != CopyAdmissionStatus::kAccept || admission.src_location == nullptr) {
             continue;
@@ -2984,7 +2991,7 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
             req.copy_execution_mode = params.copy_execution_mode;
             req.copy_max_inflight_bytes = params.copy_max_inflight_bytes;
             req.async_copy_options = params.async_copy_options;
-            req.src_specs = admission.src_location->location_specs();
+            req.src_specs = CopySourceSpecs(*admission.src_location);
             req.src_cache_key_meta = admission.src_location->cache_key_meta();
             req.src_create_time = admission.src_location->create_time();
             copy_block_keys.push_back(block_key);

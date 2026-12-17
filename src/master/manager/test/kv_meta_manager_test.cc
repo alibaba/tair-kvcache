@@ -29,6 +29,7 @@
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/kv_meta_manager.h"
 #include "src/master/manager/startup_config_loader.h"
@@ -411,6 +412,9 @@ protected:
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init(2, 100, 100, 100, 100, 16, DeleteConfig()));
+        // These tests replace live backends with test doubles. Join the metrics
+        // reader before any replacement can destroy a backend it is sampling.
+        cache_manager_->metrics_recorder()->Stop();
 
         StartupConfigLoader loader;
         ASSERT_TRUE(loader.Init(registry_manager_));
@@ -673,11 +677,12 @@ TEST_F(KvMetaManagerTest, LostCleanupDeleteReplyRefundsOnlyItsReservation) {
     const auto deletes_before = pace_backend_->delete_count();
     fault->lose_delete_reply_once.store(true);
     EXPECT_NE(EC_OK, manager_->FinishWrite(&context_, kDefaultInstance, start.write_session_id, {true}));
-    ASSERT_TRUE(WaitUntil([&]() {
-                    return Indexer(kDefaultInstance)->GetStorageUsage() == 100 &&
-                           pace_backend_->delete_count() > deletes_before;
-                },
-                          std::chrono::seconds(4)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            return Indexer(kDefaultInstance)->GetStorageUsage() == 100 &&
+                   pace_backend_->delete_count() > deletes_before;
+        },
+        std::chrono::seconds(4)));
     const auto [ec, values] = manager_->Get(&context_, kDefaultInstance, {"keep", "uncertain"});
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(2u, values.size());
@@ -1136,7 +1141,7 @@ TEST_F(KvMetaManagerTest, RegistrySeparatesBothRegistrationOrdersAndPendingRemov
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context_, ordinary_group));
     const auto ordinary = [&](const std::string &group_name, const std::string &id) {
         return registry_manager_->RegisterInstance(
-            &context_, group_name, id, 16, {LocationSpecInfo("block", 16)}, ModelDeployment{}, {}, 0, std::nullopt);
+            &context_, group_name, id, 16, {LocationSpecInfo("block", 16)}, ModelDeployment{}, {}, 0);
     };
     EXPECT_EQ(EC_CONFIG_ERROR, ordinary("default", "ordinary-after-object"));
     ASSERT_EQ(EC_OK, ordinary("ordinary-group", "ordinary-first"));
@@ -1151,7 +1156,7 @@ TEST_F(KvMetaManagerTest, RegistrySeparatesBothRegistrationOrdersAndPendingRemov
                                                   object->location_spec_infos(),
                                                   object->model_deployment(),
                                                   object->location_spec_groups(),
-                                                  object->default_query_type(), false));
+                                                  object->default_query_type()));
     ASSERT_EQ(EC_OK,
               registry_manager_->BeginRemoveInstance(&context_, KvMetaManager::InternalInstanceId(kDefaultInstance)));
     EXPECT_EQ(EC_CONFIG_ERROR, ordinary("default", "ordinary-during-removal"));
@@ -1180,7 +1185,7 @@ TEST_F(KvMetaManagerTest, RegistryAtomicallyRejectsConcurrentMixedRegistration) 
                                                        {LocationSpecInfo("block", 16)},
                                                        ModelDeployment{},
                                                        {},
-                                                       0, std::nullopt);
+                                                       0);
         });
         auto generic_object = std::async(std::launch::async, [&]() {
             RequestContext context("register-object");
@@ -1192,7 +1197,7 @@ TEST_F(KvMetaManagerTest, RegistryAtomicallyRejectsConcurrentMixedRegistration) 
                                                        object->location_spec_infos(),
                                                        object->model_deployment(),
                                                        object->location_spec_groups(),
-                                                       object->default_query_type(), false);
+                                                       object->default_query_type());
         });
         ready.set_value();
         const auto ordinary_ec = ordinary.get();
@@ -1453,7 +1458,9 @@ TEST_F(KvMetaLimitedReclaimerTest, SlowDeleteHonorsLimitsAndExpiresCreditWithout
     const MetricsTags tags{{"instance_group", "limited"}};
     const bool timed_out = WaitUntil(
         [&]() {
-            return metrics_registry_
+            // The timeout starts at submission. The delete worker may still be queued.
+            return pace_backend_->delete_calls() > 0 &&
+                   metrics_registry_
                            ->GetCounter(
                                "kv_meta.reclaim.stage_count",
                                {{"instance_group", "limited"}, {"stage", "delete_timeout"}, {"status", "error"}})
@@ -1550,17 +1557,17 @@ TEST_F(KvMetaManagerTest, PendingKeysAreSkippedBeforeReadingReclaimCandidateMeta
         Commit("pending-instance", "object-" + std::to_string(i), 23);
     }
     const MetricsTags tags{{"instance_group", "pending-filter"}};
-    const bool submitted = WaitUntil([&]() {
-        return metrics_registry_->GetCounter("kv_meta.reclaim.submitted_objects_total", tags).Get() == 64;
-    }, std::chrono::seconds(2));
+    const bool submitted = WaitUntil(
+        [&]() { return metrics_registry_->GetCounter("kv_meta.reclaim.submitted_objects_total", tags).Get() == 64; },
+        std::chrono::seconds(2));
     const auto repeated_reads = local->deleting_reads.load();
     release.set_value();
     EXPECT_TRUE(blocked);
     EXPECT_TRUE(submitted);
     EXPECT_EQ(0u, repeated_reads);
-    EXPECT_TRUE(WaitUntil([&]() {
-        return metrics_registry_->GetCounter("kv_meta.reclaim.deleted_objects_total", tags).Get() == 64;
-    }, std::chrono::seconds(2)));
+    EXPECT_TRUE(WaitUntil(
+        [&]() { return metrics_registry_->GetCounter("kv_meta.reclaim.deleted_objects_total", tags).Get() == 64; },
+        std::chrono::seconds(2)));
 }
 
 TEST_F(KvMetaManagerTest, ReclaimerMovesPastAFullSampleOfStaleKeys) {
@@ -1678,10 +1685,12 @@ TEST_F(KvMetaManagerTest, ReclaimerHonorsPhysicalDeleteDelay) {
     ASSERT_EQ(EC_OK, cache_manager_->cache_reclaimer()->SetBatchingSize(&context_, 8));
     ASSERT_TRUE(manager_->ResumeMaintenance());
 
-    ASSERT_TRUE(WaitUntil([&]() {
-        auto [ec, values] = manager_->Get(&context_, kInstance, {"old", "new"});
-        return ec == EC_OK && (!values[0].found || !values[1].found);
-    }, std::chrono::seconds(3)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            auto [ec, values] = manager_->Get(&context_, kInstance, {"old", "new"});
+            return ec == EC_OK && (!values[0].found || !values[1].found);
+        },
+        std::chrono::seconds(3)));
     EXPECT_EQ(0u, pace_backend_->delete_count());
     EXPECT_EQ(90u, Indexer(kInstance)->GetStorageUsage());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1722,12 +1731,15 @@ TEST_F(KvMetaManagerTest, ReclaimerBatchesInstancesBeforeOneGracePeriod) {
     EXPECT_EQ(0u, pace_backend_->delete_count());
     ASSERT_TRUE(WaitUntil([&]() { return pace_backend_->delete_count() == 3; }, std::chrono::seconds(3)));
     ASSERT_TRUE(WaitUntil(all_deleted, std::chrono::seconds(2)));
-    ASSERT_TRUE(WaitUntil([&]() {
-        return metrics_registry_->GetCounter("kv_meta.reclaim.stage_count",
-                                             {{"instance_group", "multi-reclaim"},
-                                              {"stage", "delete_complete"},
-                                              {"status", "success"}}).Get() == 3;
-    }, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            return metrics_registry_
+                       ->GetCounter(
+                           "kv_meta.reclaim.stage_count",
+                           {{"instance_group", "multi-reclaim"}, {"stage", "delete_complete"}, {"status", "success"}})
+                       .Get() == 3;
+        },
+        std::chrono::seconds(2)));
     manager_->DoCleanup();
     const auto counter = [&](const std::string &stage, const std::string &status) {
         return metrics_registry_
@@ -1749,14 +1761,17 @@ TEST_F(KvMetaManagerTest, PhysicalDeleteFailureIsDistinctFromLogicalReclaimProgr
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
     ASSERT_TRUE(manager_->ResumeMaintenance());
     ASSERT_TRUE(WaitUntil([&]() { return pace_backend_->delete_calls() > 0; }, std::chrono::seconds(3)));
-    ASSERT_TRUE(WaitUntil([&]() { return Indexer("physical-instance")->GetStorageUsage() == 0; },
-                          std::chrono::seconds(2)));
-    ASSERT_TRUE(WaitUntil([&]() {
-        return metrics_registry_->GetCounter("kv_meta.reclaim.stage_count",
-                                             {{"instance_group", "physical-failure"},
-                                              {"stage", "delete_complete"},
-                                              {"status", "error"}}).Get() == 1;
-    }, std::chrono::seconds(2)));
+    ASSERT_TRUE(
+        WaitUntil([&]() { return Indexer("physical-instance")->GetStorageUsage() == 0; }, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            return metrics_registry_
+                       ->GetCounter(
+                           "kv_meta.reclaim.stage_count",
+                           {{"instance_group", "physical-failure"}, {"stage", "delete_complete"}, {"status", "error"}})
+                       .Get() == 1;
+        },
+        std::chrono::seconds(2)));
     const auto [ec, values] = manager_->Get(&context_, "physical-instance", {"object"});
     EXPECT_EQ(EC_OK, ec);
     ASSERT_EQ(1u, values.size());
@@ -1780,11 +1795,13 @@ TEST_F(KvMetaManagerTest, DemotionDuringMultiInstanceGraceRetainsAllAllocations)
     Commit("cancel-b", "object", 45);
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
     ASSERT_TRUE(manager_->ResumeMaintenance());
-    ASSERT_TRUE(WaitUntil([&]() {
-        auto [a_ec, a] = manager_->Get(&context_, "cancel-a", {"object"});
-        auto [b_ec, b] = manager_->Get(&context_, "cancel-b", {"object"});
-        return a_ec == EC_OK && b_ec == EC_OK && !a[0].found && !b[0].found;
-    }, std::chrono::seconds(3)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            auto [a_ec, a] = manager_->Get(&context_, "cancel-a", {"object"});
+            auto [b_ec, b] = manager_->Get(&context_, "cancel-b", {"object"});
+            return a_ec == EC_OK && b_ec == EC_OK && !a[0].found && !b[0].found;
+        },
+        std::chrono::seconds(3)));
     manager_->DoCleanup();
     EXPECT_EQ(0u, pace_backend_->delete_calls());
     EXPECT_EQ(0u, pace_backend_->delete_count());
@@ -1846,8 +1863,8 @@ TEST_F(KvMetaManagerTest, CancelThenResumeRestartsExpiryAndReclamationWithoutCle
     const auto before = pace_backend_->delete_count();
     Commit("restart-instance", "reclaim-after-restart", 90);
     EXPECT_TRUE(WaitUntil([&]() { return pace_backend_->delete_count() > before; }, std::chrono::seconds(3)));
-    EXPECT_TRUE(WaitUntil([&]() { return Indexer("restart-instance")->GetStorageUsage() == 0; },
-                          std::chrono::seconds(2)));
+    EXPECT_TRUE(
+        WaitUntil([&]() { return Indexer("restart-instance")->GetStorageUsage() == 0; }, std::chrono::seconds(2)));
 }
 
 TEST_F(KvMetaManagerTest, DelayedLocalHitCannotReturnDeletedLocation) { CheckDelayedLocalHit(false); }
@@ -2077,10 +2094,12 @@ TEST_F(KvMetaManagerTest, CancelInterruptsReclaimerGrace) {
     Commit("cancel-reclaim-instance", "object", 90);
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
     ASSERT_TRUE(manager_->ResumeMaintenance());
-    ASSERT_TRUE(WaitUntil([&]() {
-        auto [ec, values] = manager_->Get(&context_, "cancel-reclaim-instance", {"object"});
-        return ec == EC_OK && !values[0].found;
-    }, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            auto [ec, values] = manager_->Get(&context_, "cancel-reclaim-instance", {"object"});
+            return ec == EC_OK && !values[0].found;
+        },
+        std::chrono::seconds(2)));
     EXPECT_EQ(EC_EXIST, manager_->StartWrite(&context_, "cancel-reclaim-instance", {"object"}, {90}, 30).first);
 
     auto stopped = std::async(std::launch::async, [&]() { manager_->DoCleanup(); });
@@ -2097,10 +2116,12 @@ TEST_F(KvMetaManagerTest, RecoveryUnblocksAKeyLeftDeletingWithoutReleasingItsOld
     ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, instance, original.write_session_id, {true}));
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
     ASSERT_TRUE(manager_->ResumeMaintenance());
-    ASSERT_TRUE(WaitUntil([&]() {
-        const auto [ec, objects] = manager_->Get(&context_, instance, {"object"});
-        return ec == EC_OK && objects.size() == 1 && !objects[0].found;
-    }, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            const auto [ec, objects] = manager_->Get(&context_, instance, {"object"});
+            return ec == EC_OK && objects.size() == 1 && !objects[0].found;
+        },
+        std::chrono::seconds(2)));
     ASSERT_EQ(EC_EXIST, manager_->StartWrite(&context_, instance, {"object"}, {90}, 30).first);
     manager_->DoCleanup();
 

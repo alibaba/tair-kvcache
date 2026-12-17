@@ -51,8 +51,7 @@ public:
     // Injected local serves as the sole backend for local, or the hot layer for cached.
     ErrorCode Init(const std::string &instance_id,
                    const std::shared_ptr<MetaStorageBackendConfig> &config,
-                   std::unique_ptr<MetaCacheBaseBackend> injected_local,
-                   const SharedLocationSpecName &simple_spec_name) noexcept;
+                   std::unique_ptr<MetaCacheBaseBackend> injected_local) noexcept;
 
     ErrorCode Open() noexcept;
     ErrorCode Close() noexcept;
@@ -320,7 +319,6 @@ private:
     uint32_t replication_lane_count_ = 1;
     uint64_t replication_sync_timeout_ms_ = 30000;
     std::shared_ptr<MetadataEncodingPipeline> encoding_pipeline_;
-    SharedLocationSpecName replication_simple_spec_name_;
     std::shared_ptr<MetadataMutationObserver> mutation_observer_;
     std::atomic<bool> mutation_observer_enabled_{false};
 

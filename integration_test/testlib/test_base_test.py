@@ -166,6 +166,19 @@ class RangedPortLeaseTest(unittest.TestCase):
             return base, holder
         self.fail('could not find an unused test port group')
 
+    def test_worker_ranges_cover_only_aligned_non_ephemeral_port_groups(self):
+        previous_end = 9999
+        for bucket in range(16):
+            with self.subTest(bucket=bucket), mock.patch(
+                    'integration_test.testlib.test_base.hash', return_value=bucket, create=True):
+                start, end = TestBase().get_hash_range('worker')
+                self.assertGreater(start, previous_end)
+                self.assertEqual(0, start % 5)
+                self.assertEqual(0, (end + 1) % 5)
+                self.assertGreaterEqual(end - start + 1, 5)
+                self.assertLess(end + 3000, 20000)
+                previous_end = end
+
     def test_last_bucket_stays_aligned_and_within_inclusive_range(self):
         for upper, anchor in ((19999, 19995), (19998, 19990)):
             with self.subTest(upper=upper), \

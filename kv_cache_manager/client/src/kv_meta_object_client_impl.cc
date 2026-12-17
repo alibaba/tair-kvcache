@@ -1,7 +1,7 @@
 #include "kv_cache_manager/client/src/kv_meta_object_client_impl.h"
 
+#include <algorithm>
 #include <chrono>
-#include <limits>
 #include <sys/stat.h>
 #include <thread>
 #include <unordered_set>
@@ -38,26 +38,6 @@ bool SameStorageUris(const UriStrVec &expected, const UriStrVec &actual) {
     return true;
 }
 
-ClientErrorCode ValidateBuffer(const BlockBuffer &buffer, std::uint64_t value_size) {
-    if (buffer.iovs.empty()) {
-        return ER_INVALID_PARAMS;
-    }
-    std::uint64_t buffer_size = 0;
-    for (const auto &iov : buffer.iovs) {
-        const auto base = reinterpret_cast<std::uintptr_t>(iov.base);
-        if (iov.ignore || iov.size == 0 || iov.base == nullptr ||
-            (iov.type != MemoryType::CPU && iov.type != MemoryType::GPU) || buffer_size > value_size ||
-            iov.size > value_size - buffer_size || iov.size > std::numeric_limits<std::uintptr_t>::max() - base) {
-            return ER_INVALID_LOCAL_BUFFERS;
-        }
-        buffer_size += iov.size;
-    }
-    if (buffer_size != value_size) {
-        return ER_INVALID_LOCAL_BUFFERS;
-    }
-    return ER_OK;
-}
-
 ClientErrorCode ValidateLocation(const KvMetaValueLocation &location, std::uint64_t size) {
     if (!IsKnownStorageType(location.type) || location.location_specs.size() != 1 ||
         location.location_specs[0].spec_name != kKvMetaValueSpecName || location.location_specs[0].uri.empty()) {
@@ -72,7 +52,8 @@ ClientErrorCode ValidateLocation(const KvMetaValueLocation &location, std::uint6
 std::pair<ClientErrorCode, std::unique_ptr<KvMetaObjectClient>>
 CreateObjectClient(const std::string &trace_id,
                    const KvMetaObjectClientConfig &config,
-                   const KvMetaMemoryRegistrations *memory_registrations) {
+                   const KvMetaMemoryRegistrations *memory_registrations,
+                   const KvMetaObjectClient::ResolveTransfer &resolve = {}) {
     if (config.instance_group.empty() || config.transfer_client_config.empty() || config.max_object_bytes == 0 ||
         config.max_object_bytes > kKvMetaMaxValueBytes || config.write_timeout_seconds <= 0 ||
         config.write_timeout_seconds > kKvMetaMaxWriteTimeoutSeconds ||
@@ -103,7 +84,13 @@ CreateObjectClient(const std::string &trace_id,
     InitParams transfer_init_params = config.transfer_init_params;
     transfer_init_params.storage_configs = std::move(storage_configs);
     std::unique_ptr<KvMetaTransferClient> transfer_client;
-    if (memory_registrations == nullptr) {
+    if (resolve) {
+        auto worker = resolve(transfer_init_params.storage_configs);
+        if (!worker) {
+            return {ER_INVALID_STORAGE_CONFIG, nullptr};
+        }
+        transfer_client = std::make_unique<KvMetaTransferClientImpl>(std::move(worker), config.max_object_bytes);
+    } else if (memory_registrations == nullptr) {
         transfer_client =
             KvMetaTransferClient::Create(config.transfer_client_config, transfer_init_params, config.max_object_bytes);
     } else {
@@ -118,30 +105,43 @@ CreateObjectClient(const std::string &trace_id,
     return {ER_OK, std::move(object_client)};
 }
 
+constexpr auto kRollbackBudget = std::chrono::seconds(3);
+
+} // namespace
+
+KvMetaObjectClientImpl::Clock::time_point KvMetaObjectClientImpl::RollbackDeadline() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return rollback_deadline_;
+}
+
 // Only SERVICE_BUSY confirms rejection before execution. Never replay an
 // ambiguous transport failure, PutStart, or the data transfer.
-ClientErrorCode FinishSession(KvMetaClient &client,
-                              const std::string &trace_id,
-                              const std::string &session_id,
-                              std::size_t count,
-                              ClientErrorCode outcome,
-                              std::chrono::steady_clock::time_point lease_deadline) {
+ClientErrorCode KvMetaObjectClientImpl::FinishSession(const std::string &trace_id,
+                                                      const std::string &session_id,
+                                                      std::size_t count,
+                                                      ClientErrorCode outcome,
+                                                      Clock::time_point lease_deadline,
+                                                      bool deferred) {
     if (session_id.empty() || count == 0) {
         return outcome;
     }
     try {
         const std::vector<bool> mask(count, outcome == ER_OK);
-        auto ec = client.FinishWrite(trace_id, session_id, mask);
-        for (int delay_ms = 1; ec == ER_SERVICE_BUSY && delay_ms <= 32; delay_ms *= 2) {
-            const auto retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
-            if (retry_at >= lease_deadline) {
-                break;
+        ClientErrorCode ec = ER_SDK_TIMEOUT;
+        for (int delay_ms = 1;; delay_ms *= 2) {
+            if (deferred) {
+                // Bound even a call dispatched just before Close starts its budget.
+                const auto deadline = std::min({lease_deadline, Clock::now() + kRollbackBudget, RollbackDeadline()});
+                if (Clock::now() >= deadline) break;
+                ec = metadata_client_->FinishWriteWithDeadline(trace_id, session_id, mask, deadline);
+            } else {
+                ec = metadata_client_->FinishWrite(trace_id, session_id, mask);
             }
+            if (ec != ER_SERVICE_BUSY || delay_ms > 32) break;
+            const auto retry_at = Clock::now() + std::chrono::milliseconds(delay_ms);
+            if (retry_at >= lease_deadline || (deferred && retry_at >= RollbackDeadline())) break;
             std::this_thread::sleep_until(retry_at);
-            if (std::chrono::steady_clock::now() >= lease_deadline) {
-                break;
-            }
-            ec = client.FinishWrite(trace_id, session_id, mask);
+            if (Clock::now() >= lease_deadline) break;
         }
         if (ec != ER_OK && outcome != ER_OK) {
             KVCM_LOG_WARN("KVMeta object rollback failed, original error [%d], rollback error [%d]",
@@ -155,8 +155,6 @@ ClientErrorCode FinishSession(KvMetaClient &client,
         return ER_INVALID_GRPCSTATUS;
     }
 }
-
-} // namespace
 
 std::uint32_t GetKvMetaObjectClientApiVersion() noexcept { return kKvMetaObjectClientApiVersion; }
 
@@ -172,6 +170,7 @@ KvMetaObjectClientImpl::KvMetaObjectClientImpl(std::unique_ptr<KvMetaClient> met
                                                std::int32_t write_timeout_seconds)
     : metadata_client_(std::move(metadata_client))
     , transfer_client_(std::move(transfer_client))
+    , supports_ranges_(transfer_client_ && transfer_client_->SupportsTransferRanges())
     , max_object_bytes_(max_object_bytes)
     , write_timeout_seconds_(write_timeout_seconds) {}
 
@@ -219,7 +218,7 @@ ClientErrorCode KvMetaObjectClientImpl::ValidateRequest(const std::vector<std::s
             return ER_INVALID_PARAMS;
         }
         batch_bytes += value_sizes[i];
-        const auto ec = ValidateBuffer(object_buffers[i], value_sizes[i]);
+        const auto ec = ValidateKvMetaBuffer(object_buffers[i], value_sizes[i], object_buffers.front().iovs.front().type);
         if (ec != ER_OK) {
             return ec;
         }
@@ -287,6 +286,10 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         return ER_CLIENT_NOT_EXISTS;
     }
 
+    // PutStart allocates storage. An unsupported adapter must never create a session.
+    if (!supports_ranges_) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
     ClientErrorCode start_ec = ER_INVALID_GRPCSTATUS;
     // Start the local retry budget before PutStart, never after the transfer.
     const auto lease_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(write_timeout_seconds_);
@@ -304,8 +307,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         return start_ec;
     }
     const auto finish = [&](std::size_t count, ClientErrorCode outcome) {
-        return FinishSession(
-            *metadata_client_, trace_id, start_result.write_session_id, count, outcome, lease_deadline);
+        return FinishSession(trace_id, start_result.write_session_id, count, outcome, lease_deadline);
     };
     if (start_result.key_mask.size() != keys.size()) {
         return finish(start_result.locations.size(), ER_SERVICE_INTERNAL_ERROR);
@@ -340,9 +342,10 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     }
     ClientErrorCode save_ec = ER_SDKWRITE_ERROR;
     UriStrVec actual_uris;
+    WriteDrainProbe late_drain;
     data_transfer_may_be_inflight = true;
     try {
-        auto result = transfer_client_->SaveObjects(requested_uris, missing_sizes, missing_buffers);
+        auto result = transfer_client_->SaveWithDrain(requested_uris, missing_sizes, missing_buffers, late_drain);
         save_ec = result.first;
         actual_uris = std::move(result.second);
     } catch (...) {
@@ -350,18 +353,32 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         return ER_SDKWRITE_ERROR;
     }
     if (save_ec != ER_OK) {
+        if (save_ec == ER_SDK_WRITE_DRAINED || save_ec == ER_SDK_WRITE_TIMEOUT_DRAINED) {
+            data_transfer_may_be_inflight = false;
+            const auto failure = save_ec == ER_SDK_WRITE_TIMEOUT_DRAINED ? ER_SDK_TIMEOUT_BUFFER_SAFE
+                                                                        : ER_SDK_ERROR_BUFFER_SAFE;
+            return finish(start_result.locations.size(), failure);
+        }
         // BUFFER_SAFE permits caller-buffer reuse, but does not establish
         // that a remote allocation can be recycled. Keep those two decisions
         // separate, so a safe local failure need not retire the client.
         if (save_ec == ER_SDK_ERROR_BUFFER_SAFE || save_ec == ER_SDK_TIMEOUT_BUFFER_SAFE) {
             data_transfer_may_be_inflight = false;
+            if (late_drain) {
+                try {
+                    DeferRollback({trace_id, start_result.write_session_id, start_result.locations.size(),
+                                   save_ec, lease_deadline, std::move(late_drain)});
+                } catch (...) {
+                    KVCM_LOG_WARN("Cannot queue delayed rollback, leaving remote allocation isolated");
+                }
+            }
             return save_ec;
         }
         // These are pre-I/O rejections from the transfer client. Other errors
         // do not prove quiescence: FinishWrite(false) would free addresses an
         // outstanding write can still reach. Session expiry only hides them.
         if (save_ec == ER_INVALID_PARAMS || save_ec == ER_INVALID_LOCAL_BUFFERS ||
-            save_ec == ER_INVALID_SDKWRAPPER_CONFIG) {
+            save_ec == ER_INVALID_SDKWRAPPER_CONFIG || save_ec == ER_SERVICE_UNSUPPORTED) {
             data_transfer_may_be_inflight = false;
             return finish(start_result.locations.size(), save_ec);
         }
@@ -453,7 +470,8 @@ KvMetaObjectResult KvMetaObjectClientImpl::LoadPayload(const std::string &trace_
             "KVMeta object data-plane load failed, trace_id[%s] code[%d]", trace_id.c_str(), static_cast<int>(ec));
     }
     // Preserve the transfer SDK's buffer-safety contract on failure.
-    return {ec, ec != ER_OK && ec != ER_SDK_ERROR_BUFFER_SAFE && ec != ER_SDK_TIMEOUT_BUFFER_SAFE};
+    return {ec, ec != ER_OK && ec != ER_SERVICE_UNSUPPORTED && ec != ER_SDK_ERROR_BUFFER_SAFE &&
+                    ec != ER_SDK_TIMEOUT_BUFFER_SAFE};
 }
 
 ClientErrorCode KvMetaObjectClientImpl::Remove(const std::string &trace_id, const std::vector<std::string> &keys) {
@@ -512,7 +530,7 @@ KvMetaObjectClientImpl::LoadFromMeta(const ObjectMeta &meta, const BlockBuffer &
         return {ER_INVALID_PARAMS, false};
     }
     const auto size = meta.SizeBytes();
-    const auto buffer_ec = ValidateBuffer(buffer, size);
+    const auto buffer_ec = ValidateKvMetaBuffer(buffer, size, buffer.iovs.empty() ? MemoryType::CPU : buffer.iovs.front().type);
     if (buffer_ec != ER_OK) {
         return {buffer_ec, false};
     }
@@ -540,6 +558,61 @@ ClientErrorCode KvMetaObjectClientImpl::UpdateMetadataAddresses(const std::vecto
     }
 }
 
+// One lazy worker per affected client, never one blocking thread per timeout.
+// No payload or caller buffers are retained. Only the original write session
+// can undo these allocations; a timeout or an expired lease is not a proof.
+void KvMetaObjectClientImpl::DeferRollback(PendingRollback request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!rollback_worker_.joinable()) {
+        rollback_worker_ = std::thread(&KvMetaObjectClientImpl::RollbackLoop, this);
+    }
+    rollbacks_.push_back(std::move(request));
+    lifecycle_condition_.notify_all();
+}
+
+void KvMetaObjectClientImpl::RollbackLoop() noexcept {
+    using namespace std::chrono_literals;
+    std::list<PendingRollback> pending;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (pending.empty()) {
+                lifecycle_condition_.wait(lock, [&] {
+                    return rollback_deadline_ != Clock::time_point::max() || !rollbacks_.empty();
+                });
+                if (rollbacks_.empty()) return;
+            } else {
+                lifecycle_condition_.wait_until(lock, std::min(Clock::now() + 10ms, rollback_deadline_));
+            }
+            pending.splice(pending.end(), rollbacks_);
+        }
+        // Neither a backend probe nor the metadata RPC may hold the admission lock.
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (Clock::now() >= RollbackDeadline()) {
+                KVCM_LOG_WARN("Rollback close budget exhausted, leaving pending allocations isolated");
+                return;
+            }
+            bool drained = false;
+            try {
+                drained = it->drained();
+            } catch (...) {
+                KVCM_LOG_WARN("Write drain probe failed, leaving allocation isolated");
+                it = pending.erase(it);
+                continue;
+            }
+            if (Clock::now() >= it->expires) {
+                KVCM_LOG_WARN("Remote write still isolated, trace [%s], count [%zu]", it->trace.c_str(), it->count);
+            } else if (drained) {
+                (void)FinishSession(it->trace, it->session, it->count, it->failure, it->expires, /*deferred=*/true);
+            } else {
+                ++it;
+                continue;
+            }
+            it = pending.erase(it);
+        }
+    }
+}
+
 void KvMetaObjectClientImpl::Close() noexcept {
     std::unique_ptr<KvMetaTransferClient> transfer_client;
     std::unique_ptr<KvMetaClient> metadata_client;
@@ -553,6 +626,11 @@ void KvMetaObjectClientImpl::Close() noexcept {
     }
     closing_ = true;
     lifecycle_condition_.wait(lock, [&]() { return active_operations_ == 0; });
+    rollback_deadline_ = Clock::now() + kRollbackBudget;
+    lifecycle_condition_.notify_all();
+    lock.unlock();
+    if (rollback_worker_.joinable()) rollback_worker_.join();
+    lock.lock();
     // Destroy the data plane first: it owns worker pools and may still refer
     // to storage configuration returned by the metadata registration.
     transfer_client = std::move(transfer_client_);
@@ -579,6 +657,16 @@ KvMetaObjectClient::Create(const std::string &trace_id,
     KvMetaMemoryRegistrations registrations;
     registrations.host = shared_memory_registration;
     return CreateObjectClient(trace_id, config, &registrations);
+}
+
+std::pair<ClientErrorCode, std::unique_ptr<KvMetaObjectClient>>
+KvMetaObjectClient::CreateWithSharedTransfer(const std::string &trace_id, const KvMetaObjectClientConfig &config,
+                                              const ResolveTransfer &resolve) {
+    if (!resolve) {
+        return {ER_INVALID_PARAMS, nullptr};
+    }
+    LoggerBroker::InitLoggerForClientOnce();
+    return CreateObjectClient(trace_id, config, nullptr, resolve);
 }
 
 std::pair<ClientErrorCode, std::unique_ptr<KvMetaObjectClient>>

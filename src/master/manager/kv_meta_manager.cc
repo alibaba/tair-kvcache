@@ -111,12 +111,11 @@ std::vector<std::vector<std::size_t>> MakeUniqueKeyLayers(const std::vector<std:
 
 bool ReadLogicalSize(const CacheLocation &location, DataStorageUri &uri, std::uint64_t &out_size) {
     out_size = 0;
-    if (location.spec_size() != 1 || location.location_specs().size() != 1 ||
-        location.location_specs().front().name() != kKvMetaValueSpecName) {
+    if (location.spec_size() != 1 || location.SpecCount() != 1 || location.SpecName(0) != kKvMetaValueSpecName) {
         return false;
     }
-    const std::string &text = location.location_specs().front().uri();
-    return ParseKvMetaLocation(text, uri, out_size);
+    std::string scratch;
+    return ParseKvMetaLocation(location.SpecUriView(0, scratch), uri, out_size);
 }
 
 // Callers have already validated the location and its exact object size.
@@ -125,9 +124,9 @@ KvMetaManager::ValueLocation ToValueLocation(const CacheLocation &location, std:
     out.type = location.type();
     out.value_size = size;
     out.user_data = location.object_user_data();
-    out.specs.reserve(location.location_specs().size());
-    for (const auto &spec : location.location_specs()) {
-        out.specs.emplace_back(spec.name(), spec.uri());
+    out.specs.reserve(location.SpecCount());
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        out.specs.emplace_back(location.SpecName(i), location.SpecUriString(i));
     }
     return out;
 }
@@ -253,8 +252,9 @@ std::string KvMetaManager::UsageReservationKey(const std::string &instance_id, c
     std::string key = instance_id + '\0' + std::to_string(item.internal_key) + '\0' + item.location_id;
     if (item.location) {
         key += '\0' + std::to_string(item.location->create_time());
-        if (!item.location->location_specs().empty()) {
-            key += '\0' + item.location->location_specs().front().uri();
+        if (item.location->HasSpecs()) {
+            key.push_back('\0');
+            item.location->AppendSpecUri(0, key);
         }
     }
     return key;
@@ -435,7 +435,9 @@ public:
             condition_.notify_one();
         } catch (const std::exception &e) {
             KVCM_LOG_ERROR("failed to schedule KVMeta session cleanup: %s", e.what());
-        } catch (...) { KVCM_LOG_ERROR("failed to schedule KVMeta session cleanup with unknown exception"); }
+        } catch (...) {
+            KVCM_LOG_ERROR("failed to schedule KVMeta session cleanup with unknown exception");
+        }
     }
 
 private:
@@ -575,15 +577,13 @@ private:
         bool credit_enabled = true;
     };
 
-    static PendingLocationKey PendingId(const std::string &instance, std::int64_t key,
-                                        const std::string &location) {
+    static PendingLocationKey PendingId(const std::string &instance, std::int64_t key, const std::string &location) {
         return {instance, key, location};
     }
 
     bool IsPendingKey(const Candidate &candidate) const {
         const auto it = pending_ids_.lower_bound(PendingId(candidate.instance_id, candidate.key, {}));
-        return it != pending_ids_.end() && it->instance_id == candidate.instance_id &&
-               it->block_key == candidate.key;
+        return it != pending_ids_.end() && it->instance_id == candidate.instance_id && it->block_key == candidate.key;
     }
 
     void PollDeletes() {
@@ -701,7 +701,9 @@ private:
                 }
             } catch (const std::exception &e) {
                 KVCM_LOG_WARN("KVMeta reclaim round failed: %s", e.what());
-            } catch (...) { KVCM_LOG_WARN("KVMeta reclaim round failed with unknown exception"); }
+            } catch (...) {
+                KVCM_LOG_WARN("KVMeta reclaim round failed with unknown exception");
+            }
 
             std::unique_lock<std::mutex> lock(mutex_);
             condition_.wait_for(lock, std::chrono::milliseconds(SleepIntervalMs()), [this]() { return stopping_; });
@@ -790,9 +792,11 @@ private:
         }
         const auto [sampling_baseline, batching_size] = BatchSizes();
         const auto &lru_config = LruConfig();
-        const auto sampling_size = std::min<std::uint64_t>(lru_config.max_sampling_size,
-            SaturatingAdd(pending_locations, std::max<std::uint64_t>(sampling_baseline,
-                SaturatingMultiply(batching_size, lru_config.min_sampling_ratio))));
+        const auto sampling_size = std::min<std::uint64_t>(
+            lru_config.max_sampling_size,
+            SaturatingAdd(pending_locations,
+                          std::max<std::uint64_t>(sampling_baseline,
+                                                  SaturatingMultiply(batching_size, lru_config.min_sampling_ratio))));
         const auto round_limit = SaturatingMultiply(batching_size, lru_config.max_delete_requests_per_round);
         const std::int64_t round_us = TimestampUtil::GetCurrentTimeUs();
         std::vector<Candidate> candidates;
@@ -1022,9 +1026,9 @@ private:
         owner_->ObserveReclaimGauge(group->name(), "submitted_bytes", submitted_bytes);
         owner_->ObserveReclaimStage(group->name(),
                                     "round",
-                                    round_error             ? "error"
+                                    round_error            ? "error"
                                     : submitted_count == 0 ? "skipped"
-                                                            : "success");
+                                                           : "success");
     }
 
     KvMetaManager *owner_ = nullptr;
@@ -1166,12 +1170,14 @@ std::string KvMetaManager::StableLocationId(const std::string &key) {
 
 bool KvMetaManager::SameGeneration(const CacheLocation &lhs, const CacheLocation &rhs) {
     if (lhs.id() != rhs.id() || lhs.type() != rhs.type() || lhs.spec_size() != rhs.spec_size() ||
-        lhs.create_time() != rhs.create_time() || lhs.location_specs().size() != rhs.location_specs().size()) {
+        lhs.create_time() != rhs.create_time() || lhs.SpecCount() != rhs.SpecCount()) {
         return false;
     }
-    for (std::size_t i = 0; i < lhs.location_specs().size(); ++i) {
-        if (lhs.location_specs()[i].name() != rhs.location_specs()[i].name() ||
-            lhs.location_specs()[i].uri() != rhs.location_specs()[i].uri()) {
+    std::string lhs_scratch;
+    std::string rhs_scratch;
+    for (std::size_t i = 0; i < lhs.SpecCount(); ++i) {
+        if (lhs.SpecNameId(i) != rhs.SpecNameId(i) ||
+            lhs.SpecUriView(i, lhs_scratch) != rhs.SpecUriView(i, rhs_scratch)) {
             return false;
         }
     }
@@ -1335,7 +1341,7 @@ std::pair<ErrorCode, std::string> KvMetaManager::RegisterInstance(RequestContext
                                                    {LocationSpecInfo(std::string(kKvMetaValueSpecName), 1)},
                                                    deployment,
                                                    {},
-                                                   CacheManager::QueryType::QT_BATCH_GET, /*disable_write_session=*/false);
+                                                   CacheManager::QueryType::QT_BATCH_GET);
     return result;
 }
 
@@ -1399,10 +1405,11 @@ ErrorCode KvMetaManager::LoadExactLocations(RequestContext *request_context,
 bool KvMetaManager::LocationMightExist(const CacheLocation &location) const {
     // Reuse the ordinary cache's topology-only probe. A healthy backend
     // reports false only for a confirmed missing provider; outages stay unknown.
-    if (location.location_specs().size() != 1) {
+    if (location.SpecCount() != 1) {
         return true;
     }
-    const auto &text = location.location_specs().front().uri();
+    std::string scratch;
+    const std::string_view text = location.SpecUriView(0, scratch);
     std::string_view host;
     const auto storage = registry_manager_->data_storage_manager();
     if (!storage || !DataStorageUri::ExtractHostName(text, host)) {
@@ -1506,9 +1513,10 @@ std::pair<ErrorCode, std::vector<KvMetaManager::GetResult>> KvMetaManager::Get(
                 properties[PROPERTY_LRU_TIME] = std::to_string(TimestampUtil::GetCurrentTimeUs());
                 return {MA_OK, {EC_OK}};
             };
-            const auto touch = indexer->IsRecovering()
-                                   ? indexer->ReadModifyWriteLocation(request_context, layer_keys, ids, modifier, false, true)
-                                   : indexer->ReadModifyWriteLocationsForMaintenance(request_context, layer_keys, ids, modifier, true);
+            const auto touch =
+                indexer->IsRecovering()
+                    ? indexer->ReadModifyWriteLocation(request_context, layer_keys, ids, modifier, false, true)
+                    : indexer->ReadModifyWriteLocationsForMaintenance(request_context, layer_keys, ids, modifier, true);
             for (std::size_t i = 0; i < layer.size(); ++i) {
                 if (!generation_valid[i]) {
                     result[hit_indices[layer[i]]] = GetResult{};
@@ -1534,12 +1542,13 @@ bool KvMetaManager::DeletePhysicalBestEffort(RequestContext *request_context,
         return false;
     }
     std::map<std::string, std::vector<DataStorageUri>> by_storage;
+    std::string scratch;
     std::size_t valid_count = 0;
     for (const auto &item : items) {
-        if (!item.location || item.location->location_specs().size() != 1) {
+        if (!item.location || item.location->SpecCount() != 1) {
             continue;
         }
-        DataStorageUri uri(item.location->location_specs().front().uri());
+        DataStorageUri uri(item.location->SpecUriView(0, scratch));
         if (uri.Valid() && !uri.GetHostName().empty()) {
             by_storage[uri.GetHostName()].push_back(std::move(uri));
             ++valid_count;
@@ -1582,7 +1591,9 @@ void KvMetaManager::ObserveReclaimStage(const std::string &group,
                                 {{"instance_group", group}, {"stage", stage}, {"status", label}}) +=
                 std::string_view(label) == "total" || status == label ? 1 : 0;
         }
-    } catch (...) { KVCM_LOG_WARN("KVMeta reclaim metric reporting failed"); }
+    } catch (...) {
+        KVCM_LOG_WARN("KVMeta reclaim metric reporting failed");
+    }
 }
 
 void KvMetaManager::AddReclaimCounter(const std::string &group,
@@ -1597,7 +1608,9 @@ void KvMetaManager::AddReclaimCounter(const std::string &group,
             }
             metrics->GetCounter("kv_meta.reclaim." + name, tags) += value;
         }
-    } catch (...) { KVCM_LOG_ERROR("KVMeta reclaim counter reporting failed"); }
+    } catch (...) {
+        KVCM_LOG_ERROR("KVMeta reclaim counter reporting failed");
+    }
 }
 
 void KvMetaManager::ObserveReclaimGauge(const std::string &group,
@@ -1609,7 +1622,9 @@ void KvMetaManager::ObserveReclaimGauge(const std::string &group,
     }
     try {
         metrics->GetGauge("kv_meta.reclaim." + name, {{"instance_group", group}}) = static_cast<double>(value);
-    } catch (...) { KVCM_LOG_WARN("KVMeta reclaim gauge reporting failed"); }
+    } catch (...) {
+        KVCM_LOG_WARN("KVMeta reclaim gauge reporting failed");
+    }
 }
 
 ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
@@ -1685,7 +1700,8 @@ ErrorCode KvMetaManager::DeleteItems(RequestContext *request_context,
             (recover_unpublished || (maintenance_read && indexer->IsRecovering()))
                 ? indexer->ReadModifyWriteLocation(request_context, layer_keys, layer_ids, modifier, true, true)
             : maintenance_read
-                ? indexer->ReadModifyWriteLocationsForMaintenance(request_context, layer_keys, layer_ids, modifier, true)
+                ? indexer->ReadModifyWriteLocationsForMaintenance(
+                      request_context, layer_keys, layer_ids, modifier, true)
                 : indexer->ReadModifyWriteLocation(request_context, layer_keys, layer_ids, modifier, true, false);
         if (result.per_location_error_codes.size() != layer.size()) {
             overall = FirstHardError(overall, EC_MISMATCH);
@@ -2344,7 +2360,9 @@ bool KvMetaManager::ExpireSession(const std::string &session_id,
         // A lease timeout does not fence an outstanding PACE write. Only
         // acknowledged or never-published allocations may be released.
         return DeleteItems(&context, internal_instance_id, items, delete_physical, true) == EC_OK;
-    } catch (const std::exception &e) { KVCM_LOG_WARN("KVMeta session expiry failed: %s", e.what()); } catch (...) {
+    } catch (const std::exception &e) {
+        KVCM_LOG_WARN("KVMeta session expiry failed: %s", e.what());
+    } catch (...) {
         KVCM_LOG_WARN("KVMeta session expiry failed with unknown exception");
     }
     return false;

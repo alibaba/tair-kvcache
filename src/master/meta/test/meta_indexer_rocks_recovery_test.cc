@@ -319,7 +319,9 @@ TEST_F(MetaIndexerRocksRecoveryTest, ProductionFactoryRecoversHotLocationsProper
                                               const LocationIdVector &,
                                               size_t,
                                               CacheLocationVector &,
-                                              PropertyMap &) { return LocationModifierResult{MA_DELETE, errors}; };
+                                              PropertyMap &) {
+            return LocationModifierResult{MA_DELETE, errors};
+        };
         const auto deleted = recovered.ReadModifyWriteLocation(&context, {-3}, {{"secondary"}}, erase, true, false);
         ASSERT_EQ(EC_OK, deleted.ec);
         ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), deleted.per_location_error_codes);
@@ -439,7 +441,7 @@ TEST_F(MetaIndexerRocksRecoveryTest, SynchronizedPrefixSurvivesSigkillWithoutRun
     PropertyMapVector properties;
     ASSERT_NO_FATAL_FAILURE(ExpectResult(recovered.Get(&context, {77}, locations, properties), {EC_OK}));
     ASSERT_EQ(1u, locations[0].count("durable"));
-    EXPECT_EQ("wal-recovered", locations[0].at("durable")->location_specs()[0].uri());
+    EXPECT_EQ("wal-recovered", locations[0].at("durable")->SpecUriString(0));
     EXPECT_EQ("durable-child", properties[0].at("BP#owner"));
     EXPECT_EQ(1u, recovered.GetKeyCount());
     // This proves only the explicitly synchronized prefix, not an unpersisted

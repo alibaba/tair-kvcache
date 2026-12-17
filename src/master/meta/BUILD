@@ -135,11 +135,8 @@ cc_library(
         ":utils",
         "//src/master/common",
         "//src/master/common:env_util",
-        "//src/master/common:standard_uri",
         "//src/master/common:utils",
         "//src/master/config",
-        "//src/master/data_storage:snapshot_uri_utils",
-        "//src/master/meta/simple:simple_kv_cache_backend",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )
@@ -221,7 +218,6 @@ cc_library(
         "//src/master/common",
         "//src/master/common/hash",
         "//src/master/common:standard_uri",
-        "//src/master/data_storage:snapshot_uri_utils",
     ],
 )
 
@@ -236,9 +232,12 @@ cc_library(
     deps = [
         ":common",
         "//src/master/common",
-        "//src/master/common:string_util",
+        "//src/master/common:logger",
         "//src/master/data_storage:common_define",
+        "//src/master/meta/spec_storage:location_spec_storage",
+        "//src/master/meta/spec_storage:location_spec_storage_api",
         "@com_google_protobuf//:protobuf",
+        "@rapidjson",
     ],
 )
 
@@ -309,6 +308,7 @@ cc_library(
         ":meta_cache_base_backend",
         ":utils",
         "//src/master/common:lru_cache",
+        "//src/master/common:memory_util",
         "//src/master/common:standard_uri",
         "//src/master/common:string_util",
         "//src/master/metrics:revisit_interval_histogram",

@@ -94,7 +94,6 @@ public:
     uint64_t GetCacheReclaimerPendingLocationLimitPerGroupType() const {
         return cache_reclaimer_pending_location_limit_per_group_type_;
     }
-    bool GetFreeBusyEnabled() const { return free_busy_enabled_; }
     uint64_t GetFreeBusyInitialBackoffMs() const { return free_busy_initial_backoff_ms_; }
     uint64_t GetFreeBusyRetryMemoryLimitBytes() const { return free_busy_retry_memory_limit_bytes_; }
     uint64_t GetCacheReclaimerPendingBytesLimitPerGroupType() const {
@@ -106,6 +105,12 @@ public:
     uint64_t GetCacheReclaimerPendingBytesLimit() const { return cache_reclaimer_pending_bytes_limit_; }
     uint64_t GetCacheReclaimerGroupLruMaxSamplingSize() const { return cache_reclaimer_group_lru_max_sampling_size_; }
     uint64_t GetCacheReclaimerGroupLruMinSamplingRatio() const { return cache_reclaimer_group_lru_min_sampling_ratio_; }
+    uint64_t GetCacheReclaimerGroupLruRecoverSamplingRatioPct() const {
+        return cache_reclaimer_group_lru_recover_sampling_ratio_pct_;
+    }
+    uint64_t GetCacheReclaimerRecoverKeySamplingSizePerTask() const {
+        return cache_reclaimer_recover_key_sampling_size_per_task_;
+    }
     uint64_t GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound() const {
         return cache_reclaimer_group_lru_max_delete_requests_per_round_;
     }
@@ -220,7 +225,6 @@ private:
     uint32_t cache_reclaimer_worker_size_ = 0;
     uint64_t cache_reclaimer_inflight_delete_timeout_ms_ = 0;
     uint64_t cache_reclaimer_pending_location_limit_per_group_type_ = 0;
-    bool free_busy_enabled_{true};
     uint32_t free_busy_initial_backoff_ms_{50};
     uint32_t free_busy_max_backoff_ms_{DeleteLimits::kDefaultMaxBackoffMs};
     uint64_t free_busy_retry_memory_limit_bytes_{DeleteLimits::kDefaultRetryMemoryLimitBytes};
@@ -229,6 +233,8 @@ private:
     uint64_t cache_reclaimer_pending_bytes_limit_ = 0;
     uint64_t cache_reclaimer_group_lru_max_sampling_size_ = 0;
     uint64_t cache_reclaimer_group_lru_min_sampling_ratio_ = 0;
+    uint64_t cache_reclaimer_group_lru_recover_sampling_ratio_pct_ = 0;
+    uint64_t cache_reclaimer_recover_key_sampling_size_per_task_ = 0;
     uint64_t cache_reclaimer_group_lru_max_delete_requests_per_round_ = 0;
     bool cache_gc_enabled_ = true;
     int64_t cache_gc_scan_interval_ms_ = 0;
@@ -257,9 +263,8 @@ private:
 
 private:
     using SettingFunction = std::function<bool(const std::string &, ServerConfig *config)>;
-    static SettingFunction DeleteLimitSetting(const char *name, bool require_positive = false);
+    static SettingFunction DeleteLimitSetting(const char *name);
     std::unordered_map<std::string, uint64_t> delete_limit_overrides_;
-    bool explicit_group_delete_limit_{false};
     static std::unordered_map<std::string, SettingFunction> kSettingsMap;
 };
 

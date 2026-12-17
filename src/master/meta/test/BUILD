@@ -73,11 +73,15 @@ cc_test(
 
 cc_test(
     name = "meta_storage_backend_replication_test",
-    srcs = ["meta_storage_backend_replication_test.cc"],
+    srcs = [
+        "meta_storage_backend_replication_test.cc",
+        "metadata_encoding_test_util.h",
+    ],
     copts = ["-fno-access-control"],
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/meta:cache_location",
         "//src/master/meta:common",
         "//src/master/meta:meta_local_backend",
         "//src/master/meta:meta_rocks_backend",
@@ -97,16 +101,8 @@ cc_test(
         "//src/master/config",
         "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
         "@rocksdb",
-    ],
-)
-
-cc_test(
-    name = "SimpleKVCacheChargeTest",
-    srcs = ["simple_kv_cache_charge_test.cc"],
-    deps = [
-        "//src/master/common:unittest",
-        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -255,6 +251,7 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
+        "//src/master/common:memory_util",
         "//src/master/common:unittest",
         "//src/master/meta:meta_local_backend",
     ],
@@ -321,6 +318,7 @@ cc_test(
     deps = [
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
+        "//src/master/common:memory_util",
         "//src/master/common:unittest",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
@@ -330,7 +328,6 @@ cc_test(
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",
-        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -354,6 +351,7 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    linkstatic = True,
     deps = [
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
@@ -400,7 +398,6 @@ cc_test(
         "//src/master/common/test:redis_test_environment",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
-        "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_storage_backend",
         "//src/master/meta:meta_storage_backend_manager",
         "//src/master/meta:types",
@@ -457,10 +454,14 @@ cc_test(
 
 cc_test(
     name = "metadata_encoding_pipeline_test",
-    srcs = ["metadata_encoding_pipeline_test.cc"],
+    srcs = [
+        "metadata_encoding_pipeline_test.cc",
+        "metadata_encoding_test_util.h",
+    ],
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/meta:cache_location",
         "//src/master/meta:common",
         "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_encoding_pipeline",
@@ -479,5 +480,6 @@ cc_test(
         "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_recovery",
         "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
     ],
 )

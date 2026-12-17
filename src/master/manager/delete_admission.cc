@@ -1,27 +1,66 @@
 #include "src/master/manager/delete_admission.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string_view>
 
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/data_storage/data_storage_manager.h"
-#include "src/master/data_storage/reclaim_storage.h"
+#include "src/master/data_storage/storage_config.h"
 
 namespace kv_cache_manager {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-constexpr auto kTopologyMaxAge = std::chrono::seconds(30);
+constexpr auto kIdleBucketPruneInterval = std::chrono::seconds(30);
 
 uint64_t Sum(uint64_t a, uint64_t b) { return a + std::min(b, std::numeric_limits<uint64_t>::max() - a); }
 DeleteSize MinSize(DeleteSize a, DeleteSize b) {
     return {std::min(a.locations, b.locations), std::min(a.bytes, b.bytes)};
 }
-uint64_t ProviderCount(ReclaimProviderCount providers, Clock::time_point now) {
-    const bool fresh = providers.observed_at != Clock::time_point{} && now - providers.observed_at <= kTopologyMaxAge;
-    return fresh ? providers.count : 1;
+double NormalizeScale(double scale) { return (std::isfinite(scale) && scale > 0.0) ? scale : 1.0; }
+double NormalizeDecayFactor(double decay) {
+    if (!std::isfinite(decay) || decay <= 0.0) {
+        return ReclaimScale::kDefaultDecayFactor;
+    }
+    return std::clamp(decay, ReclaimScale::kMinDecayFactor, ReclaimScale::kMaxDecayFactor);
+}
+uint64_t DecayDimension(uint64_t current, uint64_t base, double factor) {
+    const uint64_t floor = std::max<uint64_t>(1, base / 2);
+    if (current <= floor) {
+        return std::max<uint64_t>(1, current);
+    }
+    const long double eps = std::min<long double>(1e-3L, static_cast<long double>(current) * 1e-13L);
+    const long double scaled = static_cast<long double>(current) * static_cast<long double>(factor) + eps;
+    const uint64_t decayed =
+        scaled >= static_cast<long double>(current) ? current - 1 : static_cast<uint64_t>(std::floor(scaled));
+    return std::max<uint64_t>(floor, decayed);
+}
+uint64_t RecoverDimension(uint64_t current, uint64_t base, double factor) {
+    if (current >= base || factor <= 0.0 || factor >= 1.0) {
+        return base;
+    }
+    const long double eps = std::min<long double>(1e-3L, static_cast<long double>(current) * 1e-13L);
+    const long double grown = static_cast<long double>(current) / static_cast<long double>(factor) - eps;
+    if (grown >= static_cast<long double>(base)) {
+        return base;
+    }
+    const auto recovered = static_cast<uint64_t>(std::ceil(grown));
+    return std::min<uint64_t>(base, std::max<uint64_t>(current + 1, recovered));
+}
+uint64_t ScaleDimension(uint64_t base, double scale, uint64_t hard) {
+    if (hard == 0 || base == 0) {
+        return 0;
+    }
+    const double factor = NormalizeScale(scale);
+    const long double product = static_cast<long double>(base) * static_cast<long double>(factor);
+    if (product >= static_cast<long double>(hard)) {
+        return hard;
+    }
+    const auto rounded = static_cast<uint64_t>(product + 0.5L);
+    return std::min(hard, std::max<uint64_t>(1, rounded));
 }
 void AddSize(DeleteSize &a, DeleteSize b) { a = {Sum(a.locations, b.locations), Sum(a.bytes, b.bytes)}; }
 void SubSize(DeleteSize &a, DeleteSize b) {
@@ -38,17 +77,22 @@ size_t Index(DeleteSource s) { return static_cast<size_t>(s); }
 
 } // namespace
 
-DeleteSize ReclaimWindowPerProvider(const InstanceGroup *group) {
-    auto size = DeleteLimits::kDefaultPerProvider;
+ReclaimScale ReclaimWindowScale(const InstanceGroup *group) {
+    ReclaimScale scale;
     if (group) {
-        if (auto locations = group->adaptive_reclaim_locations_per_provider()) {
-            size.locations = locations;
+        if (const double locations = group->adaptive_reclaim_locations_scale();
+            std::isfinite(locations) && locations > 0.0) {
+            scale.locations = locations;
         }
-        if (auto bytes = group->adaptive_reclaim_bytes_per_provider()) {
-            size.bytes = bytes;
+        if (const double bytes = group->adaptive_reclaim_bytes_scale(); std::isfinite(bytes) && bytes > 0.0) {
+            scale.bytes = bytes;
+        }
+        if (const double decay = group->adaptive_reclaim_decay_factor();
+            std::isfinite(decay) && decay >= ReclaimScale::kMinDecayFactor && decay <= ReclaimScale::kMaxDecayFactor) {
+            scale.decay_factor = decay;
         }
     }
-    return size;
+    return scale;
 }
 
 void DeleteDemand::Add(const DeleteTargetCost &target) {
@@ -60,8 +104,8 @@ void DeleteDemand::Add(const DeleteTargetCost &target) {
     if (!target.storage.empty()) {
         auto &part = storages[target.storage];
         part.bucket = target.bucket;
-        part.provider_source = target.provider_source;
-        part.legacy_backend = target.legacy_backend;
+        part.capacity_source = target.capacity_source;
+        part.adaptive_backend = target.adaptive_backend;
         AddSize(part.size, target.size);
     }
 }
@@ -94,75 +138,125 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     DeleteTargetCost cost;
     cost.size.locations = 1;
     const auto type = ToBaseType(loc.type());
-    const bool uses_cluster_quota = UsesReclaimClusterQuota(type);
-    for (const auto &spec : loc.location_specs()) {
-        uint64_t bytes = 0;
-        StandardUri::ExtractValidParamAs<uint64_t>(spec.uri(), "size", bytes);
-        cost.size.bytes = Sum(cost.size.bytes, bytes);
-        if (uses_cluster_quota && cost.storage.empty()) {
-            std::string_view hostname;
-            if (StandardUri::ExtractHostName(spec.uri(), hostname)) {
-                cost.storage.assign(hostname.data(), hostname.size());
-            }
+    if (IsEventReportStorageType(loc.type())) {
+        if (source == DeleteSource::Reclaimer) {
+            cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
         }
-    }
-    const bool adaptive = selected.adaptive.value_or(limits.protocol);
-    if ((!uses_cluster_quota || !adaptive) && source == DeleteSource::Reclaimer) {
-        cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
-    }
-    if (!uses_cluster_quota) {
         return cost;
     }
-    const auto known = selected.storages.find(cost.storage);
-    if (known != selected.storages.end()) {
-        cost.bucket = known->second.bucket;
-        cost.provider_source = known->second.provider_source;
-        cost.legacy_backend = known->second.legacy_backend;
-    } else {
-        // Detect legacy backends even in compatibility mode to protect identified allocations.
-        const auto backend = storage_ ? storage_->GetDataStorageBackend(cost.storage) : nullptr;
-        cost.legacy_backend =
-            backend && UsesReclaimClusterQuota(backend->GetType()) && !SupportsAdaptiveDelete(*backend);
-        if (adaptive) {
-            const auto endpoint = backend ? GetReclaimClusterEndpoint(backend->GetStorageConfig()) : std::string{};
-            cost.bucket = endpoint.empty() ? "storage/" + cost.storage : "endpoint/" + endpoint;
-            if (!cost.legacy_backend) {
-                cost.provider_source = backend;
+    uint64_t validated_total = 0;
+    const bool has_validated_total = loc.GetValidatedTotalSize(validated_total);
+    if (has_validated_total) {
+        cost.size.bytes = validated_total;
+    }
+    const bool adaptive = selected.adaptive;
+    std::string scratch;
+    std::string_view last_host;
+    const size_t spec_count = loc.SpecCount();
+    for (size_t i = 0; i < spec_count; ++i) {
+        const bool need_host = !cost.adaptive_backend;
+        if (has_validated_total && !need_host) {
+            break;
+        }
+        uint64_t bytes = 0;
+        std::string_view hostname;
+        if ((!has_validated_total && !loc.TryGetSpecSize(i, bytes)) ||
+            (need_host && !loc.TryGetSpecHostName(i, hostname))) {
+            const std::string_view uri_view = loc.SpecUriView(i, scratch);
+            if (!has_validated_total) {
+                bytes = 0;
+                StandardUri::ExtractValidParamAs<uint64_t>(uri_view, "size", bytes);
+            }
+            if (need_host && !StandardUri::ExtractHostName(uri_view, hostname)) {
+                hostname = {};
+            }
+        }
+        if (!has_validated_total) {
+            cost.size.bytes = Sum(cost.size.bytes, bytes);
+        }
+        if (!need_host || hostname.empty() || hostname == last_host) {
+            continue;
+        }
+        auto cached = selected.describe_cache.find(hostname);
+        if (cached == selected.describe_cache.end()) {
+            std::string host(hostname);
+            const auto known = selected.storages.find(host);
+            if (known != selected.storages.end()) {
+                std::string bucket = known->second.adaptive_backend && known->second.bucket.empty()
+                                         ? "storage/" + host
+                                         : known->second.bucket;
+                cached =
+                    selected.describe_cache
+                        .emplace(std::move(host),
+                                 DeleteDemand::CachedStorage{
+                                     std::move(bucket), known->second.capacity_source, known->second.adaptive_backend})
+                        .first;
+            } else {
+                const auto backend = storage_ ? storage_->GetDataStorageBackend(host) : nullptr;
+                const bool is_adaptive = backend && backend->SupportsAdaptiveReclaim();
+                std::string bucket = is_adaptive ? "storage/" + host : std::string{};
+                cached =
+                    selected.describe_cache
+                        .emplace(std::move(host),
+                                 DeleteDemand::CachedStorage{std::move(bucket),
+                                                             is_adaptive ? std::weak_ptr<DataStorageBackend>(backend)
+                                                                         : std::weak_ptr<DataStorageBackend>{},
+                                                             is_adaptive})
+                        .first;
+            }
+        }
+        // Borrow from the stable std::map key rather than scratch.
+        last_host = cached->first;
+        if (cached->second.adaptive_backend) {
+            cost.storage = cached->first;
+            cost.adaptive_backend = true;
+            // Protocol identity and retry memory are independent of the pacing window.
+            cost.capacity_source = cached->second.capacity_source;
+            if (adaptive) {
+                cost.bucket = cached->second.bucket;
             }
         }
     }
-    if (adaptive && !cost.legacy_backend) {
+    if ((!adaptive || !cost.adaptive_backend) && source == DeleteSource::Reclaimer) {
+        cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
+    }
+    if (cost.adaptive_backend) {
         cost.retry_bytes = FreeBusyTask::RecordBytes(loc, instance_length);
     }
     return cost;
 }
 
-DeleteSize DeleteAdmission::Hard(const std::string &key) const {
-    return key.compare(0, 6, "group/") == 0 ? limits.reclaimer_per_group_type : limits.cluster;
-}
+DeleteSize DeleteAdmission::Hard(const std::string &) const { return limits.reclaimer_per_group_type; }
 
-DeleteSize DeleteAdmission::Baseline(const std::string &key,
-                                     ReclaimProviderCount providers,
-                                     DeleteSize per_provider,
-                                     Clock::time_point now) const {
+DeleteSize
+DeleteAdmission::Baseline(const std::string &key, const StorageReclaimCapacity &capacity, ReclaimScale scale) const {
     const auto hard = Hard(key);
     if (key.compare(0, 6, "group/") == 0) {
         return hard;
     }
-    // Cold start and stale topology use one provider. A confirmed empty cluster admits just one probe Location.
-    const uint64_t count = ProviderCount(providers, now);
-    if (count == 0) {
-        return {1, std::min(hard.bytes, per_provider.bytes)};
+    if (!capacity.reported) {
+        // When a backend does not report dynamic capacity, treat baseline as unlimited up to hard limits,
+        // while still honoring an explicit scale-down factor (< 1.0) on the hard ceiling.
+        return {ScaleDimension(hard.locations, std::min(1.0, NormalizeScale(scale.locations)), hard.locations),
+                ScaleDimension(hard.bytes, std::min(1.0, NormalizeScale(scale.bytes)), hard.bytes)};
     }
-    const auto scaled = [count](uint64_t unit, uint64_t limit) { return unit > limit / count ? limit : count * unit; };
-    return {scaled(per_provider.locations, hard.locations), scaled(per_provider.bytes, hard.bytes)};
+    if (capacity.max_inflight_locations == 0 || capacity.max_inflight_bytes == 0) {
+        // A confirmed zero-capacity report on either dimension admits only a single probe Location.
+        const uint64_t probe_bytes =
+            capacity.max_inflight_bytes > 0
+                ? ScaleDimension(capacity.max_inflight_bytes, scale.bytes, hard.bytes)
+                : ScaleDimension(hard.bytes, std::min(1.0, NormalizeScale(scale.bytes)), hard.bytes);
+        return {1, probe_bytes};
+    }
+    return {ScaleDimension(capacity.max_inflight_locations, scale.locations, hard.locations),
+            ScaleDimension(capacity.max_inflight_bytes, scale.bytes, hard.bytes)};
 }
 
-const DeleteSourceLimit &DeleteAdmission::SourceLimit(DeleteSource source, std::optional<bool> adaptive) const {
-    return (adaptive.value_or(limits.protocol) ? limits.sources : limits.compatibility_sources)[Index(source)];
+const DeleteSourceLimit &DeleteAdmission::SourceLimit(DeleteSource source, bool adaptive) const {
+    return (adaptive ? limits.sources : limits.compatibility_sources)[Index(source)];
 }
 
-uint64_t DeleteAdmission::RemainingRequests(DeleteSource source, std::optional<bool> adaptive) const {
+uint64_t DeleteAdmission::RemainingRequests(DeleteSource source, bool adaptive) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto &limit = SourceLimit(source, adaptive);
     const auto &used = used_[Index(source)];
@@ -175,7 +269,7 @@ uint64_t DeleteAdmission::RemainingRequests(DeleteSource source, std::optional<b
 }
 
 bool DeleteAdmission::FitsSourceLocked(DeleteSource source,
-                                       std::optional<bool> adaptive,
+                                       bool adaptive,
                                        DeleteSize size,
                                        uint64_t retry_bytes,
                                        bool empty,
@@ -202,17 +296,18 @@ DeleteAdmission::Bucket &DeleteAdmission::GetBucketLocked(const std::string &key
     if (existing != buckets_.end()) {
         return existing->second;
     }
-    // Keep a fresh endpoint sample across idle gaps so a lagging DRAM/SSD alias cannot undo a resize.
     if (now >= next_idle_prune_) {
         for (auto it = buckets_.begin(); it != buckets_.end();) {
             const auto &b = it->second;
-            if (!b.used.locations && b.interval.count() == 0 && now - b.providers.observed_at > kTopologyMaxAge) {
+            if (!b.used.locations && b.interval.count() == 0 &&
+                (b.capacity.observed_at == Clock::time_point{} ||
+                 now - b.capacity.observed_at > kIdleBucketPruneInterval)) {
                 it = buckets_.erase(it);
             } else {
                 ++it;
             }
         }
-        next_idle_prune_ = now + kTopologyMaxAge;
+        next_idle_prune_ = now + kIdleBucketPruneInterval;
     }
     auto &bucket = buckets_[key];
     bucket.baseline = Hard(key);
@@ -229,51 +324,52 @@ DeleteAdmission::Bucket &DeleteAdmission::GetBucketLocked(const std::string &key
     return bucket;
 }
 
-void DeleteAdmission::ObserveProvidersLocked(const DeleteTargetCost &target, Clock::time_point now) {
-    if (target.legacy_backend || target.bucket.empty() || target.bucket.compare(0, 6, "group/") == 0) {
+void DeleteAdmission::ObserveCapacityLocked(const DeleteTargetCost &target, Clock::time_point now) {
+    if (target.bucket.empty() || target.bucket.compare(0, 6, "group/") == 0) {
         return;
     }
     auto &bucket = GetBucketLocked(target.bucket, now);
     bucket.adaptive = true;
-    const auto sample = GetReclaimProviderCount(target.provider_source);
-    if (sample.observed_at == Clock::time_point{} || now - sample.observed_at > kTopologyMaxAge) {
-        return;
-    }
-    auto &latest = bucket.providers;
-    if (sample.observed_at > latest.observed_at) {
-        latest = sample;
+    if (const auto backend = target.capacity_source.lock()) {
+        bucket.capacity = backend->GetReclaimCapacity();
     }
 }
 
 DeleteSize
-DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, DeleteSize per_provider, Clock::time_point now) {
+DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, ReclaimScale scale, Clock::time_point now) {
     if (!b.adaptive) {
         return Hard(key);
     }
-    // Clamp at the point of use so the persisted setting survives a change in server limits.
-    per_provider = MinSize(per_provider, limits.cluster);
-    const auto group_limit = Baseline(key, b.providers, per_provider, now);
+    scale = {NormalizeScale(scale.locations), NormalizeScale(scale.bytes), NormalizeDecayFactor(scale.decay_factor)};
+    const auto group_limit = Baseline(key, b.capacity, scale);
     if (b.interval.count() == 0) {
+        b.last_scale = scale;
+        b.has_last_scale = true;
         // Display the current caller's cap without changing the shared window.
         b.effective_gauges.Set(group_limit);
         return group_limit;
     }
 
-    // Groups checking the endpoint during recovery can raise its target, never reset its progress.
-    auto &peak = b.recovery_per_provider;
-    peak.locations = std::max(peak.locations, per_provider.locations);
-    peak.bytes = std::max(peak.bytes, per_provider.bytes);
-    b.baseline = Baseline(key, b.providers, peak, now);
+    // Groups checking the storage during recovery can raise its target, never reset its progress.
+    auto &peak = b.recovery_scale;
+    peak.locations = std::max(peak.locations, scale.locations);
+    peak.bytes = std::max(peak.bytes, scale.bytes);
+    b.baseline = Baseline(key, b.capacity, peak);
     const auto &base = b.baseline;
     b.effective = MinSize(b.effective, base);
     if (b.success && now >= b.observe) {
-        b.effective = {std::min(base.locations, Sum(b.effective.locations, b.effective.locations)),
-                       std::min(base.bytes, Sum(b.effective.bytes, b.effective.bytes))};
+        const double factor =
+            scale.decay_factor >= ReclaimScale::kMaxDecayFactor ? ReclaimScale::kMaxDecayFactor : b.decay_factor;
+        b.effective = {RecoverDimension(b.effective.locations, base.locations, factor),
+                       RecoverDimension(b.effective.bytes, base.bytes, factor)};
         b.changed = now;
         b.success = false;
         if (b.effective.locations == base.locations && b.effective.bytes == base.bytes) {
             b.interval = std::chrono::milliseconds::zero();
-            b.recovery_per_provider = {};
+            b.recovery_scale = {0.0, 0.0};
+            b.decay_factor = ReclaimScale::kDefaultDecayFactor;
+            b.last_scale = scale;
+            b.has_last_scale = true;
         }
         auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
         b.observe = now + std::min(b.interval, room);
@@ -285,7 +381,7 @@ DeleteAdmission::RefreshWindow(const std::string &key, Bucket &b, DeleteSize per
 bool DeleteAdmission::FitsBucketLocked(DeleteSource source,
                                        const std::string &key,
                                        DeleteSize wanted,
-                                       DeleteSize per_provider,
+                                       ReclaimScale scale,
                                        bool empty,
                                        Clock::time_point now,
                                        DeleteBlockReason *reason) {
@@ -294,7 +390,7 @@ bool DeleteAdmission::FitsBucketLocked(DeleteSource source,
         return Fits({}, wanted, Hard(key));
     }
     auto &bucket = it->second;
-    const auto effective = RefreshWindow(key, bucket, per_provider, now);
+    const auto effective = RefreshWindow(key, bucket, scale, now);
     const auto used = empty ? DeleteSize{} : bucket.used;
     const bool cooling = !empty && now < bucket.cooldown;
     if (!Fits(used, wanted, Hard(key))) {
@@ -328,7 +424,8 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
                                      const DeleteTargetCost &next,
                                      bool empty,
                                      Clock::time_point now,
-                                     DeleteBlockReason *reason) {
+                                     DeleteBlockReason *reason,
+                                     bool observe_capacity) {
     auto total = selected.size;
     AddSize(total, next.size);
     if (!FitsSourceLocked(
@@ -343,10 +440,31 @@ bool DeleteAdmission::FitsNextLocked(DeleteSource source,
     if (it != selected.buckets.end()) {
         AddSize(wanted, it->second);
     }
-    if (!next.storage.empty() && !selected.storages.count(next.storage)) {
-        ObserveProvidersLocked(next, now);
+    if (observe_capacity && !next.storage.empty() && !selected.storages.count(next.storage)) {
+        ObserveCapacityLocked(next, now);
     }
-    return FitsBucketLocked(source, next.bucket, wanted, selected.per_provider, empty, now, reason);
+    return FitsBucketLocked(source, next.bucket, wanted, selected.scale, empty, now, reason);
+}
+
+DeleteAdmission::BatchAppender::BatchAppender(DeleteAdmission &admission, DeleteSource source, DeleteDemand &selected)
+    : admission_(admission), source_(source), selected_(selected), lock_(admission.mutex_), now_(Clock::now()) {}
+
+bool DeleteAdmission::BatchAppender::TryAppend(const DeleteTargetCost &cost,
+                                               DeleteBlockReason *reason,
+                                               bool *fits_alone) {
+    const bool observe = !cost.storage.empty() && !selected_.storages.count(cost.storage) &&
+                         observed_storages_.insert(cost.storage).second;
+    if (admission_.paused_ || !admission_.FitsNextLocked(source_, selected_, cost, false, now_, reason, observe)) {
+        if (fits_alone) {
+            // A single Location may exceed the temporary byte ceiling once the bucket drains.
+            *fits_alone =
+                admission_.FitsSourceLocked(source_, selected_.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
+                (cost.bucket.empty() || Fits({}, cost.size, admission_.Hard(cost.bucket)));
+        }
+        return false;
+    }
+    selected_.Add(cost);
+    return true;
 }
 
 bool DeleteAdmission::TryAppend(DeleteSource source,
@@ -354,17 +472,8 @@ bool DeleteAdmission::TryAppend(DeleteSource source,
                                 const DeleteTargetCost &cost,
                                 DeleteBlockReason *reason,
                                 bool *fits_alone) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (paused_ || !FitsNextLocked(source, selected, cost, false, Clock::now(), reason)) {
-        if (fits_alone) {
-            // A single Location may exceed the temporary byte ceiling once the bucket drains.
-            *fits_alone = FitsSourceLocked(source, selected.adaptive, cost.size, cost.retry_bytes, true, nullptr) &&
-                          (cost.bucket.empty() || Fits({}, cost.size, Hard(cost.bucket)));
-        }
-        return false;
-    }
-    selected.Add(cost);
-    return true;
+    BatchAppender appender(*this, source, selected);
+    return appender.TryAppend(cost, reason, fits_alone);
 }
 
 DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
@@ -372,29 +481,47 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
                                      DeleteDemand demand,
                                      std::shared_ptr<FreeBusyTask> task)
     : source(src)
-    , adaptive(demand.adaptive.value_or(owner->limits.protocol))
+    , adaptive(demand.adaptive)
     , generation(owner->Generation())
     , protocol(std::move(task))
     , owner_(std::move(owner))
     , demand_(std::move(demand))
     , submitted_at_(Clock::now()) {
+    demand_.describe_cache.clear();
     for (const auto &[name, part] : demand_.storages) {
-        if (part.legacy_backend) {
-            legacy_storages_.insert(name);
+        if (part.adaptive_backend) {
+            adaptive_storages_.emplace(name, part.capacity_source);
         }
     }
 }
 
-bool DeleteReservation::UsesLegacyBackend(const CacheLocation &location) const {
-    const auto &specs = location.location_specs();
-    if (legacy_storages_.empty() || specs.empty()) {
+bool DeleteReservation::UsesAdaptiveBackend(const CacheLocation &location) const {
+    if (adaptive_storages_.empty() || !location.HasSpecs()) {
         return false;
     }
-    std::string_view hostname;
-    if (!StandardUri::ExtractHostName(specs.front().uri(), hostname)) {
-        return false;
+    std::string scratch;
+    std::string_view last_host;
+    const size_t spec_count = location.SpecCount();
+    for (size_t i = 0; i < spec_count; ++i) {
+        std::string_view host;
+        const bool fast_host = location.TryGetSpecHostName(i, host);
+        if ((!fast_host && !StandardUri::ExtractHostName(location.SpecUriView(i, scratch), host)) || host.empty() ||
+            host == last_host) {
+            continue;
+        }
+        if (adaptive_storages_.find(host) != adaptive_storages_.end()) {
+            return true;
+        }
+        if (fast_host) {
+            last_host = host;
+        }
     }
-    return legacy_storages_.count(std::string(hostname)) != 0;
+    return false;
+}
+
+std::weak_ptr<DataStorageBackend> DeleteReservation::ExpectedBackend(const std::string &storage) const {
+    const auto it = adaptive_storages_.find(storage);
+    return it != adaptive_storages_.end() ? it->second : std::weak_ptr<DataStorageBackend>{};
 }
 
 std::shared_ptr<DeleteReservation>
@@ -404,10 +531,13 @@ DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &deman
     }
     const auto now = Clock::now();
     for (const auto &[name, part] : demand.storages) {
-        ObserveProvidersLocked(part, now);
+        ObserveCapacityLocked(part, now);
     }
     for (const auto &[key, size] : demand.buckets) {
-        if (!FitsBucketLocked(source, key, size, demand.per_provider, false, now, reason)) {
+        if (key.compare(0, 6, "group/") != 0) {
+            GetBucketLocked(key, now).adaptive = true;
+        }
+        if (!FitsBucketLocked(source, key, size, demand.scale, false, now, reason)) {
             return {};
         }
     }
@@ -416,12 +546,14 @@ DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &deman
                     : nullptr;
     auto lease = std::shared_ptr<DeleteReservation>(new DeleteReservation(shared_from_this(), source, demand, task));
     if (task) {
-        task->on_feedback = [weak = std::weak_ptr<DeleteReservation>(lease)](const std::string &name,
-                                                                             uint64_t busy_ms) {
-            if (auto reservation = weak.lock()) {
-                reservation->Feedback(name, busy_ms);
-            }
-        };
+        if (demand.adaptive) {
+            task->on_feedback = [weak = std::weak_ptr<DeleteReservation>(lease)](const std::string &name,
+                                                                                 uint64_t busy_ms) {
+                if (auto reservation = weak.lock()) {
+                    reservation->Feedback(name, busy_ms);
+                }
+            };
+        }
         if (!resources->Reserve(demand.retry_bytes)) {
             if (reason) {
                 *reason = DeleteBlockReason::Memory;
@@ -453,17 +585,22 @@ DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<Delet
                                                          uint64_t generation,
                                                          size_t &end,
                                                          std::shared_ptr<DeleteReservation> &lease,
-                                                         DeleteSize per_provider) {
+                                                         ReclaimScale scale,
+                                                         bool adaptive) {
     std::unique_lock<std::mutex> lock(mutex_);
     bool waited = false;
     while (!paused_ && Generation() == generation) {
         const auto now = Clock::now();
         DeleteDemand prefix;
-        prefix.per_provider = per_provider;
-        prefix.adaptive = true; // Only adaptive Trim uses this path.
+        prefix.scale = scale;
+        prefix.adaptive = adaptive;
+        // Fixed Trim can make progress while another source holds part of the retry budget.
+        // Always try the first target so temporary pressure waits instead of returning TooLarge.
+        const auto retry_budget = adaptive ? 0 : resources->memory_limit - resources->reserved.load();
         end = begin;
         for (; end < targets.size(); ++end) {
-            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr)) {
+            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr) ||
+                (!adaptive && end != begin && Sum(prefix.retry_bytes, targets[end].retry_bytes) > retry_budget)) {
                 break;
             }
             prefix.Add(targets[end]);
@@ -507,7 +644,10 @@ void DeleteAdmission::SetPaused(bool value) {
             } else {
                 bucket.changed = bucket.cooldown = bucket.observe = {};
                 bucket.interval = {};
-                bucket.recovery_per_provider = {};
+                bucket.last_scale = {};
+                bucket.has_last_scale = false;
+                bucket.recovery_scale = {0.0, 0.0};
+                bucket.decay_factor = ReclaimScale::kDefaultDecayFactor;
                 bucket.success = false;
                 ++it;
             }
@@ -531,8 +671,8 @@ void DeleteAdmission::ReleaseLocked(DeleteReservation &lease, const DeleteSize &
         SubSize(b.used, size);
         b.used_gauges.Set(b.used);
         if (!b.used.locations && b.interval.count() == 0 &&
-            (b.providers.observed_at == Clock::time_point{} ||
-             Clock::now() - b.providers.observed_at > kTopologyMaxAge)) {
+            (b.capacity.observed_at == Clock::time_point{} ||
+             Clock::now() - b.capacity.observed_at > kIdleBucketPruneInterval)) {
             buckets_.erase(it);
         }
     }
@@ -547,10 +687,13 @@ void DeleteReservation::RetainStorageBatches(const std::set<std::string> &names)
         return;
     }
     DeleteDemand remaining;
+    remaining.adaptive = demand_.adaptive;
+    remaining.scale = demand_.scale;
     for (const auto &name : names) {
         auto it = demand_.storages.find(name);
         if (it != demand_.storages.end()) {
-            remaining.Add({name, it->second.bucket, it->second.size});
+            remaining.Add(
+                {name, it->second.bucket, it->second.size, 0, it->second.capacity_source, it->second.adaptive_backend});
         }
     }
     DeleteSize released = demand_.size;
@@ -580,10 +723,11 @@ void DeleteReservation::ReleaseStorage(const std::string &name) {
     auto &part = it->second;
     owner_->ReleaseLocked(*this, part.size, part.bucket);
     SubSize(demand_.size, part.size);
-    auto bucket = demand_.buckets.find(part.bucket);
-    SubSize(bucket->second, part.size);
-    if (!bucket->second.locations) {
-        demand_.buckets.erase(bucket);
+    if (auto bucket = demand_.buckets.find(part.bucket); bucket != demand_.buckets.end()) {
+        SubSize(bucket->second, part.size);
+        if (!bucket->second.locations) {
+            demand_.buckets.erase(bucket);
+        }
     }
     demand_.storages.erase(it);
     owner_->changed_.notify_all();
@@ -611,7 +755,7 @@ void DeleteReservation::Finish() {
 void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
     std::lock_guard<std::mutex> lock(owner_->mutex_);
     auto part = demand_.storages.find(storage);
-    if (!charged_ || !Active() || part == demand_.storages.end()) {
+    if (!adaptive || !charged_ || !Active() || part == demand_.storages.end()) {
         return;
     }
     const auto &key = part->second.bucket;
@@ -625,18 +769,39 @@ void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
             bucket.success = true;
         }
     } else {
-        // A late reply must not reinstall the submitting group's old limits.
-        auto current = bucket.used;
-        if (bucket.interval.count() == 0) {
-            // Keep the pre-busy load as a floor for the recovery target, even if
-            // a much smaller group is the first to check this endpoint again.
-            const auto count = std::max<uint64_t>(1, ProviderCount(bucket.providers, now));
-            const auto per_node = [count](uint64_t n) { return std::max<uint64_t>(1, n / count + (n % count != 0)); };
-            bucket.recovery_per_provider = {per_node(current.locations), per_node(current.bytes)};
-        } else {
-            current = MinSize(bucket.effective, current);
+        const double factor = NormalizeDecayFactor(demand_.scale.decay_factor);
+        if (factor >= ReclaimScale::kMaxDecayFactor) {
+            return;
         }
-        bucket.effective = {std::max<uint64_t>(1, current.locations / 2), std::max<uint64_t>(1, current.bytes / 2)};
+        DeleteSize current{};
+        if (bucket.interval.count() == 0) {
+            // Anchor initial decay at the latest configured group window while keeping
+            // pre-busy in-flight load as a floor when multiple groups share one storage.
+            const auto hard = owner_->Hard(key);
+            const uint64_t base_locs = bucket.capacity.reported && bucket.capacity.max_inflight_locations > 0
+                                           ? bucket.capacity.max_inflight_locations
+                                           : std::max<uint64_t>(1, hard.locations);
+            const uint64_t base_bytes = bucket.capacity.reported && bucket.capacity.max_inflight_bytes > 0
+                                            ? bucket.capacity.max_inflight_bytes
+                                            : std::max<uint64_t>(1, hard.bytes);
+            const double used_loc_scale =
+                static_cast<double>(std::max<uint64_t>(1, bucket.used.locations)) / static_cast<double>(base_locs);
+            const double used_byte_scale =
+                static_cast<double>(std::max<uint64_t>(1, bucket.used.bytes)) / static_cast<double>(base_bytes);
+            const ReclaimScale reference = bucket.has_last_scale ? bucket.last_scale
+                                                                 : ReclaimScale{NormalizeScale(demand_.scale.locations),
+                                                                                NormalizeScale(demand_.scale.bytes)};
+            bucket.recovery_scale = {std::max(reference.locations, used_loc_scale),
+                                     std::max(reference.bytes, used_byte_scale)};
+            bucket.baseline = owner_->Baseline(key, bucket.capacity, bucket.recovery_scale);
+            current = bucket.baseline;
+        } else {
+            bucket.baseline = owner_->Baseline(key, bucket.capacity, bucket.recovery_scale);
+            current = MinSize(bucket.effective, bucket.baseline);
+        }
+        bucket.decay_factor = factor;
+        bucket.effective = {DecayDimension(current.locations, bucket.baseline.locations, factor),
+                            DecayDimension(current.bytes, bucket.baseline.bytes, factor)};
         bucket.effective_gauges.Set(bucket.effective);
         const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now).count();
         bucket.interval = std::chrono::milliseconds(std::min<uint64_t>(busy_ms, room / 2));
