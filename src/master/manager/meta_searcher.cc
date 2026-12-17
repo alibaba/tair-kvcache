@@ -1142,6 +1142,12 @@ void BuildHostProjection(const CompactLocationsPerKey &compact,
         compact.offsets[key],
         collect_tair ? &projection.tair_value_indices : nullptr,
         [&](std::string_view host, std::string_view name, bool is_vineyard, std::string_view reporter, bool temporary) {
+            size_t bit = 0;
+            if (!codec.TryEncode(name, bit)) {
+                // Ignore auxiliary specs outside the query's required groups so hosts
+                // carrying only ignored specs do not occupy Top-K candidate slots.
+                return;
+            }
             if (temporary) {
                 if (!projection.owned_fallback_hosts) {
                     projection.owned_fallback_hosts = std::make_unique<std::deque<std::string>>();
@@ -1149,16 +1155,9 @@ void BuildHostProjection(const CompactLocationsPerKey &compact,
                 host = projection.owned_fallback_hosts->emplace_back(host);
                 reporter = host;
             }
-            SpecBits &host_specs = AppendHostValue(projection.hosts, host);
-            size_t bit = 0;
-            const bool relevant = codec.TryEncode(name, bit);
-            if (relevant) {
-                host_specs.Set(bit);
-            }
+            AppendHostValue(projection.hosts, host).Set(bit);
             if (is_vineyard && peer_projection) {
-                if (relevant) {
-                    AppendHostValue(peer_projection->peers, reporter).Set(bit);
-                }
+                AppendHostValue(peer_projection->peers, reporter).Set(bit);
                 std::vector<std::string_view> &local = AppendHostValue(peer_projection->local_peers, host);
                 if (local.empty() || local.back() != reporter) {
                     local.push_back(reporter);

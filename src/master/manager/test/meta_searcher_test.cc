@@ -1624,6 +1624,107 @@ TEST_F(MetaSearcherTest, TestSwaRejectsMissingRequiredGroups) {
     }
 }
 
+TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
+    const MetaSearcher::KeyVector keys = {120400};
+    const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
+    const std::string host_b = "10.0.0.2:8080";
+    const auto make_loc = [](const std::string &id,
+                             DataStorageType type,
+                             const std::string &uri,
+                             const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            specs.emplace_back(name, uri);
+        }
+        return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
+    };
+
+    // SWA: A holds only auxiliary Draft, B holds Full, Tair holds Window.
+    // With top_k_host_count=1, A must not crowd out B.
+    {
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"draft"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#swa"] = make_loc(
+            "tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+            LocationSpecGroup("Draft", {"draft"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                           keys,
+                                                           1,
+                                                           false,
+                                                           {"mem"},
+                                                           groups,
+                                                           matches,
+                                                           nullptr,
+                                                           1,
+                                                           {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                           &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
+    }
+
+    // Mamba: A holds only ignored W, B holds Full, Tair holds Linear.
+    {
+        const MetaSearcher::KeyVector mamba_keys = {120401};
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#linear"] = make_loc(
+            "tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), mamba_keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("Linear", {"linear"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
+                                                             mamba_keys,
+                                                             false,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             1,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                             &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
+    }
+}
+
 TEST_F(MetaSearcherTest, TestMambaProgressiveBitsetMatchesReferenceAcrossParallelReadChunks) {
     constexpr size_t kKeyCount = 40000;
     constexpr size_t kFullPrefix = 37001;
