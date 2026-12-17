@@ -369,8 +369,11 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
                 const std::shared_ptr<const KvMetaObjectUserData> data = loc->object_user_data();
                 bytes += data && data->userdata2 ? data->userdata2->size() : 0;
                 for (size_t i = 0; i < loc->SpecCount(); ++i) {
-                    bytes += kSpec + loc->SpecUriView(i, scratch).size() + loc->SpecChecksum(i).size() +
-                             loc->SpecName(i).size();
+                    size_t uri_size = 0;
+                    if (!loc->TryGetSpecUriSize(i, uri_size)) {
+                        uri_size = loc->SpecUriView(i, scratch).size();
+                    }
+                    bytes += kSpec + uri_size + loc->SpecChecksum(i).size() + loc->SpecName(i).size();
                 }
             }
         }

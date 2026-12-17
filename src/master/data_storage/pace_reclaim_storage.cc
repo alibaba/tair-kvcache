@@ -201,8 +201,8 @@ bool SupportsAdaptiveDelete(const DataStorageBackend &backend) {
     return dynamic_cast<const PaceReclaimBackend *>(&backend) != nullptr;
 }
 
-bool RequiresReclaimProtocol(const std::string &uri) {
-    if (uri.find("alloc_generation") == std::string::npos) {
+bool RequiresReclaimProtocol(std::string_view uri) {
+    if (uri.find("alloc_generation") == std::string_view::npos) {
         return false;
     }
     const DataStorageUri parsed(uri);

@@ -95,24 +95,39 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
     cost.size.locations = 1;
     const auto type = ToBaseType(loc.type());
     const bool uses_cluster_quota = UsesReclaimClusterQuota(type);
-    std::string scratch;
-    for (size_t i = 0; i < loc.SpecCount(); ++i) {
-        uint64_t bytes = 0;
-        std::string_view host;
-        const bool need_host = uses_cluster_quota && cost.storage.empty();
-        if (loc.TryGetSpecSize(i, bytes) && (!need_host || loc.TryGetSpecHostName(i, host))) {
-            cost.size.bytes = Sum(cost.size.bytes, bytes);
-            if (need_host) {
+    uint64_t validated_total = 0;
+    const bool has_validated_total = loc.GetValidatedTotalSize(validated_total);
+    if (has_validated_total) {
+        cost.size.bytes = validated_total;
+    }
+    if (!has_validated_total || uses_cluster_quota) {
+        std::string scratch;
+        for (size_t i = 0; i < loc.SpecCount(); ++i) {
+            const bool need_host = uses_cluster_quota && cost.storage.empty();
+            if (has_validated_total && !need_host) {
+                break;
+            }
+            uint64_t bytes = 0;
+            std::string_view host;
+            if ((has_validated_total || loc.TryGetSpecSize(i, bytes)) &&
+                (!need_host || loc.TryGetSpecHostName(i, host))) {
+                if (!has_validated_total) {
+                    cost.size.bytes = Sum(cost.size.bytes, bytes);
+                }
+                if (need_host) {
+                    cost.storage.assign(host.data(), host.size());
+                }
+                continue;
+            }
+            const std::string_view uri_view = loc.SpecUriView(i, scratch);
+            if (!has_validated_total) {
+                bytes = 0;
+                StandardUri::ExtractValidParamAs<uint64_t>(uri_view, "size", bytes);
+                cost.size.bytes = Sum(cost.size.bytes, bytes);
+            }
+            if (need_host && StandardUri::ExtractHostName(uri_view, host)) {
                 cost.storage.assign(host.data(), host.size());
             }
-            continue;
-        }
-        bytes = 0;
-        const std::string_view uri_view = loc.SpecUriView(i, scratch);
-        StandardUri::ExtractValidParamAs<uint64_t>(uri_view, "size", bytes);
-        cost.size.bytes = Sum(cost.size.bytes, bytes);
-        if (need_host && StandardUri::ExtractHostName(uri_view, host)) {
-            cost.storage.assign(host.data(), host.size());
         }
     }
     const bool adaptive = selected.adaptive.value_or(limits.protocol);

@@ -3545,22 +3545,36 @@ void CacheManager::RecordWriteBytesForLocations(const CacheLocationVector &locat
         return;
     }
     std::map<std::string, std::uint64_t> bytes_by_storage;
-    for (const auto &location : locations) {
+    std::string cached_host;
+    std::uint64_t *cached_bytes = nullptr;
+    std::string scratch;
+    for (const CacheLocationConstPtr &location : locations) {
         if (location == nullptr) {
             continue;
         }
-        std::string scratch;
         for (size_t i = 0; i < location->SpecCount(); ++i) {
-            const DataStorageUri uri(location->SpecUriView(i, scratch));
-            if (!uri.Valid() || uri.GetHostName().empty()) {
+            std::string_view host;
+            std::uint64_t size = 0;
+            const bool has_host = location->TryGetSpecHostName(i, host);
+            const bool has_size = location->TryGetSpecSize(i, size);
+            if (!has_host || !has_size) {
+                const std::string_view uri_view = location->SpecUriView(i, scratch);
+                if (!has_host && !StandardUri::ExtractHostName(uri_view, host)) {
+                    continue;
+                }
+                if (!has_size) {
+                    size = 0;
+                    StandardUri::ExtractValidParamAs<std::uint64_t>(uri_view, "size", size);
+                }
+            }
+            if (host.empty() || size == 0) {
                 continue;
             }
-            std::uint64_t size = 0;
-            uri.GetParamAs<std::uint64_t>("size", size);
-            if (size == 0) {
-                continue; // URI 无 size 参数或解析失败时 GetParamAs 保持 0，跳过
+            if (cached_bytes == nullptr || host != cached_host) {
+                cached_host.assign(host.data(), host.size());
+                cached_bytes = &bytes_by_storage[cached_host];
             }
-            bytes_by_storage[uri.GetHostName()] += size;
+            *cached_bytes += size;
         }
     }
     for (const auto &[unique_name, bytes] : bytes_by_storage) {

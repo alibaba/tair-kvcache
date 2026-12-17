@@ -20,5 +20,6 @@ cc_library(
     deps = [
         ":location_spec_storage_api",
         ":spec_storage_extension",
+        "//src/master/common:standard_uri",
     ],
 )
