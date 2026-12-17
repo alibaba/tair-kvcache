@@ -19,6 +19,7 @@
 #include "src/master/meta/meta_storage_backend_manager.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/metadata_replication.h"
+#include "src/master/meta/utils.h"
 #include "src/master/protocol/protobuf/metadata_replication.grpc.pb.h"
 #include "src/master/service/replication/metadata_replication.h"
 #include "src/master/service/replication/metadata_replication_codec.h"

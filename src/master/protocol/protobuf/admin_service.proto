@@ -386,9 +386,13 @@ message InstanceGroup {
     oneof adaptive_reclaim_enabled_presence {
         bool adaptive_reclaim_enabled = 13;
     }
-    // In-flight work per healthy provider. Zero selects the default for that dimension.
-    uint64 adaptive_reclaim_locations_per_provider = 14;
-    uint64 adaptive_reclaim_bytes_per_provider = 15;
+    reserved 14, 15;
+    // Scale factors (> 0) applied to the backend-reported baseline reclaim capacity.
+    // Zero selects the default factor (1.0) for that dimension.
+    double adaptive_reclaim_locations_scale = 16;
+    double adaptive_reclaim_bytes_scale = 17;
+    // Per-busy multiplicative decay factor in [0.5, 1.0] (1.0 disables decay; 0 selects default 0.95).
+    double adaptive_reclaim_decay_factor = 18;
 }
 
 message CreateInstanceGroupRequest {
@@ -541,7 +545,6 @@ message InstanceInfo {
     ModelDeployment model_deployment = 6;
     repeated LocationSpecGroup location_spec_groups = 7; // 一个group包含多个spec name。用于简化StartWriteCache时指定可以提供哪些location spec。
     QueryType default_query_type = 8; // 请求未显式指定 query_type 时使用的 instance 级默认值
-    bool disable_write_session = 9;
 }
 
 message RegisterInstanceRequest {
@@ -553,7 +556,6 @@ message RegisterInstanceRequest {
     ModelDeployment model_deployment = 6;
     repeated LocationSpecGroup location_spec_groups = 7; // 一个group包含多个spec name。用于简化StartWriteCache时指定可以提供哪些location spec。
     QueryType default_query_type = 8; // 请求未显式指定 query_type 时使用的 instance 级默认值
-    oneof write_session_config { bool disable_write_session = 9; }
 }
 
 message RemoveInstanceRequest {

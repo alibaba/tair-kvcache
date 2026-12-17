@@ -111,7 +111,7 @@ ErrorCode MetaIndexerManager::CreateMetaIndexer(const std::string &instance_id,
         return ec;
     }
     InvalidateReplicationCatalog();
-    if (indexer->SupportsWriteSession() && metrics_registry_ && !resolved.empty()) {
+    if (metrics_registry_ && !resolved.empty()) {
         auto histogram = std::make_shared<RevisitIntervalHistogram>();
         if (histogram->Init(metrics_registry_, resolved, instance_id)) {
             indexer->SetRevisitHistogram(std::move(histogram));

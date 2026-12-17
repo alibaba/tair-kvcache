@@ -163,12 +163,11 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(128u, config.GetMetaQueryChunkSize());
         ASSERT_EQ(100, config.GetCacheReclaimerKeySamplingSizeTotal());
         ASSERT_EQ(60000, config.GetCacheReclaimerInflightDeleteTimeoutMs());
-        EXPECT_TRUE(config.GetFreeBusyEnabled());
         EXPECT_EQ(50, config.GetFreeBusyInitialBackoffMs());
         EXPECT_EQ(5000u, config.GetDeleteLimits().max_backoff_ms);
         EXPECT_EQ(512ULL << 20, config.GetFreeBusyRetryMemoryLimitBytes());
         EXPECT_EQ(512ULL << 20, config.GetDeleteLimits().retry_memory_bytes);
-        ASSERT_EQ(40000, config.GetCacheReclaimerPendingLocationLimitPerGroupType());
+        ASSERT_EQ(300000, config.GetCacheReclaimerPendingLocationLimitPerGroupType());
         ASSERT_EQ(2ULL * 1024 * 1024 * 1024 * 1024, config.GetCacheReclaimerPendingBytesLimitPerGroupType());
         ASSERT_EQ(1024, config.GetCacheReclaimerPendingDeleteHandlerLimit());
         ASSERT_EQ(4ULL * 1024 * 1024 * 1024 * 1024, config.GetCacheReclaimerPendingBytesLimit());
@@ -751,6 +750,8 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     EXPECT_EQ(65536, defaults.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(128, defaults.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
     EXPECT_EQ(4, defaults.GetCacheReclaimerGroupLruMinSamplingRatio());
+    EXPECT_EQ(125, defaults.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(250, defaults.GetCacheReclaimerRecoverKeySamplingSizePerTask());
     EXPECT_EQ(100, defaults.GetCacheReclaimerKeySamplingSizeTotal());
     EXPECT_EQ(1000, defaults.GetCacheReclaimerKeySamplingSizePerTask());
     EXPECT_EQ(1000, defaults.GetCacheReclaimerDelBatchSize());
@@ -758,11 +759,22 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
     ASSERT_TRUE(configured.Parse("",
                                  {{"kvcm.cache_reclaimer.group_lru_max_sampling_size", "131072"},
                                   {"kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round", "256"},
-                                  {"kvcm.cache_reclaimer.group_lru_min_sampling_ratio", "5"}}));
+                                  {"kvcm.cache_reclaimer.group_lru_min_sampling_ratio", "5"},
+                                  {"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", "150"},
+                                  {"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", "128"}}));
     ASSERT_TRUE(configured.Check());
     EXPECT_EQ(131072, configured.GetCacheReclaimerGroupLruMaxSamplingSize());
     EXPECT_EQ(256, configured.GetCacheReclaimerGroupLruMaxDeleteRequestsPerRound());
     EXPECT_EQ(5, configured.GetCacheReclaimerGroupLruMinSamplingRatio());
+    EXPECT_EQ(150, configured.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(128, configured.GetCacheReclaimerRecoverKeySamplingSizePerTask());
+    ServerConfig disabled_recovery_caps;
+    ASSERT_TRUE(disabled_recovery_caps.Parse("",
+                                             {{"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", "0"},
+                                              {"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", "0"}}));
+    ASSERT_TRUE(disabled_recovery_caps.Check());
+    EXPECT_EQ(0, disabled_recovery_caps.GetCacheReclaimerGroupLruRecoverSamplingRatioPct());
+    EXPECT_EQ(0, disabled_recovery_caps.GetCacheReclaimerRecoverKeySamplingSizePerTask());
     for (const auto &key : {"kvcm.cache_reclaimer.group_lru_max_sampling_size",
                             "kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round",
                             "kvcm.cache_reclaimer.group_lru_min_sampling_ratio"}) {
@@ -770,6 +782,15 @@ TEST_F(ServerConfigTest, TestGroupLruLimits) {
             ServerConfig invalid;
             EXPECT_FALSE(invalid.Parse("", {{key, value}})) << key << "=" << value;
         }
+    }
+    for (const auto &value : {"1", "99", "-1", "", "1.25", "125x", "18446744073709551616"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct", value}}))
+            << value;
+    }
+    for (const auto &value : {"-1", "", "1.5", "250x", "18446744073709551616"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.recover_key_sampling_size_per_task", value}})) << value;
     }
 }
 
@@ -936,14 +957,14 @@ TEST_F(ServerConfigTest, DeleteAdmissionUsesEquivalentLegacyLimitsAndExplicitSou
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
                              {{"kvcm.cache_reclaimer.pending_location_limit_per_group_type", "11"},
+                              {"kvcm.cache_reclaimer.pending_bytes_limit_per_group_type", "22"},
                               {"kvcm.cache_reclaimer.pending_bytes_limit", "44"},
                               {"kvcm.cache_gc.max_inflight_delete_requests", "5"},
                               {"kvcm.delete_admission.reclaimer_requests", "0"},
                               {"kvcm.delete_admission.trim_bytes", "99"}}));
     auto limits = config.GetDeleteLimits();
-    EXPECT_EQ(24576u, limits.cluster.locations);
-    EXPECT_EQ(2ULL << 40, limits.cluster.bytes);
     EXPECT_EQ(11u, limits.reclaimer_per_group_type.locations);
+    EXPECT_EQ(22u, limits.reclaimer_per_group_type.bytes);
     EXPECT_EQ(44u, limits.sources[0].size.bytes);
     EXPECT_EQ(0u, limits.sources[0].requests);
     EXPECT_EQ(5u, limits.sources[1].requests);
@@ -952,26 +973,20 @@ TEST_F(ServerConfigTest, DeleteAdmissionUsesEquivalentLegacyLimitsAndExplicitSou
     EXPECT_EQ(config.GetCacheReclaimerPendingDeleteHandlerLimit(), limits.compatibility_sources[0].requests);
     EXPECT_EQ(config.GetCacheReclaimerPendingBytesLimit(), limits.compatibility_sources[0].size.bytes);
     EXPECT_EQ(config.GetCacheGcMaxInflightDeleteRequests(), limits.compatibility_sources[1].requests);
-    ASSERT_TRUE(config.Parse("",
-                             {{"kvcm.delete_admission.cluster_locations", "8"},
-                              {"kvcm.delete_admission.cluster_bytes", "1099511627776"},
-                              {"kvcm.delete_admission.gc_requests", "7"},
-                              {"kvcm.cache_gc.max_inflight_delete_requests", "2"}}));
-    EXPECT_EQ(8u, config.GetDeleteLimits().cluster.locations);
-    EXPECT_EQ(1ULL << 40, config.GetDeleteLimits().cluster.bytes);
+    ASSERT_TRUE(config.Parse(
+        "", {{"kvcm.delete_admission.gc_requests", "7"}, {"kvcm.cache_gc.max_inflight_delete_requests", "2"}}));
+    EXPECT_EQ(300000u, config.GetDeleteLimits().reclaimer_per_group_type.locations);
+    EXPECT_EQ(2ULL << 40, config.GetDeleteLimits().reclaimer_per_group_type.bytes);
     EXPECT_EQ(7u, config.GetDeleteLimits().sources[1].requests);
-    EXPECT_FALSE(config.Parse("", {{"kvcm.delete_admission.cluster_bytes", "0"}}));
     EXPECT_FALSE(config.Parse("", {{"kvcm.delete_admission.trim_locations", "-1"}}));
 }
 
 TEST_F(ServerConfigTest, FreeBusyConfig) {
     ServerConfig config;
     EXPECT_TRUE(config.Parse("",
-                             {{"kvcm.cache_reclaimer.free_busy_enabled", "false"},
-                              {"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", "100"},
+                             {{"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", "100"},
                               {"kvcm.cache_reclaimer.free_busy_max_backoff_ms", "250"},
                               {"kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes", "4096"}}));
-    EXPECT_FALSE(config.GetFreeBusyEnabled());
     EXPECT_EQ(100, config.GetFreeBusyInitialBackoffMs());
     EXPECT_EQ(250u, config.GetDeleteLimits().max_backoff_ms);
     EXPECT_EQ(4096, config.GetFreeBusyRetryMemoryLimitBytes());
@@ -994,7 +1009,6 @@ TEST_F(ServerConfigTest, FreeBusyConfig) {
         EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_initial_backoff_ms", value}}));
     }
     EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes", "0"}}));
-    EXPECT_FALSE(config.Parse("", {{"kvcm.cache_reclaimer.free_busy_enabled", "yes"}}));
 }
 
 TEST_F(ServerConfigTest, TestCacheGcConfig) {

@@ -38,6 +38,7 @@
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_rocks_codec.h"
+#include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -533,11 +534,8 @@ struct MetaRocksBackend::Impl {
             }
         }
     };
-    explicit Impl(RedisLocationCodec value) : codec(std::move(value)), state(std::make_shared<Runtime>()) {}
     RedisLocationCodec codec;
-    LocationIdInterner ids;
-    LocationSpecNameInterner names;
-    std::shared_ptr<Runtime> state;
+    std::shared_ptr<Runtime> state = std::make_shared<Runtime>();
     std::vector<std::shared_ptr<State>> lanes;
     std::string path;
     bool initialized = false;
@@ -793,9 +791,7 @@ void MetaRocksBackend::Impl::Runtime::NotifyAll() {
         }
     }
 }
-MetaRocksBackend::MetaRocksBackend() : MetaRocksBackend(RedisLocationCodec{}) {}
-
-MetaRocksBackend::MetaRocksBackend(RedisLocationCodec codec) : impl_(std::make_unique<Impl>(std::move(codec))) {}
+MetaRocksBackend::MetaRocksBackend() : impl_(std::make_unique<Impl>()) {}
 
 MetaRocksBackend::~MetaRocksBackend() {
     if (impl_ && impl_->state->pid != getpid()) {
@@ -1292,8 +1288,7 @@ std::vector<ErrorCode> MetaRocksBackend::Get(RequestContext *,
             FieldMap fields;
             results[i] = impl_->Read(DiskKey(keys[i]), fields);
             if (results[i] == EC_OK) {
-                results[i] =
-                    impl_->codec.DeserializeFieldMap(fields, locations[i], &properties[i], &impl_->ids, &impl_->names);
+                results[i] = impl_->codec.DeserializeFieldMap(fields, locations[i], &properties[i]);
                 if (results[i] != EC_OK) {
                     locations[i].clear();
                     properties[i].clear();
@@ -1346,8 +1341,7 @@ std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocations(RequestContex
                     continue;
                 }
                 auto location = std::make_shared<CacheLocation>();
-                if (!impl_->codec.DeserializeLocation(
-                        ids[i][j], field->second, &impl_->ids, &impl_->names, *location)) {
+                if (!impl_->codec.DeserializeLocation(ids[i][j], field->second, *location)) {
                     results[i][j] = EC_CORRUPTION;
                     impl_->ReportReadError(EC_CORRUPTION);
                     continue;
@@ -2310,8 +2304,7 @@ ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size, const Recover
             }
             CacheLocationMap values;
             PropertyMap attributes;
-            const auto error =
-                impl_->codec.DeserializeFieldMap(fields, values, &attributes, &impl_->ids, &impl_->names);
+            const auto error = impl_->codec.DeserializeFieldMap(fields, values, &attributes);
             if (error != EC_OK) {
                 return error;
             }

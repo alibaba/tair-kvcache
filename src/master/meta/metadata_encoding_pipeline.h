@@ -29,10 +29,7 @@ public:
         bool best_effort_backup = false;
     };
 
-    MetadataEncodingPipeline(std::string instance_id,
-                             SharedLocationSpecName simple_spec_name,
-                             MetaRocksBackend *rocks,
-                             Options options);
+    MetadataEncodingPipeline(std::string instance_id, MetaRocksBackend *rocks, Options options);
     ~MetadataEncodingPipeline();
     MetadataEncodingPipeline(const MetadataEncodingPipeline &) = delete;
     MetadataEncodingPipeline &operator=(const MetadataEncodingPipeline &) = delete;

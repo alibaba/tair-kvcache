@@ -41,7 +41,6 @@
 #include "src/master/config/trigger_strategy.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
-#include "src/master/data_storage/reclaim_storage.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/spec_events/cache_reclaim_event.h"
@@ -291,15 +290,13 @@ std::uint64_t CacheReclaimer::GetPredictedDeletedKeys(const std::string &instanc
 }
 
 void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcept {
-    for (const auto &pending_location : handler.pending_locations_) {
-        const auto [_, inserted] = pending_locations_.insert(pending_location);
-        if (!inserted) {
+    pending_locations_.InsertBatch(
+        handler.ins_id_, handler.pending_locations_, [&handler](const PendingBlockLocation &pending_location) {
             KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
-                           pending_location.instance_id.c_str(),
+                           handler.ins_id_.c_str(),
                            pending_location.block_key,
                            pending_location.location_id.c_str());
-        }
-    }
+        });
 
     for (std::size_t idx = 0; idx < handler.bytes_by_type_.size(); ++idx) {
         const auto type = static_cast<DataStorageType>(idx);
@@ -372,9 +369,7 @@ void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept 
 
     DisableCredit(handler, nullptr);
 
-    for (const auto &pending_location : handler.pending_locations_) {
-        pending_locations_.erase(pending_location);
-    }
+    pending_locations_.EraseBatch(handler.ins_id_, handler.pending_locations_);
     for (std::size_t idx = 0; idx < handler.location_counts_by_type_.size(); ++idx) {
         if (handler.location_counts_by_type_[idx] == 0 && handler.bytes_by_type_[idx] == 0) {
             continue;
@@ -630,8 +625,9 @@ CacheReclaimer::~CacheReclaimer() {
 
 ErrorCode CacheReclaimer::Start() noexcept {
     if (group_lru_config_.max_sampling_size == 0 || group_lru_config_.max_delete_requests_per_round == 0 ||
-        group_lru_config_.min_sampling_ratio == 0) {
-        KVCM_LOG_ERROR("Group LRU resource limits and sampling ratio must be positive");
+        group_lru_config_.min_sampling_ratio == 0 ||
+        (group_lru_config_.recover_sampling_ratio_pct != 0 && group_lru_config_.recover_sampling_ratio_pct < 100)) {
+        KVCM_LOG_ERROR("Group LRU resource limits and sampling ratios are invalid");
         return ErrorCode::EC_BADARGS;
     }
     if (registry_manager_ == nullptr) {
@@ -788,9 +784,7 @@ bool CacheReclaimer::IsRunning() noexcept {
     return job_state_flag_;
 }
 
-void CacheReclaimer::Pause() noexcept {
-    pause_flag_.store(true);
-}
+void CacheReclaimer::Pause() noexcept { pause_flag_.store(true); }
 
 void CacheReclaimer::Resume() noexcept { pause_flag_.store(false); }
 
@@ -1231,8 +1225,8 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     const std::string &ins_gr = instance_info->instance_group_name();
 
     const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-    if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
-        LOG_WITH_ID(WARN, "meta indexer is nullptr or does not support write sessions");
+    if (meta_indexer == nullptr) {
+        LOG_WITH_ID(WARN, "meta indexer is nullptr");
         return false;
     }
 
@@ -1241,6 +1235,10 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     if (total_sampling_sz == 0) {
         KVCM_LOG_ERROR("sampling size == 0");
         return false;
+    }
+    const std::size_t recover_per_task = group_lru_config_.recover_sampling_size_per_task;
+    if (meta_indexer->IsRecovering() && sampling_sz_per_task > 0 && recover_per_task > 0) {
+        sampling_sz_per_task = std::min(sampling_sz_per_task, recover_per_task);
     }
     if (meta_indexer->PreferSingleTaskReclaimSampling() || sampling_sz_per_task == 0 ||
         sampling_sz_per_task > total_sampling_sz) {
@@ -1545,7 +1543,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                      bool eligibility_only,
                                      bool maintenance_read,
                                      CacheLocationDelRequest *output,
-                                     std::size_t *out_quota_deferred_keys) noexcept {
+                                     std::size_t *out_quota_deferred_keys,
+                                     CacheLocationMapVector *out_loc_maps,
+                                     const CacheLocationMapVector *prefetched_loc_maps) noexcept {
     const std::string &ins_id = instance_info->instance_id();
     const std::string &ins_gr = instance_info->instance_group_name();
 
@@ -1557,17 +1557,21 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     if (out_quota_deferred_keys) {
         *out_quota_deferred_keys = 0;
     }
+    if (out_loc_maps) {
+        out_loc_maps->clear();
+    }
 
     DeleteDemand scratch;
     auto &selected = output ? output->demand : scratch;
     if (output) {
         selected = {};
-        output->expected_location_values.assign(batch.size(), {});
+        output->expected_location_values.clear();
+        output->expected_locations.assign(batch.size(), {});
     }
     const auto group =
         registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
-    selected.adaptive = group ? group->adaptive_reclaim_enabled() : std::nullopt;
-    selected.per_provider = ReclaimWindowPerProvider(group.get());
+    selected.adaptive = group ? group->adaptive_reclaim_enabled() : true;
+    selected.scale = ReclaimWindowScale(group.get());
     if (!eligibility_only &&
         !sched_plan_executor_->Deletes().RemainingRequests(DeleteSource::Reclaimer, selected.adaptive)) {
         RecordPendingLimitReject(ins_gr, "process");
@@ -1576,36 +1580,41 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     }
 
-    // get the location map of each block in the batch
-    std::vector<CacheLocationMap> loc_maps;
-    if (maintenance_read) {
-        const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (!indexer) {
-            return false;
+    // get the location map of each block in the batch (or reuse fresh prefetched maps)
+    CacheLocationMapVector fetched_loc_maps;
+    const CacheLocationMapVector *loc_maps_ptr = prefetched_loc_maps;
+    if (loc_maps_ptr == nullptr) {
+        if (maintenance_read) {
+            const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
+            if (!indexer) {
+                return false;
+            }
+            const auto result = indexer->GetLocationMapsForMaintenance(request_context, batch, fetched_loc_maps);
+            if (result.error_codes.size() != batch.size() ||
+                std::any_of(result.error_codes.begin(), result.error_codes.end(), [](const auto ec) {
+                    return ec != ErrorCode::EC_OK && ec != ErrorCode::EC_NOENT;
+                })) {
+                LOG_WITH_ID(WARN, "maintenance location read failed");
+                return false;
+            }
+        } else {
+            const auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(ins_id);
+            if (meta_searcher == nullptr) {
+                LOG_WITH_ID(WARN, "meta searcher is nullptr");
+                return false;
+            }
+            const BlockMask blk_mask(std::in_place_type<BlockMaskVector>, batch.size(), false);
+            assert(std::holds_alternative<BlockMaskVector>(blk_mask));
+            if (const auto ec = meta_searcher->BatchGetLocation(request_context, batch, blk_mask, fetched_loc_maps);
+                ec != ErrorCode::EC_OK) {
+                LOG_WITH_ID(WARN, "get cache location maps failed, error code: [%d]", static_cast<std::int32_t>(ec));
+                return false;
+            }
         }
-        const auto result = indexer->GetLocationMapsForMaintenance(request_context, batch, loc_maps);
-        if (result.error_codes.size() != batch.size() ||
-            std::any_of(result.error_codes.begin(), result.error_codes.end(), [](const auto ec) {
-                return ec != ErrorCode::EC_OK && ec != ErrorCode::EC_NOENT;
-            })) {
-            LOG_WITH_ID(WARN, "maintenance location read failed");
-            return false;
-        }
-    } else {
-        const auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(ins_id);
-        if (meta_searcher == nullptr) {
-            LOG_WITH_ID(WARN, "meta searcher is nullptr");
-            return false;
-        }
-        const BlockMask blk_mask(std::in_place_type<BlockMaskVector>, batch.size(), false);
-        assert(std::holds_alternative<BlockMaskVector>(blk_mask));
-        if (const auto ec = meta_searcher->BatchGetLocation(request_context, batch, blk_mask, loc_maps);
-            ec != ErrorCode::EC_OK) {
-            LOG_WITH_ID(WARN, "get cache location maps failed, error code: [%d]", static_cast<std::int32_t>(ec));
-            return false;
-        }
+        loc_maps_ptr = &fetched_loc_maps;
     }
 
+    const auto &loc_maps = *loc_maps_ptr;
     if (loc_maps.size() != batch.size()) {
         LOG_WITH_ID(WARN,
                     "get cache location maps failed: result vec size [%zu] not match batch size [%zu]",
@@ -1631,42 +1640,44 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
     }
     const auto loc_on_cold_storage = [&cold_storages](const CacheLocation &loc) -> bool {
-        if (cold_storages.empty() || loc.location_specs().empty()) {
+        if (cold_storages.empty() || !loc.HasSpecs()) {
             return false;
         }
+        std::string scratch;
         std::string_view hostname;
-        if (!StandardUri::ExtractHostName(loc.location_specs().front().uri(), hostname)) {
+        if (!loc.TryGetSpecHostName(0, hostname) &&
+            !StandardUri::ExtractHostName(loc.SpecUriView(0, scratch), hostname)) {
             return false;
         }
         return cold_storages.count(std::string(hostname)) > 0;
     };
-    const auto is_pending_location = [this, &ins_id](const std::int64_t block_key,
-                                                     const std::string &location_id) -> bool {
-        return pending_locations_.find(PendingLocationKey{ins_id, block_key, location_id}) != pending_locations_.end();
+    const auto pending = pending_locations_.FindInstance(ins_id);
+    const auto is_pending_location = [pending](const std::int64_t block_key, const std::string &location_id) -> bool {
+        return pending.Contains(block_key, location_id);
     };
     const auto cold_locations_cover_specs =
         [&is_pending_location, &loc_on_cold_storage](
             const std::int64_t block_key, const CacheLocationMap &loc_map, const CacheLocation &source_loc) -> bool {
-        if (source_loc.location_specs().empty()) {
+        if (!source_loc.HasSpecs()) {
             return false;
         }
-        for (const auto &source_spec : source_loc.location_specs()) {
+        for (size_t i = 0; i < source_loc.SpecCount(); ++i) {
+            const std::string &name = source_loc.SpecName(i);
             const bool covered =
-                std::any_of(loc_map.begin(),
-                            loc_map.end(),
-                            [&is_pending_location, &loc_on_cold_storage, block_key, &source_spec](const auto &entry) {
-                                const auto &loc_ptr = entry.second;
-                                if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
-                                    IsEventReportStorageType(loc_ptr->type()) ||
-                                    is_pending_location(block_key, loc_ptr->id()) || !loc_on_cold_storage(*loc_ptr)) {
-                                    return false;
-                                }
-                                return std::any_of(loc_ptr->location_specs().begin(),
-                                                   loc_ptr->location_specs().end(),
-                                                   [&source_spec](const auto &cold_spec) {
-                                                       return cold_spec.name() == source_spec.name();
-                                                   });
-                            });
+                std::any_of(loc_map.begin(), loc_map.end(), [&](const CacheLocationMap::value_type &entry) {
+                    const CacheLocationConstPtr &loc_ptr = entry.second;
+                    if (!loc_ptr || loc_ptr->status() != CacheLocationStatus::CLS_SERVING ||
+                        IsEventReportStorageType(loc_ptr->type()) || is_pending_location(block_key, loc_ptr->id()) ||
+                        !loc_on_cold_storage(*loc_ptr)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < loc_ptr->SpecCount(); ++j) {
+                        if (loc_ptr->SpecName(j) == name) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
             if (!covered) {
                 return false;
             }
@@ -1674,16 +1685,32 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return true;
     };
 
+    struct DescribedCandidate {
+        std::size_t block_idx{0};
+        const CacheLocationConstPtr *loc_ptr{nullptr};
+        DataStorageType base_type{DataStorageType::DATA_STORAGE_TYPE_UNKNOWN};
+        std::size_t type_idx{0};
+        DeleteTargetCost cost;
+        bool admitted{false};
+        DeleteBlockReason reject_reason{DeleteBlockReason::Limit};
+    };
+
     const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
     int64_t create_age_sum = 0;
     int64_t create_age_count = 0;
     KeyVector keys_to_touch;
+    std::vector<std::size_t> valid_location_counts;
+    std::vector<DescribedCandidate> described_candidates;
+    if (!eligibility_only) {
+        out_loc_ids.resize(loc_maps.size());
+        valid_location_counts.assign(loc_maps.size(), 0);
+        described_candidates.reserve(loc_maps.size());
+    }
     for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
         const auto &loc_map = loc_maps[block_idx];
         const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
-        bool deferred_by_quota = false;
 
         // 总水位超限分支：若 block 同时有冷层与非冷层(热/源)副本，则只淘汰已被冷层覆盖的热副本、保留冷副本。
         bool keep_cold_evict_hot = false;
@@ -1791,55 +1818,96 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 }
 
                 auto &admission = sched_plan_executor_->Deletes();
-                const auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
-                DeleteBlockReason reason = DeleteBlockReason::Limit;
+                auto cost = admission.Describe(loc, ins_id.size(), DeleteSource::Reclaimer, ins_gr, selected);
+                described_candidates.push_back(
+                    {block_idx, &loc_ptr, base_type, type_idx, std::move(cost), false, DeleteBlockReason::Limit});
+            }
+        }
+        if (eligibility_only) {
+            if (maintenance_read && loc_id_vec.empty()) {
+                keys_to_touch.push_back(block_key);
+            }
+            out_loc_ids.emplace_back(std::move(loc_id_vec));
+        } else {
+            valid_location_counts[block_idx] = valid_location_count;
+        }
+    }
+    if (!eligibility_only) {
+        std::vector<uint8_t> block_deferred_by_quota(loc_maps.size(), 0);
+        if (!described_candidates.empty()) {
+            auto &admission = sched_plan_executor_->Deletes();
+            DeleteAdmission::BatchAppender appender(admission, DeleteSource::Reclaimer, selected);
+            for (auto &cand : described_candidates) {
                 bool fits_alone = false;
-                const bool uses_cluster_quota = UsesReclaimClusterQuota(base_type);
-                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) && !deferred_by_quota &&
-                                                uses_cluster_quota &&
-                                                selected.adaptive.value_or(admission.limits.protocol);
-                if (!admission.TryAppend(
-                        DeleteSource::Reclaimer, selected, cost, &reason, check_empty_window ? &fits_alone : nullptr)) {
-                    deferred_by_quota = deferred_by_quota || fits_alone;
-                    if (reason == DeleteBlockReason::Memory) {
-                        ++METRICS_(cache_reclaimer, free_busy_budget_skip_location_count);
-                    } else if (reason == DeleteBlockReason::Limit) {
-                        RecordPendingLimitReject(ins_gr, ToString(base_type));
-                    }
-                    continue;
-                }
-                const auto location_bytes = cost.size.bytes;
-                if (output) {
-                    output->expected_location_values[block_idx].push_back(uses_cluster_quota ? loc.ToJsonString() : "");
-                }
-                loc_id_vec.emplace_back(loc.id());
-                out_location_counts_by_type[type_idx] = SaturatingAdd(out_location_counts_by_type[type_idx], 1);
-                out_bytes_by_type[type_idx] = SaturatingAdd(out_bytes_by_type[type_idx], location_bytes);
-                if (loc.create_time() > 0) {
-                    const int64_t age = now_us - loc.create_time();
-                    out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
-                    out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
-                    create_age_sum += age;
-                    ++create_age_count;
+                const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) &&
+                                                !block_deferred_by_quota[cand.block_idx] &&
+                                                cand.cost.adaptive_backend && selected.adaptive;
+                cand.admitted =
+                    appender.TryAppend(cand.cost, &cand.reject_reason, check_empty_window ? &fits_alone : nullptr);
+                if (!cand.admitted && fits_alone) {
+                    block_deferred_by_quota[cand.block_idx] = 1;
                 }
             }
         }
-        if (!eligibility_only && !loc_id_vec.empty() && loc_id_vec.size() == valid_location_count) {
-            out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+        bool has_expected_location = false;
+        std::uint64_t memory_skip_count = 0;
+        for (const auto &cand : described_candidates) {
+            if (!cand.admitted) {
+                if (cand.reject_reason == DeleteBlockReason::Memory) {
+                    ++memory_skip_count;
+                } else if (cand.reject_reason == DeleteBlockReason::Limit) {
+                    RecordPendingLimitReject(ins_gr, ToString(cand.base_type));
+                }
+                continue;
+            }
+            const auto &loc = **cand.loc_ptr;
+            const auto location_bytes = cand.cost.size.bytes;
+            if (output) {
+                if (cand.cost.adaptive_backend) {
+                    has_expected_location = true;
+                    output->expected_locations[cand.block_idx].push_back(*cand.loc_ptr);
+                } else {
+                    output->expected_locations[cand.block_idx].push_back(nullptr);
+                }
+            }
+            out_loc_ids[cand.block_idx].emplace_back(loc.id());
+            out_location_counts_by_type[cand.type_idx] = SaturatingAdd(out_location_counts_by_type[cand.type_idx], 1);
+            out_bytes_by_type[cand.type_idx] = SaturatingAdd(out_bytes_by_type[cand.type_idx], location_bytes);
+            if (loc.create_time() > 0) {
+                const int64_t age = now_us - loc.create_time();
+                out_create_age_stats.min_us = std::min(out_create_age_stats.min_us, age);
+                out_create_age_stats.max_us = std::max(out_create_age_stats.max_us, age);
+                create_age_sum += age;
+                ++create_age_count;
+            }
         }
-        // Backpressure alone must not promote a cold key in the local metadata LRU.
-        if (maintenance_read && loc_id_vec.empty() && !deferred_by_quota) {
-            keys_to_touch.push_back(block_key);
+        if (memory_skip_count > 0) {
+            METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) += memory_skip_count;
         }
-        if (out_quota_deferred_keys && loc_id_vec.empty() && deferred_by_quota) {
-            ++*out_quota_deferred_keys;
+        if (output && !has_expected_location) {
+            output->expected_locations.clear();
         }
-        out_loc_ids.emplace_back(std::move(loc_id_vec));
+        for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
+            const auto &loc_id_vec = out_loc_ids[block_idx];
+            if (!loc_id_vec.empty() && loc_id_vec.size() == valid_location_counts[block_idx]) {
+                out_predicted_deleted_keys = SaturatingAdd(out_predicted_deleted_keys, 1);
+            }
+            // Backpressure alone must not promote a cold key in the local metadata LRU.
+            if (maintenance_read && loc_id_vec.empty() && !block_deferred_by_quota[block_idx]) {
+                keys_to_touch.push_back(batch[block_idx]);
+            }
+            if (out_quota_deferred_keys && loc_id_vec.empty() && block_deferred_by_quota[block_idx]) {
+                ++*out_quota_deferred_keys;
+            }
+        }
     }
     if (!keys_to_touch.empty()) {
-        if (const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer && indexer->SupportsWriteSession()) {
+        if (const std::shared_ptr<MetaIndexer> indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer) {
             METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(keys_to_touch);
         }
+    }
+    if (out_loc_maps != nullptr && prefetched_loc_maps == nullptr) {
+        *out_loc_maps = std::move(fetched_loc_maps);
     }
     if (create_age_count == 0) {
         out_create_age_stats.Clear();
@@ -1961,10 +2029,7 @@ void CacheReclaimer::TryMigrateOnGroup(
             }
             const std::shared_ptr<MetaIndexer> eligible_indexer =
                 meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-            if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
-                continue;
-            }
-            if (instance_info == nullptr) {
+            if (!eligible_indexer) {
                 continue;
             }
             // Copy-only route 没有 fallback Mark 可做。异步化后无法在本线程获知每个 Job
@@ -2012,13 +2077,12 @@ bool CacheReclaimer::BuildMigrationCandidateBatch(const std::shared_ptr<RequestC
 std::vector<std::vector<std::string>>
 CacheReclaimer::SnapshotPendingLocations(const std::string &instance_id, const std::vector<std::int64_t> &batch) const {
     std::vector<std::vector<std::string>> snapshot(batch.size());
+    const auto pending = pending_locations_.FindInstance(instance_id);
+    if (!pending) {
+        return snapshot;
+    }
     for (std::size_t block_idx = 0; block_idx < batch.size(); ++block_idx) {
-        const auto block_key = batch[block_idx];
-        auto it = pending_locations_.lower_bound(PendingLocationKey{instance_id, block_key, ""});
-        while (it != pending_locations_.end() && it->instance_id == instance_id && it->block_key == block_key) {
-            snapshot[block_idx].push_back(it->location_id);
-            ++it;
-        }
+        pending.SnapshotBlock(batch[block_idx], snapshot[block_idx]);
     }
     return snapshot;
 }
@@ -2084,9 +2148,10 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                   const CacheLocationDelRequest &req,
                                   const BytesByStorageType &bytes_by_type,
                                   const CountsByStorageType &location_counts_by_type,
-                                  const std::uint64_t predicted_deleted_keys) noexcept {
+                                  const std::uint64_t predicted_deleted_keys,
+                                  std::optional<std::uint64_t> selection_epoch) noexcept {
     const auto primary_epoch = primary_epoch_guard_.Capture();
-    if (!IsRunning() || IsPaused()) {
+    if (!IsRunning() || IsPaused() || (selection_epoch && *selection_epoch != primary_epoch)) {
         // fast exiting in the middle of one job round
         return false;
     }
@@ -2104,35 +2169,50 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     std::uint64_t blk_count = 0;
     std::uint64_t loc_count = 0;
     CacheLocationDelRequest final_req{ins_id, {}, {}, req.delay};
-    std::vector<PendingLocationKey> pending_locations;
-    std::set<PendingLocationKey> request_pending_locations;
+    final_req.block_keys.reserve(req.block_keys.size());
+    final_req.location_ids.reserve(req.location_ids.size());
+    if (!req.expected_location_values.empty()) {
+        final_req.expected_location_values.reserve(req.expected_location_values.size());
+    }
+    if (!req.expected_locations.empty()) {
+        final_req.expected_locations.reserve(req.expected_locations.size());
+    }
+    std::vector<PendingBlockLocation> pending_locations;
+    pending_locations.reserve(req.block_keys.size());
+    PendingLocationIndex::BlockMap request_pending_locations;
+    request_pending_locations.reserve(req.block_keys.size());
+    const auto pending = pending_locations_.FindInstance(ins_id);
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
+            const std::int64_t block_key = req.block_keys[i];
             blk_count = SaturatingAdd(blk_count, 1);
             loc_count = SaturatingAdd(loc_count, req.location_ids[i].size());
-            final_req.block_keys.emplace_back(req.block_keys[i]);
+            final_req.block_keys.emplace_back(block_key);
             final_req.location_ids.emplace_back(req.location_ids[i]);
             if (!req.expected_location_values.empty()) {
                 final_req.expected_location_values.push_back(req.expected_location_values[i]);
             }
+            if (!req.expected_locations.empty()) {
+                final_req.expected_locations.push_back(req.expected_locations[i]);
+            }
+            auto &seen_slot = request_pending_locations[block_key];
             for (const auto &location_id : req.location_ids[i]) {
-                PendingLocationKey pending_location{ins_id, req.block_keys[i], location_id};
-                if (!request_pending_locations.insert(pending_location).second) {
+                if (!seen_slot.Insert(location_id)) {
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing duplicate location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                if (pending_locations_.find(pending_location) != pending_locations_.end()) {
+                if (pending.Contains(block_key, location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing pending location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                pending_locations.emplace_back(std::move(pending_location));
+                pending_locations.push_back({block_key, location_id});
             }
         }
     }
@@ -2216,17 +2296,11 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
         if (!instance_info) {
             continue;
         }
-        const std::shared_ptr<MetaIndexer> eligible_indexer =
-            meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-        if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
-            continue;
-        }
-
         const std::string &ins_id = instance_info->instance_id();
         const std::string &ins_gr = instance_info->instance_group_name();
         const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
-            LOG_WITH_ID(WARN, "meta indexer is nullptr or does not support write sessions");
+        if (meta_indexer == nullptr) {
+            LOG_WITH_ID(WARN, "meta indexer is nullptr");
             continue;
         }
 
@@ -2478,7 +2552,7 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
         const std::string &ins_id = instance_info->instance_id();
         const std::string &ins_gr = instance_info->instance_group_name();
         const auto meta_indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-        if (meta_indexer == nullptr || !meta_indexer->SupportsWriteSession()) {
+        if (meta_indexer == nullptr) {
             LOG_WITH_ID(WARN, "skip instance without meta indexer when building fair reclaim plan");
             continue;
         }
@@ -2814,7 +2888,7 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
         }
         const std::shared_ptr<MetaIndexer> eligible_indexer =
             meta_indexer_manager_->GetMetaIndexer(instance_info->instance_id());
-        if (!eligible_indexer || !eligible_indexer->SupportsWriteSession()) {
+        if (!eligible_indexer) {
             continue;
         }
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();
@@ -3092,7 +3166,7 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
                                              std::string ins_gr,
                                              const std::uint64_t blk_count,
                                              const std::uint64_t loc_count,
-                                             std::vector<PendingLocationKey> pending_locations,
+                                             std::vector<PendingBlockLocation> pending_locations,
                                              BytesByStorageType bytes_by_type,
                                              CountsByStorageType location_counts_by_type,
                                              const std::uint64_t predicted_deleted_keys,

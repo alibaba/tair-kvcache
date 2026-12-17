@@ -196,17 +196,18 @@ kvcm.cache_reclaimer.del_batch_size=1000
 # 不取消底层删除。默认 60000ms。
 kvcm.cache_reclaimer.inflight_delete_timeout_ms=60000
 
-# 非 Tair Mempool 存储和关闭自适应回收的组按 Instance Group × BaseStorageType 使用以下水位驱逐上限。
-kvcm.cache_reclaimer.pending_location_limit_per_group_type=40000
+# 无论是否开启自适应回收，统一使用以下两项作为在途删除硬上限（默认 300,000 个 Location、2 TiB）：
+# - 未实现自适应回收的存储后端或关闭自适应回收的实例组：按 Instance Group × BaseStorageType 限制水位驱逐；
+# - 开启自适应回收的实例组：三路删除按存储实例共享硬上限；存储后端可上报建议的基准在途负载容量，仍受该硬上限约束。
+# 可在线修改实例组顶层字段 adaptive_reclaim_locations_scale / adaptive_reclaim_bytes_scale 按倍率缩放基准容量（省略或填 0 使用默认倍率 1.0），
+# 以及 adaptive_reclaim_decay_factor 调整每次收到明确 busy 时的乘性衰减系数（范围 [0.5, 1.0]，省略或填 0 使用默认值 0.95，最低衰减至初始窗口的 50%；填 1.0 不降速）。
+kvcm.cache_reclaimer.pending_location_limit_per_group_type=300000
 kvcm.cache_reclaimer.pending_bytes_limit_per_group_type=2199023255552
 
-# 水位驱逐、主动 GC、TrimCache 的自适应回收启动默认值。修改启动参数需重启。
-# 实例组可在线用 adaptive_reclaim_enabled 覆盖，未设置时继承这里的值。
-# false 恢复原有删除上限，停用集群共享额度、动态调速和 busy 重试。
-kvcm.cache_reclaimer.free_busy_enabled=true
+# 自适应回收开关在实例组级别通过 InstanceGroup.adaptive_reclaim_enabled 控制（默认 true，可通过 UpdateInstanceGroup 在线切换）。
 # 首次本地退避（毫秒），必须为正且不超过下面的单次上限。
 kvcm.cache_reclaimer.free_busy_initial_backoff_ms=50
-# 单次本地退避上限（毫秒）。达到上限后仍可重试。Meta 可建议等待更久，整批启动重试的总时限为 30 秒。
+# 单次本地退避上限（毫秒）。达到上限后仍可重试。后端可建议等待更久，整批启动重试的总时限为 30 秒。
 kvcm.cache_reclaimer.free_busy_max_backoff_ms=5000
 # 全进程共享的重试记录预留上限（字节），默认 512 MiB。首发也占预留。
 kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
@@ -214,13 +215,6 @@ kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes=536870912
 # 进程级未完成删除请求数和 bytes 上限。Future 终态前始终占用配额，credit 到期不返还。
 kvcm.cache_reclaimer.pending_delete_handler_limit=1024
 kvcm.cache_reclaimer.pending_bytes_limit=4398046511104
-
-# 每个进程内，开启自适应回收的组三路删除按 mempool 接入地址共享硬上限，默认 24,576 个 Location、2 TiB 待删数据。
-# 每个健康 Provider 默认提供 1,800 个 Location、50 GiB 在途额度，仍受以下集群硬上限约束。
-# 可在线修改实例组的 adaptive_reclaim_locations_per_provider 和 adaptive_reclaim_bytes_per_provider。
-# 两项均为 InstanceGroup 顶层字段，省略或填 0 使用该项默认值。
-kvcm.delete_admission.cluster_locations=24576
-kvcm.delete_admission.cluster_bytes=2199023255552
 
 # 每个来源可独立设置 requests、locations、bytes。0 表示该维度不限。
 # 下列为默认值。显式新值优先于对应旧键，原有 GC 和 Reclaimer 的等价进程上限会自动继承。
@@ -565,12 +559,14 @@ python3 -m kvcm_ops update_instance_group -n test_group --group_lru_location_rea
 
 CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失此字段会恢复默认值。多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
 
-Group LRU 使用以下进程级参数，均须为正整数，仅影响该模式：
+Group LRU 及恢复期采样相关进程级参数（未特别注明时均须为正整数）：
 
 | 参数 | 默认值 | 含义 |
 |---|---|---|
 | `kvcm.cache_reclaimer.group_lru_max_sampling_size` | `65536` | 单个 Group 一轮的总采样名额上限；不足以覆盖全部 Instance 时按队列轮转采样子集 |
 | `kvcm.cache_reclaimer.group_lru_min_sampling_ratio` | `4` | 采样 / 删除基准的最小倍数；新模式使用 `S=max(S_cfg, B_cfg*ratio)`，不改变旧模式的共享预算。显式设为 `1` 可用于低采样比例对照，但可能提前选中其他 Instance 的较新数据 |
+| `kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct` | `125` | 仅 Group LRU 生效：组内存在处于持久层异步恢复中（`Recover`）的有效 Instance 时，将单 Instance 采样预算封顶在 `ceil(B_cfg * pct / 100)`（默认 1.25 倍，如 `1000 → 1250`），避免恢复期高 RTT 过度抽样；`0` 表示关闭封顶，非零须 `>= 100` |
+| `kvcm.cache_reclaimer.recover_key_sampling_size_per_task` | `250` | 对 Group LRU 与旧/Fair 模式均生效：当 `key_sampling_size_per_task > 0` 时，将处于异步恢复中（`Recover`）的 Instance 单采样任务 key 数封顶为 `min(per_task, 250)`，便于与 Redis `randomkey_batch_num`（默认 `250`，`randomkey_early_return_pct` 默认 `90`）对齐并提高采样并行度；`0` 表示关闭限制 |
 | `kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round` | `128` | 单个 Group 一轮尝试提交的非空删除请求数上限；Executor 拒绝的请求也计数 |
 
 Group LRU 按实际采到并去重的 key 数计算本轮删除目标。采样裁剪、采样不足、重复和 Instance 收集失败会缩小目标，非空样本至少有一个名额。先按全局 LRU 排序，再从最冷端分批检查 Location，选满即停。合格率低时不再按合格数缩批，合格 key 可能全部入选。提交前仍复核副本状态、水位和额度。

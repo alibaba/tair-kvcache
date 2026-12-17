@@ -45,6 +45,7 @@ struct FreeBusyResources {
         }
         return false;
     }
+    void RecordRetained(const char *reason, size_t count) const;
 };
 
 struct FreeBusyTask {
@@ -78,12 +79,21 @@ struct FreeBusyTask {
     }
     static uint64_t RecordBytes(const CacheLocation &loc, size_t instance_size) {
         // A batch also retains the storage name from the first URI.
-        const auto &specs = loc.location_specs();
-        uint64_t bytes = IdBytes(loc.id(), instance_size, specs.empty() ? 0 : specs.front().uri().size());
-        for (const auto &spec : loc.location_specs()) {
-            bytes += sizeof(std::string) + 32 + 2 * spec.uri().size();
+        std::string scratch;
+        const size_t spec_count = loc.SpecCount();
+        size_t first_uri_size = 0;
+        uint64_t specs_bytes = 0;
+        for (size_t i = 0; i < spec_count; ++i) {
+            size_t uri_size = 0;
+            if (!loc.TryGetSpecUriSize(i, uri_size)) {
+                uri_size = loc.SpecUriView(i, scratch).size();
+            }
+            if (i == 0) {
+                first_uri_size = uri_size;
+            }
+            specs_bytes += sizeof(std::string) + 32 + 2 * uri_size;
         }
-        return bytes;
+        return IdBytes(loc.id(), instance_size, first_uri_size) + specs_bytes;
     }
     // Installed before submission. Feedback is applied to the original admission.
     std::function<void(const std::string &, uint64_t)> on_feedback;
@@ -98,7 +108,6 @@ struct FreeBusyTask {
     const uint64_t initial_ms;
     const uint64_t max_ms;
     uint64_t unassigned{0};
-
 };
 
 } // namespace kv_cache_manager

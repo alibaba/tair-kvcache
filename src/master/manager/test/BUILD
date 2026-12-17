@@ -146,7 +146,6 @@ cc_test(
         "//src/master/meta",
         "//src/master/meta:cache_location",
         "//src/master/meta:meta_local_backend",
-        "//src/master/meta/simple:simple_kv_cache_backend",
     ],
 )
 
@@ -209,6 +208,7 @@ cc_test(
         "//src/master/config:instance_info",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
+        "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/manager:kv_meta_manager",
         "//src/master/manager:startup_config_loader",
     ],
@@ -230,6 +230,7 @@ cc_test(
         "//src/master/config:instance_info",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
+        "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/manager:kv_meta_manager",
         "//src/master/manager:startup_config_loader",
         "//src/master/meta",

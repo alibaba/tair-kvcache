@@ -1,5 +1,7 @@
 #include "src/master/config/instance_group.h"
 
+#include <cmath>
+
 #include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
 
@@ -19,11 +21,38 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "extra_info", extra_info_, std::string(""));
     KVCM_JSON_GET_DEFAULT_MACRO(
         rapid_value, "event_report_storage_candidates", event_report_storage_candidates_, std::vector<std::string>());
-    KVCM_JSON_GET_DEFAULT_MACRO(
-        rapid_value, "adaptive_reclaim_locations_per_provider", adaptive_reclaim_locations_per_provider_, uint64_t{0});
-    KVCM_JSON_GET_DEFAULT_MACRO(
-        rapid_value, "adaptive_reclaim_bytes_per_provider", adaptive_reclaim_bytes_per_provider_, uint64_t{0});
-    adaptive_reclaim_enabled_.reset();
+    const auto parse_scale = [&](const char *field, double &target) {
+        target = 0.0;
+        const auto it = rapid_value.FindMember(field);
+        if (it == rapid_value.MemberEnd()) {
+            return true;
+        }
+        if (!it->value.IsNumber()) {
+            return false;
+        }
+        const double value = it->value.GetDouble();
+        if (!std::isfinite(value) || value < 0.0) {
+            return false;
+        }
+        target = value;
+        return true;
+    };
+    if (!parse_scale("adaptive_reclaim_locations_scale", adaptive_reclaim_locations_scale_) ||
+        !parse_scale("adaptive_reclaim_bytes_scale", adaptive_reclaim_bytes_scale_)) {
+        return false;
+    }
+    adaptive_reclaim_decay_factor_ = 0.0;
+    if (const auto it = rapid_value.FindMember("adaptive_reclaim_decay_factor"); it != rapid_value.MemberEnd()) {
+        if (!it->value.IsNumber()) {
+            return false;
+        }
+        const double value = it->value.GetDouble();
+        if (!std::isfinite(value) || (value != 0.0 && (value < 0.5 || value > 1.0))) {
+            return false;
+        }
+        adaptive_reclaim_decay_factor_ = value;
+    }
+    adaptive_reclaim_enabled_ = true;
     if (const auto it = rapid_value.FindMember("adaptive_reclaim_enabled"); it != rapid_value.MemberEnd()) {
         if (!it->value.IsBool()) {
             return false;
@@ -46,14 +75,17 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     Put(writer, "user_data", user_data_);
     Put(writer, "version", version_);
     Put(writer, "extra_info", extra_info_);
-    if (adaptive_reclaim_locations_per_provider_) {
-        Put(writer, "adaptive_reclaim_locations_per_provider", adaptive_reclaim_locations_per_provider_);
+    if (adaptive_reclaim_locations_scale_ > 0.0) {
+        Put(writer, "adaptive_reclaim_locations_scale", adaptive_reclaim_locations_scale_);
     }
-    if (adaptive_reclaim_bytes_per_provider_) {
-        Put(writer, "adaptive_reclaim_bytes_per_provider", adaptive_reclaim_bytes_per_provider_);
+    if (adaptive_reclaim_bytes_scale_ > 0.0) {
+        Put(writer, "adaptive_reclaim_bytes_scale", adaptive_reclaim_bytes_scale_);
     }
-    if (adaptive_reclaim_enabled_.has_value()) {
-        Put(writer, "adaptive_reclaim_enabled", *adaptive_reclaim_enabled_);
+    if (adaptive_reclaim_decay_factor_ > 0.0) {
+        Put(writer, "adaptive_reclaim_decay_factor", adaptive_reclaim_decay_factor_);
+    }
+    if (!adaptive_reclaim_enabled_) {
+        Put(writer, "adaptive_reclaim_enabled", false);
     }
     Put(writer, "event_report_storage_candidates", event_report_storage_candidates_);
     Put(writer, "revisit_interval_buckets", revisit_interval_buckets_str_);
@@ -89,6 +121,21 @@ bool InstanceGroup::ValidateRequiredFields(std::string &invalid_fields) const {
     if (!revisit_interval_buckets_str_.empty() && parsed_revisit_interval_buckets_.empty()) {
         valid = false;
         local_invalid_fields += "{revisit_interval_buckets}";
+    }
+
+    if (!std::isfinite(adaptive_reclaim_locations_scale_) || adaptive_reclaim_locations_scale_ < 0.0) {
+        valid = false;
+        local_invalid_fields += "{adaptive_reclaim_locations_scale}";
+    }
+    if (!std::isfinite(adaptive_reclaim_bytes_scale_) || adaptive_reclaim_bytes_scale_ < 0.0) {
+        valid = false;
+        local_invalid_fields += "{adaptive_reclaim_bytes_scale}";
+    }
+    if (!std::isfinite(adaptive_reclaim_decay_factor_) ||
+        (adaptive_reclaim_decay_factor_ != 0.0 &&
+         (adaptive_reclaim_decay_factor_ < 0.5 || adaptive_reclaim_decay_factor_ > 1.0))) {
+        valid = false;
+        local_invalid_fields += "{adaptive_reclaim_decay_factor}";
     }
 
     if (!valid) {

@@ -21,6 +21,7 @@
 #include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_encoding_pipeline.h"
 #include "src/master/meta/metadata_replication.h"
+#include "src/master/meta/test/metadata_encoding_test_util.h"
 #include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
@@ -77,31 +78,6 @@ struct ReleaseOnExit {
     ~ReleaseOnExit() { gate->Release(); }
 };
 
-struct SerializationStats {
-    std::atomic<size_t> count{0};
-    std::atomic<size_t> thread{0};
-};
-
-class CountingLocation final : public CacheLocation {
-public:
-    CountingLocation(const std::string &id, std::shared_ptr<SerializationStats> stats) : stats_(std::move(stats)) {
-        set_id(id);
-        set_status(CLS_SERVING);
-        set_type(DataStorageType::DATA_STORAGE_TYPE_HF3FS);
-        set_spec_size(1);
-        set_location_specs({LocationSpec("default", "file:///cache/" + id)});
-    }
-
-    void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept override {
-        stats_->count.fetch_add(1);
-        stats_->thread.store(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-        CacheLocation::ToRapidWriter(writer);
-    }
-
-private:
-    std::shared_ptr<SerializationStats> stats_;
-};
-
 class MetadataEncodingPipelineTest : public TESTBASE {
 protected:
     static void SetUpTestSuite() {
@@ -131,7 +107,7 @@ protected:
 
     void Open(MetadataEncodingPipeline::Options options = {}) {
         options.sync_timeout_ms = 2000;
-        pipeline_ = std::make_unique<MetadataEncodingPipeline>("instance", SharedLocationSpecName{}, &rocks_, options);
+        pipeline_ = std::make_unique<MetadataEncodingPipeline>("instance", &rocks_, options);
         ASSERT_EQ(EC_OK, pipeline_->Open());
     }
 
@@ -164,7 +140,7 @@ TEST_F(MetadataEncodingPipelineTest, SubmitReturnsBeforeEncodingAndOwnsTheReques
     ReleaseOnExit release{gate};
     pipeline_->SetBeforeEncodeHookForTesting([gate] { gate->Wait(); });
     auto stats = std::make_shared<SerializationStats>();
-    CacheLocationMapVector locations{{{"one", std::make_shared<CountingLocation>("one", stats)}}};
+    CacheLocationMapVector locations{{{"one", MakeCountingLocation("one", stats)}}};
     PropertyMapVector properties{{{"BP#note", std::string("a\0b", 3)}}};
     submitted = std::async(std::launch::async, [&] { return Upsert(11, locations, properties); });
     const auto state = submitted.wait_for(1s);
@@ -194,7 +170,7 @@ TEST_F(MetadataEncodingPipelineTest, EncodesLocationOnceOnAWorkerAndSharesItsFie
     Open();
     const auto caller = std::hash<std::thread::id>{}(std::this_thread::get_id());
     auto stats = std::make_shared<SerializationStats>();
-    CacheLocationMapVector locations{{{"one", std::make_shared<CountingLocation>("one", stats)}}};
+    CacheLocationMapVector locations{{{"one", MakeCountingLocation("one", stats)}}};
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, Upsert(11, locations, {{{"BP#value", "value"}}}));
     ASSERT_TRUE(pipeline_->SyncAll());
     EXPECT_EQ(1, stats->count.load());
@@ -211,11 +187,11 @@ TEST_F(MetadataEncodingPipelineTest, ReplacingALocationLeavesEarlierSnapshotsUnc
     ReleaseOnExit release{gate};
     pipeline_->SetBeforeEncodeHookForTesting([gate] { gate->Wait(); });
     auto stats = std::make_shared<SerializationStats>();
-    CacheLocationMapVector locations{{{"one", std::make_shared<CountingLocation>("one", stats)}}};
+    CacheLocationMapVector locations{{{"one", MakeCountingLocation("one", stats)}}};
     PropertyMapVector properties{{{"BP#value", "first"}}};
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, Upsert(11, locations, properties));
     ASSERT_TRUE(gate->Entered());
-    auto replacement = std::make_shared<CountingLocation>("one", stats);
+    auto replacement = MakeCountingLocation("one", stats);
     replacement->set_status(CLS_DELETING);
     locations[0]["one"] = std::move(replacement);
     properties[0]["BP#value"] = "second";
@@ -229,8 +205,8 @@ TEST_F(MetadataEncodingPipelineTest, ReplacingALocationLeavesEarlierSnapshotsUnc
     CacheLocationMap first;
     CacheLocationMap second;
     RedisLocationCodec codec;
-    ASSERT_EQ(EC_OK, codec.DeserializeFieldMap(records[0]->mutation.Fields(), first, nullptr, nullptr, nullptr));
-    ASSERT_EQ(EC_OK, codec.DeserializeFieldMap(records[1]->mutation.Fields(), second, nullptr, nullptr, nullptr));
+    ASSERT_EQ(EC_OK, codec.DeserializeFieldMap(records[0]->mutation.Fields(), first, nullptr));
+    ASSERT_EQ(EC_OK, codec.DeserializeFieldMap(records[1]->mutation.Fields(), second, nullptr));
     EXPECT_EQ(CLS_SERVING, first.at("one")->status());
     EXPECT_EQ(CLS_DELETING, second.at("one")->status());
     EXPECT_EQ("first", records[0]->mutation.Fields().at("BP#value"));
@@ -328,7 +304,7 @@ TEST_F(MetadataEncodingPipelineTest, DisabledForceStillReportsDroppedCriticalWri
     MetadataEncodingPipeline::Options options;
     options.force_enqueue = false;
     options.sync_timeout_ms = 2000;
-    MetadataEncodingPipeline pipeline("instance", SharedLocationSpecName{}, &bounded, options);
+    MetadataEncodingPipeline pipeline("instance", &bounded, options);
     ASSERT_EQ(EC_OK, pipeline.Open());
     CacheLocationMapVector locations(2);
     PropertyMapVector properties{{{"BP#value", "one"}}, {{"BP#value", "two"}}};

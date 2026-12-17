@@ -40,6 +40,7 @@
 #include "src/master/config/trigger_strategy.h"
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/dummy_backend.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/manager/cache_reclaimer.h"
@@ -1154,7 +1155,7 @@ public:
         EXPECT_EQ(selected > 0, cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
 
         const auto batches = (screened + 255) / 256;
-        ASSERT_EQ(batches + (selected > 0), group_lru_read_keys.size());
+        ASSERT_EQ(batches, group_lru_read_keys.size());
         for (std::size_t i = 0; i < batches; ++i) {
             const auto &keys = group_lru_read_keys[i];
             ASSERT_EQ(std::min<std::size_t>(256, screened - 256 * i), keys.size());
@@ -1169,13 +1170,8 @@ public:
         EXPECT_EQ(selected, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
         const auto blocks = GroupLruSubmittedBlocks();
         ASSERT_EQ(selected, blocks.size());
-        if (selected > 0) {
-            const auto &rechecked = group_lru_read_keys.back();
-            ASSERT_EQ(selected, rechecked.size());
-            for (std::size_t i = 0; i < selected; ++i) {
-                EXPECT_EQ(rejected + i + 1, rechecked[i]);
-                EXPECT_EQ(rechecked[i], blocks[i].second);
-            }
+        for (std::size_t i = 0; i < selected; ++i) {
+            EXPECT_EQ(static_cast<std::int64_t>(rejected + i + 1), blocks[i].second);
         }
     }
 
@@ -3538,48 +3534,19 @@ TEST_F(CacheReclaimerTest, TestCronJobAdaptiveSleepIntervalRecovery) {
     batch_get_loc_out_maps = MakeServingLocationMaps(cache_reclaimer_->GetBatchingSize(request_context_.get()));
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
 
-    // worker thread should first sleep for 10ms then do the reclaiming
-    // multiple times with 0 sleep interval in between
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-
+    ASSERT_TRUE(WaitUntilSubmittedDelRequests());
     {
-        // worker thread still running
         std::lock_guard<std::mutex> lock(list_ins_group_mut);
-
-        // update the trigger strategy to *not* trigger the reclaiming
-        instance_groups.clear();
-        const auto ins_group = InstanceGroupFactory();
-        instance_groups.emplace_back(ins_group);
-
-        // reset the stub call counter
+        instance_groups = {InstanceGroupFactory()};
         list_ins_group_call_counter = 0;
-        KVCM_LOG_INFO("list_ins_group_call_counter reset to: %d", list_ins_group_call_counter);
+        list_ins_group_call_times.clear();
     }
 
-    // verify the sleep interval is recovered to 10ms
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    cache_reclaimer_->Stop(); // join the worker thread
-
-    // the worker thread is synchronised by join(), so the count should
-    // be (at most) 2 if sleep interval reverting is working
-    //
-    // [1st turn to not triggered]
-    // <sleep interval recovered to 10ms>
-    //       |
-    //       |
-    //   sleep 10ms
-    //       |
-    //       |
-    //       V
-    // [2nd not triggered]
-    //       |
-    //       |
-    // sleep 6ms (stopping requested by main thread)
-    //       |
-    //       |
-    //       V
-    //    [finish]
-    ASSERT_GE(2, list_ins_group_call_counter);
+    // Measure the worker's interval even if the test thread misses several rounds.
+    EXPECT_TRUE(WaitUntil([this] { return ListInstanceGroupCallCount() >= 2; }));
+    cache_reclaimer_->Stop();
+    ASSERT_GE(list_ins_group_call_times.size(), 2u);
+    EXPECT_GE(list_ins_group_call_times[1] - list_ins_group_call_times[0], std::chrono::milliseconds(10));
 }
 
 TEST_F(CacheReclaimerTest, TestGenTraceID) {
@@ -3617,7 +3584,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes01) {
                                                      "test_instance_group",
                                                      2,
                                                      3,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -3653,7 +3620,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes02) {
                                                          "test_instance_group" + std::to_string(i),
                                                          0,
                                                          0,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -3704,7 +3671,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes03) {
                                                      "test_instance_group",
                                                      0,
                                                      0,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -3738,7 +3705,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelRes04) {
                                                      "test_instance_group",
                                                      0,
                                                      0,
-                                                     std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                     std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                      CacheReclaimer::BytesByStorageType{},
                                                      CacheReclaimer::CountsByStorageType{},
                                                      0,
@@ -4019,7 +3986,7 @@ TEST_F(CacheReclaimerTest, TestCreditDeadlineDisablesCreditButKeepsPendingAndHar
 
 TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     DeleteLimits limits;
-    limits.cluster = {8, 800};
+    limits.reclaimer_per_group_type = {8, 800};
     auto admission = std::make_shared<DeleteAdmission>(limits, dsm_, mr_);
     auto submit = [&](DeleteSource source, const std::string &storage, const std::string &endpoint, DeleteSize size) {
         DeleteDemand demand;
@@ -4039,8 +4006,8 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(800, used_bytes.Get());
     first->Feedback("dram", 1);
     other->Feedback("ssd", 60000); // both leases pre-date the drop
-    EXPECT_EQ(4, effective_locations.Get());
-    EXPECT_EQ(400, effective_bytes.Get());
+    EXPECT_EQ(7, effective_locations.Get());
+    EXPECT_EQ(760, effective_bytes.Get());
     EXPECT_FALSE(submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 100}));
     EXPECT_TRUE(submit(DeleteSource::Trim, "ssd2", "endpoint/b", {8, 800}));
     first->Finish();
@@ -4049,9 +4016,9 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
     EXPECT_EQ(0, used_bytes.Get());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
-    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {5, 400}));
-    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 600}));
-    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 600});
+    EXPECT_FALSE(submit(DeleteSource::GC, "ssd", "endpoint/a", {8, 760}));
+    EXPECT_FALSE(submit(DeleteSource::Trim, "dram", "endpoint/a", {2, 761}));
+    auto single = submit(DeleteSource::Trim, "ssd", "endpoint/a", {1, 780});
     ASSERT_TRUE(single);
     single->Feedback("ssd", 0);
     single->Finish();
@@ -4061,11 +4028,18 @@ TEST_F(CacheReclaimerTest, BusyBacksOffAllThreeSourcesOnTheSameEndpointOnly) {
 }
 
 TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalReservation) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        StorageReclaimCapacity cap{true, 2, 50ULL << 30, std::chrono::steady_clock::now()};
+        bool SupportsAdaptiveReclaim() const override { return true; }
+        StorageReclaimCapacity GetReclaimCapacity() const override { return cap; }
+    };
+    dsm_->storage_map_["ssd"] = std::make_shared<AdaptiveTestBackend>(mr_);
     auto group = InstanceGroupFactory();
     auto instance = InstanceInfoFactory();
     rm_->instance_group_configs_[group->name()] = group;
     group->set_adaptive_reclaim_enabled(true);
-    group->set_adaptive_reclaim_locations_per_provider(1);
+    group->set_adaptive_reclaim_locations_scale(0.5);
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     batch_get_loc_out_maps = {{{"a", MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8")},
                                {"b", MakeCacheLocation("b", CLS_SERVING, type, "pace://ssd/2?size=8")}}};
@@ -4099,6 +4073,10 @@ TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalRes
 }
 
 TEST_F(CacheReclaimerTest, FreeBusyMemoryFiltersBeforeAdmissionAndWorkerPermitsAreShared) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     auto a = MakeCacheLocation("a", CLS_SERVING, type, "pace://ssd/1?size=8");
     auto b = MakeCacheLocation("b", CLS_SERVING, type, "pace://ssd/2?size=8");
@@ -4106,6 +4084,7 @@ TEST_F(CacheReclaimerTest, FreeBusyMemoryFiltersBeforeAdmissionAndWorkerPermitsA
     config.free_busy_retry_memory_limit_bytes =
         FreeBusyTask::RecordBytes(*a, InstanceInfoFactory()->instance_id().size());
     ReplaceReclaimer(config);
+    dsm_->storage_map_["ssd"] = std::make_shared<AdaptiveTestBackend>(mr_);
     auto skipped =
         mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, free_busy_budget_skip_location_count));
     cache_reclaimer_->METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) = skipped;
@@ -4151,7 +4130,9 @@ TEST_F(CacheReclaimerTest, DefaultFreeBusyBudgetAdmitsMultipleGroupsOfTwentySpec
     }
     const CacheLocation location(
         "12345678", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
-    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * config.pending_location_limit_per_group_type;
+    // 512 MiB covers multiple typical 40k-Location adaptive storage windows while 300k is the hard ceiling.
+    constexpr uint64_t kTypicalAdaptiveWindowLocations = 40000;
+    const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * kTypicalAdaptiveWindowLocations;
     FreeBusyResources budget(config.free_busy_retry_memory_limit_bytes);
     ASSERT_TRUE(budget.Reserve(group_bytes));
     ASSERT_TRUE(budget.Reserve(group_bytes));
@@ -4880,10 +4861,15 @@ TEST_F(CacheReclaimerTest, TestRealLocalOrdinaryRejectedPrefixYieldsAcrossBounde
 }
 
 TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSample) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     auto &admission = spe_->Deletes();
     auto *backend = UseRealLocalReclaimBackend("a", 0, false, [&](KeyType key) {
-        const auto bytes = key == 1 ? admission.limits.cluster.bytes + 1 : 1;
+        const auto bytes = key == 1 ? admission.limits.reclaimer_per_group_type.bytes + 1 : 1;
         return MakeCacheLocation("loc",
                                  CLS_SERVING,
                                  DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
@@ -4894,7 +4880,7 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
     cache_reclaimer_->group_lru_config_.max_sampling_size = 3;
 
     DeleteDemand occupied;
-    occupied.Add({"store", "storage/store", {1, admission.limits.cluster.bytes}});
+    occupied.Add({"store", "storage/store", {1, admission.limits.reclaimer_per_group_type.bytes}});
     auto gc = admission.TryReserve(DeleteSource::GC, occupied);
     ASSERT_TRUE(gc);
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
@@ -4924,6 +4910,12 @@ TEST_F(CacheReclaimerTest, PaceQuotaAndCooldownPreserveColdKeysForTheNextLruSamp
 }
 
 TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCoolingDown) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["cooling"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    dsm_->storage_map_["ready"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     // Reuse key 3 from the first window, then read the next window once for keys 4 and 5.
     group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(3);
@@ -4954,11 +4946,16 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCo
 }
 
 TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario({"a"});
     auto &locations = group_lru_test_backends.at("a").locations;
     const auto pace = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
-    locations[1].emplace("pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://store/1?size=1"));
-    locations[2] = {{"pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://store/2?size=1")}};
+    locations[1].emplace("pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://pace_store/1?size=1"));
+    locations[2] = {{"pace", MakeCacheLocation("pace", CLS_SERVING, pace, "pace://pace_store/2?size=1")}};
     auto &admission = spe_->Deletes();
     DeleteDemand occupied;
     occupied.retry_bytes = admission.resources->memory_limit;
@@ -4974,6 +4971,11 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailure) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
     const auto group = SetUpGroupLruScenario();
     group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(4);
     auto &a = group_lru_test_backends.at("a");
@@ -4984,7 +4986,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailu
                                  MakeCacheLocation("pace",
                                                    CLS_SERVING,
                                                    DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
-                                                   "pace://store/" + std::to_string(key) + "?size=1")}};
+                                                   "pace://pace_store/" + std::to_string(key) + "?size=1")}};
         }
     }
     auto &b = group_lru_test_backends.at("b");
@@ -5001,6 +5003,73 @@ TEST_F(CacheReclaimerTest, TestGroupLruRefillRespectsReducedBudgetAfterReadFailu
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 5}}), GroupLruSubmittedBlocks());
     ExpectGroupLruReadMetrics(20, 8, 3);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRefillUsesTrimmedColdCandidatesBeforeAdvancingCursor) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    const auto group = SetUpGroupLruScenario();
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(2);
+    auto &a = group_lru_test_backends.at("a");
+    for (int key = 1; key <= 10; ++key) {
+        a.times[key] = std::to_string(10 * key);
+    }
+    a.locations[1] = {
+        {"pace",
+         MakeCacheLocation(
+             "pace", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pace_store/1?size=1")}};
+    auto &b = group_lru_test_backends.at("b");
+    b.times[1] = "35";
+    b.location_error = EC_ERROR;
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    // Window 0 selects A1, A2; Window 1 selects A3, then B1 fails and shrinks target
+    // from 4 to 2, trimming A3. When A1 is deferred by retry memory at submission,
+    // refill=1 must consume the already-checked colder A3 without advancing past it to A4.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 2}, {"a", 3}}), GroupLruSubmittedBlocks());
+    ExpectGroupLruReadMetrics(20, 4, 3);
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRefillDrainsTrimmedCandidatesThenContinuesWindowScan) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    const auto group = SetUpGroupLruScenario();
+    group->cache_config()->reclaim_strategy()->set_group_lru_location_read_batch_size(2);
+    auto &a = group_lru_test_backends.at("a");
+    for (int key = 1; key <= 10; ++key) {
+        a.times[key] = std::to_string(10 * key);
+    }
+    for (int key : {1, 2}) {
+        a.locations[key] = {{"pace",
+                             MakeCacheLocation("pace",
+                                               CLS_SERVING,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               "pace://pace_store/" + std::to_string(key) + "?size=1")}};
+    }
+    auto &b = group_lru_test_backends.at("b");
+    b.times[1] = "35";
+    b.location_error = EC_ERROR;
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    // Both A1 and A2 are deferred (refill=2): refill drains trimmed A3 first and then scans Window 2 for A4.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 3}, {"a", 4}}), GroupLruSubmittedBlocks());
+    ExpectGroupLruReadMetrics(20, 6, 4);
 }
 
 TEST_F(CacheReclaimerTest, TestMaintenanceTouchCounterCountsOnlyExistingRejectedKeys) {
@@ -5118,8 +5187,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruUsesActualDistinctSamplesForBudget) {
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(3600, cache_reclaimer_->get_cache_reclaimer_group_lru_sampled_key_count_metrics());
     ExpectGroupLruReadMetrics(3200, 1024, 4);
-    ASSERT_EQ(5, group_lru_read_keys.size());
-    EXPECT_EQ(800, group_lru_read_keys.back().size());
+    ASSERT_EQ(4, group_lru_read_keys.size());
     EXPECT_EQ(800, GroupLruSubmittedBlocks().size());
 }
 
@@ -5136,8 +5204,8 @@ TEST_F(CacheReclaimerTest, TestGroupLruStopsWithinInterleavedWindow) {
     group_lru_test_backends.at("c").times[1] = "3";
     // A1 (rejected), B1, A2, C1. A2 cannot overtake B1, and the warm waiter C needs no read.
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::string>{"a", "b", "b", "a"}), group_lru_location_reads);
-    EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {1}, {1}, {2}}), group_lru_read_keys);
+    EXPECT_EQ((std::vector<std::string>{"a", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {1}}), group_lru_read_keys);
     ExpectGroupLruReadMetrics(4, 3, 2);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"a", 2}}), GroupLruSubmittedBlocks());
     EXPECT_EQ(3, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
@@ -5159,7 +5227,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruWaiterEntersRequiredPrefixAfterRejections
     // A1..4 initially fill the required prefix. Rejecting A1 and A2 brings C1 and B1
     // into it. Read the waiter B first, but still submit C1 before B1.
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a", "c", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "c"}), group_lru_location_reads);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 3}, {"a", 4}, {"c", 1}, {"b", 1}}),
               GroupLruSubmittedBlocks());
 }
@@ -5196,8 +5264,8 @@ TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
     for (int key = 1; key <= 400 && pos < selected.size(); ++key) {
         for (std::size_t i = 0; i < plan.items.size() && pos < selected.size(); ++i) {
             if (group_lru_test_backends.at(plan.items[i].instance_info->instance_id()).locations.count(key)) {
-                EXPECT_EQ(i, selected[pos].instance_index);
-                EXPECT_EQ(key, selected[pos].block_key);
+                EXPECT_EQ(i, selected[pos].candidate.instance_index);
+                EXPECT_EQ(key, selected[pos].candidate.block_key);
                 ++pos;
             }
         }
@@ -5214,8 +5282,8 @@ TEST_F(CacheReclaimerTest, TestGroupLruInterleavedWindowsMatchFullFilter) {
     EXPECT_EQ(2, larger.stats.eligibility_read_batches);
     ASSERT_EQ(selected.size(), larger.selected.size());
     for (std::size_t i = 0; i < selected.size(); ++i) {
-        EXPECT_EQ(selected[i].instance_index, larger.selected[i].instance_index);
-        EXPECT_EQ(selected[i].block_key, larger.selected[i].block_key);
+        EXPECT_EQ(selected[i].candidate.instance_index, larger.selected[i].candidate.instance_index);
+        EXPECT_EQ(selected[i].candidate.block_key, larger.selected[i].candidate.block_key);
     }
 }
 
@@ -5229,7 +5297,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruLateReadFailureDropsOnlyFailedInstance) {
     // batch after its first 128 keys have already been selected.
     group_lru_location_read_hook = [] { group_lru_test_backends.at("a").short_location_result = true; };
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "a", "b"}), group_lru_location_reads);
     // Count both reads for A, even though its failed second batch invalidates its first.
     ExpectGroupLruReadMetrics(800, 512, 4);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
@@ -5454,10 +5522,12 @@ TEST_F(CacheReclaimerTest, TestGroupLruAgeMetricsUseFinalAcceptedLocations) {
                                             DataStorageType::DATA_STORAGE_TYPE_NFS,
                                             "nfs://key?size=1",
                                             before - 100)}};
-    // Eligibility sees key 1, but the final admission read no longer does.
-    group_lru_location_read_hook = [&data] {
-        if (group_lru_location_reads.size() == 1) {
-            data.locations.erase(1);
+    // Eligibility selects key 1 in the first window, then key 1 becomes pending
+    // before admission so final filtering drops it without re-reading Meta.
+    group->cache_config_->reclaim_strategy_->set_group_lru_location_read_batch_size(2);
+    group_lru_location_read_hook = [this] {
+        if (group_lru_location_reads.size() == 2) {
+            cache_reclaimer_->pending_locations_.insert(CacheReclaimer::PendingLocationKey{"a", 1, "loc"});
         }
     };
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
@@ -5712,7 +5782,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruLocationTimeoutYieldsForOneRound) {
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ(2, a.sampling_calls);
     ExpectGroupLruReadMetrics(30, 20, 2);
-    EXPECT_EQ((std::vector<std::string>{"b", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::string>{"b"}), group_lru_location_reads);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 11}, {"b", 12}}), GroupLruSubmittedBlocks());
     EXPECT_FALSE(rotation.timed_out_instance);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
@@ -5773,7 +5843,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruTimeoutRetainsOnlyFullyCheckedInstances) 
         group_lru_test_backends.at("a").location_delay = std::chrono::milliseconds(200);
     };
     ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
-    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::string>{"a", "b", "c", "a"}), group_lru_location_reads);
     ExpectGroupLruReadMetrics(850, 384, 4);
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_collected_instance_count_metrics());
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
@@ -5882,7 +5952,7 @@ TEST_F(CacheReclaimerTest, TestGroupLruRemovedWaiterPreservesNextLocationPriorit
 
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     ASSERT_FALSE(group_lru_location_reads.empty());
-    EXPECT_EQ((std::vector<std::string>{"b", "a", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::string>{"b", "a"}), group_lru_location_reads);
     EXPECT_EQ(10, cache_reclaimer_->get_cache_reclaimer_group_lru_candidate_count_metrics());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}), rotation.instance_ids);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"b", 2}}), GroupLruSubmittedBlocks());
@@ -5926,6 +5996,18 @@ TEST_F(CacheReclaimerTest, TestGroupLruPauseDuringCollectionDoesNotSubmitPartial
     EXPECT_EQ(1, cache_reclaimer_->get_cache_reclaimer_group_lru_failed_instance_count_metrics());
     EXPECT_EQ((std::deque<std::string>{"b", "a"}),
               cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).instance_ids);
+}
+
+TEST_F(CacheReclaimerTest, GroupLruDiscardsPrefetchedLocationsAfterEpochChange) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->SetPrimaryEpochProvider([] { return uint64_t{1}; });
+    group_lru_location_read_hook = [this] { cache_reclaimer_->SetPrimaryEpochProvider([] { return uint64_t{2}; }); };
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_FALSE(group_lru_location_reads.empty());
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+
+    group_lru_location_read_hook = {};
+    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruFullPendingBudgetAvoidsSampling) {
@@ -6002,16 +6084,47 @@ TEST_F(CacheReclaimerTest, TestGroupLruPendingQuotaIsAppliedAfterGlobalOrdering)
 TEST_F(CacheReclaimerTest, TestGroupLruDoesNotRefillOutsideTopBAfterLocationChanges) {
     const auto group = SetUpGroupLruScenario();
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetBatchingSize(request_context_.get(), 1));
-    group_lru_location_read_hook = [] {
-        // Invalidate the selected keys after discovery and before admission.
-        if (group_lru_location_reads.back() == "a" && group_lru_read_keys.back().size() == 10) {
-            group_lru_test_backends.at("a").locations[1].clear();
-            group_lru_test_backends.at("a").locations[2].clear();
+    // Interleave an ineligible B key between A's two coldest keys so B's read
+    // runs after A's eligibility read has cached a:1 and a:2.
+    group_lru_test_backends.at("a").times[1] = "1";
+    group_lru_test_backends.at("b").times[1] = "2";
+    group_lru_test_backends.at("a").times[2] = "3";
+    group_lru_test_backends.at("b").locations[1].clear();
+    group_lru_location_read_hook = [this] {
+        // Mark the selected A keys pending after discovery and before admission.
+        if (group_lru_location_reads.back() == "b") {
+            cache_reclaimer_->pending_locations_.insert(CacheReclaimer::PendingLocationKey{"a", 1, "loc"});
+            cache_reclaimer_->pending_locations_.insert(CacheReclaimer::PendingLocationKey{"a", 2, "loc"});
         }
     };
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_TRUE(HasNoSubmittedDelRequests());
     EXPECT_EQ(2, cache_reclaimer_->get_cache_reclaimer_group_lru_selected_block_count_metrics());
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruReusesEligibilityLocationsAndRespectsPending) {
+    const auto group = SetUpGroupLruScenario({"a", "b"});
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    cache_reclaimer_->sampling_size_ = 2;
+    cache_reclaimer_->batching_size_ = 2;
+    SetGroupLruKeys("a", 2);
+    SetGroupLruKeys("b", 2);
+    // Cold order: a:1 (t=1), b:1 (t=2), a:2 (t=3), b:2 (t=4).
+    group_lru_test_backends.at("a").times[1] = "1";
+    group_lru_test_backends.at("b").times[1] = "2";
+    group_lru_test_backends.at("a").times[2] = "3";
+    group_lru_test_backends.at("b").times[2] = "4";
+    group_lru_location_read_hook = [this] {
+        // After instance "a" finishes eligibility screening (so a:1 is already
+        // cached as eligible), mark a:1 pending before admission runs.
+        if (group_lru_location_reads.back() == "b") {
+            cache_reclaimer_->pending_locations_.insert(CacheReclaimer::PendingLocationKey{"a", 1, "loc"});
+        }
+    };
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::string>{"a", "b"}), group_lru_location_reads);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"a", 2}, {"b", 2}}),
+              GroupLruSubmittedBlocks());
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruReusesKeepBothColdReplicaProtection) {
@@ -6966,7 +7079,7 @@ TEST_F(CacheReclaimerTest, TestReclaimCronHandlesReadyFutureBeforeReadingOfficia
         group->name(),
         1,
         1,
-        std::vector<CacheReclaimer::PendingLocationKey>{{instance_infos.front()->instance_id(), 999, "old"}},
+        std::vector<CacheReclaimer::PendingBlockLocation>{{999, "old"}},
         bytes_by_type,
         counts_by_type,
         0,
@@ -6999,7 +7112,7 @@ TEST_F(CacheReclaimerTest, TestPausedCronStillReleasesTerminalFutureState) {
         instance_groups.front()->name(),
         1,
         1,
-        std::vector<CacheReclaimer::PendingLocationKey>{{instance_infos.front()->instance_id(), 1, "paused"}},
+        std::vector<CacheReclaimer::PendingBlockLocation>{{1, "paused"}},
         bytes_by_type,
         counts_by_type,
         1,
@@ -9317,7 +9430,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelResUsesReadySignalAndHandlesBrokenPromis
                                                          "test_instance_group",
                                                          4,
                                                          5,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -9355,7 +9468,7 @@ TEST_F(CacheReclaimerTest, TestHandleDelResUsesReadySignalAndHandlesBrokenPromis
                                                          "test_instance_group",
                                                          1,
                                                          1,
-                                                         std::vector<CacheReclaimer::PendingLocationKey>{},
+                                                         std::vector<CacheReclaimer::PendingBlockLocation>{},
                                                          CacheReclaimer::BytesByStorageType{},
                                                          CacheReclaimer::CountsByStorageType{},
                                                          0,
@@ -9408,4 +9521,202 @@ TEST_F(CacheReclaimerTest, TestSubmitSamplingTaskSignalsReadyOnCompletionAndDrop
         // Compensate the in_flight_sampling_tasks_ increment for the dropped task.
         cache_reclaimer_->in_flight_sampling_tasks_.fetch_sub(1);
     }
+}
+
+TEST_F(CacheReclaimerTest, TestPendingLocationIndexInlineAndSpillLifecycle) {
+    CacheReclaimer::PendingLocationIndex index;
+    EXPECT_TRUE(index.empty());
+    EXPECT_EQ(0u, index.size());
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_a")));
+
+    // Inline-1 insertion, duplicate rejection, and multi-location spill into extra.
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_c"}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 10, "loc_c"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_a"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 10, "loc_b"}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 10, "loc_b"}).second);
+    EXPECT_TRUE(index.insert({"inst_a", 20, ""}).second);
+    EXPECT_FALSE(index.insert({"inst_a", 20, ""}).second);
+    EXPECT_TRUE(index.insert({"inst_b", 10, "loc_a"}).second);
+    EXPECT_EQ(5u, index.size());
+
+    // Snapshot returns sorted locations for spilled blocks and stays scoped by instance.
+    const auto inst_a = index.FindInstance("inst_a");
+    ASSERT_TRUE(static_cast<bool>(inst_a));
+    std::vector<std::string> snap_10;
+    inst_a.SnapshotBlock(10, snap_10);
+    EXPECT_EQ((std::vector<std::string>{"loc_a", "loc_b", "loc_c"}), snap_10);
+    std::vector<std::string> snap_20{"stale"};
+    inst_a.SnapshotBlock(20, snap_20);
+    EXPECT_EQ((std::vector<std::string>{""}), snap_20);
+    EXPECT_TRUE(inst_a.Contains(10, "loc_a"));
+    EXPECT_TRUE(inst_a.Contains(20, ""));
+    EXPECT_FALSE(inst_a.Contains(10, "missing"));
+
+    // Erasing the inline `first` slot promotes from `extra`; erasing missing is a no-op.
+    EXPECT_EQ(0u, index.erase({"inst_a", 10, "missing"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_c"}));
+    EXPECT_EQ(4u, index.size());
+    EXPECT_EQ(0u, index.count({"inst_a", 10, "loc_c"}));
+    EXPECT_EQ(1u, index.count({"inst_a", 10, "loc_a"}));
+    EXPECT_EQ(1u, index.count({"inst_a", 10, "loc_b"}));
+
+    // Erasing all entries in an instance prunes the empty instance bucket.
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_a"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 10, "loc_b"}));
+    EXPECT_EQ(1u, index.erase({"inst_a", 20, ""}));
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_a")));
+    EXPECT_EQ(1u, index.size());
+    EXPECT_EQ(1u, index.count({"inst_b", 10, "loc_a"}));
+
+    // InsertBatch reports duplicates via callback; EraseBatch prunes the instance when empty.
+    std::vector<std::string> duplicates;
+    const std::vector<CacheReclaimer::PendingBlockLocation> batch{
+        {10, "loc_a"},
+        {10, "loc_b"},
+        {30, "loc_x"},
+    };
+    index.InsertBatch("inst_b", batch, [&](const CacheReclaimer::PendingBlockLocation &dup) {
+        duplicates.push_back(dup.location_id);
+    });
+    EXPECT_EQ((std::vector<std::string>{"loc_a"}), duplicates);
+    EXPECT_EQ(3u, index.size());
+    index.EraseBatch("inst_b", batch);
+    EXPECT_TRUE(index.empty());
+    EXPECT_FALSE(static_cast<bool>(index.FindInstance("inst_b")));
+}
+
+TEST_F(CacheReclaimerTest, TestPendingLocationIndexInsertBatchDoesNotShrinkBuckets) {
+    CacheReclaimer::PendingLocationIndex index;
+    const std::string instance_id = "inst_steady";
+
+    constexpr int64_t kWarmupBlocks = 2048;
+    constexpr int64_t kRetainedBlocks = 512;
+    constexpr int64_t kBatchSize = 256;
+
+    std::vector<CacheReclaimer::PendingBlockLocation> initial_batch;
+    initial_batch.reserve(kWarmupBlocks);
+    for (int64_t k = 0; k < kWarmupBlocks; ++k) {
+        initial_batch.push_back({k, "loc"});
+    }
+    index.InsertBatch(instance_id, initial_batch, [](const CacheReclaimer::PendingBlockLocation &) {
+        ADD_FAILURE() << "unexpected duplicate during warmup";
+    });
+
+    const auto &block_map = index.by_instance_.at(instance_id);
+    const size_t peak_buckets = block_map.bucket_count();
+    ASSERT_GE(peak_buckets, static_cast<size_t>(kWarmupBlocks));
+
+    // Drain below peak capacity, then run steady-state insert/erase batches.
+    // Unconditional unordered_map::reserve(size + batch) would shrink buckets and rehash on libstdc++.
+    std::vector<CacheReclaimer::PendingBlockLocation> drain_batch(initial_batch.begin(),
+                                                                  initial_batch.end() - kRetainedBlocks);
+    index.EraseBatch(instance_id, drain_batch);
+    ASSERT_EQ(static_cast<size_t>(kRetainedBlocks), index.size());
+    EXPECT_EQ(peak_buckets, block_map.bucket_count());
+
+    int64_t next_key = kWarmupBlocks;
+    for (int round = 0; round < 16; ++round) {
+        std::vector<CacheReclaimer::PendingBlockLocation> batch;
+        batch.reserve(kBatchSize);
+        for (int64_t i = 0; i < kBatchSize; ++i) {
+            batch.push_back({next_key++, "loc"});
+        }
+        index.InsertBatch(instance_id, batch, [](const CacheReclaimer::PendingBlockLocation &) {
+            ADD_FAILURE() << "unexpected duplicate during steady state";
+        });
+        EXPECT_EQ(peak_buckets, block_map.bucket_count());
+        index.EraseBatch(instance_id, batch);
+        EXPECT_EQ(peak_buckets, block_map.bucket_count());
+    }
+}
+
+TEST_F(CacheReclaimerTest, TestGroupLruRecoveryCapsSamplingRatioAndSplitsTasks) {
+    const auto group = SetUpGroupLruScenario({"big", "empty"});
+    cache_reclaimer_->group_lru_config_ = CacheReclaimerGroupLruConfig{};
+    AddMetaIndexerForInstance("big", 10000, 10000);
+    AddMetaIndexerForInstance("empty", 0, 0);
+
+    auto make_cached_backend = [](MetaStorageBackendManager::RecoverState state) {
+        auto mgr = std::make_unique<MetaStorageBackendManager>();
+        mgr->persistent_backend_ = std::make_unique<MetaLocalBackend>();
+        mgr->cache_backend_ = std::make_unique<MetaLocalBackend>();
+        mgr->recover_state_.store(state, std::memory_order_release);
+        return mgr;
+    };
+
+    // An empty recovering instance (usage == 0) must not cap steady-state sampling.
+    meta_indexers_by_instance.at("big")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRunning);
+    meta_indexers_by_instance.at("empty")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRecover);
+    ASSERT_FALSE(meta_indexers_by_instance.at("big")->IsRecovering());
+    ASSERT_TRUE(meta_indexers_by_instance.at("empty")->IsRecovering());
+
+    CacheReclaimer::WaterLevelExceed scope;
+    scope.SetGroupBytesWaterLevelExceed(true);
+    CacheReclaimer::GroupLruPlan plan;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
+    EXPECT_EQ(1u, plan.eligible_instance_count);
+    EXPECT_EQ(4000u, plan.normalized_sampling_size);
+    EXPECT_EQ(4000u, plan.sampling_size);
+
+    // When the active instance is recovering, cap sampling ratio to 125% (1250) even if configured higher.
+    meta_indexers_by_instance.at("big")->backend_manager_ =
+        make_cached_backend(MetaStorageBackendManager::RecoverState::kRecover);
+    ASSERT_TRUE(meta_indexers_by_instance.at("big")->IsRecovering());
+    ASSERT_FALSE(meta_indexers_by_instance.at("big")->PreferSingleTaskReclaimSampling());
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 4000, 1000, plan));
+    EXPECT_EQ(1250u, plan.normalized_sampling_size);
+    EXPECT_EQ(1250u, plan.sampling_size);
+    EXPECT_EQ(1000u, CacheReclaimer::GroupLruBatchSize(plan, 1250));
+    EXPECT_EQ(900u, CacheReclaimer::GroupLruBatchSize(plan, 1125));
+
+    // Recovering instance splits the 1250 sample budget into 5 tasks of 250 despite per_task=1000.
+    cache_reclaimer_->sampling_size_.store(100);
+    cache_reclaimer_->sampling_size_per_task_.store(1000);
+    cache_reclaimer_->batching_size_.store(1000);
+    auto &big_backend = group_lru_test_backends.at("big");
+    big_backend.keys.clear();
+    big_backend.times.clear();
+    big_backend.locations.clear();
+    for (std::int64_t k = 1; k <= 2000; ++k) {
+        const std::string loc_id = "loc_" + std::to_string(k);
+        big_backend.keys.push_back(k);
+        big_backend.times[k] = std::to_string(k);
+        big_backend.locations[k] = {
+            {loc_id,
+             MakeCacheLocation(
+                 loc_id, CacheLocationStatus::CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, "nfs://s/k?size=10")}};
+    }
+    big_backend.cursor = 0;
+    big_backend.sampling_calls = 0;
+
+    CacheReclaimer::GroupLruCandidatePool pool(256);
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, pool));
+    EXPECT_EQ(5u, big_backend.sampling_calls);
+    EXPECT_EQ(1250u, pool.stats.unique_sampled_keys);
+    EXPECT_EQ(1000u, pool.selected.size());
+
+    // per_task == 0 continues to disable task splitting even while recovering.
+    cache_reclaimer_->sampling_size_per_task_.store(0);
+    big_backend.cursor = 0;
+    big_backend.sampling_calls = 0;
+    CacheReclaimer::GroupLruCandidatePool single_task_pool(256);
+    ASSERT_TRUE(cache_reclaimer_->CollectGroupLruCandidates(request_context_, scope, plan, single_task_pool));
+    EXPECT_EQ(1u, big_backend.sampling_calls);
+    EXPECT_EQ(1250u, single_task_pool.stats.unique_sampled_keys);
+
+    // Disabling recovery caps with 0 restores full 4x sampling budget.
+    cache_reclaimer_->group_lru_config_.recover_sampling_ratio_pct = 0;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
+    EXPECT_EQ(4000u, plan.normalized_sampling_size);
+
+    // Invalid recovery ratio pct in (0, 100) is rejected.
+    cache_reclaimer_->group_lru_config_.recover_sampling_ratio_pct = 50;
+    EXPECT_FALSE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), scope, instance_infos, 100, 1000, plan));
 }

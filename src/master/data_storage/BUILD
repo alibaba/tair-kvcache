@@ -24,7 +24,6 @@ cc_library(
         "file_allocation.cc",
         "hf3fs_backend.cc",
         "nfs_backend.cc",
-        "pace_reclaim_storage.cc",
     ] + select({
         ":enable_mooncake": ["mooncake_backend.cc"],
         "//conditions:default": [],
@@ -37,7 +36,6 @@ cc_library(
         "file_allocation.h",
         "hf3fs_backend.h",
         "nfs_backend.h",
-        "reclaim_storage.h",
     ] + select({
         ":enable_mooncake": ["mooncake_backend.h"],
         "//conditions:default": [],
@@ -53,7 +51,6 @@ cc_library(
         # 不一定用
         # "//3rdparty/3fs:hf3fs",
         "//src/master/common/hash",  # for xxph3
-        "//src/master/common:service_discovery_url",
         ":common_define",
         ":snapshot_uri_utils",
         ":backend_factory_api",
@@ -89,8 +86,6 @@ cc_library(
         "data_storage_backend.h",
         "data_storage_uri.h",
         "kv_meta_uri.h",
-        "pace_reclaim_free.h",
-        "pace_uri.h",
         "storage_config.h",
     ],
     deps = [

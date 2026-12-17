@@ -4,25 +4,6 @@
 
 namespace kv_cache_manager {
 
-CacheLocationView::CacheLocationView(const CacheLocation &cache_location) : cache_location_(cache_location) {
-    LocationSpecTransformer transformer(cache_location.type());
-    const auto &location_specs = cache_location_.location_specs();
-#if __cplusplus > 201703L
-    location_specs_view_ = location_specs | std::views::transform(transformer);
-#else
-    size_t size = location_specs.size();
-    location_specs_view_.reserve(size);
-    for (const auto &location_spec : location_specs) {
-        location_specs_view_.push_back(transformer(location_spec));
-    }
-#endif
-}
-
-LocationSpecView CacheLocationView::LocationSpecTransformer::operator()(const LocationSpec &spec) const {
-    // 暂时什么都没干
-    return {spec};
-}
-
 CacheLocationView CacheLocationTransformer::operator()(const CacheLocation &cache_location) const {
     return CacheLocationView(cache_location);
 }

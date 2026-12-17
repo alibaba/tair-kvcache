@@ -1,12 +1,12 @@
 #include <algorithm>
 #include <map>
 #include <random>
+#include <utility>
 
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
-#include "src/master/data_storage/reclaim_storage.h"
 #include "src/master/manager/free_busy.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/meta_indexer.h"
@@ -14,20 +14,29 @@
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
+
+// Use fixed reason labels. Location IDs and exception details belong in logs.
+void FreeBusyResources::RecordRetained(const char *reason, size_t count) const {
+    if (metrics && count != 0 && reason != nullptr) {
+        try {
+            metrics->GetCounter("cache_reclaimer.free_busy_retained_location_count", {{"reason", reason}}) += count;
+        } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to record retained Free locations: %s", e.what()); }
+    }
+}
+
 namespace {
 using Clock = FreeBusyTask::Clock;
 using Millis = std::chrono::milliseconds;
-// Operational limit for starting another attempt, measured from the first physical Free.
+// Operational limit for starting another attempt, measured from the first physical delete.
 constexpr Millis kRetryDeadline = std::chrono::seconds(30);
 
-// Use fixed reason labels. Location IDs and exception details belong in logs.
 void RecordRetained(const FreeBusyResources &resources, const char *reason, size_t count) {
-    if (resources.metrics && count != 0) {
-        try {
-            resources.metrics->GetCounter("cache_reclaimer.free_busy_retained_location_count", {{"reason", reason}}) +=
-                count;
-        } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to record retained Free locations: %s", e.what()); }
-    }
+    resources.RecordRetained(reason, count);
+}
+
+bool HasControlBlock(const std::weak_ptr<DataStorageBackend> &ref) {
+    const std::weak_ptr<DataStorageBackend> empty{};
+    return ref.owner_before(empty) || empty.owner_before(ref);
 }
 
 uint64_t Jitter(uint64_t base, uint64_t max_ms) {
@@ -53,6 +62,18 @@ struct TaskCompletion {
     }
 };
 
+enum class SpecState : uint8_t {
+    kPending = 0,
+    kDone = 1,
+    kRetained = 2,
+};
+
+struct SavedSpec {
+    std::string uri;
+    SpecState state{SpecState::kPending};
+    const char *retain_reason{nullptr};
+};
+
 // The delayed closure owns only this batch. Location snapshots, parsed URIs,
 // worker permits and strong backend/indexer references live on the call stack.
 struct Batch : std::enable_shared_from_this<Batch> {
@@ -62,7 +83,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
           const std::shared_ptr<MetaIndexer> &indexer,
           const CacheLocationDelRequest &request,
           std::string name,
-          std::unique_ptr<ReclaimStorageBatch> storage_batch,
           std::shared_ptr<TaskCompletion> completion)
         : executor(executor)
         , storage(std::move(storage))
@@ -72,8 +92,9 @@ struct Batch : std::enable_shared_from_this<Batch> {
         , reservation(request.reservation)
         , instance(request.instance_id)
         , name(std::move(name))
-        , storage_batch(std::move(storage_batch))
         , completion(std::move(completion))
+        , original_backend(this->reservation ? this->reservation->ExpectedBackend(this->name)
+                                             : std::weak_ptr<DataStorageBackend>{})
         , next_delay(task->initial_ms) {}
 
     SchedulePlanExecutor &executor;
@@ -83,13 +104,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
     const std::shared_ptr<FreeBusyTask> task;
     const std::shared_ptr<DeleteReservation> reservation;
     const std::string instance, name;
-    const std::unique_ptr<ReclaimStorageBatch> storage_batch;
     const std::shared_ptr<TaskCompletion> completion;
-    struct SavedSpec {
-        std::string uri;
-        bool confirmed_missing;
-    };
     std::map<std::pair<int64_t, std::string>, std::vector<SavedSpec>> records;
+    std::weak_ptr<DataStorageBackend> original_backend;
+    bool attempted = false;
     uint64_t reserved = 0;
     uint64_t next_delay;
     Clock::time_point deadline;
@@ -186,7 +204,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (read.error_codes.size() != keys.size() || maps.size() != keys.size()) {
             return ReadResult::kFailed;
         }
-        // Validate the entire read before dropping records or assembling a partial Free.
+        // Validate the entire read before dropping records or assembling a partial delete.
         bool retryable_error = false;
         for (auto ec : read.error_codes) {
             if (ec == EC_ERROR || ec == EC_TIMEOUT || ec == EC_IO_ERROR) {
@@ -198,30 +216,26 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (retryable_error) {
             return ReadResult::kRetryable;
         }
-        std::vector<ReclaimDeleteUri> specs;
         auto it = records.begin();
         for (size_t i = 0; i < keys.size(); ++i) {
             while (it != records.end() && it->first.first == keys[i]) {
                 const auto found = maps[i].find(it->first.second);
                 const auto loc = found == maps[i].end() ? nullptr : found->second;
                 // The original URI list also pins the registered storage name.
+                const auto matches_saved = [&]() {
+                    if (it->second.size() != loc->SpecCount()) {
+                        return false;
+                    }
+                    std::string scratch;
+                    for (size_t j = 0; j < it->second.size(); ++j) {
+                        if (it->second[j].uri != loc->SpecUriView(j, scratch)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
                 if (read.error_codes[i] == EC_NOENT || !loc || loc->status() != CacheLocationStatus::CLS_DELETING ||
-                    !UsesReclaimClusterQuota(loc->type()) ||
-                    !std::equal(it->second.begin(),
-                                it->second.end(),
-                                loc->location_specs().begin(),
-                                loc->location_specs().end(),
-                                [](const auto &saved, const auto &spec) { return saved.uri == spec.uri(); })) {
-                    it = records.erase(it);
-                    continue;
-                }
-                specs.clear();
-                for (const auto &saved : it->second) {
-                    specs.push_back({saved.uri, saved.confirmed_missing});
-                }
-                if (!storage_batch->AddLocation(specs)) {
-                    RecordRetained(*task->resources, "invalid_uri", 1);
-                    failed = true;
+                    !matches_saved()) {
                     it = records.erase(it);
                     continue;
                 }
@@ -267,7 +281,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     bool Cad(const ReclaimDeleteLocations &targets, const std::shared_ptr<MetaIndexer> &idx, bool retry) {
         KeyVector keys;
         LocationIdsPerKey ids;
-        std::vector<std::vector<std::string>> expected;
+        std::vector<std::vector<CacheLocationConstPtr>> expected;
         std::vector<std::vector<MetaSearcher::LocationCADTask>> statuses;
         for (const auto &[key, loc] : targets) {
             if (keys.empty() || keys.back() != key) {
@@ -281,7 +295,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
             }
             if (retry) {
                 ids.back().push_back(loc->id());
-                expected.back().push_back(loc->ToJsonString());
+                expected.back().push_back(loc);
             } else {
                 statuses.back().push_back({loc->id(), CacheLocationStatus::CLS_DELETING});
             }
@@ -292,15 +306,17 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (!executor.TaskEpochIsCurrent()) {
             return false;
         }
+        static const std::vector<std::vector<std::string>> kEmptyExpectedValues;
         const auto ec = retry ? searcher.BatchDeleteLocations(&ctx,
                                                               keys,
                                                               ids,
                                                               results,
-                                                              expected,
+                                                              kEmptyExpectedValues,
                                                               /*adjust_storage_usage=*/true,
                                                               /*adjust_reclaimed_key_count=*/true,
                                                               /*maintenance_no_touch=*/false,
-                                                              /*force_delete_on_noent=*/false)
+                                                              /*force_delete_on_noent=*/false,
+                                                              &expected)
                               : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
         if (ec != EC_OK || results.size() != keys.size()) {
             return false;
@@ -337,65 +353,159 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (StopIfCancelledOrExpired(retry && Clock::now() >= deadline, "dispatch_deadline")) {
             return;
         }
+
+        if (!retry) {
+            for (const auto &[key, loc] : targets) {
+                auto &saved_specs = records.at({key, loc->id()});
+                const size_t spec_count = loc->SpecCount();
+                saved_specs.reserve(spec_count);
+                for (size_t j = 0; j < spec_count; ++j) {
+                    std::string uri = loc->SpecUriString(j);
+                    const bool skip = skipped.count(uri) != 0;
+                    saved_specs.push_back({std::move(uri), skip ? SpecState::kDone : SpecState::kPending, nullptr});
+                }
+            }
+        }
+
+        struct SentRef {
+            size_t target_idx;
+            size_t spec_idx;
+        };
+        std::vector<DataStorageUri> uris_to_send;
+        std::vector<SentRef> sent_refs;
+        for (size_t target_idx = 0; target_idx < targets.size(); ++target_idx) {
+            const auto &[key, loc] = targets[target_idx];
+            const auto &saved_specs = records.at({key, loc->id()});
+            for (size_t spec_idx = 0; spec_idx < saved_specs.size(); ++spec_idx) {
+                if (saved_specs[spec_idx].state == SpecState::kPending) {
+                    uris_to_send.emplace_back(saved_specs[spec_idx].uri);
+                    sent_refs.push_back({target_idx, spec_idx});
+                }
+            }
+        }
+
         const auto stop_reason = [&]() -> const char * {
             if (!task->Active() || !executor.TaskEpochIsCurrent()) {
                 return "cancelled";
             }
             return retry && Clock::now() >= deadline ? "dispatch_deadline" : nullptr;
         };
-        const auto reply = storage_batch->Send(*storage, "location_del_task_trace", stop_reason);
+
+        const char *dispatch_failure_reason = nullptr;
+        DataStorageDeleteResult reply;
+        if (!uris_to_send.empty()) {
+            const bool check_original = std::exchange(attempted, true) || HasControlBlock(original_backend);
+            auto can_send = [&] { return stop_reason() == nullptr; };
+            reply = storage->WithRegisteredBackend(name, [&](const auto &current) -> DataStorageDeleteResult {
+                if (!current || (check_original && original_backend.lock() != current)) {
+                    dispatch_failure_reason = !current ? "backend_unavailable" : "backend_changed";
+                    return {};
+                }
+                if (!current->SupportsAdaptiveReclaim()) {
+                    dispatch_failure_reason = "backend_changed";
+                    return {};
+                }
+                if (const char *reason = stop_reason()) {
+                    dispatch_failure_reason = reason;
+                    return {};
+                }
+                original_backend = current;
+                return current->Delete(uris_to_send, "location_del_task_trace", DataStorageDeleteOptions{can_send});
+            });
+        }
         ReleaseSlot();
-        if (retry) {
-            task->resources->retry_attempts += reply.requests;
+
+        size_t effective_busy_count = 0;
+        if (!uris_to_send.empty()) {
+            if (dispatch_failure_reason) {
+                for (const auto &ref : sent_refs) {
+                    const auto &[key, loc] = targets[ref.target_idx];
+                    auto &saved = records.at({key, loc->id()})[ref.spec_idx];
+                    saved.state = SpecState::kRetained;
+                    saved.retain_reason = dispatch_failure_reason;
+                }
+            } else {
+                if (reply.items.size() != uris_to_send.size()) {
+                    Stop("local_error", "storage returned an inconsistent item count");
+                    return;
+                }
+                if (retry) {
+                    task->resources->retry_attempts += reply.requests_sent;
+                }
+                const char *fallback_stop_reason = stop_reason();
+                if (!fallback_stop_reason) {
+                    fallback_stop_reason = "backend_unavailable";
+                }
+                bool has_busy_item = false;
+                for (size_t i = 0; i < sent_refs.size(); ++i) {
+                    const auto &ref = sent_refs[i];
+                    const auto &[key, loc] = targets[ref.target_idx];
+                    auto &saved = records.at({key, loc->id()})[ref.spec_idx];
+                    const auto &item = reply.items[i];
+                    switch (item.outcome) {
+                    case DataStorageDeleteOutcome::kBusy:
+                        saved.state = SpecState::kPending;
+                        has_busy_item = true;
+                        break;
+                    case DataStorageDeleteOutcome::kRetained:
+                        saved.state = SpecState::kRetained;
+                        saved.retain_reason = item.retain_reason ? item.retain_reason : fallback_stop_reason;
+                        break;
+                    case DataStorageDeleteOutcome::kDeleted:
+                        saved.state = SpecState::kDone;
+                        if (item.error != EC_OK && item.error != EC_NOENT) {
+                            KVCM_LOG_WARN(
+                                "Reclaim delete failed, possible leak instance[%s] key[%ld] location[%s] uri[%s]",
+                                instance.c_str(),
+                                key,
+                                loc->id().c_str(),
+                                saved.uri.c_str());
+                            failed = true;
+                        }
+                        break;
+                    }
+                }
+                effective_busy_count = reply.busy_count ? reply.busy_count : (has_busy_item ? 1 : 0);
+                if (effective_busy_count) {
+                    task->resources->busy_replies += effective_busy_count;
+                }
+            }
         }
-        if (reply.busy_replies) {
-            task->resources->busy_replies += reply.busy_replies;
-        }
-        const uint64_t wait = reply.busy_replies ? std::max(Jitter(next_delay, task->max_ms), reply.retry_after_ms) : 0;
-        if (reply.busy_replies || reply.recovery_confirmed) {
-            // An oversized hint expires this batch, but must not freeze admission for the whole cluster.
+
+        const uint64_t wait =
+            effective_busy_count ? std::max(Jitter(next_delay, task->max_ms), reply.retry_after_ms) : 0;
+        if (effective_busy_count || reply.recovery_confirmed) {
+            // An oversized hint expires this batch, but must not freeze admission for the whole storage.
             task->Record(name, std::min<uint64_t>(wait, kRetryDeadline.count()));
         }
-        if (reply.locations.size() != targets.size()) {
-            Stop("local_error", "storage returned an inconsistent Location count");
-            return;
-        }
-        for (const auto &[location_index, spec_index] : reply.failed_specs) {
-            if (location_index >= targets.size() ||
-                spec_index >= targets[location_index].second->location_specs().size()) {
-                Stop("local_error", "storage returned an invalid failed spec");
-                return;
-            }
-            const auto &[key, loc] = targets[location_index];
-            KVCM_LOG_WARN("Reclaim delete failed, possible leak instance[%s] key[%ld] location[%s] uri[%s]",
-                          instance.c_str(),
-                          key,
-                          loc->id().c_str(),
-                          loc->location_specs()[spec_index].uri().c_str());
-            failed = true;
-        }
+
         ReclaimDeleteLocations completed;
         uint64_t waiting_bytes = 0;
         for (size_t i = 0; i < targets.size(); ++i) {
             const auto &[key, loc] = targets[i];
-            const auto &outcome = reply.locations[i];
-            if (outcome.action == ReclaimStorageResult::Action::Retry) {
-                waiting_bytes += FreeBusyTask::RecordBytes(*loc, instance.size());
-                if (!retry) {
-                    auto &uris = records.at({key, loc->id()});
-                    uris.reserve(loc->location_specs().size());
-                    for (const auto &spec : loc->location_specs()) {
-                        uris.push_back({spec.uri(), skipped.count(spec.uri()) != 0});
-                    }
-                }
+            const auto record_it = records.find({key, loc->id()});
+            if (record_it == records.end()) {
                 continue;
             }
-            records.erase({key, loc->id()});
-            if (outcome.action == ReclaimStorageResult::Action::Retain) {
+            bool has_pending = false;
+            const char *retain_reason = nullptr;
+            for (const auto &saved : record_it->second) {
+                if (saved.state == SpecState::kPending) {
+                    has_pending = true;
+                } else if (saved.state == SpecState::kRetained && !retain_reason) {
+                    retain_reason = saved.retain_reason ? saved.retain_reason : "backend_unavailable";
+                }
+            }
+            if (has_pending) {
+                waiting_bytes += FreeBusyTask::RecordBytes(*loc, instance.size());
+                continue;
+            }
+            records.erase(record_it);
+            if (retain_reason) {
                 failed = true;
-                RecordRetained(*task->resources, outcome.reason, 1);
+                RecordRetained(*task->resources, retain_reason, 1);
                 KVCM_LOG_WARN("Reclaim delete stopped: %s, instance[%s] key[%ld] location[%s] storage[%s]",
-                              outcome.reason,
+                              retain_reason,
                               instance.c_str(),
                               key,
                               loc->id().c_str(),
@@ -411,7 +521,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                           name.c_str(),
                           completed.size());
         }
-        if (!reply.busy_replies) {
+        if (records.empty()) {
             Finish(true);
             return;
         }
@@ -435,28 +545,46 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
     ReclaimDeleteLocations locations;
     auto result = DoLocationDelTask(request, indexer, &locations);
     struct StorageGroup {
-        std::unique_ptr<ReclaimStorageBatch> storage_batch;
         ReclaimDeleteLocations locations;
         std::set<std::string> skipped;
+        bool has_requests{false};
     };
     std::map<std::string, StorageGroup> groups;
-    std::vector<ReclaimDeleteUri> uris;
+    std::string scratch;
     for (const auto &[key, loc] : locations) {
-        const auto &specs = loc->location_specs();
-        const std::string name = specs.empty() ? std::string{} : DataStorageUri(specs.front().uri()).GetHostName();
-        auto &group = groups[name];
-        if (!group.storage_batch) {
-            group.storage_batch = CreateReclaimStorageBatch(loc->type(), name);
+        const size_t spec_count = loc->SpecCount();
+        std::string name;
+        bool valid = spec_count > 0;
+        if (valid) {
+            std::string_view first_host;
+            if (loc->TryGetSpecHostName(0, first_host)) {
+                name.assign(first_host);
+                valid = !name.empty();
+            } else {
+                const DataStorageUri first_uri(loc->SpecUriView(0, scratch));
+                if (first_uri.Valid() && !first_uri.GetHostName().empty()) {
+                    name = first_uri.GetHostName();
+                } else {
+                    valid = false;
+                }
+            }
         }
-        const bool skip_missing = !request.confirmed_missing_uris.empty() && !specs.empty() &&
-                                  data_storage_manager_->ShouldSkipConfirmedMissingDelete(name);
-        uris.clear();
-        for (const auto &spec : specs) {
-            const bool skip =
-                skip_missing && request.confirmed_missing_uris.count(DataStorageUri(spec.uri()).ToUriString());
-            uris.push_back({spec.uri(), skip});
+        for (size_t i = 1; valid && i < spec_count; ++i) {
+            std::string_view spec_host;
+            if (loc->TryGetSpecHostName(i, spec_host)) {
+                if (spec_host != name) {
+                    valid = false;
+                    break;
+                }
+                continue;
+            }
+            const DataStorageUri parsed(loc->SpecUriView(i, scratch));
+            if (!parsed.Valid() || parsed.GetHostName() != name) {
+                valid = false;
+                break;
+            }
         }
-        if (!group.storage_batch || !group.storage_batch->AddLocation(uris)) {
+        if (!valid) {
             KVCM_LOG_WARN("Invalid reclaim target instance[%s] key[%ld] storage[%s] location[%s]",
                           request.instance_id.c_str(),
                           key,
@@ -464,17 +592,24 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
                           loc->ToJsonString().c_str());
             RecordRetained(*request.free_busy->resources, "invalid_uri", 1);
             result = {EC_PARTIAL_OK, "invalid reclaim Location", true};
-            if (group.locations.empty()) {
-                groups.erase(name);
-            }
             continue;
         }
-        group.locations.emplace_back(key, loc);
-        for (const auto &spec : uris) {
-            if (spec.skip) {
-                group.skipped.insert(spec.uri);
+        auto &group = groups[name];
+        const bool skip_missing =
+            !request.confirmed_missing_uris.empty() && data_storage_manager_->ShouldSkipConfirmedMissingDelete(name);
+        if (!skip_missing) {
+            group.has_requests = true;
+        } else {
+            for (size_t i = 0; i < spec_count; ++i) {
+                const std::string raw_uri = loc->SpecUriString(i);
+                if (request.confirmed_missing_uris.count(DataStorageUri(raw_uri).ToUriString())) {
+                    group.skipped.insert(raw_uri);
+                } else {
+                    group.has_requests = true;
+                }
             }
         }
+        group.locations.emplace_back(key, loc);
     }
     if (request.reservation) {
         std::set<std::string> active;
@@ -496,15 +631,9 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
     std::vector<std::shared_ptr<Batch>> batches;
     for (auto &[name, group] : groups) {
         const auto &targets = group.locations;
-        auto batch = std::make_shared<Batch>(*this,
-                                             data_storage_manager_,
-                                             meta_manager_,
-                                             indexer,
-                                             request,
-                                             name,
-                                             std::move(group.storage_batch),
-                                             completion);
-        if (!batch->storage_batch->HasRequests()) {
+        auto batch =
+            std::make_shared<Batch>(*this, data_storage_manager_, meta_manager_, indexer, request, name, completion);
+        if (!group.has_requests) {
             batch->Finish(batch->Cad(targets, indexer, false));
             continue;
         }
@@ -535,7 +664,9 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
         try {
             const auto &group = groups.at(batch->name);
             batch->Send(group.locations, indexer, false, group.skipped);
-        } catch (const std::exception &e) { batch->Stop("local_error", e.what()); } catch (...) {
+        } catch (const std::exception &e) {
+            batch->Stop("local_error", e.what());
+        } catch (...) {
             batch->Stop("local_error", "initial Free exception");
         }
     }

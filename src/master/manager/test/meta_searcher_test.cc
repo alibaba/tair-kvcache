@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -24,9 +25,9 @@
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_local_backend.h"
-#include "src/master/meta/simple/simple_kv_cache_backend.h"
 #include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
 
@@ -36,28 +37,28 @@ static_assert(std::is_nothrow_move_constructible_v<LocationSpec>);
 static_assert(std::is_nothrow_move_assignable_v<LocationSpec>);
 static_assert(std::is_nothrow_move_constructible_v<CacheLocation>);
 static_assert(std::is_nothrow_move_assignable_v<CacheLocation>);
-static_assert(sizeof(LocationSpec) <= 72, "shared spec names plus optional checksum ownership must stay compact");
+static_assert(sizeof(LocationSpec) <= 48);
 
-TEST(CacheLocationMoveTest, SharedSpecNameSurvivesConfigAndLocationMoves) {
+TEST(CacheLocationMoveTest, InternedSpecNameSurvivesConfigAndLocationMoves) {
     auto mutable_info = std::make_shared<InstanceInfo>();
     mutable_info->set_location_spec_infos({LocationSpecInfo("tp0", 1)});
     InstanceInfoConstPtr info = mutable_info;
-    SharedLocationSpecName name(info, &info->location_spec_infos().front().name());
+    const uint32_t name_id = SpecNameTable::Default().Intern(info->location_spec_infos().front().name());
     std::weak_ptr<const InstanceInfo> weak_info = info;
 
     LocationSpec spec;
-    spec.set_name(name);
+    spec.set_name_id(name_id);
     spec.set_uri("event_report://node/mem?size=1");
     LocationSpec copy = spec;
     EXPECT_EQ(&spec.name(), &copy.name());
     LocationSpec moved = std::move(spec);
+    EXPECT_EQ(0u, spec.name_id());
     EXPECT_TRUE(spec.name().empty());
     EXPECT_EQ("tp0", moved.name());
 
     mutable_info.reset();
     info.reset();
-    name.reset();
-    EXPECT_FALSE(weak_info.expired());
+    EXPECT_TRUE(weak_info.expired());
     EXPECT_EQ("tp0", moved.name());
     EXPECT_EQ("tp0", copy.name());
 
@@ -66,13 +67,11 @@ TEST(CacheLocationMoveTest, SharedSpecNameSurvivesConfigAndLocationMoves) {
     EXPECT_TRUE(moved.name().empty());
     CacheLocation restored;
     ASSERT_TRUE(restored.FromJsonString(location.ToJsonString()));
-    ASSERT_EQ(1u, restored.location_specs().size());
-    EXPECT_EQ("tp0", restored.location_specs().front().name());
+    ASSERT_EQ(1u, restored.SpecCount());
+    EXPECT_EQ("tp0", restored.SpecName(0));
 }
 
 TEST(CacheLocationMoveTest, RedisSpecNameInterningPreservesJson) {
-    LocationIdInterner ids;
-    LocationSpecNameInterner names;
     CacheLocation original("event-id",
                            CLS_SERVING,
                            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
@@ -81,41 +80,44 @@ TEST(CacheLocationMoveTest, RedisSpecNameInterningPreservesJson) {
     CacheLocation first;
     CacheLocation second;
     const std::string json = original.ToJsonString();
-    ASSERT_TRUE(first.FromJsonStringInterned(json, ids, &names));
-    ASSERT_TRUE(second.FromJsonStringInterned(json, ids, &names));
+    ASSERT_TRUE(first.FromJsonString(json));
+    ASSERT_TRUE(second.FromJsonString(json));
     EXPECT_EQ(json, first.ToJsonString());
-    EXPECT_EQ(&first.location_specs().front().name(), &second.location_specs().front().name());
+    EXPECT_EQ(&original.SpecName(0), &first.SpecName(0));
+    EXPECT_EQ(&first.SpecName(0), &second.SpecName(0));
 
     const FieldMap fields{{PROPERTY_LOCATION_PREFIX + std::string("event-id"), json}};
     CacheLocationMap recovered;
-    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, recovered, nullptr, &ids, &names));
-    EXPECT_EQ(&first.location_specs().front().name(), &recovered.at("event-id")->location_specs().front().name());
+    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, recovered, nullptr));
+    EXPECT_EQ(&first.SpecName(0), &recovered.at("event-id")->SpecName(0));
 
     CacheLocation legacy;
     legacy.push_location_spec(LocationSpec("stale", "uri"));
-    ASSERT_TRUE(legacy.FromJsonStringInterned(R"({"id":"legacy"})", ids, &names));
-    EXPECT_TRUE(legacy.location_specs().empty());
-
-    const std::string long_name(64 * 1024 + 1, 'n');
-    const auto long_name_handle = names.Intern(long_name);
-    EXPECT_EQ(long_name_handle.get(), names.Intern(long_name).get());
-
-    constexpr size_t kExpectedMaxEntries = 65536;
-    std::vector<SharedLocationSpecName> retained;
-    retained.reserve(kExpectedMaxEntries - 2);
-    for (size_t i = 0; i < kExpectedMaxEntries - 2; ++i) {
-        retained.push_back(names.Intern("name-" + std::to_string(i)));
-    }
-    EXPECT_EQ(retained.back().get(), names.Intern("name-" + std::to_string(kExpectedMaxEntries - 3)).get());
-    const auto overflow_first = names.Intern("overflow");
-    const auto overflow_second = names.Intern("overflow");
-    EXPECT_NE(overflow_first.get(), overflow_second.get());
+    ASSERT_TRUE(legacy.FromJsonString(R"({"id":"legacy"})"));
+    EXPECT_FALSE(legacy.HasSpecs());
 }
 
-TEST(CacheLocationMoveTest, SpecNameInternerConcurrentMissesAndHits) {
-    LocationSpecNameInterner names;
+TEST(CacheLocationMoveTest, SpecNameTableKeepsAddressesAcrossChunks) {
+    SpecNameTable &names = SpecNameTable::Default();
+    EXPECT_EQ(0u, names.Intern(""));
+    EXPECT_TRUE(names.Resolve(0).empty());
+    EXPECT_TRUE(names.Resolve(std::numeric_limits<uint32_t>::max()).empty());
+    const std::string long_name(64 * 1024 + 1, 'n');
+    const uint32_t id = names.Intern(long_name);
+    const std::string *const stored = &names.Resolve(id);
+    for (size_t i = 0; i < 1024; ++i) {
+        const std::string name = "chunk-name-" + std::to_string(i);
+        ASSERT_EQ(name, names.Resolve(names.Intern(name)));
+    }
+    EXPECT_EQ(id, names.Intern(long_name));
+    EXPECT_EQ(stored, &names.Resolve(id));
+    EXPECT_EQ(long_name, *stored);
+}
+
+TEST(CacheLocationMoveTest, SpecNameTableConcurrentMissesAndHits) {
+    SpecNameTable &names = SpecNameTable::Default();
     constexpr size_t kThreadCount = 8;
-    std::vector<SharedLocationSpecName> handles(kThreadCount);
+    std::vector<uint32_t> ids(kThreadCount);
     std::atomic<size_t> ready{0};
     std::atomic<bool> start{false};
     std::atomic<size_t> mismatches{0};
@@ -127,49 +129,52 @@ TEST(CacheLocationMoveTest, SpecNameInternerConcurrentMissesAndHits) {
             while (!start.load()) {
                 std::this_thread::yield();
             }
-            auto handle = names.Intern("tp0");
+            const uint32_t id = names.Intern("concurrent-spec");
+            const std::string *const stored = &names.Resolve(id);
             for (size_t j = 0; j < 1000; ++j) {
-                if (names.Intern("tp0") != handle) {
+                const std::string name = "concurrent-" + std::to_string(j);
+                if (names.Resolve(names.Intern(name)) != name || names.Intern("concurrent-spec") != id ||
+                    &names.Resolve(id) != stored || *stored != "concurrent-spec") {
                     mismatches.fetch_add(1);
                 }
             }
-            handles[i] = std::move(handle);
+            ids[i] = id;
         });
     }
     while (ready.load() != kThreadCount) {
         std::this_thread::yield();
     }
     start.store(true);
-    for (auto &thread : threads) {
+    for (std::thread &thread : threads) {
         thread.join();
     }
     EXPECT_EQ(0u, mismatches.load());
-    for (const auto &handle : handles) {
-        EXPECT_EQ(handles.front().get(), handle.get());
+    ASSERT_NE(0u, ids.front());
+    for (uint32_t id : ids) {
+        EXPECT_EQ(ids.front(), id);
     }
-
-    std::weak_ptr<const std::string> expired = handles.front();
-    handles.clear();
-    ASSERT_TRUE(expired.expired());
-    EXPECT_EQ("tp0", *names.Intern("tp0"));
 }
 
-TEST(CacheLocationMoveTest, SetAndMoveLocationSpecsTransferVectorStorage) {
-    std::vector<LocationSpec> specs;
-    specs.reserve(2);
-    specs.emplace_back("tp0", "event_report://move-test:8080/mem?payload=" + std::string(128, 'a'));
-    specs.emplace_back("tp1", "event_report://move-test:8080/mem?payload=" + std::string(128, 'b'));
-    const LocationSpec *const original_storage = specs.data();
-
+TEST(CacheLocationMoveTest, SetAndMoveLocationSpecsTransferUriStorage) {
+    const std::string prefix = "file://move-test:8080/mem?payload=";
+    const std::string first_uri = prefix + std::string(128, 'a'), second_uri = prefix + std::string(128, 'b');
+    std::vector<LocationSpec> specs{{"tp0", first_uri}, {"tp1", second_uri}};
+    const char *const original_uri = specs.front().uri().data();
     CacheLocation location;
     location.set_location_specs(std::move(specs));
-    ASSERT_EQ(original_storage, location.location_specs().data());
-    ASSERT_EQ(2u, location.location_specs().size());
+    ASSERT_EQ(2u, location.SpecCount());
+    std::string scratch;
+    ASSERT_EQ(original_uri, location.SpecUriView(0, scratch).data());
+    EXPECT_EQ(first_uri, location.SpecUriString(0));
+    EXPECT_EQ(second_uri, location.SpecUriString(1));
 
     CacheLocation moved(std::move(location));
-    EXPECT_EQ(original_storage, moved.location_specs().data());
-    EXPECT_EQ("tp0", moved.location_specs()[0].name());
-    EXPECT_EQ("tp1", moved.location_specs()[1].name());
+    ASSERT_EQ(2u, moved.SpecCount());
+    EXPECT_EQ(original_uri, moved.SpecUriView(0, scratch).data());
+    EXPECT_EQ(first_uri, moved.SpecUriString(0));
+    EXPECT_EQ(second_uri, moved.SpecUriString(1));
+    EXPECT_EQ("tp0", moved.SpecName(0));
+    EXPECT_EQ("tp1", moved.SpecName(1));
 }
 
 TEST(CacheLocationMoveTest, ValidatedTotalSizeHintFollowsLocationSpecs) {
@@ -189,7 +194,7 @@ TEST(CacheLocationMoveTest, ValidatedTotalSizeHintFollowsLocationSpecs) {
     ASSERT_TRUE(copied.GetValidatedTotalSize(size));
     EXPECT_EQ(17u, size);
 
-    copied.mutable_location_specs().front().set_uri("event_report://size-hint:8080/mem?size=23");
+    copied.set_location_specs({LocationSpec("tp0", "event_report://size-hint:8080/mem?size=23")});
     EXPECT_FALSE(copied.GetValidatedTotalSize(size));
     EXPECT_FALSE(copied.HasValidatedLocationSpecs());
     copied.set_validated_total_size(23);
@@ -216,22 +221,22 @@ TEST(CacheLocationMoveTest, ValidatedTotalSizeHintFollowsLocationSpecs) {
     EXPECT_FALSE(moved.GetValidatedTotalSize(size));
 }
 
-TEST(CacheLocationMoveTest, RedisIdInterningAndCompactLayout) {
-    // One pointer stores optional extended metadata; one-byte tags stay inline.
-    EXPECT_LE(sizeof(CacheLocation), 88u);
+TEST(CacheLocationMoveTest, RedisIdInterningAndCharge) {
     CacheLocation owned;
     owned.set_id("shared");
     CacheLocation shared;
-    shared.set_id(std::make_shared<const std::string>("shared"));
+    bool retained = false;
+    InternedLocationId id = LocationIdInterner::Default().Intern("shared", &retained);
+    shared.set_id(std::move(id), retained);
     EXPECT_EQ(sizeof(std::string) + sizeof(void *) * 2, owned.EstimateMemUsage() - shared.EstimateMemUsage());
     CacheLocation long_shared;
-    long_shared.set_id(std::make_shared<const std::string>(80, 'x'));
+    id = LocationIdInterner::Default().Intern(std::string(80, 'x'), &retained);
+    long_shared.set_id(std::move(id), retained);
     EXPECT_EQ(80u - std::string("shared").size(), long_shared.EstimateMemUsage() - shared.EstimateMemUsage());
     CacheLocation long_owned;
     long_owned.set_id(std::string(80, 'x'));
     EXPECT_EQ(sizeof(std::string) + sizeof(void *) * 2 + long_owned.id().capacity() + 1 - long_owned.id().size(),
               long_owned.EstimateMemUsage() - long_shared.EstimateMemUsage());
-    LocationIdInterner interner;
     CacheLocationMap first;
     CacheLocationMap second;
     PropertyMap properties;
@@ -239,8 +244,8 @@ TEST(CacheLocationMoveTest, RedisIdInterningAndCompactLayout) {
         {PROPERTY_LOCATION_PREFIX + std::string("shared"),
          CacheLocation("shared", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, 1, {})
              .ToJsonString()}};
-    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, first, nullptr, &interner, nullptr));
-    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, second, &properties, &interner, nullptr));
+    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, first, nullptr));
+    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(fields, second, &properties));
     ASSERT_EQ(1u, first.size());
     ASSERT_EQ(1u, second.size());
     EXPECT_EQ(&first.at("shared")->id(), &second.at("shared")->id());
@@ -252,10 +257,8 @@ TEST(CacheLocationMoveTest, RedisIdInterningAndCompactLayout) {
          CacheLocation("random01", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {}).ToJsonString()}};
     CacheLocationMap random_first;
     CacheLocationMap random_second;
-    ASSERT_EQ(EC_OK,
-              RedisLocationCodec{}.DeserializeFieldMap(random_fields, random_first, nullptr, &interner, nullptr));
-    ASSERT_EQ(EC_OK,
-              RedisLocationCodec{}.DeserializeFieldMap(random_fields, random_second, nullptr, &interner, nullptr));
+    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(random_fields, random_first, nullptr));
+    ASSERT_EQ(EC_OK, RedisLocationCodec{}.DeserializeFieldMap(random_fields, random_second, nullptr));
     EXPECT_NE(&random_first.at("random01")->id(), &random_second.at("random01")->id());
 
     CacheLocation unknown_status;
@@ -263,18 +266,17 @@ TEST(CacheLocationMoveTest, RedisIdInterningAndCompactLayout) {
     EXPECT_EQ(259, static_cast<int>(unknown_status.status()));
 
     LocationIdInterner bounded;
-    const auto overflow_shard = std::hash<std::string>{}("overflow") & 15;
-    size_t inserted = 0;
-    for (int i = 0; inserted < 4096 && i < 1000000; ++i) {
+    const size_t overflow_shard = std::hash<std::string>{}("overflow") & 15;
+    std::vector<InternedLocationId> live_ids;
+    live_ids.reserve(4096);
+    for (int i = 0; live_ids.size() < 4096 && i < 1000000; ++i) {
         const std::string candidate = "key" + std::to_string(i);
         if ((std::hash<std::string>{}(candidate)&15) == overflow_shard) {
-            bounded.Intern(candidate);
-            ++inserted;
+            live_ids.push_back(bounded.Intern(candidate, nullptr));
         }
     }
-    ASSERT_EQ(4096u, inserted);
-    bool retained = true;
-    auto overflow_id = bounded.Intern("overflow", &retained);
+    ASSERT_EQ(4096u, live_ids.size());
+    InternedLocationId overflow_id = bounded.Intern("overflow", &retained);
     EXPECT_FALSE(retained);
     CacheLocation overflow;
     overflow.set_id(std::move(overflow_id), retained);
@@ -286,24 +288,35 @@ TEST(CacheLocationMoveTest, ChargeTracksRetainedSpecAndUriCapacity) {
     CacheLocation compact;
     compact.push_location_spec(LocationSpec("tp0", uri));
 
-    CacheLocation reserved_specs = compact;
-    reserved_specs.mutable_location_specs().reserve(3);
-    EXPECT_GT(reserved_specs.EstimateMemUsage(), compact.EstimateMemUsage());
+    std::vector<LocationSpecEntry> entries;
+    entries.reserve(3);
+    entries.push_back({compact.SpecNameId(0), uri});
+    const size_t single_extra = (entries.capacity() - compact.SpecCount()) * sizeof(LocationSpecEntry);
+    CacheLocation reserved;
+    reserved.set_spec_storage(CreateLocationSpecStorage(std::move(entries)));
+    ASSERT_EQ(compact.SpecCount(), reserved.SpecCount());
+    EXPECT_EQ(compact.EstimateMemUsage() + single_extra, reserved.EstimateMemUsage());
 
     std::string reserved_uri = uri;
     reserved_uri.reserve(256);
-    CacheLocation expanded_uri = compact;
-    expanded_uri.mutable_location_specs().front().set_uri(std::move(reserved_uri));
-    EXPECT_EQ(compact.location_specs().front().uri(), expanded_uri.location_specs().front().uri());
+    CacheLocation expanded_uri;
+    expanded_uri.push_location_spec(LocationSpec(compact.SpecName(0), std::move(reserved_uri)));
+    EXPECT_EQ(compact.SpecUriString(0), expanded_uri.SpecUriString(0));
     EXPECT_GT(expanded_uri.EstimateMemUsage(), compact.EstimateMemUsage());
+
+    compact.push_location_spec(LocationSpec("tp1", uri));
+    std::vector<LocationSpecEntry> pair{{compact.SpecNameId(0), uri}, {compact.SpecNameId(1), uri}};
+    pair.reserve(3);
+    const size_t extra = (pair.capacity() - compact.SpecCount()) * sizeof(LocationSpecEntry);
+    reserved.set_spec_storage(CreateLocationSpecStorage(std::move(pair)));
+    EXPECT_EQ(compact.EstimateMemUsage() + extra, reserved.EstimateMemUsage());
 }
 
 TEST(CacheLocationMoveTest, ConcurrentRedisIdInterning) {
-    LocationIdInterner interner;
     std::vector<InternedLocationId> ids(16);
     std::vector<std::thread> threads;
     for (size_t i = 0; i < ids.size(); ++i) {
-        threads.emplace_back([&, i] { ids[i] = interner.Intern("event_location"); });
+        threads.emplace_back([&, i] { ids[i] = LocationIdInterner::Default().Intern("event_location", nullptr); });
     }
     for (auto &thread : threads) {
         thread.join();
@@ -323,7 +336,7 @@ TEST(CacheLocationMoveTest, PackedSpecCountRoundTrip) {
     std::vector<LocationSpec> specs(65536);
     location.set_location_specs(std::move(specs));
     EXPECT_EQ(65535u, location.spec_size());
-    location.set_spec_size(location.location_specs().size());
+    location.set_spec_size(location.SpecCount());
     EXPECT_EQ(65536u, location.spec_size());
 
     CacheLocation restored;
@@ -345,6 +358,14 @@ public:
                                                      size_t spec_size = 1,
                                                      const std::vector<LocationSpec> &specs = {}) {
         return std::make_shared<CacheLocation>(type, spec_size, specs);
+    }
+
+    static std::map<std::string, std::string> SpecUris(const CacheLocation &location) {
+        std::map<std::string, std::string> uris;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            uris[location.SpecName(i)] = location.SpecUriString(i);
+        }
+        return uris;
     }
 
     static std::vector<LocationSpec> CreateDefaultLocationSpecs() {
@@ -976,10 +997,7 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsAppendsAndOverwrites) {
     EXPECT_EQ(CacheLocationStatus::CLS_SERVING, it->second->status());
     EXPECT_EQ(3u, it->second->spec_size());
 
-    std::map<std::string, std::string> spec_uris;
-    for (const auto &spec : it->second->location_specs()) {
-        spec_uris[spec.name()] = spec.uri();
-    }
+    std::map<std::string, std::string> spec_uris = MetaSearcherTestHelper::SpecUris(*it->second);
     ASSERT_EQ(3u, spec_uris.size());
     EXPECT_EQ("event_report://127.0.0.1:8080/mem", spec_uris["linear_0"]);
     EXPECT_EQ("event_report://127.0.0.1:8080/mem", spec_uris["linear_1"]);
@@ -1049,10 +1067,10 @@ TEST_F(MetaSearcherTest, TestBatchMergeSingleSpecReplacementCachesValidatedTotal
     const auto location_it = location_maps[0].find(location_id);
     ASSERT_NE(location_maps[0].end(), location_it);
     ASSERT_TRUE(location_it->second);
-    ASSERT_EQ(1u, location_it->second->location_specs().size());
-    EXPECT_TRUE(location_it->second->location_specs()[0].has_checksum());
-    EXPECT_EQ("0", location_it->second->location_specs()[0].checksum());
-    EXPECT_EQ("event_report://size-hint:8080/mem?size=23", location_it->second->location_specs()[0].uri());
+    ASSERT_EQ(1u, location_it->second->SpecCount());
+    EXPECT_TRUE(location_it->second->HasSpecChecksum(0));
+    EXPECT_EQ("0", location_it->second->SpecChecksum(0));
+    EXPECT_EQ("event_report://size-hint:8080/mem?size=23", location_it->second->SpecUriString(0));
     std::uint64_t total_size = 0;
     ASSERT_TRUE(location_it->second->GetValidatedTotalSize(total_size));
     EXPECT_EQ(23u, total_size);
@@ -1068,6 +1086,10 @@ TEST_F(MetaSearcherTest, TestBatchMergeValidationHintNeverTrustsRetainedMalforme
         DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
         1,
         std::vector<LocationSpec>{LocationSpec("broken", "event_report://recovered-hint:not-a-port/mem?size=9")});
+    recovered->set_cache_key_meta("producer");
+    auto user_data = std::make_shared<KvMetaObjectUserData>();
+    user_data->userdata1 = 17;
+    recovered->set_object_user_data(user_data);
     CacheLocationMapVector recovered_maps(1);
     recovered_maps[0].emplace(location_id, std::move(recovered));
     PropertyMapVector properties;
@@ -1087,10 +1109,14 @@ TEST_F(MetaSearcherTest, TestBatchMergeValidationHintNeverTrustsRetainedMalforme
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, location_maps));
     const auto &partially_repaired = location_maps[0].at(location_id);
     ASSERT_TRUE(partially_repaired);
+    EXPECT_EQ(location_id, partially_repaired->id());
+    EXPECT_EQ("producer", partially_repaired->cache_key_meta());
+    ASSERT_TRUE(partially_repaired->object_user_data());
+    EXPECT_EQ(17, partially_repaired->object_user_data()->userdata1);
     EXPECT_FALSE(partially_repaired->HasValidatedLocationSpecs());
     std::string_view version;
     EXPECT_FALSE(SnapshotUriUtils::InspectSnapshotUriForVisibility(
-        partially_repaired->location_specs()[0].uri(), version, partially_repaired->HasValidatedLocationSpecs()));
+        partially_repaired->SpecUriString(0), version, partially_repaired->HasValidatedLocationSpecs()));
 
     // Replacing the only malformed retained spec leaves a fully validated
     // final vector. The proof may then be restored for subsequent queries.
@@ -1102,8 +1128,8 @@ TEST_F(MetaSearcherTest, TestBatchMergeValidationHintNeverTrustsRetainedMalforme
     std::uint64_t total_size = 0;
     ASSERT_TRUE(repaired->GetValidatedTotalSize(total_size));
     EXPECT_EQ(8u, total_size);
-    for (const auto &spec : repaired->location_specs()) {
-        EXPECT_TRUE(SnapshotUriUtils::InspectSnapshotUriForVisibility(spec.uri(), version, true));
+    for (size_t i = 0; i < repaired->SpecCount(); ++i) {
+        EXPECT_TRUE(SnapshotUriUtils::InspectSnapshotUriForVisibility(repaired->SpecUriString(i), version, true));
     }
 }
 
@@ -1118,14 +1144,15 @@ TEST_F(MetaSearcherTest, TestBatchMergeFlatTasksPreservesPerKeyRangesAndValidate
         };
     };
     std::vector<MetaSearcher::MergeLocationSpecsTask> flat_tasks;
-    const InternedLocationId borrowed_location_id =
-        std::make_shared<const std::string>("kvs#event_report_l2#mem#flat-a:8080");
     MetaSearcher::MergeLocationSpecsTask inline_task{
         {},
         DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
         CacheLocationStatus::CLS_SERVING,
         {},
     };
+    const InternedLocationId borrowed_location_id =
+        LocationIdInterner::Default().Intern(std::string(513, 'a'), &inline_task.location_id_retained);
+    ASSERT_FALSE(inline_task.location_id_retained);
     inline_task.borrowed_interned_location_id = &borrowed_location_id;
     inline_task.PushReportEventSpec(LocationSpec("tp0", "event_report://flat-task:8080/mem?size=1"), 1);
     inline_task.prevalidated_total_size = MetaSearcher::PrevalidatedTotalSize(1);
@@ -1153,7 +1180,11 @@ TEST_F(MetaSearcherTest, TestBatchMergeFlatTasksPreservesPerKeyRangesAndValidate
     ASSERT_EQ(2u, location_maps.size());
     EXPECT_EQ(1u, location_maps[0].size());
     EXPECT_EQ(2u, location_maps[1].size());
-    EXPECT_TRUE(location_maps[0].count(*borrowed_location_id));
+    ASSERT_TRUE(location_maps[0].count(*borrowed_location_id));
+    const CacheLocationConstPtr &stored = location_maps[0].at(*borrowed_location_id);
+    CacheLocation parsed;
+    ASSERT_TRUE(parsed.FromJsonString(stored->ToJsonString()));
+    EXPECT_EQ(stored->EstimateMemUsage(), parsed.EstimateMemUsage());
 
     EXPECT_EQ(
         EC_BADARGS,
@@ -1222,7 +1253,7 @@ TEST_F(MetaSearcherTest, TestBatchMergeFusedRmwTracksNewKeysAndCapacity) {
     ASSERT_EQ(2u, locations.size());
     EXPECT_EQ(2u, locations[0].size());
     ASSERT_TRUE(locations[0].at(location_a));
-    EXPECT_NE(std::string::npos, locations[0].at(location_a)->location_specs()[0].uri().find("size=9"));
+    EXPECT_NE(std::string::npos, locations[0].at(location_a)->SpecUriString(0).find("size=9"));
     EXPECT_TRUE(locations[1].empty());
     EXPECT_EQ(14u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 }
@@ -1256,12 +1287,12 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsNormalizesLegacyDuplicateNam
     std::vector<CacheLocationMap> location_maps;
     BlockMask mask;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
-    const auto &specs = location_maps[0].at(add_results[0].location_id)->location_specs();
-    ASSERT_EQ(3u, specs.size());
-    EXPECT_EQ("a", specs[0].name());
-    EXPECT_EQ("b", specs[1].name());
-    EXPECT_EQ("z", specs[2].name());
-    EXPECT_EQ("event_report://legacy:8080/mem?source=last", specs[2].uri());
+    const CacheLocation &stored = *location_maps[0].at(add_results[0].location_id);
+    ASSERT_EQ(3u, stored.SpecCount());
+    EXPECT_EQ("a", stored.SpecName(0));
+    EXPECT_EQ("b", stored.SpecName(1));
+    EXPECT_EQ("z", stored.SpecName(2));
+    EXPECT_EQ("event_report://legacy:8080/mem?source=last", stored.SpecUriString(2));
 }
 
 TEST_F(MetaSearcherTest, TestPrefixMatchWithMambaByHostSupportsMultiwordSpecsAndLocationUnion) {
@@ -1524,19 +1555,204 @@ TEST_F(MetaSearcherTest, TestSwaWindowsRequireAllSpecsAndAllowShortHistory) {
     }
 }
 
-TEST_F(MetaSearcherTest, TestSwaRejectsUnsupportedOrMissingGroups) {
+TEST_F(MetaSearcherTest, TestSwaIgnoresOtherGroupsAndPreservesFullAndStateRequirements) {
+    const MetaSearcher::KeyVector keys = {120300, 120301, 120302, 120303, 120304, 120305};
+    const std::string host = "swa-extra-groups:80";
+    const std::vector<std::vector<std::string>> specs_by_key = {
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "wa"},                     // Complete F/W, no auxiliary specs.
+        {"fa", "fb", "draft", "draft_swa"},     // Auxiliary specs cannot replace W.
+        {"fa", "fb", "wa"},                     // Window restarts here (len 1).
+        {"fa", "fb", "wa", "draft", "indexer"}, // Complete 2-block window (keys[3..4]).
+        {"fa", "wa", "draft", "draft_swa"},     // Auxiliary specs cannot replace missing F spec fb.
+    };
+    CacheLocationMapVector locations(keys.size());
+    const std::string id = "kvs#event_report_l1p5#mem#" + host;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : specs_by_key[i]) {
+            specs.emplace_back(name, "event_report://" + host + "/mem");
+        }
+        locations[i][id] = std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, specs.size(), specs);
+    }
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+    const std::vector<LocationSpecGroup> fw_groups = {
+        LocationSpecGroup("Full", {"fa", "fb"}),
+        LocationSpecGroup("WindowSWA", {"wa"}),
+    };
+    struct Case {
+        MetaSearcher::KeyVector keys;
+        size_t window_blocks;
+        bool eagle;
+        int64_t expected;
+    };
+    const std::vector<Case> cases = {
+        {keys, 2, false, 5},
+        {keys, 2, true, 2},
+        {keys, 3, false, 2},
+        {{keys[5]}, 1, false, 0},
+    };
+    for (size_t extra_groups : {0u, 1u, 2u, 3u}) {
+        SCOPED_TRACE(extra_groups);
+        auto groups = fw_groups;
+        if (extra_groups >= 1) {
+            groups.emplace_back("Draft", std::vector<std::string>{"draft"});
+        }
+        if (extra_groups >= 2) {
+            groups.emplace_back("DraftSWA", std::vector<std::string>{"draft_swa"});
+        }
+        if (extra_groups >= 3) {
+            groups.emplace_back("Indexer", std::vector<std::string>{"indexer"});
+            groups.emplace_back("Linear", std::vector<std::string>{"la"});
+        }
+        for (const auto &test : cases) {
+            SCOPED_TRACE(test.keys.size());
+            SCOPED_TRACE(test.window_blocks);
+            SCOPED_TRACE(test.eagle);
+            for (size_t top_k : {0u, 1u}) {
+                SCOPED_TRACE(top_k);
+                std::vector<MetaSearcher::HostCacheMatch> matches;
+                ASSERT_EQ(
+                    EC_OK,
+                    meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                             test.keys,
+                                                             test.window_blocks,
+                                                             test.eagle,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             top_k,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}));
+                if (test.expected == 0) {
+                    EXPECT_TRUE(matches.empty());
+                } else {
+                    ASSERT_EQ(1u, matches.size());
+                    EXPECT_EQ(host, matches[0].host_ip_port);
+                    EXPECT_EQ(test.expected, matches[0].local);
+                    EXPECT_EQ(test.expected, matches[0].global);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MetaSearcherTest, TestSwaRejectsMissingRequiredGroups) {
     const std::vector<std::vector<LocationSpecGroup>> invalid_groups = {
         {},
         {LocationSpecGroup("F0", {"f"})},
         {LocationSpecGroup("W0", {"w"})},
         {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("L0", {"w"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("L0", {"l"})},
-        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("W0", {"w"}), LocationSpecGroup("X0", {"x"})},
+        {LocationSpecGroup("F0", {"f"}), LocationSpecGroup("Draft", {"d"}), LocationSpecGroup("DraftSWA", {"ds"})},
     };
     for (const auto &groups : invalid_groups) {
         std::vector<MetaSearcher::HostCacheMatch> matches;
         EXPECT_EQ(EC_BADARGS,
                   meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(), {1}, 3, false, {}, groups, matches));
+    }
+}
+
+TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
+    const MetaSearcher::KeyVector keys = {120400};
+    const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
+    const std::string host_b = "10.0.0.2:8080";
+    const auto make_loc = [](const std::string &id,
+                             DataStorageType type,
+                             const std::string &uri,
+                             const std::vector<std::string> &names) {
+        std::vector<LocationSpec> specs;
+        for (const auto &name : names) {
+            specs.emplace_back(name, uri);
+        }
+        return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
+    };
+
+    // SWA: A holds only auxiliary Draft, B holds Full, Tair holds Window.
+    // With top_k_host_count=1, A must not crowd out B.
+    {
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"draft"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#swa"] = make_loc(
+            "tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+            LocationSpecGroup("Draft", {"draft"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithSwaByHost(request_context_.get(),
+                                                           keys,
+                                                           1,
+                                                           false,
+                                                           {"mem"},
+                                                           groups,
+                                                           matches,
+                                                           nullptr,
+                                                           1,
+                                                           {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                           &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
+    }
+
+    // Mamba: A holds only ignored W, B holds Full, Tair holds Linear.
+    {
+        const MetaSearcher::KeyVector mamba_keys = {120401};
+        CacheLocationMapVector locations(1);
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_a,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_a + "/mem",
+            {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
+            "kvs#event_report_l1p5#mem#" + host_b,
+            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+            "event_report://" + host_b + "/mem",
+            {"full"});
+        locations[0]["tair#linear"] = make_loc(
+            "tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), mamba_keys, locations, properties).ec);
+
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("Full", {"full"}),
+            LocationSpecGroup("Linear", {"linear"}),
+            LocationSpecGroup("WindowSWA", {"swa"}),
+        };
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
+                                                             mamba_keys,
+                                                             false,
+                                                             {"mem"},
+                                                             groups,
+                                                             matches,
+                                                             nullptr,
+                                                             1,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                             &policy_));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(host_b, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(1, matches[0].global);
     }
 }
 
@@ -1693,14 +1909,14 @@ public:
     }
 };
 
-class SimpleSnapshotWriteTest : public MetaSearcherTest {
+class SnapshotWriteTest : public MetaSearcherTest {
 public:
-    void SetUp() override { request_context_ = std::make_shared<RequestContext>("simple_snapshot"); }
+    void SetUp() override { request_context_ = std::make_shared<RequestContext>("snapshot"); }
 
     void Init(int mode) {
         meta_searcher_.reset();
         meta_indexer_.reset();
-        const std::string instance_id = "simple_snapshot_" + std::to_string(mode);
+        const std::string instance_id = "snapshot_" + std::to_string(mode);
         auto info = std::make_shared<InstanceInfo>("",
                                                    "group",
                                                    instance_id,
@@ -1709,7 +1925,6 @@ public:
                                                    ModelDeployment{},
                                                    std::vector<LocationSpecGroup>{},
                                                    0);
-        info->set_disable_write_session(true);
         auto config = std::make_shared<MetaIndexerConfig>();
         config->SetMaxKeyCount(3);
         config->SetMutexShardNum(2);
@@ -1722,7 +1937,7 @@ public:
             auto backend_config = std::make_shared<MetaStorageBackendConfig>();
             backend_config->SetStorageUri("local://?capacity=1&num_shard_bits=0");
             manager.persistent_backend_ = std::make_unique<SnapshotPersistentBackend>();
-            manager.cache_backend_ = std::make_unique<SimpleKVCacheBackend>(std::make_shared<const std::string>("tp0"));
+            manager.cache_backend_ = std::make_unique<MetaLocalBackend>();
             ASSERT_EQ(EC_OK, manager.persistent_backend_->Init(instance_id, backend_config));
             ASSERT_EQ(EC_OK, manager.cache_backend_->Init(instance_id, backend_config));
             ASSERT_EQ(EC_OK, manager.persistent_backend_->Open());
@@ -1778,7 +1993,7 @@ public:
     }
 };
 
-TEST_F(SimpleSnapshotWriteTest, PreservesCountsTimesPeersAndCapacityAcrossLocalCachedAndRecovery) {
+TEST_F(SnapshotWriteTest, PreservesCountsTimesPeersAndCapacityAcrossLocalCachedAndRecovery) {
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
         ASSERT_NO_FATAL_FAILURE(Init(mode));
@@ -1833,7 +2048,7 @@ TEST_F(SimpleSnapshotWriteTest, PreservesCountsTimesPeersAndCapacityAcrossLocalC
         EXPECT_EQ(3u, meta_indexer_->GetKeyCount());
         EXPECT_EQ(6u, meta_indexer_->GetLocationCount());
         EXPECT_EQ(118u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
-        EXPECT_EQ(Task(1, 31).specs.front().uri(), Read(1).at(Id(1))->location_specs().front().uri());
+        EXPECT_EQ(Task(1, 31).specs.front().uri(), Read(1).at(Id(1))->SpecUriString(0));
         if (mode != 0) {
             CacheLocationMapVector persistent;
             ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
@@ -1844,54 +2059,7 @@ TEST_F(SimpleSnapshotWriteTest, PreservesCountsTimesPeersAndCapacityAcrossLocalC
     }
 }
 
-TEST_F(SimpleSnapshotWriteTest, RejectsInvalidSimpleLocationsBeforeWriting) {
-    ASSERT_NO_FATAL_FAILURE(Init(1));
-    ASSERT_NO_FATAL_FAILURE(Seed());
-    std::vector<ErrorCode> errors;
-    std::vector<MetaSearcher::ReplaceLocationSpecsTask> tasks{Task(1, 99)};
-    tasks.front().specs.front().set_name("wrong");
-    EXPECT_NE(
-        EC_OK,
-        meta_searcher_->BatchReplaceLocationSpecsFlat(request_context_.get(), {1}, {0, 1}, tasks, errors, nullptr));
-    EXPECT_EQ((std::vector<ErrorCode>{EC_BADARGS}), errors);
-    EXPECT_EQ(2u, meta_indexer_->GetKeyCount());
-    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
-    EXPECT_EQ(23u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
-    EXPECT_EQ(123, Read(1).at(Id(1))->create_time());
-    EXPECT_EQ(Task(1, 7).specs.front().uri(), Read(1).at(Id(1))->location_specs().front().uri());
-}
-
-TEST_F(SimpleSnapshotWriteTest, InvalidRecoveredLocationHasNoPreviousView) {
-    ASSERT_NO_FATAL_FAILURE(Init(2));
-    MetaStorageBackendManager &manager = *meta_indexer_->backend_manager_;
-    const MetaSearcher::ReplaceLocationSpecsTask task = Task(1, 7);
-    const auto invalid =
-        std::make_shared<CacheLocation>(task.location_id, CLS_WRITING, task.type, task.specs.size(), task.specs);
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
-              manager.persistent_backend_->Put(nullptr, {1}, {{{task.location_id, invalid}}}, PropertyMapVector(1)));
-
-    bool modifier_called = false;
-    const MetaIndexer::LocationViewModifierFunc check =
-        [&modifier_called](const std::vector<ErrorCode> &errors,
-                           const LocationIdVector &,
-                           size_t,
-                           const std::vector<CacheLocationReadView> &previous,
-                           CacheLocationVector &locations,
-                           PropertyMap &) {
-            modifier_called = true;
-            EXPECT_EQ(std::vector<ErrorCode>{EC_BADARGS}, errors);
-            EXPECT_FALSE(previous.at(0));
-            EXPECT_EQ(nullptr, locations.at(0));
-            return LocationModifierResult{MA_FAIL, errors};
-        };
-    const MetaIndexer::LocationResult result =
-        meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), {1}, {{task.location_id}}, check);
-    EXPECT_TRUE(modifier_called);
-    EXPECT_EQ(EC_ERROR, result.ec);
-    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_BADARGS}}), result.per_location_error_codes);
-}
-
-TEST_F(SimpleSnapshotWriteTest, CountsOnlyReportedSuccessesAndRetryWithoutDuplicatingCounts) {
+TEST_F(SnapshotWriteTest, CountsOnlyReportedSuccessesAndRetryWithoutDuplicatingCounts) {
     ASSERT_NO_FATAL_FAILURE(Init(1));
     MetaStorageBackendManager &manager = *meta_indexer_->backend_manager_;
     ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
@@ -1925,8 +2093,8 @@ TEST_F(SimpleSnapshotWriteTest, CountsOnlyReportedSuccessesAndRetryWithoutDuplic
     }
 }
 
-TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
-    const std::string instance_id = "simple_host_read_views";
+TEST_F(MetaSearcherTest, TestHostQueryCallbacksMatchUnfilteredResults) {
+    const std::string instance_id = "host_query_callbacks";
     auto info = std::make_shared<InstanceInfo>("",
                                                "group",
                                                instance_id,
@@ -1935,7 +2103,6 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
                                                ModelDeployment{},
                                                std::vector<LocationSpecGroup>{},
                                                0);
-    info->set_disable_write_session(true);
     auto config = std::make_shared<MetaIndexerConfig>();
     config->SetMaxKeyCount(100);
     config->SetMutexShardNum(8);
@@ -1972,7 +2139,7 @@ TEST_F(MetaSearcherTest, TestSimpleReadViewsMatchObjectQueries) {
     ASSERT_EQ(EC_OK, meta_indexer_->ReadModifyWriteTargetLocations(request_context_.get(), keys, ids, upsert).ec);
     const MetaSearcher::KeyVector query{1, 2, 3, 4, 999};
     MetaSearcher::HostCacheQueryCallbacks callbacks;
-    callbacks.check_event_report_location = [](const CacheLocationReadView &location,
+    callbacks.check_event_report_location = [](const CacheLocation &location,
                                                MetaSearcher::HostCacheLocationInfo &out) {
         EXPECT_TRUE(IsEventReportStorageType(location.type()));
         out = {};
@@ -2730,15 +2897,11 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsPreservesUntouchedSpecsAcros
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    const auto &after_version_change = location_maps[0].at(location_id)->location_specs();
-    std::map<std::string, std::string> after_version_change_specs;
-    for (const auto &spec : after_version_change) {
-        after_version_change_specs[spec.name()] = spec.uri();
-    }
-    ASSERT_EQ(3u, after_version_change_specs.size());
-    EXPECT_EQ(uri("new_linear", version_b), after_version_change_specs["linear_0"]);
-    EXPECT_EQ(uri("old_mamba", version_a), after_version_change_specs["mamba_0"]);
-    EXPECT_EQ("event_report://127.0.0.1:8080/mem?source=legacy", after_version_change_specs["legacy"]);
+    std::map<std::string, std::string> specs = MetaSearcherTestHelper::SpecUris(*location_maps[0].at(location_id));
+    ASSERT_EQ(3u, specs.size());
+    EXPECT_EQ(uri("new_linear", version_b), specs["linear_0"]);
+    EXPECT_EQ(uri("old_mamba", version_a), specs["mamba_0"]);
+    EXPECT_EQ("event_report://127.0.0.1:8080/mem?source=legacy", specs["legacy"]);
 
     tasks[0][0].specs = {
         LocationSpec("linear_0", uri("newer_linear", version_b)),
@@ -2747,10 +2910,7 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsPreservesUntouchedSpecsAcros
     ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), keys, tasks, per_key_ec));
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
 
-    std::map<std::string, std::string> specs;
-    for (const auto &spec : location_maps[0].at(location_id)->location_specs()) {
-        specs[spec.name()] = spec.uri();
-    }
+    specs = MetaSearcherTestHelper::SpecUris(*location_maps[0].at(location_id));
     ASSERT_EQ(4u, specs.size());
     EXPECT_EQ(uri("newer_linear", version_b), specs["linear_0"]);
     EXPECT_EQ(uri("new_mamba", version_b), specs["mamba_1"]);
@@ -2840,10 +3000,10 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsRejectsMixedOrMalformedSnaps
         ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
         ASSERT_EQ(1u, location_maps.size());
         ASSERT_EQ(1u, location_maps[0].size());
-        const auto &stored_specs = location_maps[0].at(location_id)->location_specs();
-        ASSERT_EQ(1u, stored_specs.size());
-        EXPECT_EQ("baseline", stored_specs[0].name());
-        EXPECT_EQ(uri("baseline", version_a), stored_specs[0].uri());
+        const CacheLocation &stored = *location_maps[0].at(location_id);
+        ASSERT_EQ(1u, stored.SpecCount());
+        EXPECT_EQ("baseline", stored.SpecName(0));
+        EXPECT_EQ(uri("baseline", version_a), stored.SpecUriString(0));
     }
 
     const MetaSearcher::KeyVector new_keys = {10013};
@@ -2911,10 +3071,10 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsRejectsOverflowAgainstExisti
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    const auto &stored_specs = location_maps[0].at(location_id)->location_specs();
-    ASSERT_EQ(1u, stored_specs.size());
-    EXPECT_EQ("baseline", stored_specs[0].name());
-    EXPECT_EQ(uri("baseline", "18446744073709551615"), stored_specs[0].uri());
+    const CacheLocation &stored = *location_maps[0].at(location_id);
+    ASSERT_EQ(1u, stored.SpecCount());
+    EXPECT_EQ("baseline", stored.SpecName(0));
+    EXPECT_EQ(uri("baseline", "18446744073709551615"), stored.SpecUriString(0));
     EXPECT_EQ(std::numeric_limits<std::uint64_t>::max(),
               meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 }
@@ -2960,16 +3120,14 @@ TEST_F(MetaSearcherTest, TestConcurrentSnapshotReplaceIsAtomicAndSameTokenDeltas
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    const auto &replaced_specs = location_maps[0].at(location_id)->location_specs();
-    ASSERT_EQ(2u, replaced_specs.size());
-    SnapshotUriInfo first_info;
-    SnapshotUriInfo second_info;
-    ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(replaced_specs[0].uri(), first_info));
-    ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(replaced_specs[1].uri(), second_info));
+    const CacheLocation &replaced = *location_maps[0].at(location_id);
+    ASSERT_EQ(2u, replaced.SpecCount());
+    SnapshotUriInfo first_info, second_info;
+    ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(replaced.SpecUriString(0), first_info));
+    ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(replaced.SpecUriString(1), second_info));
     EXPECT_EQ(first_info.version, second_info.version);
-    const auto first_generation = DataStorageUri(replaced_specs[0].uri()).GetParam("generation");
-    const auto second_generation = DataStorageUri(replaced_specs[1].uri()).GetParam("generation");
-    EXPECT_EQ(first_generation, second_generation);
+    EXPECT_EQ(DataStorageUri(replaced.SpecUriString(0)).GetParam("generation"),
+              DataStorageUri(replaced.SpecUriString(1)).GetParam("generation"));
 
     constexpr size_t kDeltaWriters = 8;
     std::promise<void> merge_start;
@@ -3002,14 +3160,14 @@ TEST_F(MetaSearcherTest, TestConcurrentSnapshotReplaceIsAtomicAndSameTokenDeltas
     }
 
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, location_maps));
-    const auto &merged_specs = location_maps[0].at(location_id)->location_specs();
-    ASSERT_EQ(2u + kDeltaWriters, merged_specs.size());
+    const CacheLocation &merged = *location_maps[0].at(location_id);
+    ASSERT_EQ(2u + kDeltaWriters, merged.SpecCount());
     std::set<std::string> names;
-    for (const auto &spec : merged_specs) {
+    for (size_t i = 0; i < merged.SpecCount(); ++i) {
         SnapshotUriInfo info;
-        ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(spec.uri(), info));
+        ASSERT_TRUE(SnapshotUriUtils::ParseSnapshotUriInfo(merged.SpecUriString(i), info));
         EXPECT_EQ(first_info.version, info.version);
-        names.insert(spec.name());
+        names.insert(merged.SpecName(i));
     }
     EXPECT_EQ(2u + kDeltaWriters, names.size());
 }
@@ -3038,7 +3196,7 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsCreatesLocationWithMultipleS
     const auto &loc = location_maps[0].at(location_id);
     ASSERT_TRUE(loc);
     EXPECT_EQ(2u, loc->spec_size());
-    ASSERT_EQ(2u, loc->location_specs().size());
+    ASSERT_EQ(2u, loc->SpecCount());
 }
 
 TEST_F(MetaSearcherTest, TestMergeAndReplaceLocationSpecsKeepStorageUsageExact) {
@@ -3081,7 +3239,7 @@ TEST_F(MetaSearcherTest, TestMergeAndReplaceLocationSpecsKeepStorageUsageExact) 
     // Generic flat input remains retryable; the validated snapshot path can
     // consume its URI while preserving replacement and usage semantics.
     std::vector<MetaSearcher::ReplaceLocationSpecsTask> flat_tasks{replace_tasks[0][0]};
-    const auto shared_name = flat_tasks[0].specs[0].name_handle();
+    const uint32_t shared_name_id = flat_tasks[0].specs[0].name_id();
     ASSERT_EQ(
         EC_OK,
         meta_searcher_->BatchReplaceLocationSpecsFlat(request_context_.get(), keys, {0, 1}, flat_tasks, per_key_ec));
@@ -3092,7 +3250,7 @@ TEST_F(MetaSearcherTest, TestMergeAndReplaceLocationSpecsKeepStorageUsageExact) 
         meta_searcher_->BatchReplaceLocationSpecsFlat(request_context_.get(), keys, {0, 1}, flat_tasks, per_key_ec));
     EXPECT_TRUE(flat_tasks[0].specs[0].uri().empty());
     EXPECT_EQ("linear_0", flat_tasks[0].specs[0].name());
-    EXPECT_EQ(shared_name.get(), flat_tasks[0].specs[0].name_handle().get());
+    EXPECT_EQ(shared_name_id, flat_tasks[0].specs[0].name_id());
     EXPECT_EQ(7u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 
     // A location id has stable storage ownership.  Rejecting a type mutation
@@ -3111,11 +3269,10 @@ TEST_F(MetaSearcherTest, TestMergeAndReplaceLocationSpecsKeepStorageUsageExact) 
     ASSERT_EQ(1u, location_maps.front().size());
     const auto &replaced_location = location_maps.front().at(location_id);
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, replaced_location->type());
-    ASSERT_EQ(1u, replaced_location->location_specs().size());
-    EXPECT_EQ(replace_tasks[0][0].specs[0].name_handle().get(),
-              replaced_location->location_specs()[0].name_handle().get());
-    EXPECT_TRUE(replaced_location->location_specs()[0].has_checksum());
-    EXPECT_EQ("0", replaced_location->location_specs()[0].checksum());
+    ASSERT_EQ(1u, replaced_location->SpecCount());
+    EXPECT_EQ(&replace_tasks[0][0].specs[0].name(), &replaced_location->SpecName(0));
+    EXPECT_TRUE(replaced_location->HasSpecChecksum(0));
+    EXPECT_EQ("0", replaced_location->SpecChecksum(0));
     std::uint64_t validated_size = 0;
     ASSERT_TRUE(replaced_location->GetValidatedTotalSize(validated_size));
     EXPECT_EQ(7u, validated_size);
@@ -3344,7 +3501,7 @@ TEST_F(MetaSearcherTest, TestConditionalDeleteDoesNotRemoveRefreshedStableLocati
 
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
     ASSERT_EQ(1u, location_maps[0].count(location_id));
-    EXPECT_NE(std::string::npos, location_maps[0].at(location_id)->location_specs()[0].uri().find("source=new"));
+    EXPECT_NE(std::string::npos, location_maps[0].at(location_id)->SpecUriString(0).find("source=new"));
     EXPECT_EQ(13u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2));
 
     const std::string current_expected_value = location_maps[0].at(location_id)->ToJsonString();
@@ -3493,8 +3650,9 @@ TEST_F(MetaSearcherTest, TestBatchMergeLocationSpecsContinuesMergeAfterPartialBl
     ASSERT_EQ(1u, location_maps[0].size());
 
     std::set<std::string> spec_names;
-    for (const auto &spec : location_maps[0].at(location_id)->location_specs()) {
-        spec_names.insert(spec.name());
+    const CacheLocation &remaining = *location_maps[0].at(location_id);
+    for (size_t i = 0; i < remaining.SpecCount(); ++i) {
+        spec_names.insert(remaining.SpecName(i));
     }
     ASSERT_EQ((std::set<std::string>{"linear_0", "full_3"}), spec_names);
 }
@@ -3531,15 +3689,16 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    auto spec_names = std::set<std::string>();
-    auto spec_checksums = std::map<std::string, std::string>();
-    for (const auto &spec : location_maps[0].at(location_id)->location_specs()) {
-        spec_names.insert(spec.name());
-        if (spec.name() == "linear_1") {
-            EXPECT_EQ(merge_tasks[0][0].specs[1].name_handle().get(), spec.name_handle().get());
+    std::set<std::string> spec_names;
+    std::map<std::string, std::string> spec_checksums;
+    const CacheLocation &remaining = *location_maps[0].at(location_id);
+    for (size_t i = 0; i < remaining.SpecCount(); ++i) {
+        spec_names.insert(remaining.SpecName(i));
+        if (remaining.SpecName(i) == "linear_1") {
+            EXPECT_EQ(&merge_tasks[0][0].specs[1].name(), &remaining.SpecName(i));
         }
-        ASSERT_TRUE(spec.has_checksum());
-        spec_checksums.emplace(spec.name(), spec.checksum());
+        ASSERT_TRUE(remaining.HasSpecChecksum(i));
+        spec_checksums.emplace(remaining.SpecName(i), remaining.SpecChecksum(i));
     }
     ASSERT_EQ((std::set<std::string>{"linear_1", "full_3"}), spec_names);
     EXPECT_EQ((std::map<std::string, std::string>{{"linear_1", "102"}, {"full_3", "103"}}), spec_checksums);
@@ -3655,8 +3814,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsValidatesShapeAndMissingLoc
     auto existing = location_maps[0].find(existing_location_id);
     ASSERT_NE(location_maps[0].end(), existing);
     ASSERT_TRUE(existing->second);
-    ASSERT_EQ(1u, existing->second->location_specs().size());
-    EXPECT_EQ("linear_0", existing->second->location_specs()[0].name());
+    ASSERT_EQ(1u, existing->second->SpecCount());
+    EXPECT_EQ("linear_0", existing->second->SpecName(0));
 }
 
 TEST_F(MetaSearcherTest, TestBatchSpecMutationsRejectDuplicateRmwTargetsBeforeWriting) {
@@ -3718,10 +3877,10 @@ TEST_F(MetaSearcherTest, TestBatchSpecMutationsRejectDuplicateRmwTargetsBeforeWr
     BlockMask mask;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
-    const auto &specs = location_maps[0].at(location_id)->location_specs();
-    ASSERT_EQ(2u, specs.size());
-    EXPECT_EQ(std::string::npos, specs[0].uri().find("source=lost"));
-    EXPECT_EQ(std::string::npos, specs[1].uri().find("source=lost"));
+    const CacheLocation &stored = *location_maps[0].at(location_id);
+    ASSERT_EQ(2u, stored.SpecCount());
+    EXPECT_EQ(std::string::npos, stored.SpecUriString(0).find("source=lost"));
+    EXPECT_EQ(std::string::npos, stored.SpecUriString(1).find("source=lost"));
 }
 
 TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsIsIdempotentForMissingData) {
@@ -3768,9 +3927,9 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsIsIdempotentForMissingData)
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
     ASSERT_EQ(1u, location_maps.size());
     ASSERT_EQ(1u, location_maps[0].size());
-    const auto &specs = location_maps[0].at(location_id)->location_specs();
-    ASSERT_EQ(1u, specs.size());
-    EXPECT_EQ("linear_0", specs[0].name());
+    const CacheLocation &stored = *location_maps[0].at(location_id);
+    ASSERT_EQ(1u, stored.SpecCount());
+    EXPECT_EQ("linear_0", stored.SpecName(0));
 }
 
 TEST_F(MetaSearcherTest, TestBatchMutationWriteLeaseIsAcquiredOncePerRmwPhase) {
@@ -3942,11 +4101,11 @@ TEST_F(MetaSearcherTest, TestBatchMergeDoesNotReacquireLeaseInsideFusedRmw) {
     ASSERT_EQ(keys.size(), location_maps.size());
     for (const auto &locations : location_maps) {
         ASSERT_EQ(1u, locations.size());
-        const auto &specs = locations.at(location_id)->location_specs();
-        ASSERT_EQ(2u, specs.size());
-        EXPECT_EQ("tp0", specs[0].name());
-        EXPECT_EQ("tp1", specs[1].name());
-        EXPECT_NE(std::string::npos, specs[1].uri().find("phase=stale"));
+        const CacheLocation &stored = *locations.at(location_id);
+        ASSERT_EQ(2u, stored.SpecCount());
+        EXPECT_EQ("tp0", stored.SpecName(0));
+        EXPECT_EQ("tp1", stored.SpecName(1));
+        EXPECT_NE(std::string::npos, stored.SpecUriString(1).find("phase=stale"));
     }
 }
 
@@ -4329,11 +4488,10 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatus) {
 // LocationUpdateTask 的 checksum 必须落到对应 LocationSpec，而不是整个 CacheLocation。
 TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusPersistsPerSpecChecksum) {
     MetaSearcher::KeyVector keys = {7001, 7002};
-    auto location_specs = MetaSearcherTestHelper::CreateDefaultLocationSpecs();
-    location_specs[0].set_name("tp0");
+    const std::vector<LocationSpec> location_specs{{"tp0", "file://a"}, {"tp1", "file://b"}};
     CacheLocationVector locations = {
-        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, location_specs),
-        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, location_specs),
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 2, location_specs),
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 2, location_specs),
     };
     std::vector<std::string> out_location_ids;
     ASSERT_EQ(EC_OK,
@@ -4343,8 +4501,8 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusPersistsPerSpecChecksum) {
     const std::string kChecksumA = "0x1234567890ABCDEF";
     const std::string kChecksumB = "-42";
     std::vector<std::vector<MetaSearcher::LocationUpdateTask>> batch_tasks{
-        {MetaSearcher::LocationUpdateTask{out_location_ids[0], CLS_SERVING, {{"tp0", kChecksumA}}}},
-        {MetaSearcher::LocationUpdateTask{out_location_ids[1], CLS_SERVING, {{"tp0", kChecksumB}}}},
+        {{out_location_ids[0], CLS_SERVING, {{"tp1", kChecksumB}, {"tp0", kChecksumA}}}},
+        {{out_location_ids[1], CLS_SERVING, {{"tp0", kChecksumB}}}},
     };
     std::vector<std::vector<ErrorCode>> out_batch_results;
     ASSERT_EQ(EC_OK,
@@ -4354,12 +4512,16 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusPersistsPerSpecChecksum) {
     BlockMask mask;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, out_location_maps));
     ASSERT_EQ(out_location_maps.size(), 2u);
-    const auto &first_spec = out_location_maps[0].at(out_location_ids[0])->location_specs()[0];
-    const auto &second_spec = out_location_maps[1].at(out_location_ids[1])->location_specs()[0];
-    EXPECT_EQ(first_spec.checksum(), kChecksumA);
-    EXPECT_EQ(second_spec.checksum(), kChecksumB);
-    EXPECT_TRUE(first_spec.has_checksum());
-    EXPECT_TRUE(second_spec.has_checksum());
+    const CacheLocation &first_location = *out_location_maps[0].at(out_location_ids[0]);
+    const CacheLocation &second_location = *out_location_maps[1].at(out_location_ids[1]);
+    ASSERT_EQ(2u, first_location.SpecCount());
+    ASSERT_EQ(2u, second_location.SpecCount());
+    EXPECT_EQ(first_location.SpecChecksum(0), kChecksumA);
+    EXPECT_EQ(first_location.SpecChecksum(1), kChecksumB);
+    EXPECT_EQ(second_location.SpecChecksum(0), kChecksumB);
+    EXPECT_FALSE(second_location.HasSpecChecksum(1));
+    EXPECT_TRUE(first_location.HasSpecChecksum(0));
+    EXPECT_TRUE(second_location.HasSpecChecksum(0));
 }
 
 TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusWithoutChecksumPreservesExisting) {
@@ -4399,9 +4561,9 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusWithoutChecksumPreservesEx
     std::vector<CacheLocationMap> out_location_maps;
     BlockMask mask;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, out_location_maps));
-    const auto &stored_spec = out_location_maps[0].at(out_location_ids[0])->location_specs()[0];
-    EXPECT_EQ(stored_spec.checksum(), kInitial);
-    EXPECT_TRUE(stored_spec.has_checksum());
+    const CacheLocation &stored = *out_location_maps[0].at(out_location_ids[0]);
+    EXPECT_EQ(stored.SpecChecksum(0), kInitial);
+    EXPECT_TRUE(stored.HasSpecChecksum(0));
 
     // Empty batch placeholders are omitted updates, even for existing values.
     ASSERT_TRUE(meta_indexer_->Sync(keys));
@@ -4411,9 +4573,9 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusWithoutChecksumPreservesEx
     ASSERT_TRUE(meta_indexer_->Sync(keys));
     out_location_maps.clear();
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, out_location_maps));
-    const auto &after_empty = out_location_maps[0].at(out_location_ids[0])->location_specs()[0];
-    EXPECT_TRUE(after_empty.has_checksum());
-    EXPECT_EQ(kInitial, after_empty.checksum());
+    const CacheLocation &after_empty = *out_location_maps[0].at(out_location_ids[0]);
+    EXPECT_TRUE(after_empty.HasSpecChecksum(0));
+    EXPECT_EQ(kInitial, after_empty.SpecChecksum(0));
 }
 
 TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusPersistsZeroChecksum) {
@@ -4437,9 +4599,9 @@ TEST_F(MetaSearcherTest, TestBatchUpdateLocationStatusPersistsZeroChecksum) {
     BlockMask mask;
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, out_location_maps));
     const auto &location = out_location_maps[0].at(out_location_ids[0]);
-    ASSERT_EQ(location->location_specs().size(), 1u);
-    EXPECT_TRUE(location->location_specs()[0].has_checksum());
-    EXPECT_EQ(location->location_specs()[0].checksum(), "0");
+    ASSERT_EQ(location->SpecCount(), 1u);
+    EXPECT_TRUE(location->HasSpecChecksum(0));
+    EXPECT_EQ(location->SpecChecksum(0), "0");
 }
 
 TEST_F(MetaSearcherTest, TestBlockKeyWithMultipleLocations) {
@@ -4502,17 +4664,17 @@ TEST_F(MetaSearcherTest, TestBlockKeyWithMultipleLocations) {
     const auto &retrieved_location1 = *location_map.at(out_location_ids1[0]);
     EXPECT_EQ(retrieved_location1.type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
     EXPECT_EQ(retrieved_location1.spec_size(), 1);
-    EXPECT_EQ(retrieved_location1.location_specs().size(), 1);
+    EXPECT_EQ(retrieved_location1.SpecCount(), 1);
 
     const auto &retrieved_location2 = *location_map.at(out_location_ids2[0]);
     EXPECT_EQ(retrieved_location2.type(), DataStorageType::DATA_STORAGE_TYPE_HF3FS);
     EXPECT_EQ(retrieved_location2.spec_size(), 2);
-    EXPECT_EQ(retrieved_location2.location_specs().size(), 1);
+    EXPECT_EQ(retrieved_location2.SpecCount(), 1);
 
     const auto &retrieved_location3 = *location_map.at(out_location_ids3[0]);
     EXPECT_EQ(retrieved_location3.type(), DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
     EXPECT_EQ(retrieved_location3.spec_size(), 3);
-    EXPECT_EQ(retrieved_location3.location_specs().size(), 1);
+    EXPECT_EQ(retrieved_location3.SpecCount(), 1);
 }
 
 TEST_F(MetaSearcherTest, TestBatchDeleteLocations) {
@@ -5935,12 +6097,11 @@ TEST_F(MetaSearcherTest, TestPrefixMatchMergesSpecsByStorageType) {
     for (size_t i = 0; i < out_locations.size(); ++i) {
         const auto &loc = out_locations[i];
         // Both locations are NFS, so specs from both should be merged
-        ASSERT_EQ(loc->location_specs().size(), 2) << "key index " << i << " should have 2 specs merged from same type";
-        EXPECT_EQ(loc->spec_size(), loc->location_specs().size())
-            << "spec_size must equal location_specs count after merge";
+        ASSERT_EQ(loc->SpecCount(), 2) << "key index " << i << " should have 2 specs merged from same type";
+        EXPECT_EQ(loc->spec_size(), loc->SpecCount()) << "spec_size must equal location_specs count after merge";
         EXPECT_EQ(loc->type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
-        for (const auto &spec : loc->location_specs()) {
-            EXPECT_FALSE(spec.uri().empty());
+        for (size_t j = 0; j < loc->SpecCount(); ++j) {
+            EXPECT_FALSE(loc->SpecUriString(j).empty());
         }
     }
 }
@@ -5953,8 +6114,8 @@ TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
         return std::make_pair(id, loc);
     };
     CacheLocationMapVector rows{{serving("first")}, {serving("retry"), serving("fallback")}, {serving("missing")}};
-    const auto expected = ElementsAre(rows[0].at("first"), rows[1].at("retry"),
-                                      Pointee(Property(&CacheLocation::location_specs, IsEmpty())));
+    const auto expected =
+        ElementsAre(rows[0].at("first"), rows[1].at("retry"), Pointee(Property(&CacheLocation::HasSpecs, false)));
     PropertyMapVector properties(keys.size());
     ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, rows, properties).ec);
 
@@ -5965,8 +6126,9 @@ TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
         return loc.id() != "missing" && visit == (loc.id() == "retry" ? 2 : 1);
     };
     MockFunction<SubmitDelReqFunc> prune;
-    EXPECT_CALL(prune, Call(ElementsAre(72, 73, 72), LocationIdsPerKey{{"retry"}, {"missing"}, {"fallback"}},
-                            IsEmpty(), false));
+    EXPECT_CALL(
+        prune,
+        Call(ElementsAre(72, 73, 72), LocationIdsPerKey{{"retry"}, {"missing"}, {"fallback"}}, IsEmpty(), false));
     MetaSearcher searcher(meta_indexer_, check, prune.AsStdFunction());
     CacheLocationVector selected;
     ASSERT_EQ(EC_OK, searcher.ReverseRollSlideWindowMatch(request_context_.get(), keys, 2, selected, &policy_, {}));
@@ -6035,19 +6197,18 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     // Key 60000: both locations are NFS, specs should be merged → 2 specs
     {
         const auto &loc = out_locations[0];
-        ASSERT_EQ(loc->location_specs().size(), 2);
-        EXPECT_EQ(loc->spec_size(), loc->location_specs().size())
-            << "spec_size must equal location_specs count after merge";
+        ASSERT_EQ(loc->SpecCount(), 2);
+        EXPECT_EQ(loc->spec_size(), loc->SpecCount()) << "spec_size must equal location_specs count after merge";
         EXPECT_EQ(loc->type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
     }
 
     // Key 60001: single location → 1 spec
     {
         const auto &loc = out_locations[1];
-        ASSERT_EQ(loc->location_specs().size(), 1);
-        EXPECT_EQ(loc->spec_size(), loc->location_specs().size())
+        ASSERT_EQ(loc->SpecCount(), 1);
+        EXPECT_EQ(loc->spec_size(), loc->SpecCount())
             << "spec_size must equal location_specs count for single location";
-        EXPECT_EQ(loc->location_specs()[0].name(), "tp0");
+        EXPECT_EQ(loc->SpecName(0), "tp0");
         EXPECT_EQ(loc->type(), DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
     }
 
@@ -6106,29 +6267,31 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
             EXPECT_EQ(CLS_SERVING, loc->status());
             EXPECT_EQ(nfs, loc->type());
             EXPECT_EQ(2u, loc->spec_size());
-            ASSERT_EQ(2u, loc->location_specs().size());
-            EXPECT_EQ(a.ToJsonString(), loc->location_specs()[0].ToJsonString());
-            EXPECT_EQ(z.ToJsonString(), loc->location_specs()[1].ToJsonString());
+            ASSERT_EQ(2u, loc->SpecCount());
+            const LocationSpec *expected[] = {&a, &z};
+            for (size_t j = 0; j < 2; ++j) {
+                EXPECT_EQ(expected[j]->name(), loc->SpecName(j));
+                EXPECT_EQ(expected[j]->uri(), loc->SpecUriString(j));
+                EXPECT_EQ(expected[j]->has_checksum(), loc->HasSpecChecksum(j));
+                EXPECT_EQ(expected[j]->checksum(), loc->SpecChecksum(j));
+            }
         }
     }
-    EXPECT_EQ("z", single[1]->location_specs().front().name());
-    EXPECT_EQ(3u, single[2]->location_specs().size());
+    EXPECT_EQ("z", single[1]->SpecName(0));
+    EXPECT_EQ(3u, single[2]->SpecCount());
     EXPECT_EQ(1u, single[3]->spec_size());
 
     ASSERT_EQ(
         EC_OK,
         meta_searcher_->BatchGetBestLocation(&query, {single_keys.front()}, out_locations, &store_policy, {"missing"}));
-    ASSERT_THAT(out_locations,
-                ElementsAre(Pointee(Property(&CacheLocation::location_specs, SizeIs(sorted->spec_size())))));
+    ASSERT_THAT(out_locations, ElementsAre(Pointee(Property(&CacheLocation::SpecCount, sorted->spec_size()))));
     EXPECT_TRUE(out_locations.front()->cache_key_meta().empty());
     EXPECT_EQ("producer", sorted->cache_key_meta());
 }
 
 TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
     class WinnerPolicy : public StaticWeightSLPolicy {
-        uint32_t GetWeight(const CacheLocation &replica) const override {
-            return replica.id() == "winner" ? 1 : 0;
-        }
+        uint32_t GetWeight(const CacheLocation &replica) const override { return replica.id() == "winner" ? 1 : 0; }
     } policy;
 
     const auto replica = [](const std::string &id, std::string_view meta, const std::vector<std::string> &names) {
@@ -6160,16 +6323,16 @@ TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyCo
 
     const auto check = [&](const std::vector<std::string> &requested, const std::vector<std::string> &expected_metas) {
         CacheLocationVector result;
-        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, result, &policy, requested));
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, result, &policy, requested));
         ASSERT_EQ(keys.size(), result.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             SCOPED_TRACE(keys[i]);
             ASSERT_TRUE(result[i]);
-            const auto &specs = result[i]->location_specs();
-            ASSERT_EQ(3u, specs.size());
-            EXPECT_EQ("nfs://storage/winner/tp0", specs[0].uri());
-            EXPECT_EQ("nfs://storage/a/tp1", specs[1].uri());
-            EXPECT_EQ("nfs://storage/b/tp2", specs[2].uri());
+            ASSERT_EQ(3u, result[i]->SpecCount());
+            EXPECT_EQ("nfs://storage/winner/tp0", result[i]->SpecUriString(0));
+            EXPECT_EQ("nfs://storage/a/tp1", result[i]->SpecUriString(1));
+            EXPECT_EQ("nfs://storage/b/tp2", result[i]->SpecUriString(2));
             EXPECT_EQ(expected_metas[i], result[i]->cache_key_meta());
         }
     };
@@ -6233,16 +6396,15 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
         ASSERT_TRUE(loc);
         const bool winner_is_a = loc->id() == out_ids_a[0] + "_merged";
         ASSERT_TRUE(winner_is_a || loc->id() == out_ids_b[0] + "_merged");
-        const std::vector<LocationSpec> &specs = loc->location_specs();
-        ASSERT_EQ(3u, specs.size());
-        EXPECT_EQ(specs.size(), loc->spec_size());
-        EXPECT_EQ("shared", specs[0].name());
-        EXPECT_EQ(winner_is_a ? "nfs:///a/s" : "nfs:///b/s", specs[0].uri());
-        EXPECT_EQ(winner_is_a ? "101" : "202", specs[0].checksum());
-        EXPECT_EQ("tp0", specs[1].name());
-        EXPECT_EQ(kTp0Checksum, specs[1].checksum());
-        EXPECT_EQ("tp1", specs[2].name());
-        EXPECT_EQ(kTp1Checksum, specs[2].checksum());
+        ASSERT_EQ(3u, loc->SpecCount());
+        EXPECT_EQ(loc->SpecCount(), loc->spec_size());
+        EXPECT_EQ("shared", loc->SpecName(0));
+        EXPECT_EQ(winner_is_a ? "nfs:///a/s" : "nfs:///b/s", loc->SpecUriString(0));
+        EXPECT_EQ(winner_is_a ? "101" : "202", loc->SpecChecksum(0));
+        EXPECT_EQ("tp0", loc->SpecName(1));
+        EXPECT_EQ(kTp0Checksum, loc->SpecChecksum(1));
+        EXPECT_EQ("tp1", loc->SpecName(2));
+        EXPECT_EQ(kTp1Checksum, loc->SpecChecksum(2));
     }
 }
 
@@ -6287,11 +6449,11 @@ TEST_F(MetaSearcherTest, TestBatchGetBestLocationByBackendPreservesPerSpecChecks
               meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(), keys, out, &policy_, selectors));
     ASSERT_EQ(out.size(), 1u);
     ASSERT_FALSE(out[0].empty());
-    ASSERT_EQ(out[0].front()->location_specs().size(), 2u);
-    EXPECT_EQ(out[0].front()->location_specs()[0].checksum(), kTp0Checksum);
-    EXPECT_TRUE(out[0].front()->location_specs()[0].has_checksum());
-    EXPECT_EQ(out[0].front()->location_specs()[1].checksum(), kTp1Checksum);
-    EXPECT_TRUE(out[0].front()->location_specs()[1].has_checksum());
+    ASSERT_EQ(out[0].front()->SpecCount(), 2u);
+    EXPECT_EQ(out[0].front()->SpecChecksum(0), kTp0Checksum);
+    EXPECT_TRUE(out[0].front()->HasSpecChecksum(0));
+    EXPECT_EQ(out[0].front()->SpecChecksum(1), kTp1Checksum);
+    EXPECT_TRUE(out[0].front()->HasSpecChecksum(1));
 }
 
 // ============================================================
@@ -6476,7 +6638,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixStrategy) {
         ASSERT_EQ(out[i].size(), 1) << "key index " << i << " should have 1 event report location";
         EXPECT_EQ(out[i][0]->type(), DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2);
         // URI should contain peer_b
-        EXPECT_NE(out[i][0]->location_specs()[0].uri().find("peer_b"), std::string::npos)
+        EXPECT_NE(out[i][0]->SpecUriString(0).find("peer_b"), std::string::npos)
             << "key index " << i << " should be served by peer_b";
     }
     // key 80004 has no event report location
@@ -6498,7 +6660,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportCoverageStrategy) {
     // peer_b covers 4 keys (80000-80003), peer_a covers 3 → winner = peer_b
     for (size_t i = 0; i < 4; ++i) {
         ASSERT_EQ(out[i].size(), 1) << "key index " << i;
-        EXPECT_NE(out[i][0]->location_specs()[0].uri().find("peer_b"), std::string::npos);
+        EXPECT_NE(out[i][0]->SpecUriString(0).find("peer_b"), std::string::npos);
     }
     EXPECT_TRUE(out[4].empty());
 }
@@ -6521,13 +6683,13 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixComposesWithTairBaseH
         ASSERT_EQ(2u, out[key_index].size());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, out[key_index][0]->type());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, out[key_index][1]->type());
-        EXPECT_NE(out[key_index][1]->location_specs()[0].uri().find("peer_a"), std::string::npos);
+        EXPECT_NE(out[key_index][1]->SpecUriString(0).find("peer_a"), std::string::npos);
     }
 }
 
 TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixComposesWithIndependentBackendsInEitherSelectorOrder) {
     AddServingLocations(
-        {80004}, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD, "pace://host_s/tp0?size=1&media_type=5");
+        {80004}, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD, "tair://host_s/tp0?size=1&media_type=5");
     AddServingLocations(
         {80004}, DataStorageType::DATA_STORAGE_TYPE_HF3FS, "hf3fs:///tmp/base-hit?offset=0&length=1&size=1");
 
@@ -6556,7 +6718,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixComposesWithIndepende
             for (size_t key_index = 1; key_index < keys.size(); ++key_index) {
                 ASSERT_EQ(1u, out[key_index].size());
                 EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, out[key_index][0]->type());
-                EXPECT_NE(out[key_index][0]->location_specs()[0].uri().find("peer_a"), std::string::npos);
+                EXPECT_NE(out[key_index][0]->SpecUriString(0).find("peer_a"), std::string::npos);
             }
         }
     }
@@ -6579,9 +6741,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixDoesNotCountSpecFilte
     ASSERT_EQ(keys.size(), out.size());
     ASSERT_EQ(1u, out[0].size());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, out[0][0]->type());
-    EXPECT_TRUE(std::any_of(out[0][0]->location_specs().begin(),
-                            out[0][0]->location_specs().end(),
-                            [](const LocationSpec &spec) { return spec.name() == "linear_1"; }));
+    EXPECT_EQ(1u, MetaSearcherTestHelper::SpecUris(*out[0][0]).count("linear_1"));
     EXPECT_TRUE(out[1].empty());
     EXPECT_TRUE(out[2].empty());
 }
@@ -6601,7 +6761,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixPreservesV6DHitsBefor
     ASSERT_EQ(2u, out[0].size());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, out[0][0]->type());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, out[0][1]->type());
-    EXPECT_NE(out[0][1]->location_specs()[0].uri().find("peer_a"), std::string::npos);
+    EXPECT_NE(out[0][1]->SpecUriString(0).find("peer_a"), std::string::npos);
     EXPECT_TRUE(out[1].empty());
     ASSERT_EQ(1u, out[2].size());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, out[2][0]->type());
@@ -6660,9 +6820,9 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportCoverageMaximizesHitsBeyond
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, out[1][0]->type());
     ASSERT_EQ(2u, out[2].size());
     EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, out[2][0]->type());
-    EXPECT_NE(out[2][1]->location_specs()[0].uri().find("peer_b"), std::string::npos);
+    EXPECT_NE(out[2][1]->SpecUriString(0).find("peer_b"), std::string::npos);
     ASSERT_EQ(1u, out[3].size());
-    EXPECT_NE(out[3][0]->location_specs()[0].uri().find("peer_b"), std::string::npos);
+    EXPECT_NE(out[3][0]->SpecUriString(0).find("peer_b"), std::string::npos);
 }
 
 TEST_F(BatchGetBestLocationByBackendTest, BlockMaskSkipsMetadataReadsAndPreservesOutputPositions) {
@@ -6743,7 +6903,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixTieBreaksByPeerAddres
     ASSERT_EQ(2u, out.size());
     for (const auto &locations : out) {
         ASSERT_EQ(1u, locations.size());
-        EXPECT_NE(locations[0]->location_specs()[0].uri().find("peer_a"), std::string::npos);
+        EXPECT_NE(locations[0]->SpecUriString(0).find("peer_a"), std::string::npos);
     }
 }
 
@@ -6759,7 +6919,7 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportCoverageTieBreaksByPeerAddr
     ASSERT_EQ(2u, out.size());
     for (const auto &locations : out) {
         ASSERT_EQ(1u, locations.size());
-        EXPECT_NE(locations[0]->location_specs()[0].uri().find("peer_a"), std::string::npos);
+        EXPECT_NE(locations[0]->SpecUriString(0).find("peer_a"), std::string::npos);
     }
 }
 
@@ -6775,9 +6935,9 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportPrefixFiltersRequestedSpecB
 
     ASSERT_EQ(2u, out.size());
     ASSERT_EQ(1u, out[0].size());
-    ASSERT_EQ(1u, out[0][0]->location_specs().size());
-    EXPECT_EQ("linear_1", out[0][0]->location_specs()[0].name());
-    EXPECT_NE(std::string::npos, out[0][0]->location_specs()[0].uri().find("linear_peer"));
+    ASSERT_EQ(1u, out[0][0]->SpecCount());
+    EXPECT_EQ("linear_1", out[0][0]->SpecName(0));
+    EXPECT_NE(std::string::npos, out[0][0]->SpecUriString(0).find("linear_peer"));
     EXPECT_TRUE(out[1].empty());
 }
 
@@ -6793,9 +6953,9 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportCoverageFiltersRequestedSpe
 
     ASSERT_EQ(2u, out.size());
     ASSERT_EQ(1u, out[0].size());
-    ASSERT_EQ(1u, out[0][0]->location_specs().size());
-    EXPECT_EQ("linear_1", out[0][0]->location_specs()[0].name());
-    EXPECT_NE(std::string::npos, out[0][0]->location_specs()[0].uri().find("linear_peer"));
+    ASSERT_EQ(1u, out[0][0]->SpecCount());
+    EXPECT_EQ("linear_1", out[0][0]->SpecName(0));
+    EXPECT_NE(std::string::npos, out[0][0]->SpecUriString(0).find("linear_peer"));
     EXPECT_TRUE(out[1].empty());
 }
 
@@ -6828,12 +6988,10 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportRequestedSpecUsesMatchingNo
                       request_context_.get(), {82000}, out, &policy_, selectors, {"linear_1"}));
         ASSERT_EQ(1u, out.size());
         ASSERT_EQ(1u, out[0].size());
-        ASSERT_EQ(2u, out[0][0]->location_specs().size());
-        const auto linear_it = std::find_if(out[0][0]->location_specs().begin(),
-                                            out[0][0]->location_specs().end(),
-                                            [](const LocationSpec &spec) { return spec.name() == "linear_1"; });
-        ASSERT_NE(linear_it, out[0][0]->location_specs().end());
-        EXPECT_NE(std::string::npos, linear_it->uri().find("matrix_peer"));
+        ASSERT_EQ(2u, out[0][0]->SpecCount());
+        const size_t linear_index = out[0][0]->SpecName(0) == "linear_1" ? 0 : 1;
+        ASSERT_EQ("linear_1", out[0][0]->SpecName(linear_index));
+        EXPECT_NE(std::string::npos, out[0][0]->SpecUriString(linear_index).find("matrix_peer"));
     }
 }
 
@@ -6907,8 +7065,8 @@ TEST_F(BatchGetBestLocationByBackendTest, EventReportCoverageCountsRepeatedKeysB
     ASSERT_EQ(1u, out[0].size());
     EXPECT_TRUE(out[1].empty());
     ASSERT_EQ(1u, out[2].size());
-    EXPECT_NE(std::string::npos, out[0][0]->location_specs()[0].uri().find("peer_a"));
-    EXPECT_NE(std::string::npos, out[2][0]->location_specs()[0].uri().find("peer_a"));
+    EXPECT_NE(std::string::npos, out[0][0]->SpecUriString(0).find("peer_a"));
+    EXPECT_NE(std::string::npos, out[2][0]->SpecUriString(0).find("peer_a"));
 }
 
 TEST_F(BatchGetBestLocationByBackendTest, PrefixStopsAtGap) {
@@ -6928,7 +7086,7 @@ TEST_F(BatchGetBestLocationByBackendTest, PrefixStopsAtGap) {
     ASSERT_EQ(out.size(), 3);
     for (size_t i = 0; i < 3; ++i) {
         ASSERT_EQ(out[i].size(), 1);
-        EXPECT_NE(out[i][0]->location_specs()[0].uri().find("peer_b"), std::string::npos);
+        EXPECT_NE(out[i][0]->SpecUriString(0).find("peer_b"), std::string::npos);
     }
 }
 
@@ -7459,12 +7617,12 @@ TEST_F(HostCacheRemoteTest, BaseSelectionCachesEligibilityByTairAuthority) {
 }
 
 TEST_F(HostCacheRemoteTest, FallbackHostViewAndCandidateWithoutKey0PreserveSpecs) {
-    locations_[0]["fallback-loc-0"] = std::make_shared<CacheLocation>(
-        "fallback-loc-0",
-        CLS_SERVING,
-        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-        1,
-        std::vector<LocationSpec>{{"tp0", "event_report://fallback-worker:8080/mem"}});
+    locations_[0]["fallback-loc-0"] =
+        std::make_shared<CacheLocation>("fallback-loc-0",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                                        1,
+                                        std::vector<LocationSpec>{{"tp0", "event_report://fallback-worker:8080/mem"}});
     Add(0, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90");
     Add(1, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker_b:80");
     Add(1, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90");
@@ -7507,10 +7665,7 @@ TEST_F(HostCacheRemoteTest, GroupedPrefixSupportsMoreThan64Specs) {
         {full_specs.begin(), full_specs.end() - 1});
     Add(1, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "storage:90", {full_specs.back()});
     Add(1, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, "peer:80", state_specs);
-    Add(2,
-        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-        "worker:80",
-        {all_specs.begin(), all_specs.end() - 1});
+    Add(2, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker:80", {all_specs.begin(), all_specs.end() - 1});
     Store();
     const std::map<std::string, std::pair<int64_t, int64_t>> matches =
         Query(1, true, {LocationSpecGroup("F0", full_specs), LocationSpecGroup("L0", state_specs)});
@@ -7745,8 +7900,8 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         EXPECT_EQ(0, default_calls);
         EXPECT_EQ(3, override_calls);
         ASSERT_EQ(2u, out.size());
-        EXPECT_FALSE(out[0]->location_specs().empty());
-        EXPECT_FALSE(out[1]->location_specs().empty());
+        EXPECT_TRUE(out[0]->HasSpecs());
+        EXPECT_TRUE(out[1]->HasSpecs());
     }
 
     // 3. PrefixMatch
@@ -7773,7 +7928,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         EXPECT_EQ(0, default_calls);
         EXPECT_EQ(3, override_calls);
         ASSERT_EQ(2u, out.size());
-        EXPECT_FALSE(out[0]->location_specs().empty());
+        EXPECT_TRUE(out[0]->HasSpecs());
     }
 
     // 5. Fallback to searcher's default when override is omitted
@@ -7867,10 +8022,10 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ(0, per_loc_ordinary_calls);
         EXPECT_EQ(1, per_loc_event_calls);
         ASSERT_EQ(4u, out.size());
-        EXPECT_FALSE(out[0]->location_specs().empty());
-        EXPECT_TRUE(out[1]->location_specs().empty()); // tair_602 marked missing
-        EXPECT_TRUE(out[2]->location_specs().empty()); // 603 EC_NOENT
-        EXPECT_FALSE(out[3]->location_specs().empty());
+        EXPECT_TRUE(out[0]->HasSpecs());
+        EXPECT_FALSE(out[1]->HasSpecs()); // tair_602 marked missing
+        EXPECT_FALSE(out[2]->HasSpecs()); // 603 EC_NOENT
+        EXPECT_TRUE(out[3]->HasSpecs());
         EXPECT_EQ((std::vector<int64_t>{602}), pruned_keys);
     }
 
@@ -7944,10 +8099,10 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ((std::set<std::string>{"tair_601", "tair_602"}), checked_ids);
         EXPECT_EQ(0, per_loc_ordinary_calls);
         ASSERT_EQ(4u, out.size());
-        EXPECT_FALSE(out[0]->location_specs().empty());
-        EXPECT_FALSE(out[1]->location_specs().empty());
-        EXPECT_TRUE(out[2]->location_specs().empty());
-        EXPECT_TRUE(out[3]->location_specs().empty());
+        EXPECT_TRUE(out[0]->HasSpecs());
+        EXPECT_TRUE(out[1]->HasSpecs());
+        EXPECT_FALSE(out[2]->HasSpecs());
+        EXPECT_FALSE(out[3]->HasSpecs());
     }
 
     // 5. ReverseRollSlideWindowMatch tail-window hit only checks the tail window and avoids probing prefix keys.
@@ -7975,10 +8130,10 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ((std::set<std::string>{"tair_604", "tair_605"}), checked_ids);
         EXPECT_EQ(0, per_loc_ordinary_calls);
         ASSERT_EQ(4u, out.size());
-        EXPECT_TRUE(out[0]->location_specs().empty());
-        EXPECT_TRUE(out[1]->location_specs().empty());
-        EXPECT_FALSE(out[2]->location_specs().empty());
-        EXPECT_FALSE(out[3]->location_specs().empty());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        EXPECT_FALSE(out[1]->HasSpecs());
+        EXPECT_TRUE(out[2]->HasSpecs());
+        EXPECT_TRUE(out[3]->HasSpecs());
     }
 
     // 6. Writing-only key stops PrefixMatch pre-batching and is skipped by ReverseRollSW without calling Exist;
@@ -8042,11 +8197,11 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
             EXPECT_EQ((std::vector<std::string>{"tair_604", "tair_605", "tair_602"}), checked_sequence);
             EXPECT_EQ((std::vector<int64_t>{605}), pruned_keys);
             ASSERT_EQ(5u, out.size());
-            EXPECT_TRUE(out[0]->location_specs().empty());
-            EXPECT_FALSE(out[1]->location_specs().empty());
-            EXPECT_FALSE(out[2]->location_specs().empty());
-            EXPECT_TRUE(out[3]->location_specs().empty());
-            EXPECT_TRUE(out[4]->location_specs().empty());
+            EXPECT_FALSE(out[0]->HasSpecs());
+            EXPECT_TRUE(out[1]->HasSpecs());
+            EXPECT_TRUE(out[2]->HasSpecs());
+            EXPECT_FALSE(out[3]->HasSpecs());
+            EXPECT_FALSE(out[4]->HasSpecs());
         }
     }
 }
@@ -8097,10 +8252,10 @@ TEST_F(MetaSearcherTest, UnknownStorageExistenceSkipsHitAndPrune) {
                   searcher->BatchGetBestLocation(
                       request_context_.get(), {701, 702, 703}, out, &policy_, {}, {}, mark_all_tair_unknown));
         ASSERT_EQ(3u, out.size());
-        EXPECT_TRUE(out[0]->location_specs().empty());
-        ASSERT_FALSE(out[1]->location_specs().empty());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        ASSERT_TRUE(out[1]->HasSpecs());
         EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_HF3FS, out[1]->type());
-        EXPECT_TRUE(out[2]->location_specs().empty());
+        EXPECT_FALSE(out[2]->HasSpecs());
         EXPECT_TRUE(pruned_keys.empty());
     }
 
@@ -8140,9 +8295,9 @@ TEST_F(MetaSearcherTest, UnknownStorageExistenceSkipsHitAndPrune) {
                   searcher->ReverseRollSlideWindowMatch(
                       request_context_.get(), {701, 702, 703}, 2, out, &policy_, {}, {}, mark_all_tair_unknown));
         ASSERT_EQ(3u, out.size());
-        EXPECT_TRUE(out[0]->location_specs().empty());
-        EXPECT_TRUE(out[1]->location_specs().empty());
-        EXPECT_TRUE(out[2]->location_specs().empty());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        EXPECT_FALSE(out[1]->HasSpecs());
+        EXPECT_FALSE(out[2]->HasSpecs());
         EXPECT_TRUE(pruned_keys.empty());
     }
 

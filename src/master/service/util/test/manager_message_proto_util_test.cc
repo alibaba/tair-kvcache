@@ -27,10 +27,10 @@ TEST_F(ManagerMessageProtoUtilTest, EmbeddedNulChecksumSurvivesProtoAndQueryView
     specs.emplace_back("tp0", "file://x");
     const std::string checksum("crc\0tail", 8);
     specs.back().set_checksum(checksum);
-    loc.set_location_specs(std::move(specs));
 
     proto::meta::LocationSpec meta_spec;
-    ProtoConvert::LocationSpecToProto(loc.location_specs()[0], &meta_spec);
+    ProtoConvert::LocationSpecToProto(specs.front(), &meta_spec);
+    loc.set_location_specs(std::move(specs));
     EXPECT_EQ(checksum, meta_spec.checksum());
     LocationSpec parsed;
     ProtoConvert::LocationSpecFromProto(&meta_spec, parsed);
@@ -72,10 +72,10 @@ TEST_F(ManagerMessageProtoUtilTest, LocationSpecChecksumsRoundTripThroughMetaPro
     CacheLocation parsed;
     ProtoConvert::CacheLocationFromProto(&proto_loc, parsed);
     EXPECT_EQ(parsed.type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
-    ASSERT_EQ(parsed.location_specs().size(), 1u);
-    EXPECT_EQ(parsed.location_specs()[0].name(), "tp0");
-    EXPECT_EQ(parsed.location_specs()[0].checksum(), "crc64:00001234");
-    EXPECT_TRUE(parsed.location_specs()[0].has_checksum());
+    ASSERT_EQ(parsed.SpecCount(), 1u);
+    EXPECT_EQ(parsed.SpecName(0), "tp0");
+    EXPECT_EQ(parsed.SpecChecksum(0), "crc64:00001234");
+    EXPECT_TRUE(parsed.HasSpecChecksum(0));
 }
 
 TEST_F(ManagerMessageProtoUtilTest, LocationSpecChecksumsRoundTripThroughAdminProto) {
@@ -95,18 +95,17 @@ TEST_F(ManagerMessageProtoUtilTest, LocationSpecChecksumsRoundTripThroughAdminPr
     CacheLocation parsed;
     ProtoConvert::CacheLocationFromProto(&proto_loc, parsed);
     EXPECT_EQ(parsed.type(), DataStorageType::DATA_STORAGE_TYPE_NFS);
-    ASSERT_EQ(parsed.location_specs().size(), 1u);
-    EXPECT_EQ(parsed.location_specs()[0].name(), "tp1");
-    EXPECT_EQ(parsed.location_specs()[0].checksum(), "base64:AbCd+/==");
-    EXPECT_TRUE(parsed.location_specs()[0].has_checksum());
+    ASSERT_EQ(parsed.SpecCount(), 1u);
+    EXPECT_EQ(parsed.SpecName(0), "tp1");
+    EXPECT_EQ(parsed.SpecChecksum(0), "base64:AbCd+/==");
+    EXPECT_TRUE(parsed.HasSpecChecksum(0));
 }
 
 TEST_F(ManagerMessageProtoUtilTest, EmptyChecksumRoundTripsAsAbsent) {
     CacheLocation loc;
-    std::vector<LocationSpec> specs;
-    specs.emplace_back("tp0", "file://test");
-    specs.back().set_checksum("");
-    loc.set_location_specs(std::move(specs));
+    LocationSpec reused("tp0", "file://test");
+    reused.set_checksum("");
+    loc.set_location_specs({reused});
 
     proto::meta::CacheLocation proto_loc;
     ProtoConvert::CacheLocationToProto(loc, &proto_loc);
@@ -115,16 +114,16 @@ TEST_F(ManagerMessageProtoUtilTest, EmptyChecksumRoundTripsAsAbsent) {
 
     CacheLocation parsed;
     ProtoConvert::CacheLocationFromProto(&proto_loc, parsed);
-    ASSERT_EQ(parsed.location_specs().size(), 1u);
-    EXPECT_FALSE(parsed.location_specs()[0].has_checksum());
-    EXPECT_EQ(parsed.location_specs()[0].checksum(), "");
+    ASSERT_EQ(parsed.SpecCount(), 1u);
+    EXPECT_FALSE(parsed.HasSpecChecksum(0));
+    EXPECT_EQ(parsed.SpecChecksum(0), "");
 
     proto::admin::LocationSpec admin_spec;
-    LocationSpec reused("tp0", "file://test");
     reused.set_checksum("previous");
     ProtoConvert::LocationSpecFromProto(&admin_spec, reused);
     EXPECT_FALSE(reused.has_checksum());
-    EXPECT_EQ(std::string::npos, reused.ToJsonString().find("checksum"));
+    loc.set_location_specs({reused});
+    EXPECT_EQ(std::string::npos, loc.ToJsonString().find("checksum"));
 }
 
 TEST_F(ManagerMessageProtoUtilTest, ProtoWithoutChecksumRemainsAbsent) {
@@ -134,28 +133,45 @@ TEST_F(ManagerMessageProtoUtilTest, ProtoWithoutChecksumRemainsAbsent) {
 
     ProtoConvert::CacheLocationFromProto(&proto_loc, parsed);
 
-    ASSERT_EQ(parsed.location_specs().size(), 1u);
-    EXPECT_FALSE(parsed.location_specs()[0].has_checksum());
-    EXPECT_EQ(parsed.location_specs()[0].checksum(), "");
+    ASSERT_EQ(parsed.SpecCount(), 1u);
+    EXPECT_FALSE(parsed.HasSpecChecksum(0));
+    EXPECT_EQ(parsed.SpecChecksum(0), "");
 }
 
 TEST_F(ManagerMessageProtoUtilTest, CacheLocationViewOnlySerializesChecksumWhenRequested) {
     CacheLocation location;
+    const CacheLocationView view(location);
+    EXPECT_FALSE(view.HasSpecs());
     std::vector<LocationSpec> specs;
     specs.emplace_back("tp0", "file://test");
     specs.back().set_checksum("-42");
+    specs.emplace_back("tp1", "file://second");
     location.set_location_specs(std::move(specs));
-    CacheLocationView view(location);
+    EXPECT_TRUE(view.HasSpecs());
+    ASSERT_EQ(2u, view.SpecCount());
+    EXPECT_EQ("tp0", view.SpecName(0));
+    EXPECT_EQ("file://test", view.SpecUriString(0));
+    EXPECT_TRUE(view.HasSpecChecksum(0));
+    EXPECT_EQ("-42", view.SpecChecksum(0));
+    EXPECT_FALSE(view.HasSpecChecksum(1));
+    std::string uris;
+    for (size_t i = 0; i < view.SpecCount(); ++i) {
+        view.AppendSpecUri(i, uris);
+    }
+    EXPECT_EQ("file://testfile://second", uris);
 
     proto::meta::CacheLocation hidden;
     ProtoConvert::CacheLocationViewToProto(view, &hidden, false);
-    ASSERT_EQ(hidden.location_specs_size(), 1);
+    ASSERT_EQ(hidden.location_specs_size(), 2);
     EXPECT_EQ("", hidden.location_specs(0).checksum());
 
     proto::meta::CacheLocation included;
     ProtoConvert::CacheLocationViewToProto(view, &included, true);
-    ASSERT_EQ(included.location_specs_size(), 1);
+    ASSERT_EQ(included.location_specs_size(), 2);
     EXPECT_EQ("-42", included.location_specs(0).checksum());
+    EXPECT_EQ("tp1", included.location_specs(1).name());
+    EXPECT_EQ("file://second", included.location_specs(1).uri());
+    EXPECT_TRUE(included.location_specs(1).checksum().empty());
 }
 
 TEST_F(ManagerMessageProtoUtilTest, ReusedProtoClearsChecksumWhenSourceHasNoValue) {

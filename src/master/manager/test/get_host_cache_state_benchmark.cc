@@ -92,8 +92,9 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
 
     MetaSearcher searcher(indexer, [](const CacheLocation &) { return true; }, {});
     size_t active_worker_count = 4;
-    const MetaSearcher::CheckHostCacheLocationFunc visibility_check = [](const CacheLocationReadView &candidate,
-                                                                         MetaSearcher::HostCacheLocationInfo &out) {
+    MetaSearcher::HostCacheQueryCallbacks callbacks;
+    callbacks.check_event_report_location = [](const CacheLocation &candidate,
+                                               MetaSearcher::HostCacheLocationInfo &out) {
         out = {};
         std::string_view storage_type;
         std::string_view reporter_medium;
@@ -103,10 +104,11 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
             return false;
         }
         const bool uri_structure_prevalidated = candidate.HasValidatedLocationSpecs();
+        std::string scratch;
         for (size_t i = 0; i < candidate.SpecCount(); ++i) {
             std::string_view version;
             if (!SnapshotUriUtils::InspectSnapshotUriForVisibility(
-                    candidate.SpecUri(i), version, uri_structure_prevalidated)) {
+                    candidate.SpecUriView(i, scratch), version, uri_structure_prevalidated)) {
                 return false;
             }
         }
@@ -122,9 +124,9 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
         for (int iteration = -1; iteration < iterations; ++iteration) {
             std::vector<MetaSearcher::HostCacheMatch> matches;
             const auto begin = std::chrono::steady_clock::now();
-            ASSERT_EQ(EC_OK,
-                      searcher.PrefixMatchByHost(
-                          request_context.get(), query_keys, false, {"mem"}, matches, &visibility_check));
+            ASSERT_EQ(
+                EC_OK,
+                searcher.PrefixMatchByHost(request_context.get(), query_keys, false, {"mem"}, matches, &callbacks));
             const auto elapsed =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             const auto match = std::find_if(
@@ -149,10 +151,9 @@ TEST_F(GetHostCacheStateBenchmark, DISABLED_MillionKeyPureLocalPrefixScenarios) 
         for (int iteration = -1; iteration < iterations; ++iteration) {
             const auto begin = std::chrono::steady_clock::now();
             const auto result = indexer->VisitLocationValuesForPrefix(
-                request_context.get(),
-                query_keys,
-                [&query_keys](size_t, const CompactLocationsPerKey &, size_t) { return query_keys.size(); },
-                false);
+                request_context.get(), query_keys, [&query_keys](size_t, const CompactLocationsPerKey &, size_t) {
+                    return query_keys.size();
+                });
             const auto elapsed =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             ASSERT_EQ(EC_OK, result.terminal_ec);

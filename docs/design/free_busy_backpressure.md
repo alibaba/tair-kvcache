@@ -1,10 +1,10 @@
-# Tair Mempool 自适应回收设计
+# 自适应回收与反压退避设计
 
 ## 1. 目标与范围
 
-KVCM 的目标是让回收速度随目标 Tair Mempool（PACE）集群的处理能力变化。使用同一套配置，小集群从较小的回收量起步，大集群有余量时可以更快释放空间。后端过载时要及时降速，压力解除后也要能自动提速，避免长期按低速回收。
+KVCM 的目标是让回收速度随目标存储后端的处理能力变化。使用同一套配置，小规模后端从较小的回收量起步，大规模后端有余量时可以更快释放空间。后端过载时要及时降速，压力解除后也要能自动提速，避免长期按低速回收。
 
-- **自适应调速决定接下来能接纳多少删除工作。** KVCM 按健康 Provider 数设置集群的基准在途额度，分别限制尚未完成的 Location 数和待删字节数。即使没有收到 busy，基准额度也会随扩缩容重新计算，最高取配置的硬上限，运维无需按机器数重新调参。Meta 因繁忙拒收时，KVCM 暂停新准入并收紧当前额度。冷却后，新接纳的任务获得第 3 节定义的成功反馈，额度才逐步恢复到当前集群规模对应的水平。[调速规则](#2-自适应调速如何决定在途额度)
+- **自适应调速决定接下来能接纳多少删除工作。** 支持自适应回收的 `DataStorageBackend` 通过 `GetReclaimCapacity()` 上报当前建议的基准在途负载容量（Location 数与字节数）；未上报的后端视为无动态基准限制（由配置的硬上限兜底）。实例组可在线通过倍率（`adaptive_reclaim_locations_scale` / `adaptive_reclaim_bytes_scale`）缩放基准容量，最高取配置的硬上限。后端因繁忙拒收时，KVCM 暂停新准入并收紧当前额度。冷却后，新接纳的任务获得第 3 节定义的成功反馈，额度才逐步恢复到当前容量对应的水平。[调速规则](#2-自适应调速如何决定在途额度)
 - **退避重试负责本次被拒的 Free。** Meta 明确报告容量繁忙时，KVCM 延后重发受影响的批次。带原分配身份的批次也能处理部分下发后的 Provider busy。等待期间释放 worker，其他任务可以继续执行。[重试规则](#4-被拒的原批次如何重试)
 
 开启自适应回收的实例组由各 KVCM 进程的 `SchedulePlanExecutor` 统一管理水位驱逐、主动 GC 和运维 `TrimCache`。三路共享目标集群的额度，每个来源可单独封顶，不同集群独立调速。外部 `RemoveCache`、注销实例时的清理和写入/迁移回滚沿用普通删除入口。[额度与来源配置](#6-三路删除统一流控)
@@ -13,30 +13,28 @@ KVCM 的目标是让回收速度随目标 Tair Mempool（PACE）集群的处理�
 
 候选筛选读取 Executor 当前额度，提交时在同一把锁内复核并占用来源、集群和重试记录预算。每个已接纳的逻辑任务占一个来源请求名额，包括宽限等待、实际 Free 和元数据收尾。Tair Mempool 协议批按 storage 完成时归还对应的 Location 和字节，任务 Future 收尾时归还请求名额及剩余额度。一次 Free 可以包含多个 Location 和更多 GA，配置值计量的是在途工作量。[准入与归还](../../src/master/manager/delete_admission.cc)
 
-**按健康 Provider 数起步。** 支持自适应 Free 的 PACE 后端在协议开启时复用约每 10 秒一次的健康检查，从同一份 `GET /v1/api/memnode` 回包按节点 ID 去重，只计健康且承担 Provider 角色的节点。共享一个接入地址的存储使用最近一份有效观测，DRAM 和 SSD 上报同一集群时只计一次。Executor 在下次准入时读取缓存。[PACE 存储适配](../../src/master/data_storage/pace_reclaim_storage.cc)
+**按存储后端上报的基准负载能力起步。** 支持自适应回收的 `DataStorageBackend` 在内部维护自身负载容量观测（例如分布式内存池后端可在健康检查中按健康存储节点数计算基准负载容量并缓存），通过 `DataStorageBackend::GetReclaimCapacity()` 无阻塞地提供给 Executor。Executor 将后端基准容量乘以实例组配置的缩放倍率（默认 `1.0`），再分别以 `pending_location_limit_per_group_type`（默认 `300,000`）、`pending_bytes_limit_per_group_type`（默认 `2 TiB`）封顶。[存储后端抽象](../../src/master/data_storage/data_storage_backend.h) · [准入与归还](../../src/master/manager/delete_admission.cc)
 
-每个健康 Provider 默认提供 **1,800 个 Location、50 GiB** 的基准在途额度。Executor 将实例组的单机配置乘以健康 Provider 数，再分别以 `cluster_locations`、`cluster_bytes` 封顶。默认配置下，4 个 Provider 从 7,200 个 Location、200 GiB 起步，14 个时 Location 达到 24,576 个的上限，41 个时字节达到 2 TiB 的上限。集群规模和配置不变时，持续成功只会让已收紧的额度恢复到基准值。实际每秒完成量还取决于批大小、Executor 并发和后端耗时。
+后端容量与组倍率不变时，持续成功只会让已收紧的额度恢复到基准值。实际每秒完成量还取决于批大小、Executor 并发和后端耗时。
 
-多个组访问同一集群时，按提交组的基准额度检查**集群总在途量**，各组共享冷却和恢复进度。假设集群只有 1 个 Provider，A 组配置 1,800，B 组配置 100。B 先提交 10 个 Location，A 再提交 1,190 个。此时无论哪组先收到 busy，共享额度都从实际在途的 1,200 个减至 600 个。冷却后，A 要等总在途量低于 600 才能继续提交，B 仍要等总量低于 100。
+多个组访问同一存储时，按提交组的缩放后基准额度检查**该存储的总在途量**，各组共享冷却和恢复进度。假设后端基准容量为 1,800 个 Location，A 组倍率为 `1.0`（1,800），B 组倍率为 `100 / 1800`（100）。B 先提交 10 个 Location，A 再提交 1,190 个。此时若收到明确 busy（默认衰减系数 `0.95`），共享窗口按活跃基准乘以 `0.95` 平滑收紧，并在后续组检查准入时以各组最大倍率作为恢复目标上限。冷却后，A 受收紧后的共享有效窗口约束，B 仍要等总在途量低于自身上限 100。
 
-首次尚无观测、观测超过 30 秒时，按 1 个 Provider 起步。短暂查询失败或旧 Meta 未提供完整角色时，沿用仍新鲜的观测。明确观测到 0 个健康 Provider 时，集群一次只放行 1 个 Location 探测。缩容后立即用较小的窗口控制新准入，已接纳任务继续执行。扩容时，正常集群可以立即使用新窗口，处于退避中的集群仍按下表逐轮恢复。
+后端明确上报 `max_inflight_locations = 0`（如健康节点数为 0）时，一次只放行 1 个 Location 探测。缩容后立即用较小的窗口控制新准入，已接纳任务继续执行。扩容时，正常状态可以立即使用新窗口，处于退避中的存储仍按下表逐轮恢复。
 
 | 集群收到的反馈 | 对新准入的影响 |
 |---|---|
-| 尚未收到 busy | 使用当前健康 Provider 数对应的基准额度，同时遵守来源上限及重试内存预算 |
-| 当前轮次的任务首次收到明确 busy | 初次收紧时，集群实际在途的 Location 数和字节数分别减半。恢复途中再次收紧时，各取共享额度和实际占用的较小值再减半。向下取整，最低为 1。暂停新准入一个退避间隔，单次最长 30 秒 |
+| 尚未收到 busy | 使用后端上报容量经实例组倍率缩放后的基准额度，同时遵守硬上限、来源上限及重试内存预算 |
+| 当前轮次的任务收到明确 busy | 当实例组 `adaptive_reclaim_decay_factor = 1.0` 时保持原窗口不降速；否则将当前有效窗口（首次从基准窗口起步）乘以 `adaptive_reclaim_decay_factor`（默认 `0.95`，范围 `[0.5, 1.0]`），最低衰减至初始基准窗口的一半（`max(1, baseline / 2)`）后不再继续下降。暂停新准入一个退避间隔，单次最长 30 秒 |
 | 冷却到期 | 新任务能放进有效额度就接纳。此前已接纳的任务继续处理，被拒的批次沿用原额度重试 |
-| 新轮次的任务收到成功反馈 | 冷却后再观察一个等长间隔。期满有成功反馈，后续准入检查可将共享额度翻倍一次，最高回到本轮恢复上限。期间收到本轮 busy 会清掉该成功反馈并再次收紧 |
+| 新轮次的任务收到成功反馈 | 冷却后再观察一个等长间隔。期满有成功反馈，后续准入检查将共享有效窗口除以 `adaptive_reclaim_decay_factor` 对称上调一步（至少前进 1），最高回到本轮恢复上限。期间收到本轮 busy 会清掉该成功反馈并再次按衰减系数收紧 |
 
-**恢复上限。** 首次收紧时，用实际在途量除以健康 Provider 数并向上取整，作为本轮恢复的单机起点。除数至少为 1。后续准入检查将它与各组的单机配置逐项取最大值，再按最新 Provider 数和集群硬上限计算恢复上限。每个组仍受自身基准额度约束。任务回包不写回提交时的组配置。恢复完成或暂停准入时，清空本轮记录。
+**恢复上限。** 首次收紧时，以最近活跃组倍率与实际在途量对应倍率的较大值作为本轮恢复的起始倍率地板。后续准入检查将它与各组的缩放倍率逐项取最大值，再按后端最新基准容量和硬上限计算恢复上限。每个组仍受自身基准额度约束。任务回包不写回提交时的旧组配置。恢复完成或暂停准入时，清空本轮记录。
 
 每次调额用单调时钟记录轮次边界。此前接纳的任务即使在宽限期后才发出 Free，它的回包也只决定本批重试和收尾。冷却结束且该集群已经排空时，允许一个超过临时字节额度的 Location 单独推进，前提是满足共享、来源和内存的硬上限。
 
 ## 3. KVCM 如何处理 Tair Mempool Free 回包
 
-自适应 Free 是已注册后端的可选能力。实例组开启自适应回收且搭配旧 PACE 后端时，三路共用配置的静态集群额度，按来源封顶，无身份的 Location 走一次普通 `Delete`，无需预留重试内存。配套后端实现 `PaceReclaimBackend` 且协议开关开启后，该 storage 才按 Provider 数调速并处理 busy。同一任务中的各个 storage 分别选择路径。[能力接口](../../src/master/data_storage/pace_reclaim_free.h) · [准入](../../src/master/manager/delete_admission.cc)
-
-存储适配层校验 URI、组批和解析回包，逐个 Location 报告完成、需要重试或需要保留。Executor 负责调额、延时重试和元数据收尾。已进入协议路径的批次遇到后端注销或替换时停止重发。回滚到旧 PACE 后端时，如果一个 Location 的任一 URI 携带 `alloc_generation`，三路均保留整条 Location 并报告失败。同批其他 Location 继续处理。[存储批次接口](../../src/master/data_storage/reclaim_storage.h) · [回收任务](../../src/master/manager/reclaim_delete_task.cc)
+自适应回收是 `DataStorageBackend` 的可选能力（`SupportsAdaptiveReclaim()`）。未开启该能力的后端不占用动态存储桶、无需预留重试内存，无身份约束的 Location 直接走一次普通 `Delete(uris, trace_id, cb)`。开启能力且协议开关启用后，Executor 在 `DataStorageManager::WithRegisteredBackend` 读锁保护下调用结构化重载 `DataStorageBackend::Delete(uris, trace_id, options)`，逐 URI 获取 `kDeleted`、`kBusy` 或 `kRetained` 结果。Executor 据此调额、按未完成 URI 延时重试和收尾元数据。已进入协议路径的批次遇到后端注销或替换时停止重发。回退到不支持身份释放的旧后端时，`SupportsOrdinaryDelete(raw_uri)` 会拦截携带身份参数的 URI，三路均保留整条 Location 并报告失败，同批其他 Location 继续处理。[存储后端接口](../../src/master/data_storage/data_storage_backend.h) · [准入](../../src/master/manager/delete_admission.cc) · [回收任务](../../src/master/manager/reclaim_delete_task.cc)
 
 KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配没有这个字段，仍发送 v1 裸 GA 请求。带该字段的分配使用条件 Free，按相同顺序发送三列 `ga`、`node_ids`、`alloc_generations`。同一 storage 内按有无身份分开组批。同一 Location 的全部有效 spec 都收尾后才能清理其元数据。分配回包中的身份非法时拒绝登记。已存 URI 的身份非法时保留该 Location。
 
@@ -55,7 +53,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 **部署假设。** 带分配身份的 Free 经支持条件 Free 的 Meta 处理或转发。混部或回滚期间，旧 Meta 可能忽略分配代次，只按 GA 删除。
 
-**数据面大节点号留待独立改造。** SDK 和普通存储读写沿用 16 位 `node_id`。条件 Free 使用独立的 32 位字段传回原分配身份，可处理已有 URI 中的完整节点号。新分配若返回超出 16 位的节点号，PACE 后端按已有流程回滚该分配。后续先将 SDK 和普通存储中两处 `GetParamAs<uint16_t>("node_id", ...)` 改为从目标字段推导类型，再扩宽读写和节点查找链路，并验证大节点号的分配、读写和回收。[SDK 地址结构](../../kv_cache_manager/client/src/internal/sdk/sdk_type.h) · [条件 Free 身份](../../src/master/data_storage/pace_reclaim_free.h)
+**数据面大节点号留待独立改造。** SDK 和普通存储读写沿用 16 位 `node_id`。后端条件释放内部使用独立的 32 位字段传回原分配身份，可处理已有 URI 中的完整节点号。新分配若返回超出 16 位的节点号，后端按已有流程回滚该分配。后续先将 SDK 和普通存储中两处 `GetParamAs<uint16_t>("node_id", ...)` 改为从目标字段推导类型，再扩宽读写和节点查找链路，并验证大节点号的分配、读写和回收。[SDK 地址结构](../../kv_cache_manager/client/src/internal/sdk/sdk_type.h)
 
 ## 4. 被拒的原批次如何重试
 
@@ -107,27 +105,27 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 以上只计这批记录持有的堆内存。进程峰值还包含已有 pending、发送时的临时对象和分配器碎片。在途字节按 URI 的 `size` 累加后端待删数据量，一个 Location 也可以关联多个 GA。这些配额只能间接约束重试记录。[pending 字节计量](../../src/master/manager/delete_admission.cc)
 
-Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例名，每批 100 个 Location。用 90 字节 URI 时，2 万个单 spec Location 预留 29.1 MiB，20 spec 时预留 **117.5 MiB**。20 spec 的记录实际堆增量约 57.4 MiB。用分层存储集成测试中的 72–77 字节 URI 长度代入同一 20 spec 场景，预留为 103.1–107.1 MiB。按每个 Location 有 20 个 spec、每个 URI 长 90 字节估算，单个集群的 24,576 个在途 Location 约预留 144 MiB，低于 512 MiB 的进程上限。多个集群同时回收时，预留量累加。[Location ID 的生成](../../src/master/manager/meta_searcher.cc) · [预留公式](../../src/master/manager/free_busy.h)
+Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例名，每批 100 个 Location。用 90 字节 URI 时，2 万个单 spec Location 预留 29.1 MiB，20 spec 时预留 **117.5 MiB**。20 spec 的记录实际堆增量约 57.4 MiB。用分层存储集成测试中的 72–77 字节 URI 长度代入同一 20 spec 场景，预留为 103.1–107.1 MiB。按每个 Location 有 20 个 spec、每个 URI 长 90 字节估算，单个集群的 40,000 个在途 Location 约预留 235 MiB，低于 512 MiB 的进程上限。多个集群同时回收时，预留量累加。[Location ID 的生成](../../src/master/manager/meta_searcher.cc) · [预留公式](../../src/master/manager/free_busy.h)
 
 早期仅水位驱逐的版本在同一 Linux 环境，使用真实删除执行器、本地元数据和始终成功的测试后端做了三轮对照。每轮删除 2 万个 Location、40 万个 GA，使用 8 个 worker 和 1 秒读者宽限期。从开始提交到所有 Future 完成，64 MiB 预算约需 2.17 秒，128 MiB 和关闭协议均约需 1.19 秒。128 MiB 在三轮中都没有等待预算。该对照衡量 KVCM 在此工作负载下的排空时间，线上端到端耗时还取决于 Meta 和 Provider。
 
 ## 5. 验收
 
-协议默认开启。接入自适应 Free 后，尚未发布过分配身份的集群使用 v1。v1 灰度时沿实际路由核对 HTTP 状态和协议字段。若旧 Meta 转发时会改写 v1 回包，或第 4 节的裸 GA 重发窗口尚未确认，将相关实例组的 `adaptive_reclaim_enabled` 设为 `false`，或将启动默认值设为 `false` 并确认没有组显式开启。
+协议在实例组级别默认开启（`InstanceGroup.adaptive_reclaim_enabled = true`）。接入自适应 Free 后，尚未发布过分配身份的集群使用 v1。v1 灰度时沿实际路由核对 HTTP 状态和协议字段。若旧 Meta 转发时会改写 v1 回包，或第 4 节的裸 GA 重发窗口尚未确认，将相关实例组的 `adaptive_reclaim_enabled` 设为 `false`。
 
 | 场景 | 应看到的结果 |
 |---|---|
-| 新公共代码配旧内源后端 | 组合构建通过。无身份 Location 按静态额度普通删除一次，重试预留为零。回滚遗留的带身份 Location 保留，混合任务中的可独立目标照常收尾 |
-| 运行中切换同一组的开关，另一组仍访问同一集群 | 开启组共享集群额度，关闭组按原有上限普通删除。关闭前已收到 busy 的批次仍按原协议重试。恢复继承后使用启动默认值 |
+| 未启用自适应回收但实现了身份保护的后端 | 无身份 Location 按静态额度普通删除一次，重试预留为零。回滚遗留的带身份 Location 因 `SupportsOrdinaryDelete` 拦截而保留，混合任务中的可独立目标照常收尾 |
+| 运行中切换同一组的开关，另一组仍访问同一集群 | 开启组共享集群额度，关闭组按原有上限普通删除。关闭前已收到 busy 的批次仍按原协议重试 |
 | 同一接入地址的两个组分别调大、调小单机额度 | 三路按最新组配置检查共享占用，已有批次继续执行。单项恢复默认不改变另一项，小额度组不会提前结束共享退避 |
-| 两组共享 1,200 个在途 Location，额度为 100 的组先收到 busy | 共享额度降至 600。冷却后，小额度组检查准入不会把共享额度压到 100 |
-| 组额度从 1,800 热更新到 100，在途的 80 个 Location 随后收到 busy | 共享额度降至 40。只有该组继续提交时，依次恢复到 80 和 100，恢复完成后清空本轮记录 |
+| 两组共享 1,200 个在途 Location，额度为 100 的组先收到 busy | 共享额度按衰减系数收紧，不会因小额度组的准入检查被压到 100 |
+| 组额度从 1,800 热更新到 100，在途的 80 个 Location 随后收到 busy | 共享额度按更新后的 100 窗口平滑衰减（不恢复旧的 1,800 窗口），后续成功反馈对称恢复到 100 后清空本轮记录 |
 | 健康 Provider 从 4 个增至 40 个再缩容，同一接入地址有两个 storage | 正常集群随最新观测扩缩窗口。缩容后占用超额时等待已有任务收尾。两个 storage 共用最新观测，较旧回包不能扩大或缩小窗口 |
 | 退避期间扩容，或健康节点数暂时未知 | 扩容保留当前冷却和已经收紧的额度，只有新轮次的成功反馈才能逐步放宽。超期观测退回单 Provider 基准，明确的空集群只允许一个 Location 探测 |
 | 调整起始退避和单次上限，连续返回 busy | 本地等待从起始值加抖动，增长到配置上限后仍可继续重试。Meta 建议更长等待时取建议值，若下一次重试无法在 30 秒总时限内启动，则停止该批重试 |
 | 带协议头的列表为空、含非法 GA、超限，或 Provider 已经开始执行但超时 | 空或非法列表无副作用。v1 的明确 busy 对应零次 Provider 下发。普通显式 Free 计入负载但仍可执行。已下发的超时与普通 429/5xx 均不会触发重试。用真实 spec 数确认空载时正常大小的批次可被接纳 |
 | 空载超大批次，或 URI 中含零、溢出、非法路径 | 超大批次获 400 和专属码，零下发、无原样重试、受影响的 Location 保留；非法 spec 可定位，空批零 HTTP，其他独立 Location 正常完成 |
-| 同一集群多个任务跨越一次调额，读者宽限期大于冷却期 | 首个本轮 busy 只收紧一次。此前准入的任务稍后返回 busy 或成功，都不能再次减半或提前放宽。压力解除后由新准入任务的实际成功逐轮恢复，受软字节额度阻挡的大 Location 可以单独推进 |
+| 同一集群多个任务跨越一次调额，读者宽限期大于冷却期 | 首个本轮 busy 只收紧一次。此前准入的任务稍后返回 busy 或成功，都不能再次衰减或提前放宽。压力解除后由新准入任务的实际成功逐轮对称恢复，受软字节额度阻挡的大 Location 可以单独推进 |
 | 同一任务的 Location A、B 分属两个 storage，A 成功，B 明确 busy | A 及时 CAD。只重发 B 的原批次，原 pending 最后释放一次。若重发返回普通错误，按既有规则收尾并记录可能未释放的对象 |
 | v1 首发或重发收到 200 success | 照常 CAD。只有 `provider_free_acknowledged=true` 产生成功反馈。全批缺路由、全批断连和旧 Meta 缺字段均保持当前额度 |
 | 同一 Location 混合旧分配和带身份的新分配，仅一批 busy | 只重发 busy 子批。重发携带原 GA 和原有身份，已完成的独立 Location 先 CAD，混合 Location 最后只 CAD 一次 |
@@ -162,9 +160,9 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 
 ### 按实例组在线切换
 
-`InstanceGroup.adaptive_reclaim_enabled` 同时控制三路。显式 `true` 开启，`false` 恢复原有删除方式，未设置时继承启动参数 `kvcm.cache_reclaimer.free_busy_enabled`，默认开启。用 [UpdateInstanceGroup](../api/admin_service.md#update-instance-group) 更新组配置即可生效，无需重启。
+`InstanceGroup.adaptive_reclaim_enabled` 同时控制三路。设为 `true`（未设置时默认开启）启用自适应回收，`false` 恢复原有删除方式。用 [UpdateInstanceGroup](../api/admin_service.md#update-instance-group) 更新组配置即可生效，无需重启。
 
-实例组顶层的 `adaptive_reclaim_locations_per_provider` 和 `adaptive_reclaim_bytes_per_provider` 可独立调整，后者以字节计。省略或设为 `0` 时，该项使用第 2 节的默认值。服务端计算额度时分别按集群硬上限封顶，保留原配置值。关闭自适应回收时这两项不生效。
+实例组顶层的 `adaptive_reclaim_locations_scale` 和 `adaptive_reclaim_bytes_scale` 可独立按倍率缩放后端上报的基准在途负载容量（省略或设为 `0` 时使用默认倍率 `1.0`）；`adaptive_reclaim_decay_factor` 控制每次收到明确 busy 时的乘性衰减系数（范围 `[0.5, 1.0]`，省略或设为 `0` 时使用默认值 `0.95`，最低衰减到初始基准窗口的一半，`1.0` 表示不降速）。服务端计算额度时分别按硬上限封顶，保留原配置值。关闭自适应回收时这三项不生效。
 
 Reclaimer 筛选一批候选时读取开关和额度，GC 在扫描下一批前读取，Trim 在调用开始时读取一次。更新前已接纳的任务继续执行，一次 Trim 的所有页沿用同一份配置。调大额度也要遵守集群当前的退避限制。
 
@@ -184,12 +182,12 @@ Reclaimer、GC 和 `TrimCache` 各自按批提交并标明来源，由 **`Schedu
 
 | 适用范围 | 计量内容 | 默认策略 |
 |---|---|---|
-| 单个目标 mempool，三路合计 | 在途 Location 数、待删数据字节数 | 硬上限为 24,576 个 Location、2 TiB。开启协议时按第 2 节的 Provider 数和 busy 反馈决定实际窗口 |
+| 单个目标物理存储，三路合计 | 在途 Location 数、待删数据字节数 | 硬上限复用 `pending_location_limit_per_group_type`（默认 300,000 个 Location）与 `pending_bytes_limit_per_group_type`（默认 2 TiB）。开启协议时按第 2 节的基准容量和 busy 反馈决定实际窗口 |
 | 单个删除来源 | 在途删除请求数、在途 Location 数、待删数据字节数 | 各项可独立封顶，数值 0 表示该项不限 |
 
 来源的在途请求数按 Executor 已接纳、尚未收尾的逻辑删除任务计量。同一任务按 storage 拆批或因 busy 多次重试，在适用的来源请求数上限中只占一个名额，原任务收尾时归还。各批次收尾时归还对应的 Location 和字节额度。
 
-每个 KVCM 进程独立记账。多个进程访问同一集群时，通过同一 Meta 的 busy 信号各自调整。非 Tair Mempool 的水位驱逐仍按实例组和基础存储类型计额，默认上限为 40,000 个 Location 和 2 TiB。
+每个 KVCM 进程独立记账。多个进程访问同一集群时，通过同一 Meta 的 busy 信号各自调整。关闭自适应回收或非自适应后端的水位驱逐按实例组和基础存储类型复用同一组硬上限（默认 300,000 个 Location 和 2 TiB）。
 
 Reclaimer 和 GC 在筛选候选时查询 Executor。额度不足时，两者按各自的扫描方式重访候选。
 
@@ -198,7 +196,7 @@ Reclaimer 和 GC 在筛选候选时查询 Executor。额度不足时，两者按
 
 实际准入由 Executor 记账一次。来源上限按本进程的逻辑任务统计，混合存储任务也占来源名额。目标位于 Tair Mempool 时，同时占用该集群的共享额度。同一来源跨集群提交时共用该来源的进程上限。
 
-PACE 存储适配代码从配置中提取集群接入地址，供 Executor 记账。优先取 `service_discovery_url`，为空时取 `domain`。计算记账键时忽略 Spectrum 的 `timeout`、`cache_time`、`retry_time` 和 VIPServer 的 `timeout`。仅这些参数不同的存储共用额度和冷却。其余查询参数保留，其中 Spectrum 的 `port` 会覆盖服务发现返回的端口。客户端仍用原配置连接。不同地址别名分别记账，缺少接入地址时按 storage 唯一名记账。[PACE 接入地址](../../src/master/data_storage/pace_reclaim_storage.cc) · [集群记账](../../src/master/manager/delete_admission.cc)
+Executor 按注册的存储唯一名（`storage/<unique_name>`）建立自适应流控桶并记账。[存储记账](../../src/master/manager/delete_admission.cc)
 
 任一路收到 Meta 的明确 busy 后，Executor 从下一次准入起收紧该集群的额度。此前已接纳、尚未发 Free 的批次按原计划执行。被 Meta 明确拒收的原批次沿用已占额度，按退避时间重试。
 
@@ -225,22 +223,18 @@ PACE 存储适配代码从配置中提取集群接入地址，供 Executor 记�
 
 每个子批按页内读到的 Location 申请额度，再按同一份值尝试标记为 `DELETING`。等待期间已消失或已变化的目标直接跳过。Trim 只对成功标记的目标执行删除，按实际删除结果收尾。若整批都跳过且元数据操作正常，这批直接成功。所有批次和元数据同步成功后，按原流程执行实例残留清理。
 
-### 旧配置迁移
+### 配置映射与硬上限复用
 
-开启自适应回收的组优先使用显式的新配置。缺少新值时，只自动转换计量单位和作用范围都等价的旧值。对于明确设置却无法等价转换的旧项，输出迁移提示及新配置的生效值，部署方可以按新口径重新配置。缺省项取新模型默认值。无论配置来自哪种写法，运行时均执行上述 Executor 准入逻辑。
-
-新配置使用前缀 `kvcm.delete_admission.`。下表是没有显式配置时的值，bytes 的配置单位为字节。
+自适应存储桶与原有的按实例组 × 基础存储类型桶统一复用 `kvcm.cache_reclaimer.pending_location_limit_per_group_type`（默认 `300,000`）和 `kvcm.cache_reclaimer.pending_bytes_limit_per_group_type`（默认 `2 TiB`）作为在途硬上限。各删除来源的独立上限使用前缀 `kvcm.delete_admission.`，下表为默认值（bytes 单位为字节）：
 
 | 作用范围 | 请求数 | Location 数 | bytes |
 |---|---:|---:|---:|
-| 单个 mempool 接入地址 | — | `cluster_locations=24576` | `cluster_bytes=2199023255552`（2 TiB） |
+| 单个物理存储 / 单 Group × BaseStorageType 硬上限 | — | `pending_location_limit_per_group_type=300000` | `pending_bytes_limit_per_group_type=2199023255552`（2 TiB） |
 | Reclaimer | `reclaimer_requests=1024` | `reclaimer_locations=0` | `reclaimer_bytes=4398046511104`（4 TiB） |
 | GC | `gc_requests=32` | `gc_locations=0` | `gc_bytes=0` |
 | Trim | `trim_requests=32` | `trim_locations=0` | `trim_bytes=0` |
 
-Reclaimer 的旧 `pending_delete_handler_limit`、`pending_bytes_limit` 分别映射到 `reclaimer_requests`、`reclaimer_bytes`。GC 的旧 `max_inflight_delete_requests` 映射到 `gc_requests`。显式的新来源值优先，包括 0。关闭自适应回收的组使用本节列出的原有上限。
-
-例如，旧的 `kvcm.cache_reclaimer.pending_location_limit_per_group_type=8000` 约束一个实例组、一种基础存储类型的水位驱逐。这个数无法推导出一个 mempool 能承受的三路总量。升级时若希望三路合计最多 8,000 个 Location，就显式把新共享上限设为 8,000。只提供这个旧值的部署会看到迁移提示，Tair Mempool 共享上限取新默认值。非 Tair Mempool 的水位驱逐继续用原组、类型上限，通过同一套准入逻辑执行。[旧配置的计量范围](cache_reclaimer_async_delete.md)
+Reclaimer 的 `pending_delete_handler_limit`、`pending_bytes_limit` 分别映射到 `reclaimer_requests`、`reclaimer_bytes`。GC 的 `max_inflight_delete_requests` 映射到 `gc_requests`。显式的 `kvcm.delete_admission.*` 来源值优先，包括 `0`。关闭自适应回收的组使用原有来源上限与同一组 `pending_*_limit_per_group_type` 硬上限。[异步删除配置的计量范围](cache_reclaimer_async_delete.md)
 
 ### RemoveCache 走普通 Free
 

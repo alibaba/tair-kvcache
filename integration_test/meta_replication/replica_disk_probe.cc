@@ -31,8 +31,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const auto &location = locations[0].begin()->second;
-    if (location->location_specs().size() != 1 || location->location_specs()[0].uri() != argv[4] ||
-        location->status() != CLS_SERVING) {
+    if (location->SpecCount() != 1 || location->SpecUriString(0) != argv[4] || location->status() != CLS_SERVING) {
         std::cerr << "replica location URI or finished-write status differs\n";
         return 1;
     }
