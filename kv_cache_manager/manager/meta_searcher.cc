@@ -25,6 +25,7 @@
 #include "kv_cache_manager/config/instance_info.h"
 #include "kv_cache_manager/data_storage/snapshot_uri_utils.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
+#include "kv_cache_manager/manager/migration_audit.h"
 #include "kv_cache_manager/meta/meta_indexer.h"
 #include "kv_cache_manager/metrics/metrics_collector.h"
 
@@ -2382,7 +2383,8 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     const std::vector<std::string> &requested_spec_names,
     const BlockMask &input_mask,
     const CheckLocDataExistFunc &check_loc_data_exist,
-    const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+    const std::string &audit_instance_id) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
@@ -2424,6 +2426,13 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
     CompactLocationsPerKey locations;
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, query_keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+
+    // Retain the pre-prune locations only during a diagnostic experiment.
+    // Once missing metadata is pruned, subsequent misses have a key but no GA.
+    CompactLocationsPerKey audit_locations;
+    if (MigrationAuditEnabled()) {
+        audit_locations = locations;
+    }
 
     StorageLocationExistResult storage_exist_result;
     if (check_storage_locations_exist) {
@@ -2570,6 +2579,74 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
                 out_locations[query_to_output_index[i]].push_back(std::move(merged));
                 base_hits[i] = true;
             }
+        }
+    }
+
+    if (MigrationAuditEnabled()) {
+        for (size_t i = 0; i < valid_key_count; ++i) {
+            const auto &selected = out_locations[query_to_output_index[i]];
+            bool has_unavailable = false;
+            for (const auto &loc : audit_locations[i]) {
+                has_unavailable |=
+                    loc && (storage_exist_result.IsMissing(loc.get()) || storage_exist_result.IsUnknown(loc.get()));
+            }
+            if (!selected.empty() && !has_unavailable) {
+                continue; // Ordinary successful reads do not need verbose logs.
+            }
+            LogMigrationAudit(
+                "lookup_result",
+                audit_instance_id,
+                query_keys[i],
+                request_context->trace_id(),
+                [&](MigrationAuditWriter &writer) {
+                    AuditString(writer, "result", selected.empty() ? "miss" : "hit_with_unavailable_location");
+                    AuditString(writer, "metadata_result", result.error_codes[i] == EC_NOENT ? "no_entry" : "ok");
+                    AuditString(writer,
+                                "requested_spec",
+                                requested_spec_names.empty() ? "" : requested_spec_names[query_to_output_index[i]]);
+                    writer.Key("candidates");
+                    writer.StartArray();
+                    for (const auto &loc : audit_locations[i]) {
+                        if (!loc) {
+                            continue;
+                        }
+                        writer.StartObject();
+                        AuditString(writer, "location_id", loc->id());
+                        writer.Key("location_status");
+                        writer.Int(static_cast<int>(loc->status()));
+                        const bool ordinary_serving =
+                            loc->status() == CLS_SERVING && !IsEventReportStorageType(loc->type());
+                        AuditString(writer,
+                                    "storage_probe",
+                                    !ordinary_serving || !check_storage_locations_exist ? "not_probed"
+                                    : storage_exist_result.IsMissing(loc.get())         ? "missing"
+                                    : storage_exist_result.IsUnknown(loc.get())         ? "unknown"
+                                                                                        : "might_exist");
+                        AuditSpecs(writer, "specs", loc->location_specs());
+                        writer.Key("confirmed_missing_uris");
+                        writer.StartArray();
+                        const auto missing = storage_exist_result.audit_missing_uris.find(loc.get());
+                        if (missing != storage_exist_result.audit_missing_uris.end()) {
+                            for (const auto &uri : missing->second) {
+                                writer.StartObject();
+                                AuditUri(writer, StandardUri(uri));
+                                writer.EndObject();
+                            }
+                        }
+                        writer.EndArray();
+                        writer.EndObject();
+                    }
+                    writer.EndArray();
+                    writer.Key("selected");
+                    writer.StartArray();
+                    for (const auto &loc : selected) {
+                        writer.StartObject();
+                        AuditString(writer, "location_id", loc->id());
+                        AuditSpecs(writer, "specs", loc->location_specs());
+                        writer.EndObject();
+                    }
+                    writer.EndArray();
+                });
         }
     }
 

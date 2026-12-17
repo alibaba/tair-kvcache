@@ -16,6 +16,7 @@
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/config/migration_strategy.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
+#include "kv_cache_manager/manager/migration_audit.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 
 namespace kv_cache_manager {
@@ -104,14 +105,15 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
         m_window_expired_total_ = metrics_registry_->GetCounter("replication.window_expired_total");
     }
     KVCM_LOG_INFO("ReplicationTrigger constructed: enabled=%d max_concurrency=%d batch_size=%d min_remaining_ms=%ld "
-                  "fallback_grace_ms=%ld mark_dedup_capacity=%ld queue_capacity=%d",
+                  "fallback_grace_ms=%ld mark_dedup_capacity=%ld queue_capacity=%d audit_enabled=%d",
                   enabled_ ? 1 : 0,
                   max_concurrency_,
                   batch_size_,
                   static_cast<long>(min_remaining_ms_),
                   static_cast<long>(fallback_grace_ms_),
                   static_cast<long>(mark_dedup_capacity_),
-                  queue_capacity_);
+                  queue_capacity_,
+                  MigrationAuditEnabled() ? 1 : 0);
 }
 
 ReplicationTrigger::~ReplicationTrigger() { Stop(); }
@@ -375,7 +377,20 @@ void ReplicationTrigger::OnCacheLocationsServed(const std::string &instance_id,
             task.trace_id = trace_id;
             task.src_specs = candidate.location->location_specs();
             task.src_create_time = candidate.location->create_time();
-            EnqueueTask(std::move(task));
+            const auto enqueue_result = EnqueueTask(std::move(task));
+            if (enqueue_result != EnqueueResult::kDuplicate) {
+                LogMigrationAudit(
+                    "replica_candidate", instance_id, candidate.block_key, trace_id, [&](MigrationAuditWriter &writer) {
+                        AuditString(writer, "src_location_id", candidate.location->id());
+                        AuditString(writer,
+                                    "result",
+                                    enqueue_result == EnqueueResult::kAccepted ? "enqueued"
+                                                                               : "queue_or_dedup_capacity");
+                        writer.Key("deadline_ms");
+                        writer.Int64(deadline_ms);
+                        AuditSpecs(writer, "source_specs", candidate.location->location_specs());
+                    });
+            }
         }
     }
 }
@@ -421,6 +436,16 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
     for (auto &task : batch) {
         // 窗口截断必须在任何分配之前完成：否则 SIGKILL 边界上会留下已分配却从未拷贝的目标 GA。
         if (now_ms + min_remaining_ms_ > task.deadline_ms) {
+            LogMigrationAudit(
+                "replica_skipped", task.instance_id, task.block_key, task.trace_id, [&](MigrationAuditWriter &writer) {
+                    AuditString(writer, "src_location_id", task.src_location_id);
+                    AuditString(writer, "reason", "draining_window_too_short");
+                    writer.Key("remaining_ms");
+                    writer.Int64(task.deadline_ms - now_ms);
+                    writer.Key("min_remaining_ms");
+                    writer.Int64(min_remaining_ms_);
+                    AuditSpecs(writer, "source_specs", task.src_specs);
+                });
             ++window_expired;
             EraseDedup(task.instance_id, task.block_key);
             continue;
@@ -472,6 +497,16 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
             continue;
         }
         // 其余（含 EC_OUT_OF_LIMIT 背压）按终态失败处理：清掉去重键，让后续读能重新触发。
+        if (ec != EC_OUT_OF_LIMIT) {
+            LogMigrationAudit("replica_submit_rejected",
+                              submitted_keys[i].first,
+                              submitted_keys[i].second,
+                              trace_id,
+                              [&](MigrationAuditWriter &writer) {
+                                  writer.Key("error_code");
+                                  writer.Int(static_cast<int>(ec));
+                              });
+        }
         EraseDedup(submitted_keys[i].first, submitted_keys[i].second);
     }
 }
