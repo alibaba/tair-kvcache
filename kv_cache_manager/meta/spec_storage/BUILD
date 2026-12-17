@@ -7,7 +7,7 @@ cc_library(
 
 label_flag(
     name = "spec_storage_extension",
-    build_setting_default = "//open_source/kv_cache_manager/meta/spec_storage:spec_storage_extension",
+    build_setting_default = "//stub_source/kv_cache_manager/meta/spec_storage:spec_storage_extension",
 )
 
 cc_library(
