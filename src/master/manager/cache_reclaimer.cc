@@ -291,15 +291,13 @@ std::uint64_t CacheReclaimer::GetPredictedDeletedKeys(const std::string &instanc
 }
 
 void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcept {
-    for (const auto &pending_location : handler.pending_locations_) {
-        const auto [_, inserted] = pending_locations_.insert(pending_location);
-        if (!inserted) {
+    pending_locations_.InsertBatch(
+        handler.ins_id_, handler.pending_locations_, [&handler](const PendingBlockLocation &pending_location) {
             KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
-                           pending_location.instance_id.c_str(),
+                           handler.ins_id_.c_str(),
                            pending_location.block_key,
                            pending_location.location_id.c_str());
-        }
-    }
+        });
 
     for (std::size_t idx = 0; idx < handler.bytes_by_type_.size(); ++idx) {
         const auto type = static_cast<DataStorageType>(idx);
@@ -372,9 +370,7 @@ void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept 
 
     DisableCredit(handler, nullptr);
 
-    for (const auto &pending_location : handler.pending_locations_) {
-        pending_locations_.erase(pending_location);
-    }
+    pending_locations_.EraseBatch(handler.ins_id_, handler.pending_locations_);
     for (std::size_t idx = 0; idx < handler.location_counts_by_type_.size(); ++idx) {
         if (handler.location_counts_by_type_[idx] == 0 && handler.bytes_by_type_[idx] == 0) {
             continue;
@@ -1650,9 +1646,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
         return cold_storages.count(std::string(hostname)) > 0;
     };
-    const auto is_pending_location = [this, &ins_id](const std::int64_t block_key,
-                                                     const std::string &location_id) -> bool {
-        return pending_locations_.find(PendingLocationKey{ins_id, block_key, location_id}) != pending_locations_.end();
+    const auto pending = pending_locations_.FindInstance(ins_id);
+    const auto is_pending_location = [pending](const std::int64_t block_key, const std::string &location_id) -> bool {
+        return pending.Contains(block_key, location_id);
     };
     const auto cold_locations_cover_specs =
         [&is_pending_location, &loc_on_cold_storage](
@@ -2022,13 +2018,12 @@ bool CacheReclaimer::BuildMigrationCandidateBatch(const std::shared_ptr<RequestC
 std::vector<std::vector<std::string>>
 CacheReclaimer::SnapshotPendingLocations(const std::string &instance_id, const std::vector<std::int64_t> &batch) const {
     std::vector<std::vector<std::string>> snapshot(batch.size());
+    const auto pending = pending_locations_.FindInstance(instance_id);
+    if (!pending) {
+        return snapshot;
+    }
     for (std::size_t block_idx = 0; block_idx < batch.size(); ++block_idx) {
-        const auto block_key = batch[block_idx];
-        auto it = pending_locations_.lower_bound(PendingLocationKey{instance_id, block_key, ""});
-        while (it != pending_locations_.end() && it->instance_id == instance_id && it->block_key == block_key) {
-            snapshot[block_idx].push_back(it->location_id);
-            ++it;
-        }
+        pending.SnapshotBlock(batch[block_idx], snapshot[block_idx]);
     }
     return snapshot;
 }
@@ -2113,35 +2108,44 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     std::uint64_t blk_count = 0;
     std::uint64_t loc_count = 0;
     CacheLocationDelRequest final_req{ins_id, {}, {}, req.delay};
-    std::vector<PendingLocationKey> pending_locations;
-    std::set<PendingLocationKey> request_pending_locations;
+    final_req.block_keys.reserve(req.block_keys.size());
+    final_req.location_ids.reserve(req.location_ids.size());
+    if (!req.expected_location_values.empty()) {
+        final_req.expected_location_values.reserve(req.expected_location_values.size());
+    }
+    std::vector<PendingBlockLocation> pending_locations;
+    pending_locations.reserve(req.block_keys.size());
+    PendingLocationIndex::BlockMap request_pending_locations;
+    request_pending_locations.reserve(req.block_keys.size());
+    const auto pending = pending_locations_.FindInstance(ins_id);
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
+            const std::int64_t block_key = req.block_keys[i];
             blk_count = SaturatingAdd(blk_count, 1);
             loc_count = SaturatingAdd(loc_count, req.location_ids[i].size());
-            final_req.block_keys.emplace_back(req.block_keys[i]);
+            final_req.block_keys.emplace_back(block_key);
             final_req.location_ids.emplace_back(req.location_ids[i]);
             if (!req.expected_location_values.empty()) {
                 final_req.expected_location_values.push_back(req.expected_location_values[i]);
             }
+            auto &seen_slot = request_pending_locations[block_key];
             for (const auto &location_id : req.location_ids[i]) {
-                PendingLocationKey pending_location{ins_id, req.block_keys[i], location_id};
-                if (!request_pending_locations.insert(pending_location).second) {
+                if (!seen_slot.Insert(location_id)) {
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing duplicate location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                if (pending_locations_.find(pending_location) != pending_locations_.end()) {
+                if (pending.Contains(block_key, location_id)) {
                     METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                     LOG_WITH_ID(WARN,
                                 "skip reclaim request containing pending location, block: [%ld], location: [%s]",
-                                req.block_keys[i],
+                                block_key,
                                 location_id.c_str());
                     return false;
                 }
-                pending_locations.emplace_back(std::move(pending_location));
+                pending_locations.push_back({block_key, location_id});
             }
         }
     }
@@ -3094,7 +3098,7 @@ CacheReclaimer::DeleteHandler::DeleteHandler(std::shared_ptr<RequestContext> req
                                              std::string ins_gr,
                                              const std::uint64_t blk_count,
                                              const std::uint64_t loc_count,
-                                             std::vector<PendingLocationKey> pending_locations,
+                                             std::vector<PendingBlockLocation> pending_locations,
                                              BytesByStorageType bytes_by_type,
                                              CountsByStorageType location_counts_by_type,
                                              const std::uint64_t predicted_deleted_keys,
