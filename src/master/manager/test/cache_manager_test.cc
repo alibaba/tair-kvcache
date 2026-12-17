@@ -15191,15 +15191,16 @@ TEST_F(SnapshotBatchTest, CommitsOnlyAfterLastBatchAndKeepsAllMediaOfAKeyTogethe
     const std::pair<ErrorCode, proto::meta::ReportEventResponse> baseline =
         CallReportEvent(MakeSnapshotRequest(host_, {}), "batch_commit_baseline");
     ASSERT_EQ(EC_OK, baseline.first);
-    KeyVector keys{101, 103, 105};
-    std::vector<std::vector<int32_t>> batches;
-    for (int64_t candidate = 105; candidate < 4096; ++candidate) {
-        keys[2] = candidate;
-        batches = indexer_->GetWriteBatches(keys);
-        if (batches.size() > 1u) {
-            break;
+    // Batches never split a shard. Pick distinct shards even when the host seed changes.
+    KeyVector keys;
+    std::set<int32_t> shards;
+    for (int64_t key = 101; keys.size() < 3 && key < 4096; ++key) {
+        if (shards.insert(indexer_->GetMutexShardIndex(key)).second) {
+            keys.push_back(key);
         }
     }
+    ASSERT_EQ(3u, keys.size());
+    const auto batches = indexer_->GetWriteBatches(keys);
     ASSERT_GT(batches.size(), 1u);
     proto::meta::ReportEventRequest request =
         MakeSnapshotRequest(host_, {{keys[2], "e"}, {keys[0], "a"}, {keys[1], "c"}});
