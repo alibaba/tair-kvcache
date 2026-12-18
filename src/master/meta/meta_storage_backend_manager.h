@@ -170,6 +170,10 @@ public:
                                  int64_t limit,
                                  std::string &out_next_cursor,
                                  KeyTypeVec &out_keys) noexcept;
+    ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
+                                   const std::string &cursor,
+                                   std::string &next_cursor,
+                                   bool &has_keys) noexcept;
     // Scan the in-memory cache when dual-backend metadata is configured;
     // single-backend deployments scan their only persistent backend.
     ErrorCode ScanLocationsForMaintenance(RequestContext *request_context,
@@ -196,6 +200,9 @@ public:
     // Apply the maintenance yield only to a complete Local reclaim source.
     size_t TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept;
 
+    ErrorCode BindIdleMetadata(const std::string &registration, uint64_t epoch, bool pending) noexcept {
+        return persistent_backend_->BindIdleMetadata(registration, epoch, pending);
+    }
     ErrorCode PutMetaData(const FieldMap &field_maps) noexcept;
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept;
     ErrorCode DeleteMetaData() noexcept;

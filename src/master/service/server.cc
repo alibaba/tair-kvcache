@@ -13,8 +13,11 @@
 #include "src/master/common/string_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/coordination_redis_backend.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
+#include "src/master/config/redis_idle_reclaim.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/event_publishers_config.h"
@@ -87,6 +90,12 @@ bool Server::Init(const ServerConfig &config) {
     }
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
+    ConfigurePromotion();
+    if (idle_redis_) {
+        cache_manager_->EnableIdleInstanceReclaim(idle_redis_);
+    } else if (dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
+        cache_manager_->EnableIdleInstanceReclaim();
+    }
     CacheReclaimerAsyncDeleteConfig async_delete_config;
     async_delete_config.inflight_delete_timeout_ms = config_.GetCacheReclaimerInflightDeleteTimeoutMs();
     async_delete_config.pending_location_limit_per_group_type =
@@ -183,7 +192,12 @@ bool Server::Init(const ServerConfig &config) {
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    ErrorCode ec = registry_manager_->DoRecover();
+    const auto epoch = idle_epoch_.load();
+    if (idle_redis_ && !idle_redis_->Begin(epoch)) {
+        KVCM_LOG_WARN("cannot establish idle reclaim writer for epoch[%lu]", epoch);
+        return false;
+    }
+    ErrorCode ec = idle_redis_ ? registry_manager_->RecoverWithIdleFence(epoch) : registry_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
         return false;
@@ -210,6 +224,7 @@ bool Server::OnBecomeLeader() {
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
+    cache_manager_->StartIdleInstanceReclaim();
 
     // Starting workers can join previous threads, so keep it outside the
     // elector's fast transition callback. Admission opens only for this epoch.
@@ -218,6 +233,7 @@ bool Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready]() {
+            cache_manager_->AllowIdleInstanceReclaim();
             meta_impl_->EnableLeaderOnlyRequests();
             if (kv_meta_manager_ && kv_meta_ready) {
                 kv_meta_impl_->EnableLeaderOnlyRequests();
@@ -244,6 +260,7 @@ void Server::OnNoLongerLeader() {
         optimizer_event_service_->DisableSubscriptions();
     }
     cache_manager_->RequestStopCacheGarbageCollector();
+    cache_manager_->RequestStopIdleInstanceReclaim();
     cache_manager_->PauseReclaimer();
 
     meta_impl_->DisableLeaderOnlyRequests();
@@ -257,6 +274,7 @@ void Server::OnNoLongerLeader() {
     admin_impl_->WaitForAllLeaderOnlyRequestsToComplete();
 
     cache_manager_->JoinCacheGarbageCollector();
+    cache_manager_->JoinIdleInstanceReclaim();
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
     cache_manager_->StopMigrationManager();
@@ -269,6 +287,9 @@ void Server::OnNoLongerLeader() {
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager DoCleanup failed");
+    }
+    if (idle_redis_ && (ec != EC_OK || !idle_redis_->End())) {
+        KVCM_LOG_WARN("cannot confirm idle reclaim writer drain, keeping automatic removal fenced");
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {
@@ -616,9 +637,9 @@ bool Server::CreateLeaderElector() {
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
-    ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
+        cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
         if (kv_meta_impl_) {
@@ -653,6 +674,13 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
+    auto redis = std::dynamic_pointer_cast<CoordinationRedisBackend>(coordination_backend_);
+    if (redis && registry_manager_->HasRedisRegistry()) {
+        idle_redis_ = std::make_shared<RedisIdleReclaim>(redis, kLeaderLockKey, leader_elector_->GetSelfNodeID());
+        leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); },
+                                                 [this](uint64_t epoch, bool) { idle_epoch_.store(epoch); });
+        return;
+    }
     leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
 }
 

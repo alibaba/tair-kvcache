@@ -689,6 +689,21 @@ ErrorCode MetaAsyncRedisBackend::ScanKeys(std::optional<int32_t> shard_idx,
     return StripPrefixInKeys(cache_key_prefix_, instance_id_, full_keys, out_keys) ? EC_OK : EC_ERROR;
 }
 
+ErrorCode MetaAsyncRedisBackend::ProbeIdleReclaimKeys(RequestContext * /*request_context*/,
+                                                      const std::string &cursor,
+                                                      std::string &next_cursor,
+                                                      bool &has_keys) noexcept {
+    auto handle = read_client_pool_->AcquireClient(timeout_ms_);
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    std::vector<std::string> keys;
+    const auto ec = handle->Scan(
+        EscapeRedisScanPrefix(cache_key_prefix_), cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/2000);
+    has_keys = !keys.empty();
+    return ec;
+}
+
 ErrorCode MetaAsyncRedisBackend::ScanLocationsForMaintenance(RequestContext *request_context,
                                                              const std::string &cursor,
                                                              const int64_t limit,
@@ -870,6 +885,18 @@ bool MetaAsyncRedisBackend::ShouldLogReclaimLruWarning(size_t sampled_count,
     return true;
 }
 
+ErrorCode
+MetaAsyncRedisBackend::BindIdleMetadata(const std::string &registration, uint64_t epoch, bool pending) noexcept {
+    auto handle = read_client_pool_->AcquireClient(timeout_ms_);
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    metadata_fence_ = {registration, std::to_string(epoch)};
+    bool ok = false;
+    handle->BatchWrite({metadata_fence_.Command(metadata_key_, pending ? "resume" : "bind")}, ok);
+    return ok ? EC_OK : EC_ERROR;
+}
+
 ErrorCode MetaAsyncRedisBackend::PutMetaData(const FieldMap &field_map) noexcept {
     if (memory_primary_) {
         if (!ReserveQueueCapacity(0, 0, true)) {
@@ -886,6 +913,11 @@ ErrorCode MetaAsyncRedisBackend::PutMetaData(const FieldMap &field_map) noexcept
         KVCM_INTERVAL_LOG_WARN(
             10, "async redis put metadata fail, fail to acquire client, instance[%s]", instance_id_.c_str());
         return EC_TIMEOUT;
+    }
+    if (!metadata_fence_.registration.empty()) {
+        bool ok = false;
+        handle->BatchWrite({metadata_fence_.Command(metadata_key_, "put", field_map)}, ok);
+        return ok ? EC_OK : EC_ERROR;
     }
     auto error_codes = handle->Set({metadata_key_}, {field_map});
     if (error_codes.empty()) {
@@ -916,6 +948,11 @@ ErrorCode MetaAsyncRedisBackend::DeleteMetaData() noexcept {
     auto handle = read_client_pool_->AcquireClient(timeout_ms_);
     if (!handle) {
         return EC_TIMEOUT;
+    }
+    if (!metadata_fence_.registration.empty()) {
+        bool ok = false;
+        handle->BatchWrite({metadata_fence_.Command(metadata_key_, "delete")}, ok);
+        return ok ? EC_OK : EC_ERROR;
     }
     const auto results = handle->Delete({metadata_key_});
     if (results.size() != 1) {
@@ -1035,7 +1072,11 @@ void MetaAsyncRedisBackend::CompileWriteOp(WriteOp &op, std::vector<CmdArgs> &cm
         RedisClient::BuildHashDeleteCmds(full_keys, op.field_names_vec, cmds);
         break;
     case WriteOpType::kPutMetaData:
-        RedisClient::BuildSetCmds({metadata_key_}, op.field_maps, cmds);
+        if (metadata_fence_.registration.empty()) {
+            RedisClient::BuildSetCmds({metadata_key_}, op.field_maps, cmds);
+        } else {
+            cmds.push_back(metadata_fence_.Command(metadata_key_, "put", op.field_maps.front()));
+        }
         break;
     }
     op.locations.clear();

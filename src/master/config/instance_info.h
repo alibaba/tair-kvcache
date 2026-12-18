@@ -155,6 +155,13 @@ public:
     const std::vector<LocationSpecGroup> &location_spec_groups() const { return location_spec_groups_; }
     int32_t default_query_type() const { return default_query_type_; }
     State state() const { return state_; }
+    const std::string &registration_id() const { return registration_id_; }
+    uint64_t registration_epoch() const { return registration_epoch_; }
+    void BindRegistration(uint64_t epoch, const std::string &id) {
+        registration_epoch_ = epoch;
+        registration_id_ = id;
+    }
+    const std::string &idle_removal_id() const { return idle_removal_id_; }
     void set_quota_group_name(const std::string &quota_group_name) { quota_group_name_ = quota_group_name; }
     void set_instance_group_name(const std::string &instance_group_name) { instance_group_name_ = instance_group_name; }
     void set_instance_id(const std::string &instance_id) { instance_id_ = instance_id; }
@@ -169,6 +176,7 @@ public:
     }
     void set_default_query_type(int32_t default_query_type) { default_query_type_ = default_query_type; }
     void set_state(State state) { state_ = state; }
+    void set_idle_removal_id(const std::string &id) { idle_removal_id_ = id; }
     // Returns field names that differ from the given values.
     // Returns empty vector if all fields match.
     [[nodiscard]] std::vector<std::string> MismatchFields(int32_t block_size,
@@ -212,6 +220,9 @@ private:
     std::vector<LocationSpecGroup> location_spec_groups_;
     int32_t default_query_type_{0};
     State state_{State::kServing};
+    std::string registration_id_;
+    uint64_t registration_epoch_ = 0;
+    std::string idle_removal_id_;
 };
 
 using InstanceInfoConstPtr = std::shared_ptr<const InstanceInfo>;

@@ -21,6 +21,7 @@ flowchart TD
     meta --> config["config（注册表/选主）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
+    manager -->|"静默回收的实例登记、远端访问及删除校验"| config
     manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
 
     manager --> event["event"]

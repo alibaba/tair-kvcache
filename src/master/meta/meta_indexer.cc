@@ -168,6 +168,9 @@ public:
         }
     }
     ~ScopedBatchLock() {
+        if (indexer_.idle_reclaim_revision_.load() != 0) {
+            indexer_.idle_reclaim_revision_.fetch_add(1);
+        }
         if (out_lock_hold_time_us_ != nullptr) {
             *out_lock_hold_time_us_ += std::max<int64_t>(0, TimestampUtil::GetCurrentTimeUs() - lock_acquired_time_us_);
         }
@@ -314,6 +317,15 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
         return ec;
     }
 
+    if (instance_info_ && !instance_info_->registration_id().empty()) {
+        ec = backend_manager_->BindIdleMetadata(instance_info_->registration_id(),
+                                                instance_info_->registration_epoch(),
+                                                instance_info_->state() == InstanceInfo::State::kDeleting);
+        if (ec != EC_OK) {
+            backend_manager_.reset();
+            return ec;
+        }
+    }
     storage_usage_data_.Reset();
     ec = RecoverMetaData();
     if (ec != EC_OK && ec != EC_NOENT) {
@@ -2460,6 +2472,18 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
+
+uint64_t MetaIndexer::BeginIdleReclaimProbe() noexcept {
+    uint64_t revision = 0;
+    return idle_reclaim_revision_.compare_exchange_strong(revision, 1) ? 1 : revision;
+}
+
+ErrorCode MetaIndexer::ProbeIdleReclaimKeys(RequestContext *request_context,
+                                            const std::string &cursor,
+                                            std::string &next_cursor,
+                                            bool &has_keys) noexcept {
+    return backend_manager_->ProbeIdleReclaimKeys(request_context, cursor, next_cursor, has_keys);
+}
 
 MetaStorageBackend::AsyncWriteStats MetaIndexer::GetAsyncWriteStats() noexcept {
     return backend_manager_->GetAsyncWriteStats();

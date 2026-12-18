@@ -492,6 +492,17 @@ public:
         return EC_UNIMPLEMENTED;
     }
 
+    // Persistent backends must opt in with a scan that covers the entire instance.
+    virtual ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
+                                           const std::string &cursor,
+                                           std::string &next_cursor,
+                                           bool &has_keys) noexcept {
+        KeyTypeVec keys;
+        const auto ec = ListKeys(request_context, cursor, 256, next_cursor, keys);
+        has_keys = !keys.empty();
+        return ec;
+    }
+
     // Scan keys and their full CacheLocationMap for background maintenance.
     // Unlike the online ListKeys/GetLocations path, this operation must not
     // update access/LRU/revisit state or populate another cache tier.
@@ -569,6 +580,7 @@ public:
     // 写入/更新 MetaIndexer 元数据。
     // @param field_maps  要写入的元数据 field→value
     // @return EC_OK 成功；EC_ERROR 写入失败
+    virtual ErrorCode BindIdleMetadata(const std::string &, uint64_t, bool) noexcept { return EC_OK; }
     virtual ErrorCode PutMetaData(const FieldMap &field_maps) noexcept = 0;
 
     // 读取 MetaIndexer 元数据。
