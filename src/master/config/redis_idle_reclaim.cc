@@ -1,6 +1,10 @@
 #include "src/master/config/redis_idle_reclaim.h"
 
+#include <chrono>
+#include <system_error>
+
 #include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/coordination_redis_backend.h"
 
@@ -12,6 +16,17 @@ RedisIdleReclaim::RedisIdleReclaim(std::shared_ptr<CoordinationRedisBackend> bac
     : backend_(std::move(backend)), owner_(owner) {
     const auto epoch = backend_->GetRedisEpochKey(lock);
     keys_ = {backend_->GetRedisLockKey(lock), epoch, epoch + ":idle_activity", epoch + ":idle_writers"};
+}
+
+RedisIdleReclaim::~RedisIdleReclaim() {
+    if (release_thread_.joinable()) {
+        {
+            std::lock_guard lock(release_mutex_);
+            stopping_ = true;
+        }
+        release_cv_.notify_one();
+        release_thread_.join();
+    }
 }
 
 ErrorCode RedisIdleReclaim::RecordDiscovery(const std::string &id) const {
@@ -87,7 +102,7 @@ bool RedisIdleReclaim::Begin(uint64_t epoch) {
     return epoch && Execute({"begin"}, result) && result == "ok";
 }
 
-bool RedisIdleReclaim::End() {
+bool RedisIdleReclaim::ReleaseWriter(const Writer &writer) {
     auto client = backend_->AcquireClient();
     std::string result;
     static const std::string script = R"(
@@ -96,7 +111,43 @@ bool RedisIdleReclaim::End() {
         end
         return 'ok'
     )";
-    return client && client->Eval(script, {keys_[3]}, {epoch_, writer_}, result) == EC_OK;
+    return client && client->Eval(script, {keys_[3]}, {writer.first, writer.second}, result) == EC_OK && result == "ok";
+}
+
+bool RedisIdleReclaim::End() {
+    if (ReleaseWriter({epoch_, writer_})) {
+        return true;
+    }
+    // A follower may never receive a discovery or become leader again.
+    // Start one retry worker on demand. An empty queue means it has exited.
+    std::unique_lock lock(release_mutex_);
+    releases_.emplace_back(epoch_, writer_);
+    if (releases_.size() == 1 || !release_thread_.joinable()) {
+        lock.unlock();
+        if (release_thread_.joinable()) {
+            release_thread_.join();
+        }
+        try {
+            release_thread_ = std::thread(&RedisIdleReclaim::RetryReleases, this);
+        } catch (const std::system_error &e) { KVCM_LOG_WARN("cannot start idle writer release retry: %s", e.what()); }
+    }
+    return false;
+}
+
+void RedisIdleReclaim::RetryReleases() {
+    auto delay = std::chrono::seconds(2);
+    std::unique_lock lock(release_mutex_);
+    while (!releases_.empty() && !release_cv_.wait_for(lock, delay, [this] { return stopping_; })) {
+        const auto writer = releases_.front();
+        lock.unlock();
+        const bool released = ReleaseWriter(writer);
+        lock.lock();
+        delay = std::chrono::seconds(released ? 2 : 10);
+        if (released) {
+            releases_.pop_front();
+            KVCM_LOG_INFO("released drained idle writer for epoch[%s]", writer.first.c_str());
+        }
+    }
 }
 
 bool RedisIdleReclaim::Refresh(const std::unordered_set<std::string> &ids, std::vector<std::string> &changed) {

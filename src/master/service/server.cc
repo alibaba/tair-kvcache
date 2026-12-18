@@ -288,8 +288,8 @@ void Server::OnNoLongerLeader() {
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager DoCleanup failed");
     }
-    if (idle_redis_ && (ec != EC_OK || !idle_redis_->End())) {
-        KVCM_LOG_WARN("cannot confirm idle reclaim writer drain, keeping automatic removal fenced");
+    if (idle_redis_ && ec == EC_OK && !idle_redis_->End()) {
+        KVCM_LOG_WARN("idle reclaim writer drained locally, Redis release pending");
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {

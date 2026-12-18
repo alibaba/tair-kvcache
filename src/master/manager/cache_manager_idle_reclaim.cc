@@ -214,6 +214,10 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
         bool has_keys = false;
         std::string next_cursor;
         const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
+        if (ec == EC_UNIMPLEMENTED && probe.group) {
+            // An unsupported backend is a skip. Pending removals still need a visible failure.
+            return false;
+        }
         if (ec != EC_OK || (!has_keys && next_cursor.empty())) {
             RecordIdleReclaimResult(metrics_registry_.get(), "scan_failed");
             KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,

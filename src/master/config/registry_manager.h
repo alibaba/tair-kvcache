@@ -94,6 +94,7 @@ public:
     ErrorCode CompleteRemoveInstance(const std::string &instance_id);
     bool IsInstanceRemovalRetired(const std::string &instance_id) const;
     std::shared_ptr<const InstanceInfo> GetRemovingInstanceInfo(const std::string &instance_id) const;
+    // Only actionable removals. Stale HA entries still fence registration until cleanup.
     std::vector<std::shared_ptr<const InstanceInfo>> ListRemovingInstanceInfos() const;
     std::shared_ptr<const InstanceInfo> GetInstanceInfo(RequestContext *request_context,
                                                         const std::string &instance_id);
@@ -150,6 +151,7 @@ private:
     struct RemovingInstanceEntry {
         std::shared_ptr<InstanceInfo> info;
         bool retired = false;
+        bool stale = false;
     };
     // 需要清理 - DoRecoverOnce 从持久化删除意图中恢复。
     std::unordered_map<std::string, RemovingInstanceEntry> removing_instance_infos_;
@@ -157,6 +159,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置
     std::unique_ptr<RegistryStorageBackend> storage_;
+    // 需要清理 - 仅当前 Redis HA 任期使用，DoCleanup 时与实例记录一起重置。
     RegistryRedisBackend *idle_registry_ = nullptr;
     uint64_t idle_epoch_ = 0;
     // 无需清理 - 不包含数据

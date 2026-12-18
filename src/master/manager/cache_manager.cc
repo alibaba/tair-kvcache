@@ -6069,6 +6069,7 @@ ErrorCode CacheManager::DoCleanup() {
     if (write_location_manager_) {
         write_location_manager_->DoCleanup();
     }
+    std::map<std::string, std::shared_ptr<MetaIndexer>> draining;
     {
         std::unique_lock lifecycle_guard(metrics_lifecycle_->mut_);
         // New requests must bind fresh lifetime handles after recovery. Late
@@ -6080,6 +6081,12 @@ ErrorCode CacheManager::DoCleanup() {
         }
         if (meta_searcher_manager_) {
             meta_searcher_manager_->DoCleanup();
+        }
+        if (idle_redis_ && meta_indexer_manager_) {
+            // Exclude metrics snapshots while detaching. Retain all indexers
+            // here so that SyncAll and destruction run outside the write lock.
+            draining = meta_indexer_manager_->GetIndexers();
+            meta_indexer_manager_->DoCleanup();
         }
         if (metrics_registry_) {
             for (const auto &name : {SCOPED_METRICS_NAME_(CacheManagerInstanceMetricsCollector,
@@ -6098,18 +6105,15 @@ ErrorCode CacheManager::DoCleanup() {
         }
     }
     bool drained = true;
-    if (meta_indexer_manager_) {
-        if (idle_redis_) {
-            // This snapshot and the manager should be the only remaining
-            // owners after admission, background tasks and searchers drain.
-            for (const auto &[id, indexer] : meta_indexer_manager_->GetIndexers()) {
-                if (indexer.use_count() != 2 || !indexer->SyncAll()) {
-                    KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s]", id.c_str());
-                    drained = false;
-                    break;
-                }
-            }
+    for (const auto &[id, indexer] : draining) {
+        if (indexer.use_count() != 1 || !indexer->SyncAll()) {
+            KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s]", id.c_str());
+            drained = false;
+            break;
         }
+    }
+    draining.clear();
+    if (!idle_redis_ && meta_indexer_manager_) {
         meta_indexer_manager_->DoCleanup();
     }
     if (metrics_recorder_) {

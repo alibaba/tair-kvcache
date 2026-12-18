@@ -32,6 +32,7 @@ struct RedisMetadataFence {
                 return redis.error_reply('stale metadata owner')
             end
             if op == 'delete' then return redis.call('DEL', key) end
+            if op == 'put' and #ARGV == 3 then return 0 end
             return redis.call('HSET', key, unpack(ARGV, 4))
         )";
         std::vector<std::string> cmd{"EVAL", script, "1", key, op, registration, epoch};

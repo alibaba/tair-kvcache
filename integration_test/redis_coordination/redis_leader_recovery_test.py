@@ -124,6 +124,14 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
     def _lock_key(self):
         return f"kvcm_{self.CLUSTER}_lock:_TAIR_KVCM_LEADER_KEY"
 
+    @staticmethod
+    def _registration(instance, group="default"):
+        return {
+            "instance_id": instance, "instance_group": group, "block_size": 128,
+            "model_deployment": {"model_name": "idle", "dtype": "FP8", "tp_size": 1, "dp_size": 1, "pp_size": 1},
+            "location_spec_infos": [{"name": "tp0", "size": 1024}],
+        }
+
     def test_idle_reclaim_observes_follower_and_restarts_window_after_demotion(self):
         registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
         for worker in (0, 1):
@@ -153,11 +161,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         }})
 
         def register(worker, instance):
-            call(worker, "registerInstance", {
-                "instance_id": instance, "instance_group": "idle", "block_size": 128,
-                "model_deployment": {"model_name": "idle", "dtype": "FP8", "tp_size": 1, "dp_size": 1, "pp_size": 1},
-                "location_spec_infos": [{"name": "tp0", "size": 1024}],
-            }, meta=True)
+            call(worker, "registerInstance", self._registration(instance, "idle"), meta=True)
 
         def info(instance):
             key = f"kvcache_registry:{self.CLUSTER}:{instance}"
@@ -187,6 +191,56 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
         register(1, "active")
         self.assertNotEqual(old["registration_id"], info("active")["registration_id"])
+
+    def test_idle_writer_retries_after_partition_without_follower_traffic(self):
+        registry = {"kvcm.registry_storage.uri": self.redis.uri + "?cluster_name=" + self.CLUSTER}
+        self._start(0, **registry)
+        self._wait_ready(0)
+        registered = self._post(0, "registerInstance", self._registration("known"), meta=True)
+        self.assertEqual("OK", self._status(registered), registered)
+        writers, = self.redis.keys("*:idle_writers")
+        old = self.redis.hgetall(writers)
+        self.assertEqual(1, len(old))
+        self._start(1, through_proxy=False, **registry)
+
+        # Only the old leader loses coordination. Its local drain succeeds,
+        # but it cannot release the writer until the network is restored.
+        self.proxy.disconnect()
+        self._wait_ready(1)
+        self._wait(lambda: "Server cleanup completed" in self._log(0))
+        current = self.redis.hgetall(writers)
+        self.assertEqual(2, len(current))
+        self.assertTrue(old.items() <= current.items())
+        self.proxy.restore()
+        expected = {k: v for k, v in current.items() if k not in old}
+        self._wait(lambda: self.redis.hgetall(writers) == expected)
+        self._assert_single_serving_node(1)
+
+    def test_unknown_registration_waits_for_ha_registry_recovery(self):
+        directory = f"kvcache_registry:{self.CLUSTER}:instance"
+        self.redis.command("HSET", directory, "unloaded", "unloaded")
+        registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
+        self._start(0, through_proxy=False, **{"kvcm.registry_storage.uri": registry})
+        self._wait_ready(0)
+        for meta in (True, False):
+            reply = self._post(0, "registerInstance", self._registration("new"), meta=meta)
+            self.assertEqual("SERVICE_NOT_READY", self._status(reply), reply)
+        self.assertFalse(self.redis.command("HEXISTS", directory, "new"))
+
+    def test_idle_writer_retry_preserves_new_term_on_same_node(self):
+        registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
+        self._start(0, **{"kvcm.registry_storage.uri": registry})
+        self._wait_ready(0)
+        writers, = self.redis.keys("*:idle_writers")
+        old = self.redis.hgetall(writers)
+        self.proxy.disconnect()
+        self._wait(lambda: "Server cleanup completed" in self._log())
+        self._wait(lambda: self.redis.command("GET", self._lock_key()) is None)
+        self.assertEqual(old, self.redis.hgetall(writers))
+        self.proxy.restore()
+        self._wait_ready(0)
+        self._wait(lambda: not old.keys() & self.redis.hgetall(writers).keys())
+        self.assertEqual(1, self.redis.command("HLEN", writers))
 
     def test_external_lock_deletion_during_recovery_waits_for_cleanup_before_reacquiring(self):
         # The driver blocks lifecycle callbacks while using real Redis Lua and
