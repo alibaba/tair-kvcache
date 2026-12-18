@@ -140,7 +140,14 @@ TEST(ProcessExtensionTest, ServerStartFailureStopsExtension) {
 }
 
 TEST(ProcessExtensionTest, TerminationDuringExtensionStartDrainsServerBeforeReturning) {
-    EXPECT_EXIT(RunFailure(Failure::TERMINATE_DURING_START), testing::ExitedWithCode(0), "");
+    // A missed listener shutdown must fail the child instead of hanging the test binary.
+    EXPECT_EXIT(
+        {
+            alarm(20);
+            RunFailure(Failure::TERMINATE_DURING_START);
+        },
+        testing::ExitedWithCode(0),
+        "");
 }
 
 TEST(ProcessExtensionTest, ThrowingServerShutdownStillCompletesTeardown) {

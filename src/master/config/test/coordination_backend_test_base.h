@@ -53,10 +53,12 @@ TEST_P(CoordinationBackendTest, EpochLeaseSurvivesRetriesReleaseAndExpiry) {
     ASSERT_EQ(EC_EXIST, update(Action::Acquire, "B", second));
     ASSERT_EQ(EC_OK, update(Action::Renew, "A", first));
     ASSERT_EQ(EC_OK, update(Action::Release, "A", first));
-    ASSERT_EQ(EC_OK, update(Action::Acquire, "A", second, 70));
+    ASSERT_EQ(EC_OK, update(Action::Acquire, "A", second));
     ASSERT_GT(second, first);
     ASSERT_EQ(EC_MISMATCH, update(Action::Renew, "A", first));
     ASSERT_EQ(EC_MISMATCH, update(Action::Release, "A", first));
+    // Shorten the lease only after checking the stale epoch while the lease is live.
+    ASSERT_EQ(EC_OK, update(Action::Renew, "A", second, 70));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     ASSERT_EQ(EC_OK, update(Action::Acquire, "B", third));
     ASSERT_GT(third, second);
