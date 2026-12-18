@@ -20,6 +20,7 @@ bool InstanceInfo::FromRapidValue(const rapidjson::Value &rapid_value) {
         return false;
     }
     state_ = state == "serving" ? State::kServing : State::kDeleting;
+    runtime_index_config_.reset();
     SortLocationSpecGroups();
     return true;
 }

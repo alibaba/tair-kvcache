@@ -409,3 +409,9 @@ cc_library(
         ":service_discovery_extension_impl",
     ],
 )
+
+cc_library(
+    name = "cgroup_memory",
+    srcs = ["cgroup_memory.cc"],
+    hdrs = ["cgroup_memory.h"],
+)

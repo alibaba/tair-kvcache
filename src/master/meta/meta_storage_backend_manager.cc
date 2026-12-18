@@ -161,6 +161,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         }
         auto cache_config = std::make_shared<MetaStorageBackendConfig>(cache_type);
         cache_config->SetStorageUri(storage_uri);
+        cache_config->SetCacheBudget(config->GetCacheBudget());
         std::unique_ptr<MetaCacheBaseBackend> cache_backend = std::move(injected_local);
         if (cache_backend) {
             const ErrorCode cache_init_ec = cache_backend->Init(instance_id, cache_config);

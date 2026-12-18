@@ -312,6 +312,21 @@ curl -g -vvv -X POST http://localhost:6492/api/getInstanceGroup \
 }'
 ```
 
+对于使用本地 LRU 的实例组，成功响应在 `instance_group` 同级增加只读的 `cache_sizing`，保留原始 `storage_uri`。例如，`capacity=auto&num_shard_bits=auto` 使用默认比例时返回以下字段（节选）。
+
+```json
+{
+    "cache_sizing": {
+        "capacity_auto": true,
+        "num_shard_bits_auto": true,
+        "capacity_ratio": 0.75,
+        "max_total_capacity_ratio": 0.8
+    }
+}
+```
+
+`python -m kvcm_ops get_instance_group -H <admin_url> -n <group>` 展示当前[组配置策略](../configuration.md#本地索引自动配置)。容量和分片位数独立设置。自动项显示 `auto`，查询时不读取容器限额。固定项在 API 中返回 `capacity_mib` 或 `num_shard_bits`，分片位数为 0 表示一片。固定容量时 API 省略 `capacity_ratio`，命令显示 `null`。`max_total_capacity_ratio` 始终取 Master 当前的全局配置。
+
 ## List Instance Group
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/listInstanceGroup \
@@ -418,6 +433,25 @@ curl -g -vvv -X POST http://localhost:6492/api/getInstanceInfo \
     "instance_id": "instance1"
 }'
 ```
+
+当实例的本地 LRU 已创建时，成功响应在 `instance_info` 同级返回 `cache_sizing`。以下为容器限额 1000 MiB、自动比例 0.75 的示例（节选）。
+
+```json
+{
+    "cache_sizing": {
+        "capacity_auto": true,
+        "num_shard_bits_auto": true,
+        "capacity_mib": "750",
+        "num_shard_bits": 8,
+        "capacity_ratio": 0.75,
+        "max_total_capacity_ratio": 0.8
+    }
+}
+```
+
+`capacity_mib` 表示 LRU 容量上限，与实际内存使用量不同。它在 Protobuf 中为 uint64，HTTP JSON 使用十进制字符串。`python -m kvcm_ops get_instance -H <admin_url> -i <id>` 将上述容量和分片位数显示为 `auto(actual:750 MiB)` 和 `auto(actual:8)`。
+
+修改组配置后，已有索引继续报告初始化时的模式、分片位数和比例，直至重建。尚未绑定 LRU、仅有预留额度或不使用本地索引的实例省略 `cache_sizing`。两个查询都不修改配置。
 
 ## List Instance Info
 ```bash

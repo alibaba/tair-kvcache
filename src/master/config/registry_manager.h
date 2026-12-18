@@ -9,10 +9,13 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_storage_backend.h"
+#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 
@@ -22,7 +25,6 @@ class Account;
 enum class AccountRole : uint8_t;
 class InstanceGroup;
 class CacheConfig;
-class MetricsRegistry;
 class DataStorageManager;
 class InstanceInfo;
 class ModelDeployment;
@@ -34,6 +36,9 @@ class RegistryManager {
 public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
+    // Server startup only, before any recovery or registration.
+    void SetMaxTotalCapacityRatio(double ratio) { max_total_capacity_ratio_ = ratio; }
+    double GetMaxTotalCapacityRatio() const { return max_total_capacity_ratio_; }
     bool Init();
     ErrorCode DoRecover();
     ErrorCode DoRecoverOnce();
@@ -87,6 +92,13 @@ public:
     std::vector<std::shared_ptr<const InstanceInfo>> ListRemovingInstanceInfos() const;
     std::shared_ptr<const InstanceInfo> GetInstanceInfo(RequestContext *request_context,
                                                         const std::string &instance_id);
+    // A failed index build keeps the durable registration but releases its runtime reservation.
+    ErrorCode PrepareIndexCreation(RequestContext *request_context,
+                                   const std::string &instance_id,
+                                   std::shared_ptr<const InstanceInfo> &instance,
+                                   std::shared_ptr<const InstanceGroup> &group,
+                                   bool removing = false);
+    void ReleaseFailedIndex(const std::shared_ptr<const InstanceInfo> &instance);
     std::pair<ErrorCode, std::vector<std::shared_ptr<const InstanceInfo>>>
     ListInstanceInfo(RequestContext *request_context, const std::string &instance_group);
 
@@ -101,12 +113,16 @@ public:
 
     std::shared_ptr<const CacheConfig> GetCacheConfig(const std::string &instance_group);
     std::shared_ptr<const InstanceGroup> GetInstanceGroupConfig(const std::string &instance_group_name) const;
+    std::optional<MetaCacheSizing> GetGroupCacheSizing(const InstanceGroup &group) const;
+    std::optional<MetaCacheSizing> GetInstanceCacheSizing(const InstanceInfo &instance) const;
 
     std::shared_ptr<DataStorageManager> data_storage_manager() const;
     std::string GetInstanceGroupName(const std::string &instance_id) const;
 
 private:
     bool ValidateAutomaticQuota(const InstanceGroup &group, std::string &invalid_fields) const;
+    bool ValidateCacheSizingUnsafe(const InstanceGroup &group, std::string &error) const;
+    bool PrepareIndexConfigUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
     ErrorCode UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable);
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
@@ -130,12 +146,20 @@ private:
     std::string registry_storage_uri_;
     // 无需清理 - 共享引用，且RegistryManager本身没有根据动态信息添加Metrics
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // 无需清理 - 进程级累计值，主备切换时保留。
+    Counter additional_instance_registration_attempts_;
+    // Process settings survive leadership changes. Tests can inject a finite limit.
+    double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
+    MemoryLimitProbe memory_limit_probe_ = nullptr;
     // 需要清理 - 在DoCleanup()中调用UnRegisterStorage所有存储
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<InstanceGroup>> instance_group_configs_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<InstanceInfo>> instance_infos_;
+    // Rebuilt on each recovery pass and cleared on cleanup. A skipped record still owns its ID.
+    std::unordered_set<std::string> pending_recovery_ids_;
+    bool instance_list_unavailable_ = false;
     struct RemovingInstanceEntry {
         std::shared_ptr<InstanceInfo> info;
         bool retired = false;
