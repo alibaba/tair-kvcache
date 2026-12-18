@@ -233,7 +233,14 @@ TEST_F(MetaIndexerRocksRecoveryTest, RetiringAnEmptiedInstanceRetainsItsDirector
         ASSERT_NO_FATAL_FAILURE(
             ExpectResult(neighbor.Put(&context, {1}, neighbor_locations, neighbor_properties), {EC_OK}));
         ASSERT_NO_FATAL_FAILURE(ExpectResult(retiring.Delete(&context, {1}), {EC_OK}));
+        MetaRocksBackend::StorageStats stats;
+        ASSERT_TRUE(retiring.GetRocksStorageStats(stats));
+        EXPECT_TRUE(stats.available);
+        EXPECT_FALSE(stats.persistent_failure);
+        EXPECT_EQ(root + "/instance-696e7374616e6365", stats.directory);
         ASSERT_EQ(EC_OK, retiring.Retire());
+        EXPECT_FALSE(retiring.GetRocksStorageStats(stats));
+        EXPECT_TRUE(stats.directory.empty());
         EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(root) / "instance-696e7374616e6365" / "CURRENT"));
         ASSERT_TRUE(neighbor.SyncAll());
     }

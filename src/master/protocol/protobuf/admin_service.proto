@@ -660,6 +660,8 @@ message CheckHealthResponse {
     bool is_leader = 2;
     bool is_health = 3;
     int64 elector_last_loop_time_ms = 4;
+    // Cache lookup admission only. A readable standby never acquires write authority.
+    bool read_ready = 5;
 }
 message GetManagerClusterInfoRequest { string trace_id = 1; }
 

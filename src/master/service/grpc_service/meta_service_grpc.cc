@@ -411,7 +411,7 @@ private:
         auto code = proto::meta::SERVICE_NOT_READY;
         if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
             if (!error && !service_->handler_ && service_->leader_guard_before_registry_binding_ &&
-                (!service_->meta_service_impl_ || !service_->meta_service_impl_->AcceptingLeaderRequests())) {
+                (!service_->meta_service_impl_ || !service_->meta_service_impl_->AcceptingMetaRequest(request))) {
                 code = proto::meta::SERVER_NOT_LEADER;
                 error = "Server is not leader";
             }

@@ -477,6 +477,11 @@ curl -g -vvv -X POST http://localhost:6492/api/getMetrics \
 ## Check Health
 Check service health status, including whether it's the Leader node and elector status.
 
+With metadata replication enabled, `is_leader` means the node accepts leader requests.
+`read_ready` means it accepts the [four cache queries](meta_service.md#hot-standby-queries).
+A readable standby reports `is_leader=false` and `read_ready=true`. Use leader discovery for writes.
+Treat a missing `read_ready` field as false for standby routing.
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/checkHealth \
   -H "Content-Type: application/json" \

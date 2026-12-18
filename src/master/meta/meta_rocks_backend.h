@@ -107,6 +107,25 @@ public:
     bool SyncAll() noexcept override;
     AsyncWriteStats GetAsyncWriteStats() noexcept override;
 
+    struct StorageStats {
+        std::string directory;
+        bool available = false;
+        bool persistent_failure = false;
+        uint64_t total_sst_bytes = 0;
+        uint64_t live_sst_bytes = 0;
+        uint64_t estimate_live_data_bytes = 0;
+        uint64_t pending_compaction_bytes = 0;
+        uint64_t level0_files = 0;
+        uint64_t max_background_jobs = 0;
+        uint64_t running_compactions = 0;
+        uint64_t compaction_pending = 0;
+        uint64_t write_stopped = 0;
+        uint64_t delayed_write_rate = 0;
+        uint64_t background_errors = 0;
+    };
+    // Samples open DB properties without waiting for queued writes or lifecycle changes.
+    bool GetStorageStats(StorageStats &out) const noexcept;
+
     // Reuse the immutable field bytes captured from successful Local mutations.
     // Admission and positional results follow the ordinary conditional write path.
     std::vector<ErrorCode> SubmitPrepared(RequestContext *request_context,

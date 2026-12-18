@@ -173,13 +173,23 @@ cc_library(
         "//src/master/meta",
         "//src/master/meta:cache_location",
         "//src/master/meta:meta_indexer",
+        "//src/master/meta:metadata_replica_store",
     ],
 )
 
 cc_library(
     name = "schedule_plan_executor",
-    srcs = ["delete_admission.cc", "reclaim_delete_task.cc", "schedule_plan_executor.cc"],
-    hdrs = ["delete_admission.h", "delete_limits.h", "free_busy.h", "schedule_plan_executor.h"],
+    srcs = [
+        "delete_admission.cc",
+        "reclaim_delete_task.cc",
+        "schedule_plan_executor.cc",
+    ],
+    hdrs = [
+        "delete_admission.h",
+        "delete_limits.h",
+        "free_busy.h",
+        "schedule_plan_executor.h",
+    ],
     deps = [
         ":primary_epoch_guard",
         "//src/master/common",

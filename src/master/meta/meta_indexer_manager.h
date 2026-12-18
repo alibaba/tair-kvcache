@@ -66,6 +66,8 @@ public:
     size_t GetIndexerSize();
 
     std::map<std::string, std::shared_ptr<MetaIndexer>> GetIndexers() const;
+    // Do not delay removal of unrelated instances while sampling engine properties.
+    std::map<std::string, std::weak_ptr<MetaIndexer>> TryGetWeakIndexers() const;
     using StorageBackendConfigs = std::map<std::string, std::pair<std::string, std::string>>;
     // Copy only configuration, without retaining indexers or waiting for recovery.
     std::optional<StorageBackendConfigs> TryGetStorageBackendConfigs() const;

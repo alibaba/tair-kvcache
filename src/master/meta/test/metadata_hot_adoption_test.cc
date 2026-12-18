@@ -19,6 +19,7 @@
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/utils.h"
 
@@ -151,6 +152,36 @@ protected:
     std::string root_;
     MetadataReplicationOrigin origin_;
 };
+
+TEST_F(MetadataHotAdoptionTest, StorageStatsFollowTheDatabaseAcrossHotTakeover) {
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin_));
+    auto neighbor = origin_;
+    neighbor.instance_id = "neighbor";
+    ASSERT_EQ(EC_OK, store.OpenInstance(neighbor));
+    const auto snapshot = store.GetRocksStorageStats();
+    ASSERT_EQ(2u, snapshot.size());
+    const auto &standby = snapshot.at("instance");
+    EXPECT_TRUE(standby.available);
+    EXPECT_FALSE(standby.persistent_failure);
+    EXPECT_NE(snapshot.at("neighbor").directory, standby.directory);
+
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    ASSERT_NE(nullptr, runtime.rocks);
+    EXPECT_EQ(runtime.rocks->GetDatabasePath(), standby.directory);
+    const auto remaining = store.GetRocksStorageStats();
+    ASSERT_EQ(1u, remaining.size());
+    EXPECT_EQ(1u, remaining.count("neighbor"));
+    MetaIndexer indexer;
+    MetaRocksBackend::StorageStats stats;
+    EXPECT_FALSE(indexer.GetRocksStorageStats(stats));
+    ASSERT_EQ(EC_OK, indexer.InitFromHotRuntime(Config(), runtime));
+    ASSERT_TRUE(indexer.GetRocksStorageStats(stats));
+    EXPECT_TRUE(stats.available);
+    EXPECT_FALSE(stats.persistent_failure);
+    EXPECT_EQ(standby.directory, stats.directory);
+}
 
 TEST_F(MetadataHotAdoptionTest, BlockedDiskDoesNotDelayTransferAdoptionOrNativeRequests) {
     auto store = std::make_unique<MetadataReplicaStore>(Options());
@@ -407,6 +438,10 @@ TEST_F(MetadataHotAdoptionTest, FailedDiskDoesNotDisqualifyHealthyHotMemory) {
     MetaIndexer indexer;
     ASSERT_EQ(EC_OK, indexer.InitFromHotRuntime(Config(), runtime));
     store.reset();
+    MetaRocksBackend::StorageStats stats;
+    ASSERT_TRUE(indexer.GetRocksStorageStats(stats));
+    EXPECT_TRUE(stats.available);
+    EXPECT_TRUE(stats.persistent_failure);
     EXPECT_EQ(local, ServingLocal(indexer));
     EXPECT_TRUE(ExerciseServingIndexer(indexer));
 }
@@ -452,6 +487,10 @@ TEST_F(MetadataHotAdoptionTest, MissingDiskSupportsManagerRegistrationAndNativeR
     }
     auto store = std::make_unique<MetadataReplicaStore>(Options());
     ASSERT_EQ(EC_OK, store->OpenInstance(origin_));
+    const auto snapshot = store->GetRocksStorageStats();
+    ASSERT_EQ(1u, snapshot.count("instance"));
+    EXPECT_FALSE(snapshot.at("instance").available);
+    EXPECT_TRUE(snapshot.at("instance").persistent_failure);
     ASSERT_EQ(EC_OK, store->ApplyBatch("instance", 0, 1, {Mutation(1, "replicated")}));
     MetadataStoreRuntime runtime;
     ASSERT_EQ(EC_OK, store->TakeHotRuntime("instance", runtime));
@@ -462,6 +501,11 @@ TEST_F(MetadataHotAdoptionTest, MissingDiskSupportsManagerRegistrationAndNativeR
     store.reset();
     const auto indexer = manager.GetMetaIndexer("instance");
     ASSERT_NE(nullptr, indexer);
+    MetaRocksBackend::StorageStats stats;
+    ASSERT_TRUE(indexer->GetRocksStorageStats(stats));
+    EXPECT_FALSE(stats.available);
+    EXPECT_TRUE(stats.persistent_failure);
+    EXPECT_TRUE(stats.directory.empty());
     EXPECT_EQ(local, ServingLocal(*indexer));
     EXPECT_EQ(1, manager.GetIndexerSize());
     EXPECT_TRUE(ExerciseServingIndexer(*indexer));

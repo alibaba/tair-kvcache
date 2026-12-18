@@ -86,6 +86,16 @@ public:
     }
 };
 
+TEST_F(SelectLocationPolicyTest, PrimaryAvailabilityDoesNotChangeStandbyDefaults) {
+    auto locations = GenLocationMap({{CLS_SERVING, D_NFS, "nfs_01"}});
+    StaticWeightSLPolicy original;
+    DynamicWeightSLPoliy primary(StaticWeightSLPolicy::WeightArray{});
+    StaticWeightSLPolicy standby;
+    EXPECT_FALSE(SelectForMatchFromMap(primary, locations, nullptr, dummy_loc_ids)->HasSpecs());
+    EXPECT_TRUE(SelectForMatchFromMap(original, locations, nullptr, dummy_loc_ids)->HasSpecs());
+    EXPECT_TRUE(SelectForMatchFromMap(standby, locations, nullptr, dummy_loc_ids)->HasSpecs());
+}
+
 TEST_F(SelectLocationPolicyTest, TestStaticWeightSLPolicySelectForMatch) {
     StaticWeightSLPolicy policy;
     {

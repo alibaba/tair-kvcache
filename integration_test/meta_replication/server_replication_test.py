@@ -155,6 +155,18 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"condition did not complete: {last}; logs: {self.root}")
 
+    def _event_counts(self, node, name):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
+            text = response.read().decode()
+        metric = f"kvcm_meta_replication_{name}_total"
+        self.assertIn(f"# TYPE {metric} counter\n", text)
+        counts = {}
+        for line in text.splitlines():
+            if line.startswith(metric + "{") and 'replication_group="column-0"' in line:
+                reason = re.search(r'reason="(\w+)"', line)
+                counts[reason[1] if reason else ""] = int(line.split()[-1])
+        return counts
+
     def _node_values(self, node):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
             text = response.read().decode()
@@ -166,6 +178,23 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
             if match:
                 values[match[1]] = float(match[2])
         return values
+
+    def _assert_write_rejected(self, node, key):
+        result = self._post(node, "startWriteCache", {
+            "instance_id": self.INSTANCE, "block_keys": [key], "write_timeout_seconds": 30
+        }, meta=True)
+        self.assertEqual("SERVER_NOT_LEADER", self._status(result), result)
+        self.assertFalse(result.get("write_session_id"), result)
+
+    def _wait_readable_standby(self, node):
+        def readable():
+            health = self._post(node, "checkHealth")
+            self.assertEqual("OK", self._status(health), health)
+            self.assertFalse(health["is_leader"], health)
+            return health["read_ready"]
+
+        self._wait(readable)
+        self._assert_write_rejected(node, self.KEY + 10000)
 
     def _assert_unavailable(self, *nodes):
         self._wait(lambda: all(self._status(self._post(node, "listStorage")) == "SERVER_NOT_LEADER"
@@ -218,8 +247,11 @@ class ServerReplicationTest(ServerReplicationTestBase):
         found = self._post(1, "getCacheLocation", query, meta=True)
         self.assertEqual("OK", self._status(found), found)
         self.assertEqual(start["locations"], found["locations"])
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._post(0, "getCacheLocation", query, meta=True)))
         durable = self._wait(self._progress)
+        self._wait_readable_standby(0)
+        replica = self._post(0, "getCacheLocation", query, meta=True)
+        self.assertEqual("OK", self._status(replica), replica)
+        self.assertEqual(found["locations"], replica["locations"])
         self._stop(0, require_clean=True)
         self._stop(1, require_clean=True)
         expected_uri = found["locations"][0]["location_specs"][0]["uri"]

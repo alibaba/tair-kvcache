@@ -62,6 +62,24 @@ protected:
     MetadataReplicationOrigin origin;
 };
 
+TEST_F(MetadataReplicaStoreTest, StandbyReadsRejectUnloadedRecoveryAndRetiredStores) {
+    MetadataReplicaStore store(Options());
+    CompactLocationsPerKey locations;
+    std::vector<ErrorCode> errors;
+    origin.registration_fingerprint = "registered";
+    ASSERT_EQ(EC_OK, store.BeginRecovery(origin, {0}, "token"));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {Upsert(7, "queued")}));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("instance", {7}, locations, errors));
+    store.ResetForRecovery();
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(7, "live")}));
+    ASSERT_EQ(EC_OK, store.ReadLocations("instance", {7, 8, 7}, locations, errors));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), errors);
+    EXPECT_TRUE(locations.IsValid(3));
+    store.ResetForRecovery();
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("instance", {7}, locations, errors));
+}
+
 TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePosition) {
     {
         MetadataReplicaStore store(Options());
@@ -275,6 +293,10 @@ TEST_F(MetadataReplicaStoreTest, DiskOpenFailureStillPermitsMemoryAndHotTransfer
         ASSERT_EQ(EC_OK, store.OpenInstance(origin));
         EXPECT_EQ(MetadataBackupQuality::kUnavailable, store.GetBackupStatus("instance").quality);
         ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "live")}));
+        CompactLocationsPerKey values;
+        std::vector<ErrorCode> errors;
+        ASSERT_EQ(EC_OK, store.ReadLocations("instance", {1}, values, errors));
+        EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), errors);
         ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
         EXPECT_EQ(nullptr, runtime.rocks);
         EXPECT_EQ(1, runtime.key_count);
@@ -355,6 +377,9 @@ TEST_F(MetadataReplicaStoreTest, MemoryApplyFailureStillInvalidatesTheStream) {
     ASSERT_EQ(EC_OK, store.OpenInstance(origin));
     EXPECT_EQ(EC_NOSPC, store.ApplyBatch("instance", 0, 1, {Upsert(1, std::string(2u << 20, 'x'))}));
     EXPECT_TRUE(store.GetProgress("instance").first.empty());
+    CompactLocationsPerKey values;
+    std::vector<ErrorCode> errors;
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("instance", {1}, values, errors));
     MetadataStoreRuntime runtime;
     EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", runtime));
 }

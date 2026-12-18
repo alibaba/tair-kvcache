@@ -1,10 +1,13 @@
 #include <google/protobuf/arena.h>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/local_metrics_reporter.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
@@ -30,7 +33,8 @@ std::pair<ErrorCode, CacheLocationViewVecWrapper> GetCacheLocationForMetrics(Cac
                                                                              const CacheManager::TokenIdsVector &,
                                                                              const BlockMask &,
                                                                              int32_t,
-                                                                             const std::vector<std::string> &) {
+                                                                             const std::vector<std::string> &,
+                                                                             MetadataReplicaStore *) {
     return {RequestResult(context), CacheLocationViewVecWrapper{}};
 }
 
@@ -43,7 +47,8 @@ std::pair<ErrorCode, BatchLocationsView> GetCacheLocationsByBackendForMetrics(Ca
                                                                               const BlockMask &,
                                                                               int32_t,
                                                                               const std::vector<std::string> &,
-                                                                              const std::vector<BackendSelector> &) {
+                                                                              const std::vector<BackendSelector> &,
+                                                                              MetadataReplicaStore *) {
     return {RequestResult(context), BatchLocationsView{}};
 }
 
@@ -204,6 +209,8 @@ TEST_F(MetaServiceImplTest, FollowerRejectsReportEventQueryAndWrite) {
 }
 
 TEST_F(MetaServiceImplTest, FollowerRejectsStartWriteMetadataRefresh) {
+    service_->SetReplicaReadProvider(std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{}),
+                                     [] { return 7; });
     RequestContext context("follower-metadata-update");
     proto::meta::StartWriteCacheRequest request;
     request.set_trace_id(context.trace_id());
@@ -214,6 +221,89 @@ TEST_F(MetaServiceImplTest, FollowerRejectsStartWriteMetadataRefresh) {
     proto::meta::StartWriteCacheResponse response;
     service_->StartWriteCache(&context, &request, &response);
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
+}
+
+TEST_F(MetaServiceImplTest, HotStandbyOnlyAcceptsCacheQueries) {
+    using namespace proto::meta;
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{});
+    service_->SetReplicaReadProvider(store, [] { return 7; });
+    EXPECT_TRUE(service_->AcceptingMetaRequest(GetCacheLocationRequest{}));
+    EXPECT_TRUE(service_->AcceptingMetaRequest(GetCacheLocationLenRequest{}));
+    EXPECT_TRUE(service_->AcceptingMetaRequest(GetCacheLocationsByBackendRequest{}));
+    EXPECT_TRUE(service_->AcceptingMetaRequest(GetCacheMetaRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(RegisterInstanceRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(GetInstanceInfoRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(StartWriteCacheRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(FinishWriteCacheRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(RemoveCacheRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(TrimCacheRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(ReportEventRequest{}));
+    EXPECT_FALSE(service_->AcceptingMetaRequest(GetHostCacheStateRequest{}));
+
+    service_->SetReplicaReadProvider(store, []() -> uint64_t { throw std::runtime_error("epoch unavailable"); });
+    EXPECT_FALSE(service_->AcceptingMetaRequest(GetCacheLocationRequest{}));
+    service_->SetReplicaReadProvider(nullptr, [] { return 7; });
+    EXPECT_FALSE(service_->AcceptingMetaRequest(GetCacheLocationRequest{}));
+
+    // Pausing primary admission during handoff must not open a fallback read path.
+    service_->SetReplicaReadProvider(store, [] { return 7; });
+    service_->EnableLeaderOnlyRequests();
+    service_->PauseLeaderOnlyAdmission(true);
+    EXPECT_FALSE(service_->AcceptingMetaRequest(GetCacheLocationRequest{}));
+}
+
+TEST_F(MetaServiceImplTest, HotStandbyRejectsUnavailableReplicaWithoutFallingBackToPrimary) {
+    Stub stub;
+    StubCacheRead(stub,
+                  &CacheManager::GetCacheLocationLen,
+                  [](CacheManager *,
+                     RequestContext *,
+                     const std::string &,
+                     CacheManager::QueryType,
+                     const KeyVector &,
+                     const CacheManager::TokenIdsVector &,
+                     int32_t,
+                     MetadataReplicaStore *replica) {
+                      return std::make_pair(replica ? EC_SERVICE_NOT_LEADER : EC_OK, int64_t{0});
+                  });
+    service_->SetReplicaReadProvider(std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{}),
+                                     [] { return 7; });
+    RequestContext context("replica-unavailable");
+    proto::meta::GetCacheLocationLenRequest request;
+    request.set_instance_id("test-instance");
+    request.add_block_keys(1);
+    proto::meta::GetCacheLocationLenResponse response;
+    service_->GetCacheLocationLen(&context, &request, &response);
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, response.header().status().code());
+}
+
+TEST_F(MetaServiceImplTest, RevokedStandbyReadClearsPayloadBeforeSerializing) {
+    Stub stub;
+    StubCacheRead(
+        stub, &CacheManager::GetCacheLocationLen, [](auto...) { return std::make_pair(EC_OK, int64_t{12345}); });
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{});
+    for (const uint64_t ending_epoch : {0, 7, 8}) {
+        MetaServiceImpl service(cache_manager_, reporter_, nullptr, MetaServiceImpl::AccessLogOptions{true});
+        service.DisableLeaderOnlyRequests();
+        service.SetReplicaReadProvider(store, [first = true, ending_epoch]() mutable -> uint64_t {
+            return std::exchange(first, false) ? 7 : ending_epoch;
+        });
+        RequestContext context("standby");
+        proto::meta::GetCacheLocationLenRequest request;
+        request.set_instance_id("test-instance");
+        request.add_block_keys(1);
+        proto::meta::GetCacheLocationLenResponse response;
+        service.GetCacheLocationLen(&context, &request, &response);
+        const bool current = ending_epoch == 7;
+        EXPECT_EQ(current ? proto::meta::OK : proto::meta::SERVICE_NOT_READY, response.header().status().code());
+        EXPECT_EQ(current ? 12345 : 0, response.cache_location_len());
+        EXPECT_EQ(context.request_id(), response.header().request_id());
+        const auto cached = context.TakeReusableResponseJson();
+        ASSERT_TRUE(cached);
+        EXPECT_EQ(!current, cached->find("SERVICE_NOT_READY") != std::string::npos);
+        EXPECT_EQ(0, service.active_leader_only_request_count_.load());
+        EXPECT_EQ(0, service.active_request_count_.load());
+    }
 }
 
 TEST_F(MetaServiceImplTest, FillsMultiRecordReadResponses) {

@@ -55,6 +55,7 @@ constexpr char kRecoveryOriginKey[] = "O";
 constexpr size_t kMaxCheckpointReadBytes = 4u << 20;
 constexpr size_t kMaxCheckpointFiles = 100000;
 constexpr uint64_t kMaxQueueCount = 2048;
+constexpr uint64_t kMaxBackgroundJobs = 64;
 constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
 constexpr uint64_t kMaxBatchJobs = 64;
@@ -294,6 +295,7 @@ struct MetaRocksBackend::Impl {
         Clock::time_point last_drop_warning;
         uint64_t timeout_ms = kDefaultSyncTimeoutMs;
         uint64_t max_batch_keys = kDefaultMaxBatchKeys;
+        uint64_t max_background_jobs = 0;
         bool asynchronous = true;
         bool memory_primary = false;
         const pid_t pid = getpid();
@@ -542,8 +544,8 @@ struct MetaRocksBackend::Impl {
 
     size_t QueueIndex(KeyType key) const { return HashKey(key) % lanes.size(); }
     static std::string SequenceKey(size_t queue) { return "S/" + std::to_string(queue); }
-    static bool DecodeSequence(std::string_view text, uint64_t &sequence) {
-        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), sequence);
+    static bool DecodeUnsigned(std::string_view text, uint64_t &value) {
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
         return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
     }
     ErrorCode OpenDatabase(std::unique_ptr<rocksdb::DB> &database, std::vector<uint64_t> &sequences) {
@@ -566,12 +568,16 @@ struct MetaRocksBackend::Impl {
         options.compression = rocksdb::kNoCompression;
         options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
         options.max_successive_merges = 16;
+        if (state->max_background_jobs != 0) {
+            options.max_background_jobs = static_cast<int>(state->max_background_jobs);
+        }
         rocksdb::DB *raw = nullptr;
         auto status = rocksdb::DB::Open(options, path, &raw);
         database.reset(raw);
         if (!status.ok()) {
             return StatusCode(status);
         }
+        state->max_background_jobs = database->GetDBOptions().max_background_jobs;
         sequences.assign(lanes.size(), 0);
         std::string format, stored_instance, text;
         status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
@@ -605,7 +611,7 @@ struct MetaRocksBackend::Impl {
             if (legacy) {
                 status = database->Get(rocksdb::ReadOptions{}, kSequenceKey, &text);
                 uint64_t sequence = 0;
-                if (!status.ok() || !DecodeSequence(text, sequence)) {
+                if (!status.ok() || !DecodeUnsigned(text, sequence)) {
                     return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
                 }
                 if (lanes.size() == 1) {
@@ -615,14 +621,14 @@ struct MetaRocksBackend::Impl {
                 }
             } else {
                 status = database->Get(rocksdb::ReadOptions{}, kQueueCountKey, &text);
-                if (!status.ok() || !DecodeSequence(text, stored_count) || stored_count == 0 ||
+                if (!status.ok() || !DecodeUnsigned(text, stored_count) || stored_count == 0 ||
                     stored_count > kMaxQueueCount) {
                     return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
                 }
                 for (size_t i = 0; i < stored_count; ++i) {
                     status = database->Get(rocksdb::ReadOptions{}, SequenceKey(i), &text);
                     uint64_t sequence = 0;
-                    if (!status.ok() || !DecodeSequence(text, sequence)) {
+                    if (!status.ok() || !DecodeUnsigned(text, sequence)) {
                         return status.ok() || status.IsNotFound() ? EC_CORRUPTION : StatusCode(status);
                     }
                     if (i < sequences.size()) {
@@ -826,6 +832,48 @@ size_t MetaRocksBackend::GetMemUsage() const noexcept {
     return bytes;
 }
 
+bool MetaRocksBackend::GetStorageStats(StorageStats &out) const noexcept {
+    out = {};
+    auto &runtime = *impl_->state;
+    if (runtime.pid != getpid()) {
+        return false;
+    }
+    try {
+        out.persistent_failure = HasPersistentFailure();
+        std::shared_lock lock(runtime.lifecycle_mutex, std::try_to_lock);
+        if (!lock.owns_lock() || !runtime.database) {
+            return false;
+        }
+        out.directory = impl_->path;
+        // Writer failures must not hide the engine's background error and stall counters.
+        auto &db = *runtime.database;
+        using Properties = rocksdb::DB::Properties;
+        StorageStats stats;
+        std::string level0;
+        if (!db.GetIntProperty(Properties::kTotalSstFilesSize, &stats.total_sst_bytes) ||
+            !db.GetIntProperty(Properties::kLiveSstFilesSize, &stats.live_sst_bytes) ||
+            !db.GetIntProperty(Properties::kEstimateLiveDataSize, &stats.estimate_live_data_bytes) ||
+            !db.GetIntProperty(Properties::kEstimatePendingCompactionBytes, &stats.pending_compaction_bytes) ||
+            !db.GetProperty("rocksdb.num-files-at-level0", &level0) ||
+            !Impl::DecodeUnsigned(level0, stats.level0_files) ||
+            !db.GetIntProperty(Properties::kNumRunningCompactions, &stats.running_compactions) ||
+            !db.GetIntProperty(Properties::kCompactionPending, &stats.compaction_pending) ||
+            !db.GetIntProperty(Properties::kIsWriteStopped, &stats.write_stopped) ||
+            !db.GetIntProperty(Properties::kActualDelayedWriteRate, &stats.delayed_write_rate) ||
+            !db.GetIntProperty(Properties::kBackgroundErrors, &stats.background_errors)) {
+            return false;
+        }
+        stats.available = true;
+        stats.persistent_failure = out.persistent_failure;
+        stats.directory = std::move(out.directory);
+        stats.max_background_jobs = runtime.max_background_jobs;
+        out = std::move(stats);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 ErrorCode MetaRocksBackend::Init(const std::string &instance,
                                  const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
     try {
@@ -851,7 +899,10 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             runtime.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
         }
-        if (!BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
+        // RocksDB reserves at least one flush job and one compaction job.
+        if (!PositiveParameter(uri, "rocksdb_max_background_jobs", 0, runtime.max_background_jobs) ||
+            runtime.max_background_jobs == 1 || runtime.max_background_jobs > kMaxBackgroundJobs ||
+            !BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
             return EC_BADARGS;
         }
         runtime.memory_primary = config->GetMemoryPrimary();
@@ -1828,8 +1879,7 @@ MetaRocksBackend::GetReplicationProgress(uint32_t lane_id, std::string &history_
         if (!status.ok()) {
             return StatusCode(status);
         }
-        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), sequence);
-        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? EC_OK : EC_CORRUPTION;
+        return Impl::DecodeUnsigned(text, sequence) ? EC_OK : EC_CORRUPTION;
     } catch (...) {
         return EC_ERROR;
     }
@@ -2151,7 +2201,7 @@ ErrorCode MetaRocksBackend::ProbeRecoveryOrigin(const std::string &instance_id,
         uint64_t stored_lanes = 1;
         if (format == kMultiQueueFormatVersion) {
             status = database->Get(read, kQueueCountKey, &count);
-            if (!status.ok() || !Impl::DecodeSequence(count, stored_lanes)) {
+            if (!status.ok() || !Impl::DecodeUnsigned(count, stored_lanes)) {
                 return EC_CORRUPTION;
             }
         }

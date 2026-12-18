@@ -31,6 +31,28 @@ py_test(
 )
 
 py_test(
+    name = "server_standby_read_test",
+    size = "large",
+    srcs = [
+        "server_failover_test.py",
+        "server_replication_test.py",
+        "server_standby_read_test.py",
+    ],
+    args = ["$(location //src/master:kv_cache_manager_bin)"],
+    data = ["//src/master:kv_cache_manager_bin"],
+    tags = [
+        "no-remote-exec",
+        "redis",
+    ],
+    deps = [
+        "//integration_test/testlib:test_base",
+        "//src/master/protocol/protobuf:meta_service_py_proto",
+        "@pip_cpu//grpcio",
+        "@pip_cpu//protobuf",
+    ],
+)
+
+py_test(
     name = "server_failover_test",
     size = "large",
     srcs = [

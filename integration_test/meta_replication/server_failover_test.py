@@ -1,5 +1,6 @@
 """Hot standby takeover and stale-primary isolation using actual metadata processes."""
 
+import json
 import os
 import signal
 import sys
@@ -81,6 +82,10 @@ class ServerFailoverTest(ServerReplicationTestBase):
 
     def test_paused_primary_cannot_serve_after_hot_takeover(self):
         self._boot_pair()
+        self._wait(lambda: self._node_values(1).get("accepting_requests") == 1 and
+                   self._node_values(0).get("accepting_requests") == 0)
+        self.assertEqual({"": 1}, self._event_counts(1, "leader_activations"))
+        self.assertEqual({"": 0}, self._event_counts(0, "leader_activations"))
         original = self._write(1, self.KEY)
         self._wait(self._memory_caught_up)
         primary = self.processes[1]
@@ -93,8 +98,33 @@ class ServerFailoverTest(ServerReplicationTestBase):
         found = self._query(0, self.KEY + 1)
         self.assertEqual("OK", self._status(found), found)
         self.assertEqual(new_locations, found["locations"])
+        self._wait(lambda: self._event_counts(1, "leader_demotions").get("lease_lost") == 1)
+        self._wait(lambda: self._node_values(1).get("accepting_requests") == 0 and
+                   self._node_values(0).get("accepting_requests") == 1)
+        self._wait(lambda: self._replication_values(1).get("state") == 0 and
+                   "published_records" not in self._replication_values(1))
+        self.assertEqual({"manual": 0, "worker_stall": 0, "lease_lost": 1, "shutdown": 0},
+                         self._event_counts(1, "leader_demotions"))
+        self.assertEqual({"": 1}, self._event_counts(1, "leader_activations"))
+        self.assertEqual({"": 1}, self._event_counts(0, "leader_activations"))
+        self.assertEqual({"": 0}, self._event_counts(0, "leader_activation_failures"))
+        self.assertGreater(self._node_values(0)["last_promotion_duration_ms"], 0)
 
-    def test_restarted_primary_waits_for_recovery_without_reclaiming_leadership(self):
+    def test_failed_promotion_is_not_a_demotion(self):
+        # A valid, fresh directory passes election checks, but RocksDB rejects
+        # the invalid batch size when the lease holder opens the index.
+        table = "kvcache_registry:replication-it:instance_group"
+        group = json.loads(self.redis.command("HGET", table, self.GROUP))
+        backend = group["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        backend["storage_uri"] += "&async_max_batch=0"
+        self.redis.command("HSET", table, self.GROUP, json.dumps(group))
+        self._start(1)
+        self._wait(lambda: self._node_values(1).get("leader_activation_failures_total") == 1)
+        self.assertEqual({"": 0}, self._event_counts(1, "leader_activations"))
+        self.assertEqual(0, sum(self._event_counts(1, "leader_demotions").values()))
+        self.assertGreater(self._node_values(1)["last_promotion_duration_ms"], 0)
+
+    def test_restarted_primary_only_reads_after_rejoining_as_standby(self):
         self._boot_pair()
         original = self._write(1, self.KEY)
         self._wait(self._memory_caught_up)
@@ -102,14 +132,16 @@ class ServerFailoverTest(ServerReplicationTestBase):
         new_locations = self._takeover(original)
         self._start(1)
         self._wait(lambda: self._status(self._post(1, "listStorage")) == "SERVER_NOT_LEADER")
+        self._wait_readable_standby(1)
         deadline = time.monotonic() + self.lease_ms / 1000 + 0.5
         while time.monotonic() < deadline:
-            rejected = self._query(1, self.KEY + 1)
-            self.assertEqual("SERVER_NOT_LEADER", self._status(rejected), rejected)
-            found = self._query(0, self.KEY + 1)
-            self.assertEqual("OK", self._status(found), found)
-            self.assertEqual(new_locations, found["locations"])
+            self._assert_write_rejected(1, self.KEY + 2)
+            for node in (0, 1):
+                found = self._query(node, self.KEY + 1)
+                self.assertEqual("OK", self._status(found), found)
+                self.assertEqual(new_locations, found["locations"])
             time.sleep(0.1)
+        self._write(0, self.KEY + 2)
 
     def test_unavailable_standby_disk_does_not_prevent_hot_takeover(self):
         self._boot_pair(missing_standby_disk=True)
@@ -118,6 +150,8 @@ class ServerFailoverTest(ServerReplicationTestBase):
         values = self._replication_values()
         self.assertEqual(0, values.get("replica_durable_records"), values)
         self.assertEqual(5, values.get("backup_quality"), values)
+        self._wait_readable_standby(0)
+        self.assertEqual(original, self._query(0, self.KEY)["locations"])
         self._kill_primary()
         self._takeover(original)
         self.assertTrue((self.root / "replica-0").is_file())

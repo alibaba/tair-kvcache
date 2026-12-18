@@ -5,6 +5,7 @@
 #include <fstream>
 #include <future>
 #include <grpcpp/grpcpp.h>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -168,6 +169,7 @@ protected:
         options.retry_interval_ms = 5;
         options.recovery_timeout_ms = 8000;
         options.recovery_work_directory = root_ + "/work";
+        options.recovery_target_directory = root_ + "/target";
         options.recovery_bytes_per_second = 0;
         options.recovery_chunk_bytes = 4u << 20;
         return options;
@@ -355,8 +357,77 @@ TEST_F(MetadataBootstrapTest, LegacySourceFailsBeforeInstallingAnyBaseline) {
     ASSERT_TRUE(receiver_->StartRecovery("127.0.0.1:" + std::to_string(port), receiver_endpoint_));
     ASSERT_TRUE(Wait([&] { return receiver_->GetRecoverySnapshot().state == Controller::RecoveryState::kFailed; }));
     EXPECT_NE(std::string::npos, receiver_->GetRecoverySnapshot().error.find("incompatible"));
+    EXPECT_EQ(MetadataRecoveryFailure::kSource, receiver_->GetRecoverySnapshot().last_failure);
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
     EXPECT_EQ(0, store_open_calls_.load());
+}
+
+TEST_F(MetadataBootstrapTest, LocalFailuresRemainVisibleAcrossRetriesAndRemoteSuccess) {
+    using Failure = MetadataRecoveryFailure;
+    for (uint64_t attempt = 1; attempt <= 2; ++attempt) {
+        EXPECT_FALSE(receiver_->RunLocalRecovery([&] {
+            const auto active = receiver_->GetRecoverySnapshot();
+            EXPECT_EQ(Controller::RecoveryState::kRunning, active.state);
+            EXPECT_EQ(attempt, active.attempts);
+            EXPECT_EQ(attempt - 1, active.consecutive_failures);
+            return Failure::kNoBaseline;
+        }));
+        const auto failed = receiver_->GetRecoverySnapshot();
+        EXPECT_EQ(Controller::RecoveryState::kFailed, failed.state);
+        EXPECT_EQ(attempt, failed.failures);
+        EXPECT_EQ(attempt, failed.consecutive_failures);
+        EXPECT_EQ(Failure::kNoBaseline, failed.last_failure);
+        EXPECT_EQ(0, failed.last_success_timestamp_seconds);
+    }
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return Complete(); }));
+    const auto done = receiver_->GetRecoverySnapshot();
+    EXPECT_EQ(3, done.attempts);
+    EXPECT_EQ(2, done.failures);
+    EXPECT_EQ(0, done.consecutive_failures);
+    EXPECT_EQ(Failure::kNone, done.last_failure);
+    EXPECT_GT(done.last_success_timestamp_seconds, 0);
+    EXPECT_GT(done.duration_seconds, 0);
+    EXPECT_GT(done.total_bytes, 0);
+    EXPECT_EQ(done.total_bytes, done.downloaded_bytes);
+}
+
+TEST_F(MetadataBootstrapTest, InsufficientSpaceRejectsSnapshotBeforeDownloadOrInstall) {
+    auto options = Options();
+    options.recovery_min_free_bytes = std::numeric_limits<uint64_t>::max();
+    std::atomic<bool> installed{false};
+    Controller limited(options, {});
+    limited.SetRecoveryCallbacks(RecoveryCallbacks());
+    before_load_ = [&] { installed.store(true); };
+    ASSERT_TRUE(limited.StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return !limited.RecoveryRunning(); }));
+    const auto failed = limited.GetRecoverySnapshot();
+    EXPECT_EQ(Controller::RecoveryState::kFailed, failed.state);
+    EXPECT_EQ(MetadataRecoveryFailure::kDiskSpace, failed.last_failure);
+    EXPECT_EQ(1, failed.failures);
+    EXPECT_GT(failed.total_bytes, 0);
+    EXPECT_EQ(0, failed.downloaded_bytes);
+    EXPECT_FALSE(installed.load());
+    EXPECT_FALSE(limited.HasHealthyReceiverStreams());
+    MetadataCheckpoint tiny{root_, {{"sample", 1, ""}}};
+    EXPECT_FALSE(limited.CanInstallCheckpoint(tiny));
+    EXPECT_TRUE(receiver_->CanInstallCheckpoint(tiny));
+    tiny.files.push_back({"overflow", std::numeric_limits<uint64_t>::max(), ""});
+    EXPECT_FALSE(receiver_->CanInstallCheckpoint(tiny));
+}
+
+TEST_F(MetadataBootstrapTest, UnusableTargetDirectoryRejectsRecoveryEvenWhenWorkDirectoryHasSpace) {
+    auto options = Options();
+    std::ofstream(options.recovery_target_directory) << "not a directory";
+    ASSERT_TRUE(std::filesystem::is_regular_file(options.recovery_target_directory));
+    Controller limited(options, {});
+    limited.SetRecoveryCallbacks(RecoveryCallbacks());
+    ASSERT_TRUE(limited.StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return !limited.RecoveryRunning(); }));
+    const auto failed = limited.GetRecoverySnapshot();
+    EXPECT_EQ(MetadataRecoveryFailure::kDiskSpace, failed.last_failure);
+    EXPECT_GT(failed.total_bytes, 0);
+    EXPECT_EQ(0, failed.downloaded_bytes);
 }
 
 TEST_F(MetadataBootstrapTest, LegacyStreamCannotBypassRecoveryNegotiation) {
@@ -676,6 +747,7 @@ TEST_F(MetadataBootstrapTest, ExplicitCancelSignalsStoreBeforeBlockedBaselineLoa
     release.set_value();
     ASSERT_TRUE(Wait([&] { return !receiver_->RecoveryRunning(); }));
     EXPECT_EQ(Controller::RecoveryState::kFailed, receiver_->GetRecoverySnapshot().state);
+    EXPECT_EQ(MetadataRecoveryFailure::kCancelled, receiver_->GetRecoverySnapshot().last_failure);
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
 }
 
@@ -802,6 +874,8 @@ TEST_F(MetadataBootstrapTest, RestartedPeerReplaysRetainedWindowWithoutExporting
         ASSERT_TRUE(Wait([&] { return Complete() && receiver_->HasHealthyReceiverStreams(); }))
             << receiver_->GetRecoverySnapshot().error;
         EXPECT_EQ(value, Value());
+        EXPECT_EQ(0, receiver_->GetRecoverySnapshot().total_bytes);
+        EXPECT_EQ(0, receiver_->GetRecoverySnapshot().downloaded_bytes);
         EXPECT_EQ(1, exports_.load());
     }
 }

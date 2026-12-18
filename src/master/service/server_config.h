@@ -31,6 +31,7 @@ public:
     const std::string &MetaReplicationGroupId() const { return meta_replication_group_id_; }
     const std::string &MetaReplicationBaselineId() const { return meta_replication_baseline_id_; }
     const std::string &MetaReplicationStorageUri() const { return meta_replication_storage_uri_; }
+    std::string MetaReplicationStorageDirectory() const;
     uint64_t MetaReplicationBufferBytes() const { return meta_replication_buffer_bytes_; }
     uint32_t MetaReplicationMaxBatchBytes() const { return meta_replication_max_batch_bytes_; }
     uint32_t MetaReplicationMaxBatchRecords() const { return meta_replication_max_batch_records_; }
@@ -45,6 +46,7 @@ public:
     uint32_t MetaRecoveryTimeoutMs() const { return meta_recovery_timeout_ms_; }
     uint32_t MetaRecoveryRetryIntervalMs() const { return meta_recovery_retry_interval_ms_; }
     uint64_t MetaRecoveryMaxSnapshotBytes() const { return meta_recovery_max_snapshot_bytes_; }
+    uint64_t MetaRecoveryMinFreeBytes() const { return meta_recovery_min_free_bytes_; }
     uint32_t MetaRecoveryChunkBytes() const { return meta_recovery_chunk_bytes_; }
     uint64_t MetaRecoveryBytesPerSecond() const { return meta_recovery_bytes_per_second_; }
     uint32_t MetaRecoveryScanBatchSize() const { return meta_recovery_scan_batch_size_; }
@@ -182,6 +184,7 @@ private:
     uint32_t meta_recovery_timeout_ms_ = 300000;
     uint32_t meta_recovery_retry_interval_ms_ = 1000;
     uint64_t meta_recovery_max_snapshot_bytes_ = 1ULL << 40;
+    uint64_t meta_recovery_min_free_bytes_ = 0;
     uint32_t meta_recovery_chunk_bytes_ = 1u << 20;
     uint64_t meta_recovery_bytes_per_second_ = 64ULL * 1024 * 1024;
     uint32_t meta_recovery_scan_batch_size_ = 1000;

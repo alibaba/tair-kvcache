@@ -26,12 +26,14 @@
 #include "src/master/meta/utils.h"
 #include "src/master/protocol/protobuf/metadata_replication.grpc.pb.h"
 #include "src/master/service/replication/metadata_replication_codec.h"
+#include "src/master/service/replication/metadata_volume.h"
 
 namespace kv_cache_manager {
 namespace {
 namespace wire = proto::replication;
 using Clock = std::chrono::steady_clock;
 using Controller = MetadataReplicationController;
+using Failure = MetadataRecoveryFailure;
 using namespace metadata_replication_detail;
 
 void Status(wire::Status &out, wire::ReplicationStatus code, const std::string &error = {}) {
@@ -159,6 +161,21 @@ bool ValidEndpoint(const std::string &endpoint) {
            endpoint.find_first_of("/\\\r\n\t ") == std::string::npos && endpoint.find('\0') == std::string::npos;
 }
 
+bool HasSnapshotSpace(const Controller::Options &options, uint64_t bytes, const std::string &download = {}) {
+    MetadataVolume work;
+    const uint64_t reserve = options.recovery_min_free_bytes;
+    if (!download.empty() && (!work.Read(download) || work.available < reserve || work.available - reserve < bytes))
+        return false;
+    if (options.recovery_target_directory.empty())
+        return true;
+    MetadataVolume target;
+    if (!target.Read(options.recovery_target_directory) || target.available < reserve)
+        return false;
+    // Restore copies the image into a new directory before replacing the previous database.
+    const bool shared = !download.empty() && work.device == target.device;
+    return (target.available - reserve) / (shared ? 2 : 1) >= bytes;
+}
+
 bool CanResume(const MetadataReplicationWindowStats &stats, const std::vector<uint64_t> &memory) {
     if (memory.empty() || memory.size() != stats.lanes.size())
         return false;
@@ -231,11 +248,10 @@ struct MetadataBootstrap::Impl {
         std::vector<MetadataReplicationOrigin> origins;
         std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> cancellable;
         std::atomic<bool> cancelled{false};
-        std::atomic<bool> pull_failed{false};
+        std::atomic<Failure> pull_failure{Failure::kNone};
         std::atomic<bool> pull_stopped{false};
         std::mutex mutex;
         std::unordered_set<grpc::ClientContext *> calls;
-        std::string error;
         std::unique_ptr<wire::MetadataReplicationService::Stub> stub;
     };
 
@@ -257,6 +273,8 @@ struct MetadataBootstrap::Impl {
     std::shared_ptr<Client> client;
     std::thread client_worker;
     Controller::RecoverySnapshot snapshot;
+    Clock::time_point attempt_started;
+    std::atomic<uint64_t> downloaded_bytes{0};
     std::shared_ptr<const std::vector<MetadataReplicationOrigin>> admitted;
     std::atomic<bool> stopped{false};
 
@@ -359,7 +377,8 @@ struct MetadataBootstrap::Impl {
     }
 
     bool Live(const std::shared_ptr<Client> &work) const {
-        return !stopped.load() && !work->cancelled.load() && !work->pull_failed.load() && Clock::now() < work->deadline;
+        return !stopped.load() && !work->cancelled.load() && work->pull_failure.load() == Failure::kNone &&
+               Clock::now() < work->deadline;
     }
 
     void WaitForRetry(const std::shared_ptr<Client> &work) const {
@@ -420,8 +439,10 @@ struct MetadataBootstrap::Impl {
         }
     }
 
-    void FailPull(const std::shared_ptr<Client> &work) {
-        work->pull_failed.store(true);
+    void FailPull(const std::shared_ptr<Client> &work, Failure failure = Failure::kReplay) {
+        if (work->cancelled.load())
+            return;
+        work->pull_failure.store(failure);
         CancelClient(work);
     }
 
@@ -437,12 +458,12 @@ struct MetadataBootstrap::Impl {
                     if (!Live(work))
                         return;
                     if (!callbacks.validate_recovery_source(origin)) {
-                        FailPull(work);
+                        FailPull(work, Failure::kSource);
                         return;
                     }
                     auto received = callbacks.received(origin.instance_id, work->token);
                     if (received.size() != origin.lane_count) {
-                        FailPull(work);
+                        FailPull(work, Failure::kInbox);
                         return;
                     }
                     for (uint32_t lane = 0; lane < origin.lane_count && Live(work); ++lane) {
@@ -478,7 +499,7 @@ struct MetadataBootstrap::Impl {
                         }
                         if (callbacks.receive(
                                 origin.instance_id, work->token, lane, response.first_sequence(), mutations) != EC_OK) {
-                            FailPull(work);
+                            FailPull(work, Failure::kInbox);
                             return;
                         }
                         advanced = true;
@@ -492,30 +513,40 @@ struct MetadataBootstrap::Impl {
         }
     }
 
-    bool Download(const std::shared_ptr<Client> &work,
-                  const MetadataReplicationOrigin &origin,
-                  const wire::RecoveryManifestResponse &manifest,
-                  MetadataCheckpoint &checkpoint) {
+    Failure Download(const std::shared_ptr<Client> &work,
+                     const MetadataReplicationOrigin &origin,
+                     const wire::RecoveryManifestResponse &manifest,
+                     MetadataCheckpoint &checkpoint) {
         checkpoint.directory = (std::filesystem::path(work->directory) / StringUtil::GenerateRandomString(16)).string();
         if (manifest.files_size() == 0 || manifest.files_size() > 100000 ||
             manifest.ByteSizeLong() > kRecoveryMessageBytes)
-            return false;
+            return Failure::kInvalidCheckpoint;
         std::filesystem::create_directories(checkpoint.directory);
         uint64_t total = 0;
         std::unordered_set<std::string> names;
         for (const auto &file : manifest.files()) {
             if (!SafeName(file.name()) || !names.insert(file.name()).second || file.sha256().size() != 64 ||
                 file.size() > options.recovery_max_snapshot_bytes - total)
-                return false;
+                return Failure::kInvalidCheckpoint;
             total += file.size();
             checkpoint.files.push_back({file.name(), file.size(), file.sha256()});
+        }
+        {
+            std::lock_guard lock(client_mutex);
+            if (total > std::numeric_limits<uint64_t>::max() - snapshot.total_bytes)
+                return Failure::kInvalidCheckpoint;
+            snapshot.total_bytes += total;
+        }
+        if (!HasSnapshotSpace(options, total, checkpoint.directory))
+            return Failure::kDiskSpace;
+        for (const auto &file : manifest.files()) {
             std::ofstream output(std::filesystem::path(checkpoint.directory) / file.name(), std::ios::binary);
             if (!output)
-                return false;
+                return Failure::kCheckpoint;
             uint64_t offset = 0;
             while (offset < file.size()) {
                 if (!Live(work) || !callbacks.validate_recovery_source(origin))
-                    return false;
+                    return Failure::kSource;
                 wire::RecoveryFileRequest request;
                 request.set_recovery_token(work->token);
                 request.set_instance_id(origin.instance_id);
@@ -531,11 +562,12 @@ struct MetadataBootstrap::Impl {
                 }
                 if (response.status().code() != wire::OK || response.data().empty() ||
                     response.data().size() > request.max_bytes())
-                    return false;
+                    return Failure::kCheckpoint;
                 output.write(response.data().data(), response.data().size());
                 if (!output)
-                    return false;
+                    return Failure::kCheckpoint;
                 offset += response.data().size();
+                downloaded_bytes.fetch_add(response.data().size(), std::memory_order_relaxed);
                 if (options.recovery_bytes_per_second != 0) {
                     const auto expected = std::chrono::nanoseconds(response.data().size() * 1000000000ULL /
                                                                    options.recovery_bytes_per_second);
@@ -551,9 +583,11 @@ struct MetadataBootstrap::Impl {
             }
             output.close();
             if (!output)
-                return false;
+                return Failure::kCheckpoint;
         }
-        return MetaRocksBackend::ValidateCheckpoint(checkpoint) == EC_OK;
+        if (MetaRocksBackend::ValidateCheckpoint(checkpoint) != EC_OK)
+            return Failure::kInvalidCheckpoint;
+        return HasSnapshotSpace(options, total) ? Failure::kNone : Failure::kDiskSpace;
     }
 
     void RunCompletionHook(bool claimed) {
@@ -566,10 +600,37 @@ struct MetadataBootstrap::Impl {
             hook(claimed);
     }
 
-    void PublishClient(bool success, const std::string &error) {
+    // The client mutex protects attempt boundaries for both local and remote recovery.
+    void BeginAttempt() {
+        attempt_started = Clock::now();
+        ++snapshot.attempts;
+        snapshot.state = Controller::RecoveryState::kRunning;
+        snapshot.error.clear();
+        snapshot.finishing = false;
+        snapshot.total_bytes = 0;
+        downloaded_bytes.store(0, std::memory_order_relaxed);
+    }
+
+    void EndAttempt(Failure failure) {
+        snapshot.duration_seconds = std::chrono::duration<double>(Clock::now() - attempt_started).count();
+        snapshot.last_failure = failure;
+        if (failure == Failure::kNone) {
+            snapshot.state = Controller::RecoveryState::kComplete;
+            snapshot.consecutive_failures = 0;
+            const auto now = std::chrono::system_clock::now().time_since_epoch();
+            snapshot.last_success_timestamp_seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+        } else {
+            snapshot.state = Controller::RecoveryState::kFailed;
+            ++snapshot.failures;
+            ++snapshot.consecutive_failures;
+        }
+    }
+
+    void PublishClient(Failure failure, const std::string &error) {
+        const bool success = failure == Failure::kNone;
         {
             std::lock_guard lock(client_mutex);
-            snapshot.state = success ? Controller::RecoveryState::kComplete : Controller::RecoveryState::kFailed;
+            EndAttempt(failure);
             snapshot.error = success ? std::string{} : error;
             snapshot.finishing = success;
         }
@@ -611,6 +672,7 @@ struct MetadataBootstrap::Impl {
 
     void ClientLoop(const std::shared_ptr<Client> &work, const std::string &receiver_endpoint) {
         bool success = false;
+        Failure reason = Failure::kSource;
         std::string error = "recovery cancelled, expired, or source changed";
         std::thread puller;
         try {
@@ -650,8 +712,10 @@ struct MetadataBootstrap::Impl {
                     throw std::runtime_error("recovery source identity was rejected");
                 work->origins.push_back(origin);
                 std::vector<uint64_t> start(entry.start_sequences().begin(), entry.start_sequences().end());
-                if (callbacks.begin(origin, start, work->token) != EC_OK)
+                if (callbacks.begin(origin, start, work->token) != EC_OK) {
+                    reason = Failure::kInbox;
                     throw std::runtime_error("cannot prepare recovery inbox");
+                }
                 if (!Live(work)) {
                     callbacks.cancel(origin.instance_id, work->token);
                     throw std::runtime_error(error);
@@ -667,8 +731,10 @@ struct MetadataBootstrap::Impl {
                 CancelClient(work);
                 throw std::runtime_error(error);
             }
+            reason = Failure::kInternal;
             puller = std::thread([this, work] { PullLoop(work); });
             for (int i = 0; i < prepared.instances_size(); ++i) {
+                reason = Failure::kSource;
                 const auto &origin = work->origins[i];
                 const auto &entry = prepared.instances(i);
                 if (!Live(work))
@@ -693,8 +759,10 @@ struct MetadataBootstrap::Impl {
                     }
                     if (manifest.status().code() == wire::OK)
                         break;
-                    if (manifest.status().code() != wire::NOT_READY)
+                    if (manifest.status().code() != wire::NOT_READY) {
+                        reason = Failure::kCheckpoint;
                         throw std::runtime_error("source cannot export recovery baseline");
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(options.retry_interval_ms));
                 }
                 if (!Live(work) || manifest.status().code() != wire::OK ||
@@ -702,22 +770,30 @@ struct MetadataBootstrap::Impl {
                     throw std::runtime_error(error);
                 if (!use_local) {
                     MetadataCheckpoint checkpoint;
-                    if (!Download(work, origin, manifest, checkpoint) ||
-                        callbacks.load_baseline(origin.instance_id, work->token, &checkpoint, nullptr) != EC_OK)
+                    reason = Download(work, origin, manifest, checkpoint);
+                    if (reason == Failure::kDiskSpace)
+                        throw std::runtime_error("insufficient or unavailable disk space for recovery");
+                    if (reason != Failure::kNone)
+                        throw std::runtime_error("cannot download or validate recovery checkpoint");
+                    reason = Failure::kLoad;
+                    if (callbacks.load_baseline(origin.instance_id, work->token, &checkpoint, nullptr) != EC_OK)
                         throw std::runtime_error("cannot install or load recovery checkpoint");
                     std::error_code ignored;
                     std::filesystem::remove_all(checkpoint.directory, ignored);
                 }
                 const std::vector<uint64_t> target(manifest.target_sequences().begin(),
                                                    manifest.target_sequences().end());
+                reason = Failure::kSource;
                 for (;;) {
                     if (!Live(work) || !callbacks.validate_recovery_source(origin))
                         throw std::runtime_error(error);
                     const auto ec = callbacks.complete(origin.instance_id, work->token, target);
                     if (ec == EC_OK)
                         break;
-                    if (ec != EC_TIMEOUT)
+                    if (ec != EC_TIMEOUT) {
+                        reason = Failure::kReplay;
                         throw std::runtime_error("cannot replay recovery inbox");
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(options.retry_interval_ms));
                 }
             }
@@ -732,9 +808,13 @@ struct MetadataBootstrap::Impl {
                 throw std::runtime_error("recovered receiver role was revoked");
             std::atomic_store(&admitted, std::make_shared<const std::vector<MetadataReplicationOrigin>>(work->origins));
             success = true;
+        } catch (const std::filesystem::filesystem_error &failure) {
+            reason = failure.code() == std::errc::no_space_on_device ? Failure::kDiskSpace : Failure::kCheckpoint;
+            error = failure.what();
         } catch (const std::exception &failure) {
             error = failure.what();
         } catch (...) {
+            reason = Failure::kInternal;
             error = "metadata recovery failed";
         }
         if (success && !Live(work)) {
@@ -746,6 +826,7 @@ struct MetadataBootstrap::Impl {
                 RunCompletionHook(false);
             } catch (...) {
                 success = false;
+                reason = Failure::kInternal;
                 error = "recovery completion hook failed";
             }
         }
@@ -757,14 +838,21 @@ struct MetadataBootstrap::Impl {
                     RunCompletionHook(true);
                 } catch (...) {}
             } else {
+                reason = Failure::kCancelled;
                 error = "recovery was cancelled before completion";
             }
         } else {
+            if (Clock::now() >= work->deadline)
+                reason = Failure::kTimeout;
+            else if (const auto pull = work->pull_failure.load(); pull != Failure::kNone)
+                reason = pull;
+            else if (stopped.load() || work->cancelled.load())
+                reason = Failure::kCancelled;
             CancelClient(work);
         }
         success = work->terminal.load() == Client::Terminal::kSucceeded;
         if (success) {
-            PublishClient(true, {});
+            PublishClient(Failure::kNone, {});
             const bool confirmed = FinishSource(work);
             {
                 std::lock_guard lock(client_mutex);
@@ -796,7 +884,7 @@ struct MetadataBootstrap::Impl {
         std::error_code ignored;
         std::filesystem::remove_all(work->directory, ignored);
         if (!success)
-            PublishClient(false, error);
+            PublishClient(reason, error);
     }
 };
 
@@ -829,23 +917,59 @@ bool MetadataBootstrap::Start(const std::string &source_endpoint, const std::str
     work->endpoint = source_endpoint;
     work->deadline = Clock::now() + std::chrono::milliseconds(impl_->options.recovery_timeout_ms);
     work->directory = (impl_->staging.root / ("receive-" + StringUtil::GenerateRandomString(16))).string();
-    std::filesystem::create_directories(work->directory);
-    work->stub =
-        wire::MetadataReplicationService::NewStub(metadata_replication_detail::RecoveryChannel(source_endpoint));
-    impl_->client = work;
-    impl_->snapshot = {Controller::RecoveryState::kRunning, {}};
+    impl_->BeginAttempt();
+    impl_->snapshot.finish_unconfirmed = false;
     std::atomic_store(&impl_->admitted, std::shared_ptr<const std::vector<MetadataReplicationOrigin>>{});
     try {
+        std::filesystem::create_directories(work->directory);
+        work->stub =
+            wire::MetadataReplicationService::NewStub(metadata_replication_detail::RecoveryChannel(source_endpoint));
+        impl_->client = work;
         impl_->client_worker =
             std::thread([this, work, receiver_endpoint] { impl_->ClientLoop(work, receiver_endpoint); });
-    } catch (const std::system_error &) {
+    } catch (const std::exception &error) {
         impl_->client.reset();
-        impl_->snapshot = {Controller::RecoveryState::kFailed, "cannot start recovery worker"};
+        const auto *fs_error = dynamic_cast<const std::filesystem::filesystem_error *>(&error);
+        const bool full = fs_error && fs_error->code() == std::errc::no_space_on_device;
+        impl_->EndAttempt(full ? Failure::kDiskSpace : Failure::kInternal);
+        impl_->snapshot.error = error.what();
         std::error_code ignored;
         std::filesystem::remove_all(work->directory, ignored);
         return false;
     }
     return true;
+}
+
+bool MetadataBootstrap::RunLocal(const std::function<Failure()> &recover) {
+    {
+        std::lock_guard lock(impl_->client_mutex);
+        if (impl_->stopped.load() || impl_->snapshot.state == Controller::RecoveryState::kRunning ||
+            impl_->snapshot.finishing || !recover)
+            return false;
+        impl_->BeginAttempt();
+    }
+    try {
+        const auto failure = recover();
+        std::lock_guard lock(impl_->client_mutex);
+        impl_->EndAttempt(failure);
+        if (failure == Failure::kNone)
+            impl_->snapshot.finish_unconfirmed = false;
+        return failure == Failure::kNone;
+    } catch (...) {
+        std::lock_guard lock(impl_->client_mutex);
+        impl_->EndAttempt(Failure::kInternal);
+        throw;
+    }
+}
+
+bool MetadataBootstrap::CanInstallCheckpoint(const MetadataCheckpoint &checkpoint) const {
+    uint64_t total = 0;
+    for (const auto &file : checkpoint.files) {
+        if (file.size > std::numeric_limits<uint64_t>::max() - total)
+            return false;
+        total += file.size;
+    }
+    return HasSnapshotSpace(impl_->options, total);
 }
 
 void MetadataBootstrap::SetCompletionHookForTesting(std::function<void(bool)> hook) {
@@ -886,7 +1010,11 @@ bool MetadataBootstrap::Running() const noexcept {
 }
 Controller::RecoverySnapshot MetadataBootstrap::Snapshot() const {
     std::lock_guard lock(impl_->client_mutex);
-    return impl_->snapshot;
+    auto snapshot = impl_->snapshot;
+    snapshot.downloaded_bytes = impl_->downloaded_bytes.load(std::memory_order_relaxed);
+    if (snapshot.state == Controller::RecoveryState::kRunning)
+        snapshot.duration_seconds = std::chrono::duration<double>(Clock::now() - impl_->attempt_started).count();
+    return snapshot;
 }
 bool MetadataBootstrap::Allows(const MetadataReplicationOrigin &origin) const {
     const auto admitted = std::atomic_load(&impl_->admitted);

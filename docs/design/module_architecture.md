@@ -34,7 +34,9 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引和读写、恢复流程，由 RocksDB 保存每个 Instance 的元数据。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。 开启[主备复制](metadata_replication.md)时，meta 层的 `MetadataEncodingPipeline` 在有界队列中持有已确定的变更快照，后台编码后分别提交复制窗口和本机 RocksDB；Sync 与关闭流程覆盖这条上游队列。
 
-备机 `MetadataReplicaStore` 先应用 Local 并推进 M，再非阻塞提交已有 Rocks 写队列；磁盘质量和 D 单独观测，不阻塞健康内存复制。`MetadataStoreRuntime` 是 meta 层内部所有权转交句柄，可将同一份 Local、可选 Rocks 和必要计数直接接入原生 MetaIndexer，省去重开与全量恢复扫描。service 的 Server 编排 Redis 主权、热接入和 Ready：config 提供条件 lease/Ready 与 boot 时钟，Meta/Admin 及后台任务检查本地 epoch。旧主进入 NeedsRecovery，非主节点在后台加载本机备份或远端 Checkpoint，再衔接增量；恢复期间不开放业务请求。内部转交本身不授予主权；未启用复制时保留原单机路径。
+备机 `MetadataReplicaStore` 先应用 Local 并推进 M，再非阻塞提交已有 Rocks 写队列。磁盘质量和 D 单独观测，不阻塞健康内存复制。`MetadataStoreRuntime` 是 meta 层内部所有权转交句柄，可将同一份 Local、可选 Rocks 和必要计数直接接入原生 MetaIndexer，省去重开与全量恢复扫描。Server 编排 Redis 主权、热接入和 Ready。config 提供条件 lease/Ready 与 boot 时钟，主节点请求及后台任务检查本地 epoch。旧主进入 NeedsRecovery，非主节点在后台加载本机备份或远端 Checkpoint，再衔接增量。恢复期间不开放业务请求。内部转交本身不授予主权。未启用复制时保留原单机路径。
+
+热备的 [四类只读查询](metadata_replication.md#热备只读与-proxy-接入) 从 MetaService 进入 CacheManager，复用 MetaSearcher，通过 `MetadataReplicaStore` 读取备机 Local。Server 在本地维护读资格。请求入口和返回前检查同一复制代次，热备查询不影响主机的请求排空。
 
 ## 2. 模块职责
 

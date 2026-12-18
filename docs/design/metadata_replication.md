@@ -1,6 +1,6 @@
 # 元数据异步复制
 
-同一组的两个 KVCM 实例分别运行主节点和热备节点。客户端只访问已就绪的主节点。两台机器各有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
+同一组的两个 KVCM 实例分别运行主节点和热备节点。主节点处理读写，热备可选承接四类查询。两台机器各有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
 
 主节点的普通写请求无需等待备机。**主机故障时，已经返回成功但尚未复制的修改可能丢失。** 备机内存与磁盘分别记录进度，磁盘落后不妨碍健康内存接管。关于启动、选主和恢复，见[元数据故障切换与恢复](metadata_failover_recovery.md)。
 
@@ -15,6 +15,7 @@ flowchart TB
     prepared --> window["按通道编号的复制窗口"]
     window -. 批量 gRPC .-> receiver["备机复制入口"]
     receiver --> hot["备 Local 内存索引"]
+    caller -. 可选只读查询 .-> hot
     hot -. 内存应用进度 .-> window
     hot --> disk["备 RocksDB 写队列"]
     disk -. 磁盘进度与备份质量 .-> receiver
@@ -26,6 +27,23 @@ flowchart TB
 4. `MetadataReplicaStore` 在内存应用成功后推进进度，非阻塞调用 `SubmitReplicationBatch` 提交本机备份。即使磁盘队列已满，健康的内存复制仍可继续。
 
 RocksDB 使用 Put 写完整字段、Merge 更新字段或删除指定位置、Delete 删除整条记录。备机把同批数据与源进度 `R/<lane>` 放入同一个 WriteBatch，后台完成后更新磁盘进度。
+
+### 热备只读与 Proxy 接入
+
+通过各节点 Admin 端口的 [`POST /api/checkHealth`](../api/admin_service.md#check-health) 查询读写资格。复制模式下可按下表分流。发现接口 `GetManagerClusterInfo` 仍只公布 Ready 主节点地址，备机地址需要由部署配置或节点上报提供。已有客户端无需改变路由。
+
+| `is_leader` | `read_ready` | Proxy 可以发送的请求 |
+|---|---|---|
+| true | true | 主节点读写，包括写会话、删除和管理操作 |
+| false | true | 仅下列四个 MetaService 查询 |
+| false | false | 暂停分流，重新发现可用节点 |
+
+- HTTP 和 gRPC 共用白名单，包含 `GetCacheLocation`、`GetCacheLocationLen`、`GetCacheLocationsByBackend` 和 `GetCacheMeta`。同名的 Admin 接口仍按原权限处理。备机拒绝 `StartWriteCache`、`FinishWriteCache`、删除、注册和事件上报等请求，返回 `SERVER_NOT_LEADER`。
+- 备机直接读取本机 Local，按 Instance 隔离，不更新 LRU、不访问底层存储、不触发清理。地址查询只返回可服务的位置，`GetCacheMeta` 可查看写入中的状态。EventReport 地址依赖主机维护的存活和版本信息，备机跳过这类地址，显式指定此类后端返回 `UNSUPPORTED`。
+- 读请求使用本地状态。后台核对 Ready 来源、复制历史、被选副本及各实例的复制流。只有基线加载完成、复制已确认且近期仍收到有效批次或进度请求的热备才开放查询。任一流超过 `max(5 秒, 4 × RPC 超时, 4 × 重试间隔)` 没有联系，角色巡检会关闭读入口，竞选资格独立判断。来源授权到期、复制流失效、接管或恢复时也会停止读。响应前再次检查复制代次和资格，若已失效，清空结果并返回 `SERVICE_NOT_READY`。
+- 复制有延迟。新写入可能暂时未命中，刚删除的位置也可能仍被返回。要求写后立即可见的查询应发主机。遇到旧地址读失败、`SERVER_NOT_LEADER` 或 `SERVICE_NOT_READY`，Proxy 可刷新路由并回主机查询。主机不可用时由调用方决定是否按缓存未命中处理。
+
+集成自定义上报或路由过滤器时，可用 `Server::ReadReady()` 单独上报读资格，用 `MetaServiceImpl::IsReplicaQuery(request)` 识别白名单。保留原来的主节点标记、代次校验、分区校验和写入路由。缺少读资格字段时保持只访问主节点。服务端不会主动把请求转发到备机。
 
 ## 2. 顺序与进度
 
@@ -115,7 +133,7 @@ kvcm.meta_replication.replica_storage_uri=rocksdb:///var/lib/kvcm/meta?persisten
 
 ## 6. 观测
 
-以下指标使用 `meta_replication.` 前缀。按 Instance 汇总的位置是各通道计数之和，不能直接当作全局序号。
+以下指标使用 `meta_replication.` 前缀，由发送端按缓存实例发布。复制流停止后只保留停止状态，下一个采样周期移除过期的进度和积压值。节点角色、恢复结果、磁盘和 RocksDB 指标见[主备监控](metadata_failover_recovery.md#主备监控)。按 Instance 汇总的位置是各通道计数之和，不能直接当作全局序号。
 
 - `state` 取 0 至 4，依次表示停止、连接中、复制中、需要重新同步、恢复传输中。
 - `published_records`、`replica_memory_records`、`replica_durable_records` 分别对应 P、M、D。`memory_lag_records` 和 `durable_lag_records` 区分内存与磁盘滞后。
@@ -133,5 +151,6 @@ bazelisk test \
   //src/master/meta/test:metadata_replica_store_test \
   //src/master/service/replication/test:MetadataReplicationGRpcTest \
   //integration_test/meta_replication:server_replication_test \
+  //integration_test/meta_replication:server_standby_read_test \
   //integration_test/meta_replication:server_network_test
 ```

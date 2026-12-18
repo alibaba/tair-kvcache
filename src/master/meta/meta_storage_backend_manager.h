@@ -13,6 +13,7 @@
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_async_recoverer.h"
 #include "src/master/meta/meta_cache_base_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_storage_backend.h"
 #include "src/master/meta/metadata_replication.h"
 #include "src/master/meta/types.h"
@@ -247,6 +248,7 @@ public:
 
     // Returns async write stats from persistent backend.
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
+    bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
 
     size_t GetMemUsage() const noexcept;
     // Current local view, including partial recovery; never queries persistent key counts.

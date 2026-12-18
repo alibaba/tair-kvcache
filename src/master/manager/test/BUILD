@@ -10,10 +10,12 @@ cc_test(
         "//src/master/config",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
+        "//src/master/manager:hash_util",
         "//src/master/manager:meta_searcher",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_indexer_manager",
         "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
         "//src/master/metrics:metrics_registry",
     ],
 )

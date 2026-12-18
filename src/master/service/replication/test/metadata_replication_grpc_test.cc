@@ -409,9 +409,14 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverRevocationRejectsOldSessionsAndNewHa
     wire::OpenSessionResponse opened;
     ASSERT_TRUE(stub->OpenSession(&open_context, OpenRequest(), &opened).ok());
     ASSERT_EQ(wire::OK, opened.status().code());
+    EXPECT_FALSE(receiver_->HasRecentReceiverContact());
     ConfirmSession(opened.session_id());
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
+    EXPECT_TRUE(receiver_->HasRecentReceiverContact());
+    EXPECT_NE(0, receiver_->ReceiverReadGeneration());
     receiver_->RevokeReceiver();
+    EXPECT_EQ(0, receiver_->ReceiverReadGeneration());
+    EXPECT_FALSE(receiver_->HasRecentReceiverContact());
     receiver_->FreezeReceiver();
 
     grpc::ClientContext apply_context;
@@ -436,10 +441,13 @@ TEST_F(MetadataReplicationGRpcTest, ReceiverSequenceGapDisqualifiesHotPromotion)
     ASSERT_EQ(wire::OK, opened.status().code());
     ConfirmSession(opened.session_id());
     ASSERT_TRUE(receiver_->HasHealthyReceiverStreams());
+    const auto before_gap = receiver_->ReceiverReadGeneration();
     grpc::ClientContext apply_context;
     wire::ApplyBatchResponse applied;
     ASSERT_TRUE(stub->ApplyBatch(&apply_context, ApplyRequest(opened.session_id(), 7, 2), &applied).ok());
     EXPECT_EQ(wire::NEEDS_BOOTSTRAP, applied.status().code());
+    EXPECT_NE(before_gap, receiver_->ReceiverReadGeneration());
+    EXPECT_FALSE(receiver_->HasRecentReceiverContact());
     receiver_->FreezeReceiver();
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
     EXPECT_EQ(0, apply_calls_.load());

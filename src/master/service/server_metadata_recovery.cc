@@ -21,6 +21,8 @@
 
 namespace kv_cache_manager {
 namespace {
+using Failure = MetadataRecoveryFailure;
+
 bool MatchesActivation(const MetadataReplicationOrigin &origin,
                        const std::string &owner,
                        uint64_t epoch,
@@ -305,7 +307,8 @@ void Server::RefreshMetadataRecovery() {
                    coordination_backend_->GetLastEpochReady(key, owner, epoch, payload, &standby) == EC_OK &&
                    PauseMetadataCampaignForRecovery()) {
             metadata_recovery_loading_.store(true);
-            const auto recovered = RecoverLocalMetadata(owner, epoch, payload, standby);
+            const auto recovered = metadata_replication_->RunLocalRecovery(
+                [&] { return RecoverLocalMetadata(owner, epoch, payload, standby); });
             metadata_recovery_loading_.store(false);
             if (recovered) {
                 metadata_ever_served_.store(false);
@@ -321,19 +324,19 @@ void Server::RefreshMetadataRecovery() {
     }
 }
 
-bool Server::RecoverLocalMetadata(const std::string &owner,
-                                  uint64_t epoch,
-                                  const std::string &payload,
-                                  const std::string &standby) {
+MetadataRecoveryFailure Server::RecoverLocalMetadata(const std::string &owner,
+                                                     uint64_t epoch,
+                                                     const std::string &payload,
+                                                     const std::string &standby) {
     const auto separator = payload.find('\n');
     if (separator == std::string::npos || separator == 0 ||
         payload.substr(separator + 1) != config_.MetaReplicationBaselineId()) {
-        return false;
+        return Failure::kNoBaseline;
     }
     RegistryManager::InstanceCatalog instances;
     RegistryManager::GroupCatalog groups;
     if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups) != EC_OK || instances.empty()) {
-        return false;
+        return Failure::kNoBaseline;
     }
     std::vector<MetadataReplicationOrigin> origins;
     std::vector<std::string> uris;
@@ -343,16 +346,18 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
         const auto config = cache ? cache->meta_indexer_config() : nullptr;
         const auto storage = config ? config->GetMetaStorageBackendConfig() : nullptr;
         if (!storage) {
-            return false;
+            return Failure::kNoBaseline;
         }
         bool found = false;
+        bool invalid_disk = false;
         for (const auto &uri : {config_.MetaReplicationStorageUri(), storage->GetStorageUri()}) {
             auto disk_config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
             disk_config->SetStorageUri(uri);
             disk_config->SetMemoryPrimary(true);
             MetadataReplicationOrigin origin;
-            if (MetaRocksBackend::ProbeRecoveryOrigin(id, disk_config, origin) == EC_OK &&
-                origin.group_id == config_.MetaReplicationGroupId() &&
+            const auto ec = MetaRocksBackend::ProbeRecoveryOrigin(id, disk_config, origin);
+            invalid_disk = invalid_disk || ec == EC_IO_ERROR || ec == EC_CORRUPTION;
+            if (ec == EC_OK && origin.group_id == config_.MetaReplicationGroupId() &&
                 MatchesActivation(origin, owner, epoch, payload) && IsSelectedCopy(origin, standby, true)) {
                 origins.push_back(std::move(origin));
                 uris.push_back(uri);
@@ -361,11 +366,11 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
             }
         }
         if (!found) {
-            return false;
+            return invalid_disk ? Failure::kLoad : Failure::kNoBaseline;
         }
     }
     if (cache_manager_->ValidateHotReplica(origins, true) != EC_OK || stop_.load()) {
-        return false;
+        return stop_.load() ? Failure::kCancelled : Failure::kNoBaseline;
     }
     metadata_replication_->FreezeReceiver();
     metadata_replica_store_->ResetForRecovery();
@@ -380,17 +385,17 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
             std::filesystem::remove_all(directory, error);
         }
     } cleanup{directory};
-    auto failed = [&] {
+    auto failed = [&](Failure reason) {
         for (const auto &origin : origins) {
             metadata_replica_store_->CancelRecovery(origin.instance_id, token);
         }
-        return false;
+        return stop_.load() ? Failure::kCancelled : reason;
     };
     for (size_t i = 0; i < origins.size(); ++i) {
         const auto &origin = origins[i];
         const std::vector<uint64_t> start(origin.lane_count, 0);
         if (stop_.load() || metadata_replica_store_->BeginRecovery(origin, start, token) != EC_OK) {
-            return failed();
+            return failed(Failure::kInbox);
         }
         MetadataCheckpoint checkpoint;
         const MetadataCheckpoint *image = nullptr;
@@ -401,13 +406,18 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
             MetaRocksBackend source;
             if (source.Init(origin.instance_id, disk_config) != EC_OK || source.Open() != EC_OK ||
                 source.CreateCheckpoint((directory / std::to_string(i)).string(), checkpoint) != EC_OK) {
-                return failed();
+                return failed(Failure::kCheckpoint);
+            }
+            if (!metadata_replication_->CanInstallCheckpoint(checkpoint)) {
+                return failed(Failure::kDiskSpace);
             }
             image = &checkpoint;
         }
-        if (metadata_replica_store_->LoadRecoveryBaseline(origin.instance_id, token, image) != EC_OK || stop_.load() ||
-            metadata_replica_store_->CompleteRecovery(origin.instance_id, token, start) != EC_OK) {
-            return failed();
+        if (metadata_replica_store_->LoadRecoveryBaseline(origin.instance_id, token, image) != EC_OK) {
+            return failed(Failure::kLoad);
+        }
+        if (stop_.load() || metadata_replica_store_->CompleteRecovery(origin.instance_id, token, start) != EC_OK) {
+            return failed(Failure::kReplay);
         }
         if (image) {
             std::error_code ignored;
@@ -422,9 +432,9 @@ bool Server::RecoverLocalMetadata(const std::string &owner,
         last_owner != owner || last_epoch != epoch || last_payload != payload || last_standby != standby ||
         coordination_backend_->GetEpochReady(key, ready_owner, ready_epoch, ready_payload) != EC_NOENT ||
         cache_manager_->ValidateHotReplica(origins, true) != EC_OK) {
-        return failed();
+        return failed(Failure::kSource);
     }
-    return true;
+    return Failure::kNone;
 }
 
 } // namespace kv_cache_manager

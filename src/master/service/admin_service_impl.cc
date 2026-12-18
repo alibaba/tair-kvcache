@@ -1025,6 +1025,7 @@ void AdminServiceImpl::CheckHealth(RequestContext *request_context,
     }
 
     response->set_is_leader(ready_leader_provider_ ? AcceptingLeaderRequests() : leader_elector_->IsLeader());
+    response->set_read_ready(read_ready_provider_ ? read_ready_provider_() : AcceptingLeaderRequests());
     response->set_is_health(true); // TODO: 实现健康检查逻辑，如IOHang探测、elector长时间不loop等
     response->set_elector_last_loop_time_ms(leader_elector_->GetLastLoopTimeUs() / 1000);
 

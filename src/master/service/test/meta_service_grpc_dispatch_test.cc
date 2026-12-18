@@ -11,6 +11,9 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/ext/transport/chttp2/transport/internal.h"
+#include "src/core/lib/gpr/mpscq.h"
+#include "src/core/lib/transport/timeout_encoding.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
@@ -19,6 +22,7 @@
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/local_metrics_reporter.h"
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -31,9 +35,6 @@
 #include "src/master/service/server.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/common.h"
-#include "src/core/ext/transport/chttp2/transport/internal.h"
-#include "src/core/lib/gpr/mpscq.h"
-#include "src/core/lib/transport/timeout_encoding.h"
 #include "stub.h"
 
 namespace kv_cache_manager {
@@ -790,6 +791,27 @@ TEST_P(MetaServiceGrpcDispatchTest, ReplicaGuardPrecedesMissingRegistryAndKeepsD
     EXPECT_TRUE(discovery.status.ok());
     EXPECT_EQ(proto::meta::OK, discovery.response.header().status().code());
     EXPECT_EQ("standby", discovery.response.self_node_id());
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, HotStandbyAdmitsOnlyReadsBeforeRegistryBinding) {
+    Start(0, true, 1, nullptr, false);
+    impl_->DisableLeaderOnlyRequests();
+    impl_->SetReplicaReadProvider(std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{}),
+                                  [] { return 7; });
+    service_->SetLeaderGuardBeforeRegistryBinding(true);
+    service_->StartAccepting();
+    const auto missing = GetMissingInstance();
+    EXPECT_TRUE(missing.first.ok());
+    EXPECT_EQ(proto::meta::INSTANCE_NOT_EXIST, missing.second.header().status().code());
+
+    auto stub = proto::meta::MetaService::NewStub(channel_);
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 2s);
+    proto::meta::RemoveCacheRequest request;
+    request.set_instance_id("uncached-instance");
+    proto::meta::CommonResponse response;
+    ASSERT_TRUE(stub->RemoveCache(&context, request, &response).ok());
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, LegacyFollowerKeepsMissingInstanceErrorPriority) {

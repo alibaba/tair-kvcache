@@ -1,11 +1,13 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_recovery.h"
 #include "src/master/meta/metadata_replication.h"
 #include "src/master/meta/metadata_store_runtime.h"
@@ -68,8 +70,14 @@ public:
                          const std::vector<MetadataMutation> &mutations) noexcept;
     std::pair<std::vector<uint64_t>, std::vector<uint64_t>> GetProgress(const std::string &instance_id) const;
     MetadataBackupStatus GetBackupStatus(const std::string &instance_id) const;
+    std::map<std::string, MetaRocksBackend::StorageStats> GetRocksStorageStats() const;
     ErrorCode GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const;
     ErrorCode TakeHotRuntime(const std::string &instance_id, MetadataStoreRuntime &out) noexcept;
+    // Missing keys keep their slots. Loss of the whole replica invalidates the query.
+    ErrorCode ReadLocations(const std::string &instance_id,
+                            const KeyVector &keys,
+                            CompactLocationsPerKey &locations,
+                            std::vector<ErrorCode> &errors) const;
     ErrorCode Get(const std::string &instance_id,
                   const KeyVector &keys,
                   CacheLocationMapVector &locations,

@@ -91,7 +91,8 @@ class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
         active = self._block_registration()
         time.sleep(self.lease_ms / 1000 + 0.3)
         self.assertEqual(epoch, self._node_values(1)["serving_epoch"])
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
+        self._wait_readable_standby(0)
+        self._expect_locations(0, self.KEY, original)
 
         pending = self._queue_lookup()
         deadline = time.monotonic() + 5
@@ -99,6 +100,7 @@ class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
             self.assertLess(time.monotonic(), deadline, "blocked primary continued to hold the lease")
             time.sleep(0.05)
         self._wait(lambda: self._node_values(1).get("serving_epoch") == 0)
+        self.assertEqual(1, self._event_counts(1, "leader_demotions")["worker_stall"])
         self.assertFalse(active.done())
         self._expect_locations(0, self.KEY, original)
         self._write(0, self.KEY + 1)

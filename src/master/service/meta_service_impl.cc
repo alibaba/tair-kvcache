@@ -36,8 +36,8 @@
         request_context->set_request_debug_json(force_full_access_log ? BuildProtoMessageDebugJson(request)            \
                                                                       : (request_debug_expr));                         \
     }                                                                                                                  \
-    uint64_t request_leader_epoch = 0;                                                                                 \
-    if (!CheckAndIncrementRequestCount(is_leader_only, &request_leader_epoch)) {                                       \
+    Admission admission;                                                                                               \
+    if (!AdmitRequest(is_leader_only, IsReplicaQuery(*request), admission)) {                                          \
         auto *header = response->mutable_header();                                                                     \
         auto *status = header->mutable_status();                                                                       \
         status->set_code(proto::meta::SERVER_NOT_LEADER);                                                              \
@@ -61,14 +61,17 @@
         request_context,                                                                                               \
         metrics_reporter_.get(),                                                                                       \
         include_access_log_payload,                                                                                    \
-        [this]() { DecrementRequestCount(is_leader_only); },                                                           \
-        [this, response, request_context, request_leader_epoch]() {                                                    \
-            if (is_leader_only && !IsLeaderRequestEpochCurrent(request_leader_epoch)) {                                \
+        [this, leader = is_leader_only && !admission.replica]() { DecrementRequestCount(leader); },                    \
+        [this, response, request_context, admission]() {                                                               \
+            if (is_leader_only && !AdmissionCurrent(admission)) {                                                      \
                 response->Clear();                                                                                     \
                 auto *header = response->mutable_header();                                                             \
                 header->set_request_id(request_context->request_id());                                                 \
-                header->mutable_status()->set_code(proto::meta::SERVER_NOT_LEADER);                                    \
-                header->mutable_status()->set_message("Leadership changed while processing the request");              \
+                header->mutable_status()->set_code(admission.replica ? proto::meta::SERVICE_NOT_READY                  \
+                                                                     : proto::meta::SERVER_NOT_LEADER);                \
+                header->mutable_status()->set_message(admission.replica                                                \
+                                                          ? "Standby changed while processing the request"             \
+                                                          : "Leadership changed while processing the request");        \
                 request_context->set_status_code(header->status().code());                                             \
             }                                                                                                          \
         });
@@ -129,7 +132,10 @@
     } while (0)
 
 namespace {
-kv_cache_manager::proto::meta::ErrorCode ToMetaPbError(kv_cache_manager::ErrorCode ec) {
+kv_cache_manager::proto::meta::ErrorCode ToMetaPbError(kv_cache_manager::ErrorCode ec, bool replica = false) {
+    if (replica && ec == kv_cache_manager::EC_SERVICE_NOT_LEADER) {
+        return kv_cache_manager::proto::meta::SERVICE_NOT_READY;
+    }
     return kv_cache_manager::ToPbError<kv_cache_manager::proto::meta::ErrorCode>(ec);
 }
 } // anonymous namespace
@@ -332,6 +338,34 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<CacheManager> cache_manager,
     , leader_elector_(std::move(leader_elector))
     , access_log_options_(access_log_options) {}
 
+uint64_t MetaServiceImpl::ReplicaReadEpoch() const noexcept {
+    if (!replica_store_ || !replica_read_epoch_ || CurrentLeaderRequestEpoch() != 0) {
+        return 0;
+    }
+    try {
+        return replica_read_epoch_();
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool MetaServiceImpl::AdmitRequest(bool leader_only, bool replica_query, Admission &admission) {
+    if (CheckAndIncrementRequestCount(leader_only, &admission.epoch)) {
+        return true;
+    }
+    admission.epoch = replica_query ? ReplicaReadEpoch() : 0;
+    if (admission.epoch == 0) {
+        return false;
+    }
+    // A standby read never joins the primary's handoff drain or accesses its sessions.
+    admission.replica = replica_store_.get();
+    return CheckAndIncrementRequestCount(false);
+}
+
+bool MetaServiceImpl::AdmissionCurrent(const Admission &admission) const noexcept {
+    return admission.replica ? ReplicaReadEpoch() == admission.epoch : IsLeaderRequestEpochCurrent(admission.epoch);
+}
+
 void MetaServiceImpl::RegisterInstance(RequestContext *request_context,
                                        const proto::meta::RegisterInstanceRequest *request,
                                        proto::meta::RegisterInstanceResponse *response) {
@@ -509,11 +543,12 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
         block_mask_req,
         request->sw_size(),
-        location_spec_names);
+        location_spec_names,
+        admission.replica);
     ErrorCode ec_info = get_cache_meta.first;
     const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(ToMetaPbError(ec_info, admission.replica != nullptr));
         request_context->set_status_code(status->code());
         status->set_message("Failed to get cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocation failed, ec: %d", request->trace_id().c_str(), ec_info);
@@ -582,9 +617,10 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         block_mask_req,
         request->sw_size(),
         location_spec_names,
-        backend_selectors);
+        backend_selectors,
+        admission.replica);
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(ToMetaPbError(ec_info, admission.replica != nullptr));
         request_context->set_status_code(status->code());
         status->set_message("Failed to get batch cache locations : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocationsByBackend failed, ec: %d", request->trace_id().c_str(), ec_info);
@@ -635,11 +671,12 @@ void MetaServiceImpl::GetCacheLocationLen(RequestContext *request_context,
         static_cast<CacheManager::QueryType>(request->query_type()),
         std::vector<int64_t>(request->block_keys().begin(), request->block_keys().end()),
         std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
-        request->sw_size());
+        request->sw_size(),
+        admission.replica);
     ErrorCode ec_info = get_cache_location_len_result.first;
     int64_t cache_location_len = get_cache_location_len_result.second;
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(ToMetaPbError(ec_info, admission.replica != nullptr));
         request_context->set_status_code(status->code());
         status->set_message("Failed to get cache location length : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheLocationLen failed, ec: %d", request->trace_id().c_str(), ec_info);
@@ -682,13 +719,14 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
                                      std::vector<int64_t>(request->block_keys().begin(), request->block_keys().end()),
                                      std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
                                      block_mask_req,
-                                     request->detail_level());
+                                     request->detail_level(),
+                                     admission.replica);
     ErrorCode ec_info = get_cache_meta.first;
     const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     const std::vector<std::string> &metas_res = get_cache_meta.second.metas();
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(ToMetaPbError(ec_info, admission.replica != nullptr));
         request_context->set_status_code(status->code());
         status->set_message("Failed to get cache metadata : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] GetCacheMeta failed", request->trace_id().c_str());

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -201,6 +202,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.meta_recovery.max_snapshot_bytes", [](const std::string &value, ServerConfig *config) {
          return ParseUint64Setting(value, config->meta_recovery_max_snapshot_bytes_);
+     }},
+    {"kvcm.meta_recovery.min_free_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_min_free_bytes_);
      }},
     {"kvcm.meta_recovery.chunk_bytes", [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_recovery_chunk_bytes_);
@@ -733,6 +737,7 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_recovery_timeout_ms_ = 300000;
     meta_recovery_retry_interval_ms_ = 1000;
     meta_recovery_max_snapshot_bytes_ = 1ULL << 40;
+    meta_recovery_min_free_bytes_ = 0;
     meta_recovery_chunk_bytes_ = 1u << 20;
     meta_recovery_bytes_per_second_ = 64ULL * 1024 * 1024;
     meta_recovery_scan_batch_size_ = 1000;
@@ -908,6 +913,11 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
         collect(entry.first, false);
     for (const auto &entry : worker_settings_)
         collect(entry.first, true);
+}
+
+std::string ServerConfig::MetaReplicationStorageDirectory() const {
+    const auto root = StandardUri::FromUri(meta_replication_storage_uri_).GetPath();
+    return std::filesystem::path(root).lexically_normal().string();
 }
 
 bool ServerConfig::Check() {

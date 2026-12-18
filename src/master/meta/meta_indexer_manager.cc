@@ -271,6 +271,14 @@ std::map<std::string, std::shared_ptr<MetaIndexer>> MetaIndexerManager::GetIndex
     return meta_indexers_;
 }
 
+std::map<std::string, std::weak_ptr<MetaIndexer>> MetaIndexerManager::TryGetWeakIndexers() const {
+    std::shared_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return {};
+    }
+    return {meta_indexers_.begin(), meta_indexers_.end()};
+}
+
 std::optional<MetaIndexerManager::StorageBackendConfigs> MetaIndexerManager::TryGetStorageBackendConfigs() const {
     std::shared_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock()) {

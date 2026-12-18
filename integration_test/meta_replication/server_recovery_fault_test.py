@@ -351,6 +351,9 @@ class ServerRecoveryFaultTest(ServerRecoveryFaultTestBase):
         self._start(0)
         self._start(1)
         self._assert_unavailable(0, 1)
+        for node in (0, 1):
+            self._wait(lambda: self._node_values(node).get("recovery_failures_total", 0) > 0)
+            self.assertEqual(1, self._node_values(node)["recovery_last_failure"])
 
         old_bootstrap = {
             key: self.redis.hgetall(key)
@@ -429,11 +432,12 @@ class ServerRecoveryFaultTest(ServerRecoveryFaultTestBase):
 
         self._start(2, {"kvcm.meta_recovery.bytes_per_second": 1024 * 1024})
         self._wait(lambda: self._recovery_complete(2) and self._caught_up(1, minimum=0))
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(2, self.KEY)))
+        self._wait_readable_standby(2)
         # Assert a known live update after recovery, rather than claiming the
         # best-effort checkpoint contains every earlier acknowledged write.
         fresh = self._write(1, self.KEY + 1001)
         self._wait(lambda: self._caught_up(1, minimum=2 * 256 + 4))
+        self._expect_locations(2, self.KEY + 1001, fresh)
         self._kill(1)
         self._wait(lambda: self._status(self._post(2, "listStorage")) == "OK")
         self._expect_locations(2, self.KEY + 1001, fresh)
@@ -478,9 +482,10 @@ class ServerRecoveryFaultTest(ServerRecoveryFaultTestBase):
         self._wait(lambda: self._node_values(0).get("serving_epoch", 0) > old_epoch)
         self._wait(lambda: self._recovery_complete(2) and self._caught_up(0, minimum=0))
         self.assertIs(self.processes[2], replacement)
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(2, self.KEY)))
+        self._wait_readable_standby(2)
         fresh = self._write(0, self.KEY + 1001)
         self._wait(lambda: self._caught_up(0, minimum=2))
+        self._expect_locations(2, self.KEY + 1001, fresh)
         self._kill(0)
         self._wait(lambda: self._status(self._post(2, "listStorage")) == "OK")
         self._expect_locations(2, self.KEY + 1001, fresh)

@@ -63,6 +63,13 @@ class ServerHandoffTest(ServerReplicationTestBase):
         self._expect_locations(0, self.KEY + 1, expected)
         self._write(0, self.KEY + 2)
         self.assertTrue((self.root / "replica-0").is_file())
+        self.assertEqual({"": 1}, self._event_counts(1, "handoff_attempts"))
+        self.assertEqual({"busy": 0, "not_ready": 0, "not_leader": 0, "release_unconfirmed": 0, "internal": 0},
+                         self._event_counts(1, "handoff_failures"))
+        self.assertEqual({"manual": 1, "worker_stall": 0, "lease_lost": 0, "shutdown": 0},
+                         self._event_counts(1, "leader_demotions"))
+        self.assertGreater(self._node_values(1)["last_handoff_duration_ms"], 0)
+        self.assertEqual({"": 1}, self._event_counts(0, "leader_activations"))
 
     def test_handoff_timeout_keeps_current_primary_and_reopens_requests(self):
         relay = TcpRelay(("127.0.0.1", self.ports[0][0]))
@@ -88,10 +95,21 @@ class ServerHandoffTest(ServerReplicationTestBase):
         self.assertEqual("SERVICE_NOT_READY", self._status(result), result)
         self._expect_locations(1, self.KEY + 1, expected)
         self.assertEqual("OK", self._status(self._post(1, "listStorage")))
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY + 1)))
+        self._wait_readable_standby(0)
+        stale = self._query(0, self.KEY + 1)
+        self.assertEqual("OK", self._status(stale), stale)
+        self.assertFalse(stale.get("locations"), stale)
         self._write(1, self.KEY + 2)
         relay.reconnect()
         self._wait(lambda: self._memory_caught_up(minimum=before + 4))
+        self._expect_locations(0, self.KEY + 1, expected)
+        self.assertEqual({"": 1}, self._event_counts(1, "handoff_attempts"))
+        self.assertEqual(1, self._event_counts(1, "handoff_failures")["not_ready"])
+        self.assertEqual(0, sum(self._event_counts(1, "leader_demotions").values()))
+        self.assertGreater(self._node_values(1)["last_handoff_duration_ms"], 0)
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._post(0, "leaderDemote")))
+        self.assertEqual(1, self._event_counts(0, "handoff_failures")["not_leader"])
+        self.assertEqual({"": 1}, self._event_counts(0, "handoff_attempts"))
 
     def test_caught_up_standby_without_coordination_cannot_receive_handoff(self):
         redis = urlsplit(self.uri)
@@ -110,6 +128,7 @@ class ServerHandoffTest(ServerReplicationTestBase):
         result = self._post(1, "leaderDemote")
         self.assertEqual("SERVICE_NOT_READY", self._status(result), result)
         self._expect_locations(1, self.KEY, expected)
+        self._wait(lambda: not self._post(0, "checkHealth")["read_ready"])
         self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
         self._write(1, self.KEY + 1)
         relay.reconnect()
