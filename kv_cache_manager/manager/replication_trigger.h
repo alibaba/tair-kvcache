@@ -47,8 +47,8 @@ class MigrationManager;
 class ReplicationTrigger {
 public:
     ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
-                 std::shared_ptr<DataStorageManager> data_storage_manager,
-                 std::shared_ptr<MetricsRegistry> metrics_registry = nullptr);
+                       std::shared_ptr<DataStorageManager> data_storage_manager,
+                       std::shared_ptr<MetricsRegistry> metrics_registry = nullptr);
     ~ReplicationTrigger();
 
     ReplicationTrigger(const ReplicationTrigger &) = delete;
@@ -90,14 +90,19 @@ private:
         std::string trace_id;
         std::vector<LocationSpec> src_specs;
         int64_t src_create_time = 0;
+        uint64_t generation = 0;
+        uint32_t retry_count = 0;
     };
 
     struct DedupKey {
         std::string instance_id;
         int64_t block_key = 0;
+        std::string src_location_id;
+        int64_t src_create_time = 0;
 
         bool operator==(const DedupKey &other) const {
-            return block_key == other.block_key && instance_id == other.instance_id;
+            return block_key == other.block_key && instance_id == other.instance_id &&
+                   src_location_id == other.src_location_id && src_create_time == other.src_create_time;
         }
     };
     struct DedupKeyHash {
@@ -116,16 +121,18 @@ private:
 
     void RefreshDrainingSnapshot();
     void WorkerLoop();
-    void SubmitBatch(std::vector<ReplicationTask> batch);
+    // Returns true when admission backpressure left work queued for retry.
+    bool SubmitBatch(std::vector<ReplicationTask> batch);
     enum class EnqueueResult {
         kAccepted,
         kDuplicate, // 已标记过（成功态是粘性的），不计入丢弃
         kDropped,   // 队列或去重表已满：丢弃且绝不阻塞
     };
     EnqueueResult EnqueueTask(ReplicationTask task);
-    // 终态失败与窗口过期都要清掉去重键，让后续读能重新触发；成功态保留（粘性），
-    // 否则热块的每次读都会重新入队并白白消耗一次提交准入。
-    void EraseDedup(const std::string &instance_id, int64_t block_key);
+    static DedupKey TaskKey(const ReplicationTask &task);
+    // Admission keeps the source-specific mark; terminal rejection/expiry releases it.
+    void FinishTask(const ReplicationTask &task, bool keep_mark);
+    bool RetryTask(ReplicationTask task, const char *reason);
     void ClearMarksAndQueue();
 
     std::shared_ptr<MigrationManager> migration_manager_;
@@ -150,7 +157,11 @@ private:
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::unordered_set<DedupKey, DedupKeyHash> mark_dedup_;
+    // Includes queued AND submitting tasks, reserving space for retries while
+    // new reads arrive. Accepted copies no longer occupy this queue budget.
+    std::unordered_set<DedupKey, DedupKeyHash> pending_tasks_;
     std::deque<ReplicationTask> queue_;
+    uint64_t generation_ = 0; // Clear invalidates results of an in-flight batch.
 
     std::shared_ptr<LoopThread> snapshot_loop_;
     std::thread worker_thread_;
@@ -160,6 +171,7 @@ private:
     Counter m_mark_dropped_total_;
     Gauge m_queue_depth_;
     Counter m_window_expired_total_;
+    Counter m_retry_total_;
 };
 
 } // namespace kv_cache_manager

@@ -1952,6 +1952,52 @@ TEST_F(MigrationManagerTest, TestSubmitReplicaBatchKeepsSourceOnSameStorage) {
     ASSERT_EQ(0u, metrics_registry_->GetCounter("migration.tasks_completed_total", {{"status", "success"}}).Get());
 }
 
+// Per-block serialization is intentional. EC_EXIST must be retried, not treated
+// as success for the other source location (N0/N1 share a logical block key).
+TEST_F(MigrationManagerTest, TestReplicaSourcesOfSameBlockCanBeRetriedAfterCompletion) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_shards/"));
+    const int64_t block_key = 901;
+    const auto n0 = CreateReplicationSourceLocation(block_key, "pace_01", "n0", true);
+    const auto n1 = CreateReplicationSourceLocation(block_key, "pace_01", "n1", true);
+    ASSERT_NE(n0, n1);
+    auto request_for = [&](const std::string &source) {
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_location_id = source;
+        request.src_storage_name = "pace_01";
+        request.dst_storage_name = "pace_01";
+        const auto location = GetLocation(block_key, source);
+        request.src_specs = location->location_specs();
+        request.src_create_time = location->create_time();
+        return request;
+    };
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    const auto limit = MigrationManager::CopyConcurrencyLimit("", 4);
+    const auto first = mgr.SubmitReplicaBatch("shards", {request_for(n0), request_for(n1)}, limit);
+    ASSERT_EQ(2u, first.size());
+    EXPECT_EQ(EC_OK, first[0]);
+    EXPECT_EQ(EC_EXIST, first[1]);
+    EXPECT_EQ(n0, mgr.active_tasks_by_instance_.at(kInstance).at(block_key).src_location_id);
+    const auto dst0 = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst0));
+
+    const auto second = mgr.SubmitReplicaBatch("retry_n1", {request_for(n1)}, limit);
+    ASSERT_EQ(1u, second.size());
+    EXPECT_EQ(EC_OK, second[0]);
+    EXPECT_EQ(n1, mgr.active_tasks_by_instance_.at(kInstance).at(block_key).src_location_id);
+    const auto dst1 = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    EXPECT_NE(dst0, dst1);
+    mgr.OnTaskSuccess(kInstance, block_key);
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst1));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, n0));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, n1));
+    EXPECT_EQ(4u, LocationCount(block_key));
+}
+
 // 副本复制跨 storage 的请求必须逐项拒绝：本入口只服务同一 storage 内的副本复制，
 // config/migration_strategy.cc 对 source==target 的校验保持不变。
 TEST_F(MigrationManagerTest, TestSubmitReplicaBatchRejectsCrossStorage) {

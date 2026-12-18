@@ -890,7 +890,7 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
         const std::size_t slots_available = remaining_slots();
         std::size_t submit_count = group.batch.size();
         if (submit_count > slots_available) {
-            // 超出额度的项按背压拒绝；调用方据此清掉自己的去重键，等下一次读再触发。
+            // 超出额度的项按背压拒绝；ReplicationTrigger 保留原任务及队列额度，延迟重试。
             submit_count = slots_available;
             for (std::size_t i = submit_count; i < group.slots.size(); ++i) {
                 results[group.slots[i]] = EC_OUT_OF_LIMIT;

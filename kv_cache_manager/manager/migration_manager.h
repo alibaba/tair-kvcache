@@ -132,7 +132,8 @@ public:
     // src_storage_name != dst_storage_name 的项按 EC_BADARGS 逐项拒绝。
     // copy_limit 只用 max_concurrency：复制任务的 instance_group_name 恒为空，
     // 额度按「全部复制任务」统计（见 ActiveReplicaCountForGroupUnsafe）。
-    // 返回值与 requests 逐项对齐。
+    // 返回值与 requests 逐项对齐。EC_EXIST 仅表示同 block 有活跃任务（可能复制另一源
+    // location），不能视作本源已复制；调用方应与 EC_OUT_OF_LIMIT 一样保留任务并稍后重试。
     std::vector<ErrorCode> SubmitReplicaBatch(const std::string &trace_id,
                                                    std::vector<MigrationRequest> requests,
                                                    const CopyConcurrencyLimit &copy_limit);

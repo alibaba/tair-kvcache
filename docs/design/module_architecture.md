@@ -372,6 +372,16 @@ flowchart LR
     reclaim_task --> storage
 ```
 
+### 4.6.1 排空 Provider 的按读复制
+
+`ReplicationTrigger` 接收 CacheManager 读路径返回的完整 source Location，复制到同一 PACE storage 的健康 Provider，保留原 source。它按 `(instance_id, block_key, src_location_id, src_create_time)` 去重；同一 block 的不同 Worker 分片或缓存组可以分别入队，复用 location id 的新代际也不被旧标记遮蔽。
+
+MigrationManager 仍按 block 串行保护活跃任务。`EC_EXIST` 只表示该 block 正在执行任务，可能是另一 source，不能当作本 source 已复制；它与 `EC_OUT_OF_LIMIT` 都由触发器自动回队重试，不依赖后续业务读取。worker 每批至多取 `min(batch_size, max_concurrency)` 项；发生准入背压后等待100ms再继续，Stop 可立即唤醒该等待。
+
+队列容量覆盖排队和正在提交的任务，为已有任务预留重试空间；新读不能抢走该空间。每次重试都检查剩余排空窗口，少于 `min_remaining_ms` 时终止。成功准入后释放队列额度，保留该 source 的去重标记；其它终态拒绝释放标记。排空集合变空或 Stop 时清空队列并推进 generation，旧批次结果不能重新排队或删除新 generation 的标记。此处的准入成功不是物理 Copy 完成，后者仍由 MigrationManager monitor 校验和发布。
+
+可观测性：`replica_deferred` 审计记录首次退避的 source location/spec 与 `concurrency_limit` 或 `block_busy` 原因；`replication.retry_total` 计数重入队次数。窗口耗尽沿用 `replica_skipped/draining_window_too_short`，复制完成仍以 `copy_completed` 为准。
+
 ### 4.7 后台 metadata GC
 
 `CacheGarbageCollector` 只在 Leader 上运行，复用公共 `LoopThread`，按 Registry 快照和 backend cursor 串行推进统一 maintenance scan；扫描协调不占用共享的删除 worker。dual-backend 模式扫描 no-touch 的内存 hot view，single-backend 模式扫描唯一 backend，因此前者对已淘汰的冷 metadata 只提供 best-effort 收敛。基础 V1 识别超过 grace、且不属于活跃 Migration Copy 目标的 `CLS_WRITING`，并对普通 `CLS_SERVING` Location 按 storage 批量调用低成本 `MightExist()`。EventReport 扩展消费同一个 round/cursor 和 metadata batch，由 `EventReportBackend` 基于 Reporter lifecycle 与 Snapshot generation 返回三态 metadata cleanup 判定，不维护事件 intent 或独立扫描 lane。普通候选通过 `SchedulePlanExecutor::SubmitAsync` 在 worker 中重新读取 authoritative metadata，再执行精确值条件 CAS、物理删除和最终 CAD；EventReport 候选也提交到共享 Executor，由 worker 重新校验 Backend/token/lifecycle lease 后执行 expected-value metadata-only RMW。所有规则共用 Instance 隔离、GC inflight 窗口、target budget 和 pending 去重；本模块不为整个 Executor 增加进程级队列容量限制。详细边界见 [后台扫描 GC 设计](cache_garbage_collector.md) 与 [EventReport 主动回收纳入统一后台 GC](event_report_background_gc.md)。
