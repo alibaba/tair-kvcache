@@ -19,6 +19,7 @@
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/meta/cache_location.h"
+#include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 #include "stub.h"
 
@@ -48,6 +49,12 @@ public:
     // 非空时按下标循环取值，用于构造「同一 location 的多 spec 落在不同节点」的场景。
     void SetDeadlinePattern(std::vector<int64_t> pattern) { deadline_pattern_ = std::move(pattern); }
     int deadline_call_count() const { return deadline_calls_.load(std::memory_order_relaxed); }
+    // 打开后走 spec 零拷贝路径；两条路径共用同一套 deadline 取值，便于对比结论一致。
+    void SetSupportsSpecs(bool supports) { supports_specs_ = supports; }
+    // 故意短返回一个元素，用于验证「长度不符即退回 URI 路径」。
+    void SetSpecsShortResult(bool short_result) { specs_short_result_ = short_result; }
+    int specs_deadline_call_count() const { return specs_deadline_calls_.load(std::memory_order_relaxed); }
+    std::size_t last_specs_input_count() const { return last_specs_input_count_; }
 
     DataStorageType GetType() override { return DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL; }
     bool Available() override { return true; }
@@ -87,11 +94,36 @@ public:
         return result;
     }
 
+    bool SupportsGetDrainingDeadlineMsSpecs() const noexcept override { return supports_specs_; }
+    // 只读 SpecCount()，不重组 URI —— 这正是快路径要省掉的开销。
+    // 结果按 storages 顺序、每个 storage 内按 spec 下标展平。
+    std::vector<int64_t> GetDrainingDeadlineMsSpecs(const std::vector<const LocationSpecStorage *> &storages) override {
+        specs_deadline_calls_.fetch_add(1, std::memory_order_relaxed);
+        last_specs_input_count_ = storages.size();
+        std::vector<int64_t> result;
+        for (const LocationSpecStorage *storage : storages) {
+            const std::size_t spec_count = storage != nullptr ? storage->SpecCount() : 0;
+            for (std::size_t i = 0; i < spec_count; ++i) {
+                result.push_back(deadline_pattern_.empty()
+                                     ? deadline_ms_
+                                     : deadline_pattern_[result.size() % deadline_pattern_.size()]);
+            }
+        }
+        if (specs_short_result_ && !result.empty()) {
+            result.pop_back();
+        }
+        return result;
+    }
+
 private:
     std::atomic<bool> draining_{false};
     int64_t deadline_ms_ = 0;
     std::vector<int64_t> deadline_pattern_;
     mutable std::atomic<int> deadline_calls_{0};
+    bool supports_specs_ = false;
+    bool specs_short_result_ = false;
+    std::size_t last_specs_input_count_ = 0;
+    mutable std::atomic<int> specs_deadline_calls_{0};
 };
 
 // 拦截 MigrationManager::SubmitReplicaBatch，捕获 worker 组装出的 MigrationRequest。
@@ -360,6 +392,109 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     draining_backend_->SetDeadlinePattern({0, 0, 0});
     Serve({13}, {MakeMultiSpecLocation("loc_13", {MakeBackendUri(13, 1), MakeBackendUri(13, 2)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
+}
+
+// spec 零拷贝快路径：后端支持按 spec 查截止时间时，一次 URI 重组都不做，
+// 且区间必须按展平后的 spec 下标切分——loc_a 占 [0,1)，loc_b 占 [1,4)。
+// 若区间按候选各自从 0 起算，loc_b 会错取到 loc_a 的 700000。
+TEST_F(ReplicationTriggerTest, TestSpecsFastPathAvoidsUriRecomposition) {
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    draining_backend_->SetSupportsSpecs(true);
+    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
+    draining_backend_->SetDeadlinePattern({now_ms + 700000, 0, now_ms + 800000, now_ms + 900000});
+
+    LocationsPerKey locations_per_key;
+    locations_per_key.push_back({MakeLocation("loc_91_a", MakeBackendUri(91, 1)),
+                                 MakeMultiSpecLocation("loc_91_b",
+                                                       {MakeBackendUri(91, 2),
+                                                        MakeBackendUri(91, 3),
+                                                        MakeBackendUri(91, 4)})});
+    ServeBatch({91}, locations_per_key);
+
+    ASSERT_EQ(2u, trigger_->queue_.size());
+    // 两个候选同属一个 storage：只发一次批量 spec 查询，且完全不碰 URI 路径。
+    ASSERT_EQ(1, draining_backend_->specs_deadline_call_count());
+    ASSERT_EQ(2u, draining_backend_->last_specs_input_count());
+    ASSERT_EQ(0, draining_backend_->deadline_call_count());
+    ASSERT_EQ("loc_91_a", trigger_->queue_[0].src_location_id);
+    ASSERT_EQ(now_ms + 700000, trigger_->queue_[0].deadline_ms);
+    ASSERT_EQ(1u, trigger_->queue_[0].src_specs.size());
+    ASSERT_EQ("loc_91_b", trigger_->queue_[1].src_location_id);
+    // 0 哨兵（未排空）跳过，取非零最小值。
+    ASSERT_EQ(now_ms + 800000, trigger_->queue_[1].deadline_ms);
+    ASSERT_EQ(3u, trigger_->queue_[1].src_specs.size());
+}
+
+// 快路径下 -1（排空但截止时间未知）同样用「首次观察时刻 + 兜底宽限」推算。
+TEST_F(ReplicationTriggerTest, TestSpecsFastPathUnknownDeadlineFallsBackToGrace) {
+    ScopedEnv fallback_grace("kvcm.replication.fallback_grace_ms", "480000");
+    ASSERT_TRUE(MakeTrigger(true, -1) != nullptr);
+    draining_backend_->SetSupportsSpecs(true);
+
+    Serve({92}, {MakeLocation("loc_92", MakeBackendUri(92, 3))});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    const int64_t first_seen_ms = trigger_->GetSnapshot()->first_seen_ms.at(kStorage);
+    ASSERT_EQ(first_seen_ms + 480000, trigger_->queue_.front().deadline_ms);
+    ASSERT_EQ(1, draining_backend_->specs_deadline_call_count());
+    ASSERT_EQ(0, draining_backend_->deadline_call_count());
+}
+
+// 快路径全 0（候选都落在健康节点）：不打标，也不因「没有排空」而退回 URI 路径。
+TEST_F(ReplicationTriggerTest, TestSpecsFastPathHealthySpecsDoNotMark) {
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    draining_backend_->SetSupportsSpecs(true);
+
+    Serve({93}, {MakeMultiSpecLocation("loc_93", {MakeBackendUri(93, 1), MakeBackendUri(93, 2)})});
+    ASSERT_TRUE(trigger_->queue_.empty());
+    ASSERT_TRUE(trigger_->mark_dedup_.empty());
+    ASSERT_EQ(1, draining_backend_->specs_deadline_call_count());
+    ASSERT_EQ(0, draining_backend_->deadline_call_count());
+}
+
+// spec 结果长度与展平的 spec 数不符：下标对不上，退回 URI 路径而不是按下标硬读。
+TEST_F(ReplicationTriggerTest, TestSpecsShapeMismatchFallsBackToUriPath) {
+    const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
+    ASSERT_TRUE(MakeTrigger(true, deadline_ms) != nullptr);
+    draining_backend_->SetSupportsSpecs(true);
+    draining_backend_->SetSpecsShortResult(true);
+
+    Serve({94}, {MakeMultiSpecLocation("loc_94", {MakeBackendUri(94, 1), MakeBackendUri(94, 2)})});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    ASSERT_EQ(deadline_ms, trigger_->queue_.front().deadline_ms);
+    ASSERT_EQ(2u, trigger_->queue_.front().src_specs.size());
+    ASSERT_EQ(1, draining_backend_->specs_deadline_call_count());
+    ASSERT_EQ(1, draining_backend_->deadline_call_count());
+}
+
+// 后端不支持 spec 查询时行为不变：仍走 URI 路径，且不发起 spec 查询。
+TEST_F(ReplicationTriggerTest, TestSpecsUnsupportedKeepsUriPath) {
+    const int64_t deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
+    ASSERT_TRUE(MakeTrigger(true, deadline_ms) != nullptr);
+    ASSERT_FALSE(draining_backend_->SupportsGetDrainingDeadlineMsSpecs());
+
+    Serve({95}, {MakeLocation("loc_95", MakeBackendUri(95, 3))});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    ASSERT_EQ(deadline_ms, trigger_->queue_.front().deadline_ms);
+    ASSERT_EQ(0, draining_backend_->specs_deadline_call_count());
+    ASSERT_EQ(1, draining_backend_->deadline_call_count());
+}
+
+// DataStorageManager 透传：未注册 storage 返回 false / 空（调用方据此回退）；
+// 已注册且支持时按 spec 展平返回，而不是按 location 返回一个值。
+TEST_F(ReplicationTriggerTest, TestSpecsDeadlineManagerPassThrough) {
+    const auto location = MakeMultiSpecLocation("loc_96", {MakeBackendUri(96, 1), MakeBackendUri(96, 2)});
+    const std::vector<const LocationSpecStorage *> storages{location->spec_storage()};
+    ASSERT_FALSE(data_storage_manager_->SupportsGetDrainingDeadlineMsSpecs("absent_storage"));
+    ASSERT_TRUE(data_storage_manager_->GetDrainingDeadlineMsSpecs("absent_storage", storages).empty());
+    ASSERT_FALSE(data_storage_manager_->SupportsGetDrainingDeadlineMsSpecs(kStorage));
+
+    draining_backend_->SetSupportsSpecs(true);
+    draining_backend_->SetDeadlineMs(1234);
+    ASSERT_TRUE(data_storage_manager_->SupportsGetDrainingDeadlineMsSpecs(kStorage));
+    const auto deadlines = data_storage_manager_->GetDrainingDeadlineMsSpecs(kStorage, storages);
+    ASSERT_EQ(2u, deadlines.size());
+    EXPECT_EQ(1234, deadlines[0]);
+    EXPECT_EQ(1234, deadlines[1]);
 }
 
 // 剩余窗口不足 min_remaining：打标阶段就拦截，不入队、不建任务、不留去重键，
@@ -743,7 +878,7 @@ TEST_F(ReplicationTriggerTest, TestOutOfRangeConfigFallsBackToDefault) {
     ScopedEnv dedup("kvcm.replication.mark_dedup_capacity", "0");
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
     ASSERT_TRUE(trigger_->enabled_);
-    ASSERT_EQ(1, trigger_->max_concurrency_);
+    ASSERT_EQ(16, trigger_->max_concurrency_);
     ASSERT_EQ(32, trigger_->batch_size_);
     ASSERT_EQ(90000, trigger_->min_remaining_ms_);
     ASSERT_EQ(1000000, trigger_->mark_dedup_capacity_);

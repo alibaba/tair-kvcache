@@ -135,6 +135,8 @@ private:
     // 批量解析截止时间，再逐项入队。served 为 (block_key, location) 对，location 指针
     // 仅在本次同步调用期间有效。调用方必须已完成 running_ 与快照非空的判定 —— 廉价
     // 早退留在公有入口，常态（无 storage 排空）才不会为构造 served 付出一次堆分配。
+    // 截止时间优先走 spec 零拷贝查询，后端不支持或结果长度不符才退回重组 URI：
+    // 排空期间的读大多仍落在健康节点上，不该为它们付出 URI 重组的代价。
     void MarkServedLocations(const std::string &instance_id,
                              const DrainingSnapshot &snapshot,
                              const std::vector<std::pair<int64_t, const CacheLocation *>> &served,
