@@ -21,6 +21,9 @@ from kv_cache_manager.py_connector.common.service_discovery_factory import (
 _SPECTRUM_MODULE = (
     "tair_kvcache_plugins.spectrum_service_discovery"
 )
+_VIPSERVER_MODULE = (
+    "tair_kvcache_plugins.vipserver_service_discovery"
+)
 
 
 class _FakeSpectrumServiceDiscovery:
@@ -51,6 +54,37 @@ class _FakeSpectrumServiceDiscovery:
 def _fake_spectrum_module() -> Any:
     module: Any = ModuleType(_SPECTRUM_MODULE)
     module.SpectrumServiceDiscovery = _FakeSpectrumServiceDiscovery
+    return module
+
+
+class _FakeVipserverServiceDiscovery:
+    """Factory test double that does not depend on an internal implementation."""
+
+    def __init__(
+        self,
+        domain,
+        *,
+        cache_ttl=30,
+        refresh_timeout=5,
+        retry_count=0,
+        custom_port=0,
+    ):
+        self.domain = domain
+        self.cache_ttl = cache_ttl
+        self.refresh_timeout = refresh_timeout
+        self.retry_count = retry_count
+        self.custom_port = custom_port
+
+    def get_type(self):
+        return "VIPServer"
+
+    def close(self):
+        return None
+
+
+def _fake_vipserver_module() -> Any:
+    module: Any = ModuleType(_VIPSERVER_MODULE)
+    module.VipserverServiceDiscovery = _FakeVipserverServiceDiscovery
     return module
 
 
@@ -197,6 +231,54 @@ class TestCreateServiceDiscovery(unittest.TestCase):
             )
 
         self.assertIsNotNone(discovery)
+        self.assertEqual(discovery.custom_port, 0)
+        discovery.close()
+
+    def test_vipserver_url_passes_config_to_discovery(self):
+        with patch.dict(  # ty: ignore[unresolved-attribute]
+            sys.modules, {_VIPSERVER_MODULE: _fake_vipserver_module()}
+        ):
+            discovery: Any = create_service_discovery(
+                "vipserver://my.domain.vipserver?cache_time=15&retry_time=2&timeout=8"
+            )
+
+        self.assertIsNotNone(discovery)
+        self.assertEqual(discovery.get_type(), "VIPServer")
+        self.assertEqual(discovery.domain, "my.domain.vipserver")
+        self.assertEqual(discovery.cache_ttl, 15)
+        self.assertEqual(discovery.retry_count, 2)
+        self.assertEqual(discovery.refresh_timeout, 8)
+        self.assertEqual(discovery.custom_port, 0)
+        discovery.close()
+
+    def test_vipserver_empty_domain_returns_none(self):
+        self.assertIsNone(create_service_discovery("vipserver://"))
+
+    def test_vipserver_url_passes_custom_port(self):
+        with patch.dict(  # ty: ignore[unresolved-attribute]
+            sys.modules, {_VIPSERVER_MODULE: _fake_vipserver_module()}
+        ):
+            discovery: Any = create_service_discovery(
+                "vipserver://my.domain.vipserver?port=6382"
+            )
+
+        self.assertIsNotNone(discovery)
+        self.assertEqual(discovery.domain, "my.domain.vipserver")
+        self.assertEqual(discovery.refresh_timeout, 5)
+        self.assertEqual(discovery.custom_port, 6382)
+        discovery.close()
+
+    def test_vipserver_body_with_port_is_forwarded_to_implementation(self):
+        with patch.dict(  # ty: ignore[unresolved-attribute]
+            sys.modules, {_VIPSERVER_MODULE: _fake_vipserver_module()}
+        ):
+            discovery: Any = create_service_discovery(
+                "vipserver://my.domain.vipserver:6382?cache_time=10"
+            )
+
+        self.assertIsNotNone(discovery)
+        self.assertEqual(discovery.domain, "my.domain.vipserver:6382")
+        self.assertEqual(discovery.cache_ttl, 10)
         self.assertEqual(discovery.custom_port, 0)
         discovery.close()
 
