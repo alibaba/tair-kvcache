@@ -7861,10 +7861,17 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
         1,
         std::vector<LocationSpec>{LocationSpec("tp0", "event_report://10.0.0.2:8001/mem")});
+    auto tair = std::make_shared<CacheLocation>("tair",
+                                                CacheLocationStatus::CLS_SERVING,
+                                                DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                1,
+                                                std::vector<LocationSpec>{LocationSpec("tp0", "tair://storage/tp0")});
     CacheLocationMapVector maps(2);
-    maps[0].emplace(loc_id, loc);
-    maps[0].emplace(l1p5_loc_id, l1p5_loc);
-    maps[1].emplace(loc_id, loc);
+    ASSERT_TRUE(maps[0].emplace(loc_id, loc).second);
+    ASSERT_TRUE(maps[0].emplace(l1p5_loc_id, l1p5_loc).second);
+    ASSERT_TRUE(maps[1].emplace(loc_id, loc).second);
+    ASSERT_TRUE(maps[0].emplace("tair", tair).second);
+    ASSERT_TRUE(maps[1].emplace("tair", tair).second);
     PropertyMapVector props;
     ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {501, 502}, maps, props).ec);
     backend->ResetReadCounts();
@@ -7884,13 +7891,13 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
                   searcher->BatchGetBestLocationByBackend(
                       request_context_.get(), {501, 502}, out, &policy_, selectors, {}, BlockMask{}, override_check));
         EXPECT_EQ(0, default_calls);
-        EXPECT_EQ(2, override_calls);
+        EXPECT_EQ(4, override_calls); // Two Tair and two selected L2 replicas.
         ASSERT_EQ(2u, out.size());
         EXPECT_EQ(1u, out[0].size());
         EXPECT_EQ(1u, out[1].size());
     }
 
-    // 2. BatchGetBestLocation (checks all 3 locations across keys 501 and 502)
+    // 2. Ordinary reads only check the two Tair replicas.
     {
         override_calls = 0;
         CacheLocationVector out;
@@ -7898,7 +7905,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
             EC_OK,
             searcher->BatchGetBestLocation(request_context_.get(), {501, 502}, out, &policy_, {}, override_check));
         EXPECT_EQ(0, default_calls);
-        EXPECT_EQ(3, override_calls);
+        EXPECT_EQ(2, override_calls);
         ASSERT_EQ(2u, out.size());
         EXPECT_TRUE(out[0]->HasSpecs());
         EXPECT_TRUE(out[1]->HasSpecs());
@@ -7912,7 +7919,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
             EC_OK,
             searcher->PrefixMatch(request_context_.get(), {501, 502}, BlockMask{}, out, &policy_, {}, override_check));
         EXPECT_EQ(0, default_calls);
-        EXPECT_EQ(3, override_calls);
+        EXPECT_EQ(2, override_calls);
         ASSERT_EQ(2u, out.size());
     }
 
@@ -7926,7 +7933,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         EXPECT_EQ(8u, backend->CompactReadCount());
         EXPECT_EQ(0u, backend->LocationValueReadCount());
         EXPECT_EQ(0, default_calls);
-        EXPECT_EQ(3, override_calls);
+        EXPECT_EQ(2, override_calls);
         ASSERT_EQ(2u, out.size());
         EXPECT_TRUE(out[0]->HasSpecs());
     }
@@ -7939,7 +7946,7 @@ TEST_F(MetaSearcherTest, RequestScopedCheckLocDataExistOverridesSearcherDefault)
         ASSERT_EQ(
             EC_OK,
             searcher->BatchGetBestLocationByBackend(request_context_.get(), {501, 502}, out, &policy_, selectors));
-        EXPECT_EQ(2, default_calls);
+        EXPECT_EQ(4, default_calls);
         ASSERT_EQ(2u, out.size());
         EXPECT_TRUE(out[0].empty());
         EXPECT_TRUE(out[1].empty());
@@ -7986,15 +7993,16 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
     };
 
     // Keys 601, 602, 604 have Tair locations (603 is absent -> prefix gap); 601 also has an EventReport location.
-    CacheLocationMapVector maps(3);
+    CacheLocationMapVector maps(4);
     maps[0].emplace("tair_601", make_tair("tair_601"));
     maps[0].emplace("kvs#event_report_l2#mem#10.0.0.1:8001", make_event("kvs#event_report_l2#mem#10.0.0.1:8001"));
     maps[1].emplace("tair_602", make_tair("tair_602"));
     maps[2].emplace("tair_604", make_tair("tair_604"));
+    maps[3].emplace("event_607", make_event("event_607"));
     PropertyMapVector props;
-    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {601, 602, 604}, maps, props).ec);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {601, 602, 604, 607}, maps, props).ec);
 
-    // 1. BatchGetBestLocation: 1 batch call for all 3 Tair locations; EventReport still uses per-loc callback.
+    // 1. BatchGetBestLocation checks the three Tair replicas in one batch and skips EventReport.
     {
         int batch_calls = 0;
         size_t batch_loc_count = 0;
@@ -8020,7 +8028,7 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ(1, batch_calls);
         EXPECT_EQ(3u, batch_loc_count);
         EXPECT_EQ(0, per_loc_ordinary_calls);
-        EXPECT_EQ(1, per_loc_event_calls);
+        EXPECT_EQ(0, per_loc_event_calls);
         ASSERT_EQ(4u, out.size());
         EXPECT_TRUE(out[0]->HasSpecs());
         EXPECT_FALSE(out[1]->HasSpecs()); // tair_602 marked missing
@@ -8049,8 +8057,25 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ(1, batch_calls);
         EXPECT_EQ((std::set<std::string>{"tair_601", "tair_602"}), checked_ids);
         EXPECT_EQ(0, per_loc_ordinary_calls);
-        EXPECT_EQ(1, per_loc_event_calls);
+        EXPECT_EQ(0, per_loc_event_calls);
         EXPECT_EQ(2u, out.size());
+
+        // Report-only key 607 rules out both the prefix and the only window before probing Tair.
+        const MetaSearcher::KeyVector keys = {607, 601};
+        batch_calls = 0;
+        ASSERT_EQ(EC_OK,
+                  searcher->PrefixMatch(request_context_.get(), keys, BlockMask{}, out, &policy_, {}, {}, batch_check));
+        EXPECT_TRUE(out.empty());
+        EXPECT_EQ(0, batch_calls);
+
+        batch_calls = 0;
+        ASSERT_EQ(
+            EC_OK,
+            searcher->ReverseRollSlideWindowMatch(request_context_.get(), keys, 2, out, &policy_, {}, {}, batch_check));
+        ASSERT_EQ(2u, out.size());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        EXPECT_FALSE(out[1]->HasSpecs());
+        EXPECT_EQ(0, batch_calls);
     }
 
     // 3. PrefixMatch (with prune): prefix batch detects missing tair_601, tail batch checks 604, 0 per-loc ordinary
