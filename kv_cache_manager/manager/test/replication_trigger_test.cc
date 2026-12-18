@@ -332,14 +332,16 @@ TEST_F(ReplicationTriggerTest, TestUnknownDeadlineFallsBackToGrace) {
 // 截止时间取非零值的最小值——复制要读全部源 spec，最早排空的节点先退出，窗口由它约束；
 // 取 max 会放行「最早源已来不及读完」的复制（0 表示该 spec 所在节点未排空）。
 TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
+    ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "1000");
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
-    draining_backend_->SetDeadlinePattern({9000, 5000, 7000});
+    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
+    draining_backend_->SetDeadlinePattern({now_ms + 9000, now_ms + 5000, now_ms + 7000});
 
     const auto location = MakeMultiSpecLocation("loc_12",
                                                 {MakeBackendUri(12, 1), MakeBackendUri(12, 2), MakeBackendUri(12, 3)});
     Serve({12}, {location});
     ASSERT_EQ(1u, trigger_->queue_.size());
-    ASSERT_EQ(5000, trigger_->queue_.front().deadline_ms);
+    ASSERT_EQ(now_ms + 5000, trigger_->queue_.front().deadline_ms);
     // src_specs 必须逐个拷全：BatchSubmit 依据它决定复制哪些 spec，少一个就少一份数据。
     const auto &task = trigger_->queue_.front();
     ASSERT_EQ(3u, task.src_specs.size());
@@ -349,15 +351,24 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     }
 
     // 混合：0 哨兵（未排空）须被跳过，取非零最小值而非最大值。
-    draining_backend_->SetDeadlinePattern({0, 7000, 9000});
+    draining_backend_->SetDeadlinePattern({0, now_ms + 7000, now_ms + 9000});
     Serve({14}, {MakeMultiSpecLocation("loc_14", {MakeBackendUri(14, 1), MakeBackendUri(14, 2), MakeBackendUri(14, 3)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
-    ASSERT_EQ(7000, trigger_->queue_.back().deadline_ms);
+    ASSERT_EQ(now_ms + 7000, trigger_->queue_.back().deadline_ms);
 
     // 全部 spec 都未排空时不复制。
     draining_backend_->SetDeadlinePattern({0, 0, 0});
     Serve({13}, {MakeMultiSpecLocation("loc_13", {MakeBackendUri(13, 1), MakeBackendUri(13, 2)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
+}
+
+// 剩余窗口不足 min_remaining：打标阶段就拦截，不入队、不建任务、不留去重键，
+// 避免排空末段每次读都「深拷贝→入队→丢弃」自旋。
+TEST_F(ReplicationTriggerTest, TestWindowPreCheckSkipsBeforeEnqueue) {
+    ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 1000) != nullptr);
+    Serve({12}, {MakeLocation("loc_12", MakeBackendUri(12, 3))});
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_TRUE(trigger_->mark_dedup_.empty());
 }
 
 // GetCacheLocationsByBackend 是独立的读入口：它的钩子同样要把落在排空节点上的
@@ -520,7 +531,8 @@ TEST_F(ReplicationTriggerTest, TestEmptySnapshotClearsMarksAndQueue) {
     ASSERT_EQ(1u, trigger_->queue_.size());
 }
 
-// 窗口不足的任务必须在任何分配之前被丢弃，并清掉去重键让后续读能重试。
+// 窗口不足的任务必须在任何分配之前被丢弃；去重键保留（粘性）——窗口只会更短，
+// 清键会让排空末段每次读都重入队再丢弃。排空结束由 ClearMarksAndQueue 统一清理。
 TEST_F(ReplicationTriggerTest, TestWindowCutoffDropsBeforeSubmission) {
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
     Stub stub;
@@ -535,7 +547,8 @@ TEST_F(ReplicationTriggerTest, TestWindowCutoffDropsBeforeSubmission) {
 
     ASSERT_EQ(0, replication_capture_stub::g_calls);
     ASSERT_EQ(1u, CounterValue("replication.window_expired_total"));
-    ASSERT_TRUE(trigger_->mark_dedup_.empty());
+    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 21, "loc_21"}));
 }
 
 // 边界另一侧：窗口刚好够（+1ms）就必须提交，不得误丢。

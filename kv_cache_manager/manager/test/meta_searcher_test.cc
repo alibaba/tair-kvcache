@@ -6152,6 +6152,36 @@ TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesAlignToOriginalKeysWithM
     EXPECT_EQ(source_candidates[2][0]->id(), out_ids[2]) << "candidates must align to original key 52002";
 }
 
+// 同 storage 两个 location 持完全相同的 spec：合并后仅 winner 贡献 spec，另一个健康全副本
+// 不得进入复制源（否则会触发冗余的第 3 副本拷贝）。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesExcludeNonContributors) {
+    MetaSearcher::KeyVector keys = {53000};
+    std::vector<LocationSpec> specs = {
+        MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///full/tp0"),
+        MetaSearcherTestHelper::CreateLocationSpec("tp1", "nfs:///full/tp1")};
+    CacheLocationConstPtr loc_full =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    CacheLocationConstPtr loc_dup =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    std::vector<std::string> ids_full;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_full}, ids_full));
+    std::vector<std::string> ids_dup;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_dup}, ids_dup));
+    std::vector<std::vector<MetaSearcher::LocationUpdateTask>> tasks = {
+        {{ids_full[0], CLS_SERVING}, {ids_dup[0], CLS_SERVING}}};
+    std::vector<std::vector<ErrorCode>> res;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, tasks, res));
+
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    EXPECT_EQ(source_candidates[0].size(), 1u) << "identical-spec replica must not become a replication source";
+}
+
 TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
     const KeyVector keys{71, 72, 73};
     const auto serving = [](const std::string &id) {

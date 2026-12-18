@@ -31,6 +31,8 @@ namespace {
 constexpr int64_t kSnapshotLoopIntervalUs = 1000 * 1000;
 // worker 空转时的最长等待；Stop 会 notify_all 立即唤醒，因此这个值只影响空闲开销。
 constexpr auto kWorkerIdleWait = std::chrono::milliseconds(200);
+// 并发槽位满时的轮询退避：在途副本完成腾出槽位前不取任务，避免「取出即被拒丢弃」清空缓冲。
+constexpr auto kWorkerBusyBackoff = std::chrono::milliseconds(10);
 
 constexpr bool kDefaultEnabled = false;
 constexpr int32_t kDefaultMaxConcurrency = 1;
@@ -141,6 +143,12 @@ void ReplicationTrigger::Start() {
                   GetSnapshot()->first_seen_ms.size(),
                   max_concurrency_,
                   batch_size_);
+    // 副本走同步 Copy，与常规迁移共享 SchedulePlanExecutor 的 migration worker 预算。
+    // 只调大 max_concurrency 而不同步调大 kvcm.schedule_plan_migration_worker_budget，
+    // 多出的副本会占着目标 GA / CLS_WRITING 元数据在底层排队，并阻塞常规冷热迁移。
+    KVCM_LOG_INFO("ReplicationTrigger: max_concurrency must be tuned together with "
+                  "kvcm.schedule_plan_migration_worker_budget (shared sync-copy executor budget); "
+                  "raising it alone queues replicas and blocks regular migration");
 }
 
 void ReplicationTrigger::Stop() {
@@ -290,6 +298,13 @@ void ReplicationTrigger::EraseDedup(const std::string &instance_id,
     mark_dedup_.erase(DedupKey{instance_id, block_key, src_location_id});
 }
 
+bool ReplicationTrigger::IsMarked(const std::string &instance_id,
+                                  int64_t block_key,
+                                  const std::string &src_location_id) const {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    return mark_dedup_.count(DedupKey{instance_id, block_key, src_location_id}) > 0;
+}
+
 void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                                              const DrainingSnapshot &snapshot,
                                              const std::vector<std::pair<int64_t, const CacheLocation *>> &served,
@@ -297,6 +312,7 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
     if (data_storage_manager_ == nullptr) {
         return;
     }
+    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
 
     struct Candidate {
         int64_t block_key = 0;
@@ -367,6 +383,15 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
             }
             if (deadline_ms <= 0) {
                 continue; // 没有任何 spec 落在排空节点上
+            }
+            // 窗口前置拦截：剩余窗口不足就不入队。否则排空末段每次读都会「深拷贝→入队→
+            // 丢弃→清键」自旋，刷 CPU/锁与日志。此处不建任务、不清键（键若已存在由提交侧收尾）。
+            if (now_ms + min_remaining_ms_ > deadline_ms) {
+                continue;
+            }
+            // 判重先于深拷贝：已标记的热块直接跳过，避免重复读付出 spec 拷贝与入队锁开销。
+            if (IsMarked(instance_id, candidate.block_key, candidate.location->id())) {
+                continue;
             }
             ReplicationTask task;
             task.instance_id = instance_id;
@@ -454,16 +479,39 @@ void ReplicationTrigger::OnCacheLocationBatchServed(const std::string &instance_
 
 void ReplicationTrigger::WorkerLoop() {
     while (running_.load(std::memory_order_acquire)) {
-        std::vector<ReplicationTask> batch;
-        std::size_t remaining_depth = 0;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             queue_cv_.wait_for(
                 lock, kWorkerIdleWait, [this] { return !queue_.empty() || !running_.load(std::memory_order_relaxed); });
+            if (!running_.load(std::memory_order_acquire)) {
+                break; // 停机：不再提交新批次
+            }
             if (queue_.empty()) {
                 continue;
             }
-            const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(batch_size_), queue_.size());
+        }
+        // 按可用并发槽位取任务（锁外查询，避免与 MigrationManager 的锁交织）。槽位满时不取：
+        // 否则取出的任务会被 EC_OUT_OF_LIMIT 逐个丢弃，缓冲队列形同虚设、热块直接丢失。
+        const std::size_t active = migration_manager_ != nullptr ? migration_manager_->ActiveReplicaCount() : 0;
+        const std::size_t slots = static_cast<std::size_t>(max_concurrency_) > active
+                                      ? static_cast<std::size_t>(max_concurrency_) - active
+                                      : 0;
+        if (slots == 0) {
+            std::this_thread::sleep_for(kWorkerBusyBackoff);
+            continue;
+        }
+        std::vector<ReplicationTask> batch;
+        std::size_t remaining_depth = 0;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            const std::size_t take =
+                std::min<std::size_t>({static_cast<std::size_t>(batch_size_), slots, queue_.size()});
+            if (take == 0) {
+                continue;
+            }
             batch.reserve(take);
             for (std::size_t i = 0; i < take; ++i) {
                 batch.push_back(std::move(queue_.front()));
@@ -504,7 +552,8 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
                     AuditSpecs(writer, "source_specs", task.src_specs);
                 });
             ++window_expired;
-            EraseDedup(task.instance_id, task.block_key, task.src_location_id);
+            // 保留去重键（粘性）：窗口只会更短，清键会让后续读反复重入队再丢弃。
+            // 排空结束由 ClearMarksAndQueue 统一清理。
             continue;
         }
         MigrationManager::MigrationRequest request;

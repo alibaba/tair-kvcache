@@ -214,9 +214,29 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                 probe_result.unknown.insert(batch.storage_locations.begin(), batch.storage_locations.end());
                 return;
             }
+            const bool audit = ReplicationAuditEnabled();
             for (size_t k = 0; k < result.size(); ++k) {
                 if (!result[k]) {
                     probe_result.missing.insert(batch.storage_locations[k]);
+                    // 快路径只给 location 级 miss；审计开启时对该 miss location 的 spec URIs
+                    // 补一次 URI 级 MightExist 填 confirmed_missing_uris（未开审计零开销）。
+                    if (audit && batch.storages[k] != nullptr) {
+                        const LocationSpecStorage *storage = batch.storages[k];
+                        const size_t spec_count = storage->SpecCount();
+                        std::vector<std::string> uri_scratch(spec_count);
+                        std::vector<std::string_view> uris;
+                        uris.reserve(spec_count);
+                        for (size_t i = 0; i < spec_count; ++i) {
+                            uris.push_back(storage->SpecUriView(i, uri_scratch[i]));
+                        }
+                        const std::vector<bool> uri_result = storage_manager.MightExist(name, uris);
+                        auto &missing_uris = probe_result.audit_missing_uris[batch.storage_locations[k]];
+                        for (size_t i = 0; i < uris.size() && i < uri_result.size(); ++i) {
+                            if (!uri_result[i]) {
+                                missing_uris.emplace_back(uris[i]);
+                            }
+                        }
+                    }
                 }
             }
             return;
