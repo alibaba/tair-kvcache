@@ -35,7 +35,9 @@ constexpr auto kWorkerIdleWait = std::chrono::milliseconds(200);
 constexpr auto kWorkerBusyBackoff = std::chrono::milliseconds(10);
 
 constexpr bool kDefaultEnabled = false;
-constexpr int32_t kDefaultMaxConcurrency = 1;
+// 高吞吐默认：大节点排空窗口内复制热块需较高并发；须与 kvcm.schedule_plan_migration_worker_budget
+// 联动（副本同步 Copy 共享该预算），后者默认亦为 16。
+constexpr int32_t kDefaultMaxConcurrency = 16;
 constexpr int32_t kDefaultBatchSize = 32;
 constexpr int64_t kDefaultMinRemainingMs = 90000;
 constexpr int64_t kDefaultFallbackGraceMs = 480000;
@@ -347,26 +349,60 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
     }
 
     for (const auto &[storage_name, indexes] : by_storage) {
-        // 展平所有 spec URI 做一次批量查询。SpecUriView 返回的 view 要么借自 spec storage，
-        // 要么借 scratch，两者都要活到批量查询返回，因此 scratch 用 deque：push_back 不会
-        // 让已有元素的引用失效（与 MightExist 同一契约）。
-        std::vector<std::string_view> uris;
-        std::deque<std::string> uri_scratch;
+        // 每个候选一段 [begin, end) 的 spec 区间；两条查询路径共用后面的「解析 -1 + 取最小」逻辑。
         std::vector<std::pair<std::size_t, std::size_t>> ranges;
         ranges.reserve(indexes.size());
-        for (const std::size_t candidate_index : indexes) {
-            const CacheLocation *location = candidates[candidate_index].location;
-            const std::size_t begin = uris.size();
-            const std::size_t spec_count = location->SpecCount();
-            for (std::size_t i = 0; i < spec_count; ++i) {
-                uri_scratch.emplace_back();
-                uris.push_back(location->SpecUriView(i, uri_scratch.back()));
+        std::vector<int64_t> deadlines;
+        bool resolved_by_specs = false;
+        // 零拷贝快路径：后端能直接吃 spec storage 时就不重组 URI。排空期间绝大多数读仍落在
+        // 健康节点上，为它们逐 spec 重组 URI（紧凑存储要拼串）是纯开销。
+        if (data_storage_manager_->SupportsGetDrainingDeadlineMsSpecs(storage_name)) {
+            std::vector<const LocationSpecStorage *> storages;
+            storages.reserve(indexes.size());
+            std::size_t total_specs = 0;
+            bool all_borrowed = true;
+            for (const std::size_t candidate_index : indexes) {
+                const CacheLocation *location = candidates[candidate_index].location;
+                const LocationSpecStorage *spec_storage = location->spec_storage();
+                if (spec_storage == nullptr) {
+                    all_borrowed = false; // 有候选借不出 spec storage：整批退回 URI 路径
+                    break;
+                }
+                storages.push_back(spec_storage);
+                const std::size_t spec_count = location->SpecCount();
+                ranges.emplace_back(total_specs, total_specs + spec_count);
+                total_specs += spec_count;
             }
-            ranges.emplace_back(begin, uris.size());
+            if (all_borrowed) {
+                deadlines = data_storage_manager_->GetDrainingDeadlineMsSpecs(storage_name, storages);
+                // 长度必须等于展平后的 spec 总数，否则下标对不上，宁可退回 URI 路径。
+                resolved_by_specs = deadlines.size() == total_specs;
+            }
+            if (!resolved_by_specs) {
+                ranges.clear();
+                deadlines.clear();
+            }
         }
-        const auto deadlines = data_storage_manager_->GetDrainingDeadlineMs(storage_name, uris);
-        if (deadlines.size() != uris.size()) {
-            continue; // 后端答不上来：保守方向是「不要动手」
+        if (!resolved_by_specs) {
+            // URI 路径：展平所有 spec URI 做一次批量查询。SpecUriView 返回的 view 要么借自
+            // spec storage，要么借 scratch，两者都要活到批量查询返回，因此 scratch 用 deque：
+            // push_back 不会让已有元素的引用失效（与 MightExist 同一契约）。
+            std::vector<std::string_view> uris;
+            std::deque<std::string> uri_scratch;
+            for (const std::size_t candidate_index : indexes) {
+                const CacheLocation *location = candidates[candidate_index].location;
+                const std::size_t begin = uris.size();
+                const std::size_t spec_count = location->SpecCount();
+                for (std::size_t i = 0; i < spec_count; ++i) {
+                    uri_scratch.emplace_back();
+                    uris.push_back(location->SpecUriView(i, uri_scratch.back()));
+                }
+                ranges.emplace_back(begin, uris.size());
+            }
+            deadlines = data_storage_manager_->GetDrainingDeadlineMs(storage_name, uris);
+            if (deadlines.size() != uris.size()) {
+                continue; // 后端答不上来：保守方向是「不要动手」
+            }
         }
         for (std::size_t r = 0; r < indexes.size(); ++r) {
             const auto &candidate = candidates[indexes[r]];

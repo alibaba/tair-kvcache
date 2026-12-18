@@ -326,6 +326,22 @@ public:
     virtual std::vector<int64_t> GetDrainingDeadlineMs(const std::vector<std::string_view> &storage_uris) {
         return std::vector<int64_t>(storage_uris.size(), 0);
     }
+
+    // 是否支持直接按 spec 查排空截止时间。支持的后端自己读 spec 里的节点标识，
+    // 调用方因此不必为每个 spec 重组 URI（紧凑存储的重组是纯开销）。
+    virtual bool SupportsGetDrainingDeadlineMsSpecs() const noexcept { return false; }
+
+    // 返回每个 spec 一个截止时间，按 storages 顺序展平（每个 storage 的 spec 按下标序）。
+    // 取值与延迟约束同 GetDrainingDeadlineMs：0=未排空 / 判定不了；>0=绝对 epoch-ms 截止；
+    // -1=排空但截止时间未知；只读内存缓存态，禁止网络 / 磁盘 I/O。指针仅在本次同步调用
+    // 期间有效，返回后不得保留。误报会触发真实拷贝，答不上来时必须保守（不动手）。
+    // 默认返回空而非按 spec 数填 0：本头文件只前向声明 LocationSpecStorage（同
+    // MightExistSpecs，data_storage 层不依赖 meta 层），此处取不到 SpecCount()。
+    // 空结果即「判定不了」，调用方按长度不符回退到 URI 路径，保守方向不变。
+    virtual std::vector<int64_t> GetDrainingDeadlineMsSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        (void)storages;
+        return {};
+    }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;
 

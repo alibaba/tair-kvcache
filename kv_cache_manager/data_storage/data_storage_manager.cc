@@ -500,6 +500,25 @@ std::vector<int64_t> DataStorageManager::GetDrainingDeadlineMs(std::string_view 
     return iter->second->GetDrainingDeadlineMs(storage_uris);
 }
 
+bool DataStorageManager::SupportsGetDrainingDeadlineMsSpecs(std::string_view unique_name) const {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    return iter != storage_map_.end() && iter->second && iter->second->SupportsGetDrainingDeadlineMsSpecs();
+}
+
+std::vector<int64_t>
+DataStorageManager::GetDrainingDeadlineMsSpecs(std::string_view unique_name,
+                                               const std::vector<const LocationSpecStorage *> &storages) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        // 与 GetDrainingDeadlineMs 一致：未注册是常态，不打日志。空结果表示判定不了，
+        // 调用方按长度不符回退。本层不依赖 meta 层，取不到 SpecCount()，无法按 spec 数补 0。
+        return {};
+    }
+    return iter->second->GetDrainingDeadlineMsSpecs(storages);
+}
+
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
                                                 const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
