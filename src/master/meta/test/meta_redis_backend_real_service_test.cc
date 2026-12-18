@@ -56,6 +56,7 @@ TEST_F(MetaRedisBackendRealServiceTest, IdleRetirementProtectsAdoptionAndReregis
     ASSERT_EQ(EC_OK, current.DeleteMetaData());
     ASSERT_EQ(EC_OK, current.DeleteMetaData());
     ASSERT_EQ(EC_OK, fresh.BindIdleMetadata("two", 2, false));
+    ASSERT_EQ(EC_OK, fresh.PutMetaData({}));
     ASSERT_EQ(EC_OK, current.PutMetaData({{METADATA_PROPERTY_KEY_COUNT, "9"}}));
     ASSERT_NE(EC_OK, current.DeleteMetaData());
     FieldMap persisted;

@@ -50,7 +50,8 @@ HTTP 和 gRPC 共享按实例的准入状态。业务请求入队前保留当前
 
 1. **远端访问。** Leader 在与选主锁同槽的 `:idle_activity` Hash 中登记启用策略的 ID。Follower 在 worker 上处理非空 ID 的 `GetClusterInfo`，只递增已登记的 `i:<id>` 字段。未知 ID 不建记录。协调失败或已关闭准入时返回 `SERVICE_NOT_READY`。普通读写和心跳不增加 Redis 往返。
 2. **静默计时。** 有观察对象时，Leader 每轮用一次脚本同步名单并读取序号，用自己的单调时钟处理变化。会话绑定选主任期、随机标识和 Redis `run_id`。读取失败、字段缺失或会话变化会废弃当前探测，观测重建后重新等待完整窗口。提交前，脚本原子检查锁持有者、任期、会话及访问序号，再将目标字段置为 `closing`。先到的续期会使提交失败。
-3. **旧主排空。** 每个任期在接受服务前向同槽 `:idle_writers` Hash 登记写入者。降级时，旧主在请求和后台任务排空、检查 indexer 引用、同步异步队列并清理对象后，只撤销自己的登记。新主在确认只剩本任期前暂停发起新回收。已经持久化的删除意图仍可按原删除 ID 接续。
+3. **旧主排空。** 每个任期在接受服务前向同槽 `:idle_writers` Hash 登记写入者。降级时，旧主先排空请求和后台任务，持生命周期写锁摘出 indexer，避免指标采集同时获取引用。在锁外确认没有其他持有者、`SyncAll()` 成功且对象清理完成后，才撤销本任期的登记。新主在确认只剩本任期前暂停发起新回收。已经持久化的删除意图仍可按原删除 ID 接续。
+   若本地已排空但注销失败，进程保留原任期和写入者凭证，按需启动一个后台线程，2 秒后重试，连续失败时每 10 秒重试。注销脚本只删除凭证匹配的字段。重试无需 Follower 流量，重新升主也不会覆盖旧凭证，队列清空后线程退出。进程退出后内存中的重试记录会丢失。
 4. **异常退出。** 进程被强杀或无法确认排空时，写入者记录保留。新主继续服务，回收器以 `observation_unavailable` 和限频日志提示。先核对选主锁和当前任期，确认旧进程已终止，旧连接和异步写入已排空，再由运维移除已确认失效的旧任期字段。不要按 TTL 自动忽略旧主，也不要清空整个 Hash。
 
 [跨节点观测与声明](../../src/master/config/redis_idle_reclaim.cc) · [选主生命周期](ha_leader_elector.md) · [集成测试](../../integration_test/redis_coordination/redis_leader_recovery_test.py)
@@ -99,7 +100,9 @@ flowchart LR
 
 ### 4.3 失败恢复与同 ID 重注册
 
-确认删除标记未提交时恢复准入，实例可继续接纳访问。持久化结果不明时保留门禁，以同一删除 ID 重试。每轮处理受扫描预算限制，自动删除会持续重试。重启或切主后读取注册表中的自动删除意图并接续。实例尚待退役时重新验证零 key，有残留时保留数据和删除意图并记录异常。确认已退役后仅完成注册表收尾。 [现有恢复入口](../../src/master/manager/cache_manager.cc) · [注册表恢复](../../src/master/config/registry_manager.cc)
+本地条件检查失败且未进入 pending 时恢复准入。持久化结果不明时保留门禁，以同一删除 ID 重试。Redis 明确拒绝自动删除标记时重新读取详情。如果记录已消失、任期更新或实例代际已变，旧主停止自动重试，保留注册门禁直到降级清理。其余可重试任务按扫描预算推进。重启或切主后读取注册表中的自动删除意图并接续。实例尚待退役时重新验证零 key，有残留时保留数据和删除意图并记录异常。确认已退役后仅完成注册表收尾。 [现有恢复入口](../../src/master/manager/cache_manager.cc) · [注册表恢复](../../src/master/config/registry_manager.cc)
+
+Redis HA 的 Registry 部分恢复期间，已加载实例可幂等注册，pending 实例沿用删除门禁。对尚未加载的 ID，Meta 和 Admin 注册接口返回 `SERVICE_NOT_READY`。同版本切回单进程内存协调前须排空旧集群，独占原 Redis 注册表。恢复带代际的 retired 标记时，详情存在则校验删除状态、代际和删除 ID 后按原值条件清理，详情已不存在则仅按标记原值清理目录项。
 
 单进程用运行时对象区分实例代际，重复注册沿用当前代际。删除期间同 ID 注册沿用 pending 门禁，收尾成功后同 ID 注册创建新代际并重新计时。已入队请求绑定原运行时对象，写会话和后台任务通过在途检查与已有引用排空收敛。组里有 pending 实例时，Admin 暂时拒绝组更新和删除，包括把超时改为 `0`。手工 `RemoveInstance` 沿用原有 Trim 语义。 [组更新门禁](../../src/master/config/registry_manager.cc) · [手工删除](../../src/master/manager/cache_manager.cc)
 
@@ -114,7 +117,7 @@ Redis 主备复用选主任期。新注册生成随机 `registration_id`，接�
 
 ## 6. 可观测性与验收
 
-现有访问日志可用于核对保活来源，按实例 ID 筛选时需要记录相应请求载荷。每次回收完成记录一条带实例 ID 的 INFO。回收器按日志点每 10 秒最多输出一条失败 WARN，indexer 打开失败沿用原有日志。有 key 的正常实例以指标计数，已进入删除阶段的实例发现残留 key 时额外记录限频 WARN。
+现有访问日志可用于核对保活来源，按实例 ID 筛选时需要记录相应请求载荷。每次回收完成记录一条带实例 ID 的 INFO。回收器按日志点每 10 秒最多输出一条失败 WARN，indexer 打开失败沿用原有日志。有 key 的正常实例以指标计数，已进入删除阶段的实例发现残留 key 时额外记录限频 WARN。普通候选遇到不支持的后端或分片拓扑时跳过，pending 实例遇到同样情况仍计入 `scan_failed` 并输出限频 WARN。
 
 `idle_instance_reclaim.result_count` 通过现有 metrics registry 上报，`result` 是固定标签。结果包括 `removed`、`not_empty`、`pending_has_keys`，以及 `open_indexer_failed`、`sync_failed`、`scan_failed`、`mark_failed`、`retire_failed`、`complete_failed`。`closing_rejected` 统计实例准入被关闭的请求。主备观测中断计入 `observation_unavailable`，回收声明失败计入 `claim_rejected`。每次重试独立计数。实例 ID 由日志提供。
 

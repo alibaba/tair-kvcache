@@ -283,6 +283,22 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     EXPECT_FALSE(client.suppress_scan_logs_);
 }
 
+TEST_F(RedisConnectionConcurrencyTest, IdleReclaimSkipsUnsupportedTopology) {
+    for (const std::string cluster : {"cluster_enabled:1\r\n", "cluster_enabled:0\r\nnodecount:1\r\n"}) {
+        const std::string info = "# Server\r\nrun_id:test\r\n";
+        PingServer server(true,
+                          "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n$" + std::to_string(cluster.size()) +
+                              "\r\n" + cluster + "\r\n*2\r\n$1\r\n0\r\n*0\r\n");
+        ASSERT_TRUE(server.Start());
+        RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
+        ASSERT_TRUE(client.Open());
+        std::string cursor;
+        std::vector<std::string> keys;
+        EXPECT_EQ(EC_UNIMPLEMENTED, client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+        EXPECT_TRUE(cursor.empty());
+    }
+}
+
 TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScanRejectsCursorFromDifferentServer) {
     const auto reply = [](const std::string &run_id, const std::string &cursor) {
         const std::string info = "# Server\r\nrun_id:" + run_id + "\r\n";

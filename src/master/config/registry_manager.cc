@@ -391,6 +391,11 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         request_context->error_tracer()->AddErrorMsg("register instance failed: instance removal pending");
         return EC_ERROR;
     }
+    auto it = instance_infos_.find(instance_id);
+    if (it == instance_infos_.end() && idle_registry_ && !IsRecoverComplete()) {
+        request_context->error_tracer()->AddErrorMsg("register instance deferred until registry recovery completes");
+        return EC_SERVICE_NOT_READY;
+    }
     auto instance_group_iter = instance_group_configs_.find(instance_group);
     if (instance_group_iter == instance_group_configs_.end()) {
         request_context->error_tracer()->AddErrorMsg("register instance failed: instance group '" + instance_group +
@@ -398,7 +403,6 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         RETURN_IF_EC_NOT_OK_WITH_LOG_I(
             WARN, EC_NOENT, "register instance failed: instance group not found: %s", instance_group.c_str());
     }
-    auto it = instance_infos_.find(instance_id);
     if (it != instance_infos_.end()) {
         const auto &existing = it->second;
         auto mismatched = existing->MismatchFields(
@@ -562,6 +566,9 @@ ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance
         instance_infos_.erase(active);
         pending = removing_instance_infos_.find(instance_id);
     }
+    if (pending->second.stale) {
+        return EC_MISMATCH;
+    }
     if (pending->second.retired) {
         return EC_OK;
     }
@@ -570,8 +577,28 @@ ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance
         auto serving = info;
         serving.set_state(InstanceInfo::State::kServing);
         serving.set_idle_removal_id({});
-        return idle_registry_->CompareInstanceField(
-            instance_id, instance_id, serving.ToJsonString(), info.ToJsonString());
+        const auto ec =
+            idle_registry_->CompareInstanceField(instance_id, instance_id, serving.ToJsonString(), info.ToJsonString());
+        if (!info.idle_removal_id().empty() && (ec == EC_MISMATCH || ec == EC_NOENT)) {
+            // A failed CAS does not authorize reopening the old instance. Stop
+            // retrying only when the durable record confirms loss of ownership.
+            std::map<std::string, std::string> fields;
+            const auto read = storage_->Load(instance_id, fields);
+            const auto field = fields.find(instance_id);
+            InstanceInfo current;
+            const bool missing = read == EC_NOENT || (read == EC_OK && field == fields.end());
+            const bool superseded =
+                read == EC_OK && field != fields.end() && current.FromJsonString(field->second) &&
+                current.instance_id() == instance_id &&
+                (current.registration_epoch() > idle_epoch_ || current.registration_id() != info.registration_id());
+            if (missing || superseded) {
+                pending->second.stale = true;
+                KVCM_LOG_WARN("idle removal lost ownership, keeping instance[%s] fenced until cleanup, epoch[%lu]",
+                              instance_id.c_str(),
+                              idle_epoch_);
+            }
+        }
+        return ec;
     }
     return UpsertRegistryField(instance_id, instance_id, pending->second.info.get());
 }
@@ -581,6 +608,9 @@ ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id
     const auto pending = removing_instance_infos_.find(instance_id);
     if (pending == removing_instance_infos_.end()) {
         return EC_NOENT;
+    }
+    if (pending->second.stale) {
+        return EC_MISMATCH;
     }
     pending->second.retired = true;
     const auto &info = *pending->second.info;
@@ -641,7 +671,9 @@ std::vector<std::shared_ptr<const InstanceInfo>> RegistryManager::ListRemovingIn
     std::vector<std::shared_ptr<const InstanceInfo>> result;
     result.reserve(removing_instance_infos_.size());
     for (const auto &[id, entry] : removing_instance_infos_) {
-        result.push_back(entry.info);
+        if (!entry.stale) {
+            result.push_back(entry.info);
+        }
     }
     return result;
 }
@@ -886,6 +918,9 @@ size_t RegistryManager::RecoverInstanceGroupUnsafe() {
 
 size_t RegistryManager::RecoverInstanceInfoUnsafe() {
     size_t error_count = 0;
+    // A Redis registry can retain a fenced terminal marker across a switch
+    // to memory coordination. Keep the exact CAS for both cleanup steps.
+    auto *redis = dynamic_cast<RegistryRedisBackend *>(storage_.get());
     std::map<std::string, std::string> value_map;
     auto ec = storage_->Load(kRegistryInstanceKey, value_map);
     if (ec != EC_OK && ec != EC_NOENT) {
@@ -919,7 +954,7 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
         ec = storage_->Load(id, instance_map);
         auto instance_info = std::make_shared<InstanceInfo>();
         if (retired && (ec == EC_NOENT || (ec == EC_OK && !instance_map.count(id)))) {
-            if (!idle_registry_ || idle_registry_->CompareInstanceField(kRegistryInstanceKey, id, val, {}) != EC_OK) {
+            if (!redis || redis->CompareInstanceField(kRegistryInstanceKey, id, val, {}) != EC_OK) {
                 ++error_count;
             }
             continue;
@@ -935,10 +970,11 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             continue;
         }
         if (retired) {
-            if (!idle_registry_ || instance_info->state() != InstanceInfo::State::kDeleting ||
-                instance_info->registration_epoch() > idle_epoch_ || !MatchesDirectory(val, *instance_info, true) ||
-                idle_registry_->CompareInstanceField(id, id, instance_map[id], {}) != EC_OK ||
-                idle_registry_->CompareInstanceField(kRegistryInstanceKey, id, val, {}) != EC_OK) {
+            if (!redis || instance_info->state() != InstanceInfo::State::kDeleting ||
+                (idle_registry_ && instance_info->registration_epoch() > idle_epoch_) ||
+                !MatchesDirectory(val, *instance_info, true) ||
+                redis->CompareInstanceField(id, id, instance_map[id], {}) != EC_OK ||
+                redis->CompareInstanceField(kRegistryInstanceKey, id, val, {}) != EC_OK) {
                 ++error_count;
             }
             continue;
@@ -1001,11 +1037,15 @@ bool RegistryManager::HasRedisRegistry() const {
 }
 
 ErrorCode RegistryManager::RecoverWithIdleFence(uint64_t epoch) {
-    idle_registry_ = dynamic_cast<RegistryRedisBackend *>(storage_.get());
-    if (!idle_registry_ || !epoch) {
-        return EC_CONFIG_ERROR;
+    {
+        std::unique_lock lock(mutex_);
+        auto *redis = dynamic_cast<RegistryRedisBackend *>(storage_.get());
+        if (!redis || !epoch) {
+            return EC_CONFIG_ERROR;
+        }
+        idle_registry_ = redis;
+        idle_epoch_ = epoch;
     }
-    idle_epoch_ = epoch;
     return DoRecover();
 }
 
@@ -1063,6 +1103,8 @@ ErrorCode RegistryManager::DoCleanup() {
     instance_group_configs_.clear();
     instance_infos_.clear();
     removing_instance_infos_.clear();
+    idle_registry_ = nullptr;
+    idle_epoch_ = 0;
     accounts_.clear();
 
     KVCM_LOG_INFO("registry manager cleanup completed");

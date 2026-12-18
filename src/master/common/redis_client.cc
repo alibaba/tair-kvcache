@@ -1223,8 +1223,11 @@ ErrorCode RedisClient::ExecuteScan(CmdArgs cmd,
         }
         // SCAN on one shard cannot establish emptiness of a distributed key space.
         const std::string_view topology(scan_replies[1]->str, scan_replies[1]->len);
-        if (topology.find("cluster_enabled:0") == std::string_view::npos ||
+        if (topology.find("cluster_enabled:1") != std::string_view::npos ||
             topology.find("nodecount:") != std::string_view::npos) {
+            return EC_UNIMPLEMENTED;
+        }
+        if (topology.find("cluster_enabled:0") == std::string_view::npos) {
             return EC_MISMATCH;
         }
         const auto &reply = scan_replies.front();
