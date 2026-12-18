@@ -1,5 +1,6 @@
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 
 #include "kv_cache_manager/client/src/internal/sdk/deadline_util.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
@@ -41,10 +43,31 @@ bool IsGroupBufferSafe(ClientErrorCode ec) {
 } // namespace
 
 struct SdkWrapper::ReadRecovery {
+    struct HostReadCompletion {
+        SdkInterface::SynchronousReadResult result;
+        SdkInterface::ReadSafetyQuery query;
+    };
+
     std::mutex mu;
     GroupFutures futures;
+    // Only running groups that missed the return deadline need a late join.
+    std::vector<std::pair<size_t, std::future<HostReadCompletion>>> pending_host;
     std::shared_ptr<std::vector<SdkInterface::ReadSafetyQuery>> queries;
     std::atomic<bool> unrecoverable{false};
+
+    void CompleteGroup(size_t index, ClientErrorCode code) {
+        auto &query = (*queries)[index];
+        if (IsGroupBufferSafe(code)) {
+            query = {};
+        } else if (!query) {
+            unrecoverable = true;
+        }
+    }
+
+    void CompleteHostGroup(size_t index, HostReadCompletion completion) {
+        (*queries)[index] = std::move(completion.query);
+        CompleteGroup(index, completion.result.code);
+    }
 };
 
 SdkWrapper::SdkWrapper() : sdk_factory_(SdkFactory::GetInstance()) {}
@@ -205,10 +228,20 @@ ClientErrorCode SdkWrapper::GroupBySdk(const std::vector<DataStorageUri> &remote
     return ER_OK;
 }
 
+int64_t SdkWrapper::GetDeadline(int64_t parent_deadline_ms) const {
+    return wrapper_config_ ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
+                           : parent_deadline_ms;
+}
+
 ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
                                 const BlockBuffers &local_buffers,
                                 int64_t parent_deadline_ms,
-                                const TransferTraceInfo *trace_info) {
+                                const TransferTraceInfo *trace_info,
+                                int64_t host_entry_deadline_ms) {
+    if (!wrapper_config_) return ER_SDK_ERROR_BUFFER_SAFE;
+    if (!wait_for_completion_ && host_entry_deadline_ms <= 0) {
+        host_entry_deadline_ms = GetDeadline(parent_deadline_ms);
+    }
     const auto read_recovery_cancelled = trace_info ? trace_info->read_recovery_cancelled : nullptr;
     if (read_recovery_cancelled && read_recovery_cancelled->load()) {
         return ER_SDK_TIMEOUT_BUFFER_SAFE;
@@ -222,36 +255,46 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0
-                                    ? ClampDeadline(wrapper_config_->timeout_config().get_timeout_ms(), parent_deadline_ms)
-                                    : 0;
-
     std::shared_ptr<ReadRecovery> recovery;
     if (trace_info && !trace_info->read_execution_id.empty()) {
         recovery = std::make_shared<ReadRecovery>();
         recovery->queries = std::make_shared<std::vector<SdkInterface::ReadSafetyQuery>>(groups.size());
     }
-    // Build task vector for parallel dispatch
-    std::vector<std::function<ClientErrorCode()>> tasks;
-    tasks.reserve(groups.size());
-    for (const auto &group : groups) {
-        // Capture group by value to prevent use-after-free on timeout
-        tasks.push_back([group, deadline_ms, read_recovery_cancelled, queries = recovery ? recovery->queries : nullptr,
-                         index = tasks.size()]() {
-            if (read_recovery_cancelled && read_recovery_cancelled->load()) {
-                return ER_TASK_CANCELLED;
-            }
-            if (queries) {
-                return group.sdk->GetWithReadSafety(group.uris, group.buffers, deadline_ms, (*queries)[index]);
-            }
-            return deadline_ms > 0 ? group.sdk->GetWithDeadline(group.uris, group.buffers, deadline_ms)
-                                  : group.sdk->Get(group.uris, group.buffers);
-        });
-    }
 
-    int timeout_ms = wrapper_config_->timeout_config().get_timeout_ms();
-    ec = RunWithTimeoutParallel(OpType::GET, std::move(tasks), timeout_ms, deadline_ms,
-                                recovery ? &recovery->futures : nullptr);
+    // KVMeta relies on RunWithTimeoutParallel to bound completion waits and retire stalled SDKs.
+    if (!wait_for_completion_ && std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+            return group.sdk->UsesSynchronousHostRead(group.buffers);
+        })) {
+        int grace_ms = 0;
+        for (const auto &group : groups) grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
+        const int64_t io_deadline_ms = host_entry_deadline_ms - grace_ms;
+        if (io_deadline_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+        ec = RunSynchronousHostGet(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
+                                   read_recovery_cancelled, recovery.get());
+    } else {
+        // Preserve the ordinary SDK's stage budget after grouping. Only KVMeta
+        // and callers with an explicit deadline pass a deadline to these backends.
+        const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0 ? GetDeadline(parent_deadline_ms) : 0;
+        std::vector<std::function<ClientErrorCode()>> tasks;
+        tasks.reserve(groups.size());
+        for (const auto &group : groups) {
+            // Capture group by value to prevent use-after-free on timeout
+            tasks.push_back([group, deadline_ms, read_recovery_cancelled, queries = recovery ? recovery->queries : nullptr,
+                             index = tasks.size()]() {
+                if (read_recovery_cancelled && read_recovery_cancelled->load()) {
+                    return ER_TASK_CANCELLED;
+                }
+                if (queries) {
+                    return group.sdk->GetWithReadSafety(group.uris, group.buffers, deadline_ms, (*queries)[index]);
+                }
+                return deadline_ms > 0 ? group.sdk->GetWithDeadline(group.uris, group.buffers, deadline_ms)
+                                       : group.sdk->Get(group.uris, group.buffers);
+            });
+        }
+        int timeout_ms = wrapper_config_->timeout_config().get_timeout_ms();
+        ec = RunWithTimeoutParallel(OpType::GET, std::move(tasks), timeout_ms, deadline_ms,
+                                    recovery ? &recovery->futures : nullptr);
+    }
     if (recovery && !IsGroupBufferSafe(ec)) {
         const auto &read_execution_id = trace_info->read_execution_id;
         try {
@@ -261,16 +304,154 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
             if (read_recovery_cancelled && read_recovery_cancelled->load()) {
                 return ec;
             }
-            const auto [entry, inserted] = read_recovery_.try_emplace(read_execution_id, std::move(recovery));
-            if (!inserted) {
+            const auto entry = read_recovery_.find(read_execution_id);
+            if (entry != read_recovery_.end()) {
                 entry->second->unrecoverable.store(true);
                 KVCM_LOG_WARN("duplicate read safety trace %s", read_execution_id.c_str());
+            } else if (!recovery->unrecoverable) {
+                read_recovery_.emplace(read_execution_id, std::move(recovery));
             }
         } catch (...) {
             KVCM_LOG_WARN("failed to retain read safety evidence for trace %s", read_execution_id.c_str());
         }
     }
     return ec;
+}
+
+ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
+                                                 int64_t return_deadline_ms,
+                                                 const std::shared_ptr<const std::atomic<bool>> &cancelled,
+                                                 ReadRecovery *recovery) const {
+    if (DeadlineExpired(io_deadline_ms)) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+    if (wait_task_thread_pool_->isFull()) return ER_SDK_ERROR_BUFFER_SAFE;
+
+    using Result = SdkInterface::SynchronousReadResult;
+    using HostReadCompletion = ReadRecovery::HostReadCompletion;
+    auto stopped = [cancelled, io_deadline_ms] {
+        return (cancelled && cancelled->load()) || DeadlineExpired(io_deadline_ms);
+    };
+    Result first{ER_OK};
+    bool all_buffer_safe = true;
+    auto collect = [&](Result result) {
+        if (result.code == ER_OK) return;
+        all_buffer_safe = all_buffer_safe && IsGroupBufferSafe(result.code);
+        if (result.decision_ms >= io_deadline_ms) {
+            result = {ER_SDK_TIMEOUT, io_deadline_ms};
+        } else if (result.code == ER_SDK_TIMEOUT_BUFFER_SAFE) {
+            result.code = ER_SDK_TIMEOUT;
+        }
+        if (first.code == ER_OK || result.decision_ms < first.decision_ms) first = result;
+    };
+
+    enum class State { Queued, Running, Cancelled };
+    struct ReadTask {
+        std::atomic<State> state{State::Queued};
+        SdkGroup group;
+        std::future<HostReadCompletion> future;
+    };
+    struct ReadBatch {
+        explicit ReadBatch(size_t count) : tasks(count) {}
+        std::vector<ReadTask> tasks;
+        std::atomic<bool> failed{false};
+    };
+    // A cancelled closure may remain in the pool after Get returns. Keep only
+    // a weak reference there so neither the buffers nor queries stay pinned.
+    std::shared_ptr<ReadBatch> batch;
+    size_t submitted = 0;
+    try {
+        batch = std::make_shared<ReadBatch>(groups.size());
+        std::weak_ptr<ReadBatch> weak_batch = batch;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (batch->failed.load()) break;
+            if (stopped()) {
+                collect({ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()});
+                break;
+            }
+            batch->tasks[i].group = std::move(groups[i]);
+            auto run = [weak_batch, i, stopped, io_deadline_ms, track = recovery != nullptr]() -> HostReadCompletion {
+                auto batch = weak_batch.lock();
+                if (!batch) return {{ER_TASK_CANCELLED}, {}};
+                auto &task = batch->tasks[i];
+                auto expected = State::Queued;
+                if (!task.state.compare_exchange_strong(expected, State::Running)) return {{ER_TASK_CANCELLED}, {}};
+                // A peer can fail while the caller is still waiting for an earlier group.
+                if (batch->failed.load()) return {{ER_TASK_CANCELLED}, {}};
+                if (stopped()) return {{ER_SDK_TIMEOUT_BUFFER_SAFE, SteadyClockMs()}, {}};
+                const auto &group = task.group;
+                try {
+                    Result result{ER_OK};
+                    SdkInterface::ReadSafetyQuery query;
+                    if (track) {
+                        result.code = group.sdk->GetWithReadSafety(
+                            group.uris, group.buffers, io_deadline_ms, query, &result.decision_ms);
+                    } else {
+                        result = group.sdk->GetSynchronousHost(group.uris, group.buffers, io_deadline_ms);
+                    }
+                    if (result.code != ER_OK) {
+                        if (result.decision_ms == 0) result.decision_ms = SteadyClockMs();
+                        batch->failed.store(true);
+                    }
+                    return {result, std::move(query)};
+                } catch (...) {
+                    batch->failed.store(true);
+                    return {{ER_SDKREAD_ERROR, SteadyClockMs()}, {}};
+                }
+            };
+            auto future = wait_task_thread_pool_->TryAsync(std::move(run));
+            if (!future) {
+                batch->failed.store(true);
+                collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
+                break;
+            }
+            batch->tasks[i].future = std::move(*future);
+            ++submitted;
+        }
+    } catch (...) {
+        if (batch) batch->failed.store(true);
+        collect({ER_SDK_ERROR_BUFFER_SAFE, SteadyClockMs()});
+    }
+    // Cancel all unclaimed groups before draining a single running peer.
+    // A submission failure already contributed its own decision above.
+    const auto io_deadline = std::chrono::steady_clock::time_point(std::chrono::milliseconds(io_deadline_ms));
+    const bool submitted_all = submitted == groups.size();
+    bool cancel_queued = !submitted_all;
+    for (size_t i = 0; i < submitted; ++i) {
+        auto &task = batch->tasks[i];
+        if (!cancel_queued && !batch->failed.load() &&
+            task.future.wait_until(io_deadline) == std::future_status::ready) continue;
+        cancel_queued = true;
+        auto expected = State::Queued;
+        if (task.state.compare_exchange_strong(expected, State::Cancelled) && submitted_all && !batch->failed.load()) {
+            collect({ER_SDK_TIMEOUT_BUFFER_SAFE, io_deadline_ms});
+        }
+    }
+    // All groups share the remaining drain budget. Running workers keep the
+    // batch alive and publish both the result and query through their future.
+    const auto return_deadline = std::chrono::steady_clock::time_point(std::chrono::milliseconds(return_deadline_ms));
+    bool pending = false;
+    for (size_t i = 0; i < submitted; ++i) {
+        auto &task = batch->tasks[i];
+        if (task.state.load() == State::Cancelled) continue;
+        try {
+            if (task.future.wait_until(return_deadline) != std::future_status::ready) {
+                pending = true;
+                if (recovery) recovery->pending_host.emplace_back(i, std::move(task.future));
+                continue;
+            }
+            auto completion = task.future.get();
+            // Only SDK decisions participate in error ordering. A skipped peer has no decision.
+            if (completion.result.code == ER_TASK_CANCELLED && completion.result.decision_ms == 0) continue;
+            collect(completion.result);
+            if (recovery) recovery->CompleteHostGroup(i, std::move(completion));
+        } catch (...) {
+            if (recovery) recovery->unrecoverable = true;
+            collect({ER_SDKREAD_ERROR, SteadyClockMs()});
+        }
+    }
+    if (pending) return ER_SDK_TIMEOUT;
+    if (first.code == ER_OK) return ER_OK;
+    if (first.code == ER_SDK_TIMEOUT) return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
+    return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDKREAD_ERROR;
 }
 
 bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
@@ -289,6 +470,17 @@ bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int
     }
 
     auto &queries = *recovery->queries;
+    // A late completion can establish buffer safety, never change the GET result.
+    while (!recovery->unrecoverable && !recovery->pending_host.empty()) {
+        auto &[index, future] = recovery->pending_host.back();
+        if (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return false;
+        try {
+            recovery->CompleteHostGroup(index, future.get());
+        } catch (...) {
+            recovery->unrecoverable = true;
+        }
+        recovery->pending_host.pop_back();
+    }
     if (!recovery->unrecoverable && !recovery->futures.empty()) {
         for (const auto &future : recovery->futures) {
             if (!future.valid()) {
@@ -301,11 +493,7 @@ bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int
         }
         for (size_t index = 0; !recovery->unrecoverable && index < recovery->futures.size(); ++index) {
             try {
-                if (IsGroupBufferSafe(recovery->futures[index].get())) {
-                    queries[index] = {};
-                } else if (!queries[index]) {
-                    recovery->unrecoverable = true;
-                }
+                recovery->CompleteGroup(index, recovery->futures[index].get());
             } catch (...) {
                 recovery->unrecoverable = true;
             }
