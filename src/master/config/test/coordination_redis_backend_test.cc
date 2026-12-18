@@ -3,6 +3,8 @@
 
 #include "src/master/common/redis_client_ext.h"
 #include "src/master/common/test/redis_test_environment.h"
+#include "src/master/config/coordination_redis_backend.h"
+#include "src/master/config/redis_idle_reclaim.h"
 #include "src/master/config/test/coordination_backend_test_base.h"
 
 namespace kv_cache_manager {
@@ -98,6 +100,48 @@ protected:
     std::unique_ptr<CoordinationBackend> backend_no_cluster_;
     std::unique_ptr<CoordinationBackend> backend_with_cluster_;
 };
+
+TEST_F(CoordinationRedisClusterNameIsolationTest, IdleClaimOrdersDiscoveryAndWaitsForDrain) {
+    auto backend = std::make_shared<CoordinationRedisBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(StandardUri::FromUri(kRedisUriWithClusterName)));
+    using Action = CoordinationBackend::LeaseAction;
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "A", Action::Acquire, 30000, epoch));
+    RedisIdleReclaim first(backend, "lock", "A");
+    RedisIdleReclaim second(backend, "lock", "B");
+    ASSERT_TRUE(first.Begin(epoch));
+    std::vector<std::string> changed;
+    ASSERT_TRUE(first.Refresh({"x"}, changed));
+    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+    changed.clear();
+    ASSERT_EQ(EC_OK, second.RecordDiscovery("unknown"));
+    ASSERT_TRUE(first.Refresh({"x"}, changed));
+    EXPECT_TRUE(changed.empty());
+    ASSERT_EQ(EC_OK, second.RecordDiscovery("x"));
+    EXPECT_FALSE(first.Claim("x"));
+    ASSERT_TRUE(first.Refresh({"x"}, changed));
+    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+
+    RedisClientExt client(StandardUri::FromUri(kRedisUriWithClusterName));
+    ASSERT_TRUE(client.Open());
+    ASSERT_EQ(EC_OK, client.RedisClient::Delete({first.keys_[2]})[0]);
+    EXPECT_FALSE(first.Refresh({"x"}, changed));
+    changed.clear();
+    ASSERT_TRUE(first.Refresh({"x"}, changed));
+    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "A", Action::Release, 0, epoch));
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "B", Action::Acquire, 30000, epoch));
+    ASSERT_TRUE(second.Begin(epoch));
+    EXPECT_FALSE(first.Claim("x"));
+    EXPECT_FALSE(second.Refresh({"x"}, changed));
+    ASSERT_TRUE(first.End());
+    ASSERT_TRUE(second.Refresh({"x"}, changed));
+    EXPECT_TRUE(second.Claim("x"));
+    EXPECT_EQ(EC_MISMATCH, first.RecordDiscovery("x"));
+    ASSERT_TRUE(second.Refresh({}, changed));
+    EXPECT_EQ(EC_OK, first.RecordDiscovery("x"));
+    EXPECT_TRUE(second.End());
+}
 
 TEST_F(CoordinationRedisClusterNameIsolationTest, TestLockIsolation) {
     const std::string lock_key = "shared_lock";

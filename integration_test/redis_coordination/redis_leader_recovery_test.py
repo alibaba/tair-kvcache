@@ -30,7 +30,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self.addCleanup(self.stop_worker)
         self.addCleanup(self.proxy.restore)
 
-    def _start(self, worker_id, through_proxy=True):
+    def _start(self, worker_id, through_proxy=True, **extra):
         uri = self.proxy.uri if through_proxy else self.redis.uri
         uri += f"?cluster_name={self.CLUSTER}&timeout_ms=100&retry_count=3&client_max_pool_size=2"
         self.assertTrue(self.worker_manager.start_worker(worker_id, **{
@@ -38,6 +38,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             "kvcm.leader_elector.node_id": self._node(worker_id),
             "kvcm.leader_elector.lease_ms": self.LEASE_MS,
             "kvcm.leader_elector.loop_interval_ms": 100,
+            **extra,
         }))
         self._wait(lambda: self._status(self._post(worker_id, "checkHealth")) == "OK")
         if through_proxy:
@@ -122,6 +123,70 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
 
     def _lock_key(self):
         return f"kvcm_{self.CLUSTER}_lock:_TAIR_KVCM_LEADER_KEY"
+
+    def test_idle_reclaim_observes_follower_and_restarts_window_after_demotion(self):
+        registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
+        for worker in (0, 1):
+            self._start(worker, through_proxy=False, **{"kvcm.registry_storage.uri": registry})
+            self._wait_ready(0)
+
+        def call(worker, method, body, meta=False):
+            result = self._post(worker, method, body, meta)
+            self.assertEqual("OK", self._status(result), result)
+
+        call(0, "addStorage", {"storage": {
+            "global_unique_name": "idle_nfs", "nfs": {"root_path": self.get_workdir() + "/"},
+            "check_storage_available_when_open": False,
+        }})
+        call(0, "createInstanceGroup", {"instance_group": {
+            "name": "idle", "storage_candidates": ["idle_nfs"], "global_quota_group_name": "idle",
+            "max_instance_count": 8, "version": 1, "empty_instance_idle_timeout_seconds": 3,
+            "quota": {"capacity": 1048576, "quota_config": [{"storage_type": 4, "capacity": 1048576}]},
+            "cache_config": {
+                "reclaim_strategy": {"storage_unique_name": "idle_nfs", "reclaim_policy": 1,
+                                     "trigger_strategy": {"used_percentage": 0.8}},
+                "data_storage_strategy": 2,
+                "meta_indexer_config": {"max_key_count": 128, "mutex_shard_num": 16,
+                                        "meta_storage_backend_config": {
+                                            "storage_type": "redis", "storage_uri": self.redis.uri}},
+            },
+        }})
+
+        def register(worker, instance):
+            call(worker, "registerInstance", {
+                "instance_id": instance, "instance_group": "idle", "block_size": 128,
+                "model_deployment": {"model_name": "idle", "dtype": "FP8", "tp_size": 1, "dp_size": 1, "pp_size": 1},
+                "location_spec_infos": [{"name": "tp0", "size": 1024}],
+            }, meta=True)
+
+        def info(instance):
+            key = f"kvcache_registry:{self.CLUSTER}:{instance}"
+            return json.loads(self.redis.command("HGET", key, instance) or "{}")
+
+        register(0, "silent")
+        register(0, "active")
+        old = info("active")
+
+        def discover():
+            call(1, "getClusterInfo", {}, meta=True)
+            call(1, "getClusterInfo", {"instance_id": "active"}, meta=True)
+            return not info("silent")
+
+        self._wait(discover)
+        self.assertEqual(old, info("active"))
+        call(0, "updateLeaderElectorConfig", {"campaign_delay_time_ms": 10000})
+        call(0, "leaderDemote", {})
+        self._wait_ready(1)
+        adopted = info("active")
+        self.assertEqual(old["registration_id"], adopted["registration_id"])
+        self.assertGreater(adopted["registration_epoch"], old["registration_epoch"])
+        time.sleep(1)
+        self.assertEqual(adopted, info("active"))
+        self._wait(lambda: not info("active"))
+        self.assertFalse(self.redis.command("EXISTS", "kvcache:instance_active:metadata"))
+        self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
+        register(1, "active")
+        self.assertNotEqual(old["registration_id"], info("active")["registration_id"])
 
     def test_external_lock_deletion_during_recovery_waits_for_cleanup_before_reacquiring(self):
         # The driver blocks lifecycle callbacks while using real Redis Lua and

@@ -319,6 +319,10 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<CacheManager> cache_manager,
     , leader_elector_(std::move(leader_elector))
     , access_log_options_(access_log_options) {}
 
+std::shared_ptr<void> MetaServiceImpl::TrackIdleInstanceRequest(const std::string &instance_id, bool *closing) {
+    return cache_manager_->TrackIdleInstanceRequest(instance_id, closing);
+}
+
 void MetaServiceImpl::RegisterInstance(RequestContext *request_context,
                                        const proto::meta::RegisterInstanceRequest *request,
                                        proto::meta::RegisterInstanceResponse *response) {
@@ -940,6 +944,14 @@ void MetaServiceImpl::GetClusterInfo(RequestContext *request_context,
     if (!leader_elector_) {
         status->set_code(proto::meta::SERVICE_NOT_READY);
         status->set_message("Leader elector not initialized");
+        request_context->set_status_code(status->code());
+        return;
+    }
+
+    if (!request->instance_id().empty() && !leader_elector_->IsLeader() &&
+        cache_manager_->RecordIdleDiscovery(request->instance_id()) != EC_OK) {
+        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_message("instance discovery temporarily unavailable");
         request_context->set_status_code(status->code());
         return;
     }

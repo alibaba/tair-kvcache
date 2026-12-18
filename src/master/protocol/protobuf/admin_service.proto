@@ -393,6 +393,7 @@ message InstanceGroup {
     double adaptive_reclaim_bytes_scale = 17;
     // Per-busy multiplicative decay factor in [0.5, 1.0] (1.0 disables decay; 0 selects default 0.95).
     double adaptive_reclaim_decay_factor = 18;
+    google.protobuf.Int64Value empty_instance_idle_timeout_seconds = 19; // 0 disables automatic removal
 }
 
 message CreateInstanceGroupRequest {

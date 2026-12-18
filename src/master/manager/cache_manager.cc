@@ -96,6 +96,18 @@ namespace kv_cache_manager {
         }                                                                                                              \
     } while (0)
 
+CacheManager::InstanceRemovalGuard::InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id)
+    : lifecycle_(lifecycle), instance_id_(instance_id) {
+    std::lock_guard lock(lifecycle_.instance_removal_mut_);
+    acquired_ = lifecycle_.removing_instance_ids_.insert(instance_id_).second;
+}
+CacheManager::InstanceRemovalGuard::~InstanceRemovalGuard() {
+    if (acquired_) {
+        std::lock_guard lock(lifecycle_.instance_removal_mut_);
+        lifecycle_.removing_instance_ids_.erase(instance_id_);
+    }
+}
+
 namespace {
 
 std::string_view GetBatchSpecUri(const CacheLocation *location,
@@ -292,32 +304,6 @@ FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
     }
     return confirmed;
 }
-
-class InstanceRemovalGuard {
-public:
-    InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id)
-        : lifecycle_(lifecycle), instance_id_(instance_id) {
-        std::lock_guard lock(lifecycle_.instance_removal_mut_);
-        acquired_ = lifecycle_.removing_instance_ids_.insert(instance_id_).second;
-    }
-
-    ~InstanceRemovalGuard() {
-        if (acquired_) {
-            std::lock_guard lock(lifecycle_.instance_removal_mut_);
-            lifecycle_.removing_instance_ids_.erase(instance_id_);
-        }
-    }
-
-    bool acquired() const { return acquired_; }
-
-    InstanceRemovalGuard(const InstanceRemovalGuard &) = delete;
-    InstanceRemovalGuard &operator=(const InstanceRemovalGuard &) = delete;
-
-private:
-    MetricsLifecycle &lifecycle_;
-    std::string instance_id_;
-    bool acquired_ = false;
-};
 
 template <typename T>
 bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
@@ -734,6 +720,7 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
           meta_indexer_manager_, write_location_manager_, registry_manager_, metrics_lifecycle_)) {}
 
 CacheManager::~CacheManager() {
+    JoinIdleInstanceReclaim();
     if (schedule_plan_executor_) {
         schedule_plan_executor_->Deletes().SetPaused(true);
     }
@@ -906,6 +893,11 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
                                QueryType default_query_type) {
     SPAN_TRACER(request_context);
+    bool closing = false;
+    auto visit = TrackIdleInstanceRequest(instance_id, &closing);
+    if (closing) {
+        return {EC_INSTANCE_NOT_EXIST, {}};
+    }
     std::shared_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle_->mut_);
     const auto &trace_id = request_context->trace_id();
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
@@ -965,7 +957,11 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Retire already removed persistent metadata; retry only the registry tail.
     if (registry_manager_->IsInstanceRemovalRetired(instance_id)) {
-        return registry_manager_->CompleteRemoveInstance(instance_id);
+        const auto ec = registry_manager_->CompleteRemoveInstance(instance_id);
+        if (ec == EC_OK && idle_reclaim_supported_) {
+            idle_activities_.Erase(instance_id);
+        }
+        return ec;
     }
 
     // drain 活跃迁移 copy 后再 trim，避免 trim 与 backend copy 竞态。
@@ -1158,6 +1154,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     lifecycle_guard.lock();
     ec = registry_manager_->CompleteRemoveInstance(instance_id);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: complete registry removal");
+    if (idle_reclaim_supported_) {
+        idle_activities_.Erase(instance_id);
+    }
     PREFIX_LOG(INFO, "remove instance OK");
     return ec;
 }
@@ -2052,8 +2051,13 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this, trace_id, instance_id, write_session_id](
+        [this,
+         trace_id,
+         instance_id,
+         write_session_id,
+         idle_visit = TrackIdleInstanceRequest(instance_id, nullptr, false)](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
+            static_cast<void>(idle_visit);
             RequestContext temp_request_context(trace_id + "_timeout_callback");
             BlockMaskOffset succeed_block = 0;
             auto ec = this->FinishWriteCache(
@@ -5227,7 +5231,9 @@ private:
                          requested_type_ = requested_type_,
                          cleanup_backend,
                          cleanup_state,
-                         cleanup_epoch] {
+                         cleanup_epoch,
+                         idle_visit = manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
+                            static_cast<void>(idle_visit);
                             std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
                             if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
                                 return;
@@ -5283,7 +5289,10 @@ private:
                                           requested_type_ = requested_type_,
                                           event_backend_ = event_backend_,
                                           cleanup_state,
-                                          cleanup_epoch] {
+                                          cleanup_epoch,
+                                          idle_visit =
+                                              manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
+                        static_cast<void>(idle_visit);
                         std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
                         if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
                             return;
@@ -5682,6 +5691,15 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
 
 ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id) {
     SPAN_TRACER(request_context);
+    std::shared_ptr<void> visit;
+    if (idle_reclaim_supported_) {
+        RememberIdleInstance(registry_manager_->GetInstanceInfo(request_context, instance_id));
+        bool closing = false;
+        visit = TrackIdleInstanceRequest(instance_id, &closing, false);
+        if (closing) {
+            return EC_INSTANCE_NOT_EXIST;
+        }
+    }
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
@@ -5950,10 +5968,14 @@ ErrorCode CacheManager::DoRecoverOnce() {
     }
 
     for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
+        const char *next_action = idle_reclaim_supported_ && !pending->idle_removal_id().empty()
+                                      ? "idle instance reclaim will retry cleanup"
+                                      : "RemoveInstance must be retried to complete cleanup";
         KVCM_LOG_WARN("CacheManager recover deferred instance removal, instance_id[%s], instance_group[%s]; "
-                      "RemoveInstance must be retried to complete cleanup",
+                      "%s",
                       pending->instance_id().c_str(),
-                      pending->instance_group_name().c_str());
+                      pending->instance_group_name().c_str(),
+                      next_action);
     }
 
     // CacheManager recover is only complete when RegistryManager recover is also complete
@@ -6075,7 +6097,19 @@ ErrorCode CacheManager::DoCleanup() {
             }
         }
     }
+    bool drained = true;
     if (meta_indexer_manager_) {
+        if (idle_redis_) {
+            // This snapshot and the manager should be the only remaining
+            // owners after admission, background tasks and searchers drain.
+            for (const auto &[id, indexer] : meta_indexer_manager_->GetIndexers()) {
+                if (indexer.use_count() != 2 || !indexer->SyncAll()) {
+                    KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s]", id.c_str());
+                    drained = false;
+                    break;
+                }
+            }
+        }
         meta_indexer_manager_->DoCleanup();
     }
     if (metrics_recorder_) {
@@ -6085,7 +6119,7 @@ ErrorCode CacheManager::DoCleanup() {
         data_storage_selector_->DoCleanup();
     }
 
-    return EC_OK;
+    return drained ? EC_OK : EC_ERROR;
 }
 
 std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(RequestContext *request_context,

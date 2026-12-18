@@ -130,6 +130,17 @@ class RevisitIntervalBucketsValueTest(unittest.TestCase):
 
 
 class InstanceGroupModelTest(unittest.TestCase):
+    def test_idle_timeout_preserves_missing_and_explicit_zero(self):
+        data = _get_response()["instance_group"]
+        field = "empty_instance_idle_timeout_seconds"
+        self.assertNotIn(field, InstanceGroup.from_json_data(data).to_json_data())
+        for value in ("0", "300"):
+            data[field] = value
+            self.assertEqual(value, InstanceGroup.from_json_data(data).to_json_data()[field])
+        data[field] = "-1"
+        with self.assertRaises(ValueError):
+            InstanceGroup.from_json_data(data)
+
     def test_field_defaults_to_empty(self):
         group = _make_instance_group()
         self.assertEqual("", group.to_json_data()["revisit_interval_buckets"])
@@ -164,6 +175,11 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
         argv += list(extra_args)
         with patch("sys.argv", argv):
             return parse_instance_group_args(is_create=is_create)
+
+    def test_idle_timeout_update_flag_can_disable_reclaim(self):
+        field = "empty_instance_idle_timeout_seconds"
+        self.assertFalse(hasattr(self._parse(False), field))
+        self.assertEqual(0, getattr(self._parse(False, "--" + field, "0"), field))
 
     def test_create_defaults_to_empty(self):
         args = self._parse(True)

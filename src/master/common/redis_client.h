@@ -68,7 +68,8 @@ public:
                    const std::string &cursor,
                    const int64_t limit,
                    std::string &out_next_cursor,
-                   std::vector<std::string> &out_keys);
+                   std::vector<std::string> &out_keys,
+                   int64_t idle_reclaim_timeout_ms = 0);
     ErrorCode Rand(const std::string &matching_prefix, const int64_t count, std::vector<std::string> &out_keys);
 
     using ReplyUPtr = std::unique_ptr<redisReply, void (*)(void *)>;
@@ -119,7 +120,10 @@ protected:
     virtual std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds);
 
 private:
-    ErrorCode ExecuteScan(const CmdArgs &cmd, std::string &out_next_cursor, std::vector<std::string> &out_keys);
+    ErrorCode ExecuteScan(CmdArgs cmd,
+                          std::string &out_next_cursor,
+                          std::vector<std::string> &out_keys,
+                          int64_t idle_reclaim_timeout_ms = 0);
 
     ConnectionType connection_type_;
     redisContext *context_ = nullptr;
@@ -129,6 +133,7 @@ private:
     int64_t db_ = 0;
     int64_t timeout_ms_ = 2000;
     int64_t retry_count_ = 2;
+    bool suppress_scan_logs_ = false;
     int64_t randomkey_batch_num_ = kDefaultRandomKeyBatchNum;
     int64_t randomkey_early_return_pct_ = kDefaultRandomKeyEarlyReturnPct;
 };

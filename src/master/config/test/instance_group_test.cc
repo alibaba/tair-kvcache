@@ -15,6 +15,25 @@ public:
     void TearDown() override {}
 };
 
+TEST_F(InstanceGroupTest, IdleTimeoutPreservesProtoPresenceAndRejectsNegativeValues) {
+    proto::admin::InstanceGroup wire;
+    InstanceGroup absent;
+    ProtoConvert::InstanceGroupFromProto(&wire, absent);
+    EXPECT_FALSE(absent.has_empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(0, absent.empty_instance_idle_timeout_seconds());
+
+    wire.mutable_empty_instance_idle_timeout_seconds()->set_value(0);
+    InstanceGroup disabled;
+    ProtoConvert::InstanceGroupFromProto(&wire, disabled);
+    EXPECT_TRUE(disabled.has_empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(0, disabled.empty_instance_idle_timeout_seconds());
+
+    disabled.set_empty_instance_idle_timeout_seconds(-1);
+    std::string invalid;
+    EXPECT_FALSE(disabled.ValidateRequiredFields(invalid));
+    EXPECT_NE(std::string::npos, invalid.find("{empty_instance_idle_timeout_seconds}"));
+}
+
 TEST_F(InstanceGroupTest, DynamicQuotaProtoAndPersistenceRoundTrip) {
     proto::admin::InstanceGroup wire;
     InstanceGroup defaults;

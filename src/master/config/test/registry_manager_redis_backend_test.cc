@@ -137,6 +137,66 @@ TEST_F(RegistryManagerRedisBackendTest, TestRedisDbIsolation) {
     EXPECT_EQ(EC_OK, backend_db1->Delete(key));
 }
 
+TEST_F(RegistryManagerRedisBackendTest, IdleRemovalFencesOldLeaderAndResumesPending) {
+    const auto uri = redis_test::Uri(
+        "test_redis_user:test_redis_password", redis_test::kRegistryManagerDb, "cluster_name=idle_fence");
+    auto promote = [&](uint64_t epoch) {
+        registry_manager_ = std::make_shared<RegistryManager>(uri, metrics_registry_);
+        ASSERT_TRUE(registry_manager_->Init());
+        ASSERT_EQ(EC_OK, registry_manager_->RecoverWithIdleFence(epoch));
+        ASSERT_TRUE(registry_manager_->IsRecoverComplete());
+    };
+    auto *ctx = request_context_.get();
+    const std::string id = "x";
+    promote(1);
+    CreateInstanceGroup("idle");
+    auto group = *registry_manager_->GetInstanceGroupConfig("idle");
+    group.set_empty_instance_idle_timeout_seconds(2);
+    group.set_version(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    RegisterInstance("idle", id);
+    auto first = registry_manager_;
+    auto original = first->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, original);
+    ASSERT_FALSE(original->registration_id().empty());
+    promote(2);
+    auto second = registry_manager_;
+    auto adopted = second->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, adopted);
+    EXPECT_EQ(original->registration_id(), adopted->registration_id());
+    EXPECT_EQ(EC_MISMATCH, first->BeginIdleInstanceRemoval(original, first->GetInstanceGroupConfig("idle"), "late"));
+    ASSERT_EQ(EC_OK, second->BeginIdleInstanceRemoval(adopted, second->GetInstanceGroupConfig("idle"), "pending"));
+
+    promote(3);
+    auto pending = registry_manager_->GetRemovingInstanceInfo(id);
+    ASSERT_NE(nullptr, pending);
+    ASSERT_EQ("pending", pending->idle_removal_id());
+    EXPECT_EQ(EC_MISMATCH, second->CompleteRemoveInstance(id));
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, id));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(id));
+    RegisterInstance("idle", id);
+    auto fresh = registry_manager_->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, fresh);
+    EXPECT_NE(original->registration_id(), fresh->registration_id());
+    EXPECT_EQ(EC_MISMATCH, second->CompleteRemoveInstance(id));
+    promote(4);
+    auto recovered = registry_manager_->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, recovered);
+    EXPECT_EQ(fresh->registration_id(), recovered->registration_id());
+
+    // Restart after writing the registration detail but before the directory.
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField("instance", id));
+    promote(5);
+    RegisterInstance("idle", id);
+    EXPECT_EQ(fresh->registration_id(), registry_manager_->GetInstanceInfo(ctx, id)->registration_id());
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, id));
+    // Simulate loss of the reply to the final HDEL.
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField(id, id));
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField("instance", id));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(id));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "idle"));
+}
+
 TEST_F(RegistryManagerRedisBackendTest, TestRemovingInstanceKeepsIndexValueSmall) {
     ASSERT_TRUE(InitRegistryManager());
     CreateInstanceGroup("removal_group");

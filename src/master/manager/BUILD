@@ -11,6 +11,7 @@ cc_library(
     name = "cache_manager",
     srcs = [
         "cache_manager.cc",
+        "cache_manager_idle_reclaim.cc",
     ],
     hdrs = [
         "cache_manager.h",
@@ -30,7 +31,10 @@ cc_library(
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
+        "//src/master/common:concurrent_hash_map",
+        "//src/master/common:loop_thread",
         "//src/master/config",
+        "//src/master/config:coordination_backend",
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/metrics:metrics_collector",
