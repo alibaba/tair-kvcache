@@ -308,6 +308,11 @@ Prometheus 的名称转换、冲突和保留 label 处理规则见
 任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。随包提供的 `default_server_config.conf`
 将迁移预算设为 `3`，代码级迁移预算默认为 `1`。
 
+排空副本复制（`kvcm.replication.*`）走同步 Copy，与常规迁移**共享**该迁移预算。`kvcm.replication.max_concurrency`
+只控制副本任务的受理上限，实际并行度仍受 `kvcm.schedule_plan_migration_worker_budget` 约束：只调大前者而不同步
+调大后者，多受理的副本会占着目标 GA 与 `CLS_WRITING` 元数据在底层排队，并阻塞常规冷热迁移。需要更高排空吞吐时，
+应同时调大两者，并保证 `migration_worker_budget < executor_thread_count`。
+
 两个参数必须满足：
 
 ```TEXT

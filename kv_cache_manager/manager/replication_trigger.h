@@ -149,9 +149,11 @@ private:
         kDropped,   // 队列或去重表已满：丢弃且绝不阻塞
     };
     EnqueueResult EnqueueTask(ReplicationTask task);
-    // 终态失败与窗口过期都要清掉去重键，让后续读能重新触发；成功态保留（粘性），
-    // 否则热块的每次读都会重新入队并白白消耗一次提交准入。按源 location 精确清除。
+    // 终态失败/提交被拒清掉去重键让后续读重新触发；成功态与窗口过期保留（粘性），
+    // 否则热块每次被读都会重新入队白白消耗提交准入。按源 location 精确清除。
     void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
+    // 深拷贝 src_specs 之前的廉价判重：已标记的热块直接跳过，避免重复读触发无谓拷贝与锁竞争。
+    bool IsMarked(const std::string &instance_id, int64_t block_key, const std::string &src_location_id) const;
     void ClearMarksAndQueue();
 
     // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。

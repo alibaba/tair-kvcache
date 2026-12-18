@@ -369,14 +369,15 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     // Defer collecting the last match so a sole winner needs no spec vector.
     const CacheLocation *pending_location = nullptr;
     std::vector<LocationSpecRef> unique_specs;
+    // 旁路候选池：先收 winner + 同 storage 候选，最终只保留实际贡献了 spec 的 location；
+    // 未参与合并的健康全副本不能混入，否则会触发冗余复制。
+    CacheLocationVector merge_candidate_pool;
     for (const CacheLocationConstPtr &candidate : candidates) {
         if (!candidate || (candidate != winner && !policy.IsSameDataStorage(*candidate, *winner))) {
             continue;
         }
-        // 旁路收集与合并完全相同的候选集（winner + 同 storage 候选）：副本复制要按
-        // 真实 location id 回查源，未参与合并的候选（如健康副本）绝不能混入。
         if (out_merge_sources != nullptr) {
-            out_merge_sources->push_back(candidate);
+            merge_candidate_pool.push_back(candidate);
         }
         if (pending_location) {
             AppendLocationSpecs(*pending_location, unique_specs);
@@ -388,6 +389,9 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     }
     if (unique_specs.empty() && pending_location == winner.get() && CanReuseWinner(*winner) &&
         WinnerPreservesCacheKeyMeta(*winner, includes_spec)) {
+        if (out_merge_sources != nullptr) {
+            out_merge_sources->push_back(winner);
+        }
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
@@ -407,6 +411,21 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
                     unique_specs.end(),
                     [](const LocationSpecRef &lhs, const LocationSpecRef &rhs) { return lhs.Name() == rhs.Name(); }),
         unique_specs.end());
+
+    // 旁路只保留实际贡献了最终 spec 的 location：按去重后 spec 的来源过滤候选池，
+    // 未贡献 spec 的同 storage 健康副本不进入复制源。
+    if (out_merge_sources != nullptr) {
+        std::unordered_set<const CacheLocation *> contributors;
+        contributors.reserve(unique_specs.size());
+        for (const LocationSpecRef &spec : unique_specs) {
+            contributors.insert(spec.location);
+        }
+        for (const CacheLocationConstPtr &candidate : merge_candidate_pool) {
+            if (contributors.count(candidate.get()) > 0) {
+                out_merge_sources->push_back(candidate);
+            }
+        }
+    }
 
     std::optional<std::string_view> contributor_meta;
     bool mixed = false;
