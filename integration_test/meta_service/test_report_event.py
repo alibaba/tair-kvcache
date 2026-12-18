@@ -1113,16 +1113,26 @@ class EventReportFunctionalTest(unittest.TestCase):
         # Confirm the replica is queryable.
         self.assertTrue(self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q1"))
 
-        # Step 2: skip heartbeat past heartbeat_timeout_ms (within cleanup_grace_ms).
-        time.sleep((HEARTBEAT_TIMEOUT_MS + 500) / 1000.0)
-        self.assertFalse(self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q2"))
+        # Step 2: allow a full liveness scan after timeout, plus scheduling slack.
+        wait_ms = HEARTBEAT_TIMEOUT_MS + LIVENESS_CHECK_INTERVAL_MS + 500
+        grace_seconds = CLEANUP_GRACE_MS / 1000.0
+        last_visible = time.monotonic()
+        deadline = last_visible + wait_ms / 1000.0
+        while time.monotonic() < deadline:
+            if not self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q2"):
+                break
+            last_visible = time.monotonic()
+            time.sleep(min(0.05, grace_seconds / 4))
+        else:
+            self.fail(f"L2 replica still visible after {wait_ms} ms without a heartbeat")
 
-        # Step 3: heartbeat resumes within grace -> node recovers.
+        # Step 3: resume immediately. The checker started the grace period after the last visible poll.
         self._report_event("l2", host, [_ev_heartbeat({})], "t20a_hb")
         self.assertTrue(
             self._get_cache_locations_by_backend([block_key], ["l2"], "t20a_q3"),
             "Replica must be queryable again after heartbeat resumed within grace",
         )
+        self.assertLess(time.monotonic() - last_visible, grace_seconds, "Recovery exceeded the cleanup grace period")
 
     # 20b. L2 heartbeat timeout exceeds cleanup_grace_ms -> CleanupHostLocations triggered.
     def test_20b_l2_heartbeat_exceeds_grace_triggers_cleanup(self):

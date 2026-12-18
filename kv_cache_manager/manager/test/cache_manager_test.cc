@@ -1046,23 +1046,17 @@ public:
     BatchLocationsView QueryEventReportLocations(const std::vector<int64_t> &keys,
                                                  const std::vector<std::string> &spec_names = {}) {
         RequestContext context("query_report_event_ordering");
+        const auto qt = CacheManager::QueryType::QT_BATCH_GET;
         const std::vector<BackendSelector> selectors = {
             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
-        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(&context,
-                                                                          "test_instance",
-                                                                          CacheManager::QueryType::QT_BATCH_GET,
-                                                                          keys,
-                                                                          {},
-                                                                          BlockMask{},
-                                                                          0,
-                                                                          spec_names,
-                                                                          selectors);
+        auto [ec, locations] = cache_manager_->GetCacheLocationsByBackend(
+            &context, "test_instance", qt, keys, {}, BlockMask{}, 0, spec_names, selectors);
         EXPECT_EQ(EC_OK, ec);
         return std::move(locations);
     }
 
     static void AppendEventReportUris(const CacheLocationViewVecWrapper &locations, std::vector<std::string> &uris) {
-        for (const auto &location : locations.cache_locations_view()) {
+        for (const CacheLocationView &location : locations.cache_locations_view()) {
             for (size_t i = 0; i < location.SpecCount(); ++i) {
                 std::string uri = location.SpecUriString(i);
                 if (uri.rfind("event_report://", 0) == 0) {
@@ -9603,9 +9597,9 @@ TEST_F(CacheManagerTest, TestReportEventEmptySpecIsIsolatedFromCustomSpec) {
 
     const KeyVector keys{valid_key};
     const auto expect_custom_spec = [&](const std::string &source) {
-        const BatchLocationsView query = QueryEventReportLocations(keys, {"F"});
-        ASSERT_EQ(1u, query.size());
-        const CacheLocationViewVec &locations = query.front().cache_locations_view();
+        const auto rows = QueryEventReportLocations(keys, {"F"});
+        ASSERT_EQ(1u, rows.size());
+        const CacheLocationViewVec &locations = rows.front().cache_locations_view();
         ASSERT_EQ(1u, locations.size());
         ASSERT_EQ(1u, locations.front().SpecCount());
         EXPECT_EQ("F", locations.front().SpecName(0));

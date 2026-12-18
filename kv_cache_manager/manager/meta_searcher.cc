@@ -760,7 +760,8 @@ CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
 
 bool HasAnyServingLocation(CacheLocationValueView locations) {
     for (const CacheLocationConstPtr &loc : locations) {
-        if (loc && loc->status() == CacheLocationStatus::CLS_SERVING && loc->HasSpecs()) {
+        if (loc && loc->status() == CacheLocationStatus::CLS_SERVING && !IsEventReportStorageType(loc->type()) &&
+            loc->HasSpecs()) {
             return true;
         }
     }

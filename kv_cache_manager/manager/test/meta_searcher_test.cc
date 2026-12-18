@@ -8113,7 +8113,7 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
     };
 
     // Keys 601, 602, 604 have Tair locations (603 is absent -> prefix gap); 601 also has an EventReport location.
-    CacheLocationMapVector maps(3);
+    CacheLocationMapVector maps(4);
     ASSERT_TRUE(maps[0].emplace("tair_601", make_tair("tair_601")).second);
     ASSERT_TRUE(
         maps[0]
@@ -8121,8 +8121,9 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
             .second);
     ASSERT_TRUE(maps[1].emplace("tair_602", make_tair("tair_602")).second);
     ASSERT_TRUE(maps[2].emplace("tair_604", make_tair("tair_604")).second);
+    ASSERT_TRUE(maps[3].emplace("event_607", make_event("event_607")).second);
     PropertyMapVector props;
-    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {601, 602, 604}, maps, props).ec);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {601, 602, 604, 607}, maps, props).ec);
 
     // 1. BatchGetBestLocation checks the three Tair replicas in one batch and skips EventReport.
     {
@@ -8210,6 +8211,23 @@ TEST_F(MetaSearcherTest, BatchStorageExistenceCheckAcrossReadQueries) {
         EXPECT_EQ(0, per_loc_ordinary_calls);
         EXPECT_EQ(0, per_loc_event_calls);
         EXPECT_EQ(2u, out.size());
+
+        // Report-only key 607 rules out both the prefix and the only window before probing Tair.
+        const MetaSearcher::KeyVector keys = {607, 601};
+        batch_calls = 0;
+        ASSERT_EQ(EC_OK,
+                  searcher->PrefixMatch(request_context_.get(), keys, BlockMask{}, out, &policy_, {}, batch_check));
+        EXPECT_TRUE(out.empty());
+        EXPECT_EQ(0, batch_calls);
+
+        batch_calls = 0;
+        ASSERT_EQ(
+            EC_OK,
+            searcher->ReverseRollSlideWindowMatch(request_context_.get(), keys, 2, out, &policy_, {}, batch_check));
+        ASSERT_EQ(2u, out.size());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        EXPECT_FALSE(out[1]->HasSpecs());
+        EXPECT_EQ(0, batch_calls);
     }
 
     // 3. PrefixMatch (with prune): prefix batch detects missing tair_601, tail batch checks 604, 0 per-loc ordinary
