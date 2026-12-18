@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <grpcpp/grpcpp.h>
 #include <system_error>
+#include <thread>
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/loop_thread.h"
@@ -341,14 +342,14 @@ bool Server::Wait() {
     if (rpc_server_) {
         rpc_server_->Wait();
     }
-    if (meta_http_thread_.joinable()) {
-        meta_http_thread_.join();
+    if (meta_http_service_) {
+        meta_http_service_->WaitForExit();
     }
-    if (admin_http_thread_.joinable()) {
-        admin_http_thread_.join();
+    if (admin_http_service_) {
+        admin_http_service_->WaitForExit();
     }
-    if (debug_http_thread_.joinable()) {
-        debug_http_thread_.join();
+    if (debug_http_service_) {
+        debug_http_service_->WaitForExit();
     }
     return true;
 }
@@ -511,40 +512,19 @@ bool Server::StartHttpServer() {
             }
         });
 
-    // 在单独的线程中启动HTTP服务
-    meta_http_thread_ = std::thread([this, http_port, io_thread_num]() {
-        KVCM_LOG_INFO("Meta http server starting on port %d", http_port);
-        bool meta_started = meta_http_service_->Start(http_port, io_thread_num);
-
-        if (!meta_started) {
-            KVCM_LOG_ERROR("Failed to start meta http server on port %d", http_port);
+    // StartListening starts the I/O pool asynchronously. Publish the listeners
+    // before returning so an immediate Stop cannot miss a late startup.
+    auto listen = [io_thread_num](CoroHttpService &service, const char *role, int32_t port) {
+        if (service.StartListening(port, io_thread_num)) {
+            KVCM_LOG_INFO("%s HTTP server listening on port %d", role, port);
         } else {
-            KVCM_LOG_INFO("Meta HTTP server exited on port %d", http_port);
+            KVCM_LOG_ERROR("Failed to start %s HTTP server on port %d", role, port);
         }
-    });
-    admin_http_thread_ = std::thread([this, admin_http_port, io_thread_num]() {
-        KVCM_LOG_INFO("Admin http server starting on port %d", admin_http_port);
-        bool admin_started = admin_http_service_->Start(admin_http_port, io_thread_num); // 使用不同端口启动admin服务
-        if (!admin_started) {
-            KVCM_LOG_ERROR("Failed to start admin http server on port %d", admin_http_port);
-        } else {
-            KVCM_LOG_INFO("Admin HTTP server exited on port %d", admin_http_port);
-        }
-    });
-    // TODO HTTP框架允许各个API共用一个端口
-    // 可以考虑把三个HTTP服务合并到一个端口上，重复的API只注册一次
-    // 如果有同名的不同API，可以通过特殊字段区分
+    };
+    listen(*meta_http_service_, "Meta", http_port);
+    listen(*admin_http_service_, "Admin", admin_http_port);
     if (config_.IsEnableDebugService()) {
-        debug_http_thread_ = std::thread([this, http_port, io_thread_num]() {
-            int32_t debug_http_port = http_port + 3000;
-            KVCM_LOG_INFO("Debug http server starting on port %d", debug_http_port);
-            bool debug_started = debug_http_service_->Start(debug_http_port, io_thread_num);
-            if (!debug_started) {
-                KVCM_LOG_ERROR("Failed to start debug http server on port %d", debug_http_port);
-            } else {
-                KVCM_LOG_INFO("Debug HTTP server exited on port %d", debug_http_port);
-            }
-        });
+        listen(*debug_http_service_, "Debug", http_port + 3000);
     }
     return true;
 }
@@ -865,10 +845,11 @@ void Server::Stop() {
     }
     if (meta_http_service_) {
         meta_http_service_->Stop();
+        KVCM_LOG_INFO("meta http server stopped.");
     }
-    KVCM_LOG_INFO("meta http server stopped.");
     if (admin_http_service_) {
         admin_http_service_->Stop();
+        KVCM_LOG_INFO("admin http server stopped.");
     }
     if (debug_http_service_) {
         debug_http_service_->Stop();
