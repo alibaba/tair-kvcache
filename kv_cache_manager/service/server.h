@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
-#include <thread>
 
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/service/server_config.h"
@@ -82,10 +81,6 @@ private:
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
-
-    std::thread meta_http_thread_;
-    std::thread admin_http_thread_;
-    std::thread debug_http_thread_;
 
     std::shared_ptr<CoordinationBackend> coordination_backend_;
     std::shared_ptr<LeaderElector> leader_elector_;
