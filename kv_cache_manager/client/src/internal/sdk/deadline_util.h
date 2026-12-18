@@ -15,13 +15,21 @@ inline int64_t SteadyClockMs() {
         .count();
 }
 
-inline int64_t ClampDeadline(int timeout_ms, int64_t parent_deadline_ms = 0) {
-    const int64_t stage_deadline_ms = SteadyClockMs() + timeout_ms;
+inline int64_t ClampDeadlineAt(int timeout_ms, int64_t parent_deadline_ms, int64_t now_ms) {
+    const int64_t stage_deadline_ms = now_ms + timeout_ms;
     return parent_deadline_ms > 0 ? std::min(stage_deadline_ms, parent_deadline_ms) : stage_deadline_ms;
 }
 
+inline int64_t ClampDeadline(int timeout_ms, int64_t parent_deadline_ms = 0) {
+    return ClampDeadlineAt(timeout_ms, parent_deadline_ms, SteadyClockMs());
+}
+
 // 有 deadline 且已过期。
-inline bool DeadlineExpired(int64_t deadline_ms) { return deadline_ms > 0 && SteadyClockMs() >= deadline_ms; }
+inline bool DeadlineExpiredAt(int64_t deadline_ms, int64_t now_ms) { return deadline_ms > 0 && now_ms >= deadline_ms; }
+
+inline bool DeadlineExpired(int64_t deadline_ms) {
+    return deadline_ms > 0 && DeadlineExpiredAt(deadline_ms, SteadyClockMs());
+}
 
 // 剩余毫秒；无 deadline 或已过期时返回 nullopt（需区分两者时配合 DeadlineExpired）。
 inline std::optional<int64_t> RemainingMs(int64_t deadline_ms) {

@@ -27,6 +27,8 @@ public:
                                     int64_t deadline_ms) override;
 
 private:
+    // Use the same monotonic clock for deadline creation and all admission checks.
+    virtual int64_t NowMs() const;
     ClientErrorCode Alloc(const std::vector<DataStorageUri> &remote_uris,
                           std::vector<DataStorageUri> &alloc_uris) override;
     ClientErrorCode

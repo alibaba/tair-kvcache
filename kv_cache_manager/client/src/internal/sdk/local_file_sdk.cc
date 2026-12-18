@@ -297,6 +297,8 @@ ClientErrorCode LocalFileSdk::Init(const std::shared_ptr<SdkBackendConfig> &sdk_
 
 SdkType LocalFileSdk::Type() { return SdkType::LOCAL_FILE; }
 
+int64_t LocalFileSdk::NowMs() const { return SteadyClockMs(); }
+
 ClientErrorCode LocalFileSdk::Get(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
     return GetWithDeadline(remote_uris, local_buffers, 0);
 }
@@ -308,13 +310,13 @@ ClientErrorCode LocalFileSdk::GetWithDeadline(const std::vector<DataStorageUri> 
         KVCM_LOG_ERROR("Get failed, remote_uris size not equal to local_buffers size");
         return ER_INVALID_PARAMS;
     }
-    deadline_ms = ClampDeadline(timeout_config_.get_timeout_ms(), deadline_ms);
+    deadline_ms = ClampDeadlineAt(timeout_config_.get_timeout_ms(), deadline_ms, NowMs());
     auto group_map = SplitByPath(remote_uris, local_buffers);
     size_t done_blocks = 0;
     for (const auto &group : group_map) {
         // 组级准入：deadline 已过则不再为后续组做
         // open/mmap 等准备工作，直接返回超时。
-        if (DeadlineExpired(deadline_ms)) {
+        if (DeadlineExpiredAt(deadline_ms, NowMs())) {
             LogTimeoutAbort(
                 "get", done_blocks, remote_uris.size(), group.second.indices[0], group.second.local_buffers[0]);
             return ER_SDK_TIMEOUT;
@@ -347,7 +349,7 @@ ClientErrorCode LocalFileSdk::PutWithDeadline(const std::vector<DataStorageUri> 
         KVCM_LOG_ERROR("Put failed, remote_uris size not equal to local_buffers size");
         return ER_INVALID_PARAMS;
     }
-    deadline_ms = ClampDeadline(timeout_config_.put_timeout_ms(), deadline_ms);
+    deadline_ms = ClampDeadlineAt(timeout_config_.put_timeout_ms(), deadline_ms, NowMs());
     // 预分配并按原始下标回填，保证同序契约：actual_remote_uris[i] 对应 remote_uris[i]。
     // SplitByPath 按 path 分组后迭代顺序是不确定的（unordered_map），不能按分组
     // 顺序 append 结果，否则交错输入（同 backend 多 path）会乱序。
@@ -356,7 +358,7 @@ ClientErrorCode LocalFileSdk::PutWithDeadline(const std::vector<DataStorageUri> 
     size_t done_blocks = 0;
     for (const auto &group : group_map) {
         // 组级准入：deadline 已过则不再为后续组做 exists/Alloc/mmap 等准备工作。
-        if (DeadlineExpired(deadline_ms)) {
+        if (DeadlineExpiredAt(deadline_ms, NowMs())) {
             LogTimeoutAbort(
                 "put", done_blocks, remote_uris.size(), group.second.indices[0], group.second.local_buffers[0]);
             return ER_SDK_TIMEOUT;
@@ -503,7 +505,7 @@ ClientErrorCode LocalFileSdk::DoGet(const std::vector<DataStorageUri> &remote_ur
     for (size_t i = 0; i < remote_uris.size(); ++i) {
         // 逐 block 准入：deadline 已过则停止搬运，不再发起
         // 后续 memcpy/async copy。若已有 GPU async copy 入队，guard 析构会在返回前同步。
-        if (DeadlineExpired(deadline_ms)) {
+        if (DeadlineExpiredAt(deadline_ms, NowMs())) {
             LogTimeoutAbort("get",
                             /*done=*/i,
                             remote_uris.size(),
@@ -698,7 +700,7 @@ ClientErrorCode LocalFileSdk::DoPut(const std::vector<DataStorageUri> &remote_ur
     for (size_t i = 0; i < items.size(); ++i) {
         // 逐 block 准入：deadline 已过则停止搬运，不再发起
         // 后续 memcpy/async copy。若已有 GPU async copy 入队，guard 析构会在返回前同步。
-        if (DeadlineExpired(deadline_ms)) {
+        if (DeadlineExpiredAt(deadline_ms, NowMs())) {
             LogTimeoutAbort("put",
                             /*done=*/i,
                             items.size(),
