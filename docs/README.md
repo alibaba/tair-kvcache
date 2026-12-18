@@ -35,6 +35,7 @@
 - [Group LRU 持续流量验证](../integration_test/reclaimer/group_lru_validation.md) - 多 Instance 持续写入、停止访问后的清零、采样比例对照、结果口径与复现方法
 - [Commit 要求](develop/commit_requirements.md) - 提交前检查和 commit message 格式约定
 - [Pull Request 协作指南](develop/pull_request_guidelines.md) - PR 的可评审性、协作表达、标题和双语正文约定
+- [性能指南](develop/performance_guidelines.md) - 主读写链路与回收链路的热路径范围、性能要求、设计建议与常见经验提示
 - [构建版本信息](develop/version_stamping.md) - Version Stamping 机制原理与使用方式
 - [API 文档](api/) - API 接口说明和使用示例
 - [ReportEvent 与查询接口行为](api/report_event.md) - 面向调用方的事件上报、全量对账、查询、错误处理和测试覆盖清单

@@ -3,6 +3,7 @@
 项目文档见 [docs/README.md](docs/README.md)。
 提交前检查和 commit message 格式见 [docs/develop/commit_requirements.md](docs/develop/commit_requirements.md)。
 参与 PR 协作时的可评审性、表达、标题和双语正文要求见 [docs/develop/pull_request_guidelines.md](docs/develop/pull_request_guidelines.md)。
+性能指南见 [docs/develop/performance_guidelines.md](docs/develop/performance_guidelines.md)。
 
 ## 模块关系（缩略图）
 
@@ -56,6 +57,7 @@ flowchart TD
 - 本仓库必须能够独立构建。扩展接口及默认实现定义在本仓；需要定制功能时，由独立的扩展工程绑定其依赖、配置和实现。本仓不读取父目录、不注册扩展工程仓库、不导入扩展工程构建文件，详见 [构建与依赖](docs/develop/build_dependencies.md)。
 
 - **Instance 隔离**：KVCache 仅在同一个 `instance_id` 内复用，跨 Instance 不匹配。
+- **热路径性能要求**：改动主读写链路或异步回收链路的热路径代码前，参考 [性能指南](docs/develop/performance_guidelines.md)。
 
 <!--
 约束收录原则：只放会导致方向性错误的系统级约束，不放通用工程实践。

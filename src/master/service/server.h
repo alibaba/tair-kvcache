@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <thread>
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
@@ -112,10 +111,6 @@ private:
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
-
-    std::thread meta_http_thread_;
-    std::thread admin_http_thread_;
-    std::thread debug_http_thread_;
 
     std::shared_ptr<RedisIdleReclaim> idle_redis_;
     std::atomic<uint64_t> idle_epoch_{0};
