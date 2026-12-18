@@ -331,6 +331,8 @@ public:
     std::vector<ErrorCode> GetLocationsForMaintenance(RequestContext *request_context,
                                                       const KeyTypeVec &keys,
                                                       CacheLocationMapVector &out_locations) noexcept override;
+    // Standby reads must preserve the recency order inherited on takeover.
+    std::vector<ErrorCode> PeekLocationValues(const KeyTypeVec &keys, CompactLocationsPerKey &out_locations) noexcept;
     std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *request_context,
                                                                    const KeyTypeVec &keys,
                                                                    const LocationIdsPerKey &location_ids,
@@ -459,7 +461,8 @@ private:
     ErrorCode DeleteLocationsForOneKey(KeyType key, const std::vector<LocationId> &location_ids);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
-                                         std::vector<LocationId> *out_location_ids);
+                                         std::vector<LocationId> *out_location_ids,
+                                         CacheLocationVector *out_values = nullptr);
     template <bool kNeedStoredTime = false, typename OnHit, typename OnMiss>
     void BatchLookupItems(const KeyType *keys,
                           size_t key_count,

@@ -28,6 +28,8 @@ public:
                       Hooks hooks);
     ~MetadataBootstrap();
     bool Start(const std::string &source_endpoint, const std::string &receiver_endpoint);
+    bool RunLocal(const std::function<MetadataRecoveryFailure()> &recover);
+    bool CanInstallCheckpoint(const MetadataCheckpoint &checkpoint) const;
     void Cancel() noexcept;
     void SetCompletionHookForTesting(std::function<void(bool)> hook);
     void Stop() noexcept;

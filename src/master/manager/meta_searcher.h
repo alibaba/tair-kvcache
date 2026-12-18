@@ -26,6 +26,7 @@ using SubmitDelReqFunc = std::function<void(const std::vector<std::int64_t> &blk
                                             bool metadata_only)>;
 
 class MetaIndexer;
+class MetadataReplicaStore;
 class LocationSpecGroup;
 class CacheManager;
 
@@ -496,6 +497,13 @@ public:
                                      AcquireMetadataWriteLeaseFunc acquire_cleanup_lease = nullptr);
 
 private:
+    friend class CacheManager;
+    // Request-scoped. A standby never installs a mutable indexer or a prune callback.
+    MetaSearcher(const MetadataReplicaStore &replica, const std::string &instance_id);
+    ErrorCode ReadLocationValues(RequestContext *context,
+                                 const KeyVector &keys,
+                                 CompactLocationsPerKey &locations,
+                                 std::vector<ErrorCode> &errors) const;
     ErrorCode PrefixMatchWithGroupsByHost(RequestContext *request_context,
                                           const KeyVector &keys,
                                           bool use_eagle_pop,
@@ -543,6 +551,8 @@ private:
                                           const CheckLocDataExistFunc &check_loc_data_exist,
                                           const CheckStorageLocationsExistFunc &check_storage_locations_exist) const;
 
+    const MetadataReplicaStore *replica_ = nullptr;
+    std::string replica_instance_;
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;
     SubmitDelReqFunc submit_del_req_func_;

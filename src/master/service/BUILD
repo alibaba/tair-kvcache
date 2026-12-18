@@ -56,6 +56,7 @@ cc_library(
     srcs = [
         "restart_lease_file.cc",
         "server.cc",
+        "server_metadata_metrics.cc",
         "server_metadata_recovery.cc",
         "server_metadata_replication.cc",
     ],

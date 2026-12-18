@@ -55,6 +55,7 @@ class ReportEventBodyBudget;
 class MetadataReplicaStore;
 class MetadataReplicationBuffer;
 class MetadataReplicationController;
+enum class MetadataRecoveryFailure;
 struct MetadataReplicationOrigin;
 
 // The existing KVCM worker owns the metadata and storage services.
@@ -69,6 +70,8 @@ public:
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
     std::shared_ptr<MetricsRegistry> GetMetricsRegistry() const { return metrics_registry_; }
+    // For discovery adapters. This grants no leadership or write access.
+    bool ReadReady() const noexcept;
 
 private:
     bool StartRpcServer();
@@ -77,6 +80,8 @@ private:
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
     void ReportMetrics(bool final_snapshot = false);
+    void ReportMetadataRole();
+    void ReportMetadataMetrics();
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
@@ -86,6 +91,7 @@ private:
     bool PromoteMetadataPrimary();
     ErrorCode HandoffMetadataPrimary(std::string &message);
     bool StartMetadataRoleMonitor();
+    uint64_t StandbyReadGeneration() const noexcept;
     void RefreshMetadataRole();
     void CheckStalledPrimary(uint64_t epoch);
     bool CheckMetadataBootstrap(StartupConfig &startup) const;
@@ -103,10 +109,10 @@ private:
     void RefreshMetadataRecovery();
     bool PauseMetadataCampaignForRecovery();
     bool RefreshRecoveryRegistry();
-    bool RecoverLocalMetadata(const std::string &owner,
-                              uint64_t epoch,
-                              const std::string &payload,
-                              const std::string &standby);
+    MetadataRecoveryFailure RecoverLocalMetadata(const std::string &owner,
+                                                 uint64_t epoch,
+                                                 const std::string &payload,
+                                                 const std::string &standby);
     static bool IsSelectedCopy(const MetadataReplicationOrigin &origin, const std::string &standby, bool local);
     ErrorCode AuthorizeReplicationBootstrap(const std::string &source_id, uint64_t epoch);
 
@@ -169,12 +175,22 @@ private:
     struct MetadataAuthority {
         std::string source_id;
         std::string history_id;
+        std::string standby_id;
         uint64_t epoch = 0;
         int64_t deadline_us = 0;
     };
     std::atomic<MetadataRole> metadata_role_{MetadataRole::kPreparing};
+    struct MetadataMetricSeries;
+    std::shared_ptr<MetadataMetricSeries> metadata_metric_series_;
+    struct LeadershipMetrics;
+    std::shared_ptr<LeadershipMetrics> leadership_metrics_;
+    void ObserveMetadataEpoch(uint64_t epoch, bool ready) noexcept;
     std::atomic<bool> metadata_bound_source_{false};
     std::atomic<bool> metadata_campaign_eligible_{false};
+    std::atomic<uint64_t> metadata_read_generation_{0};
+    std::atomic<int64_t> metadata_read_deadline_us_{0};
+    // Only the role monitor accesses the identity behind the last standby read grant.
+    std::shared_ptr<const MetadataAuthority> metadata_read_authority_;
     std::atomic<bool> metadata_ever_served_{false};
     std::atomic<bool> metadata_retry_adopted_{false};
     std::shared_ptr<const std::vector<MetadataReplicationOrigin>> metadata_adopted_origins_;

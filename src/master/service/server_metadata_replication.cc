@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <filesystem>
 #include <map>
+#include <utility>
 
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
@@ -19,6 +21,7 @@
 #include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/metadata_replication.h"
+#include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/admin_service_impl.h"
 #include "src/master/service/debug_service_impl.h"
 #include "src/master/service/grpc_service/optimizer_event_service_grpc.h"
@@ -28,7 +31,109 @@
 
 namespace kv_cache_manager {
 
+struct Server::LeadershipMetrics {
+    using Clock = std::chrono::steady_clock;
+
+    LeadershipMetrics(MetricsRegistry &registry, const std::string &group) {
+        const MetricsTags tags{{"replication_group", group}};
+        auto counter = [&](const char *name, const char *reason = nullptr) {
+            auto labels = tags;
+            if (reason) {
+                labels.emplace("reason", reason);
+            }
+            auto value = registry.GetCounter(name, labels);
+            value += 0;
+            return value;
+        };
+        activations = counter("meta_replication.leader_activations_total");
+        activation_failures = counter("meta_replication.leader_activation_failures_total");
+        manual = counter("meta_replication.leader_demotions_total", "manual");
+        stalled = counter("meta_replication.leader_demotions_total", "worker_stall");
+        shutdown = counter("meta_replication.leader_demotions_total", "shutdown");
+        lost = counter("meta_replication.leader_demotions_total", "lease_lost");
+        attempts = counter("meta_replication.handoff_attempts_total");
+        busy = counter("meta_replication.handoff_failures_total", "busy");
+        not_leader = counter("meta_replication.handoff_failures_total", "not_leader");
+        not_ready = counter("meta_replication.handoff_failures_total", "not_ready");
+        unconfirmed = counter("meta_replication.handoff_failures_total", "release_unconfirmed");
+        internal = counter("meta_replication.handoff_failures_total", "internal");
+        promotion_ms = registry.GetGauge("meta_replication.last_promotion_duration_ms", tags);
+        handoff_ms = registry.GetGauge("meta_replication.last_handoff_duration_ms", tags);
+        promotion_ms = 0;
+        handoff_ms = 0;
+    }
+
+    // HandoffRelease revokes authority synchronously on the calling thread. A lease
+    // lost concurrently on the renewal thread must still be counted as unplanned.
+    struct ReleaseScope {
+        explicit ReleaseScope(Counter &reason) : previous(std::exchange(release_reason, &reason)) {}
+        ~ReleaseScope() { release_reason = previous; }
+        Counter *previous;
+    };
+    inline static thread_local Counter *release_reason = nullptr;
+
+    struct Handoff {
+        explicit Handoff(LeadershipMetrics &metrics) : metrics(metrics) { ++metrics.attempts; }
+        ~Handoff() {
+            metrics.handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            switch (result) {
+            case EC_OK:
+                break;
+            case EC_EXIST:
+                ++metrics.busy;
+                break;
+            case EC_SERVICE_NOT_LEADER:
+                ++metrics.not_leader;
+                break;
+            case EC_TIMEOUT:
+            case EC_MISMATCH:
+                ++metrics.not_ready;
+                break;
+            case EC_IO_ERROR:
+                ++metrics.unconfirmed;
+                break;
+            default:
+                ++metrics.internal;
+            }
+        }
+        LeadershipMetrics &metrics;
+        Clock::time_point start = Clock::now();
+        ErrorCode result = EC_ERROR;
+    };
+
+    Counter activations, activation_failures;
+    Counter manual, stalled, shutdown, lost;
+    Counter attempts, busy, not_leader, not_ready, unconfirmed, internal;
+    Gauge promotion_ms, handoff_ms;
+    Clock::time_point acquired;
+    bool serving = false;
+};
+
+void Server::ObserveMetadataEpoch(uint64_t epoch, bool ready) noexcept {
+    // All three notifications run under the elector's transition lock. Use
+    // pre-bound handles only, without taking the metrics registry lock here.
+    auto &metrics = *leadership_metrics_;
+    if (epoch && !ready) {
+        metrics.acquired = LeadershipMetrics::Clock::now();
+        return;
+    }
+    if (!metrics.serving) {
+        metrics.promotion_ms =
+            std::chrono::duration<double, std::milli>(LeadershipMetrics::Clock::now() - metrics.acquired).count();
+        ++(ready ? metrics.activations : metrics.activation_failures);
+    } else {
+        auto *reason = LeadershipMetrics::release_reason;
+        if (reason == &metrics.manual || reason == &metrics.stalled) {
+            ++*reason;
+        } else {
+            ++(stop_.load() ? metrics.shutdown : metrics.lost);
+        }
+    }
+    metrics.serving = ready;
+}
+
 bool Server::InitMetadataReplication() {
+    leadership_metrics_ = std::make_shared<LeadershipMetrics>(*metrics_registry_, config_.MetaReplicationGroupId());
     MetadataReplicaStore::Options store_options;
     store_options.storage_uri = config_.MetaReplicationStorageUri();
     store_options.recovery_inbox.max_bytes = static_cast<size_t>(config_.MetaRecoveryInboxBytes());
@@ -53,6 +158,8 @@ bool Server::InitMetadataReplication() {
     options.recovery_timeout_ms = config_.MetaRecoveryTimeoutMs();
     options.recovery_work_directory = config_.MetaRecoveryWorkDirectory();
     options.recovery_max_snapshot_bytes = config_.MetaRecoveryMaxSnapshotBytes();
+    options.recovery_min_free_bytes = config_.MetaRecoveryMinFreeBytes();
+    options.recovery_target_directory = config_.MetaReplicationStorageDirectory();
     options.recovery_chunk_bytes = config_.MetaRecoveryChunkBytes();
     options.recovery_bytes_per_second = config_.MetaRecoveryBytesPerSecond();
     MetadataReplicationController::Callbacks callbacks;
@@ -82,12 +189,16 @@ bool Server::InitMetadataReplication() {
     ConfigureMetadataRecovery();
     const auto provider = [elector = leader_elector_] { return elector->ServingEpoch(); };
     meta_impl_->SetLeaderRequestEpochProvider(provider);
+    meta_impl_->SetReplicaReadProvider(metadata_replica_store_, [this] { return StandbyReadGeneration(); });
     admin_impl_->SetLeaderRequestEpochProvider(provider);
+    admin_impl_->SetReadReadyProvider([this] { return ReadReady(); });
     cache_manager_->SetPrimaryEpochProvider([provider, paused = metadata_background_paused_] {
         return paused->load(std::memory_order_acquire) ? 0 : provider();
     });
     admin_impl_->SetLeaderHandoff([this](std::string &message) {
+        LeadershipMetrics::Handoff handoff(*leadership_metrics_);
         const auto ec = HandoffMetadataPrimary(message);
+        handoff.result = ec;
         if (ec == EC_OK) {
             return proto::admin::OK;
         }
@@ -106,6 +217,22 @@ bool Server::InitMetadataReplication() {
         optimizer_event_service_->SetMetadataRequestGate(meta_impl_);
     }
     return true;
+}
+
+bool Server::ReadReady() const noexcept {
+    return !stop_.load() && meta_impl_ && (meta_impl_->AcceptingLeaderRequests() || StandbyReadGeneration() != 0);
+}
+
+uint64_t Server::StandbyReadGeneration() const noexcept {
+    const auto generation = metadata_read_generation_.load();
+    if (!generation || stop_.load() || metadata_role_.load() != MetadataRole::kHotStandby ||
+        !metadata_campaign_eligible_.load() || leader_elector_->IsLeader() ||
+        leader_elector_->GetRoleState() != RoleState::FOLLOWER ||
+        metadata_replication_->ReceiverReadGeneration() != generation) {
+        return 0;
+    }
+    const auto now = leader_elector_->GetLeaseClockTimeUs();
+    return now >= 0 && now < metadata_read_deadline_us_.load() ? generation : 0;
 }
 
 bool Server::ValidateReplicationSource(const MetadataReplicationOrigin &origin) {
@@ -341,6 +468,7 @@ void Server::CheckStalledPrimary(uint64_t epoch) {
         const auto result = metadata_replication_->CheckHandoffTarget(target);
         if (result == EC_OK && request_executor_->IsStalled(timeout)) {
             KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
+            LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
             leader_elector_->HandoffRelease(epoch);
         }
         if (result != EC_NOENT) {
@@ -379,11 +507,18 @@ void Server::RefreshMetadataRole() {
             auto value = std::make_shared<MetadataAuthority>();
             value->source_id = owner;
             value->history_id = payload.substr(0, separator);
+            value->standby_id = standby;
             value->epoch = epoch;
             value->deadline_us = begin + ttl_ms * 1000 - config_.GetLeaderElectorLoopIntervalMs() * 1000;
             authority = std::move(value);
         }
-        std::atomic_store(&metadata_authority_, std::move(authority));
+        std::atomic_store(&metadata_authority_, authority);
+        // Recovery may hold the mutex below. Revoke a superseded grant before trying it.
+        const auto &granted = metadata_read_authority_;
+        if (!authority || !granted || granted->epoch != epoch || granted->source_id != owner ||
+            granted->history_id != authority->history_id || granted->standby_id != standby) {
+            metadata_read_generation_.store(0);
+        }
         const auto role = metadata_role_.load();
         if (role == MetadataRole::kServing) {
             const auto serving_epoch = leader_elector_->ServingEpoch();
@@ -425,6 +560,7 @@ void Server::RefreshMetadataRole() {
             leader_elector_->SetCampaignEnabled(false);
             return;
         }
+        const auto generation = metadata_replication_->ReceiverReadGeneration();
         std::vector<MetadataReplicationOrigin> origins;
         const auto adopted = std::atomic_load(&metadata_adopted_origins_);
         bool hot = false;
@@ -459,11 +595,19 @@ void Server::RefreshMetadataRole() {
         auto expected_role = role;
         if (hot) {
             if (metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kHotStandby)) {
+                // A local or adopted copy can campaign but cannot serve standby reads.
+                // Reuse the role monitor's verified source, copy selection and lease deadline.
+                const bool readable = authority && !adopted && !metadata_local_recovered_.load() && generation &&
+                                      metadata_replication_->HasRecentReceiverContact();
+                metadata_read_authority_ = readable ? authority : nullptr;
+                metadata_read_deadline_us_.store(readable ? authority->deadline_us : 0);
+                metadata_read_generation_.store(readable ? generation : 0);
                 metadata_campaign_eligible_.store(true);
                 leader_elector_->SetCampaignEnabled(true);
             }
             return;
         }
+        metadata_read_generation_.store(0);
         metadata_campaign_eligible_.store(false);
         if (role == MetadataRole::kHotStandby) {
             metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kPreparing);
@@ -486,8 +630,10 @@ void Server::RefreshMetadataRole() {
             leader_elector_->SetCampaignEnabled(true);
         }
     } catch (const std::exception &error) {
+        metadata_read_generation_.store(0);
         KVCM_LOG_WARN("metadata role refresh failed: %s", error.what());
     } catch (...) {
+        metadata_read_generation_.store(0);
         KVCM_LOG_WARN("metadata role refresh failed");
     }
 }
@@ -751,6 +897,7 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
                         }) &&
                         applied == EC_OK && Clock::now() < deadline) {
                         release_started = true;
+                        LeadershipMetrics::ReleaseScope release(leadership_metrics_->manual);
                         result = leader_elector_->HandoffRelease(epoch);
                     }
                 }

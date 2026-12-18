@@ -4,11 +4,13 @@ import contextlib
 import functools
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import subprocess
 import sys
 import unittest
+import urllib.request
 from unittest import mock
 
 from integration_test.meta_replication.server_recovery_fault_test import ServerRecoveryFaultTestBase
@@ -36,6 +38,23 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
             if process.poll() is None:
                 resource.prlimit(process.pid, resource.RLIMIT_FSIZE, old)
 
+    def _storage_metrics(self, node, area=None):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
+            lines = response.read().decode().splitlines()
+        prefix = "kvcm_meta_replication_disk_" if area else "kvcm_meta_rocksdb_"
+        values = {}
+        for line in lines:
+            if not line.startswith(prefix) or 'replication_group="column-0"' not in line:
+                continue
+            if area and f'area="{area}"' not in line:
+                continue
+            if (not area or area == "database") and f'instance_id="{self.INSTANCE}"' not in line:
+                continue
+            match = re.fullmatch(r"(\w+)\{[^}]*\}\s+(\S+)", line[len(prefix):])
+            self.assertIsNotNone(match, line)
+            values[match[1]] = float(match[2])
+        return values
+
     def _expect_takeover(self, node, key, expected):
         self._kill(1)
         self._wait(lambda: self._status(self._post(node, "listStorage")) == "OK")
@@ -55,6 +74,8 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
             latest = self._write(1, self.KEY + 2)
             self._wait(lambda: self._caught_up(minimum=6))
             self.assertEqual(limit, wal.stat().st_size)
+            self._wait(lambda: self._storage_metrics(node).get("persistent_failure") == 1)
+            self.assertEqual(0, self._storage_metrics(1 - node)["persistent_failure"])
             if node == 0:
                 self._wait(lambda: self._replication_values().get("backup_failed_batches", 0) > 0)
                 values = self._replication_values()
@@ -62,7 +83,31 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
                 self.assertLess(values["replica_durable_records"], values["replica_memory_records"], values)
             else:
                 self._wait(lambda: self._progress() >= 6)
+        self._wait_readable_standby(0)
+        self._expect_locations(0, self.KEY + 2, latest)
         self._expect_takeover(0, self.KEY + 2, latest)
+
+    def test_both_nodes_report_database_and_volume_metrics_across_takeover(self):
+        self._boot_pair()
+        expected = self._write(1, self.KEY)
+        self._wait(self._progress)
+        for node in (0, 1):
+            self._wait(lambda: self._storage_metrics(node).get("stats_available") == 1)
+            values = self._storage_metrics(node)
+            self.assertEqual(0, values["persistent_failure"])
+            self.assertGreaterEqual(values["max_background_jobs"], 2)
+            for name in ("total_sst_bytes", "live_sst_bytes", "estimate_live_data_bytes", "level0_files",
+                         "running_compactions", "compaction_pending", "pending_compaction_bytes", "background_errors",
+                         "delayed_write_rate", "write_stopped"):
+                self.assertGreaterEqual(values[name], 0)
+            for area in ("database", "replica", "recovery"):
+                disk = self._storage_metrics(node, area)
+                self.assertEqual(1, disk["probe_ok"], disk)
+                self.assertGreater(disk["available_bytes"], 0)
+                self.assertAlmostEqual(1 - disk["available_bytes"] / disk["total_bytes"], disk["usage_ratio"], places=4)
+        self._expect_takeover(0, self.KEY, expected)
+        self._wait(lambda: self._node_values(0).get("node_phase") == 3 and
+                   self._storage_metrics(0).get("stats_available") == 1)
 
     def test_primary_wal_failure_keeps_memory_and_hot_replication(self):
         self._fail_wal(1)
@@ -91,12 +136,37 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
         self._wait(lambda: self._caught_up(minimum=before + 2))
         self._expect_takeover(2, self.KEY + 600, latest)
 
+    def test_reserve_refuses_snapshot_before_download_and_allows_retry(self):
+        self._prepare_replacement()
+        self._start(2, {"kvcm.meta_recovery.min_free_bytes": (1 << 64) - 1})
+        self._wait(lambda: self._node_values(2).get("recovery_consecutive_failures", 0) >= 2)
+        values = self._node_values(2)
+        self.assertEqual(4, values["recovery_last_failure"], values)
+        self.assertGreaterEqual(values["recovery_attempts_total"], values["recovery_failures_total"])
+        self.assertGreaterEqual(values["recovery_failures_total"], 2)
+        self.assertEqual(0, values["recovery_downloaded_bytes"])
+        self.assertEqual(0, values["recovery_last_success_timestamp_seconds"])
+        self.assertEqual(0, values["campaign_eligible"])
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(2, self.KEY)))
+        self._write(1, self.KEY + 500)
+        self._stop(2, require_clean=True)
+        self._start(2)
+        self._verify_recovered_peer()
+        values = self._node_values(2)
+        self.assertEqual(0, values["recovery_consecutive_failures"])
+        self.assertEqual(0, values["recovery_last_failure"])
+        self.assertGreater(values["recovery_last_success_timestamp_seconds"], 0)
+        self.assertGreater(values["recovery_duration_seconds"], 0)
+        self.assertGreater(values["recovery_downloaded_bytes"], 0)
+        self.assertEqual(values["recovery_total_bytes"], values["recovery_downloaded_bytes"])
+
     def test_download_timeout_keeps_source_available_until_retry(self):
         self._prepare_replacement()
         self._start(2, {"kvcm.meta_recovery.chunk_bytes": 4096, "kvcm.meta_recovery.bytes_per_second": 16384,
                         "kvcm.meta_recovery.timeout_ms": 3000, "kvcm.meta_recovery.retry_interval_ms": 5000})
         path = Path(self._wait(lambda: self._partial_checkpoint(1, 2))[0])
         self._assert_failed_download(path)
+        self.assertEqual(8, self._node_values(2)["recovery_last_failure"])
         self._stop(2, require_clean=True)
         self._start(2)
         self._verify_recovered_peer()
@@ -118,6 +188,7 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
         self._wait(lambda: self._partial_checkpoint(1, 2))
         during = self._write(1, self.KEY + 499)
         self.assertEqual(1, self._node_values(2)["recovery_state"])
+        self.assertFalse(self._post(2, "checkHealth")["read_ready"])
         self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(2, self.KEY + 499)))
         self._verify_recovered_peer()
         self._expect_locations(2, self.KEY + 499, during)

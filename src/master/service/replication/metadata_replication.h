@@ -67,6 +67,22 @@ struct MetadataReplicationStreamProgress {
 
 class MetadataReplicationServiceGRpc;
 
+// Stable metric values. Never use RPC messages or file names as metric labels.
+enum class MetadataRecoveryFailure {
+    kNone = 0,
+    kNoBaseline = 1,
+    kSource = 2,
+    kCheckpoint = 3,
+    kDiskSpace = 4,
+    kInvalidCheckpoint = 5,
+    kLoad = 6,
+    kReplay = 7,
+    kTimeout = 8,
+    kCancelled = 9,
+    kInternal = 10,
+    kInbox = 11,
+};
+
 class MetadataReplicationController {
 public:
     struct Options {
@@ -83,6 +99,8 @@ public:
         uint64_t recovery_max_snapshot_bytes = 1ULL << 40;
         uint32_t recovery_chunk_bytes = 1u << 20;
         uint64_t recovery_bytes_per_second = 64u << 20;
+        std::string recovery_target_directory;
+        uint64_t recovery_min_free_bytes = 0;
     };
 
     using Progress = std::pair<std::vector<uint64_t>, std::vector<uint64_t>>;
@@ -133,6 +151,15 @@ public:
         std::string error;
         bool finishing = false;
         bool finish_unconfirmed = false;
+        uint64_t attempts = 0;
+        uint64_t failures = 0;
+        uint64_t consecutive_failures = 0;
+        MetadataRecoveryFailure last_failure = MetadataRecoveryFailure::kNone;
+        uint64_t last_success_timestamp_seconds = 0;
+        double duration_seconds = 0;
+        // Per attempt, across all instances. The total grows as new manifests arrive.
+        uint64_t downloaded_bytes = 0;
+        uint64_t total_bytes = 0;
     };
 
     class HandoffTarget {
@@ -156,6 +183,8 @@ public:
 
     void SetRecoveryCallbacks(RecoveryCallbacks callbacks);
     bool StartRecovery(const std::string &source_endpoint, const std::string &receiver_endpoint);
+    bool RunLocalRecovery(const std::function<MetadataRecoveryFailure()> &recover);
+    bool CanInstallCheckpoint(const MetadataCheckpoint &checkpoint) const;
     void CancelRecovery() noexcept;
     // The hook observes the point before/after the terminal success claim.
     void SetRecoveryCompletionHookForTesting(std::function<void(bool)> hook);
@@ -170,6 +199,9 @@ public:
     // Revocation is nonblocking; freezing waits only admitted memory callbacks.
     void RevokeReceiver() noexcept;
     void FreezeReceiver();
+    // A local token for fencing in-flight lookups across replica replacement or failure.
+    uint64_t ReceiverReadGeneration() const noexcept;
+    bool HasRecentReceiverContact() const;
     bool HasHealthyReceiverStreams() const;
     bool HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
                                    bool require_connection = false) const;

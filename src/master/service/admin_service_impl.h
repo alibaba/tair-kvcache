@@ -121,6 +121,7 @@ public:
                       proto::admin::CommonResponse *response);
     using LeaderHandoff = std::function<proto::admin::ErrorCode(std::string &)>;
     void SetLeaderHandoff(LeaderHandoff handoff) { leader_handoff_ = std::move(handoff); }
+    void SetReadReadyProvider(std::function<bool()> provider) { read_ready_provider_ = std::move(provider); }
     void SetReadyLeaderProvider(std::function<ErrorCode(NodeEndpointInfo &)> provider) {
         ready_leader_provider_ = std::move(provider);
     }
@@ -142,6 +143,7 @@ private:
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<LeaderElector> leader_elector_;
     LeaderHandoff leader_handoff_;
+    std::function<bool()> read_ready_provider_;
     std::function<ErrorCode(NodeEndpointInfo &)> ready_leader_provider_;
     const bool include_access_log_payload_;
 };

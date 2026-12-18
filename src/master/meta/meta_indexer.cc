@@ -2603,6 +2603,14 @@ size_t MetaIndexer::GetMaxKeyCount() const noexcept { return max_key_count_; }
 
 size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetMemUsage(); }
 
+bool MetaIndexer::GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept {
+    if (!backend_manager_) {
+        out = {};
+        return false;
+    }
+    return backend_manager_->GetRocksStorageStats(out);
+}
+
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
 
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,

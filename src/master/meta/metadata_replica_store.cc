@@ -79,7 +79,7 @@ struct MetadataReplicaStore::Impl {
     struct Instance {
         MetadataReplicationOrigin origin;
         std::shared_ptr<MetaStorageBackendConfig> config;
-        std::unique_ptr<MetaCacheBaseBackend> local;
+        std::unique_ptr<MetaLocalBackend> local;
         std::unique_ptr<MetaRocksBackend> rocks;
         std::vector<std::shared_ptr<Lane>> lanes;
         std::shared_ptr<Backup> backup = std::make_shared<Backup>();
@@ -831,6 +831,39 @@ MetadataBackupStatus MetadataReplicaStore::GetBackupStatus(const std::string &in
     return status;
 }
 
+std::map<std::string, MetaRocksBackend::StorageStats> MetadataReplicaStore::GetRocksStorageStats() const {
+    std::vector<std::weak_ptr<Impl::Instance>> instances;
+    {
+        std::unique_lock lock(impl_->mutex, std::try_to_lock);
+        if (!lock.owns_lock() || impl_->stopped) {
+            return {};
+        }
+        instances.reserve(impl_->instances.size());
+        for (const auto &[id, instance] : impl_->instances) {
+            instances.emplace_back(instance);
+        }
+    }
+    // Do not pin other databases while sampling one. Recovery may need to reopen the same directories.
+    std::map<std::string, MetaRocksBackend::StorageStats> result;
+    for (const auto &weak : instances) {
+        auto instance = weak.lock();
+        if (!instance || instance->admission_closed.load()) {
+            continue;
+        }
+        std::shared_lock lifecycle(instance->lifecycle, std::try_to_lock);
+        if (!lifecycle.owns_lock() || instance->taken || !instance->local) {
+            continue;
+        }
+        auto &stats = result[instance->origin.instance_id];
+        if (instance->rocks) {
+            instance->rocks->GetStorageStats(stats);
+        } else {
+            stats.persistent_failure = true;
+        }
+    }
+    return result;
+}
+
 ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const {
     out.clear();
     std::vector<std::shared_ptr<Impl::Instance>> instances;
@@ -903,6 +936,31 @@ ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, M
     } catch (...) {
         return EC_ERROR;
     }
+}
+
+ErrorCode MetadataReplicaStore::ReadLocations(const std::string &instance_id,
+                                              const KeyVector &keys,
+                                              CompactLocationsPerKey &locations,
+                                              std::vector<ErrorCode> &errors) const {
+    const auto instance = impl_->Find(instance_id);
+    if (!instance || instance->admission_closed.load() || instance->recovering.load()) {
+        return EC_SERVICE_NOT_LEADER;
+    }
+    std::shared_lock lifecycle(instance->lifecycle);
+    if (instance->recovering.load() || instance->failed.load() || instance->admission_closed.load() ||
+        instance->taken || !instance->local) {
+        return EC_SERVICE_NOT_LEADER;
+    }
+    errors = instance->local->PeekLocationValues(keys, locations);
+    if (instance->failed.load() || instance->admission_closed.load()) {
+        return EC_SERVICE_NOT_LEADER;
+    }
+    for (const auto ec : errors) {
+        if (ec != EC_OK && ec != EC_NOENT) {
+            return ec;
+        }
+    }
+    return EC_OK;
 }
 
 ErrorCode MetadataReplicaStore::Get(const std::string &instance_id,

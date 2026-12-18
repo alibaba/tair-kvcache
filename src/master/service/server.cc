@@ -730,10 +730,11 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 void Server::ConfigurePromotion() {
     if (config_.MetaReplicationEnabled()) {
         leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); },
-                                                 [this](uint64_t, bool ready) {
+                                                 [this](uint64_t epoch, bool ready) {
                                                      if (ready) {
                                                          metadata_ever_served_.store(true);
                                                      }
+                                                     ObserveMetadataEpoch(epoch, ready);
                                                  });
         return;
     }
@@ -752,15 +753,19 @@ bool Server::StartMetricsReportThread() {
         return false;
     }
     std::weak_ptr<LeaderElector> weak_role_elector = leader_elector_;
-    // Phase reporting must remain live while recovery, cleanup or capacity
-    // collection is waiting. GetRoleState only loads an existing atomic.
+    // Keep role and request admission observable even when capacity probes or cleanup are waiting.
     role_state_metrics_thread_ = LoopThread::CreateLoopThread(
-        [registry = metrics_registry_, weak_role_elector]() {
+        [this, registry = metrics_registry_, weak_role_elector]() {
             if (const auto elector = weak_role_elector.lock()) {
                 NodeStatusMetrics::PublishRoleState(registry, elector->GetRoleState());
+                if (metadata_replication_) {
+                    ReportMetadataRole();
+                }
             }
         },
-        config_.metrics_report_interval_ms() * 1000,
+        (metadata_replication_ ? std::min<int64_t>(config_.metrics_report_interval_ms(), 1000)
+                               : config_.metrics_report_interval_ms()) *
+            1000,
         "role_state",
         true);
     if (leader_elector_) {
@@ -808,50 +813,9 @@ bool Server::StartMetricsReportThread() {
 }
 
 void Server::ReportMetrics(bool final_snapshot) {
-    if (metadata_replication_ && metrics_registry_) {
-        const MetricsTags node_tags{{"replication_group", config_.MetaReplicationGroupId()}};
-        metrics_registry_->GetGauge("meta_replication.node_phase", node_tags) = static_cast<int>(metadata_role_.load());
-        metrics_registry_->GetGauge("meta_replication.campaign_eligible", node_tags) =
-            metadata_campaign_eligible_.load();
-        metrics_registry_->GetGauge("meta_replication.recovery_state", node_tags) =
-            static_cast<int>(metadata_replication_->GetRecoverySnapshot().state);
-        metrics_registry_->GetGauge("meta_replication.local_recovered", node_tags) = metadata_local_recovered_.load();
-        metrics_registry_->GetGauge("meta_replication.serving_epoch", node_tags) = leader_elector_->ServingEpoch();
-        for (const auto &stream : metadata_replication_->GetSnapshot()) {
-            const MetricsTags tags{{"replication_group", config_.MetaReplicationGroupId()},
-                                   {"instance_id", stream.instance_id}};
-            double published = 0;
-            double memory = 0;
-            double durable = 0;
-            double memory_lag = 0;
-            double durable_lag = 0;
-            for (size_t i = 0; i < stream.published.size(); ++i) {
-                const auto p = stream.published[i];
-                const auto m = i < stream.memory.size() ? stream.memory[i] : 0;
-                const auto d = i < stream.durable.size() ? stream.durable[i] : 0;
-                published += p;
-                memory += m;
-                durable += d;
-                memory_lag += p > m ? p - m : 0;
-                durable_lag += p > d ? p - d : 0;
-            }
-            metrics_registry_->GetGauge("meta_replication.state", tags) = static_cast<int>(stream.state);
-            metrics_registry_->GetGauge("meta_replication.published_records", tags) = published;
-            metrics_registry_->GetGauge("meta_replication.replica_memory_records", tags) = memory;
-            metrics_registry_->GetGauge("meta_replication.replica_durable_records", tags) = durable;
-            metrics_registry_->GetGauge("meta_replication.memory_lag_records", tags) = memory_lag;
-            metrics_registry_->GetGauge("meta_replication.durable_lag_records", tags) = durable_lag;
-            metrics_registry_->GetGauge("meta_replication.backup_quality", tags) =
-                static_cast<int>(stream.backup.quality);
-            metrics_registry_->GetGauge("meta_replication.backup_dropped_batches", tags) =
-                stream.backup.dropped_batches;
-            metrics_registry_->GetGauge("meta_replication.backup_failed_batches", tags) = stream.backup.failed_batches;
-            if (const auto buffer = std::atomic_load(&metadata_replication_buffer_)) {
-                const auto window = buffer->Stats(stream.instance_id);
-                metrics_registry_->GetGauge("meta_replication.buffered_records", tags) = window.buffered_records;
-                metrics_registry_->GetGauge("meta_replication.buffered_bytes", tags) = window.buffered_bytes;
-            }
-        }
+    // Shutdown has already closed the replica store and the scrape endpoint.
+    if (!final_snapshot && metadata_replication_ && metrics_registry_ && metrics_lifecycle_) {
+        ReportMetadataMetrics();
     }
     if (metrics_registry_ && report_event_body_budget_) {
         metrics_registry_->GetGauge("service.report_event_body_budget_bytes") = report_event_body_budget_->Limit();
@@ -982,14 +946,14 @@ void Server::Stop() {
     if (admin_rpc_server_) {
         admin_rpc_server_->Shutdown();
     }
-    if (metadata_replica_store_) {
-        metadata_replica_store_->Stop();
-    }
     KVCM_LOG_INFO("rpc server stopped.");
     // Workers and both network executors must stay alive until accepted requests
     // have finished handing their results back to the transport.
     if (request_executor_) {
         request_executor_->Drain();
+    }
+    if (metadata_replica_store_) {
+        metadata_replica_store_->Stop();
     }
     if (meta_service_) {
         meta_service_->WaitForCalls();

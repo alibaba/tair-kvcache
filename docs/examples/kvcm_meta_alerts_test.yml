@@ -1,0 +1,247 @@
+# From this directory: promtool test rules kvcm_meta_alerts_test.yml
+rule_files:
+  - kvcm_meta_alerts.yml
+evaluation_interval: 30s
+
+tests:
+  # Losing a whole pair removes all role evidence. up alone identifies the
+  # two unreachable targets and does not supply a replication_group label.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="kvcm-meta",instance="a"}'
+        values: '1 0x3'
+      - series: 'up{job="kvcm-meta",instance="b"}'
+        values: '1 0x3'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '3x4'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '7x4'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '1x14'
+      - series: 'up{job="another-job",instance="c"}'
+        values: '0x4'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KvcmMetaScrapeDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: KvcmMetaScrapeDown
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, severity: critical}
+            exp_annotations: {summary: 'Cannot scrape KVS-Meta at a'}
+          - exp_labels: {job: kvcm-meta, instance: b, severity: critical}
+            exp_annotations: {summary: 'Cannot scrape KVS-Meta at b'}
+      - eval_time: 2m
+        alertname: KvcmMetaUnexpectedLeaderCount
+        exp_alerts: []
+    promql_expr_test:
+      - expr: job_replication_group:kvcm_meta_serving:count
+        eval_time: 2m
+        exp_samples: []
+
+  # A short handoff is allowed. Then a stale phase without a valid epoch
+  # leaves zero leaders, followed by two simultaneous serving nodes.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="kvcm-meta",instance="a"}'
+        values: '1x12'
+      - series: 'up{job="kvcm-meta",instance="b"}'
+        values: '1x12'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '3x12'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '1 0 1 0x3 2x5'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '1x6 3x5'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '7x12'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '1x14'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KvcmMetaUnexpectedLeaderCount
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: KvcmMetaUnexpectedLeaderCount
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, replication_group: g, severity: critical}
+            exp_annotations: {summary: 'Observed 0 serving leaders in g'}
+      - eval_time: 6m
+        alertname: KvcmMetaUnexpectedLeaderCount
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, replication_group: g, severity: critical}
+            exp_annotations: {summary: 'Observed 2 serving leaders in g'}
+      - eval_time: 6m
+        alertname: KvcmMetaNoHotStandby
+        exp_alerts: []
+
+  # Eligibility must belong to the standby, not the serving peer. A healthy
+  # pair in another column must not hide the degraded one.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="kvcm-meta",instance="a"}'
+        values: '1x14'
+      - series: 'up{job="kvcm-meta",instance="b"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '3x14'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '7x14'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_campaign_eligible{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_campaign_eligible{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '0x11 1x2'
+      - series: 'up{job="kvcm-meta",instance="c"}'
+        values: '1x14'
+      - series: 'up{job="kvcm-meta",instance="d"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="c",replication_group="other"}'
+        values: '3x14'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="c",replication_group="other"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="c",replication_group="other"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="d",replication_group="other"}'
+        values: '1x14'
+      - series: 'kvcm_meta_replication_campaign_eligible{job="kvcm-meta",instance="d",replication_group="other"}'
+        values: '1x14'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: KvcmMetaNoHotStandby
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: KvcmMetaNoHotStandby
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, replication_group: g, severity: warning}
+            exp_annotations: {summary: 'No eligible hot standby in g'}
+      - eval_time: 7m
+        alertname: KvcmMetaNoHotStandby
+        exp_alerts: []
+
+  - interval: 30s
+    input_series:
+      - series: 'kvcm_meta_replication_leader_activations_total{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '5x12 6x8 7x9'
+      - series: 'kvcm_meta_replication_leader_activations_total{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '3x17 4x12'
+      - series: 'kvcm_meta_replication_leader_activations_total{job="kvcm-meta",instance="c",replication_group="other"}'
+        values: '10x10 0x12 1x6'
+      - series: 'kvcm_meta_replication_recovery_consecutive_failures{job="kvcm-meta",instance="b",replication_group="g"}'
+        values: '2x3 3x3 0x22'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: KvcmMetaFrequentLeaderActivations
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, replication_group: g, severity: warning}
+            exp_annotations: {summary: 'Frequent leader activations in g'}
+      - eval_time: 2m
+        alertname: KvcmMetaRecoveryFailing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: KvcmMetaRecoveryFailing
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: b, replication_group: g, severity: warning}
+            exp_annotations: {summary: 'Repeated recovery failures on b'}
+      - eval_time: 4m
+        alertname: KvcmMetaRecoveryFailing
+        exp_alerts: []
+
+  - interval: 30s
+    input_series:
+      - series: 'kvcm_meta_replication_disk_usage_ratio{job="kvcm-meta",instance="a",replication_group="g",area="database",instance_id="i"}'
+        values: '0.85x12'
+      - series: 'kvcm_meta_replication_disk_usage_ratio{job="kvcm-meta",instance="a",replication_group="g",area="replica"}'
+        values: '0.90x12'
+      - series: 'kvcm_meta_replication_disk_probe_ok{job="kvcm-meta",instance="a",replication_group="g",area="recovery"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: KvcmMetaDiskProbeFailed
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, area: recovery, severity: warning}
+            exp_annotations: {summary: 'Cannot sample disk space on a (recovery)'}
+      - eval_time: 6m
+        alertname: KvcmMetaDiskHigh
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, area: database, instance_id: i, severity: warning}
+            exp_annotations: {summary: 'High disk usage on a (database)'}
+      - eval_time: 6m
+        alertname: KvcmMetaDiskCritical
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, area: replica, severity: critical}
+            exp_annotations: {summary: 'Critical disk usage on a (replica)'}
+
+  - interval: 30s
+    input_series:
+      - series: 'kvcm_meta_rocksdb_pending_compaction_bytes{job="kvcm-meta",instance="a",replication_group="g",instance_id="i"}'
+        values: '1073741824+1048576x40'
+      - series: 'kvcm_meta_rocksdb_pending_compaction_bytes{job="kvcm-meta",instance="a",replication_group="g",instance_id="shrinking"}'
+        values: '4294967296-1048576x40'
+      - series: 'kvcm_meta_rocksdb_write_stopped{job="kvcm-meta",instance="a",replication_group="g",instance_id="i"}'
+        values: '1x2 0x37'
+      - series: 'kvcm_meta_rocksdb_persistent_failure{job="kvcm-meta",instance="a",replication_group="g",instance_id="i"}'
+        values: '1x2 0x37'
+      - series: 'kvcm_meta_rocksdb_background_errors{job="kvcm-meta",instance="a",replication_group="g",instance_id="i"}'
+        values: '3x2 0x2 1x34'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KvcmMetaRocksDBWriteStopped
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, instance_id: i, severity: critical}
+            exp_annotations: {summary: 'RocksDB writes stopped on a (i)'}
+      - eval_time: 1m
+        alertname: KvcmMetaRocksDBPersistenceFailed
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, instance_id: i, severity: critical}
+            exp_annotations: {summary: 'RocksDB persistence failed on a (i)'}
+      - eval_time: 2m
+        alertname: KvcmMetaRocksDBBackgroundErrors
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: KvcmMetaRocksDBBackgroundErrors
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, instance_id: i, severity: warning}
+            exp_annotations: {summary: 'New RocksDB background errors on a (i)'}
+      - eval_time: 20m
+        alertname: KvcmMetaRocksDBBackgroundErrors
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: KvcmMetaRocksDBCompactionBacklog
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: KvcmMetaRocksDBCompactionBacklog
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: a, replication_group: g, instance_id: i, severity: warning}
+            exp_annotations: {summary: 'Growing RocksDB compaction backlog on a (i)'}
+
+  # During a manual handoff the old primary can hold a lease with its
+  # admission gate closed. A separate target exposes no replication metrics.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="kvcm-meta",instance="a"}'
+        values: '1x6'
+      - series: 'up{job="kvcm-meta",instance="b"}'
+        values: '1x6'
+      - series: 'kvcm_meta_replication_node_phase{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '3x6'
+      - series: 'kvcm_meta_replication_serving_epoch{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '7x6'
+      - series: 'kvcm_meta_replication_accepting_requests{job="kvcm-meta",instance="a",replication_group="g"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: KvcmMetaRoleMetricsMissing
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, instance: b, severity: warning}
+            exp_annotations: {summary: 'Missing replication role metrics on b'}
+      - eval_time: 3m
+        alertname: KvcmMetaUnexpectedLeaderCount
+        exp_alerts:
+          - exp_labels: {job: kvcm-meta, replication_group: g, severity: critical}
+            exp_annotations: {summary: 'Observed 0 serving leaders in g'}

@@ -879,6 +879,14 @@ TEST_F(MetaLocalBackendTest, TestMaintenanceTargetReadAndDeleteDoNotTouchAccessT
     };
     const size_t item_usage_before = get_item_usage();
 
+    CompactLocationsPerKey values;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT, EC_OK}), backend->PeekLocationValues({1, 2, 1}, values));
+    ASSERT_TRUE(values.IsValid(3));
+    EXPECT_EQ(2u, values[0].size());
+    EXPECT_TRUE(values[1].empty());
+    EXPECT_EQ(2u, values[2].size());
+    EXPECT_EQ(access_before, get_last_access_time());
+
     LocationsPerKey selected;
     ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}),
               backend->GetLocationsForMaintenance(nullptr, {1}, {{"loc_first"}}, selected));

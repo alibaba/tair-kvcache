@@ -97,7 +97,8 @@ class ServerRedisFailoverTest(ServerReplicationTestBase):
         found = self._query(1, self.KEY)
         self.assertEqual("OK", self._status(found), found)
         self.assertEqual(locations, found["locations"])
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
+        self._wait_readable_standby(0)
+        self.assertEqual(locations, self._query(0, self.KEY)["locations"])
         self.assertEqual(original, self.redis_replica.hgetall(self.ready_key))
         latest = self._write(1, self.KEY + 2)
 
@@ -139,21 +140,21 @@ class ServerRedisFailoverTest(ServerReplicationTestBase):
         self.coordination[0].promote(self.redis_replica)
         deadline = time.monotonic() + self.lease_ms / 1000
         while time.monotonic() < deadline:
-            before = self._status(self._query(1, self.KEY))
-            new = self._status(self._query(0, self.KEY))
-            after = self._status(self._query(1, self.KEY))
+            before = self._status(self._post(1, "listStorage"))
+            new = self._status(self._post(0, "listStorage"))
+            after = self._status(self._post(1, "listStorage"))
             if before == new == after == "OK":
                 promoted = self.redis_replica.hgetall(self.ready_key)
                 self._write(1, self.KEY + 2)
                 self._write(0, self.KEY + 3)
                 self.fail(
-                    f"overlapping reads and successful writes: old serving epoch {original['epoch']}, "
+                    f"overlapping leader admissions and successful writes: old serving epoch {original['epoch']}, "
                     f"new Ready epoch {promoted['epoch']}, old Redis lease PTTL "
                     f"{self.redis_primary.command('PTTL', self.lock_key)} ms"
                 )
             time.sleep(0.025)
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(1, self.KEY)))
-        self._wait(lambda: self._status(self._query(0, self.KEY)) == "OK")
+        self._assert_write_rejected(1, self.KEY + 4)
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
 
 
 if __name__ == "__main__":

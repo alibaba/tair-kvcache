@@ -210,10 +210,10 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> MetaServiceHttp::D
     context->set_client_ip(GetHttpClientIp(http_conn));
     return DispatchHttpRequest(
         *executor_,
-        [this, context, response, run = std::move(prepare_and_run)]() -> CachedJsonResponse {
+        [this, context, request, response, run = std::move(prepare_and_run)]() -> CachedJsonResponse {
             if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
                 if (leader_guard_before_registry_binding_ &&
-                    (!meta_service_impl_ || !meta_service_impl_->AcceptingLeaderRequests())) {
+                    (!meta_service_impl_ || !meta_service_impl_->AcceptingMetaRequest(*request))) {
                     auto *header = response->mutable_header();
                     header->set_request_id(context->request_id());
                     auto *status = header->mutable_status();

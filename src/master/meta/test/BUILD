@@ -38,6 +38,7 @@ cc_test(
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_indexer_manager",
         "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_replica_store",
         "//src/master/meta:metadata_store_runtime",
         "//src/master/meta:utils",
@@ -449,6 +450,7 @@ cc_test(
         "//src/master/meta:common",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
     ],
 )
 

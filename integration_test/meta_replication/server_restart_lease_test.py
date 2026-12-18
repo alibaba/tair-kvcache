@@ -121,7 +121,7 @@ class ServerRestartLeaseTest(ServerReplicationTestBase):
         self._start(1)
         self._wait(lambda: self._status(self._post(1, "listStorage")) == "SERVER_NOT_LEADER")
         self.assertEqual(old_owner, self._lock_owner())
-        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
+        self._assert_write_rejected(0, self.KEY + 3)
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
         self.assertGreaterEqual((time.monotonic() - observed) * 1000, remaining_ms - 2)
         self.assertNotEqual(old_owner, self._lock_owner())

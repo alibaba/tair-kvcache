@@ -82,8 +82,7 @@ class ServerNetworkTestBase(ServerReplicationTestBase):
         last = None
         for key in range(first_key, first_key + 4):
             last = key, self._write(source, key)
-            rejected = self._query(standby, key)
-            self.assertEqual("SERVER_NOT_LEADER", self._status(rejected), rejected)
+            self._assert_write_rejected(standby, key)
         return last
 
     def _route_recovery_pull(self, source):
@@ -119,6 +118,27 @@ class ServerNetworkTestBase(ServerReplicationTestBase):
 
 
 class ServerNetworkTest(ServerNetworkTestBase):
+    def test_standby_may_return_a_removed_location_until_delete_is_replicated(self):
+        self._boot_pair()
+        original = self._write(1, self.KEY)
+        self._wait(self._caught_up)
+        self._wait_readable_standby(0)
+        links = self._partition_peers()
+        removed = self._post(1, "removeCache", {"instance_id": self.INSTANCE, "block_keys": [self.KEY]}, meta=True)
+        self.assertEqual("OK", self._status(removed), removed)
+        primary = self._query(1, self.KEY)
+        self.assertEqual("OK", self._status(primary), primary)
+        self.assertFalse(primary.get("locations"), primary)
+        self.assertEqual(original, self._query(0, self.KEY)["locations"])
+        self._assert_write_rejected(0, self.KEY)
+        for link in links:
+            link.reconnect()
+        self._wait(lambda: self._caught_up(minimum=3))
+        self._wait_readable_standby(0)
+        standby = self._query(0, self.KEY)
+        self.assertEqual("OK", self._status(standby), standby)
+        self.assertFalse(standby.get("locations"), standby)
+
     def test_unreplicated_successful_writes_can_be_lost_on_primary_crash(self):
         self._boot_pair()
         original = self._write(1, self.KEY)
@@ -139,20 +159,44 @@ class ServerNetworkTest(ServerNetworkTestBase):
 
     def test_bidirectional_peer_partition_keeps_owner_and_catches_up(self):
         self._boot_pair()
-        self._write(1, self.KEY)
+        original = self._write(1, self.KEY)
         self._wait(self._caught_up)
+        self._wait_readable_standby(0)
+        self.assertEqual(original, self._query(0, self.KEY)["locations"])
         links = self._partition_peers()
+        isolated_at = time.monotonic()
         key, expected = self._exercise_primary(1, 0, self.KEY + 1)
         self._wait(lambda: self._isolated_tail(8))
         deadline = time.monotonic() + self.lease_ms / 1000 + 0.3
         while time.monotonic() < deadline:
             self.assertEqual(expected, self._query(1, key)["locations"])
-            self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, key)))
+            self.assertEqual(original, self._query(0, self.KEY)["locations"])
+            stale = self._query(0, key)
+            self.assertEqual("OK", self._status(stale), stale)
+            self.assertFalse(stale.get("locations"), stale)
+            self._assert_write_rejected(0, key)
             time.sleep(0.1)
+
+        # The default contact grace is five seconds. Redis still sees a valid
+        # primary and selected standby, but cannot keep stale reads open alone.
+        def read_grace_expired():
+            health = self._post(0, "checkHealth")
+            self.assertEqual("OK", self._status(health), health)
+            self.assertFalse(health["is_leader"], health)
+            return time.monotonic() - isolated_at >= 5 and not health["read_ready"]
+
+        self._wait(read_grace_expired)
+        self.assertEqual(1, self._node_metric(0, "campaign_eligible"))
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
+        self._assert_write_rejected(0, key)
+        self.assertEqual("OK", self._status(self._post(1, "listStorage")))
+        self.assertEqual(expected, self._query(1, key)["locations"])
         self.assertTrue(self._isolated_tail(8))
         for link in links:
             link.reconnect()
         self._wait(lambda: self._caught_up(minimum=10))
+        self._wait_readable_standby(0)
+        self.assertEqual(expected, self._query(0, key)["locations"])
         self._kill_primary()
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
         self.assertEqual(expected, self._query(0, key)["locations"])
@@ -170,10 +214,12 @@ class ServerNetworkTest(ServerNetworkTestBase):
                 committed.update(zip(keys, pool.map(lambda key: self._write(1, key), keys)))
                 values = self._wait(lambda: self._isolated_tail(2 * len(keys), before))
                 self.assertGreater(values["buffered_records"], 0, values)
-                self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, first)))
+                self._assert_write_rejected(0, first)
                 self.replication[1].reconnect()
                 self._wait(lambda: self._caught_up(minimum=values["published_records"])
                            and self._replication_values()["buffered_records"] == 0)
+                self._wait_readable_standby(0)
+                self.assertEqual(committed[first], self._query(0, first)["locations"])
         self._kill_primary()
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
         for key, location in committed.items():
@@ -189,20 +235,17 @@ class ServerNetworkTest(ServerNetworkTestBase):
         self.coordination[1].disconnect()
 
         def new_owner_ready():
-            new = self._query(0, self.KEY)
-            if self._status(new) != "OK":
+            if self._status(self._post(0, "listStorage")) != "OK":
                 return False
+            new = self._query(0, self.KEY)
+            self.assertEqual("OK", self._status(new), new)
             self.assertEqual(original, new["locations"])
             self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(1, self.KEY)))
             return True
 
         self._wait(new_owner_ready)
         self._exercise_primary(0, 1, self.KEY + 2)
-        rejected = self._post(1, "startWriteCache", {
-            "instance_id": self.INSTANCE, "block_keys": [self.KEY + 10], "write_timeout_seconds": 30
-        }, meta=True)
-        self.assertEqual("SERVER_NOT_LEADER", self._status(rejected), rejected)
-        self.assertFalse(rejected.get("write_session_id"), rejected)
+        self._assert_write_rejected(1, self.KEY + 10)
 
     def test_push_peer_disconnect_keeps_primary_serving_and_reconnects_hot_standby(self):
         self._boot_pair()
@@ -252,22 +295,24 @@ class ServerNetworkTest(ServerNetworkTestBase):
         self._boot_pair()
         self._write(1, self.KEY)
         self._wait(self._caught_up)
+        self._wait_readable_standby(0)
         self.coordination[0].disconnect()
 
         def standby_redis_is_isolated():
             serving = self._query(1, self.KEY)
             self.assertEqual("OK", self._status(serving), serving)
-            rejected = self._query(0, self.KEY)
-            self.assertEqual("SERVER_NOT_LEADER", self._status(rejected), rejected)
-            return self.coordination[0].rejected_connections > 0
+            return self.coordination[0].rejected_connections > 0 and not self._post(0, "checkHealth")["read_ready"]
 
         self._wait(standby_redis_is_isolated)
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
         self._exercise_primary(1, 0, self.KEY + 1)
 
         self.coordination[0].reconnect()
         self._wait(lambda: self._caught_up(minimum=10))
         key, expected = self._exercise_primary(1, 0, self.KEY + 20)
         self._wait(lambda: self._caught_up(minimum=18))
+        self._wait_readable_standby(0)
+        self.assertEqual(expected, self._query(0, key)["locations"])
         self._kill_primary()
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
         found = self._query(0, key)
@@ -330,6 +375,10 @@ class ServerMembershipNetworkTest(ServerNetworkTestBase):
         self._wait(lambda: self._caught_up(minimum=4))
         self._wait(lambda: self._node_metric(0, "campaign_eligible") == 0)
         self._wait(lambda: self._node_metric(2, "campaign_eligible") == 1)
+        self._wait(lambda: not self._post(0, "checkHealth")["read_ready"])
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._query(0, self.KEY)))
+        self._wait_readable_standby(2)
+        self.assertEqual(fresh, self._query(2, self.KEY + 1)["locations"])
         self._kill_primary()
 
         def elected():

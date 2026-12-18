@@ -6,7 +6,7 @@
 
 ## 1. 选主与请求准入
 
-`Server` 通过 `ConfigureFencedElection` 启用带代次的选主。同组节点竞争 Redis 中的 `_TAIR_KVCM_LEADER_KEY/<group_id>`。每个进程有独立的持锁身份，每轮新租约都有新的代次（epoch）。**只有持有有效租约、激活 Ready 且已打开本地请求入口的主节点才能服务。**
+`Server` 通过 `ConfigureFencedElection` 启用带代次的选主。同组节点竞争 Redis 中的 `_TAIR_KVCM_LEADER_KEY/<group_id>`。每个进程有独立的持锁身份，每轮新租约都有新的代次（epoch）。**只有持有有效租约、激活 Ready 且已打开本地请求入口的主节点才能接收写入。** 热备通过独立的 [只读资格](metadata_replication.md#热备只读与-proxy-接入) 承接部分查询。
 
 - **首次启动**。候选节点核对 Registry、Instance 和存储目录。空目录初始化需要明确的 `baseline_id`。`ClaimEpochBootstrap` 在当前租约下原子绑定复制组、基线和首次来源。这个标记不会随租约过期。首次激活前崩溃、更换基线名称或换用空盘都不能重新初始化同一个组。
 - **激活**。`PublishEpochReady` 校验持锁进程和 epoch，记录复制历史与基线。响应超时后按同一身份、代次和内容读回确认。`GetEpochReady` 只返回当前有效租约对应的记录。`GetLastEpochReady` 保留最后激活的历史，供恢复时排除过期副本，不能用来路由请求。
@@ -50,7 +50,7 @@ sequenceDiagram
 - 调用 [Leader Demote](../api/admin_service.md#leader-demote) 发起计划交接。A 暂停新请求、写会话过期处理和调度队列取任务，等待已开始的请求和后台任务结束，再排空索引修改和编码任务。B 的内存追上目标位置且资格复核通过后，A 条件释放租约，无需等待备盘。准备超时且租约仍有效时 A 可恢复服务，继续处理暂停期间到期的会话和排队任务。释放结果未知时应重新发现 Ready。接口返回成功仅表示旧租约已释放。
 - 请求工作线程全部占满、队列存在等待请求且持续一个租期没有出队时，A 探测 B 的资格和内存进度。B 可接管且阻塞仍持续时 A 释放租约，否则保留主权等待工作线程恢复。
 
-调用方应按当前 Ready 地址访问主机。切换期间可能出现连接中断、超时、`SERVICE_NOT_READY` 或 `SERVER_NOT_LEADER`。应重新发现主节点，按请求的幂等性决定是否重试。服务端不会自动重放在途请求或透明恢复旧写会话。
+写入和要求最新结果的查询应发往当前 Ready 主机。热备开始接管时先关闭备机读入口，成为 Ready 主机后再开放读写。切换期间可能出现连接中断、超时、`SERVICE_NOT_READY` 或 `SERVER_NOT_LEADER`。应重新发现主节点，按请求的幂等性决定是否重试。服务端不会自动重放在途请求或透明恢复旧写会话。
 
 ## 3. 备机重启和新机恢复
 
@@ -107,12 +107,63 @@ bazelisk test \
 | `timeout_ms` | 300000 | 单次恢复的总时间预算 |
 | `retry_interval_ms` | 1000 | 恢复检查与重试间隔 |
 | `max_snapshot_bytes` | 1099511627776 | 单个 Instance 的快照传输上限 |
+| `min_free_bytes` | 0 | 下载和安装快照后希望保留的可用字节数。0 仍检查能否容纳快照 |
 | `chunk_bytes` | 1048576 | 下载分块上限，最大 4 MiB |
 | `bytes_per_second` | 67108864 | 恢复下载限速 |
 | `scan_batch_size` | 1000 | 每批扫描的 Key 数，最大 65536 |
 
-以下节点指标使用 `meta_replication.` 前缀。
+### 快照空间检查
 
-- `node_phase` 取 0 至 4，依次表示准备、热备、接管、服务、待恢复。
-- `recovery_state` 取 0 至 3，依次表示空闲、恢复中、完成、失败。`local_recovered` 标记本地恢复状态。
-- `campaign_eligible` 表示参与竞选的资格，`serving_epoch` 表示当前可服务的代次。恢复完成后仍需满足在任副本和授权检查。
+收到每个 Instance 的快照清单后，恢复节点先检查临时目录和 RocksDB 目标目录所在的文件系统。临时目录存放下载文件，安装时需要再复制一份到目标目录。两者在同一文件系统时，可用空间须覆盖两份快照和一份预留空间。分盘时，每个文件系统都要容纳一份快照并留下预留空间。下载校验完成后，安装前会再检查一次目标盘。目标目录尚未创建时检查最近的已存在父目录。
+
+例如，快照 50 GiB，`min_free_bytes=10737418240`（10 GiB），同盘下载前至少需要 110 GiB 可用空间，分盘时各需 60 GiB。检查失败会中止本次快照恢复，清理临时副本并按原流程重试。恢复节点不能凭部分数据接管，当前主机继续服务。
+
+空间检查只约束接收端快照下载和安装。本机直接复用已有 RocksDB 不需要第二份快照。从其他本机目录迁移时，先创建 Checkpoint，再检查能否安装。源端导出、其他进程写入、WAL 增长和 Compaction 都可能消耗空间。检查不会锁定磁盘配额，也不会为了腾空间主动删除有效索引。
+
+### 主备监控
+
+主备分别提供 Admin HTTP `GET /metrics`。接入步骤见 [Prometheus 主备监控](../prometheus-zh_CN.md#主备监控)。下表省略默认的 `kvcm_meta_replication_` 前缀。每个节点都带 `replication_group` 标签，Prometheus 的 `instance` 表示采集目标，`instance_id` 表示缓存实例。
+
+| 指标 | 如何判断 |
+|---|---|
+| `node_phase` | 0 准备，1 热备，2 接管中，3 服务，4 待恢复 |
+| `campaign_eligible` | 1 表示当前具备竞选资格。判断热备时还要看同一节点的 `node_phase=1` |
+| `read_ready` | 1 表示主机或热备可接收白名单查询，与 `CheckHealth.read_ready` 对应。此项不授予写权限 |
+| `serving_epoch`、`accepting_requests` | 正常主机处于阶段 3，服务代次大于 0 且接单开关为 1。计划交接暂停接单时，服务代次仍可能大于 0 |
+| `leader_activations_total`、`leader_activation_failures_total` | 每个进程累计成功激活的次数和取得租约后未能进入服务状态的次数。首次激活也计入成功次数 |
+| `leader_demotions_total{reason}` | 已激活主机降级的次数。原因分为 manual 手动交接、worker_stall 工作线程阻塞、shutdown 正常停机、lease_lost 其他失主 |
+| `handoff_attempts_total`、`handoff_failures_total{reason}` | 手动交接调用次数和失败次数。失败原因包括 busy、not_leader、not_ready、release_unconfirmed、internal |
+| `last_promotion_duration_ms`、`last_handoff_duration_ms` | 最近一次从接受租约到激活或失败的耗时，以及旧主处理手动交接的耗时。两者均不能直接当作客户端中断时间 |
+| `recovery_state`、`local_recovered` | 0 空闲，1 恢复中，2 内存恢复完成，3 失败。后者标记无 Ready 主时成功加载本地基线的状态 |
+| `recovery_attempts_total`、`recovery_failures_total`、`recovery_consecutive_failures` | 本机和远端恢复的累计尝试、累计失败、连续失败次数。成功清零连续失败。等待首次注册或等待有效来源、尚未开始尝试时，次数不会增长 |
+| `recovery_last_failure` | 最近一次失败原因，重试期间保留，成功后清零。见下表 |
+| `recovery_duration_seconds`、`recovery_last_success_timestamp_seconds` | 当前尝试已耗时或最近一次完成的耗时，上次成功的 Unix 秒时间戳。未成功过时为 0 |
+| `recovery_downloaded_bytes`、`recovery_total_bytes` | 本次已下载字节与已知清单字节。按 Instance 累加，后续清单可使总量增加。本机复用时两者可均为 0 |
+| `recovery_finishing`、`recovery_finish_unconfirmed` | 正在与源端确认恢复完成、源端最终确认未收到。内存恢复完成后仍需核验副本身份和竞选资格 |
+
+| 失败码 | 含义 | 失败码 | 含义 |
+|---|---|---|---|
+| 0 | 无失败 | 6 | 基线加载或安装失败 |
+| 1 | 无匹配的本机基线 | 7 | 增量拉取或重放失败 |
+| 2 | 来源或授权失效、协商失败 | 8 | 超过恢复时限 |
+| 3 | 快照导出或传输失败 | 9 | 恢复被取消 |
+| 4 | 可用空间不足或无法确认空间 | 10 | 内部错误 |
+| 5 | 清单或快照校验失败 | 11 | 接收增量的收件箱异常 |
+
+进程被强杀时无法自行记录降级。正常停机事件也可能来不及被抓取。判断频繁切换时结合两端的激活次数、服务代次、接单情况和 `up`。一次成功交接只确认旧主释放租约，运维操作仍应按[交接流程](#进程重启与计划交接)核对新主 Ready 地址。监控采样不能用于选主或请求路由。
+
+### 磁盘与 RocksDB
+
+`kvcm_meta_replication_disk_` 下的 `probe_ok`、`total_bytes`、`available_bytes`、`usage_ratio` 分别表示采样成功、文件系统容量、服务可用字节和水位（1 减去可用比例）。`area=database` 跟随实际打开的库，`replica` 对应配置的备份根目录，`recovery` 对应恢复工作目录。同盘的读数不能相加。采样失败时只保留 `probe_ok=0`，防止上次的可用空间误导排障。
+
+下表省略 `kvcm_meta_rocksdb_` 前缀。主备按缓存实例采集，热接管后继续观察转交的本地库。
+
+| 指标 | 排查用途 |
+|---|---|
+| `stats_available`、`persistent_failure` | 属性采样成功、持久化路径失败或已无盘接管。内存可用和磁盘可用需要分别判断 |
+| `total_sst_bytes`、`live_sst_bytes`、`estimate_live_data_bytes` | SST 总量、当前版本引用的 SST 和有效数据估算。磁盘水位另含 WAL、临时文件及同盘其他数据 |
+| `pending_compaction_bytes`、`level0_files` | 待整理数据量估算及 L0 文件数。持续上升时检查写入速度、磁盘吞吐和剩余空间 |
+| `max_background_jobs`、`running_compactions`、`compaction_pending` | 后台任务配置上限、正在执行的 Compaction 数量和是否有待执行任务 |
+| `write_stopped`、`delayed_write_rate`、`background_errors` | 停写状态、RocksDB 延迟写速率属性（字节/秒）和本次开库以来的后台错误数。重新开库后计数可能重置 |
+
+RocksDB 自行调度 Flush 和 Compaction。若积压持续增长，先看磁盘 I/O、剩余空间与后台错误，再分别调整主备存储 URI 的 [`rocksdb_max_background_jobs`](local_rocksdb_metadata.md#configuration)。增大并发可能抢占前台资源。应提前预留工作空间，避免在空间紧张时强制做全量 Compaction。

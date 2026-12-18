@@ -1246,11 +1246,12 @@ std::pair<ErrorCode, CacheMetaVecWrapper> CacheManager::GetCacheMeta(RequestCont
                                                                      const KeyVector &keys,
                                                                      const TokenIdsVector &tokens,
                                                                      const BlockMask &block_mask,
-                                                                     int32_t detail_level /*TODO*/) {
+                                                                     int32_t detail_level /*TODO*/,
+                                                                     MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(DEBUG, ec, CacheMetaVecWrapper, "get cache meta failed");
     std::vector<CacheLocationMap> location_maps;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchGetLocation);
@@ -1271,8 +1272,8 @@ std::pair<ErrorCode, CacheMetaVecWrapper> CacheManager::GetCacheMeta(RequestCont
     // 先临时只返回map里的第一个 location(不管是不是在serving状态), 将serving状态保存在meta里 这里现在非常 ugly
     CacheLocationVector cache_locations;
     std::vector<std::string> metas;
-    std::map<std::string, std::string> meta;
     for (CacheLocationMap &location_map : location_maps) {
+        std::map<std::string, std::string> meta;
         auto iter = location_map.begin();
         if (iter != location_map.end() && iter->second) {
             cache_locations.push_back(iter->second);
@@ -1464,11 +1465,12 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                                const TokenIdsVector &tokens,
                                const BlockMask &block_mask,
                                int32_t sw_size,
-                               const std::vector<std::string> &location_spec_names) {
+                               const std::vector<std::string> &location_spec_names,
+                               MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, CacheLocationViewVecWrapper, "check input or get meta searcher failed");
     if (query_type == QueryType::QT_UNSPECIFIED) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, CacheLocationViewVecWrapper, "unknown query type");
@@ -1526,12 +1528,12 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     }
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(
-        QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(
+            QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
         event_manager_->Publish(cache_get_event);
     }
     return {ec, CacheLocationViewVecWrapper(std::move(cache_locations))};
@@ -1640,11 +1642,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                          const BlockMask &block_mask,
                                          int32_t sw_size,
                                          const std::vector<std::string> &location_spec_names,
-                                         const std::vector<BackendSelector> &backend_selectors) {
+                                         const std::vector<BackendSelector> &backend_selectors,
+                                         MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, BatchLocationsView, "check input or get meta searcher failed");
     if (query_type != QueryType::QT_BATCH_GET) {
         request_context->error_tracer()->AddErrorMsg("GetCacheLocationsByBackend only supports QT_BATCH_GET");
@@ -1652,7 +1655,8 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
             WARN, EC_BADARGS, BatchLocationsView, "GetCacheLocationsByBackend only supports QT_BATCH_GET");
     }
 
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy =
+        replica ? std::make_unique<StaticWeightSLPolicy>() : genSelectLocationPolicy(request_context, instance_id);
     if (policy == nullptr) {
         request_context->error_tracer()->AddErrorMsg("gen select location policy failed");
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, BatchLocationsView, "gen select location policy failed");
@@ -1694,6 +1698,10 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     }
     std::unordered_set<DataStorageType> selected_backend_types;
     for (const auto &selector : backend_selectors) {
+        if (replica && IsEventReportStorageType(selector.backend_type)) {
+            request_context->error_tracer()->AddErrorMsg("event report visibility requires the leader");
+            return {EC_UNIMPLEMENTED, BatchLocationsView{}};
+        }
         const auto backend_index = ToIndex(selector.backend_type);
         if (selector.backend_type == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
             backend_index >= ToIndex(DataStorageType::COUNT)) {
@@ -1723,15 +1731,16 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     }
 
     LocationsPerKey locations_per_key;
-    ec = meta_searcher->BatchGetBestLocationByBackend(request_context,
-                                                      query_keys,
-                                                      locations_per_key,
-                                                      policy.get(),
-                                                      backend_selectors,
-                                                      location_spec_names,
-                                                      block_mask,
-                                                      GetRequestCheckLocDataExistFunc(instance_id),
-                                                      GetCheckStorageLocationsExistFunc());
+    ec = meta_searcher->BatchGetBestLocationByBackend(
+        request_context,
+        query_keys,
+        locations_per_key,
+        policy.get(),
+        backend_selectors,
+        location_spec_names,
+        block_mask,
+        replica ? CheckLocDataExistFunc{} : GetRequestCheckLocDataExistFunc(instance_id),
+        replica ? MetaSearcher::CheckStorageLocationsExistFunc{} : GetCheckStorageLocationsExistFunc());
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -1764,12 +1773,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
         }
     }
 
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(
-        QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(
+            QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
         event_manager_->Publish(cache_get_event);
     }
 
@@ -1786,11 +1795,12 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
                                                                 QueryType query_type,
                                                                 const KeyVector &keys,
                                                                 const TokenIdsVector &tokens,
-                                                                int32_t sw_size) {
+                                                                int32_t sw_size,
+                                                                MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, int64_t, "check input or get meta searcher failed");
     if (query_type == QueryType::QT_UNSPECIFIED) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, int64_t, "unknown query type");
@@ -1838,11 +1848,11 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
     default:
         break;
     }
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
         event_manager_->Publish(cache_get_event);
     }
     return {ec, cache_location_len};
@@ -5852,9 +5862,23 @@ std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>
 CacheManager::CheckInputAndGetMetaSearcher(RequestContext *request_context,
                                            const std::string &instance_id,
                                            const KeyVector &keys,
-                                           const TokenIdsVector &tokens) const {
+                                           const TokenIdsVector &tokens,
+                                           MetadataReplicaStore *replica) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
+    if (replica) {
+        if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
+            return {EC_SERVICE_NOT_LEADER, nullptr};
+        }
+        const auto instance = registry_manager_->GetInstanceInfo(request_context, instance_id);
+        if (!instance || IsKvMetaInstance(*instance)) {
+            return {EC_INSTANCE_NOT_EXIST, nullptr};
+        }
+        if (keys.empty() && tokens.empty()) {
+            return {EC_BADARGS, nullptr};
+        }
+        return {EC_OK, std::shared_ptr<MetaSearcher>(new MetaSearcher(*replica, instance_id))};
+    }
     auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
     if (!meta_searcher) {
         PREFIX_LOG(WARN, "meta searcher not found");
@@ -5941,12 +5965,15 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                     const std::vector<std::string> &requested_specs) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    const bool replica = meta_searcher->replica_ != nullptr;
+    auto policy =
+        replica ? std::make_unique<StaticWeightSLPolicy>() : genSelectLocationPolicy(request_context, instance_id);
     if (policy == nullptr) {
         return EC_ERROR;
     }
-    const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
-    const auto check_storage_locations_exist = GetCheckStorageLocationsExistFunc();
+    const auto check_loc_data_exist = replica ? CheckLocDataExistFunc{} : GetRequestCheckLocDataExistFunc(instance_id);
+    const auto check_storage_locations_exist =
+        replica ? MetaSearcher::CheckStorageLocationsExistFunc{} : GetCheckStorageLocationsExistFunc();
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
@@ -5971,7 +5998,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
-        if (keys.size() < sw_size || sw_size < 0) {
+        if (sw_size <= 0 || keys.size() < static_cast<size_t>(sw_size)) {
             request_context->error_tracer()->AddErrorMsg("QT_REVERSE_ROLL_SW_MATCH bad args");
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "bad keys size: %zu, %d", keys.size(), sw_size);
         }
@@ -5986,7 +6013,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
         break;
     }
     default:
-        assert(false);
+        return EC_BADARGS;
     }
     if (ec == EC_OK && query_type != QueryType::QT_PREFIX_MATCH) {
         auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);

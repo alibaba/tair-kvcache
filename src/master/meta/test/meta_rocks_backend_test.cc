@@ -145,6 +145,61 @@ TEST_F(MetaRocksBackendTest, CloseRetainsDataAndKeepsInstancesIndependent) {
     EXPECT_EQ("other", properties[0].at("BP#value"));
 }
 
+TEST_F(MetaRocksBackendTest, StorageStatsSampleOpenDatabaseWithoutDrainingWrites) {
+    MetaRocksBackend backend;
+    MetaRocksBackend::StorageStats stats;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&rocksdb_max_background_jobs=4")));
+    EXPECT_FALSE(backend.GetStorageStats(stats));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {1}, {{}}, {{{"BP#value", "new"}}}));
+    ASSERT_TRUE(gate->Entered());
+    auto sample = std::async(std::launch::async, [&] { return backend.GetStorageStats(stats); });
+    const auto state = sample.wait_for(5s);
+    gate->Release();
+    EXPECT_EQ(std::future_status::ready, state);
+    ASSERT_TRUE(sample.get());
+    EXPECT_TRUE(stats.available);
+    EXPECT_FALSE(stats.persistent_failure);
+    EXPECT_EQ(backend.GetDatabasePath(), stats.directory);
+    EXPECT_EQ(4u, stats.max_background_jobs);
+    EXPECT_EQ(0u, stats.write_stopped);
+    EXPECT_EQ(0u, stats.background_errors);
+    ASSERT_TRUE(backend.SyncAll());
+    EXPECT_EQ(1, backend.GetAsyncWriteStats().flush_key_count);
+    ASSERT_EQ(EC_OK, backend.Close());
+    EXPECT_FALSE(backend.GetStorageStats(stats));
+    EXPECT_FALSE(stats.available);
+    EXPECT_TRUE(stats.directory.empty());
+    EXPECT_EQ(0u, stats.max_background_jobs);
+}
+
+TEST_F(MetaRocksBackendTest, StorageStatsIncludeFlushedSstFilesAndDefaultJobLimit) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(EC_OK, backend.Close());
+    rocksdb::Options options;
+    options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+    rocksdb::DB *raw = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, backend.GetDatabasePath(), &raw).ok());
+    std::unique_ptr<rocksdb::DB> database(raw);
+    ASSERT_TRUE(database->Put(rocksdb::WriteOptions{}, "S", "0").ok());
+    rocksdb::FlushOptions flush;
+    flush.wait = true;
+    ASSERT_TRUE(database->Flush(flush).ok());
+    database.reset();
+    ASSERT_EQ(EC_OK, backend.Open());
+    MetaRocksBackend::StorageStats stats;
+    ASSERT_TRUE(backend.GetStorageStats(stats));
+    EXPECT_EQ(static_cast<uint64_t>(options.max_background_jobs), stats.max_background_jobs);
+    EXPECT_GT(stats.level0_files, 0u);
+    EXPECT_GT(stats.live_sst_bytes, 0u);
+    EXPECT_GE(stats.total_sst_bytes, stats.live_sst_bytes);
+}
+
 TEST_F(MetaRocksBackendTest, QueuedJobsShareWalCommitAndKeepSameKeyOrder) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
@@ -439,6 +494,10 @@ TEST_F(MetaRocksBackendTest, WriterIoFailuresRemainVisibleThroughExistingOperati
     EXPECT_EQ((std::vector<ErrorCode>{EC_IO_ERROR}),
               backend.ForceUpsert(nullptr, {2}, {{}}, {{{"BP#value", "rejected"}}}));
     EXPECT_EQ(EC_IO_ERROR, backend.PutMetaData({{"key_count", "1"}}));
+    MetaRocksBackend::StorageStats stats;
+    EXPECT_TRUE(backend.GetStorageStats(stats));
+    EXPECT_TRUE(stats.available);
+    EXPECT_TRUE(stats.persistent_failure);
     EXPECT_EQ(EC_IO_ERROR, backend.Close());
 }
 
@@ -866,6 +925,20 @@ TEST_F(MetaRocksBackendTest, QueueCountAndCapacityParametersMustBeValid) {
         SCOPED_TRACE(parameters);
         MetaRocksBackend backend;
         EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, parameters)));
+    }
+}
+
+TEST_F(MetaRocksBackendTest, BackgroundJobLimitIsBoundedAndStrictlyParsed) {
+    const std::string parameter = "&rocksdb_max_background_jobs=";
+    for (const auto *value : {"", "-1", "0", "1", "65", "4ms", "18446744073709551616"}) {
+        SCOPED_TRACE(value);
+        MetaRocksBackend backend;
+        EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, parameter + value)));
+    }
+    for (const auto *value : {"2", "64"}) {
+        SCOPED_TRACE(value);
+        MetaRocksBackend backend;
+        EXPECT_EQ(EC_OK, backend.Init("instance", Config(root, parameter + value)));
     }
 }
 

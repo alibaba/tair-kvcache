@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
+#include <utility>
 
 #include "src/master/common/error_code.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
@@ -11,6 +14,7 @@ namespace kv_cache_manager {
 
 class CacheManager;
 class LeaderElector;
+class MetadataReplicaStore;
 class MetricsReporter;
 class MetricsRegistry;
 class RequestContext;
@@ -31,6 +35,24 @@ public:
     ~MetaServiceImpl() override = default;
     void SetReadyLeaderProvider(std::function<ErrorCode(NodeEndpointInfo &)> provider) {
         ready_leader_provider_ = std::move(provider);
+    }
+    // Installed before serving. A zero read epoch closes the standby path.
+    void SetReplicaReadProvider(std::shared_ptr<MetadataReplicaStore> store, std::function<uint64_t()> read_epoch) {
+        replica_store_ = std::move(store);
+        replica_read_epoch_ = std::move(read_epoch);
+    }
+    // Share this allowlist with optional routing filters. It does not grant admission.
+    template <typename Request>
+    static constexpr bool IsReplicaQuery(const Request &) {
+        return std::is_same_v<Request, proto::meta::GetCacheLocationRequest> ||
+               std::is_same_v<Request, proto::meta::GetCacheLocationsByBackendRequest> ||
+               std::is_same_v<Request, proto::meta::GetCacheLocationLenRequest> ||
+               std::is_same_v<Request, proto::meta::GetCacheMetaRequest>;
+    }
+
+    template <typename Request>
+    bool AcceptingMetaRequest(const Request &request) const {
+        return AcceptingLeaderRequests() || (IsReplicaQuery(request) && ReplicaReadEpoch() != 0);
     }
 
     // 实现所有MetaService的接口方法
@@ -87,11 +109,21 @@ public:
                            proto::meta::GetHostCacheStateResponse *response);
 
 private:
+    struct Admission {
+        uint64_t epoch = 0;
+        MetadataReplicaStore *replica = nullptr;
+    };
+    uint64_t ReplicaReadEpoch() const noexcept;
+    bool AdmitRequest(bool leader_only, bool replica_query, Admission &admission);
+    bool AdmissionCurrent(const Admission &admission) const noexcept;
+
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetricsReporter> metrics_reporter_;
     std::shared_ptr<LeaderElector> leader_elector_;
     const AccessLogOptions access_log_options_;
     std::function<ErrorCode(NodeEndpointInfo &)> ready_leader_provider_;
+    std::shared_ptr<MetadataReplicaStore> replica_store_;
+    std::function<uint64_t()> replica_read_epoch_;
 };
 
 } // namespace kv_cache_manager

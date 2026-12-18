@@ -12,6 +12,7 @@ cc_library(
         "metadata_replication.h",
         "metadata_replication_codec.h",
         "metadata_replication_grpc.h",
+        "metadata_volume.h",
     ],
     deps = [
         "//src/master/common",

@@ -16,6 +16,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_storage_backend_manager.h"
 #include "src/master/meta/query_executor.h"
 #include "src/master/meta/storage_usage_data.h"
@@ -230,6 +231,8 @@ public:
     // Local container occupancy for monitoring, independent of the persisted logical count.
     size_t GetMaxKeyCount() const noexcept;
     size_t GetMemUsage() const noexcept;
+    // Return true for a RocksDB instance, including diskless takeover. Check out.available for a valid sample.
+    bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
     // Logical location count, maintained with the same consistency boundary as key_count.
     size_t GetLocationCount() const noexcept;
     int64_t GetOldestAccessTime() const noexcept;

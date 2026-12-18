@@ -15,10 +15,12 @@
 #include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/hash_util.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/meta/metadata_replica_store.h"
+#include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -102,6 +104,147 @@ protected:
     std::unique_ptr<CacheManager> manager;
     MetadataReplicationOrigin origin;
 };
+
+TEST_F(CacheManagerHotReplicaTest, StandbyQueriesUseOnlyReplicatedLocationsAndTheRegisteredInstance) {
+    using Query = CacheManager::QueryType;
+    RequestContext context("standby-query");
+    MetadataReplicaStore store({Uri(), 8});
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    const auto &id = origin.instance_id;
+    const auto put = [](KeyType key, CacheLocationStatus status, DataStorageType type) {
+        auto location = std::make_shared<CacheLocation>();
+        location->set_id("first");
+        location->set_type(type);
+        location->set_status(status);
+        location->set_spec_size(1);
+        location->set_location_specs({{"tp0", "nfs://test/block"}});
+        location->set_cache_key_meta("key-meta");
+        EXPECT_TRUE(location->set_location_spec_checksum("tp0", "checksum"));
+        auto fields = RedisLocationCodec().SerializeToFieldMap({{location->id(), location}}, {});
+        return MetadataMutation(MetadataMutationKind::kPut, key, std::move(fields));
+    };
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const CacheManager::TokenIdsVector tokens(128, 1);
+    ASSERT_EQ(EC_OK,
+              store.ApplyBatch(id,
+                               0,
+                               1,
+                               {put(7, CLS_SERVING, nfs),
+                                put(9, CLS_WRITING, nfs),
+                                put(10, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2),
+                                put(hashInt64Vector(0, tokens), CLS_SERVING, nfs)}));
+    auto [ec, batch] = manager->GetCacheLocation(
+        &context, id, Query::QT_BATCH_GET, {7, 8, 9, 10, 7}, {}, BlockMaskOffset{0}, 0, {}, &store);
+    ASSERT_EQ(EC_OK, ec);
+    const auto &locations = batch.cache_locations_view();
+    ASSERT_EQ(5u, locations.size());
+    ASSERT_EQ(1u, locations.front().SpecCount());
+    EXPECT_EQ("nfs://test/block", locations.front().SpecUriString(0));
+    EXPECT_EQ("key-meta", locations.front().cache_key_meta());
+    EXPECT_EQ("checksum", locations.front().SpecChecksum(0));
+    for (size_t i = 1; i <= 3; ++i) {
+        ASSERT_EQ(1u, locations[i].SpecCount());
+        EXPECT_TRUE(locations[i].SpecUriString(0).empty());
+    }
+    EXPECT_EQ("key-meta", locations.back().cache_key_meta());
+    auto [prefix_ec, prefix] =
+        manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {7, 8, 7}, {}, 0, &store);
+    EXPECT_EQ(EC_OK, prefix_ec);
+    EXPECT_EQ(1, prefix);
+    auto [token_ec, token_hits] =
+        manager->GetCacheLocationLen(&context, id, Query::QT_BATCH_GET, {}, tokens, 0, &store);
+    EXPECT_EQ(EC_OK, token_ec);
+    EXPECT_EQ(1, token_hits);
+    auto [window_ec, window] =
+        manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {8, 7, 7}, {}, 2, &store);
+    EXPECT_EQ(EC_OK, window_ec);
+    EXPECT_EQ(2, window);
+    EXPECT_EQ(EC_BADARGS,
+              manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {7}, {}, 0, &store).first);
+
+    auto [meta_ec, meta] = manager->GetCacheMeta(&context, id, {7, 8}, {}, BlockMaskOffset{0}, 0, &store);
+    ASSERT_EQ(EC_OK, meta_ec);
+    ASSERT_EQ(2u, meta.metas().size());
+    EXPECT_NE(std::string::npos, meta.metas()[0].find("first"));
+    EXPECT_NE(std::string::npos, meta.metas()[1].find("CLS_NOT_FOUND"));
+    EXPECT_EQ(std::string::npos, meta.metas()[1].find("first"));
+    const std::vector<BackendSelector> selectors = {{nfs, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+    auto [backend_ec, backend] = manager->GetCacheLocationsByBackend(&context,
+                                                                     id,
+                                                                     Query::QT_BATCH_GET,
+                                                                     {7, 7},
+                                                                     {},
+                                                                     BlockMaskVector{false, true},
+                                                                     0,
+                                                                     {"tp0", "tp0"},
+                                                                     selectors,
+                                                                     &store);
+    ASSERT_EQ(EC_OK, backend_ec);
+    ASSERT_EQ(2u, backend.size());
+    ASSERT_EQ(1u, backend[0].cache_locations_view().size());
+    EXPECT_TRUE(backend[1].cache_locations_view().empty());
+    const std::vector<BackendSelector> reporter = {
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, LocationSelectStrategy::LSS_V6D_PREFIX}};
+    EXPECT_EQ(EC_UNIMPLEMENTED,
+              manager
+                  ->GetCacheLocationsByBackend(
+                      &context, id, Query::QT_BATCH_GET, {10}, {}, BlockMaskOffset{0}, 0, {}, reporter, &store)
+                  .first);
+    EXPECT_EQ(EC_INSTANCE_NOT_EXIST,
+              manager->GetCacheLocationLen(&context, "missing", Query::QT_BATCH_GET, {7}, {}, 0, &store).first);
+
+    ASSERT_EQ(EC_OK, store.ApplyBatch(id, 0, 5, {{MetadataMutationKind::kDelete, 7}}));
+    EXPECT_EQ(0, manager->GetCacheLocationLen(&context, id, Query::QT_BATCH_GET, {7}, {}, 0, &store).second);
+    EXPECT_EQ("nfs://test/block", locations.front().SpecUriString(0));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime(id, runtime));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+              manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {7}, {}, 0, &store).first);
+}
+
+TEST_F(CacheManagerHotReplicaTest, StandbyMatchesOnlyCompleteServingAddresses) {
+    using Query = CacheManager::QueryType;
+    RequestContext context("standby-visibility");
+    MetadataReplicaStore store({Uri(), 8});
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    const auto &id = origin.instance_id;
+    const auto put =
+        [](KeyType key, CacheLocationStatus status, DataStorageType type, std::vector<LocationSpec> specs) {
+            auto location = std::make_shared<CacheLocation>("loc", status, type, specs.size(), specs);
+            auto fields = RedisLocationCodec().SerializeToFieldMap({{"loc", location}}, {});
+            return MetadataMutation(MetadataMutationKind::kPut, key, std::move(fields));
+        };
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const std::vector<LocationSpec> valid = {{"tp0", "nfs://test/block"}};
+    ASSERT_EQ(EC_OK,
+              store.ApplyBatch(id,
+                               0,
+                               1,
+                               {put(1, CLS_SERVING, nfs, valid),
+                                put(2, CLS_WRITING, nfs, valid),
+                                put(3, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, valid),
+                                put(4, CLS_SERVING, nfs, {}),
+                                put(5, CLS_SERVING, nfs, {{"tp0", ""}})}));
+    for (KeyType key : {2, 3, 4, 5}) {
+        SCOPED_TRACE(key);
+        auto [prefix_ec, prefix] =
+            manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {1, key, 1}, {}, 0, &store);
+        ASSERT_EQ(EC_OK, prefix_ec);
+        EXPECT_EQ(1, prefix);
+        auto [window_ec, window] =
+            manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {1, key, 1}, {}, 2, &store);
+        ASSERT_EQ(EC_OK, window_ec);
+        EXPECT_EQ(0, window);
+    }
+    auto [ec, meta] = manager->GetCacheMeta(&context, id, {2, 3, 4, 5}, {}, BlockMaskOffset{0}, 0, &store);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(4u, meta.metas().size());
+    EXPECT_NE(std::string::npos, meta.metas()[0].find("CLS_WRITING"));
+    for (size_t i = 1; i < meta.metas().size(); ++i) {
+        EXPECT_NE(std::string::npos, meta.metas()[i].find("CLS_NOT_FOUND"));
+        EXPECT_FALSE(meta.cache_locations_view()[i].HasSpecs());
+    }
+}
 
 TEST_F(CacheManagerHotReplicaTest, RequiresTheCompleteCompatibleRegistry) {
     EXPECT_EQ(EC_OK, manager->ValidateHotReplica({origin}));

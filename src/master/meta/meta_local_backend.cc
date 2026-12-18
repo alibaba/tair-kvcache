@@ -1289,7 +1289,8 @@ std::vector<ErrorCode> MetaLocalBackend::DeleteLocations(RequestContext *request
 
 ErrorCode MetaLocalBackend::GetForOneKeyForMaintenance(KeyType key,
                                                        CacheLocationMap *out_location_map,
-                                                       std::vector<LocationId> *out_location_ids) {
+                                                       std::vector<LocationId> *out_location_ids,
+                                                       CacheLocationVector *out_values) {
     ErrorCode result = EC_OK;
     const bool found = cache_->ApplyToEntryNoTouch(
         KeyToView(key),
@@ -1309,9 +1310,25 @@ ErrorCode MetaLocalBackend::GetForOneKeyForMaintenance(KeyType key,
                     out_location_ids->push_back(location_id);
                 });
             }
+            if (out_values) {
+                item->ForEachLocation([out_values](const LocationId &, const CacheLocationConstPtr &location) {
+                    out_values->push_back(location);
+                });
+            }
             return 0;
         });
     return found ? result : EC_NOENT;
+}
+
+std::vector<ErrorCode> MetaLocalBackend::PeekLocationValues(const KeyTypeVec &keys,
+                                                            CompactLocationsPerKey &out_locations) noexcept {
+    out_locations.Clear(keys.size(), keys.size());
+    std::vector<ErrorCode> results(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        results[i] = GetForOneKeyForMaintenance(keys[i], nullptr, nullptr, &out_locations.values);
+        out_locations.FinishKey();
+    }
+    return results;
 }
 
 template <bool kNeedStoredTime, typename OnHit, typename OnMiss>

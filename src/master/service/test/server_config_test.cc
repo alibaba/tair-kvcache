@@ -118,6 +118,17 @@ TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
     EXPECT_EQ(256ULL * 1024 * 1024, config.MetaRecoveryInboxBytes());
     EXPECT_EQ(300000u, config.MetaRecoveryTimeoutMs());
     EXPECT_TRUE(config.MetaRecoveryWorkDirectory().empty());
+    EXPECT_EQ(0u, config.MetaRecoveryMinFreeBytes());
+    auto reserve = settings;
+    reserve["kvcm.meta_replication.replica_storage_uri"] = "rocksdb:///data/unused/../meta?persistent_type=rocksdb";
+    reserve["kvcm.meta_recovery.min_free_bytes"] = "8589934592";
+    ASSERT_TRUE(config.Parse("", reserve));
+    EXPECT_EQ(8ULL << 30, config.MetaRecoveryMinFreeBytes());
+    EXPECT_EQ("/data/meta", config.MetaReplicationStorageDirectory());
+    for (const auto *invalid : {"-1", "18446744073709551616", "100MB"}) {
+        reserve["kvcm.meta_recovery.min_free_bytes"] = invalid;
+        EXPECT_FALSE(config.Parse("", reserve));
+    }
     auto staging = settings;
     staging["kvcm.meta_recovery.work_directory"] = "relative";
     EXPECT_FALSE(config.Parse("", staging));

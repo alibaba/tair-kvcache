@@ -220,6 +220,7 @@ protected:
         ASSERT_EQ(proto::replication::OK, response.status().code());
         ASSERT_TRUE(server_->metadata_replication_->AwaitingSourceConfirmation());
         server_->RefreshMetadataRole();
+        ASSERT_FALSE(server_->ReadReady());
         ASSERT_FALSE(server_->metadata_campaign_eligible_.load());
         server_->RefreshMetadataRecovery();
         ASSERT_FALSE(server_->metadata_recovery_attempt_active_.load());
@@ -233,6 +234,7 @@ protected:
         server_->RefreshMetadataRole();
         ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
         ASSERT_TRUE(server_->ValidateMetadataHandoff(origin_));
+        ASSERT_TRUE(server_->ReadReady());
     }
 };
 
@@ -245,6 +247,48 @@ TEST_F(ServerHotStandbyTest, HealthChecksDoNotInterruptCampaignsOrHandoff) {
     }
     EXPECT_TRUE(server_->leader_elector_->campaign_enabled_.load());
     EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    EXPECT_TRUE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, ReadsUseLocalGrantAndNeverConferLeadership) {
+    const MetricsTags tags{{"replication_group", "column"}};
+    server_->ReportMetadataRole();
+    EXPECT_EQ(1, server_->metrics_registry_->GetGauge("meta_replication.read_ready", tags).Get());
+    EXPECT_EQ(0, server_->metrics_registry_->GetGauge("meta_replication.accepting_requests", tags).Get());
+    int lookups = 0;
+    backend_->ready_readback = [&](auto &, auto &, auto &) {
+        ++lookups;
+        return EC_TIMEOUT;
+    };
+    EXPECT_NE(0, server_->StandbyReadGeneration());
+    EXPECT_TRUE(server_->ReadReady());
+    EXPECT_FALSE(server_->meta_impl_->AcceptingLeaderRequests());
+    EXPECT_EQ(0, lookups);
+    server_->RefreshMetadataRole();
+    EXPECT_EQ(1, lookups);
+    EXPECT_FALSE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, GrantExpiresLocallyAndReceiverRevocationClosesReadsImmediately) {
+    server_->metadata_read_deadline_us_.store(server_->leader_elector_->GetLeaseClockTimeUs());
+    EXPECT_FALSE(server_->ReadReady());
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    server_->RefreshMetadataRole();
+    ASSERT_TRUE(server_->ReadReady());
+    server_->metadata_replication_->RevokeReceiver();
+    EXPECT_FALSE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, ReplacementWithdrawsReadsEvenWhileRecoveryIsBusy) {
+    backend_->selected_standby = "replacement-C";
+    std::lock_guard lock(server_->metadata_recovery_mutex_);
+    std::async(std::launch::async, [this] { server_->RefreshMetadataRole(); }).get();
+    EXPECT_FALSE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, PromotionClosesReadsBeforeTheNewLeaderIsReady) {
+    SetPromotionLease(2);
+    EXPECT_FALSE(server_->ReadReady());
 }
 
 TEST_F(ServerHotStandbyTest, UnselectedHealthyCopyStartsRecoveryRatherThanCampaigning) {
@@ -256,6 +300,7 @@ TEST_F(ServerHotStandbyTest, UnselectedHealthyCopyStartsRecoveryRatherThanCampai
     EXPECT_FALSE(server_->leader_elector_->campaign_enabled_.load());
     EXPECT_TRUE(server_->metadata_recovery_attempt_active_.load());
     EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
+    EXPECT_FALSE(server_->ReadReady());
 }
 
 TEST_F(ServerHotRetryTest, LeaseGrantedDuringRecoveryProbeProtectsAdoptedRuntime) {
@@ -269,6 +314,26 @@ TEST_F(ServerHotRetryTest, LeaseGrantedDuringRecoveryProbeProtectsAdoptedRuntime
     EXPECT_FALSE(server_->metadata_cleanup_required_.load());
     EXPECT_EQ(2, server_->leader_elector_->CurrentLeaseEpoch());
     EXPECT_NE(nullptr, server_->cache_manager_->meta_indexer_manager()->GetMetaIndexer("hot-instance"));
+}
+
+TEST_F(ServerHotRetryTest, PausedAdmissionIsVisibleWhileTheServingLeaseIsStillValid) {
+    SetPromotionLease(2);
+    auto &elector = *server_->leader_elector_;
+    elector.lease_epoch_snapshot_.store(2);
+    elector.serving_epoch_.store(2);
+    elector.role_state_.store(RoleState::LEADER);
+    server_->metadata_role_.store(Server::MetadataRole::kServing);
+    server_->meta_impl_->EnableLeaderOnlyRequests();
+    const MetricsTags tags{{"replication_group", "column"}};
+    for (bool paused : {false, true, false}) {
+        server_->meta_impl_->PauseLeaderOnlyAdmission(paused);
+        server_->ReportMetadataRole();
+        EXPECT_EQ(!paused, server_->ReadReady());
+        EXPECT_EQ(paused ? 0 : 1, server_->metrics_registry_->GetGauge("meta_replication.read_ready", tags).Get());
+        EXPECT_EQ(2, server_->metrics_registry_->GetGauge("meta_replication.serving_epoch", tags).Get());
+        EXPECT_EQ(paused ? 0 : 1,
+                  server_->metrics_registry_->GetGauge("meta_replication.accepting_requests", tags).Get());
+    }
 }
 
 TEST_F(ServerHotRetryTest, HandoffTimeoutLeavesActiveWorkerAuthorizedAndResumesQueue) {

@@ -162,7 +162,8 @@ public:
                                                            const KeyVector &keys,
                                                            const TokenIdsVector &tokens,
                                                            const BlockMask &block_mask,
-                                                           int32_t detail_level /*TODO*/);
+                                                           int32_t detail_level /*TODO*/,
+                                                           MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, CacheMetaDetailVec> GetCacheMetaDetail(RequestContext *request_context,
                                                                 const std::string &instance_id,
@@ -179,7 +180,8 @@ public:
                      const TokenIdsVector &tokens,
                      const BlockMask &block_mask,
                      int32_t sw_size,
-                     const std::vector<std::string> &location_spec_names);
+                     const std::vector<std::string> &location_spec_names,
+                     MetadataReplicaStore *replica = nullptr);
 
     ErrorCode ReportOptimizerEvent(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -198,14 +200,16 @@ public:
                                const BlockMask &block_mask,
                                int32_t sw_size,
                                const std::vector<std::string> &location_spec_names,
-                               const std::vector<BackendSelector> &backend_selectors = {});
+                               const std::vector<BackendSelector> &backend_selectors = {},
+                               MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, int64_t> GetCacheLocationLen(RequestContext *request_context,
                                                       const std::string &instance_id,
                                                       QueryType query_type,
                                                       const KeyVector &keys,
                                                       const TokenIdsVector &tokens,
-                                                      int32_t sw_size);
+                                                      int32_t sw_size,
+                                                      MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, StartWriteCacheInfo>
     StartWriteCache(RequestContext *request_context,
@@ -437,7 +441,8 @@ private:
     CheckInputAndGetMetaSearcher(RequestContext *request_context,
                                  const std::string &instance_id,
                                  const KeyVector &keys,
-                                 const TokenIdsVector &tokens) const;
+                                 const TokenIdsVector &tokens,
+                                 MetadataReplicaStore *replica = nullptr) const;
     std::pair<ErrorCode, int64_t> GetBlockSize(RequestContext *request_context, const std::string &instance_id) const;
     void FilterLocationSpecByName(CacheLocationVector &locations, const std::vector<std::string> &location_spec_names);
     ErrorCode CheckLocationSpecGroupNames(RequestContext *request_context,

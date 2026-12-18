@@ -2635,6 +2635,21 @@ MetaStorageBackend::AsyncWriteStats MetaStorageBackendManager::GetAsyncWriteStat
     return stats;
 }
 
+bool MetaStorageBackendManager::GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept {
+    out = {};
+    std::unique_lock lock(lifecycle_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !opened_) {
+        return false;
+    }
+    if (auto *rocks = dynamic_cast<const MetaRocksBackend *>(persistent_backend_.get())) {
+        rocks->GetStorageStats(out);
+        return true;
+    }
+    // A diskless promotion still owns an instance whose RocksDB backup is unavailable.
+    out.persistent_failure = hot_best_effort_backup_;
+    return hot_best_effort_backup_;
+}
+
 size_t MetaStorageBackendManager::GetMemUsage() const noexcept {
     size_t usage = 0;
     if (const auto pipeline = std::atomic_load(&encoding_pipeline_)) {

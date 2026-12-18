@@ -165,7 +165,7 @@ struct MetadataReplicationController::Impl {
         MetadataReplicationOrigin origin;
         std::string session_id;
         std::atomic<bool> failed{false};
-        std::atomic<bool> connected{false};
+        std::atomic<Clock::time_point> last_contact{};
         std::atomic<bool> confirmed{false};
         Clock::time_point confirm_by;
         std::vector<std::unique_ptr<ReceiverLane>> lanes;
@@ -234,6 +234,7 @@ struct MetadataReplicationController::Impl {
     std::atomic<bool> stopped{false};
     std::atomic<bool> receiver_enabled{true};
     std::atomic<uint64_t> receiver_generation{0};
+    std::atomic<uint64_t> read_generation{1};
     std::atomic<uint64_t> recovery_receiver_generation{0};
     std::shared_mutex receiver_memory_mutex;
     std::mutex receiver_mutex;
@@ -647,10 +648,14 @@ struct MetadataReplicationController::Impl {
         return stream && stream->session_id == session ? stream : nullptr;
     }
 
-    void ConfirmReceiver(ReceiverStream &stream) {
-        if (!stream.connected.load()) {
-            stream.connected.store(true);
+    void FailReceiver(ReceiverStream &stream) noexcept {
+        if (!stream.failed.exchange(true)) {
+            ++read_generation;
         }
+    }
+
+    void ConfirmReceiver(ReceiverStream &stream) {
+        stream.last_contact.store(Clock::now());
         if (!stream.confirmed.load() && !stream.confirmed.exchange(true) && callbacks.source_accepted) {
             callbacks.source_accepted(stream.origin);
         }
@@ -804,6 +809,14 @@ bool MetadataReplicationController::StartRecovery(const std::string &source_endp
     }
     return bootstrap->Start(source_endpoint, receiver_endpoint);
 }
+bool MetadataReplicationController::RunLocalRecovery(const std::function<MetadataRecoveryFailure()> &recover) {
+    const auto bootstrap = std::atomic_load(&impl_->bootstrap);
+    return bootstrap && !impl_->stopped.load() && bootstrap->RunLocal(recover);
+}
+bool MetadataReplicationController::CanInstallCheckpoint(const MetadataCheckpoint &checkpoint) const {
+    const auto bootstrap = std::atomic_load(&impl_->bootstrap);
+    return bootstrap && bootstrap->CanInstallCheckpoint(checkpoint);
+}
 void MetadataReplicationController::CancelRecovery() noexcept {
     RevokeReceiver();
     if (const auto bootstrap = std::atomic_load(&impl_->bootstrap))
@@ -934,6 +947,7 @@ void MetadataReplicationController::StopSource() noexcept {
 void MetadataReplicationController::RevokeReceiver() noexcept {
     ++impl_->receiver_generation;
     impl_->receiver_enabled.store(false, std::memory_order_release);
+    ++impl_->read_generation;
     auto directory = std::atomic_load(&impl_->receiver_directory);
     while (directory && directory->revoked) {
         const auto revoked = directory->revoked;
@@ -950,6 +964,23 @@ void MetadataReplicationController::FreezeReceiver() {
 
 bool MetadataReplicationController::HasHealthyReceiverStreams() const {
     return !impl_->stopped.load() && Impl::HealthyReceiverDirectory(std::atomic_load(&impl_->receiver_directory));
+}
+
+uint64_t MetadataReplicationController::ReceiverReadGeneration() const noexcept {
+    return impl_->receiver_enabled.load() && !impl_->stopped.load() ? impl_->read_generation.load() : 0;
+}
+
+bool MetadataReplicationController::HasRecentReceiverContact() const {
+    const auto directory = std::atomic_load(&impl_->receiver_directory);
+    // Keep short disconnects readable, but do not renew an indefinitely stale copy from Redis alone.
+    const auto grace =
+        std::max(impl_->PeerReservationDuration(), std::chrono::milliseconds(impl_->options.retry_interval_ms * 4));
+    const auto cutoff = Clock::now() - grace;
+    return ReceiverReadGeneration() && Impl::HealthyReceiverDirectory(directory) &&
+           std::all_of(directory->streams->begin(), directory->streams->end(), [&](const auto &stream) {
+               const auto contact = stream->last_contact.load();
+               return contact != Clock::time_point{} && contact > cutoff;
+           });
 }
 
 bool MetadataReplicationController::AwaitingSourceConfirmation() const {
@@ -970,7 +1001,8 @@ bool MetadataReplicationController::HasHealthyReceiverStreams(const std::vector<
     }
     for (const auto &origin : expected) {
         const auto found = directory->Find(origin.instance_id);
-        if (!found || (require_connection && !found->connected.load()) || !SameOrigin(found->origin, origin)) {
+        if (!found || (require_connection && found->last_contact.load() == Clock::time_point{}) ||
+            !SameOrigin(found->origin, origin)) {
             return false;
         }
     }
@@ -1159,7 +1191,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
             SetStatus(*response.mutable_status(), wire::STALE_SESSION);
             return;
         }
-        it->second->failed.store(true);
+        impl_->FailReceiver(*it->second);
         SetStatus(*response.mutable_status(), wire::OK);
         return;
     }
@@ -1219,7 +1251,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
     }
     const auto progress = impl_->callbacks.get_progress(origin.instance_id);
     if (!ValidProgress(progress, origin.lane_count)) {
-        stream->failed.store(true);
+        impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "invalid replica progress");
         return;
     }
@@ -1248,6 +1280,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
             return;
         }
         stream->published = true;
+        ++impl_->read_generation;
     }
     SetStatus(*response.mutable_status(), wire::OK);
 }
@@ -1288,14 +1321,14 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
     }
     auto progress = impl_->callbacks.get_progress(request.instance_id());
     if (stream->failed.load() || !ValidProgress(progress, stream->lanes.size())) {
-        stream->failed.store(true);
+        impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
         return;
     }
     const auto memory = progress.first[request.lane_id()];
     const auto last = request.first_sequence() + request.mutations_size() - 1;
     if (memory != std::numeric_limits<uint64_t>::max() && request.first_sequence() > memory + 1) {
-        stream->failed.store(true);
+        impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "replication sequence gap");
         return;
     }
@@ -1316,17 +1349,17 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
         try {
             applied = impl_->callbacks.apply_batch(request.instance_id(), request.lane_id(), memory + 1, mutations);
         } catch (...) {
-            stream->failed.store(true);
+            impl_->FailReceiver(*stream);
             throw;
         }
         if (applied != EC_OK) {
-            stream->failed.store(true);
+            impl_->FailReceiver(*stream);
             SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "replica apply failed");
             return;
         }
         progress = impl_->callbacks.get_progress(request.instance_id());
         if (!ValidProgress(progress, stream->lanes.size()) || progress.first[request.lane_id()] != last) {
-            stream->failed.store(true);
+            impl_->FailReceiver(*stream);
             SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "replica progress did not commit");
             return;
         }
@@ -1376,7 +1409,7 @@ void MetadataReplicationController::GetProgress(const wire::GetProgressRequest &
     }
     const auto progress = impl_->callbacks.get_progress(request.instance_id());
     if (stream->failed.load() || !ValidProgress(progress, stream->lanes.size())) {
-        stream->failed.store(true);
+        impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
         return;
     }
