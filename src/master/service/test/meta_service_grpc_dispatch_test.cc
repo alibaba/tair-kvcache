@@ -117,6 +117,7 @@ std::atomic<bool> block_next_decode{false};
 std::atomic<bool> decode_entered{false};
 std::shared_future<void> release_decode;
 std::atomic<bool> receive_post_entered{false};
+std::atomic<bool> receive_post_completed{false};
 std::shared_future<void> release_receive_post;
 
 std::atomic<bool> block_next_request_push{false};
@@ -272,6 +273,7 @@ void BlockReceivePost(grpc::ServerInterface::RegisteredAsyncRequest *request,
     release_receive_post.wait();
     // The test restores IssueRequest before releasing this registration.
     request->IssueRequest(registered_method, payload, notification_cq);
+    receive_post_completed.store(true);
 }
 
 std::vector<int64_t> KeepMigrationActive(const MigrationManager *, const std::string &instance_id) {
@@ -994,13 +996,26 @@ TEST_P(MetaServiceGrpcDispatchTest, ShutdownDrainsReceiveRegistrationStartedBefo
 TEST_P(MetaServiceGrpcDispatchTest, FullQueueRejectsBeforeReceiveRepostAndContextPreparation) {
     Start(1);
     BlockWorker();
+    // Enqueuing a request precedes reposting its receive. Let the pending RPC
+    // finish that repost before blocking just the rejected RPC's registration.
+    using RegisteredRequest = grpc::ServerInterface::RegisteredAsyncRequest;
+    Stub stub;
+    std::promise<void> release_pending;
+    release_receive_post = release_pending.get_future().share();
+    receive_post_entered.store(false);
+    receive_post_completed.store(false);
+    stub.set(ADDR(RegisteredRequest, IssueRequest), BlockReceivePost);
     auto pending = BeginGetClusterInfo();
+    const bool pending_entered = WaitUntil([] { return receive_post_entered.load(); });
+    stub.reset(ADDR(RegisteredRequest, IssueRequest));
+    release_pending.set_value();
+    ASSERT_TRUE(pending_entered);
+    ASSERT_TRUE(WaitUntil([] { return receive_post_completed.load(); }));
     ASSERT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
+
     std::promise<void> release;
     release_receive_post = release.get_future().share();
     receive_post_entered.store(false);
-    Stub stub;
-    using RegisteredRequest = grpc::ServerInterface::RegisteredAsyncRequest;
     stub.set(ADDR(RegisteredRequest, IssueRequest), BlockReceivePost);
     stub.set(ExtractIpFromPeer, ThrowingExtractIp);
     auto rejected = BeginGetClusterInfo();
