@@ -383,18 +383,33 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    std::stable_sort(
-        unique_specs.begin(), unique_specs.end(), [winner_location = winner.get()](const auto &lhs, const auto &rhs) {
-            if (lhs.first->name() != rhs.first->name()) {
-                return lhs.first->name() < rhs.first->name();
-            }
-            const bool lhs_is_winner = lhs.second == winner_location;
-            const bool rhs_is_winner = rhs.second == winner_location;
-            if (lhs_is_winner != rhs_is_winner) {
-                return lhs_is_winner;
-            }
-            return lhs.second->id() < rhs.second->id();
-        });
+    // A location can contain specs on different providers. Prefer a normal
+    // provider for each duplicate spec, while retaining draining-only specs.
+    // Freeze the classification before sorting; backend state may refresh concurrently.
+    std::unordered_set<const LocationSpec *> draining_specs;
+    for (const auto &[spec, location] : unique_specs) {
+        if (policy.IsDrainingForRead(location->type(), *spec)) {
+            draining_specs.insert(spec);
+        }
+    }
+    std::stable_sort(unique_specs.begin(),
+                     unique_specs.end(),
+                     [winner_location = winner.get(), &draining_specs](const auto &lhs, const auto &rhs) {
+                         if (lhs.first->name() != rhs.first->name()) {
+                             return lhs.first->name() < rhs.first->name();
+                         }
+                         const bool lhs_draining = draining_specs.count(lhs.first) != 0;
+                         const bool rhs_draining = draining_specs.count(rhs.first) != 0;
+                         if (lhs_draining != rhs_draining) {
+                             return !lhs_draining;
+                         }
+                         const bool lhs_is_winner = lhs.second == winner_location;
+                         const bool rhs_is_winner = rhs.second == winner_location;
+                         if (lhs_is_winner != rhs_is_winner) {
+                             return lhs_is_winner;
+                         }
+                         return lhs.second->id() < rhs.second->id();
+                     });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),

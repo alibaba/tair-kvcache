@@ -1,3 +1,5 @@
+#include <set>
+
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
@@ -844,4 +846,107 @@ TEST_F(SelectLocationPolicyTest, TestIsSameDataStorageRejectsCrossType) {
     EXPECT_TRUE(same_storage("bad-uri", "nfs://h:12x"));
     EXPECT_TRUE(same_storage("nfs://h:12x", "nfs:///path"));
     EXPECT_FALSE(same_storage("nfs://h:12x", "nfs://h:12"));
+}
+
+namespace {
+CacheLocationConstPtr Replica(const std::string &id, bool draining, CacheLocationStatus status = CLS_SERVING) {
+    return std::make_shared<CacheLocation>(
+        id,
+        status,
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", draining ? "pace://storage/old" : "pace://storage/new")});
+}
+
+CacheLocationConstPtr Select(const SelectLocationPolicy &policy,
+                             const CacheLocationVector &locations,
+                             CheckLocDataExistFunc check,
+                             std::vector<std::string> &pruned) {
+    return policy.SelectForMatch({locations.begin(), locations.end()}, std::move(check), pruned);
+}
+
+class DrainingReadSelectionTest : public TESTBASE {
+public:
+    void SetUp() override {
+        policy.SetIsDrainingSpecFunc(
+            [](DataStorageType, const LocationSpec &spec) { return spec.uri() == "pace://storage/old"; });
+    }
+    StaticWeightSLPolicy policy;
+    std::vector<std::string> pruned;
+};
+} // namespace
+
+TEST_F(DrainingReadSelectionTest, NormalReplicaWinsInEitherOrderWithoutPruningFallback) {
+    const auto old = Replica("old", true);
+    const auto normal = Replica("normal", false);
+    for (const CacheLocationVector &locations :
+         {CacheLocationVector{old, old, normal}, CacheLocationVector{normal, old, old}}) {
+        for (int i = 0; i < 100; ++i) {
+            EXPECT_EQ(normal, Select(policy, locations, nullptr, pruned));
+            EXPECT_TRUE(pruned.empty());
+        }
+    }
+}
+
+TEST_F(DrainingReadSelectionTest, FallsBackWhenNormalReplicaIsMissingOrNotServing) {
+    const auto old = Replica("old", true);
+    const auto missing = Replica("missing", false);
+    const auto writing = Replica("writing", false, CLS_WRITING);
+    EXPECT_EQ(old,
+              Select(policy, {old, missing, writing}, [](const auto &loc) { return loc.id() != "missing"; }, pruned));
+    EXPECT_EQ((std::vector<std::string>{"missing"}), pruned);
+    EXPECT_EQ(old, Select(policy, {old}, nullptr, pruned));
+    EXPECT_TRUE(pruned.empty());
+}
+
+TEST_F(DrainingReadSelectionTest, AllDrainingReplicasRemainEligibleAndCountForWrites) {
+    const auto a = Replica("a", true);
+    const auto b = Replica("b", true);
+    std::set<std::string> selected;
+    for (int i = 0; i < 200; ++i) {
+        const auto winner = Select(policy, {a, b}, nullptr, pruned);
+        ASSERT_TRUE(winner == a || winner == b);
+        selected.insert(winner->id());
+        EXPECT_TRUE(pruned.empty());
+    }
+    EXPECT_EQ(2u, selected.size());
+    EXPECT_TRUE(policy.ExistsForWrite({{"a", a}}, nullptr, pruned));
+    EXPECT_TRUE(policy.ExistsForWrite({{"a", a}}, {"tp0"}, nullptr, pruned));
+}
+
+TEST_F(DrainingReadSelectionTest, KeepsWeightsWithinNormalPoolAndHonorsZeroWeight) {
+    class IdWeightPolicy : public StaticWeightSLPolicy {
+        uint32_t GetWeight(const CacheLocation &loc) const override {
+            if (loc.id() == "disabled")
+                return 0;
+            return loc.id() == "heavy" ? 100 : 1;
+        }
+    } weighted;
+    weighted.SetIsDrainingSpecFunc(
+        [](DataStorageType, const LocationSpec &spec) { return spec.uri() == "pace://storage/old"; });
+    const auto old = Replica("old", true);
+    const auto disabled = Replica("disabled", false);
+    EXPECT_EQ(old, Select(weighted, {old, disabled}, nullptr, pruned));
+    const auto light = Replica("light", false);
+    const auto heavy = Replica("heavy", false);
+    int heavy_count = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const auto winner = Select(weighted, {old, disabled, light, heavy}, nullptr, pruned);
+        ASSERT_TRUE(winner == light || winner == heavy);
+        heavy_count += winner == heavy;
+    }
+    EXPECT_GT(heavy_count, 900);
+}
+
+TEST_F(DrainingReadSelectionTest, AnyDrainingSpecMakesLocationFallback) {
+    const auto mixed =
+        std::make_shared<CacheLocation>("mixed",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        2,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://storage/new"),
+                                                                  LocationSpec("tp1", "pace://storage/old")});
+    const auto normal = Replica("normal", false);
+    EXPECT_EQ(normal, Select(policy, {mixed, normal}, nullptr, pruned));
+    EXPECT_EQ(mixed, Select(policy, {mixed}, nullptr, pruned));
 }

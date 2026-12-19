@@ -6122,6 +6122,58 @@ TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
     }
 }
 
+TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
+    StaticWeightSLPolicy policy;
+    policy.SetIsDrainingSpecFunc(
+        [](DataStorageType, const LocationSpec &spec) { return spec.uri().find("old") != std::string::npos; });
+    const auto replica = [](const std::string &id, const std::vector<LocationSpec> &specs) {
+        return std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
+    };
+    // Neither location is wholly normal. The merge must prefer a normal URI
+    // independently for tp0/tp1, but retain tp2 which only exists on the old node.
+    auto a = replica("a",
+                     {LocationSpec("tp0", "pace://storage/old0"),
+                      LocationSpec("tp1", "pace://storage/new1"),
+                      LocationSpec("tp2", "pace://storage/old2")});
+    auto b = replica("b", {LocationSpec("tp0", "pace://storage/new0"), LocationSpec("tp1", "pace://storage/old1")});
+    a->set_cache_key_meta("same-meta");
+    b->set_cache_key_meta("same-meta");
+    const KeyVector keys{62900, 62901};
+    CacheLocationMapVector maps{{{"a", a}, {"b", b}}, {{"a", a}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+    const auto check = [&](const CacheLocationConstPtr &location, bool fallback) {
+        ASSERT_TRUE(location);
+        const auto &specs = location->location_specs();
+        ASSERT_EQ(3u, specs.size());
+        EXPECT_EQ(fallback ? "pace://storage/old0" : "pace://storage/new0", specs[0].uri());
+        EXPECT_EQ("pace://storage/new1", specs[1].uri());
+        EXPECT_EQ("pace://storage/old2", specs[2].uri());
+        EXPECT_EQ("same-meta", location->cache_key_meta());
+    };
+    for (int i = 0; i < 20; ++i) {
+        CacheLocationVector ordinary;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, ordinary, &policy));
+        ASSERT_EQ(2u, ordinary.size());
+        check(ordinary[0], false);
+        check(ordinary[1], true);
+        LocationsPerKey by_backend;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(),
+                                                                keys,
+                                                                by_backend,
+                                                                &policy,
+                                                                {{DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                                  LocationSelectStrategy::LSS_WEIGHTED_RANDOM}}));
+        ASSERT_EQ(2u, by_backend.size());
+        ASSERT_EQ(1u, by_backend[0].size());
+        ASSERT_EQ(1u, by_backend[1].size());
+        check(by_backend[0][0], false);
+        check(by_backend[1][0], true);
+    }
+}
+
 TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
     class WinnerPolicy : public StaticWeightSLPolicy {
         uint32_t GetWeight(const CacheLocation &location) const override { return location.id() == "winner" ? 1 : 0; }

@@ -6,6 +6,17 @@ defaults to false. Retain the KVCM logs from before draining through the post-ex
 read window. INFO logging must be enabled. Disable the switch after the experiment:
 these are unsampled, per-block diagnostic records and can be high volume.
 
+Read selection prefers readable PACE replicas on non-draining providers. Only when
+no such replica is eligible does it fall back to a readable draining replica.
+Storage weights still apply within the selected group; draining status does not
+make a replica invalid or eligible for metadata pruning. When locations contribute
+different specs, duplicate spec names prefer a non-draining provider, while
+specs available only on a draining provider remain readable. Both ordinary and
+backend-specific location queries use this preference. Classification uses cached
+Meta node state, so refresh delay and already-issued URIs can still allow reads
+from the old provider. A nonzero drain deadline (including unknown deadline `-1`)
+marks a draining provider; deadline expiration alone does not prove unreachability.
+
 Each `migration_audit ` log line contains a JSON object. `block_key` and GA are
 strings, preserving 64-bit precision. URI userinfo and unrecognized query parameters
 are omitted. GA identity includes storage, node, media/range, address and time;
