@@ -507,6 +507,27 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 `cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
 
+#### 本地索引自动配置
+
+`local` 和 `cached` 的本地索引支持按实例自动计算容量和分片数。两项独立配置，省略时仍分别使用 65536 MiB 和 15 位。更新已有组时保留 URI 中其余连接参数和后端选项。
+
+| 配置位置 | 参数 | 作用 |
+| --- | --- | --- |
+| 实例组存储 URI | `capacity=auto` | 取 Linux cgroup v1/v2 可见的最小有限内存上限乘以 `capacity_ratio`，向下取整到 MiB。没有有限上限或结果不足 1 MiB 时拒绝。 |
+| 实例组存储 URI | `capacity_ratio=0.75` | 每个实例单独使用该比例，默认 0.75。固定容量时忽略此比例。 |
+| 实例组存储 URI | `num_shard_bits=auto` | 按每片至少 2 MiB 选择最大的分片位数，范围 0～19。容量不足 2 MiB 时使用一片。 |
+| Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 该 Master 所有实例组共用的本地索引总预算比例，默认 0.80。 |
+
+两个比例均取大于 0 且不超过 1 的十进制数，最多六位小数。例如在 512 GiB 限额下，默认自动容量为 393216 MiB，自动分片为 17 位（131072 片）。若要在同一 Master 上运行两个等容量实例，可分别使用 `capacity=auto&capacity_ratio=0.40&num_shard_bits=auto`，两者之和正好等于默认总预算。
+
+新建或修改实例组时，`capacity`、`num_shard_bits` 和 `capacity_ratio` 各自最多出现一次，使用未转义的参数名。恢复旧组时，重复参数沿用最后一个值，空值或无法解析的容量和分片位数沿用旧默认值并记录告警。数值越界或自动容量比例非法仍会阻止恢复。
+
+注册新实例时，Master 合计已生效的 LRU 容量、初始化期间预留的容量和本次申请量。同一实例重复注册不会重复计费。超限时，只要任一实例使用自动容量，注册就会返回 `INVALID_ARGUMENT`。全部为固定容量时保留兼容行为，有有限上限且超限时仅告警。总预算只约束 LRU 容量，线程、队列等开销需要另外预留内存。
+
+索引初始化失败后，Master 保留注册记录并释放这次预留的容量。修正组配置后，使用原实例 ID 和相同的注册参数重试，Master 会重新核算预算。重启时若实例暂时无法恢复，后台会继续重试，期间禁止同 ID 的新注册覆盖原记录。
+
+`update_instance_group` 保存原始配置，已有索引保持原容量和分片数。在线调整容器限额不会触发重算。启动恢复时按当时的组配置和限额重新计算，请在重启前确认所有实例的总预算和历史元数据回填空间。用 [get_instance_group](api/admin_service.md#get-instance-group) 查看当前策略，用 [get_instance](api/admin_service.md#get-instance-info) 核对已有索引的实际容量和分片位数。滚动升级时先升级所有 Master 再启用自动配置。
+
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
 `local` 元数据后端可在 `storage_uri` 中单独设置 `num_item_mutex_shard_bits`（默认 16，最大 24）；

@@ -833,6 +833,31 @@ public:
         return location_spec_infos;
     }
 
+    void UpdateIndexBackend(const std::string &type, const std::string &uri) {
+        const auto current = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(current);
+        InstanceGroup updated;
+        ASSERT_TRUE(updated.FromJsonString(current->ToJsonString()));
+        updated.set_version(current->version() + 1);
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageType(type);
+        backend->SetStorageUri(uri);
+        ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated, current->version()));
+    }
+
+    ErrorCode RegisterIndexInstance(const std::string &id) {
+        RequestContext context(id);
+        const auto result = cache_manager_->RegisterInstance(&context,
+                                                             "default",
+                                                             id,
+                                                             64,
+                                                             createLocationSpecInfos(),
+                                                             createModelDeployment(),
+                                                             {},
+                                                             CacheManager::QueryType::QT_UNSPECIFIED);
+        return result.first;
+    }
+
     void EnableTieredMigrationStrategy(const std::string &group_name = "default",
                                        const std::string &source_storage = "hot_01",
                                        const std::string &target_storage = "cold_01",
@@ -1161,6 +1186,70 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
             EXPECT_EQ(true, success_count == error_count);
         }
     }
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    const auto failed = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(failed);
+    EXPECT_FALSE(registry_manager_->GetInstanceCacheSizing(*failed));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
+
+    // A stale 750 MiB reservation would prevent even the first 400 MiB allocation.
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.4");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(400u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+
+    RequestContext remove("remove_before_repair");
+    ASSERT_NE(EC_OK, cache_manager_->RemoveInstance(&remove, "default", "retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    RequestContext retry("remove_after_repair");
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceRechecksBudgetAfterRedisInitFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    UpdateIndexBackend("redis", ""); // The empty URI fails before opening a connection.
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.5");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
+
+    // The peer still owns 500 MiB. The retry fits exactly in the remaining 300 MiB.
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.3");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(300u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+    EXPECT_DOUBLE_EQ(0.3, sizing->capacity_ratio);
 }
 
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
@@ -9075,6 +9164,31 @@ TEST_F(CacheManagerTest, TestCleanupWaitsForForegroundRecoveryWorkers) {
     EXPECT_EQ(1, indexers->gate.calls);
     EXPECT_EQ(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("test_instance"));
     EXPECT_EQ(0, indexers->GetIndexerSize());
+}
+
+TEST_F(CacheManagerTest, RecoveryRechecksIdsPublishedDuringIndexCreation) {
+    ScopedEnv concurrency("kvcm.cache_manager.recover_instance_concurrency", "1");
+    auto indexers = std::make_shared<parallel_recover_stub::BlockingIndexerManager>();
+    CacheManager manager(metrics_registry_, registry_manager_);
+    manager.meta_indexer_manager_ = indexers;
+    manager.meta_searcher_manager_ = std::make_shared<MetaSearcherManager>(registry_manager_, indexers);
+    const auto current = registry_manager_->GetInstanceInfo(request_context_.get(), "test_instance");
+    ASSERT_TRUE(current);
+    InstanceInfo late(*current);
+    late.set_instance_id("late");
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("instance", "late", "late"));
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("late", "late", late.ToJsonString()));
+    registry_manager_->recover_complete_.store(false);
+    auto recovery = std::async(std::launch::async, [&] { return manager.DoRecoverOnce(); });
+    const bool blocked = indexers->gate.WaitForActive(1);
+    const auto registry_result = registry_manager_->DoRecoverOnce();
+    indexers->gate.Release();
+    EXPECT_EQ(EC_ERROR, recovery.get());
+    ASSERT_TRUE(blocked);
+    ASSERT_EQ(EC_OK, registry_result);
+    EXPECT_EQ(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("late"));
+    ASSERT_EQ(EC_OK, manager.DoRecoverOnce());
+    EXPECT_NE(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("late"));
 }
 
 TEST_F(CacheManagerTest, TestRecoveryAndRegistrationShareSearcherInitialization) {

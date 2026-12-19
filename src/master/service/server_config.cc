@@ -279,6 +279,10 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
              return false;
          }
      }},
+    {"kvcm.max_total_capacity_ratio",
+     [](const std::string &value, ServerConfig *config) {
+         return ParseCapacityRatio(value, config->max_total_capacity_ratio_);
+     }},
     {"kvcm.meta_query.worker_count",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_worker_count_);
@@ -645,6 +649,7 @@ void ServerConfig::UpdateDefaultConfig() {
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
     schedule_plan_migration_worker_budget_ = 1;
+    max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;

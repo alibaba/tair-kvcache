@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/master/common/jsonizable.h"
 #include "src/master/config/model_deployment.h"
 
 namespace kv_cache_manager {
+
+class MetaIndexerConfig;
 
 class LocationSpecInfo : public Jsonizable {
 public:
@@ -155,6 +158,10 @@ public:
     const std::vector<LocationSpecGroup> &location_spec_groups() const { return location_spec_groups_; }
     int32_t default_query_type() const { return default_query_type_; }
     State state() const { return state_; }
+    const std::shared_ptr<MetaIndexerConfig> &runtime_index_config() const { return runtime_index_config_; }
+    void set_runtime_index_config(std::shared_ptr<MetaIndexerConfig> config) {
+        runtime_index_config_ = std::move(config);
+    }
     void set_quota_group_name(const std::string &quota_group_name) { quota_group_name_ = quota_group_name; }
     void set_instance_group_name(const std::string &instance_group_name) { instance_group_name_ = instance_group_name; }
     void set_instance_id(const std::string &instance_id) { instance_id_ = instance_id; }
@@ -212,6 +219,8 @@ private:
     std::vector<LocationSpecGroup> location_spec_groups_;
     int32_t default_query_type_{0};
     State state_{State::kServing};
+    // Shared with a pending removal. Rebuilt from the group at recovery, never serialized.
+    std::shared_ptr<MetaIndexerConfig> runtime_index_config_;
 };
 
 using InstanceInfoConstPtr = std::shared_ptr<const InstanceInfo>;

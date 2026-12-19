@@ -345,3 +345,17 @@ cc_test(
         "//src/master/meta:meta_local_backend",
     ],
 )
+
+cc_test(
+    name = "meta_cache_sizing_test",
+    srcs = ["meta_cache_sizing_test.cc"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:cgroup_memory",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
+        "//src/master/meta:meta_local_backend",
+    ],
+)
