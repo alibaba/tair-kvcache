@@ -8,7 +8,7 @@ namespace kv_cache_manager {
 
 RegistryRedisBackend::~RegistryRedisBackend() { client_.reset(); }
 ErrorCode RegistryRedisBackend::Init(const StandardUri &standard_uri) noexcept {
-    client_ = std::make_unique<RedisClient>(standard_uri);
+    client_ = std::make_unique<RedisClientExt>(standard_uri);
     if (!client_ || !client_->Open()) {
         KVCM_LOG_ERROR("registry redis backend fail to open redis client");
         return EC_ERROR;
@@ -39,7 +39,7 @@ ErrorCode RegistryRedisBackend::Load(const std::string &key, std::map<std::strin
 
 ErrorCode RegistryRedisBackend::Save(const std::string &key, const std::map<std::string, std::string> &value) noexcept {
     std::lock_guard<std::mutex> lock(client_mutex_);
-    auto error_codes = client_->Set({config_key_prefix_ + key}, {value});
+    auto error_codes = client_->RedisClient::Set({config_key_prefix_ + key}, {value});
     assert(error_codes.size() == 1);
     return error_codes[0];
 }
@@ -60,6 +60,28 @@ RegistryRedisBackend::UpsertField(const std::string &key, const std::string &fie
 ErrorCode RegistryRedisBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
     std::lock_guard<std::mutex> lock(client_mutex_);
     return client_->DeleteFields({config_key_prefix_ + key}, {{field}})[0];
+}
+
+ErrorCode RegistryRedisBackend::CompareInstanceField(const std::string &key,
+                                                     const std::string &id,
+                                                     const std::string &expected,
+                                                     const std::string &desired) {
+    static const std::string script = R"(
+        local current = redis.call('HGET', KEYS[1], ARGV[1]) or ''
+        if current == ARGV[3] then return 'ok' end
+        if current == '' and ARGV[2] ~= '' then return 'missing' end
+        if current ~= ARGV[2] then return 'stale' end
+        if ARGV[3] == '' then redis.call('HDEL', KEYS[1], ARGV[1])
+        else redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]) end
+        return 'ok'
+    )";
+    std::lock_guard lock(client_mutex_);
+    std::string result;
+    const auto ec = client_->Eval(script, {config_key_prefix_ + key}, {id, expected, desired}, result);
+    if (ec != EC_OK || result == "ok") {
+        return ec;
+    }
+    return result == "missing" ? EC_NOENT : EC_MISMATCH;
 }
 
 } // namespace kv_cache_manager

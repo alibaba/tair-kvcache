@@ -400,6 +400,14 @@ def revisit_interval_buckets_value(value: str) -> str:
     return ",".join(token.strip() for token in value.split(","))
 
 
+def idle_timeout_seconds_value(value):
+    if isinstance(value, str):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= (1 << 63) - 1:
+        raise ValueError("idle timeout must be a non-negative int64")
+    return value
+
+
 class InstanceGroup(JsonData):
     def __init__(self,
                  name: str,
@@ -417,6 +425,7 @@ class InstanceGroup(JsonData):
                  adaptive_reclaim_locations_scale: float = 0.0,
                  adaptive_reclaim_bytes_scale: float = 0.0,
                  adaptive_reclaim_decay_factor: float = 0.0,
+                 empty_instance_idle_timeout_seconds=None,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -429,6 +438,7 @@ class InstanceGroup(JsonData):
         self._extra_info = extra_info
         self._event_report_storage_candidates = event_report_storage_candidates or []
         self._revisit_interval_buckets = revisit_interval_buckets
+        self._empty_instance_idle_timeout_seconds = empty_instance_idle_timeout_seconds
         self._adaptive_reclaim_enabled = adaptive_reclaim_enabled
         self._adaptive_reclaim_locations_scale = adaptive_reclaim_locations_scale
         self._adaptive_reclaim_bytes_scale = adaptive_reclaim_bytes_scale
@@ -460,6 +470,9 @@ class InstanceGroup(JsonData):
                 parse_bucket_boundaries(self._revisit_interval_buckets)
             except ValueError as exc:
                 raise RuntimeError(f"revisit_interval_buckets invalid: {exc}") from exc
+        if self._empty_instance_idle_timeout_seconds is not None:
+            self._empty_instance_idle_timeout_seconds = idle_timeout_seconds_value(
+                self._empty_instance_idle_timeout_seconds)
         self._instance_group_quota.check()
         self._cache_config.check()
 
@@ -485,6 +498,8 @@ class InstanceGroup(JsonData):
             data["adaptive_reclaim_decay_factor"] = float(self._adaptive_reclaim_decay_factor)
         if self._event_report_storage_candidates:
             data["event_report_storage_candidates"] = self._event_report_storage_candidates
+        if self._empty_instance_idle_timeout_seconds is not None:
+            data["empty_instance_idle_timeout_seconds"] = str(self._empty_instance_idle_timeout_seconds)
         return data
 
     @classmethod
@@ -513,7 +528,8 @@ class InstanceGroup(JsonData):
                    revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled", True),
                    float(json_data.get("adaptive_reclaim_locations_scale", 0.0)),
                    float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)),
-                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)))
+                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)),
+                   json_data.get("empty_instance_idle_timeout_seconds"))
 
 # create or update
 
@@ -559,6 +575,13 @@ def parse_instance_group_args(is_create: bool):
         type=int,
         default=100 if is_create else argparse.SUPPRESS,
         help="max_instance_count"
+    )
+
+    parser.add_argument(
+        "--empty_instance_idle_timeout_seconds",
+        type=idle_timeout_seconds_value,
+        default=argparse.SUPPRESS,
+        help="Seconds of inactivity before an empty instance may be reclaimed. 0 disables reclaim."
     )
 
     parser.add_argument(

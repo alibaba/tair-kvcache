@@ -319,6 +319,10 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<CacheManager> cache_manager,
     , leader_elector_(std::move(leader_elector))
     , access_log_options_(access_log_options) {}
 
+std::shared_ptr<void> MetaServiceImpl::TrackIdleInstanceRequest(const std::string &instance_id, bool *closing) {
+    return cache_manager_->TrackIdleInstanceRequest(instance_id, closing);
+}
+
 void MetaServiceImpl::RegisterInstance(RequestContext *request_context,
                                        const proto::meta::RegisterInstanceRequest *request,
                                        proto::meta::RegisterInstanceResponse *response) {
@@ -393,7 +397,7 @@ void MetaServiceImpl::RegisterInstance(RequestContext *request_context,
                                          static_cast<CacheManager::QueryType>(request->default_query_type()));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(ec_info == EC_SERVICE_NOT_READY ? proto::meta::SERVICE_NOT_READY : ToMetaPbError(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to register instance, instance_group: " + request->instance_group() +
                             ", instance_id: " + request->instance_id() +
@@ -940,6 +944,14 @@ void MetaServiceImpl::GetClusterInfo(RequestContext *request_context,
     if (!leader_elector_) {
         status->set_code(proto::meta::SERVICE_NOT_READY);
         status->set_message("Leader elector not initialized");
+        request_context->set_status_code(status->code());
+        return;
+    }
+
+    if (!request->instance_id().empty() && !leader_elector_->IsLeader() &&
+        cache_manager_->RecordIdleDiscovery(request->instance_id()) != EC_OK) {
+        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_message("instance discovery temporarily unavailable");
         request_context->set_status_code(status->code());
         return;
     }

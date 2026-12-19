@@ -350,13 +350,34 @@ private:
             // lock, so all preparation that can block belongs on a worker.
             call->request_context = std::make_shared<RequestContext>(call->request.trace_id());
             call->request_context->set_client_ip(ExtractIpFromPeer(call->context.peer()));
+            bool closing = false;
+            constexpr bool cache_request =
+                std::is_same_v<decltype(call->response.value.header().status().code()), proto::meta::ErrorCode>;
+            std::shared_ptr<void> visit;
+            if constexpr (cache_request) {
+                visit = owner_->service_->meta_service_impl_->TrackIdleInstanceRequest(
+                    call->request.instance_id(),
+                    std::is_same_v<Request, proto::meta::GetClusterInfoRequest> ? nullptr : &closing);
+            }
             ServiceRequestExecutor::Request task;
-            task.run = [this, call](ServiceRequestExecutor::CompletionToken completion) {
+            task.run = [this, call, visit = std::move(visit), closing](
+                           ServiceRequestExecutor::CompletionToken completion) {
+                static_cast<void>(visit);
                 if (const auto *reason = StopReason(*call)) {
                     Finish(call, *reason);
                     return;
                 }
                 auto *context = call->request_context.get();
+                if constexpr (cache_request) {
+                    if (closing) {
+                        auto *header = call->response.value.mutable_header();
+                        header->set_request_id(context->request_id());
+                        header->mutable_status()->set_code(proto::meta::INSTANCE_NOT_EXIST);
+                        header->mutable_status()->set_message("instance removal in progress");
+                        Finish(call, grpc::Status::OK);
+                        return;
+                    }
+                }
                 const grpc::Status *reason = nullptr;
                 try {
                     Response &response = call->response.value;
