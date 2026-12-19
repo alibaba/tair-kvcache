@@ -88,6 +88,19 @@ def _fake_vipserver_module() -> Any:
     return module
 
 
+class _UnimplementedVipserverServiceDiscovery:
+    """Placeholder test double that mirrors the open-source stub behavior."""
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("VIPServer service discovery not available")
+
+
+def _unimplemented_vipserver_module() -> Any:
+    module: Any = ModuleType(_VIPSERVER_MODULE)
+    module.VipserverServiceDiscovery = _UnimplementedVipserverServiceDiscovery
+    return module
+
+
 class TestParseUrl(unittest.TestCase):
     def test_empty_returns_none(self):
         self.assertIsNone(_parse_url(""))
@@ -153,8 +166,22 @@ class TestCreateServiceDiscovery(unittest.TestCase):
         self.assertIsNone(create_service_discovery("nacos://my.svc"))
 
     def test_vipserver_unimplemented(self):
-        # py_connector 暂无 VIPServer 实现，应当返回 None 而不是抛异常
-        self.assertIsNone(create_service_discovery("vipserver://pace.meta.vipserver"))
+        # 占位实现抛出 NotImplementedError 时应当返回 None 而不是抛异常
+        with patch.dict(  # ty: ignore[unresolved-attribute]
+            sys.modules, {_VIPSERVER_MODULE: _unimplemented_vipserver_module()}
+        ):
+            self.assertIsNone(
+                create_service_discovery("vipserver://pace.meta.vipserver")
+            )
+
+    def test_vipserver_import_error_returns_none(self):
+        # 缺少内部插件导致 ImportError 时应当返回 None
+        with patch.dict(  # ty: ignore[unresolved-attribute]
+            sys.modules, {_VIPSERVER_MODULE: None}
+        ):
+            self.assertIsNone(
+                create_service_discovery("vipserver://pace.meta.vipserver")
+            )
 
     def test_static_url_success(self):
         discovery: Any = create_service_discovery(
