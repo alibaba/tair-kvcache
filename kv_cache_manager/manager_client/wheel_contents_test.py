@@ -26,6 +26,7 @@ class WheelContentsTest(unittest.TestCase):
             "kv_cache_manager/py_connector/common/static_service_discovery.py",
             "tair_kvcache_plugins/__init__.py",
             "tair_kvcache_plugins/spectrum_service_discovery.py",
+            "tair_kvcache_plugins/vipserver_service_discovery.py",
         }
         runtime_python_files = {name for name in self.names if name.endswith(".py")}
         self.assertEqual(expected_files, runtime_python_files)
