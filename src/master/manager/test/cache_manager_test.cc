@@ -2164,6 +2164,102 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupNamesWithTokenIdsOnly) {
     ASSERT_NE(EC_OK, ec_bad);
 }
 
+TEST_F(CacheManagerTest, TestStartWriteCacheChecksFilteredQuota) {
+    const std::string instance = "quota_specs";
+    const std::vector<LocationSpecInfo> specs{{"attn", 1024}, {"state", 2048}};
+    const std::vector<LocationSpecGroup> groups{{"attn", {"attn"}}, {"full", {"attn", "state"}}};
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(request_context_.get(),
+                                     "default",
+                                     instance,
+                                     64,
+                                     specs,
+                                     createModelDeployment(),
+                                     groups,
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
+                  .first);
+    auto group = registry_manager_->instance_group_configs_.at("default");
+    auto quota = group->quota();
+    quota.set_capacity(4096);
+    group->set_quota(quota);
+    auto reclaim = group->cache_config()->reclaim_strategy();
+    ASSERT_NE(nullptr, reclaim);
+    reclaim->set_trigger_strategy(TriggerStrategy{0, 1.0});
+    const auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance);
+    ASSERT_NE(nullptr, indexer);
+    auto write = [&](const CacheManager::KeyVector &keys, const std::vector<std::string> &names) {
+        return cache_manager_->StartWriteCache(request_context_.get(), instance, keys, {}, names, 600);
+    };
+
+    // Neither the first oversized batch nor a later oversized increment can consume space.
+    EXPECT_NE(EC_OK, write({1, 2}, {}).first);
+    EXPECT_EQ(0u, indexer->GetStorageUsage());
+    ASSERT_EQ(EC_OK, write({1}, {"full"}).first);
+    EXPECT_EQ(3072u, indexer->GetStorageUsage());
+    EXPECT_NE(EC_OK, write({2}, {"full"}).first);
+    EXPECT_EQ(3072u, indexer->GetStorageUsage());
+
+    // Key 1 is already present. The selected spec of key 2 fits exactly.
+    auto [fit_ec, fit] = write({1, 2}, {"full", "attn"});
+    ASSERT_EQ(EC_OK, fit_ec);
+    EXPECT_EQ(1u, fit.locations().cache_locations_view().size());
+    EXPECT_EQ(4096u, indexer->GetStorageUsage());
+    auto [skip_ec, skipped] = write({1, 2}, {"full", "attn"});
+    EXPECT_EQ(EC_OK, skip_ec);
+    EXPECT_TRUE(skipped.locations().cache_locations_view().empty());
+    EXPECT_NE(EC_OK, write({3}, {"attn"}).first);
+
+    // Aborting the exact-fit write releases its usage asynchronously and allows a retry.
+    ASSERT_EQ(
+        EC_OK,
+        cache_manager_->FinishWriteCache(request_context_.get(), instance, fit.write_session_id(), BlockMaskOffset{0}));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (indexer->GetStorageUsage() != 3072u && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(3072u, indexer->GetStorageUsage());
+    ASSERT_EQ(EC_OK, write({2}, {"attn"}).first);
+    EXPECT_EQ(4096u, indexer->GetStorageUsage());
+
+    quota.set_capacity(-1);
+    group->set_quota(quota);
+    EXPECT_EQ(EC_OK, write({3, 4}, {}).first);
+}
+
+TEST_F(CacheManagerTest, TestStartWriteCacheAllowsCrossingAutomaticReclaimWatermark) {
+    constexpr int64_t mib = 1024 * 1024;
+    const std::string instance = "quota_reclaim";
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(request_context_.get(),
+                                     "default",
+                                     instance,
+                                     64,
+                                     {{"block", 3 * mib}},
+                                     createModelDeployment(),
+                                     {},
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
+                  .first);
+    auto group = registry_manager_->instance_group_configs_.at("default");
+    auto quota = group->quota();
+    quota.set_capacity(8 * mib);
+    group->set_quota(quota);
+    const auto reclaim = group->cache_config()->reclaim_strategy();
+    ASSERT_NE(nullptr, reclaim);
+    reclaim->set_reclaim_policy(ReclaimPolicy::POLICY_LRU);
+    reclaim->set_trigger_strategy(TriggerStrategy{0, 0.8});
+    const auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance);
+    ASSERT_NE(nullptr, indexer);
+
+    ASSERT_EQ(EC_OK, cache_manager_->StartWriteCache(request_context_.get(), instance, {1, 2}, {}, {}, 600).first);
+    ASSERT_EQ(6 * mib, indexer->GetStorageUsage());
+    // 6 MiB is below the 6.4 MiB watermark. The next block must enter to trigger reclaim.
+    ASSERT_EQ(EC_OK, cache_manager_->StartWriteCache(request_context_.get(), instance, {3}, {}, {}, 600).first);
+    EXPECT_EQ(9 * mib, indexer->GetStorageUsage());
+    EXPECT_NE(EC_OK, cache_manager_->StartWriteCache(request_context_.get(), instance, {4}, {}, {}, 600).first);
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCacheRecordWriteBytes) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     ASSERT_EQ(expected,
