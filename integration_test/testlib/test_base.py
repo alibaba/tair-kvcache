@@ -52,9 +52,13 @@ class TestBase(object):
         # $sysctl net.ipv4.ip_local_port_range
         # net.ipv4.ip_local_port_range = 20000    60999
         available_range_from = 10000
-        available_range_to = 19999
+        # Keep both the primary listeners and the debug listener (HTTP + 3000)
+        # below the ephemeral range. Align all buckets to a guard and four ports.
+        available_range_to = 19999 - 3000
+        group_width = 5
         part_cnt = 16
         part_offset = (available_range_to - available_range_from + 1) // part_cnt
+        part_offset -= part_offset % group_width
         hash_value = hash(hash_str)
         part_id = hash_value % part_cnt
         range_from = available_range_from + part_offset * part_id
