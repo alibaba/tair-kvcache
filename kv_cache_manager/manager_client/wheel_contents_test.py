@@ -26,6 +26,7 @@ class WheelContentsTest(unittest.TestCase):
             "kv_cache_manager/py_connector/common/static_service_discovery.py",
             "stub_source/kv_cache_manager/py_connector/common/__init__.py",
             "stub_source/kv_cache_manager/py_connector/common/spectrum_service_discovery.py",
+            "stub_source/kv_cache_manager/py_connector/common/vipserver_service_discovery.py",
         }
         runtime_python_files = {name for name in self.names if name.endswith(".py")}
         self.assertEqual(expected_files, runtime_python_files)
