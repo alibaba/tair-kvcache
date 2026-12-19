@@ -17,6 +17,7 @@
 #include "kv_cache_manager/client/src/internal/sdk/sdk_factory.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_interface.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_wrapper.h"
+#include "kv_cache_manager/client/src/transfer_client_impl.h"
 #include "src/master/common/lock_free_thread_pool.h"
 #include "src/master/common/unittest.h"
 #include "src/master/data_storage/data_storage_uri.h"
@@ -112,17 +113,15 @@ private:
     std::string root_path_;
 };
 
-TEST_F(SdkWrapperTest, ExactObjectPolicyIsOnlyInjectedWhenRequested) {
-    for (const bool exact : {false, true}) {
-        auto config = CreateTestClientConfig();
-        SdkWrapper wrapper;
-        ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_, nullptr, true, exact));
-        const auto backend = config->sdk_wrapper_config()->GetSdkBackendConfig(DataStorageType::DATA_STORAGE_TYPE_NFS);
-        ASSERT_NE(nullptr, backend);
-        EXPECT_EQ(exact, backend->exact_object_sizes());
-        EXPECT_EQ(config->location_spec_infos(), backend->spec_byte_sizes_per_block());
-        EXPECT_EQ(std::string::npos, backend->ToJsonString().find("exact_object_sizes"));
-    }
+TEST_F(SdkWrapperTest, RangeOffsetsMustMatchUriCount) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+    EXPECT_EQ(ER_INVALID_PARAMS, wrapper.TransferRanges(TransferDirection::Write,
+              {DataStorageUri("file://test/data")}, BlockBuffers(1), {}, 0));
+    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, wrapper.TransferRanges(TransferDirection::Write,
+              {DataStorageUri("pace://pool/1"), DataStorageUri("file://nfs_test/data")}, BlockBuffers(2), {0, 0}, 0));
+    EXPECT_EQ(ER_SERVICE_UNSUPPORTED, wrapper.TransferRanges(TransferDirection::Read,
+              {DataStorageUri("pace://nfs_test/1")}, BlockBuffers(1), {0}, 0));
 }
 
 TEST_F(SdkWrapperTest, TestInit) {
@@ -197,7 +196,8 @@ extern "C" ssize_t __wrap_readlink(const char *path, char *target, size_t size) 
 }
 
 TEST_F(SdkWrapperTest, TestPrepareSharedMemoryRegistrationAcceptsErdmaBuffer) {
-    std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), &fclose);
+    const auto close_file = [](FILE *f) { fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
     ASSERT_NE(file, nullptr);
     const auto &span = *init_params_.regist_span;
     SharedMemoryRegistration registration{span.base, span.size, fileno(file.get())};
@@ -684,6 +684,7 @@ TEST_F(SdkWrapperMultiStorageTest, TestGroupBySdk) {
 
 // 可控 fake SDK：记录 Get/Put 调用，可注入延迟；Init 观测 wrapper 注入的静态预算。
 struct FakeSdkControl {
+    int drain_grace_ms = 0;
     std::atomic<int> get_call_count{0};
     std::atomic<int> put_call_count{0};
     std::atomic<int> get_delay_ms{0}; // Get 内的睡眠时长（模拟慢 I/O）
@@ -748,7 +749,6 @@ public:
 protected:
     ClientErrorCode Alloc(const std::vector<DataStorageUri> &, std::vector<DataStorageUri> &) override { return ER_OK; }
 
-private:
     std::shared_ptr<FakeSdkControl> ctrl_;
 };
 
@@ -822,6 +822,353 @@ bool WaitForTrue(const std::function<bool()> &cond, int max_retry = 300) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return false;
+}
+
+class SynchronousFakeSdk : public FakeSdk {
+public:
+    SynchronousFakeSdk(std::shared_ptr<FakeSdkControl> ctrl, int64_t decision_ms, ReadSafetyQuery query = {})
+        : FakeSdk(std::move(ctrl)), decision_ms_(decision_ms), query_(std::move(query)) {}
+    bool UsesSynchronousHostRead(const BlockBuffers &) const override { return true; }
+    int ReadDrainGraceMs() const override { return ctrl_->drain_grace_ms; }
+    SynchronousReadResult GetSynchronousHost(const std::vector<DataStorageUri> &uris,
+                                             const BlockBuffers &buffers, int64_t deadline_ms) override {
+        return {GetWithDeadline(uris, buffers, deadline_ms), decision_ms_};
+    }
+    ClientErrorCode GetWithReadSafety(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                                      int64_t deadline_ms, ReadSafetyQuery &query, int64_t *decision_ms) override {
+        if (decision_ms) *decision_ms = decision_ms_;
+        query = query_;
+        return GetWithDeadline(uris, buffers, deadline_ms);
+    }
+
+private:
+    int64_t decision_ms_;
+    ReadSafetyQuery query_;
+};
+
+TEST_F(SdkWrapperTest, SynchronousGetCancelsQueuedGroupsOnDeadlineOrPartialAdmission) {
+    using namespace std::chrono_literals;
+    // One group fits. A larger batch hits a full queue during submission,
+    // after the initial capacity check has passed.
+    for (const size_t count : {1u, 8u}) {
+        SCOPED_TRACE(count);
+        auto config = MakeClientConfigWithTimeouts(2000, 10000);
+        config->sdk_wrapper_config()->set_thread_num(1);
+        config->sdk_wrapper_config()->set_queue_size(1);
+        SdkWrapper wrapper;
+        ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_));
+        auto ctrl = std::make_shared<FakeSdkControl>();
+        std::vector<DataStorageUri> uris;
+        for (size_t i = 0; i < count; ++i) {
+            const auto host = "queued" + std::to_string(i);
+            wrapper.sdk_map_[host] = std::make_shared<SynchronousFakeSdk>(ctrl, 0);
+            uris.emplace_back("file://" + host + "/test?blkid=0&size=1024");
+        }
+        std::weak_ptr<SdkInterface> queued_sdk = wrapper.sdk_map_.at("queued0");
+        std::promise<void> started, release;
+        auto blocker = wrapper.wait_task_thread_pool_->async([&] {
+            started.set_value();
+            release.get_future().wait_for(10s);
+        });
+        started.get_future().wait();
+        auto result = std::async(std::launch::async, [&] {
+            TransferTraceInfo trace;
+            trace.read_execution_id = "queued";
+            return wrapper.Get(uris, BlockBuffers(count), count == 1 ? SteadyClockMs() + 200 : 0, &trace);
+        });
+        const auto status = result.wait_for(2s);
+        EXPECT_EQ(std::future_status::ready, status);
+        if (status == std::future_status::ready) {
+            EXPECT_TRUE(wrapper.wait_task_thread_pool_->isFull());
+            EXPECT_TRUE(wrapper.read_recovery_.empty());
+            wrapper.sdk_map_.erase("queued0");
+            EXPECT_TRUE(queued_sdk.expired());
+        }
+        release.set_value();
+        blocker.get();
+        EXPECT_EQ(count == 1 ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_ERROR_BUFFER_SAFE, result.get());
+        wrapper.wait_task_thread_pool_->waitFinish();
+        EXPECT_EQ(0, ctrl->get_call_count.load());
+    }
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetSkipsQueuedGroupWhenRunningPeerFails) {
+    using namespace std::chrono_literals;
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    config->sdk_wrapper_config()->set_thread_num(2);
+    config->sdk_wrapper_config()->set_queue_size(3);
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_));
+    auto a = std::make_shared<FakeSdkControl>();
+    auto b = std::make_shared<FakeSdkControl>();
+    auto c = std::make_shared<FakeSdkControl>();
+    std::promise<void> release_a, release_b;
+    a->allow_get_return = release_a.get_future().share();
+    b->allow_get_return = release_b.get_future().share();
+    a->get_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, SteadyClockMs());
+    wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, 0);
+    wrapper.sdk_map_["c"] = std::make_shared<SynchronousFakeSdk>(c, 0);
+
+    // Queue all three groups before either worker can start. B comes first
+    // so the caller cannot observe A's failure while B is still in flight.
+    auto &pool = *wrapper.wait_task_thread_pool_;
+    std::promise<void> start;
+    std::atomic<int> blocked{0};
+    auto hold = [&, gate = start.get_future().share()] {
+        ++blocked;
+        gate.wait_for(10s);
+    };
+    auto first = pool.async([&] { hold(); });
+    auto second = pool.async([&] { hold(); });
+    EXPECT_TRUE(WaitForTrue([&] { return blocked == 2; }));
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://b/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://a/test?blkid=1&size=1024"),
+                                           DataStorageUri("file://c/test?blkid=2&size=1024")};
+    auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, BlockBuffers(3)); });
+    EXPECT_TRUE(WaitForTrue([&] { return pool.isFull(); }));
+    start.set_value();
+    first.get();
+    second.get();
+    EXPECT_TRUE(WaitForTrue([&] { return a->get_call_count == 1 && b->get_call_count == 1; }));
+    release_a.set_value();
+    auto after_c = pool.async([] {});
+    EXPECT_EQ(after_c.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(result.wait_for(0s), std::future_status::timeout);
+    release_b.set_value();
+    EXPECT_EQ(result.get(), ER_SDK_TIMEOUT_BUFFER_SAFE);
+    pool.waitFinish();
+    EXPECT_EQ(c->get_call_count.load(), 0);
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetDrainsRunningGroupAndKeepsItsDecisionAndRecovery) {
+    client_config_->sdk_wrapper_config()->set_thread_num(1);
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+    auto running = std::make_shared<FakeSdkControl>();
+    auto queued = std::make_shared<FakeSdkControl>();
+    std::promise<void> release;
+    running->allow_get_return = release.get_future().share();
+    running->get_result = ER_SDKREAD_ERROR;
+    running->drain_grace_ms = 500;
+    bool confirmed = false;
+    const auto now = SteadyClockMs();
+    const auto deadline = now + 1000;
+    wrapper.sdk_map_["running"] =
+        std::make_shared<SynchronousFakeSdk>(running, now, [&](int64_t) { return confirmed; });
+    wrapper.sdk_map_["queued"] = std::make_shared<SynchronousFakeSdk>(queued, 0);
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://running/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://queued/test?blkid=1&size=1024")};
+    TransferTraceInfo trace;
+    trace.read_execution_id = "running";
+    auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, BlockBuffers(2), deadline, &trace); });
+    EXPECT_TRUE(WaitForTrue([&] { return running->get_call_count == 1; }));
+    const auto io_deadline = deadline - running->drain_grace_ms;
+    EXPECT_EQ(io_deadline, running->observed_get_deadline_ms.load());
+    const auto during_drain = std::chrono::steady_clock::time_point(std::chrono::milliseconds(io_deadline + 50));
+    EXPECT_EQ(std::future_status::timeout, result.wait_until(during_drain));
+    release.set_value();
+    // The running group's earlier failure outranks the queued group's timeout.
+    EXPECT_EQ(ER_SDKREAD_ERROR, result.get());
+    wrapper.wait_task_thread_pool_->waitFinish();
+    EXPECT_EQ(0, queued->get_call_count.load());
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, SteadyClockMs() + 1000));
+    confirmed = true;
+    EXPECT_TRUE(wrapper.QueryReadBufferSafety(trace.read_execution_id, SteadyClockMs() + 1000));
+}
+
+TEST_F(SdkWrapperTest, LoadKvCachesBoundsDrainAndRecoversLateGroups) {
+    using namespace std::chrono_literals;
+    TransferClientImpl client;
+    client.sdk_wrapper_ = std::make_unique<SdkWrapper>();
+    auto &wrapper = *client.sdk_wrapper_;
+    auto config = MakeClientConfigWithTimeouts(2000, 1000);
+    ASSERT_EQ(ER_OK, wrapper.Init(config, init_params_));
+    auto a = std::make_shared<FakeSdkControl>();
+    auto b = std::make_shared<FakeSdkControl>();
+    a->drain_grace_ms = 500;
+    b->get_result = ER_SDK_TIMEOUT;
+    std::promise<void> release_a, release_b;
+    a->allow_get_return = release_a.get_future().share();
+    b->allow_get_return = release_b.get_future().share();
+    bool stopped = false;
+    wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, 0);
+    wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, 0, [&](int64_t) { return stopped; });
+    const UriStrVec uris{"file://a/test?blkid=0&size=1024", "file://b/test?blkid=1&size=1024"};
+    auto trace = std::make_shared<TransferTraceInfo>();
+    trace->read_execution_id = "late-host-groups";
+    const auto start = SteadyClockMs();
+    auto result = std::async(std::launch::async, [&] { return client.LoadKvCaches(uris, BlockBuffers(2), trace); });
+    EXPECT_TRUE(WaitForTrue([&] { return a->get_call_count == 1 && b->get_call_count == 1; }));
+    const auto io_deadline = a->observed_get_deadline_ms.load();
+    EXPECT_EQ(io_deadline, b->observed_get_deadline_ms.load());
+    EXPECT_GE(io_deadline, start + 500);
+    const auto limit = std::chrono::steady_clock::time_point(std::chrono::milliseconds(io_deadline + 500));
+    EXPECT_EQ(std::future_status::timeout, result.wait_until(limit - 100ms));
+    // Neither worker can finish until released below. Both share one return deadline.
+    EXPECT_EQ(std::future_status::ready, result.wait_until(limit + 300ms));
+    auto safe = [&] { return client.QueryReadBufferSafety(trace->read_execution_id, SteadyClockMs() + 100); };
+    EXPECT_FALSE(safe());
+    release_a.set_value();
+    EXPECT_FALSE(safe());
+    release_b.set_value();
+    EXPECT_EQ(ER_SDK_TIMEOUT, result.get());
+    wrapper.wait_task_thread_pool_->waitFinish();
+    EXPECT_FALSE(safe());
+    stopped = true;
+    EXPECT_TRUE(safe());
+    EXPECT_FALSE(safe());
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetLateWorkerOutlivesDiscardOrMissingTrace) {
+    using namespace std::chrono_literals;
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://slow/test?blkid=0&size=1024")};
+    for (bool track : {false, true}) {
+        auto slow = std::make_shared<FakeSdkControl>();
+        std::promise<void> release;
+        slow->allow_get_return = release.get_future().share();
+        wrapper.sdk_map_["slow"] = std::make_shared<SynchronousFakeSdk>(slow, 0);
+        TransferTraceInfo trace;
+        trace.read_execution_id = "discard-running";
+        const auto deadline = SteadyClockMs() + 400;
+        auto result = std::async(std::launch::async, [&] {
+            return wrapper.Get(uris, BlockBuffers(1), deadline, track ? &trace : nullptr);
+        });
+        EXPECT_TRUE(WaitForTrue([&] { return slow->get_call_count == 1; }));
+        const auto limit = std::chrono::steady_clock::time_point(std::chrono::milliseconds(deadline));
+        if (result.wait_until(limit + 300ms) == std::future_status::ready) {
+            EXPECT_EQ(wrapper.read_recovery_.size(), track ? 1u : 0u);
+            if (track) wrapper.DiscardReadRecovery(trace.read_execution_id);
+        } else {
+            ADD_FAILURE() << "GET blocked on a running group past the caller deadline";
+        }
+        release.set_value();
+        EXPECT_EQ(ER_SDK_TIMEOUT, result.get());
+        wrapper.wait_task_thread_pool_->waitFinish();
+        EXPECT_TRUE(wrapper.read_recovery_.empty());
+    }
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetWaitsForBothProvidersAndPreservesUnsafeResult) {
+    auto current = std::make_shared<FakeSdkControl>();
+    auto legacy = std::make_shared<FakeSdkControl>();
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    SdkWrapper wrapper;
+    ClientErrorCode init_ec = ER_OK;
+    auto factory = InitWrapperWithFake(wrapper, current, config, init_params_, init_ec);
+    ASSERT_EQ(ER_OK, init_ec);
+
+    const auto now = SteadyClockMs();
+    current->get_result = ER_SDK_ERROR_BUFFER_SAFE;
+    legacy->get_result = ER_SDK_TIMEOUT;
+    wrapper.sdk_map_["current"] = std::make_shared<SynchronousFakeSdk>(current, now);
+    wrapper.sdk_map_["legacy"] = std::make_shared<SynchronousFakeSdk>(legacy, now + 1);
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://current/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://legacy/test?blkid=1&size=1024")};
+    const BlockBuffers buffers{BlockBuffer(), BlockBuffer()};
+    EXPECT_EQ(wrapper.Get(uris, buffers, 0, nullptr, now - 1), ER_SDK_TIMEOUT_BUFFER_SAFE);
+    EXPECT_EQ(current->get_call_count.load(), 0);
+    EXPECT_EQ(legacy->get_call_count.load(), 0);
+    std::promise<void> release;
+    current->allow_get_return = legacy->allow_get_return = release.get_future().share();
+    auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers); });
+    EXPECT_TRUE(WaitForTrue([&] { return current->get_call_count == 1 && legacy->get_call_count == 1; }));
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(result.get(), ER_SDKREAD_ERROR);
+
+    current->get_result = ER_OK;
+    EXPECT_EQ(wrapper.Get(uris, buffers), ER_SDK_TIMEOUT);
+    EXPECT_TRUE(wrapper.read_recovery_.empty());
+
+    TransferTraceInfo trace;
+    trace.read_execution_id = "legacy";
+    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDK_TIMEOUT);
+    EXPECT_TRUE(wrapper.read_recovery_.empty());
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, SteadyClockMs() + 1000));
+
+    legacy->get_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    trace.read_execution_id = "safe";
+    EXPECT_EQ(wrapper.Get(uris, buffers, 0, &trace), ER_SDK_TIMEOUT_BUFFER_SAFE);
+    EXPECT_TRUE(wrapper.read_recovery_.empty());
+}
+
+TEST_F(SdkWrapperTest, SynchronousGetRecoversOnlyAfterEveryUnsafeGroupConfirmsStop) {
+    auto a = std::make_shared<FakeSdkControl>();
+    auto b = std::make_shared<FakeSdkControl>();
+    auto config = MakeClientConfigWithTimeouts(2000, 10000);
+    SdkWrapper wrapper;
+    ClientErrorCode init_ec = ER_OK;
+    auto factory = InitWrapperWithFake(wrapper, a, config, init_params_, init_ec);
+    ASSERT_EQ(ER_OK, init_ec);
+
+    const auto now = SteadyClockMs();
+    const auto deadline = now + 10000;
+    int queries_a = 0;
+    bool stopped_b = false;
+    a->get_result = ER_SDK_TIMEOUT;
+    b->get_result = ER_SDKREAD_ERROR;
+    wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, now + 1, [&](int64_t) {
+        ++queries_a;
+        return true;
+    });
+    wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, now, [&](int64_t query_deadline) {
+        EXPECT_EQ(query_deadline, deadline);
+        return stopped_b;
+    });
+    const std::vector<DataStorageUri> uris{DataStorageUri("file://a/test?blkid=0&size=1024"),
+                                           DataStorageUri("file://b/test?blkid=1&size=1024")};
+    const BlockBuffers buffers{BlockBuffer(), BlockBuffer()};
+    TransferTraceInfo trace;
+    // These cases exercise aggregation of two in-flight reads. Do not let
+    // a fast failure cancel the other group before it has started.
+    auto get_both = [&] {
+        const int count = a->get_call_count.load() + 1;
+        std::promise<void> release;
+        a->allow_get_return = b->allow_get_return = release.get_future().share();
+        auto result = std::async(std::launch::async, [&] { return wrapper.Get(uris, buffers, 0, &trace); });
+        EXPECT_TRUE(WaitForTrue([&] { return a->get_call_count == count && b->get_call_count == count; }));
+        release.set_value();
+        return result.get();
+    };
+    trace.read_execution_id = "late-stop";
+    EXPECT_EQ(get_both(), ER_SDKREAD_ERROR);
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
+    stopped_b = true;
+    EXPECT_TRUE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
+    EXPECT_EQ(queries_a, 1);
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
+    EXPECT_TRUE(wrapper.read_recovery_.empty());
+    EXPECT_EQ(a->get_call_count.load(), 1);
+    EXPECT_EQ(b->get_call_count.load(), 1);
+
+    trace.read_execution_id = "discarded";
+    EXPECT_EQ(get_both(), ER_SDKREAD_ERROR);
+    ASSERT_EQ(wrapper.read_recovery_.count(trace.read_execution_id), 1u);
+    wrapper.DiscardReadRecovery(trace.read_execution_id);
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
+    EXPECT_EQ(queries_a, 1);
+
+    // Only the timed-out group needs to confirm. The safe peer's callback
+    // would still report false, so retaining it would block recovery.
+    stopped_b = false;
+    b->get_result = ER_SDK_ERROR_BUFFER_SAFE;
+    wrapper.sdk_map_["b"] = std::make_shared<SynchronousFakeSdk>(b, now + 2, [&](int64_t) { return stopped_b; });
+    trace.read_execution_id = "timeout";
+    EXPECT_EQ(get_both(), ER_SDK_TIMEOUT);
+    EXPECT_TRUE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
+    EXPECT_EQ(queries_a, 2);
+
+    // A proof for one group cannot cover another group's missing query.
+    stopped_b = true;
+    b->get_result = ER_SDKREAD_ERROR;
+    wrapper.sdk_map_["a"] = std::make_shared<SynchronousFakeSdk>(a, now + 1);
+    trace.read_execution_id = "missing-proof";
+    EXPECT_EQ(get_both(), ER_SDK_TIMEOUT);
+    EXPECT_TRUE(wrapper.read_recovery_.empty());
+    EXPECT_FALSE(wrapper.QueryReadBufferSafety(trace.read_execution_id, deadline));
 }
 
 TEST_F(SdkWrapperTest, DiscardedReadCannotPublishRecoveryAfterGetReturns) {
@@ -979,6 +1326,32 @@ TEST_F(SdkWrapperTest, CompletionWaitKeepsLateSuccessReusable) {
     EXPECT_EQ(ER_OK, wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::GET, {[]() { return ER_OK; }}, 100));
 }
 
+TEST_F(SdkWrapperTest, RollbackRequiresEveryWriteGroupToHaveStopped) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
+    const auto run = [&](ClientErrorCode first, ClientErrorCode second) {
+        // The first group completes before the error is collected. Its
+        // failure must not prevent us from observing an in-flight peer.
+        std::promise<void> started;
+        auto peer = started.get_future();
+        return wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT,
+                                              {[&] {
+                                                   EXPECT_EQ(std::future_status::ready, peer.wait_for(std::chrono::seconds(2)));
+                                                   return first;
+                                               },
+                                               [&] {
+                                                   started.set_value();
+                                                   return second;
+                                               }},
+                                              3000, 0, nullptr, true);
+    };
+    EXPECT_EQ(ER_SDK_WRITE_DRAINED, run(ER_OK, ER_SDK_WRITE_DRAINED));
+    EXPECT_EQ(ER_SDK_WRITE_TIMEOUT_DRAINED, run(ER_SDK_WRITE_DRAINED, ER_SDK_WRITE_TIMEOUT_DRAINED));
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, run(ER_SDK_WRITE_DRAINED, ER_SDK_ERROR_BUFFER_SAFE));
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, run(ER_SDK_TIMEOUT_BUFFER_SAFE, ER_SDK_WRITE_DRAINED));
+    EXPECT_EQ(ER_SDKWRITE_ERROR, run(ER_SDK_WRITE_DRAINED, ER_SDKWRITE_ERROR));
+}
+
 TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
     SdkWrapper wrapper;
     ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_, nullptr, /*wait_for_completion=*/true));
@@ -1008,6 +1381,39 @@ TEST_F(SdkWrapperTest, CompletionWaitDrainsPeersAndPreservesUnknownErrors) {
     EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, operation.get());
     EXPECT_EQ(ER_SDK_TIMEOUT,
               wrapper.RunWithTimeoutParallel(SdkWrapper::OpType::PUT, {[]() { return ER_SDK_TIMEOUT; }}, 100));
+}
+
+TEST_F(SdkWrapperTest, RangeTimeoutFencesNewSubmissionsAndDestructionJoinsLateAccess) {
+    using namespace std::chrono_literals;
+    auto wrapper = std::make_unique<SdkWrapper>();
+    ASSERT_EQ(ER_OK, wrapper->Init(client_config_, init_params_));
+    std::promise<void> started, release;
+    auto resume = release.get_future().share();
+    std::atomic<int> accesses{0};
+    auto timed = std::async(std::launch::async, [&] {
+        return wrapper->RunWithTimeoutParallel(SdkWrapper::OpType::GET,
+            {[&] {
+                started.set_value();
+                resume.wait();
+                ++accesses;
+                return ER_OK;
+            }}, 1000, 0, nullptr, true);
+    });
+    EXPECT_EQ(started.get_future().wait_for(3s), std::future_status::ready);
+    if (timed.wait_for(14s) != std::future_status::ready) {
+        release.set_value();
+        FAIL() << "timeout did not retire wrapper";
+    }
+    EXPECT_EQ(ER_SDK_TIMEOUT, timed.get());
+    EXPECT_TRUE(wrapper->CompletionUnconfirmed());
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, wrapper->RunWithTimeoutParallel(
+        SdkWrapper::OpType::PUT, {[&] { ++accesses; return ER_OK; }}, 1000));
+    auto drained = std::async(std::launch::async, [&] { wrapper.reset(); });
+    EXPECT_EQ(std::future_status::timeout, drained.wait_for(100ms));
+    EXPECT_EQ(0, accesses.load());
+    release.set_value();
+    drained.get();
+    EXPECT_EQ(1, accesses.load());
 }
 
 TEST_F(SdkWrapperTest, CompletionWaitBoundsExceptionDrainWithHungPeer) {
@@ -1129,7 +1535,10 @@ TEST_F(SdkWrapperTest, ParentDeadlineDoesNotExtendConfiguredStageCaps) {
     auto actual = std::make_shared<std::vector<DataStorageUri>>();
     const auto parent = SteadyClockMs() + 60000;
     auto began = SteadyClockMs();
-    ASSERT_EQ(ER_OK, wrapper.Get(uris, buffers, parent));
+    // An expired Host-only budget must not shorten ordinary GETs.
+    ASSERT_EQ(ER_OK, wrapper.Get(uris, buffers, 0, nullptr, began - 1));
+    EXPECT_EQ(ctrl->observed_get_deadline_ms.load(), 0);
+    ASSERT_EQ(ER_OK, wrapper.Get(uris, buffers, parent, nullptr, began - 1));
     EXPECT_GE(ctrl->observed_get_deadline_ms.load(), began + 2000);
     EXPECT_LE(ctrl->observed_get_deadline_ms.load(), SteadyClockMs() + 2000);
     EXPECT_LT(ctrl->observed_get_deadline_ms.load(), parent);

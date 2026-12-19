@@ -186,33 +186,88 @@ TEST_F(InstanceGroupTest, JsonRoundTripInvalidBuckets) {
 
 // --- Proto round-trip ---
 
-TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndServerDefault) {
+TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
+    static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimLocationsScaleFieldNumber == 16);
+    static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimBytesScaleFieldNumber == 17);
+    static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimDecayFactorFieldNumber == 18);
     InstanceGroup group;
+    EXPECT_TRUE(group.adaptive_reclaim_enabled());
+    EXPECT_DOUBLE_EQ(0.0, group.adaptive_reclaim_decay_factor());
     group.set_name("test_group");
+    group.set_storage_candidates({"local"});
+    group.set_global_quota_group_name("default");
     group.set_max_instance_count(10);
+    InstanceGroupQuota quota;
+    quota.set_capacity(1024);
+    group.set_quota(quota);
     group.set_version(1);
     InstanceGroup restored;
-    for (const std::optional<bool> enabled :
-         {std::optional<bool>{false}, std::optional<bool>{true}, std::optional<bool>{}}) {
+    for (const bool enabled : {false, true}) {
         group.set_adaptive_reclaim_enabled(enabled);
-        group.set_adaptive_reclaim_locations_per_provider(enabled.has_value() ? 123 : 0);
-        group.set_adaptive_reclaim_bytes_per_provider(enabled.has_value() ? 75ULL << 30 : 0);
+        group.set_adaptive_reclaim_locations_scale(enabled ? 0.5 : 0.0);
+        group.set_adaptive_reclaim_bytes_scale(enabled ? 2.5 : 0.0);
+        group.set_adaptive_reclaim_decay_factor(enabled ? 0.8 : 0.0);
         proto::admin::InstanceGroup message;
         ProtoConvert::InstanceGroupToProto(group, &message);
+        message.mutable_cache_config()->set_data_storage_strategy(proto::admin::CPS_PREFER_3FS);
+        auto *reclaim = message.mutable_cache_config()->mutable_reclaim_strategy();
+        reclaim->set_storage_unique_name("local");
         auto *indexer = message.mutable_cache_config()->mutable_meta_indexer_config();
+        indexer->set_max_key_count(1000);
         indexer->set_mutex_shard_num(16);
+        indexer->set_batch_key_size(32);
         indexer->mutable_meta_storage_backend_config()->set_storage_type("local");
         ProtoConvert::InstanceGroupFromProto(&message, restored);
         EXPECT_EQ(enabled, restored.adaptive_reclaim_enabled());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_decay_factor(), restored.adaptive_reclaim_decay_factor());
+        std::string invalid_fields;
+        EXPECT_TRUE(restored.ValidateRequiredFields(invalid_fields)) << invalid_fields;
         InstanceGroup persisted;
         ASSERT_TRUE(persisted.FromJsonString(restored.ToJsonString())) << restored.ToJsonString();
         EXPECT_EQ(enabled, persisted.adaptive_reclaim_enabled());
-        EXPECT_EQ(group.adaptive_reclaim_locations_per_provider(), persisted.adaptive_reclaim_locations_per_provider());
-        EXPECT_EQ(group.adaptive_reclaim_bytes_per_provider(), persisted.adaptive_reclaim_bytes_per_provider());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_locations_scale(), persisted.adaptive_reclaim_locations_scale());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_bytes_scale(), persisted.adaptive_reclaim_bytes_scale());
+        EXPECT_DOUBLE_EQ(group.adaptive_reclaim_decay_factor(), persisted.adaptive_reclaim_decay_factor());
     }
+    for (const double valid_decay : {0.0, 0.5, 0.95, 1.0}) {
+        restored.set_adaptive_reclaim_decay_factor(valid_decay);
+        std::string invalid_fields;
+        EXPECT_TRUE(restored.ValidateRequiredFields(invalid_fields)) << valid_decay << ": " << invalid_fields;
+        InstanceGroup persisted;
+        ASSERT_TRUE(persisted.FromJsonString(restored.ToJsonString()));
+        EXPECT_DOUBLE_EQ(valid_decay, persisted.adaptive_reclaim_decay_factor());
+    }
+    for (const double invalid_decay : {-0.1, 0.1, 0.4999, 1.0001, 1.5}) {
+        restored.set_adaptive_reclaim_decay_factor(invalid_decay);
+        std::string invalid_fields;
+        EXPECT_FALSE(restored.ValidateRequiredFields(invalid_fields)) << invalid_decay;
+        EXPECT_NE(std::string::npos, invalid_fields.find("adaptive_reclaim_decay_factor"));
+    }
+    restored.set_adaptive_reclaim_decay_factor(0.0);
+    proto::admin::InstanceGroup unset_proto;
+    unset_proto.set_name("test_group");
+    unset_proto.set_max_instance_count(10);
+    unset_proto.set_version(1);
+    auto *unset_indexer = unset_proto.mutable_cache_config()->mutable_meta_indexer_config();
+    unset_indexer->set_mutex_shard_num(16);
+    unset_indexer->mutable_meta_storage_backend_config()->set_storage_type("local");
+    restored.set_adaptive_reclaim_enabled(false);
+    ProtoConvert::InstanceGroupFromProto(&unset_proto, restored);
+    EXPECT_TRUE(restored.adaptive_reclaim_enabled());
     std::string invalid = restored.ToJsonString();
     invalid.insert(1, R"("adaptive_reclaim_enabled":"false",)");
     EXPECT_FALSE(group.FromJsonString(invalid));
+    std::string negative_scale = restored.ToJsonString();
+    negative_scale.insert(1, R"("adaptive_reclaim_locations_scale":-0.5,)");
+    EXPECT_FALSE(group.FromJsonString(negative_scale));
+    for (const char *bad_decay : {R"("adaptive_reclaim_decay_factor":-0.1,)",
+                                  R"("adaptive_reclaim_decay_factor":0.49,)",
+                                  R"("adaptive_reclaim_decay_factor":1.05,)",
+                                  R"("adaptive_reclaim_decay_factor":"0.95",)"}) {
+        std::string bad_json = restored.ToJsonString();
+        bad_json.insert(1, bad_decay);
+        EXPECT_FALSE(group.FromJsonString(bad_json)) << bad_decay;
+    }
 }
 
 TEST_F(InstanceGroupTest, ProtoRoundTripWithBuckets) {

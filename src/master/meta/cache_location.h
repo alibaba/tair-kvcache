@@ -181,6 +181,7 @@ public:
 
     std::string ToJsonString() const noexcept;
     bool FromJsonString(const std::string &str);
+    [[nodiscard]] bool Equals(const CacheLocation &other, bool ignore_status = false) const noexcept;
 
     void set_status(CacheLocationStatus status) { status_ = status; }
     void set_type(DataStorageType type) { type_ = type; }
@@ -254,6 +255,12 @@ public:
     }
     [[nodiscard]] bool TryGetSpecSize(size_t index, uint64_t &out_size) const noexcept {
         return spec_storage_ ? spec_storage_->TryGetSpecSize(index, out_size) : false;
+    }
+    [[nodiscard]] bool TryGetSpecUriSize(size_t index, size_t &out_size) const noexcept {
+        return spec_storage_ ? spec_storage_->TryGetSpecUriSize(index, out_size) : false;
+    }
+    [[nodiscard]] bool TryHasSpecParam(size_t index, std::string_view key, bool &out_has_param) const noexcept {
+        return spec_storage_ ? spec_storage_->TryHasSpecParam(index, key, out_has_param) : false;
     }
     [[nodiscard]] const LocationSpecStorage *spec_storage() const noexcept { return spec_storage_.get(); }
     // The view borrows either the spec storage or scratch.

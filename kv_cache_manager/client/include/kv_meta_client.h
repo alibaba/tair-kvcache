@@ -122,6 +122,12 @@ public:
         }
         return StartWrite(trace_id, keys, value_sizes, timeout);
     }
+
+    // Fail closed if a metadata implementation cannot bound an in-flight rollback.
+    virtual ClientErrorCode FinishWriteWithDeadline(const std::string &, const std::string &,
+                                                   const std::vector<bool> &, std::chrono::steady_clock::time_point) {
+        return ER_SERVICE_UNSUPPORTED;
+    }
 };
 
 } // namespace kv_cache_manager

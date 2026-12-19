@@ -809,7 +809,6 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.compatibility_sources = limits.sources;
         limits.reclaimer_per_group_type = {cache_reclaimer_async_delete_config.pending_location_limit_per_group_type,
                                            cache_reclaimer_async_delete_config.pending_bytes_limit_per_group_type};
-        limits.protocol = cache_reclaimer_async_delete_config.free_busy_enabled;
         limits.initial_backoff_ms = cache_reclaimer_async_delete_config.free_busy_initial_backoff_ms;
         limits.retry_memory_bytes = cache_reclaimer_async_delete_config.free_busy_retry_memory_limit_bytes;
     }
@@ -2440,13 +2439,12 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     // A Trim keeps its original submission window across all pages, even during a group update.
     const auto &admission = schedule_plan_executor_->Deletes();
     bool adaptive = false;
-    DeleteSize per_provider;
+    ReclaimScale scale;
     if (!detached_indexer) {
         const auto group =
             registry_manager_->GetInstanceGroupConfig(registry_manager_->GetInstanceGroupName(instance_id));
-        adaptive =
-            group ? group->adaptive_reclaim_enabled().value_or(admission.limits.protocol) : admission.limits.protocol;
-        per_provider = ReclaimWindowPerProvider(group.get());
+        adaptive = group ? group->adaptive_reclaim_enabled() : true;
+        scale = ReclaimWindowScale(group.get());
     }
     constexpr std::size_t limit = 256;
     const auto generation = admission.Generation();
@@ -2498,7 +2496,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
                     return keep_going;
                 };
                 if (schedule_plan_executor_->SubmitTrimPage(
-                        request_context, request, meta_indexer, generation, collect, per_provider) != EC_OK) {
+                        request_context, request, meta_indexer, generation, collect, scale) != EC_OK) {
                     has_error = true;
                     stop_submit = true;
                 }
@@ -3545,22 +3543,36 @@ void CacheManager::RecordWriteBytesForLocations(const CacheLocationVector &locat
         return;
     }
     std::map<std::string, std::uint64_t> bytes_by_storage;
-    for (const auto &location : locations) {
+    std::string cached_host;
+    std::uint64_t *cached_bytes = nullptr;
+    std::string scratch;
+    for (const CacheLocationConstPtr &location : locations) {
         if (location == nullptr) {
             continue;
         }
-        std::string scratch;
         for (size_t i = 0; i < location->SpecCount(); ++i) {
-            const DataStorageUri uri(location->SpecUriView(i, scratch));
-            if (!uri.Valid() || uri.GetHostName().empty()) {
+            std::string_view host;
+            std::uint64_t size = 0;
+            const bool has_host = location->TryGetSpecHostName(i, host);
+            const bool has_size = location->TryGetSpecSize(i, size);
+            if (!has_host || !has_size) {
+                const std::string_view uri_view = location->SpecUriView(i, scratch);
+                if (!has_host && !StandardUri::ExtractHostName(uri_view, host)) {
+                    continue;
+                }
+                if (!has_size) {
+                    size = 0;
+                    StandardUri::ExtractValidParamAs<std::uint64_t>(uri_view, "size", size);
+                }
+            }
+            if (host.empty() || size == 0) {
                 continue;
             }
-            std::uint64_t size = 0;
-            uri.GetParamAs<std::uint64_t>("size", size);
-            if (size == 0) {
-                continue; // URI 无 size 参数或解析失败时 GetParamAs 保持 0，跳过
+            if (cached_bytes == nullptr || host != cached_host) {
+                cached_host.assign(host.data(), host.size());
+                cached_bytes = &bytes_by_storage[cached_host];
             }
-            bytes_by_storage[uri.GetHostName()] += size;
+            *cached_bytes += size;
         }
     }
     for (const auto &[unique_name, bytes] : bytes_by_storage) {

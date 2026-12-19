@@ -1,10 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "kv_cache_manager/client/include/kv_meta_object_client.h"
@@ -18,7 +21,7 @@ public:
                            std::unique_ptr<KvMetaTransferClient> transfer_client,
                            std::uint64_t max_object_bytes,
                            std::int32_t write_timeout_seconds);
-    ~KvMetaObjectClientImpl() override = default;
+    ~KvMetaObjectClientImpl() override { Close(); }
 
     ClientErrorCode SaveObjects(const std::string &trace_id,
                                 const std::vector<std::string> &keys,
@@ -92,14 +95,33 @@ private:
     [[nodiscard]] bool TryBeginOperation(bool require_transfer);
     void EndOperation() noexcept;
 
+    struct PendingRollback {
+        std::string trace;
+        std::string session;
+        std::size_t count;
+        ClientErrorCode failure;
+        std::chrono::steady_clock::time_point expires;
+        WriteDrainProbe drained;
+    };
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point RollbackDeadline();
+    ClientErrorCode FinishSession(const std::string &trace, const std::string &session, std::size_t count,
+                                  ClientErrorCode outcome, Clock::time_point lease_deadline, bool deferred = false);
+    void DeferRollback(PendingRollback request);
+    void RollbackLoop() noexcept;
+
     const std::shared_ptr<const ObjectMeta::Owner> metadata_owner_{std::make_shared<const ObjectMeta::Owner>()};
     std::unique_ptr<KvMetaClient> metadata_client_;
     std::unique_ptr<KvMetaTransferClient> transfer_client_;
+    const bool supports_ranges_;
     std::uint64_t max_object_bytes_{0};
     std::int32_t write_timeout_seconds_{0};
     std::mutex mutex_;
     std::condition_variable lifecycle_condition_;
     std::size_t active_operations_{0};
+    std::list<PendingRollback> rollbacks_;
+    std::thread rollback_worker_;
+    Clock::time_point rollback_deadline_{Clock::time_point::max()};
     bool closing_{false};
     bool closed_{false};
 };

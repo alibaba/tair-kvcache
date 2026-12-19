@@ -29,6 +29,7 @@
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/kv_meta_manager.h"
 #include "src/master/manager/startup_config_loader.h"
@@ -411,6 +412,9 @@ protected:
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init(2, 100, 100, 100, 100, 16, DeleteConfig()));
+        // These tests replace live backends with test doubles. Join the metrics
+        // reader before any replacement can destroy a backend it is sampling.
+        cache_manager_->metrics_recorder()->Stop();
 
         StartupConfigLoader loader;
         ASSERT_TRUE(loader.Init(registry_manager_));
@@ -1454,7 +1458,9 @@ TEST_F(KvMetaLimitedReclaimerTest, SlowDeleteHonorsLimitsAndExpiresCreditWithout
     const MetricsTags tags{{"instance_group", "limited"}};
     const bool timed_out = WaitUntil(
         [&]() {
-            return metrics_registry_
+            // The timeout starts at submission. The delete worker may still be queued.
+            return pace_backend_->delete_calls() > 0 &&
+                   metrics_registry_
                            ->GetCounter(
                                "kv_meta.reclaim.stage_count",
                                {{"instance_group", "limited"}, {"stage", "delete_timeout"}, {"status", "error"}})

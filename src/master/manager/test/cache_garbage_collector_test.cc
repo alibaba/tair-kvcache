@@ -1852,11 +1852,25 @@ TEST_F(CacheGarbageCollectorTest, TickScansOneBatchAndSubmitsConditionalAsyncDel
     EXPECT_EQ(1, gc->pending_locations_.size());
 }
 
+class AdaptiveProbeTestBackend : public ProbeTestBackend {
+public:
+    AdaptiveProbeTestBackend(DataStorageType type, StorageReclaimCapacity capacity)
+        : ProbeTestBackend(type), capacity_(capacity) {}
+    bool SupportsAdaptiveReclaim() const override { return true; }
+    StorageReclaimCapacity GetReclaimCapacity() const override { return capacity_; }
+
+private:
+    StorageReclaimCapacity capacity_;
+};
+
 TEST_F(CacheGarbageCollectorTest, TickPicksUpGroupSwitchWhileEarlierDeleteIsInflight) {
     auto config = DefaultConfig();
     auto group = std::const_pointer_cast<InstanceGroup>(group_configs.at("group_a"));
     group->set_adaptive_reclaim_enabled(true);
-    group->set_adaptive_reclaim_locations_per_provider(1);
+    group->set_adaptive_reclaim_locations_scale(0.5);
+    storage_backends["pool"] = std::make_shared<AdaptiveProbeTestBackend>(
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        StorageReclaimCapacity{true, 2, 50ULL << 30, std::chrono::steady_clock::now()});
     const auto make_batch = [&](int64_t key, const std::string &cursor) {
         auto loc = MakeStoredLocation("loc",
                                       CLS_WRITING,
@@ -2325,7 +2339,15 @@ TEST_F(CacheGarbageCollectorTest, RealExecutorBacklogDoesNotBlockGcSubmitAndStop
     EXPECT_EQ(1, scan_calls.size());
 
     release_blocker.set_value();
-    ASSERT_EQ(std::future_status::ready, gc->inflight_deletes_.front().future.wait_for(std::chrono::seconds(1)));
+    // The executor fulfills the promise before publishing the flag polled by GC.
+    const auto &pending = gc->inflight_deletes_.front();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (PollAsyncDeleteStatus(pending.future, pending.ready) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(std::future_status::ready, PollAsyncDeleteStatus(pending.future, pending.ready));
+    ASSERT_EQ(std::future_status::ready, pending.future.wait_for(std::chrono::seconds::zero()));
     gc->RunOneTick();
     EXPECT_TRUE(gc->inflight_deletes_.empty());
     EXPECT_EQ(2, scan_calls.size());

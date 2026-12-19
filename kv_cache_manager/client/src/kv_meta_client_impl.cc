@@ -472,6 +472,21 @@ KvMetaClientImpl::StartWriteWithUserData(const std::string &trace_id,
 ClientErrorCode KvMetaClientImpl::FinishWrite(const std::string &trace_id,
                                               const std::string &write_session_id,
                                               const std::vector<bool> &success_keys) {
+    return FinishWriteImpl(trace_id, write_session_id, success_keys, std::nullopt);
+}
+
+ClientErrorCode KvMetaClientImpl::FinishWriteWithDeadline(const std::string &trace_id,
+                                                          const std::string &write_session_id,
+                                                          const std::vector<bool> &success_keys,
+                                                          std::chrono::steady_clock::time_point deadline) {
+    const auto rpc_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.call_timeout_ms);
+    return FinishWriteImpl(trace_id, write_session_id, success_keys, std::min(deadline, rpc_deadline));
+}
+
+ClientErrorCode KvMetaClientImpl::FinishWriteImpl(const std::string &trace_id,
+                                                  const std::string &write_session_id,
+                                                  const std::vector<bool> &success_keys,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (write_session_id.empty() || write_session_id.size() > kKvMetaMaxWriteSessionIdBytes || success_keys.empty() ||
         success_keys.size() > kKvMetaMaxBatchItems) {
         return ER_INVALID_PARAMS;
@@ -486,7 +501,8 @@ ClientErrorCode KvMetaClientImpl::FinishWrite(const std::string &trace_id,
     return Call(
         trace_id, &response, TransportRetryPolicy::kUnsafe, [&request](auto &stub, auto *context, auto *output) {
             return stub.PutFinish(context, request, output);
-        });
+        },
+        deadline);
 }
 
 ClientErrorCode KvMetaClientImpl::Remove(const std::string &trace_id, const std::vector<std::string> &keys) {

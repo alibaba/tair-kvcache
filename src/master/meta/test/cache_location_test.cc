@@ -72,16 +72,73 @@ TEST_F(CacheLocationTest, OptionalSpecAccessors) {
             out = 42;
             return i == 1;
         }
+        bool TryGetSpecUriSize(size_t i, size_t &out) const noexcept override {
+            out = 13;
+            return i == 1;
+        }
+        bool TryHasSpecParam(size_t i, std::string_view key, bool &out) const noexcept override {
+            out = key == "size";
+            return i == 1;
+        }
     };
     CacheLocation loc(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://s"}});
     std::string_view host;
     uint64_t size = 0;
+    size_t uri_size = 0;
+    bool has_param = true;
     EXPECT_FALSE(loc.TryGetSpecHostName(0, host) || loc.TryGetSpecSize(0, size));
+    EXPECT_TRUE(loc.TryGetSpecUriSize(0, uri_size) && uri_size == std::string_view("file://s").size());
+    EXPECT_FALSE(loc.TryHasSpecParam(0, "size", has_param));
     const auto storage = std::make_shared<Storage>();
     loc.set_spec_storage(storage);
     EXPECT_EQ(storage.get(), loc.spec_storage());
     EXPECT_TRUE(loc.TryGetSpecHostName(1, host) && host == "s");
     EXPECT_TRUE(loc.TryGetSpecSize(1, size) && size == 42);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(1, uri_size) && uri_size == 13u);
+    EXPECT_TRUE(loc.TryHasSpecParam(1, "size", has_param) && has_param);
+    EXPECT_TRUE(loc.TryHasSpecParam(1, "alloc_generation", has_param) && !has_param);
+}
+
+TEST_F(CacheLocationTest, EventReportSpecStorageCachedAccessors) {
+    CacheLocation loc;
+    const std::string with_size = "event_report://host/mem?size=64";
+    const std::string no_size = "event_report://host/mem";
+    const std::string zero_port = "event_report://host:0/mem?size=16";
+    const std::string with_port = "event_report://host:8080/mem?size=32";
+    const std::string bad_port = "event_report://host:-1/mem?size=16";
+    loc.set_location_specs({
+        {"s0", with_size},
+        {"s1", no_size},
+        {"s2", zero_port},
+        {"s3", with_port},
+        {"s4", bad_port},
+    });
+    std::string_view host;
+    uint64_t size = 999;
+    size_t uri_size = 0;
+    EXPECT_TRUE(loc.TryGetSpecHostName(0, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(0, size) && size == 64u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(0, uri_size) && uri_size == with_size.size());
+
+    size = 999;
+    EXPECT_TRUE(loc.TryGetSpecHostName(1, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(1, size) && size == 0u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(1, uri_size) && uri_size == no_size.size());
+
+    size = 999;
+    EXPECT_TRUE(loc.TryGetSpecHostName(2, host) && host == "host");
+    EXPECT_TRUE(loc.TryGetSpecSize(2, size) && size == 16u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(2, uri_size) && uri_size == zero_port.size());
+
+    size = 999;
+    EXPECT_FALSE(loc.TryGetSpecHostName(3, host));
+    EXPECT_TRUE(loc.TryGetSpecSize(3, size) && size == 32u);
+    EXPECT_TRUE(loc.TryGetSpecUriSize(3, uri_size) && uri_size == with_port.size());
+
+    size = 999;
+    EXPECT_FALSE(loc.TryGetSpecHostName(4, host));
+    EXPECT_FALSE(loc.TryGetSpecSize(4, size));
+    EXPECT_TRUE(loc.TryGetSpecUriSize(4, uri_size) && uri_size == bad_port.size());
 }
 
 TEST_F(CacheLocationTest, EventReportSharingAndChargeAtUriLimit) {
@@ -449,4 +506,49 @@ TEST_F(CacheLocationTest, JsonPreservesChecksumAndSharesNames) {
         EXPECT_EQ(!checksum.empty(), parsed.HasSpecChecksum(0));
         EXPECT_EQ(&source.SpecName(0), &parsed.SpecName(0));
     }
+}
+
+TEST_F(CacheLocationTest, StructuralEqualsMatchesSerializedSemanticsAndStatusIgnore) {
+    CacheLocation base("loc_eq",
+                       CacheLocationStatus::CLS_SERVING,
+                       DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                       2,
+                       {{"tp0", "pace://pool/1?size=64"}, {"tp1", "pace://pool/2?size=64"}});
+    base.set_create_time(123456);
+    base.set_cache_key_meta("meta_tag");
+    ASSERT_TRUE(base.set_location_spec_checksum("tp1", "crc:99"));
+    auto ud = std::make_shared<KvMetaObjectUserData>();
+    ud->userdata1 = 7;
+    ud->userdata2 = "u2";
+    base.set_object_user_data(ud);
+
+    EXPECT_TRUE(base.Equals(base));
+    CacheLocation cow_copy = base;
+    EXPECT_TRUE(base.Equals(cow_copy));
+    cow_copy.set_status(CacheLocationStatus::CLS_DELETING);
+    EXPECT_FALSE(base.Equals(cow_copy));
+    EXPECT_TRUE(base.Equals(cow_copy, /*ignore_status=*/true));
+
+    CacheLocation roundtrip;
+    ASSERT_TRUE(roundtrip.FromJsonString(base.ToJsonString()));
+    EXPECT_TRUE(base.Equals(roundtrip));
+
+    CacheLocation diff = roundtrip;
+    ASSERT_TRUE(diff.set_location_spec_checksum("tp1", "crc:00"));
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    diff.set_location_specs({{"tp0", "pace://pool/1?size=64"}, {"tp1", "pace://pool/9?size=64"}});
+    ASSERT_TRUE(diff.set_location_spec_checksum("tp1", "crc:99"));
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    diff.set_cache_key_meta("other");
+    EXPECT_FALSE(base.Equals(diff));
+
+    diff = roundtrip;
+    auto ud2 = std::make_shared<KvMetaObjectUserData>(*ud);
+    ud2->userdata2 = "u3";
+    diff.set_object_user_data(ud2);
+    EXPECT_FALSE(base.Equals(diff));
 }
