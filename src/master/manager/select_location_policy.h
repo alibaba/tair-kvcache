@@ -84,7 +84,7 @@ protected:
 
 protected:
     // Order follows DataStorageType enum.
-    inline static WeightArray default_storage_weights_{
+    inline static constexpr WeightArray default_storage_weights_{
         StorageTypeWeights::DEFAULT,
         StorageTypeWeights::THREEFS,
         StorageTypeWeights::MOONCAKE,
@@ -97,17 +97,12 @@ protected:
         StorageTypeWeights::TAIR_MEMPOOL_SSD,
     };
 
-    WeightArray &storage_weights_ = default_storage_weights_;
+    WeightArray storage_weights_ = default_storage_weights_;
 };
 
 class DynamicWeightSLPoliy : public StaticWeightSLPolicy {
 public:
-    explicit DynamicWeightSLPoliy(WeightArray weight_array) : weight_array_(weight_array) {
-        storage_weights_ = weight_array_;
-    }
-
-private:
-    WeightArray weight_array_;
+    explicit DynamicWeightSLPoliy(const WeightArray &weight_array) { storage_weights_ = weight_array; }
 };
 
 class NamedStorageWeightedSLPolicy : public WeightSLPolicy {

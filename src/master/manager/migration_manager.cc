@@ -59,6 +59,8 @@ void RollbackAddedLocations(RequestContext *request_context,
                             const std::shared_ptr<MetaIndexer> &indexer,
                             const std::shared_ptr<DataStorageManager> &data_storage_manager,
                             const std::shared_ptr<SchedulePlanExecutor> &schedule_plan_executor,
+                            const PrimaryEpochGuard &epoch_guard,
+                            uint64_t primary_epoch,
                             const std::vector<AddLocationRollbackItem> &items) {
     MetaSearcher::AddLocationRollbackPlan plan;
     KeyVector keys;
@@ -68,6 +70,9 @@ void RollbackAddedLocations(RequestContext *request_context,
     for (const auto &item : items) {
         keys.push_back(item.block_key);
         add_results.push_back({item.ec, item.location_id});
+    }
+    if (!epoch_guard.IsCurrent(primary_epoch)) {
+        return;
     }
     if (!indexer) {
         // 无元数据访问时无法 reconcile uncertain 项，只能保留其 URI；但
@@ -98,6 +103,9 @@ void RollbackAddedLocations(RequestContext *request_context,
         for (const auto &location_id : plan.pipeline_location_ids) {
             known_success_request.location_ids.push_back({location_id});
         }
+        if (!epoch_guard.IsCurrent(primary_epoch)) {
+            return;
+        }
         if (!schedule_plan_executor || !schedule_plan_executor->SubmitNonBlocking(
                                            known_success_request, ScheduleTaskClass::kMigrationContinuation)) {
             KVCM_LOG_WARN("[%s] rollback known successful migration locations failed to submit delete, instance %s, "
@@ -127,6 +135,9 @@ void RollbackAddedLocations(RequestContext *request_context,
         return;
     }
     for (const auto &[storage_name, uris] : direct_delete_uris) {
+        if (!epoch_guard.IsCurrent(primary_epoch)) {
+            return;
+        }
         const auto delete_results = data_storage_manager->Delete(request_context, storage_name, uris, nullptr);
         if (delete_results.size() != uris.size()) {
             KVCM_LOG_WARN("[%s] rollback migration URI result count mismatch, instance %s, storage %s, expected %zu, "
@@ -485,6 +496,10 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                                             CopyTaskContext &out_ctx,
                                             std::vector<DataStorageUri> &out_src_uris,
                                             std::vector<DataStorageUri> &out_dst_uris) {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return EC_ERROR;
+    }
     if (request.instance_id.empty() || request.src_location_id.empty() || request.src_storage_name.empty() ||
         request.dst_storage_name.empty()) {
         KVCM_LOG_WARN("[%s] migration bad args: instance_id/src_location_id/src_storage/dst_storage required",
@@ -578,7 +593,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     const std::uint64_t total_bytes = *total_bytes_result;
 
     auto rollback = [&]() {
-        if (!allocated_for_rollback.empty()) {
+        if (!allocated_for_rollback.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
             data_storage_manager_->Delete(ctx.get(), request.dst_storage_name, allocated_for_rollback, nullptr);
         }
     };
@@ -624,8 +639,14 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     dst_location->set_spec_size(dst_specs.size());
     dst_location->set_location_specs(std::move(dst_specs));
     std::vector<MetaSearcher::AddLocationResult> add_results;
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return EC_ERROR;
+    }
     ErrorCode ec = meta_searcher.BatchAddLocation(
         ctx.get(), {request.block_key}, {dst_location}, add_results, {request.src_location_id});
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return EC_ERROR;
+    }
     if (add_results.size() != 1) {
         KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for block_key %ld: expected 1, got %zu; "
                       "retaining allocated URIs",
@@ -647,6 +668,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                                indexer,
                                data_storage_manager_,
                                schedule_plan_executor_,
+                               primary_epoch_guard_,
+                               primary_epoch,
                                {{request.block_key,
                                  request.dst_storage_name,
                                  allocated_for_rollback,
@@ -654,6 +677,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                                  add_result.location_id}});
         return EC_ERROR;
     }
+    out_ctx.primary_epoch = primary_epoch;
     out_ctx.instance_group_name = request.instance_group_name;
     out_ctx.instance_id = request.instance_id;
     out_ctx.block_key = request.block_key;
@@ -827,6 +851,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                                      std::vector<MigrationRequest> requests,
                                                      CopyConcurrencyLimit copy_limit,
                                                      bool lifecycle_lock_held) {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return std::vector<ErrorCode>(requests.size(), EC_ERROR);
+    }
     if (requests.empty()) {
         return {};
     }
@@ -1170,7 +1198,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
         }
     }
-    if (!unowned_created_uris.empty()) {
+    if (!unowned_created_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
         data_storage_manager_->Delete(batch_ctx.get(), first_req.dst_storage_name, unowned_created_uris, nullptr);
     }
 
@@ -1179,7 +1207,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         if (item.eligible) {
             continue;
         }
-        if (!item.dst_uris.empty()) {
+        if (!item.dst_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
             data_storage_manager_->Delete(batch_ctx.get(), item.request.dst_storage_name, item.dst_uris, nullptr);
             item.dst_uris.clear();
             item.src_uris.clear();
@@ -1200,7 +1228,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         if (item.dst_specs.size() != item.request.src_specs.size()) {
             // spec 数不对（Create 返回的结果数和请求数不匹配）
-            if (!item.dst_uris.empty()) {
+            if (!item.dst_uris.empty() && primary_epoch_guard_.IsCurrent(primary_epoch)) {
                 data_storage_manager_->Delete(batch_ctx.get(), item.request.dst_storage_name, item.dst_uris, nullptr);
             }
             item.MarkFailed(EC_ERROR);
@@ -1221,8 +1249,16 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     if (!add_block_keys.empty()) {
         MetaSearcher meta_searcher(indexer);
         std::vector<MetaSearcher::AddLocationResult> add_results;
+        if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+            release_all_preparing();
+            return std::vector<ErrorCode>(items.size(), EC_ERROR);
+        }
         ErrorCode add_ec = meta_searcher.BatchAddLocation(
             batch_ctx.get(), add_block_keys, add_locations, add_results, metadata_source_ids);
+        if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+            release_all_preparing();
+            return std::vector<ErrorCode>(items.size(), EC_ERROR);
+        }
         if (add_results.size() != add_items.size()) {
             KVCM_LOG_WARN("[%s] BatchAddLocation returned unexpected result count for migration batch: expected %zu, "
                           "got %zu, aggregate ec %d; retaining allocated URIs",
@@ -1265,6 +1301,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             auto &req = item.request;
             CopyTaskContext &ctx = item.context;
+            ctx.primary_epoch = primary_epoch;
             ctx.instance_group_name = req.instance_group_name;
             ctx.instance_id = req.instance_id;
             ctx.block_key = req.block_key;
@@ -1287,6 +1324,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                    indexer,
                                    data_storage_manager_,
                                    schedule_plan_executor_,
+                                   primary_epoch_guard_,
+                                   primary_epoch,
                                    rollback_items);
             for (auto *item : rollback_add_items) {
                 release_preparing(*item);
@@ -1521,6 +1560,9 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
 }
 
 void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
+    if (!primary_epoch_guard_.IsCurrent(ctx.primary_epoch)) {
+        return FinishCopyTaskAsFailed(ctx, "primary_authority_revoked", false);
+    }
     bool promoted = false;
     auto indexer = GetIndexer(ctx.instance_id);
     if (indexer) {
@@ -1676,7 +1718,7 @@ void MigrationManager::OnTaskUnknown(const std::string &instance_id,
 }
 
 void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
-    if (!schedule_plan_executor_ || ctx.dst_location_id.empty()) {
+    if (!primary_epoch_guard_.IsCurrent(ctx.primary_epoch) || !schedule_plan_executor_ || ctx.dst_location_id.empty()) {
         return;
     }
     // SubmitNonBlocking 只把任务放入 executor 队列；随后才会按精确 location id CAS 到 DELETING，
@@ -1694,7 +1736,7 @@ void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
 }
 
 void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
-    if (!schedule_plan_executor_ || ctx.src_location_id.empty()) {
+    if (!primary_epoch_guard_.IsCurrent(ctx.primary_epoch) || !schedule_plan_executor_ || ctx.src_location_id.empty()) {
         return;
     }
     CacheLocationDelRequest del_req;
@@ -1770,6 +1812,10 @@ ErrorCode MigrationManager::MarkForTieredWrite(const std::string &instance_id,
                                                const std::vector<int64_t> &block_keys,
                                                const std::string &dst_storage_name,
                                                int64_t timeout_ms) {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return EC_ERROR;
+    }
     if (dst_storage_name.empty() || block_keys.empty()) {
         return EC_OK;
     }
@@ -1802,12 +1848,15 @@ ErrorCode MigrationManager::MarkForTieredWrite(const std::string &instance_id,
     // modifier 在 RMW 批次内按 global_idx 回调，顺序对齐 block_keys。
     std::vector<bool> mark_succeeded(block_keys.size(), false);
     // RMW：只写 property（out_new_locations 留空，不动 location）。不存在的 block 跳过（不给空 block 打标）。
-    auto modifier =
-        [&dst_storage_name, deadline_ms, &mark_succeeded](const LocationIdVector & /*existing*/,
-                                                          ErrorCode get_ec,
-                                                          size_t idx,
-                                                          PropertyMap &upsert_property_map,
-                                                          CacheLocationMap & /*out_new*/) -> ModifierResult {
+    auto modifier = [this, primary_epoch, &dst_storage_name, deadline_ms, &mark_succeeded](
+                        const LocationIdVector & /*existing*/,
+                        ErrorCode get_ec,
+                        size_t idx,
+                        PropertyMap &upsert_property_map,
+                        CacheLocationMap & /*out_new*/) -> ModifierResult {
+        if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+            return {MA_FAIL, EC_ERROR};
+        }
         if (get_ec == EC_NOENT) {
             return {MA_SKIP, EC_OK};
         }
@@ -1875,6 +1924,10 @@ bool MigrationManager::ClearTieredWriteMarkIfMatchInternal(const std::string &in
                                                            const std::string &expected_target,
                                                            int64_t expected_deadline_ms,
                                                            bool is_expiry) {
+    const auto primary_epoch = primary_epoch_guard_.Capture();
+    if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+        return false;
+    }
     if (expected_target.empty()) {
         return false;
     }
@@ -1887,12 +1940,16 @@ bool MigrationManager::ClearTieredWriteMarkIfMatchInternal(const std::string &in
     }
 
     bool cleared = false;
-    auto modifier = [&indexer, block_key, &expected_target, expected_deadline_ms, expect_malformed, &cleared](
-                        const LocationIdVector & /*existing*/,
-                        ErrorCode get_ec,
-                        size_t /*idx*/,
-                        PropertyMap &upsert_property_map,
-                        CacheLocationMap & /*out_new*/) -> ModifierResult {
+    auto modifier =
+        [this, primary_epoch, &indexer, block_key, &expected_target, expected_deadline_ms, expect_malformed, &cleared](
+            const LocationIdVector & /*existing*/,
+            ErrorCode get_ec,
+            size_t /*idx*/,
+            PropertyMap &upsert_property_map,
+            CacheLocationMap & /*out_new*/) -> ModifierResult {
+        if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
+            return {MA_SKIP, EC_OK};
+        }
         if (get_ec != EC_OK) {
             return {MA_SKIP, EC_OK};
         }
@@ -2061,7 +2118,8 @@ void MigrationManager::EnqueueMarkExpiry(const std::string &instance_id,
     }
     {
         std::lock_guard<std::mutex> lock(mark_expiry_mutex_);
-        mark_expiry_queue_.push(ExpiringMark{deadline_ms, instance_id, block_key, target_storage});
+        mark_expiry_queue_.push(
+            ExpiringMark{deadline_ms, instance_id, block_key, target_storage, primary_epoch_guard_.Capture()});
     }
     pending_cv_.notify_one();
 }
@@ -2077,6 +2135,9 @@ void MigrationManager::ProcessExpiredMarks() {
         }
     }
     for (const auto &mark : expired_marks) {
+        if (!primary_epoch_guard_.IsCurrent(mark.primary_epoch)) {
+            continue;
+        }
         ClearTieredWriteMarkIfMatchInternal(
             mark.instance_id, mark.block_key, mark.target_storage, mark.deadline_ms, true);
     }
@@ -2204,6 +2265,7 @@ bool MigrationManager::InsertActiveTaskLocked(CopyTaskContext ctx) {
 
 bool MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &request) {
     CopyTaskContext ctx;
+    ctx.primary_epoch = primary_epoch_guard_.Capture();
     ctx.instance_group_name = request.instance_group_name;
     ctx.instance_id = request.instance_id;
     ctx.block_key = request.block_key;

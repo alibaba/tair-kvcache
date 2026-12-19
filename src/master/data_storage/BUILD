@@ -21,6 +21,7 @@ cc_library(
         "data_storage_manager.cc",
         "dummy_backend.cc",
         "event_report_backend.cc",
+        "file_allocation.cc",
         "hf3fs_backend.cc",
         "nfs_backend.cc",
     ] + select({
@@ -32,6 +33,7 @@ cc_library(
         "data_storage_manager.h",
         "dummy_backend.h",
         "event_report_backend.h",
+        "file_allocation.h",
         "hf3fs_backend.h",
         "nfs_backend.h",
     ] + select({

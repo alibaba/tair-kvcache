@@ -1331,6 +1331,47 @@ TEST_F(CacheManagerTest, TestRemoveInstanceSearcherDrainTimeoutRetainsRetryPath)
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
+TEST_F(CacheManagerTest, RemoveInstanceCannotRetireMetadataAfterLosingItsEpochDuringDrain) {
+    auto epoch = std::make_shared<std::atomic<uint64_t>>(7);
+    cache_manager_->SetPrimaryEpochProvider([epoch] { return epoch->load(); });
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_indexer_epoch_change");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    for (int i = 0; i < 3000 && cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
+    epoch->store(8);
+    indexer.reset();
+    EXPECT_NE(EC_OK, remove.get());
+    EXPECT_NE(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
+    EXPECT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+    RequestContext retry("retry_removal_on_new_epoch");
+    EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "test_instance"));
+}
+
+TEST_F(CacheManagerTest, RevokedWriteRollbackCannotDeleteLocationsInNewEpoch) {
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    auto location = std::make_shared<CacheLocation>(
+        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "dummy://hot_01/revoked?size=1")});
+    std::vector<std::string> ids;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), {42}, {location}, ids));
+    ASSERT_EQ(1u, ids.size());
+    cache_manager_->SetPrimaryEpochProvider([] { return uint64_t{8}; });
+    cache_manager_->RollbackAddLocations(
+        request_context_.get(), "test_instance", {42}, {location}, {{EC_ERROR, ids[0]}}, 7);
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    CacheLocationMapVector locations;
+    ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), {42}, locations).ec);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(1u, locations.front().count(ids.front()));
+}
+
 TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout) {
     std::shared_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
     ASSERT_NE(nullptr, indexer);

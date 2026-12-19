@@ -1,11 +1,9 @@
-#include "nfs_backend.h"
+#include "src/master/data_storage/nfs_backend.h"
 
-#include <memory>
 #include <utility>
 
-#include "src/master/common/hash/hash.h"
 #include "src/master/common/logger.h"
-#include "src/master/common/string_util.h"
+#include "src/master/data_storage/file_allocation.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -43,33 +41,7 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> NfsBackend::Create(const std::
                                                                      size_t size_per_key,
                                                                      const std::string &trace_id,
                                                                      std::function<void()> cb) {
-    std::vector<std::pair<ErrorCode, DataStorageUri>> result;
-    std::vector<std::vector<std::string>> batches;
-    int32_t batch_size = spec_.key_count_per_file();
-    batch_size = batch_size <= 0 ? 1 : batch_size;
-    size_t total_key_count = keys.size();
-    for (size_t start = 0; start < total_key_count; start += batch_size) {
-        size_t end = std::min(start + batch_size, total_key_count);
-        batches.emplace_back(keys.begin() + start, keys.begin() + end);
-    }
-    for (auto &batch : batches) {
-        DataStorageUri storage_uri;
-        storage_uri.SetProtocol(ToString(GetType()));
-        if (batch.size() > 1) {
-            std::string combine_key = StringUtil::Join(batch, "|");
-            std::string hash_str = StringUtil::Uint64ToHex(Hash64(combine_key.c_str(), combine_key.size(), 42));
-            storage_uri.SetPath(spec_.root_path() + batch[0] + "_" + hash_str);
-        } else {
-            storage_uri.SetPath(spec_.root_path() + batch[0]);
-        }
-        storage_uri.SetParam("size", std::to_string(size_per_key));
-        for (size_t j = 0; j < batch.size(); ++j) {
-            if (batch_size > 1) {
-                storage_uri.SetParam("blkid", std::to_string(j));
-            }
-            result.push_back({EC_OK, storage_uri});
-        }
-    }
+    auto result = AllocateStorageFiles(GetType(), spec_.root_path(), spec_.key_count_per_file(), keys, size_per_key);
     if (cb) {
         cb();
     }
@@ -79,10 +51,13 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> NfsBackend::Create(const std::
 std::vector<ErrorCode> NfsBackend::Delete(const std::vector<DataStorageUri> &storage_uris,
                                           const std::string &trace_id,
                                           std::function<void()> cb) {
-    std::vector<ErrorCode> result(storage_uris.size(), EC_OK);
-    // not supported yet
+    auto result = RetireStorageFiles(GetType(), spec_.root_path(), storage_uris);
+    if (cb) {
+        cb();
+    }
     return result;
 }
+
 std::vector<bool> NfsBackend::Exist(const std::vector<DataStorageUri> &storage_uris) {
     std::vector<bool> result(storage_uris.size(), true);
     // not supported yet

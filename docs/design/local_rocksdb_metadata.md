@@ -24,6 +24,7 @@ The URI path selects the database root. `capacity` is the existing Local capacit
 | `async_max_size` | `102400` | Queued/in-flight Key operations allowed per queue |
 | `async_max_batch` | `204800` | Maximum Key entries grouped into one background write |
 | `async_sync_timeout_ms` | `30000` | Timeout for explicit Sync / SyncAll |
+| `rocksdb_max_background_jobs` | RocksDB default | Optional per-DB background job limit for flush and compaction, from 2 to 64. Set it on the primary and replica URIs independently. Shared thread pools and disk throughput can further limit concurrency. |
 | `rocksdb_async` | `true` | Return after enqueueing; `false` waits for the corresponding WAL write |
 
 One Key operation consumes one slot, including repeated updates to the same Key. Empty location-deletion lists consume no slots. Auxiliary metadata jobs consume a slot. Capacity is released after a writer finishes the job. Each queue receives the full `async_max_size` Key capacity, matching async Redis; the total Key capacity is `async_queue_count * async_max_size`. The legacy `rocksdb_queue_bytes` option is ignored when reading existing URIs.

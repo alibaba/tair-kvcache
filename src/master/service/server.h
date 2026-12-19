@@ -4,10 +4,13 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
+#include "src/master/service/restart_lease_file.h"
 #include "src/master/service/server_config.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/worker.h"
@@ -23,7 +26,9 @@ class AdminServiceImpl;
 class MetaServiceImpl;
 class CoordinationBackend;
 class LeaderElector;
+class NodeEndpointInfo;
 class RegistryManager;
+class StartupConfig;
 class CacheManager;
 class EventManager;
 
@@ -47,6 +52,12 @@ struct MetricsLifecycle;
 class LoopThread;
 class ReportEventBodyBudget;
 
+class MetadataReplicaStore;
+class MetadataReplicationBuffer;
+class MetadataReplicationController;
+enum class MetadataRecoveryFailure;
+struct MetadataReplicationOrigin;
+
 // The existing KVCM worker owns the metadata and storage services.
 class Server : public Worker {
 public:
@@ -59,6 +70,8 @@ public:
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
     std::shared_ptr<MetricsRegistry> GetMetricsRegistry() const { return metrics_registry_; }
+    // For discovery adapters. This grants no leadership or write access.
+    bool ReadReady() const noexcept;
 
 private:
     bool StartRpcServer();
@@ -67,9 +80,41 @@ private:
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
     void ReportMetrics(bool final_snapshot = false);
+    void ReportMetadataRole();
+    void ReportMetadataMetrics();
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
+    void ReleaseRestartedMetadataLease(const std::string &key);
+    bool InitMetadataReplication();
+    bool StartMetadataReplication();
+    bool PromoteMetadataPrimary();
+    ErrorCode HandoffMetadataPrimary(std::string &message);
+    bool StartMetadataRoleMonitor();
+    uint64_t StandbyReadGeneration() const noexcept;
+    void RefreshMetadataRole();
+    void CheckStalledPrimary(uint64_t epoch);
+    bool CheckMetadataBootstrap(StartupConfig &startup) const;
+    bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
+    bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
+    bool IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,
+                                          const std::string &owner,
+                                          uint64_t previous_epoch,
+                                          const std::string &payload,
+                                          uint64_t current_epoch) const;
+    ErrorCode GetReadyMetadataNode(NodeEndpointInfo &node_info);
+    bool ValidateReplicationSource(const MetadataReplicationOrigin &origin);
+    bool ValidateRecoverySource(const MetadataReplicationOrigin &origin);
+    void ConfigureMetadataRecovery();
+    void RefreshMetadataRecovery();
+    bool PauseMetadataCampaignForRecovery();
+    bool RefreshRecoveryRegistry();
+    MetadataRecoveryFailure RecoverLocalMetadata(const std::string &owner,
+                                                 uint64_t epoch,
+                                                 const std::string &payload,
+                                                 const std::string &standby);
+    static bool IsSelectedCopy(const MetadataReplicationOrigin &origin, const std::string &standby, bool local);
+    ErrorCode AuthorizeReplicationBootstrap(const std::string &source_id, uint64_t epoch);
 
     void OnNoLongerLeader();
 
@@ -111,9 +156,58 @@ private:
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
 
+    RestartLeaseFile restart_lease_file_;
+    std::atomic<int64_t> restart_campaign_after_us_{0};
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<KvMetaManager> kv_meta_manager_;
+    std::shared_ptr<MetadataReplicaStore> metadata_replica_store_;
+    std::shared_ptr<MetadataReplicationBuffer> metadata_replication_buffer_;
+    std::shared_ptr<MetadataReplicationController> metadata_replication_;
+    std::string replication_lock_key_;
+    enum class MetadataRole {
+        kPreparing,
+        kHotStandby,
+        kPromoting,
+        kServing,
+        kNeedsRecovery
+    };
+    struct MetadataAuthority {
+        std::string source_id;
+        std::string history_id;
+        std::string standby_id;
+        uint64_t epoch = 0;
+        int64_t deadline_us = 0;
+    };
+    std::atomic<MetadataRole> metadata_role_{MetadataRole::kPreparing};
+    struct MetadataMetricSeries;
+    std::shared_ptr<MetadataMetricSeries> metadata_metric_series_;
+    struct LeadershipMetrics;
+    std::shared_ptr<LeadershipMetrics> leadership_metrics_;
+    void ObserveMetadataEpoch(uint64_t epoch, bool ready) noexcept;
+    std::atomic<bool> metadata_bound_source_{false};
+    std::atomic<bool> metadata_campaign_eligible_{false};
+    std::atomic<uint64_t> metadata_read_generation_{0};
+    std::atomic<int64_t> metadata_read_deadline_us_{0};
+    // Only the role monitor accesses the identity behind the last standby read grant.
+    std::shared_ptr<const MetadataAuthority> metadata_read_authority_;
+    std::atomic<bool> metadata_ever_served_{false};
+    std::atomic<bool> metadata_retry_adopted_{false};
+    std::shared_ptr<const std::vector<MetadataReplicationOrigin>> metadata_adopted_origins_;
+    std::shared_ptr<const MetadataAuthority> metadata_authority_;
+    std::shared_ptr<LoopThread> metadata_role_thread_;
+    std::shared_ptr<LoopThread> metadata_recovery_thread_;
+    std::mutex metadata_recovery_mutex_;
+    std::atomic<bool> metadata_recovery_loading_{false};
+    std::atomic<bool> metadata_local_recovered_{false};
+    std::atomic<bool> metadata_recovery_attempt_active_{false};
+    std::atomic<bool> metadata_cleanup_required_{false};
+    std::chrono::steady_clock::time_point metadata_next_recovery_;
+    std::mutex metadata_background_mutex_;
+    uint64_t metadata_background_epoch_ = 0;
+    std::mutex metadata_handoff_mutex_;
+    std::shared_ptr<std::atomic<bool>> metadata_background_paused_ = std::make_shared<std::atomic<bool>>(false);
+    std::string metadata_history_id_;
 
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<MetricsLifecycle> metrics_lifecycle_;

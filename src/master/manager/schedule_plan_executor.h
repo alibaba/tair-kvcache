@@ -23,6 +23,7 @@
 #include "src/master/data_storage/event_report_backend.h"
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -167,6 +168,7 @@ struct ScheduledTask {
     std::function<void()> cancel_task;
     std::chrono::steady_clock::time_point execute_time;
     uint64_t sequence_id;
+    uint64_t primary_epoch = 1;
 
     bool operator<(const ScheduledTask &other) const {
         if (execute_time != other.execute_time) {
@@ -193,6 +195,9 @@ public:
                              uint64_t generation,
                              const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
                              ReclaimScale scale = {});
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_->SetProvider(std::move(provider));
+    }
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
@@ -218,9 +223,17 @@ public:
                     std::function<void()> cancel_task = {});
 
     std::size_t GetWorkerCount() const noexcept { return workers_.size(); }
+    bool TaskEpochIsCurrent() const noexcept;
+    // Keep queued work in place and report whether previously dequeued work has finished.
+    bool SetWorkersPaused(bool paused);
 
 private:
     struct PromiseCompletion;
+    class EpochScope;
+    uint64_t CaptureTaskEpoch() const noexcept;
+    static thread_local const SchedulePlanExecutor *current_executor_;
+    static thread_local uint64_t current_primary_epoch_;
+    std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();
     struct LocationDelAdmissionResult {
         PlanExecuteResult result{ErrorCode::EC_OK, ""};
         CacheLocationDelRequest actual_task;
@@ -239,6 +252,8 @@ private:
     std::array<std::multiset<ScheduledTask>, kTaskClassCount> task_queues_;
     std::size_t migration_worker_budget_{0};
     std::size_t running_migration_tasks_{0};
+    std::atomic<std::size_t> running_tasks_{0};
+    bool workers_paused_ = false;
     std::mutex queue_mutex_;
     std::condition_variable condition_;
     std::atomic<uint64_t> sequence_counter_{0};
@@ -285,6 +300,7 @@ private:
                           const std::vector<std::vector<std::string>> *expected_location_values,
                           std::chrono::microseconds delay,
                           bool authoritative_read = false,
+                          bool metadata_only = false,
                           const FreeBusyTask *free_busy = nullptr,
                           const DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,

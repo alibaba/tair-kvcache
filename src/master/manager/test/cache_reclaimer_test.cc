@@ -6005,6 +6005,18 @@ TEST_F(CacheReclaimerTest, TestGroupLruPauseDuringCollectionDoesNotSubmitPartial
               cache_reclaimer_->group_lru_rotation_by_group_.at(group->name()).instance_ids);
 }
 
+TEST_F(CacheReclaimerTest, GroupLruDiscardsPrefetchedLocationsAfterEpochChange) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->SetPrimaryEpochProvider([] { return uint64_t{1}; });
+    group_lru_location_read_hook = [this] { cache_reclaimer_->SetPrimaryEpochProvider([] { return uint64_t{2}; }); };
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_FALSE(group_lru_location_reads.empty());
+    EXPECT_TRUE(HasNoSubmittedDelRequests());
+
+    group_lru_location_read_hook = {};
+    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+}
+
 TEST_F(CacheReclaimerTest, TestGroupLruFullPendingBudgetAvoidsSampling) {
     const auto group = SetUpGroupLruScenario();
     std::vector<std::shared_ptr<DeleteReservation>> occupied;

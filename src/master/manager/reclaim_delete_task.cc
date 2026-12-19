@@ -149,7 +149,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     bool StopIfCancelledOrExpired(bool expired, const char *deadline_reason) {
-        if (!task->Active()) {
+        if (!task->Active() || !executor.TaskEpochIsCurrent()) {
             Stop("cancelled");
             return true;
         }
@@ -303,6 +303,9 @@ struct Batch : std::enable_shared_from_this<Batch> {
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
+        if (!executor.TaskEpochIsCurrent()) {
+            return false;
+        }
         static const std::vector<std::vector<std::string>> kEmptyExpectedValues;
         const auto ec = retry ? searcher.BatchDeleteLocations(&ctx,
                                                               keys,
@@ -382,7 +385,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
 
         const auto stop_reason = [&]() -> const char * {
-            if (!task->Active()) {
+            if (!task->Active() || !executor.TaskEpochIsCurrent()) {
                 return "cancelled";
             }
             return retry && Clock::now() >= deadline ? "dispatch_deadline" : nullptr;

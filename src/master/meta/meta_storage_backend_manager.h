@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_set>
 #include <vector>
@@ -12,7 +13,9 @@
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_async_recoverer.h"
 #include "src/master/meta/meta_cache_base_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_storage_backend.h"
+#include "src/master/meta/metadata_replication.h"
 #include "src/master/meta/types.h"
 
 namespace kv_cache_manager {
@@ -20,6 +23,9 @@ namespace kv_cache_manager {
 class MetaStorageBackendConfig;
 class RequestContext;
 struct SingleLocationRmwScratch;
+class MetadataEncodingPipeline;
+struct MetadataStoreRuntime;
+struct MetadataCheckpoint;
 
 // Backend orchestrator with two modes (auto-selected at Init):
 //   * Dual-backend: persistent (source-of-truth) + cache (hot cache).
@@ -51,7 +57,17 @@ public:
     ErrorCode Open() noexcept;
     ErrorCode Close() noexcept;
 
+    // Internal ownership transfer; the caller separately establishes leader authority.
+    ErrorCode AdoptHotRuntime(MetadataStoreRuntime &runtime) noexcept;
+
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
+
+    ErrorCode SetMutationObserver(std::shared_ptr<MetadataMutationObserver> observer) noexcept;
+    bool ReplicationEncodingDrained() const noexcept;
+    ErrorCode GetReplicationLaneCount(uint32_t &out) const noexcept;
+    ErrorCode PrepareReplicationBaseline(const std::string &history_id, uint32_t &lane_count) noexcept;
+    ErrorCode CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept;
+    void RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept;
 
     // ----- Write APIs -----
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
@@ -203,6 +219,8 @@ public:
     // Synchronously flush pending writes for the given keys to persistent storage.
     // Returns true on success, false on failure/timeout.
     bool Sync(const KeyVector &keys) noexcept;
+    // A diskless hot standby can drain memory work, but cannot authorize freeing physical storage.
+    bool CanSyncBeforeRelease() const noexcept { return !hot_best_effort_backup_; }
     // Callers must fence same-key mutations until this check completes.
     // An async barrier alone cannot prove that an earlier failed/dropped delete persisted.
     bool SyncDeletedLocations(RequestContext *request_context,
@@ -230,6 +248,7 @@ public:
 
     // Returns async write stats from persistent backend.
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
+    bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
 
     size_t GetMemUsage() const noexcept;
     // Current local view, including partial recovery; never queries persistent key counts.
@@ -284,11 +303,26 @@ private:
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const std::vector<ErrorCode> &delete_results) noexcept;
+    std::optional<std::vector<ErrorCode>> SubmitMutation(MetadataMutationKind kind,
+                                                         const KeyVector &keys,
+                                                         const CacheLocationMapVector *locations,
+                                                         const PropertyMapVector *properties,
+                                                         const LocationIdsPerKey *location_ids,
+                                                         const std::vector<ErrorCode> &results,
+                                                         bool local_primary,
+                                                         const std::vector<size_t> &force_indices = {}) noexcept;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;
     bool memory_primary_ = false;
+    bool hot_best_effort_backup_ = false;
     bool force_deleting_async_enqueue_ = true;
+    bool replication_rocks_ = false;
+    uint32_t replication_lane_count_ = 1;
+    uint64_t replication_sync_timeout_ms_ = 30000;
+    std::shared_ptr<MetadataEncodingPipeline> encoding_pipeline_;
+    std::shared_ptr<MetadataMutationObserver> mutation_observer_;
+    std::atomic<bool> mutation_observer_enabled_{false};
 
     std::atomic<RecoverState> recover_state_{RecoverState::kRecover};
     int32_t recover_pool_cap_ = INT32_MAX;

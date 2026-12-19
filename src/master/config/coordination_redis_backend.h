@@ -28,6 +28,34 @@ public:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
     ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
+    ErrorCode ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) override;
+    ErrorCode PublishEpochReady(const std::string &key,
+                                const std::string &owner,
+                                uint64_t epoch,
+                                const std::string &payload) override;
+    ErrorCode GetEpochReady(const std::string &key,
+                            std::string &owner,
+                            uint64_t &epoch,
+                            std::string &payload,
+                            int64_t *remaining_ttl_ms = nullptr,
+                            std::string *standby_generation = nullptr) override;
+    ErrorCode GetLastEpochReady(const std::string &key,
+                                std::string &owner,
+                                uint64_t &epoch,
+                                std::string &payload,
+                                std::string *standby_generation = nullptr) override;
+    ErrorCode SelectEpochStandby(const std::string &key,
+                                 const std::string &owner,
+                                 uint64_t epoch,
+                                 const std::string &generation) override;
+    ErrorCode ClaimEpochBootstrap(const std::string &key,
+                                  const std::string &owner,
+                                  uint64_t epoch,
+                                  const std::string &baseline) override;
+    ErrorCode GetEpochBootstrap(const std::string &key,
+                                const std::string &baseline,
+                                std::string &owner,
+                                uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode RenewLock(const std::string &lock_key, const std::string &lock_value, int64_t ttl_ms) override;
     ErrorCode Unlock(const std::string &lock_key, const std::string &lock_value) override;
@@ -146,6 +174,13 @@ private:
     // Lua脚本的SHA1缓存
     mutable std::mutex script_sha_mutex_;
     std::string epoch_lease_sha1_;
+    std::string validate_epoch_lease_sha1_;
+    std::string publish_epoch_ready_sha1_;
+    std::string get_epoch_ready_sha1_;
+    std::string get_last_epoch_ready_sha1_;
+    std::string select_epoch_standby_sha1_;
+    std::string claim_epoch_bootstrap_sha1_;
+    std::string get_epoch_bootstrap_sha1_;
     std::string try_lock_sha1_;
     std::string renew_lock_sha1_;
     std::string unlock_sha1_;

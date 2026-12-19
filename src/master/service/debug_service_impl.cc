@@ -7,6 +7,7 @@
 #include "src/master/common/request_context.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/protocol/protobuf/debug_service.pb.h"
+#include "src/master/service/service_impl_base.h"
 #include "src/master/service/util/fault_injector.h"
 #include "src/master/service/util/manager_message_proto_util.h"
 
@@ -32,6 +33,11 @@ void DebugServiceImpl::GetCacheMetaDetail(const proto::debug::GetCacheMetaDetail
     auto *header = response->mutable_header();
     header->set_request_id(request_context.request_id());
     auto *status = header->mutable_status();
+    ServiceImplBase::LeaderRequest admission(request_gate_);
+    if (!admission.Current()) {
+        status->set_code(proto::debug::SERVER_NOT_LEADER);
+        return;
+    }
     if (request->instance_id().empty() || (request->block_keys().empty() && request->token_ids().empty())) {
         status->set_code(proto::debug::INVALID_ARGUMENT);
         status->set_message("instance_id and block_keys or token_ids are required");
@@ -47,11 +53,15 @@ void DebugServiceImpl::GetCacheMetaDetail(const proto::debug::GetCacheMetaDetail
         std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
         block_mask,
         request->detail_level());
-
     size_t item_error_count = 0;
     for (const auto &detail : details) {
         item_error_count += detail.error_code != EC_OK;
         ProtoConvert::CacheKeyMetaDetailToProto(detail, response->add_items());
+    }
+    if (!admission.Current()) {
+        response->clear_items();
+        status->set_code(proto::debug::SERVER_NOT_LEADER);
+        return;
     }
     if (ec != EC_OK) {
         status->set_code(ToPbError<proto::debug::ErrorCode>(ec));

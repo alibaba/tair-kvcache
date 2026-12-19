@@ -15,6 +15,149 @@ public:
 public:
 };
 
+namespace {
+
+std::unordered_map<std::string, std::string> ReplicationSettings() {
+    return {{"kvcm.meta_replication.enabled", "true"},
+            {"kvcm.coordination.uri", "redis://127.0.0.1:6379"},
+            {"kvcm.meta_replication.peer_endpoint", "127.0.0.1:6381"},
+            {"kvcm.meta_replication.group_id", "column-0"},
+            {"kvcm.meta_replication.baseline_id", "empty-v1"},
+            {"kvcm.meta_replication.replica_storage_uri", "rocksdb:///tmp/replica-meta?persistent_type=rocksdb"}};
+}
+
+} // namespace
+
+TEST_F(ServerConfigTest, MetadataReplicationIsDisabledByDefault) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_FALSE(config.MetaReplicationEnabled());
+    EXPECT_TRUE(config.MetaRestartLeaseFile().empty());
+    EXPECT_TRUE(config.Check());
+}
+
+TEST_F(ServerConfigTest, MetadataRestartLeaseFileUsesAnAbsolutePath) {
+    ServerConfig config;
+    auto settings = ReplicationSettings();
+    settings["kvcm.meta_replication.restart_lease_file"] = "/run/kvcm/restart-lease";
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ("/run/kvcm/restart-lease", config.MetaRestartLeaseFile());
+
+    settings["kvcm.meta_replication.restart_lease_file"] = "restart-lease";
+    EXPECT_FALSE(config.Parse("", settings));
+    ASSERT_TRUE(config.Parse("", ReplicationSettings()));
+    EXPECT_TRUE(config.MetaRestartLeaseFile().empty());
+}
+
+TEST_F(ServerConfigTest, MetadataReplicationRequiresExplicitBootstrapAndRedis) {
+    auto settings = ReplicationSettings();
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ("column-0", config.MetaReplicationGroupId());
+    EXPECT_EQ("empty-v1", config.MetaReplicationBaselineId());
+    EXPECT_EQ(64ULL * 1024 * 1024, config.MetaReplicationBufferBytes());
+    EXPECT_EQ(2000u, config.MetaHandoffTimeoutMs());
+    settings.erase("kvcm.meta_replication.baseline_id");
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_FALSE(config.Check());
+    settings = ReplicationSettings();
+    settings["kvcm.coordination.uri"] = "file:///tmp/replication-lock";
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_FALSE(config.Check());
+}
+
+TEST_F(ServerConfigTest, MetadataReplicationRejectsKvMetaWhileOrdinaryKvMetaRemainsSupported) {
+    ServerConfig config;
+    auto settings = ReplicationSettings();
+    settings["kvcm.kv_meta.enabled"] = "true";
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_TRUE(config.IsKvMetaEnabled());
+    EXPECT_FALSE(config.Check());
+
+    settings["kvcm.meta_replication.enabled"] = "false";
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_TRUE(config.IsKvMetaEnabled());
+    EXPECT_TRUE(config.Check());
+}
+
+TEST_F(ServerConfigTest, MetadataReplicationBudgetsAreBoundedAndPositive) {
+    for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"buffer_bytes", "0"},
+                                                                                      {"buffer_bytes", "1024"},
+                                                                                      {"max_batch_bytes", "0"},
+                                                                                      {"max_batch_bytes", "8388609"},
+                                                                                      {"max_batch_records", "0"},
+                                                                                      {"max_batch_records", "65537"},
+                                                                                      {"rpc_timeout_ms", "0"},
+                                                                                      {"handoff_timeout_ms", "0"},
+                                                                                      {"handoff_timeout_ms", "30001"},
+                                                                                      {"retry_interval_ms", "0"},
+                                                                                      {"worker_count", "0"},
+                                                                                      {"worker_count", "65"}}) {
+        auto settings = ReplicationSettings();
+        settings["kvcm.meta_replication." + name] = value;
+        ServerConfig config;
+        ASSERT_TRUE(config.Parse("", settings));
+        EXPECT_FALSE(config.Check()) << name << '=' << value;
+    }
+    for (const auto &value : {"-1", "12junk", "18446744073709551616"}) {
+        auto settings = ReplicationSettings();
+        settings["kvcm.meta_replication.buffer_bytes"] = value;
+        ServerConfig config;
+        EXPECT_FALSE(config.Parse("", settings));
+    }
+}
+
+TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
+    ServerConfig config;
+    auto settings = ReplicationSettings();
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    EXPECT_TRUE(config.MetaRecoveryEnabled());
+    EXPECT_EQ(256ULL * 1024 * 1024, config.MetaRecoveryInboxBytes());
+    EXPECT_EQ(300000u, config.MetaRecoveryTimeoutMs());
+    EXPECT_TRUE(config.MetaRecoveryWorkDirectory().empty());
+    EXPECT_EQ(0u, config.MetaRecoveryMinFreeBytes());
+    auto reserve = settings;
+    reserve["kvcm.meta_replication.replica_storage_uri"] = "rocksdb:///data/unused/../meta?persistent_type=rocksdb";
+    reserve["kvcm.meta_recovery.min_free_bytes"] = "8589934592";
+    ASSERT_TRUE(config.Parse("", reserve));
+    EXPECT_EQ(8ULL << 30, config.MetaRecoveryMinFreeBytes());
+    EXPECT_EQ("/data/meta", config.MetaReplicationStorageDirectory());
+    for (const auto *invalid : {"-1", "18446744073709551616", "100MB"}) {
+        reserve["kvcm.meta_recovery.min_free_bytes"] = invalid;
+        EXPECT_FALSE(config.Parse("", reserve));
+    }
+    auto staging = settings;
+    staging["kvcm.meta_recovery.work_directory"] = "relative";
+    EXPECT_FALSE(config.Parse("", staging));
+    staging["kvcm.meta_recovery.work_directory"] = "/data/kvcm-staging";
+    ASSERT_TRUE(config.Parse("", staging));
+    EXPECT_EQ("/data/kvcm-staging", config.MetaRecoveryWorkDirectory());
+    auto undersized = settings;
+    undersized["kvcm.service.grpc_max_receive_message_bytes"] = "1024";
+    ASSERT_TRUE(config.Parse("", undersized));
+    EXPECT_FALSE(config.Check());
+    for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"inbox_bytes", "0"},
+                                                                                      {"timeout_ms", "0"},
+                                                                                      {"retry_interval_ms", "0"},
+                                                                                      {"max_snapshot_bytes", "0"},
+                                                                                      {"chunk_bytes", "4194305"},
+                                                                                      {"bytes_per_second", "0"},
+                                                                                      {"scan_batch_size", "65537"}}) {
+        auto invalid = settings;
+        invalid["kvcm.meta_recovery." + name] = value;
+        ASSERT_TRUE(config.Parse("", invalid));
+        EXPECT_FALSE(config.Check()) << name;
+    }
+    settings["kvcm.meta_recovery.enabled"] = "false";
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    EXPECT_FALSE(config.MetaRecoveryEnabled());
+    EXPECT_TRUE(config.MetaReplicationEnabled());
+}
+
 TEST_F(ServerConfigTest, TestSimple) {
     // empty config is valid (registry_storage_uri is optional, falls back to local backend)
     {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_storage_backend_manager.h"
 #include "src/master/meta/query_executor.h"
 #include "src/master/meta/storage_usage_data.h"
@@ -81,9 +83,15 @@ public:
         std::function<size_t(size_t begin, const CompactLocationsPerKey &locations, size_t valid_key_count)>;
 
     ErrorCode Init(const std::string &instance_id, const std::shared_ptr<MetaIndexerConfig> &config) noexcept;
+    ErrorCode InitFromHotRuntime(const std::shared_ptr<MetaIndexerConfig> &config,
+                                 MetadataStoreRuntime &runtime) noexcept;
 
     // Read-only snapshot of the backend recovery state; deletion still revalidates it.
     bool IsRecovering() const noexcept;
+    ErrorCode CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept;
+    void SetMutationsPaused(bool paused) noexcept;
+    bool MutationsDrained() const noexcept;
+    bool ReplicationEncodingDrained() const noexcept { return backend_manager_->ReplicationEncodingDrained(); }
 
     // Preserve the global RMW shard boundaries when materializing write payloads lazily.
     std::vector<std::vector<int32_t>> GetWriteBatches(const KeyVector &keys) const;
@@ -223,12 +231,15 @@ public:
     // Local container occupancy for monitoring, independent of the persisted logical count.
     size_t GetMaxKeyCount() const noexcept;
     size_t GetMemUsage() const noexcept;
+    // Return true for a RocksDB instance, including diskless takeover. Check out.available for a valid sample.
+    bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
     // Logical location count, maintained with the same consistency boundary as key_count.
     size_t GetLocationCount() const noexcept;
     int64_t GetOldestAccessTime() const noexcept;
 
     // Synchronously flush pending writes for the given keys to persistent storage.
     bool Sync(const KeyVector &keys) noexcept;
+    bool CanSyncBeforeRelease() const noexcept { return backend_manager_->CanSyncBeforeRelease(); }
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;
@@ -245,7 +256,11 @@ public:
     std::uint64_t SubStorageUsageByType(const DataStorageType &type, std::uint64_t value) noexcept;
 
 private:
+    void ConfigureBatchingAndPersistence(const MetaIndexerConfig &config);
+    ErrorCode ConfigureHotRuntime(const std::string &instance_id,
+                                  const std::shared_ptr<MetaIndexerConfig> &config) noexcept;
     class ScopedBatchLock;
+    class MutationAdmission;
 
     Result ReadModifyWriteBlockImpl(RequestContext *request_context,
                                     const KeyVector &keys,
@@ -337,6 +352,14 @@ private:
     std::string initial_config_json_;
     std::vector<double> initial_histogram_boundaries_;
     std::vector<std::unique_ptr<std::mutex>> mutex_shards_;
+    // Replication sources track whole mutations, including all batches and capture.
+    // Independent keys use separate counters to reduce cache-line contention.
+    static constexpr uint32_t kMutationPaused = uint32_t{1} << 31;
+    struct alignas(64) MutationLane {
+        std::atomic<uint32_t> state{0};
+    };
+    std::array<MutationLane, 16> mutation_lanes_;
+    std::atomic<bool> track_mutations_{false};
     std::unique_ptr<MetaStorageBackendManager> backend_manager_;
     std::shared_ptr<QueryExecutor> query_executor_;
 

@@ -72,12 +72,17 @@ static const std::string DEFAULT_STARTUP_CONFIG = R"(
 bool StartupConfig::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_MACRO(rapid_value, "storage_config", storage_config_);
     KVCM_JSON_GET_MACRO(rapid_value, "instance_group", instance_group_);
+    KVCM_JSON_GET_DEFAULT_MACRO(
+        rapid_value, "bootstrap_instance", bootstrap_instance_, std::shared_ptr<InstanceInfo>{});
     return true;
 }
 
 void StartupConfig::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept {
     Put(writer, "storage_config", storage_config_);
     Put(writer, "instance_group", instance_group_);
+    if (bootstrap_instance_) {
+        Put(writer, "bootstrap_instance", bootstrap_instance_);
+    }
 }
 
 bool StartupConfigLoader::Init(std::shared_ptr<RegistryManager> registry_manager) {
@@ -85,7 +90,7 @@ bool StartupConfigLoader::Init(std::shared_ptr<RegistryManager> registry_manager
     return true;
 }
 
-bool StartupConfigLoader::Load(const std::string &startup_config_file) {
+bool StartupConfigLoader::Read(const std::string &startup_config_file, StartupConfig &startup_config) {
     std::string config_str;
     if (!startup_config_file.empty()) {
         std::ifstream ifs(startup_config_file, std::ios::in | std::ios::binary);
@@ -99,12 +104,19 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
     } else {
         config_str = DEFAULT_STARTUP_CONFIG;
     }
-    StartupConfig startup_config;
-    bool ret = startup_config.FromJsonString(config_str);
-    if (!ret) {
-        KVCM_LOG_ERROR("Parse startup config failed, content=[%s]", config_str.c_str());
+    if (!startup_config.FromJsonString(config_str)) {
+        KVCM_LOG_ERROR("Parse startup config failed, file=[%s]", startup_config_file.c_str());
         return false;
     }
+    return true;
+}
+
+bool StartupConfigLoader::Load(const std::string &startup_config_file) {
+    StartupConfig startup_config;
+    return Read(startup_config_file, startup_config) && Load(startup_config);
+}
+
+bool StartupConfigLoader::Load(const StartupConfig &startup_config) {
     RequestContext empty_context("system_startup");
     auto storage_config = startup_config.storage_config();
     auto ec = registry_manager_->AddStorage(&empty_context, storage_config);

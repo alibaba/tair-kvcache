@@ -2089,6 +2089,25 @@ TEST_F(BackendGcDeleteTest, ReadOnlyStorageDefersDeleteAndKeepsLocationReadable)
     EXPECT_TRUE(Locations(102).empty());
 }
 
+TEST_F(BackendGcDeleteTest, DisklessTakeoverBlocksPhysicalReleaseButAllowsMetadataCleanup) {
+    indexer->backend_manager_->hot_best_effort_backup_ = true;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("cache", type);
+    SetLocation(1, "physical", type, {"dummy://cache/1"});
+    auto request = Request(1, {"physical"}, {});
+    EXPECT_EQ(EC_ERROR, Run(request).status);
+    EXPECT_EQ(EC_ERROR, executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get().status);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("physical")->status());
+
+    request.metadata_only = true;
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_TRUE(Locations(1).empty());
+    SetLocation(2, "external", DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, {"event_report://cache/2"});
+    EXPECT_EQ(EC_OK, Run(Request(2, {"external"}, {})).status);
+    EXPECT_TRUE(Locations(2).empty());
+    EXPECT_TRUE(backend->delete_batches.empty());
+}
+
 TEST_F(BackendGcDeleteTest, MetadataOnlySkipsDeleteForBothSettings) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     for (const bool skip : {false, true}) {

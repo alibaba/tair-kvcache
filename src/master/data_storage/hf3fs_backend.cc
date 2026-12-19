@@ -1,16 +1,14 @@
 #include "src/master/data_storage/hf3fs_backend.h"
 
-#include <fcntl.h>
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <string>
-#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
-#include "src/master/common/hash/hash.h"
 #include "src/master/common/logger.h"
-#include "src/master/common/string_util.h"
+#include "src/master/data_storage/file_allocation.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -58,34 +56,12 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> Hf3fsBackend::Create(const std
                                                                        size_t size_per_key,
                                                                        const std::string &trace_id,
                                                                        std::function<void()> cb) {
-    std::vector<std::pair<ErrorCode, DataStorageUri>> result;
-    std::vector<std::vector<std::string>> batches;
-    int32_t batch_size = spec_.key_count_per_file();
-    batch_size = batch_size <= 0 ? 1 : batch_size;
-    size_t total_key_count = keys.size();
-    for (size_t start = 0; start < total_key_count; start += batch_size) {
-        size_t end = std::min(start + batch_size, total_key_count);
-        batches.emplace_back(keys.begin() + start, keys.begin() + end);
-    }
-    for (auto &batch : batches) {
-        DataStorageUri storage_uri;
-        storage_uri.SetProtocol(ToString(GetType()));
-        if (batch.size() > 1) {
-            std::string combine_key = StringUtil::Join(batch, "|");
-            std::string hash_str = StringUtil::Uint64ToHex(Hash64(combine_key.c_str(), combine_key.size(), 42));
-            storage_uri.SetPath(base_path_ / (batch[0] + "_" + hash_str));
-        } else {
-            storage_uri.SetPath(base_path_ / batch[0]);
-        }
-        storage_uri.SetParam("size", std::to_string(size_per_key));
-        for (size_t j = 0; j < batch.size(); ++j) {
-            if (batch_size > 1) {
-                storage_uri.SetParam("blkid", std::to_string(j));
-            }
-            result.push_back({EC_OK, storage_uri});
-            if (spec_.touch_file_when_create()) {
-                Hf3fsDataStorageItem item = Hf3fsDataStorageItem::FromUri(storage_uri);
-                TouchFile(item.file_path);
+    auto result = AllocateStorageFiles(GetType(), base_path_.string(), spec_.key_count_per_file(), keys, size_per_key);
+    if (spec_.touch_file_when_create()) {
+        const size_t batch_size = std::max(1, spec_.key_count_per_file());
+        for (size_t i = 0; i < result.size(); i += batch_size) {
+            if (result[i].first == EC_OK) {
+                TouchFile(result[i].second.GetPath());
             }
         }
     }
@@ -98,22 +74,7 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> Hf3fsBackend::Create(const std
 std::vector<ErrorCode> Hf3fsBackend::Delete(const std::vector<DataStorageUri> &storage_uris,
                                             const std::string &trace_id,
                                             std::function<void()> cb) {
-    std::vector<ErrorCode> result;
-    for (size_t i = 0; i < storage_uris.size(); ++i) {
-        Hf3fsDataStorageItem item = Hf3fsDataStorageItem::FromUri(storage_uris[i]);
-        std::filesystem::path file_path = item.file_path;
-        std::error_code ec;
-        bool removed = std::filesystem::remove(file_path, ec);
-        if (ec) {
-            KVCM_LOG_ERROR("Failed to delete file [%s]: [%s]", file_path.string().c_str(), ec.message().c_str());
-            result.push_back(EC_ERROR);
-            continue;
-        }
-        if (!removed) {
-            KVCM_LOG_WARN("Try delete file not exist, file: [%s]", file_path.string().c_str());
-        }
-        result.push_back(EC_OK);
-    }
+    auto result = RetireStorageFiles(GetType(), base_path_.string(), storage_uris);
     if (cb) {
         cb();
     }

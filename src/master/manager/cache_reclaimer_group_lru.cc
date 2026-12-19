@@ -711,7 +711,9 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                                      const InstanceGroupQuota &quota,
                                      const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
     ReclaimResult result;
-    if (!IsRunning() || IsPaused()) {
+    // Prefetched locations belong to the epoch that started this round.
+    const auto selection_epoch = primary_epoch_guard_.Capture();
+    if (!IsRunning() || IsPaused() || selection_epoch == 0) {
         return result;
     }
     const auto &reclaim_strategy = instance_group->cache_config()->reclaim_strategy();
@@ -859,7 +861,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         }
         ++attempted_requests;
         METRICS_(cache_reclaimer, group_lru_delete_request_count) += 1;
-        if (SubmitDelReq(request_context, info, request, bytes, counts, predicted_keys)) {
+        if (SubmitDelReq(request_context, info, request, bytes, counts, predicted_keys, selection_epoch)) {
             // These gauges describe the last accepted request, not the whole
             // candidate pool. Blocks removed by the final Location filter do
             // not contribute; creation ages already cover its selected Locations.

@@ -69,6 +69,12 @@ CacheReclaimer 异步删除相关参数的生命周期语义见
 # 多节点的部署模式下建议配置一个较低的值。建议低于kvcm.leader_elector.lease_ms/10。
 # kvcm.leader_elector.loop_interval_ms=100
 
+# 同一列的主备需使用相同复制协议。v2 与 v1 无法互相复制，升级前保留可识别的主机备份。
+# 缺少副本标识的旧备盘不能独立接管，恢复后应核验备机竞选资格。
+# 主备复制模式可选。每个副本独享本机运行时文件，同一个副本重启后沿用该文件。
+# 父目录须由服务用户管理，重启期间保留文件。建议使用 /run 下的本机目录。
+# kvcm.meta_replication.restart_lease_file=/run/kvcm/meta-a.lease
+
 # 额外指定日志级别，覆盖日志配置文件中的设置，方便进行动态调整
 # 0: auto, 1: fatal, 2: error, 3: warn, 4: info, 5: debug
 kvcm.logger.log_level=4

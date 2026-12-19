@@ -1,6 +1,7 @@
 #include <chrono>
 #include <future>
 #include <gtest/gtest.h>
+#include <stdexcept>
 
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
@@ -13,11 +14,51 @@ using namespace kv_cache_manager;
 
 class RequestGateForTest : public ServiceImplBase {
 public:
-    bool Begin(bool leader_only = true) { return CheckAndIncrementRequestCount(leader_only); }
+    bool Begin(bool leader_only = true, uint64_t *epoch = nullptr) {
+        return CheckAndIncrementRequestCount(leader_only, epoch);
+    }
     void Finish(bool leader_only = true) { DecrementRequestCount(leader_only); }
 };
 
 class ServiceImplBaseTest : public TESTBASE {};
+
+TEST_F(ServiceImplBaseTest, LocalLeaseEpochGuardsAdmissionAndInvalidatesOlderResponses) {
+    RequestGateForTest service;
+    std::atomic<uint64_t> current{7};
+    service.SetLeaderRequestEpochProvider([&] { return current.load(); });
+    uint64_t accepted_epoch = 0;
+    ASSERT_TRUE(service.Begin(true, &accepted_epoch));
+    EXPECT_EQ(7, accepted_epoch);
+    EXPECT_TRUE(service.IsLeaderRequestEpochCurrent(accepted_epoch));
+
+    current.store(0);
+    EXPECT_FALSE(service.AcceptingLeaderRequests());
+    EXPECT_FALSE(service.Begin());
+    EXPECT_FALSE(service.IsLeaderRequestEpochCurrent(accepted_epoch));
+    EXPECT_TRUE(service.Begin(false));
+    service.Finish(false);
+
+    current.store(8);
+    EXPECT_FALSE(service.IsLeaderRequestEpochCurrent(accepted_epoch));
+    uint64_t next_epoch = 0;
+    EXPECT_TRUE(service.Begin(true, &next_epoch));
+    EXPECT_EQ(8, next_epoch);
+    service.DisableLeaderOnlyRequests();
+    EXPECT_FALSE(service.IsLeaderRequestEpochCurrent(next_epoch));
+    service.Finish();
+    service.Finish();
+    service.WaitForAllLeaderOnlyRequestsToComplete();
+}
+
+TEST_F(ServiceImplBaseTest, FailedLocalLeaseCheckRejectsOnlyLeaderRequests) {
+    RequestGateForTest service;
+    service.SetLeaderRequestEpochProvider([]() -> uint64_t { throw std::runtime_error("lease unavailable"); });
+    EXPECT_FALSE(service.Begin());
+    EXPECT_FALSE(service.AcceptingLeaderRequests());
+    EXPECT_TRUE(service.Begin(false));
+    service.Finish(false);
+    service.WaitForAllLeaderOnlyRequestsToComplete();
+}
 
 TEST_F(ServiceImplBaseTest, ClosingGateRejectsNewRequestsAndDrainsAcceptedRequests) {
     RequestGateForTest service;
@@ -35,6 +76,25 @@ TEST_F(ServiceImplBaseTest, ClosingGateRejectsNewRequestsAndDrainsAcceptedReques
     }
     drain.get();
     EXPECT_EQ(std::future_status::ready, status);
+}
+
+TEST_F(ServiceImplBaseTest, PlannedHandoffPausesAdmissionWithoutInvalidatingInFlightResponse) {
+    using Clock = std::chrono::steady_clock;
+    RequestGateForTest service;
+    service.SetLeaderRequestEpochProvider([] { return uint64_t{7}; });
+    uint64_t epoch = 0;
+    ASSERT_TRUE(service.Begin(true, &epoch));
+    service.PauseLeaderOnlyAdmission(true);
+    EXPECT_FALSE(service.AcceptingLeaderRequests());
+    EXPECT_FALSE(service.Begin());
+    EXPECT_TRUE(service.IsLeaderRequestEpochCurrent(epoch));
+    EXPECT_FALSE(service.DrainLeaderOnlyRequestsUntil(Clock::now()));
+    service.Finish();
+    EXPECT_TRUE(service.DrainLeaderOnlyRequestsUntil(Clock::now()));
+    service.PauseLeaderOnlyAdmission(false);
+    EXPECT_TRUE(service.AcceptingLeaderRequests());
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
 }
 
 TEST_F(ServiceImplBaseTest, ConcurrentFinalRequestCompletionDoesNotLoseDrainNotification) {

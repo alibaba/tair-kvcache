@@ -477,6 +477,11 @@ curl -g -vvv -X POST http://localhost:6492/api/getMetrics \
 ## Check Health
 Check service health status, including whether it's the Leader node and elector status.
 
+With metadata replication enabled, `is_leader` means the node accepts leader requests.
+`read_ready` means it accepts the [four cache queries](meta_service.md#hot-standby-queries).
+A readable standby reports `is_leader=false` and `read_ready=true`. Use leader discovery for writes.
+Treat a missing `read_ready` field as false for standby routing.
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/checkHealth \
   -H "Content-Type: application/json" \
@@ -500,6 +505,19 @@ curl -g -vvv -X POST http://localhost:6492/api/getManagerClusterInfo \
 
 ## Leader Demote
 Actively demote the current Leader node to trigger a new Leader election.
+
+With metadata replication enabled, this endpoint performs a planned handoff.
+It pauses leader-only admission, drains in-flight requests and metadata encoding,
+and waits for the standby to apply the captured positions in memory. The wait
+budget is `kvcm.meta_replication.handoff_timeout_ms` (default 2000 ms). Redis
+lease release then uses the configured coordination timeout.
+
+`OK` confirms release of the old lease. Check the new Ready endpoint before
+restarting the old server. `SERVICE_NOT_READY` means another handoff is in
+progress or the current leader could not finish the handoff within the budget.
+If the lease expired during the operation, the old leader stays closed and
+returns `SERVER_NOT_LEADER`. If the Redis release fails or its response is
+unknown, rediscover the Ready endpoint before taking further action.
 
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/leaderDemote \

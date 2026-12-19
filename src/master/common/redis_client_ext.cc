@@ -391,21 +391,15 @@ ErrorCode RedisClientExt::ExecuteScriptWithFallback(const std::string &script,
                                                     const std::vector<std::string> &args,
                                                     std::string &in_out_cached_sha1,
                                                     std::string &out_result) {
-    // 首先尝试使用evalsha
-    ErrorCode ec = EvalSha(in_out_cached_sha1, keys, args, out_result);
-    if (ec == EC_OK) {
-        // evalsha成功
-        return EC_OK;
+    if (!in_out_cached_sha1.empty()) {
+        const auto ec = EvalSha(in_out_cached_sha1, keys, args, out_result);
+        if (ec != EC_NOSCRIPT) {
+            return ec;
+        }
+        KVCM_LOG_WARN("Script not loaded in Redis, reloading: %s", in_out_cached_sha1.c_str());
     }
-    if (ec != EC_NOSCRIPT) {
-        return ec;
-    }
-
-    // 脚本未加载，重新加载脚本
-    KVCM_LOG_WARN("Script not loaded in Redis, reloading: %s", in_out_cached_sha1.c_str());
-
     std::string new_sha1;
-    ec = ScriptLoad(script, new_sha1);
+    auto ec = ScriptLoad(script, new_sha1);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("Failed to reload Lua script: ec=%d", ec);
         return ec;
