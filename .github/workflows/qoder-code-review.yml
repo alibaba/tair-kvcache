@@ -165,7 +165,7 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/qoder-home
         with:
-          qodercli_version: '1.1.76'
+          qodercli_version: '1.2.1'
           qoder_personal_access_token: ${{ secrets.QODER_PERSONAL_ACCESS_TOKEN }}
           prompt: |
             Review this pull request and publish the review on GitHub using the qoder_github MCP server.
@@ -201,14 +201,28 @@ jobs:
         run: |
           # Never dump raw tool arguments, responses, or model output into the job log.
           jq -Rc '
+            # CLI 1.2.1 wraps MCP calls in mcp_call. Discovery via mcp_get is not a call.
+            def tool_name($name; $args):
+              if $name == "mcp_call" then $args.toolName? else $name end;
+            def denied_review_tools:
+              [.permission_denials[]? |
+                tool_name(.tool_name; .tool_input) | strings |
+                select(startswith("mcp__qoder_github__")) | ltrimstr("mcp__qoder_github__") |
+                select(IN("get_pull_request", "get_pull_request_files", "get_pull_request_diff",
+                          "get_pull_request_comments", "get_pull_request_reviews", "create_pending_pull_request_review",
+                          "add_comment_to_pending_review", "submit_pending_pull_request_review"))
+              ] | unique;
+
             fromjson? |
             if .subtype == "init" then
               {github_mcp: any(.mcp_servers[]?; .name == "qoder_github" and .status == "connected")}
             elif .type == "assistant" then
-              .message.content[]? | select(.name == "mcp__qoder_github__submit_pending_pull_request_review") |
+              .message.content[]? |
+              select(tool_name(.name; .input) == "mcp__qoder_github__submit_pending_pull_request_review") |
               {submit_attempted: true}
             elif .type == "result" then
-              {success: (.is_error == false), permission_denials: (.permission_denials | length)}
+              {success: (.is_error == false), permission_denials: (.permission_denials | length),
+               denied_review_tools: denied_review_tools}
             else empty end
           ' "$QODER_OUTPUT_FILE" || echo "::warning::Qoder diagnostics unavailable"
 
