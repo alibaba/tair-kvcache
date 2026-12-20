@@ -172,20 +172,24 @@ struct Batch : std::enable_shared_from_this<Batch> {
         completion->FinishBatch(ok && !failed);
     }
 
-    void Stop(const char *reason, const char *detail = nullptr) {
-        failed = true;
+    // Also used by the executor's synchronous cancellation callback. Never issue metadata I/O here.
+    void Retain(const char *reason) {
+        RecordRetained(*task->resources, reason, records.size());
+        Finish(false);
+    }
+
+    void Stop(const char *reason, const char *detail) {
+        if (!task->Active()) {
+            Retain("cancelled");
+            return;
+        }
         ReleaseSlot();
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
-            RecordRetained(*task->resources, "instance_changed", records.size());
-            Finish(false);
+            Retain("instance_changed");
             return;
         }
-        if (detail) {
-            KVCM_LOG_WARN("Reclaim Free stopped: %s, instance[%s] storage[%s]", detail, instance.c_str(), name.c_str());
-        }
-        // Cancellation fences further physical requests. Finish the already admitted
-        // metadata operation only against the original instance and original value.
+        KVCM_LOG_WARN("Reclaim Free stopped: %s, instance[%s] storage[%s]", detail, instance.c_str(), name.c_str());
         ReclaimDeleteLocations remaining;
         remaining.reserve(records.size());
         for (const auto &[id, record] : records) {
@@ -196,14 +200,28 @@ struct Batch : std::enable_shared_from_this<Batch> {
 
     bool StopIfCancelledOrExpired(bool expired, const char *deadline_reason) {
         if (!task->Active()) {
-            Stop("cancelled");
+            Retain("cancelled");
             return true;
         }
-        if (expired) {
-            Stop(deadline_reason);
+        if (!expired) {
+            return false;
+        }
+
+        // Backoff may outlive the original allocation. Filter stale targets before counting or deleting them.
+        auto idx = indexer.lock();
+        if (!idx || meta->GetMetaIndexer(instance) != idx) {
+            Retain("instance_changed");
             return true;
         }
-        return false;
+        ReclaimDeleteLocations current;
+        if (ReadTargets(idx, current) != ReadResult::kOk) {
+            Retain("primary_read");
+        } else if (current.empty()) {
+            Finish(true);
+        } else {
+            CompleteTargets(current, idx, /*retry=*/true, 0, deadline_reason, /*stop=*/true);
+        }
+        return true;
     }
 
     void Schedule(uint64_t wait_ms, const char *deadline_reason) {
@@ -226,7 +244,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     }
                 },
                 Millis(wait_ms),
-                [self]() { self->Stop("cancelled", "executor stopped"); })) {
+                [self]() { self->Retain("cancelled"); })) {
             Stop("local_error", "retry submission rejected");
         }
     }
@@ -303,7 +321,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         holds_slot = true;
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
-            Stop("instance_changed");
+            Retain("instance_changed");
             return;
         }
         ReclaimDeleteLocations current;
@@ -314,7 +332,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
             return;
         }
         if (read != ReadResult::kOk) {
-            Stop("primary_read", "primary read failed");
+            Retain("primary_read");
             return;
         }
         if (current.empty()) {
@@ -329,11 +347,15 @@ struct Batch : std::enable_shared_from_this<Batch> {
              bool retry,
              bool storage_failed = false,
              bool retry_cad = true) {
+        if (!task->Active()) {
+            RecordRetained(*task->resources, "cancelled", targets.size());
+            return false;
+        }
         if (meta->GetMetaIndexer(instance) != idx) {
             RecordRetained(*task->resources, "instance_changed", targets.size());
             return false;
         }
-        const bool check_snapshot = retry || storage_failed || !task->Active();
+        const bool check_snapshot = retry || storage_failed;
         KeyVector keys;
         LocationIdsPerKey ids;
         std::vector<std::vector<CacheLocationConstPtr>> expected;
@@ -401,7 +423,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                           ec);
         }
         if (!again.empty()) {
-            // The expected value is checked atomically by CAD. Never send another Free here.
+            // Recheck task ownership and the expected value on retry. Never send another Free here.
             return Cad(again, idx, true, storage_failed, false) && !unresolved.locations && !skipped.locations;
         }
         return !unresolved.locations && !skipped.locations && ec == EC_OK;
@@ -571,6 +593,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
                          uint64_t wait,
                          const char *deadline_reason,
                          bool stop = false) {
+        if (!task->Active()) {
+            Retain("cancelled");
+            return;
+        }
         ReclaimDeleteLocations completed;
         ReclaimDeleteLocations failed_targets;
         std::map<std::string_view, size_t> failed_specs;
