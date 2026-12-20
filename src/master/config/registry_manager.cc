@@ -418,18 +418,12 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         }
     }
     // Keep the full info out of the shared instance index.
-    auto ec = UpsertRegistryField(instance_id, instance_id, instance_info.get());
+    auto ec = storage_->RegisterInstance(kRegistryInstanceKey, instance_id, instance_info->ToJsonString());
     if (ec != EC_OK) {
         request_context->error_tracer()->AddErrorMsg(
-            "register instance failed: failed to persist instance info to storage backend");
+            "register instance failed: failed to persist instance info or index to storage backend");
     }
-    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "save instance info failed");
-    ec = UpsertRegistryField(kRegistryInstanceKey, instance_id, nullptr);
-    if (ec != EC_OK) {
-        request_context->error_tracer()->AddErrorMsg(
-            "register instance failed: failed to persist instance id to storage backend");
-    }
-    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "save instance id failed");
+    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "save instance info or index failed");
     // TODO: add quota_group_name
     instance_infos_[instance_id] = instance_info;
     PREFIX_LOG_I(INFO, "register instance OK");
@@ -841,10 +835,17 @@ ErrorCode RegistryManager::DoRecoverOnce() {
 
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
 
-ErrorCode RegistryManager::DoRecover() {
-    auto ec = DoRecoverOnce();
+ErrorCode RegistryManager::DoRecover(const std::function<bool()> &active) {
+    auto ec = storage_->BeginRecovery(active);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    ec = DoRecoverOnce();
     if (ec == EC_OK) {
         return EC_OK;
+    }
+    if (storage_->RequiresFullRecovery()) {
+        return ec;
     }
     KVCM_LOG_WARN("registry manager DoRecover partially failed, starting retry loop in background");
     StartRecoverRetryLoop();

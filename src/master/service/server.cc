@@ -177,19 +177,36 @@ bool Server::Init(const ServerConfig &config) {
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
 
+    if (coordination_backend_->UsesObservedLeases()) {
+        auto valid = [elector = leader_elector_] { return elector->IsLeader(); };
+        meta_impl_->SetLeaseCheck(valid);
+        admin_impl_->SetLeaseCheck(valid);
+        if (kv_meta_impl_) {
+            kv_meta_impl_->SetLeaseCheck(valid);
+        }
+    }
+
     KVCM_LOG_INFO("server init success.");
     return true;
 }
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    ErrorCode ec = registry_manager_->DoRecover();
+    std::weak_ptr<LeaderElector> elector = leader_elector_;
+    ErrorCode ec = registry_manager_->DoRecover([elector] {
+        auto current = elector.lock();
+        return current && current->IsLeader();
+    });
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
         return false;
     }
 
-    if (!is_startup_loaded_) {
+    // A standby without a seed file must not insert the sample NFS storage
+    // and default group into a registry recovered from Nacos.
+    const bool recovered_seed = config_.GetRegistryStorageUri().rfind("nacos://", 0) == 0 &&
+                                config_.startup_config().empty() && !registry_manager_->ListStorage(nullptr).second.empty();
+    if (!is_startup_loaded_ && !recovered_seed) {
         is_startup_loaded_ = true;
         StartupConfigLoader loader;
         loader.Init(registry_manager_);
@@ -604,6 +621,8 @@ bool Server::CreateLeaderElector() {
     if (node_id.empty()) {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
+    } else if (coordination_uri.rfind("nacos://", 0) == 0) {
+        node_id += "_" + StringUtil::GenerateRandomString(16);
     }
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
@@ -653,6 +672,10 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
+    if (coordination_backend_->UsesObservedLeases()) {
+        leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); }, {});
+        return;
+    }
     leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
 }
 

@@ -1,6 +1,17 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "nacos_config_client",
+    srcs = ["nacos_config_client.cc"],
+    hdrs = ["nacos_config_client.h"],
+    deps = [
+        "//src/master/common",
+        "//src/master/common:standard_uri",
+        "@httplib",
+    ],
+)
+
+cc_library(
     name = "leader_elector_base",
     srcs = [
         "leader_elector.cc",
@@ -36,16 +47,19 @@ cc_library(
     name = "registry_backend",
     srcs = [
         "registry_local_backend.cc",
+        "registry_nacos_backend.cc",
         "registry_redis_backend.cc",
         "registry_storage_backend_factory.cc",
     ],
     hdrs = [
         "registry_local_backend.h",
+        "registry_nacos_backend.h",
         "registry_redis_backend.h",
         "registry_storage_backend.h",
         "registry_storage_backend_factory.h",
     ],
     deps = [
+        ":nacos_config_client",
         "//src/master/common",
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:redis_client",
@@ -100,6 +114,7 @@ cc_library(
         "coordination_backend_factory.cc",
         "coordination_file_backend.cc",
         "coordination_memory_backend.cc",
+        "coordination_nacos_backend.cc",
         "coordination_redis_backend.cc",
     ],
     hdrs = [
@@ -107,9 +122,11 @@ cc_library(
         "coordination_backend_factory.h",
         "coordination_file_backend.h",
         "coordination_memory_backend.h",
+        "coordination_nacos_backend.h",
         "coordination_redis_backend.h",
     ],
     deps = [
+        ":nacos_config_client",
         "//src/master/common",
         "//src/master/common:client_pool",
         "//src/master/common:redis_client_ext",

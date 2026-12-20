@@ -21,9 +21,14 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
     , lock_value_(lock_value)
     , lease_timeout_us_(lease_ms * 1000)
     , loop_interval_us_(loop_interval_ms * 1000) {
+    observed_leases_ = coordination_backend_ && coordination_backend_->UsesObservedLeases();
     if (lease_timeout_us_ <= loop_interval_us_ * 10) {
         KVCM_LOG_WARN("It is recommended that loop_interval_us_ < lease_timeout_us_ / 10");
     }
+}
+
+int64_t LeaderElector::NowUs() const {
+    return observed_leases_ ? TimestampUtil::GetSteadyTimeUs() : TimestampUtil::GetCurrentTimeUs();
 }
 
 LeaderElector::~LeaderElector() { Stop(); }
@@ -37,7 +42,7 @@ void LeaderElector::ConfigureFencedElection(std::function<bool()> promote,
 uint64_t LeaderElector::ReadyEpoch() const {
     std::lock_guard lock(transition_mutex_);
     return lock_acquired_.load() && role_state_.load() == RoleState::LEADER &&
-                   TimestampUtil::GetCurrentTimeUs() <= lease_expiration_time_us_.load() - loop_interval_us_
+                   NowUs() <= lease_expiration_time_us_.load() - loop_interval_us_
                ? granted_epoch_
                : 0;
 }
@@ -93,7 +98,7 @@ void LeaderElector::Stop() {
         std::lock_guard guard(transition_mutex_);
         stop_flag_ = true;
         granted_epoch = granted_epoch_;
-        LoseLeaseLocked(TimestampUtil::GetCurrentTimeUs());
+        LoseLeaseLocked(NowUs());
     }
 
     // 停止选主线程
@@ -124,13 +129,13 @@ void LeaderElector::Stop() {
 // ==================== 选主逻辑 ====================
 
 bool LeaderElector::WorkLoop() {
-    int64_t current_time = TimestampUtil::GetCurrentTimeUs();
+    int64_t current_time = NowUs();
     DoWorkLoop(current_time);
     return lock_acquired_.load();
 }
 
 void LeaderElector::DoWorkLoop(int64_t current_time) {
-    int64_t begin_time = TimestampUtil::GetCurrentTimeUs();
+    int64_t begin_time = NowUs();
     int64_t last_loop_time = last_loop_time_.load();
     if (begin_time - last_loop_time < 0 || (begin_time - last_loop_time > loop_interval_us_ * 2)) {
         KVCM_LOG_WARN("LeaderElector workloop begin timeout, current[%ld] last[%ld]", begin_time, last_loop_time);
@@ -138,14 +143,22 @@ void LeaderElector::DoWorkLoop(int64_t current_time) {
     last_loop_time_ = begin_time;
 
     if (!lock_acquired_.load()) {
+        if (observed_leases_) {
+            if (current_time < next_poll_us_) {
+                return;
+            }
+            next_poll_us_ = current_time + 1000000;
+        }
         CampaignLeader(current_time);
     }
 
     if (lock_acquired_.load()) {
-        HoldLeader(current_time);
+        if (!observed_leases_ || current_time >= next_renew_us_) {
+            HoldLeader(current_time);
+        }
     }
 
-    int64_t end_time = TimestampUtil::GetCurrentTimeUs();
+    int64_t end_time = NowUs();
     if (end_time - begin_time > lease_timeout_us_ / 2) {
         KVCM_LOG_WARN("workloop run timeout, begin[%ld], end[%ld]", begin_time, end_time);
     }
@@ -194,7 +207,7 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     }
 
     if (fenced_promote_) {
-        if (!current_value.empty() && current_value != lock_value_)
+        if (!current_value.empty() && (observed_leases_ || current_value != lock_value_))
             return;
         uint64_t granted_epoch = 0;
         ec = coordination_backend_->UpdateEpochLease(
@@ -241,6 +254,11 @@ void LeaderElector::HoldLeader(int64_t current_time) {
         granted_epoch = granted_epoch_;
     }
 
+    if (observed_leases_) {
+        // Retry failed renewals at most once per second. Only a successful
+        // conditional write may extend the local deadline.
+        next_renew_us_ = current_time + 1000000;
+    }
     ErrorCode ec = fenced_promote_ ? coordination_backend_->UpdateEpochLease(lock_key_,
                                                                              lock_value_,
                                                                              CoordinationBackend::LeaseAction::Renew,
@@ -248,7 +266,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
                                                                              granted_epoch)
                                    : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
     std::unique_lock<std::mutex> lock(transition_mutex_);
-    int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
+    int64_t now = std::max(current_time, NowUs());
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
         // A successful late renewal must not resurrect a revoked lease.
         lock.unlock();
@@ -259,6 +277,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     }
 
     if (ec == EC_OK) {
+        next_renew_us_ = current_time + lease_timeout_us_ / 5;
         lease_expiration_time_us_.store(current_time + lease_timeout_us_);
         if (!CheckLeaseLocked(now)) {
             lock.unlock();
@@ -277,7 +296,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
 }
 
 void LeaderElector::CheckLeaseTimeout() {
-    int64_t current_time = TimestampUtil::GetCurrentTimeUs();
+    int64_t current_time = NowUs();
     DoCheckLeaseTimeout(current_time);
 }
 
@@ -291,7 +310,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
         return false;
     }
 
-    int64_t lease_expiration_time_us = GetLeaseExpirationTime();
+    int64_t lease_expiration_time_us = lease_expiration_time_us_.load();
     if (current_time > lease_expiration_time_us - loop_interval_us_) {
         KVCM_LOG_WARN("lease timeout, current[%ld] expiration[%ld]", current_time, lease_expiration_time_us);
         LoseLeaseLocked(current_time);
@@ -301,7 +320,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
 }
 
 void LeaderElector::Demote() {
-    int64_t current_time = TimestampUtil::GetCurrentTimeUs();
+    int64_t current_time = NowUs();
     DoDemote(current_time);
 }
 
@@ -398,7 +417,7 @@ bool LeaderElector::ReconcileState() {
         }
         recover = role_state_.load() == RoleState::FOLLOWER;
         if (recover) {
-            if (stop_flag_ || !CheckLeaseLocked(TimestampUtil::GetCurrentTimeUs())) {
+            if (stop_flag_ || !CheckLeaseLocked(NowUs())) {
                 return false;
             }
             promotion_epoch_ = epoch = lock_epoch_;
@@ -426,14 +445,14 @@ bool LeaderElector::ReconcileState() {
         std::unique_lock guard(transition_mutex_);
         if (!promoted && epoch == lock_epoch_ && lock_acquired_) {
             const auto failed_epoch = granted_epoch_;
-            const auto now = TimestampUtil::GetCurrentTimeUs();
+            const auto now = NowUs();
             LoseLeaseLocked(now);
             next_can_campaign_time_us_.store(std::max(next_can_campaign_time_us_.load(), now + lease_timeout_us_));
             guard.unlock();
             ReleaseLock(failed_epoch);
             guard.lock();
         }
-        if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(TimestampUtil::GetCurrentTimeUs())) {
+        if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(NowUs())) {
             TransitionToState(RoleState::LEADER);
             if (publish_epoch_) {
                 publish_epoch_(granted_epoch_, true);
@@ -489,10 +508,11 @@ bool LeaderElector::AcceptLease(int64_t current_time,
                                 uint64_t granted_epoch) {
     {
         std::lock_guard guard(transition_mutex_);
-        int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
+        int64_t now = std::max(current_time, NowUs());
         if (request_epoch == lock_epoch_ && CanCampaignLocked(now) &&
             (!fenced_promote_ || granted_epoch > granted_epoch_) && now <= expiration - loop_interval_us_) {
             ++lock_epoch_;
+            next_renew_us_ = current_time + lease_timeout_us_ / 5;
             granted_epoch_ = granted_epoch;
             if (publish_epoch_) {
                 publish_epoch_(granted_epoch_, false);
@@ -569,7 +589,10 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 
 // ==================== 查询接口 ====================
 
-bool LeaderElector::IsLeader() const { return lock_acquired_.load(); }
+bool LeaderElector::IsLeader() const {
+    return lock_acquired_.load() &&
+           (!observed_leases_ || NowUs() <= lease_expiration_time_us_.load() - loop_interval_us_);
+}
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }
 
@@ -615,7 +638,10 @@ bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
     }
 }
 
-int64_t LeaderElector::GetLeaseExpirationTime() const { return lease_expiration_time_us_.load(); }
+int64_t LeaderElector::GetLeaseExpirationTime() const {
+    const auto expiry = lease_expiration_time_us_.load();
+    return observed_leases_ && expiry > 0 ? TimestampUtil::GetCurrentTimeUs() + (expiry - NowUs()) : expiry;
+}
 
 // ==================== 配置接口 ====================
 
@@ -628,7 +654,7 @@ void LeaderElector::SetLeadershipLostHandler(const HandlerFuncType &handler) { l
 bool LeaderElector::RunIfCurrentPromotionValid(const HandlerFuncType &handler) {
     std::lock_guard guard(transition_mutex_);
     if (role_state_.load() != RoleState::PROMOTING || promotion_epoch_ != lock_epoch_ || stop_flag_ ||
-        !CheckLeaseLocked(TimestampUtil::GetCurrentTimeUs())) {
+        !CheckLeaseLocked(NowUs())) {
         return false;
     }
     handler();
@@ -639,7 +665,10 @@ void LeaderElector::SetForbidCampaignLeaderTimeMs(int64_t forbid_time) { forbid_
 
 int64_t LeaderElector::GetForbidCampaignLeaderTimeMs() const { return forbid_campaign_time_ms_; }
 
-int64_t LeaderElector::GetLastLoopTimeUs() const { return last_loop_time_; }
+int64_t LeaderElector::GetLastLoopTimeUs() const {
+    const auto timestamp = last_loop_time_.load();
+    return observed_leases_ && timestamp > 0 ? TimestampUtil::GetCurrentTimeUs() + (timestamp - NowUs()) : timestamp;
+}
 
 std::string LeaderElector::GetLeaderNodeID() const {
     std::unique_lock guard(current_lock_holder_mutex_);
@@ -649,8 +678,7 @@ std::string LeaderElector::GetLeaderNodeID() const {
 std::string LeaderElector::GetSelfNodeID() const { return lock_value_; }
 
 ErrorCode LeaderElector::SetNodeInfo(const std::string &node_id, const NodeEndpointInfo &node_info) {
-    std::string key = "_TAIR_KVCM_NODE_INFO_" + node_id;
-    return coordination_backend_->SetValue(key, node_info.ToJsonString());
+    return coordination_backend_->SetNodeInfo(node_id, node_info.ToJsonString());
 }
 
 ErrorCode LeaderElector::SetSelfNodeInfo(const NodeEndpointInfo &node_info) {
@@ -672,9 +700,8 @@ ErrorCode LeaderElector::GetSelfNodeInfo(NodeEndpointInfo &out_node_info) const 
 }
 
 ErrorCode LeaderElector::GetNodeInfo(const std::string &node_id, NodeEndpointInfo &out_node_info) {
-    std::string key = "_TAIR_KVCM_NODE_INFO_" + node_id;
     std::string json_str;
-    ErrorCode ec = coordination_backend_->GetValue(key, json_str);
+    ErrorCode ec = coordination_backend_->GetNodeInfo(node_id, json_str);
     if (ec != EC_OK) {
         return ec;
     }

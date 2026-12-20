@@ -24,7 +24,7 @@ void ServiceImplBase::WaitForAllLeaderOnlyRequestsToComplete() {
 bool ServiceImplBase::CheckAndIncrementRequestCount(bool is_leader_only) {
     std::shared_lock<std::shared_mutex> lock(state_mutex_);
     if (is_leader_only) {
-        if (!is_accepting_leader_only_requests_.load(std::memory_order_acquire)) {
+        if (!AcceptingLeaderRequests()) {
             return false;
         }
         active_leader_only_request_count_.fetch_add(1, std::memory_order_relaxed);

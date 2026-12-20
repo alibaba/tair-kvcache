@@ -3,6 +3,7 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/registry_local_backend.h"
+#include "src/master/config/registry_nacos_backend.h"
 #include "src/master/config/registry_redis_backend.h"
 
 namespace kv_cache_manager {
@@ -15,6 +16,8 @@ RegistryStorageBackendFactory::CreateAndInitStorageBackend(const std::string &re
     std::unique_ptr<RegistryStorageBackend> storage_backend;
     if (standard_uri.GetProtocol() == REGISTRY_REDIS_BACKEND_TYPE_STR) {
         storage_backend = std::make_unique<RegistryRedisBackend>();
+    } else if (standard_uri.GetProtocol() == "nacos") {
+        storage_backend = std::make_unique<RegistryNacosBackend>();
     } else if (standard_uri.GetProtocol() == REGISTRY_LOCAL_BACKEND_TYPE_STR) {
         storage_backend = std::make_unique<RegistryLocalBackend>();
     } else if (registry_storage_uri.empty()) {
