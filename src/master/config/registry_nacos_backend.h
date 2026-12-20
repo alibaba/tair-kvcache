@@ -15,6 +15,7 @@ public:
     ErrorCode BeginRecovery(const std::function<bool()> &active) override;
     bool RequiresFullRecovery() const override { return true; }
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
+    ErrorCode LoadInstanceIndex(const std::string &key, Fields &index, Fields &details) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
     ErrorCode Delete(const std::string &key) noexcept override;
     ErrorCode UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept override;
@@ -25,8 +26,9 @@ public:
 private:
     struct Bucket;
     using Table = std::map<std::string, Fields>;
+    ErrorCode LoadFields(const std::string &key, Fields &out, Fields *details);
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
-    ErrorCode Update(size_t slot, const std::function<void(Table &)> &change, bool claim = false);
+    ErrorCode Update(size_t slot, const std::function<ErrorCode(Table &)> &change, bool claim = false);
     NacosConfigClient client_;
     std::mutex mutex_;
     std::string writer_;

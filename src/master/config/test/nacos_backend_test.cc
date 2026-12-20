@@ -26,10 +26,15 @@ public:
     void SetUp() override {
         server.new_task_queue = [] { return new httplib::ThreadPool(3); };
         server.Get("/nacos/v1/cs/configs", [this](const httplib::Request &req, httplib::Response &res) {
+            ++reads;
             EXPECT_EQ("all", req.get_param_value("show"));
             EXPECT_EQ("ns", req.get_param_value("tenant"));
             auto id = req.get_param_value("dataId");
             std::lock_guard guard(mutex);
+            if (unavailable && lose_readback) {
+                res.status = 503;
+                return;
+            }
             auto it = rows.find(id);
             res.set_content(it == rows.end() ? "" : Jsonizable::ToJsonString(it->second), "application/json");
         });
@@ -39,6 +44,10 @@ public:
             auto id = req.get_param_value("dataId");
             auto expected = req.get_header_value("casMd5");
             EXPECT_EQ(32u, expected.size());
+            if (hold_request.exchange(false)) {
+                pending.set_value();
+                resume.get_future().wait_for(std::chrono::seconds(2));
+            }
             std::lock_guard guard(mutex);
             if (reject_write || (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected)) {
                 res.status = 500;
@@ -54,6 +63,11 @@ public:
                         {"group", "test"},
                         {"content", req.get_param_value("content")},
                         {"md5", std::string(32 - token.size(), '0') + token}};
+            if (lose_response.exchange(false)) {
+                res.status = 503; // Upstream committed, but the proxy lost the acknowledgement.
+                unavailable = lose_readback.load();
+                return;
+            }
             if (hold_response.exchange(false)) {
                 committed.set_value();
                 resume.get_future().wait_for(std::chrono::seconds(2));
@@ -86,12 +100,17 @@ public:
     }
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
+    std::atomic<bool> hold_request{false};
+    std::promise<void> pending;
     std::atomic<bool> hold_response{false};
     std::promise<void> committed;
     std::promise<void> resume;
+    std::atomic<bool> lose_response{false};
+    std::atomic<bool> lose_readback{false};
     std::atomic<bool> unavailable{false};
     std::atomic<bool> reject_write{false};
     std::atomic<int> revision{0};
+    std::atomic<int> reads{0};
     bool enforce_cas = true;
     std::map<std::string, Fields> rows;
 };
@@ -285,6 +304,78 @@ TEST_F(NacosBackendTest, FailoverAndRelease) {
     ASSERT_EQ(EC_OK, b->Unlock("key", "b"));
     ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "a", Action::Acquire, 5000, first));
     EXPECT_GT(first, second);
+}
+
+TEST_F(NacosBackendTest, LostAcknowledgementCannotOverwriteRegistration) {
+    auto a = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    ASSERT_TRUE(a);
+    ASSERT_EQ(EC_OK, a->BeginRecovery({}));
+    lose_response = true;
+    EXPECT_EQ(EC_OK, a->RegisterInstance("instance", "one", "original"));
+
+    // The second commit cannot be confirmed until a later client retry.
+    lose_readback = true;
+    lose_response = true;
+    EXPECT_EQ(EC_IO_ERROR, a->RegisterInstance("instance", "two", "original"));
+    unavailable = false;
+    auto before = revision.load();
+    for (const auto *id : {"one", "two"}) {
+        EXPECT_EQ(EC_DUPLICATE_ENTITY, a->RegisterInstance("instance", id, "different"));
+        EXPECT_EQ(EC_OK, a->RegisterInstance("instance", id, "original"));
+    }
+    EXPECT_EQ(before, revision.load());
+    auto b = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    ASSERT_TRUE(b);
+    ASSERT_EQ(EC_OK, b->BeginRecovery({}));
+    Fields out;
+    ASSERT_EQ(EC_OK, b->Load("instance", out));
+    EXPECT_EQ((Fields{{"one", "one"}, {"two", "two"}}), out);
+    for (const auto *id : {"one", "two"}) {
+        ASSERT_EQ(EC_OK, b->Load(id, out));
+        EXPECT_EQ("original", out.at(id));
+    }
+    EXPECT_EQ(EC_MISMATCH, a->RegisterInstance("instance", "two", "original"));
+}
+
+TEST_F(NacosBackendTest, InFlightRegistrationCannotOverwriteNewWriter) {
+    auto old = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    auto next = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    ASSERT_TRUE(old && next);
+    ASSERT_EQ(EC_OK, old->BeginRecovery({}));
+    hold_request = true;
+    auto delayed = std::async(std::launch::async, [&] { return old->RegisterInstance("instance", "abc", "old"); });
+    ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
+    ASSERT_EQ(EC_OK, next->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, next->RegisterInstance("instance", "abc", "new"));
+    resume.set_value();
+    EXPECT_EQ(EC_MISMATCH, delayed.get());
+    Fields out;
+    ASSERT_EQ(EC_OK, next->Load("abc", out));
+    EXPECT_EQ("new", out.at("abc"));
+}
+
+TEST_F(NacosBackendTest, RecoversIndexAndDetailsInOnePass) {
+    auto backend = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    ASSERT_TRUE(backend);
+    ASSERT_EQ(EC_OK, backend->BeginRecovery({}));
+    Fields expected;
+    for (int i = 0; i < 40; ++i) {
+        auto id = "test-" + std::to_string(i);
+        expected[id] = "detail-" + id;
+        ASSERT_EQ(EC_OK, backend->RegisterInstance("instance", id, expected[id]));
+    }
+    Fields index;
+    Fields details;
+    reads = 0;
+    ASSERT_EQ(EC_OK, backend->LoadInstanceIndex("instance", index, details));
+    EXPECT_EQ(16, reads.load());
+    EXPECT_EQ(expected, details);
+    EXPECT_EQ(expected.size(), index.size());
+    ASSERT_EQ(EC_OK, backend->DeleteField("test-0", "test-0"));
+    EXPECT_EQ(EC_CONFIG_ERROR, backend->LoadInstanceIndex("instance", index, details));
+    ASSERT_EQ(EC_OK, backend->UpsertField("instance", "test-0", "test-0:retired"));
+    EXPECT_EQ(EC_OK, backend->LoadInstanceIndex("instance", index, details));
+    EXPECT_EQ(39u, details.size());
 }
 
 TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
