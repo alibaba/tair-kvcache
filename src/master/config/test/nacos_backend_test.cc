@@ -1,7 +1,10 @@
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <httplib.h>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/unittest.h"
@@ -51,6 +54,10 @@ public:
                         {"group", "test"},
                         {"content", req.get_param_value("content")},
                         {"md5", std::string(32 - token.size(), '0') + token}};
+            if (hold_response.exchange(false)) {
+                committed.set_value();
+                resume.get_future().wait_for(std::chrono::seconds(2));
+            }
             now += response_delay.load();
             res.set_content(R"({"code":0,"data":true})", "application/json");
         });
@@ -79,6 +86,9 @@ public:
     }
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
+    std::atomic<bool> hold_response{false};
+    std::promise<void> committed;
+    std::promise<void> resume;
     std::atomic<bool> unavailable{false};
     std::atomic<bool> reject_write{false};
     std::atomic<int> revision{0};
@@ -163,6 +173,70 @@ TEST_F(NacosBackendTest, LateSuccessCannotReviveExpiredLease) {
     EXPECT_EQ(writes + 1, revision.load());
     EXPECT_FALSE(backend->IsLeaseValid("key"));
     EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
+}
+
+TEST_F(NacosBackendTest, ReadersRejectExpiryWhileRenewalIsInFlight) {
+    auto backend = MakeBackend();
+    ASSERT_EQ(EC_OK, backend->TryLock("a", "owner", 30000));
+    ASSERT_EQ(EC_OK, backend->TryLock("b", "owner", 60000));
+    now += 29000;
+    hold_response = true;
+    auto renewal = std::async(std::launch::async, [&] { return backend->RenewLock("a", "owner", 30000); });
+    ASSERT_EQ(std::future_status::ready, committed.get_future().wait_for(std::chrono::seconds(2)));
+    now += 1000;
+    auto readers = std::async(std::launch::async, [&] {
+        return !backend->IsLeaseValid("a") && backend->IsLeaseValid("b") && !backend->IsLeaseValid("missing");
+    });
+    EXPECT_EQ(std::future_status::ready, readers.wait_for(std::chrono::seconds(1)));
+    resume.set_value();
+    EXPECT_TRUE(readers.get());
+    EXPECT_EQ(EC_NOENT, renewal.get());
+    EXPECT_FALSE(backend->IsLeaseValid("a"));
+    EXPECT_TRUE(backend->IsLeaseValid("b"));
+}
+
+TEST_F(NacosBackendTest, ConcurrentReadersAndIndependentEpochs) {
+    auto backend = MakeBackend();
+    uint64_t first = 0, second = 0;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, first));
+    std::atomic<bool> done{false};
+    std::atomic<int> ready{0};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            ++ready;
+            while (!done.load()) {
+                if (!backend->IsLeaseValid("a") || backend->IsLeaseValid("missing")) {
+                    ++errors;
+                }
+                std::this_thread::yield();
+            }
+        });
+    }
+    while (ready.load() != 4) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(EC_OK, backend->TryLock("b", "owner", 20000));
+    for (int i = 0; i < 8; ++i) {
+        now += 6000;
+        EXPECT_EQ(EC_OK, backend->RenewLock("a", "owner", 30000));
+    }
+    done = true;
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    EXPECT_EQ(0, errors.load());
+    EXPECT_FALSE(backend->IsLeaseValid("b"));
+    EXPECT_TRUE(backend->IsLeaseValid("a"));
+    ASSERT_EQ(EC_OK, backend->Unlock("a", "owner"));
+    EXPECT_FALSE(backend->IsLeaseValid("a"));
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, second));
+    ASSERT_GT(second, first);
+    EXPECT_EQ(EC_MISMATCH, backend->UpdateEpochLease("a", "owner", Action::Renew, 30000, first));
+    EXPECT_EQ(EC_MISMATCH, backend->UpdateEpochLease("a", "owner", Action::Release, 0, first));
+    EXPECT_TRUE(backend->IsLeaseValid("a"));
+    EXPECT_FALSE(backend->IsLeaseValid("b"));
 }
 
 TEST_F(NacosBackendTest, RejectedCasRevokesLeadership) {

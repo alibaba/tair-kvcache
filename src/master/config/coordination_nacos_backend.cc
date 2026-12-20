@@ -53,10 +53,31 @@ ErrorCode CoordinationNacosBackend::GetNodeInfo(const std::string &id, std::stri
     return EC_NOENT;
 }
 
+CoordinationNacosBackend::Observation &CoordinationNacosBackend::ObserveLocked(const std::string &key) {
+    auto [it, inserted] = observations_.try_emplace(key, key, head_.load(std::memory_order_relaxed));
+    if (inserted) {
+        head_.store(&it->second, std::memory_order_release);
+    }
+    return it->second;
+}
+
 bool CoordinationNacosBackend::IsLeaseValid(const std::string &key) const {
-    std::lock_guard guard(deadline_mutex_);
-    const auto it = deadlines_.find(key);
-    return it != deadlines_.end() && now_ms_() < it->second;
+    for (auto *seen = head_.load(std::memory_order_acquire); seen; seen = seen->next) {
+        if (seen->key == key) {
+            auto deadline = seen->local_deadline_ms.load(std::memory_order_acquire);
+            if (!deadline) {
+                return false;
+            }
+            if (now_ms_() < deadline) {
+                return true;
+            }
+            // An expired term cannot be revived by a paused renewal thread.
+            // Never clear a newer deadline installed after our load.
+            seen->local_deadline_ms.compare_exchange_strong(deadline, 0);
+            return false;
+        }
+    }
+    return false;
 }
 
 ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, Lease &lease, Observation &seen) {
@@ -79,6 +100,9 @@ ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, Lease &lea
     // publication is conditional on that revision, so delayed reads can
     // postpone takeover but cannot grant a second lease. No shared clock.
     if (seen.version != row.version) {
+        if (seen.local_epoch && (lease.epoch != seen.local_epoch || lease.owner != seen.owner)) {
+            seen.local_deadline_ms.store(0, std::memory_order_release);
+        }
         seen.version = row.version;
         seen.epoch = lease.epoch;
         seen.owner = lease.owner;
@@ -90,7 +114,7 @@ ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, Lease &lea
 
 ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::string &owner, int64_t &expiration_ms) {
     std::lock_guard guard(mutex_);
-    auto &seen = observations_[key];
+    auto &seen = ObserveLocked(key);
     const auto now = now_ms_();
     if (now < seen.next_poll_ms) {
         return EC_PARTIAL_OK;
@@ -103,8 +127,7 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
     }
     auto deadline = seen.deadline_ms;
     if (seen.local_epoch == lease.epoch) {
-        std::lock_guard lock(deadline_mutex_);
-        deadline = deadlines_[key];
+        deadline = seen.local_deadline_ms.load(std::memory_order_relaxed);
     }
     const auto remaining = deadline - now_ms_();
     if (lease.owner.empty() || remaining <= 0) {
@@ -121,7 +144,7 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
         return EC_BADARGS;
     }
     std::lock_guard guard(mutex_);
-    auto &seen = observations_[key];
+    auto &seen = ObserveLocked(key);
     const auto start = now_ms_();
     if (action == LeaseAction::Renew) {
         if (!epoch || epoch != seen.local_epoch || owner != seen.owner) {
@@ -174,28 +197,32 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     ec = client_.CompareExchange("lease-" + key, seen.version, lease.ToJsonString());
     if (ec != EC_OK) {
         if (ec == EC_MISMATCH && action == LeaseAction::Renew) {
-            std::lock_guard lock(deadline_mutex_);
-            deadlines_.erase(key);
+            seen.local_deadline_ms.store(0, std::memory_order_release);
         }
         return ec == EC_MISMATCH && action == LeaseAction::Acquire ? EC_EXIST : ec;
     }
 
     // Charge all request latency to the new lease. A late acknowledgement
     // cannot restore an expired term, even if the server committed the write.
-    std::lock_guard lock(deadline_mutex_);
-    auto &deadline = deadlines_[key];
+    const auto next = start + lease.ttl_ms;
     const auto now = now_ms_();
-    if (action != LeaseAction::Release &&
-        (now >= start + ttl_ms || (action == LeaseAction::Renew && now >= deadline))) {
+    if (action == LeaseAction::Renew) {
+        auto deadline = seen.local_deadline_ms.load(std::memory_order_relaxed);
+        if (now >= deadline || now >= next || !seen.local_deadline_ms.compare_exchange_strong(deadline, next)) {
+            return EC_NOENT;
+        }
+    } else if (action == LeaseAction::Acquire && now >= next) {
         return EC_NOENT;
     }
-    deadline = start + lease.ttl_ms;
     seen.epoch = epoch = lease.epoch;
     seen.owner = lease.owner;
     seen.endpoint = lease.endpoint;
     seen.local_epoch = lease.owner.empty() ? 0 : epoch;
     seen.next_renew_ms = start + lease.ttl_ms / 5;
     seen.next_poll_ms = 0;
+    if (action != LeaseAction::Renew) {
+        seen.local_deadline_ms.store(lease.owner.empty() ? 0 : next, std::memory_order_release);
+    }
     return EC_OK;
 }
 
@@ -208,7 +235,7 @@ ErrorCode CoordinationNacosBackend::RenewLock(const std::string &key, const std:
     uint64_t epoch;
     {
         std::lock_guard guard(mutex_);
-        epoch = observations_[key].local_epoch;
+        epoch = ObserveLocked(key).local_epoch;
     }
     return UpdateEpochLease(key, owner, LeaseAction::Renew, ttl_ms, epoch);
 }
@@ -217,7 +244,7 @@ ErrorCode CoordinationNacosBackend::Unlock(const std::string &key, const std::st
     uint64_t epoch;
     {
         std::lock_guard guard(mutex_);
-        epoch = observations_[key].local_epoch;
+        epoch = ObserveLocked(key).local_epoch;
     }
     return UpdateEpochLease(key, owner, LeaseAction::Release, 0, epoch);
 }
