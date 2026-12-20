@@ -4,6 +4,7 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/registry_local_backend.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
@@ -118,6 +119,47 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
 
     ASSERT_EQ(nfs_spec1->root_path(), nfs_spec2->root_path());
     ASSERT_EQ(nfs_spec1->key_count_per_file(), nfs_spec2->key_count_per_file());
+}
+
+TEST_F(StartupConfigLoaderTest, ResumeAfterStorageWriteWithoutReapplyingSeed) {
+    struct InterruptedBootstrap : RegistryLocalBackend {
+        bool RequiresFullRecovery() const override { return true; }
+        int storage_writes = 0;
+        bool fail_group = true;
+        ErrorCode
+        UpsertField(const std::string &key, const std::string &id, const std::string &value) noexcept override {
+            if (key == "storage") {
+                ++storage_writes;
+            }
+            if (key == "instance_group" && fail_group) {
+                fail_group = false;
+                return EC_IO_ERROR;
+            }
+            return RegistryLocalBackend::UpsertField(key, id, value);
+        }
+    };
+    auto manager = std::make_shared<RegistryManager>("local://", std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager->Init());
+    auto storage = std::make_unique<InterruptedBootstrap>();
+    auto *backend = storage.get();
+    ASSERT_EQ(EC_OK, storage->Init(StandardUri("local://")));
+    manager->storage_ = std::move(storage);
+    StartupConfigLoader loader;
+    loader.Init(manager);
+    ASSERT_FALSE(loader.Load(""));
+    EXPECT_EQ(1, backend->storage_writes);
+    ASSERT_EQ(EC_OK, manager->DoCleanup());
+    ASSERT_EQ(EC_OK, manager->DoRecover());
+    ASSERT_FALSE(manager->GetInstanceGroupConfig("default"));
+    ASSERT_TRUE(loader.Load("absent-on-standby.json"));
+    ASSERT_TRUE(manager->GetInstanceGroupConfig("default"));
+    EXPECT_EQ(1, backend->storage_writes);
+    ASSERT_EQ(EC_OK, backend->DeleteField("instance_group", "default"));
+    ASSERT_EQ(EC_OK, manager->DoCleanup());
+    ASSERT_EQ(EC_OK, manager->DoRecover());
+    ASSERT_TRUE(loader.Load(""));
+    EXPECT_FALSE(manager->GetInstanceGroupConfig("default"));
+    EXPECT_EQ(1, backend->storage_writes);
 }
 
 TEST_F(StartupConfigLoaderTest, TestLoad) {

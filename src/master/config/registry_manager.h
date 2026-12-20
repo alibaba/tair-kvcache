@@ -40,6 +40,10 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     bool IsRecoverComplete() const;
+    bool RequiresFullRecovery() const { return storage_->RequiresFullRecovery(); }
+    // EC_NOENT means uninitialized. EC_OK with no pending config means complete.
+    ErrorCode LoadStartupState(std::string &pending);
+    ErrorCode SaveStartupState(const std::string &pending);
     ErrorCode DoCleanup();
 
 public:

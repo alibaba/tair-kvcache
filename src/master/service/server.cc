@@ -85,6 +85,7 @@ bool Server::Init(const ServerConfig &config) {
         KVCM_LOG_ERROR("registry manager init failed");
         return false;
     }
+    ConfigurePromotion();
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
     CacheReclaimerAsyncDeleteConfig async_delete_config;
@@ -202,17 +203,16 @@ bool Server::OnBecomeLeader() {
         return false;
     }
 
-    // A standby without a seed file must not insert the sample NFS storage
-    // and default group into a registry recovered from Nacos.
-    const bool recovered_seed = config_.GetRegistryStorageUri().rfind("nacos://", 0) == 0 &&
-                                config_.startup_config().empty() && !registry_manager_->ListStorage(nullptr).second.empty();
-    if (!is_startup_loaded_ && !recovered_seed) {
-        is_startup_loaded_ = true;
+    if (!is_startup_loaded_ || registry_manager_->RequiresFullRecovery()) {
         StartupConfigLoader loader;
         loader.Init(registry_manager_);
         if (!loader.Load(config_.startup_config())) {
             KVCM_LOG_ERROR("Startup loader failed");
+            if (registry_manager_->RequiresFullRecovery()) {
+                return false;
+            }
         }
+        is_startup_loaded_ = true;
     }
 
     ec = cache_manager_->DoRecover();
@@ -635,7 +635,6 @@ bool Server::CreateLeaderElector() {
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
-    ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
@@ -674,6 +673,10 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 void Server::ConfigurePromotion() {
     if (coordination_backend_->UsesObservedLeases()) {
         leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); }, {});
+        return;
+    }
+    if (registry_manager_->RequiresFullRecovery()) {
+        leader_elector_->SetPromotionHandler([this] { return OnBecomeLeader(); });
         return;
     }
     leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
