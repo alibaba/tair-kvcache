@@ -50,7 +50,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 | 条件 Free 返回 `internal_fault` 或 `rpc_unknown` | 不重发、不调额，报告 `release_unconfirmed` 并尝试按原值清理元数据 |
 | 普通 429、网络超时及其他无匹配协议的错误 | 沿用已有错误和元数据收尾，不触发重发或降额 |
 
-条件 busy 还要求 `free_semantics=conditional`、`status=busy`、`scope=whole_request`。服务器可用 `retry_after_ms` 建议等待时长。条件请求收到旧式成功回包时，按协议拒绝处理。表中调额和恢复反馈只在开启调速时生效。[失败处理与计数](reclaim_delete_failure_handling.md)
+条件 busy 还要求 `free_semantics=conditional`、`status=busy`、`scope=whole_request`。服务器可用 `retry_after_ms` 建议等待时长。条件请求收到旧式成功回包时，按协议拒绝处理。表中调额和恢复反馈只在开启调速时生效。
 
 **部署假设。** 带分配身份的 Free 经支持条件 Free 的 Meta 处理或转发。混部或回滚期间，旧 Meta 可能忽略分配代次，只按 GA 删除。
 
@@ -156,7 +156,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 - `delete_admission.window_block_count` 按 `source=reclaimer|gc|trim` 统计本地准入受阻的检查次数。`reason=group` 表示组基准额度不足，`cooldown` 表示集群正在冷却，`recovery` 表示恢复中的共享额度不足。重复检查会重复计数，Trim 仅估算空窗口能放多少项时不计数。
 - `delete_admission.trim_wait_count` 统计实际等待准入的 Trim 批次数，每批首次等待时加一。`delete_admission.trim_wait_us` 累计这些批次等待额度的微秒数，包括降主取消前的等待。两个计数均按进程汇总，观察一轮压测前后的增量，可估算每个受阻批次的平均等待时间。
 - `free_busy_retained_location_count{reason}` 按 Location 统计因撤销、主存储读失败、无效 URI、批次超限、后端替换等原因停止操作的累计次数。当前残留须单独核实。
-- `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果，`cache_reclaimer.delete_failed_specs{reason}` 统计终止的存储错误分段。[统计口径](reclaim_delete_failure_handling.md)
+- `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果，`cache_reclaimer.delete_failed_specs{reason}` 统计终止的存储错误分段。
 
 ## 6. 三路删除统一流控
 
