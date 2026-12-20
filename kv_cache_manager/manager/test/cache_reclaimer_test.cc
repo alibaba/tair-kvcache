@@ -4948,6 +4948,37 @@ TEST_F(CacheReclaimerTest, GroupLruRefillsFromTheSampleWhenTheColdestClusterIsCo
     EXPECT_EQ((std::vector<int64_t>{100, 200, 300}), times);
 }
 
+TEST_F(CacheReclaimerTest, DisabledPacingPreservesColdKeysWhenRetryMemoryIsFull) {
+    struct AdaptiveTestBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+    dsm_->storage_map_["pace_store"] = std::make_shared<AdaptiveTestBackend>(mr_);
+    const auto group = SetUpGroupLruScenario({"a"});
+    group->set_adaptive_reclaim_enabled(false);
+    auto *local = UseRealLocalReclaimBackend("a", 0, false, [](KeyType key) {
+        if (key == 1) {
+            return MakeCacheLocation(
+                "loc", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pace_store/1?size=1");
+        }
+        return MakeCacheLocation("loc", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, "nfs://store/key?size=1");
+    });
+    auto &admission = spe_->Deletes();
+    DeleteDemand occupied;
+    occupied.retry_bytes = admission.resources->memory_limit;
+    auto gc = admission.TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 2}, {"a", 3}}), GroupLruSubmittedBlocks());
+    KeyVector order;
+    ASSERT_EQ(EC_OK, local->SampleReclaimKeys(nullptr, 1, order));
+    EXPECT_EQ((KeyVector{1}), order);
+    std::vector<int64_t> times;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, local->GetLastAccessTimesForMaintenance(nullptr, {1}, times));
+    EXPECT_EQ((std::vector<int64_t>{100}), times);
+}
+
 TEST_F(CacheReclaimerTest, GroupLruRefillsOnlyWholeKeysDeferredByPaceRetryMemory) {
     struct AdaptiveTestBackend : DummyBackend {
         using DummyBackend::DummyBackend;
