@@ -23,6 +23,8 @@ static constexpr const char *kRegistryGroupKey = "instance_group";
 static constexpr const char *kRegistryInstanceKey = "instance";
 static constexpr const char *kRegistryRetiredSuffix = ":retired";
 static constexpr const char *kRegistryAccountKey = "account";
+// The empty key cannot be an instance ID. Keep this state in a fenced bucket.
+static constexpr const char *kStartupKey = "";
 
 #define PREFIX_LOG_I(LEVEL, format, args...)                                                                           \
     do {                                                                                                               \
@@ -834,6 +836,34 @@ ErrorCode RegistryManager::DoRecoverOnce() {
 }
 
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
+
+ErrorCode RegistryManager::LoadStartupState(std::string &pending) {
+    pending.clear();
+    std::map<std::string, std::string> state;
+    auto ec = storage_->Load(kStartupKey, state);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    if (state.size() != 1) {
+        return EC_CONFIG_ERROR;
+    }
+    const auto &[key, value] = *state.begin();
+    if (key == "complete" && value == "1") {
+        return EC_OK;
+    }
+    if (key != "pending" || value.empty()) {
+        return EC_CONFIG_ERROR;
+    }
+    pending = value;
+    return EC_OK;
+}
+
+ErrorCode RegistryManager::SaveStartupState(const std::string &pending) {
+    if (pending.empty()) {
+        return storage_->Save(kStartupKey, {{"complete", "1"}});
+    }
+    return storage_->Save(kStartupKey, {{"pending", pending}});
+}
 
 ErrorCode RegistryManager::DoRecover(const std::function<bool()> &active) {
     auto ec = storage_->BeginRecovery(active);

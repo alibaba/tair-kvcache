@@ -87,7 +87,18 @@ bool StartupConfigLoader::Init(std::shared_ptr<RegistryManager> registry_manager
 
 bool StartupConfigLoader::Load(const std::string &startup_config_file) {
     std::string config_str;
-    if (!startup_config_file.empty()) {
+    const bool durable = registry_manager_->RequiresFullRecovery();
+    if (durable) {
+        auto ec = registry_manager_->LoadStartupState(config_str);
+        if (ec == EC_OK && config_str.empty()) {
+            return true;
+        }
+        if (ec != EC_OK && ec != EC_NOENT) {
+            return false;
+        }
+    }
+    const bool resuming = !config_str.empty();
+    if (!resuming && !startup_config_file.empty()) {
         std::ifstream ifs(startup_config_file, std::ios::in | std::ios::binary);
         if (!ifs) {
             KVCM_LOG_ERROR("Read startup config file [%s] failed.", startup_config_file.c_str());
@@ -96,18 +107,25 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
         std::ostringstream oss;
         oss << ifs.rdbuf();
         config_str = oss.str();
-    } else {
+    } else if (!resuming) {
         config_str = DEFAULT_STARTUP_CONFIG;
     }
     StartupConfig startup_config;
     bool ret = startup_config.FromJsonString(config_str);
     if (!ret) {
-        KVCM_LOG_ERROR("Parse startup config failed, content=[%s]", config_str.c_str());
+        KVCM_LOG_ERROR("Parse startup config failed");
+        return false;
+    }
+    // Save the parsed seed before either write. A successor can finish an
+    // interrupted bootstrap without access to this replica's startup file.
+    if (durable && !resuming && registry_manager_->SaveStartupState(startup_config.ToJsonString()) != EC_OK) {
         return false;
     }
     RequestContext empty_context("system_startup");
     auto storage_config = startup_config.storage_config();
-    auto ec = registry_manager_->AddStorage(&empty_context, storage_config);
+    const bool has_storage = durable && registry_manager_->data_storage_manager()->GetDataStorageBackend(
+                                            storage_config.global_unique_name());
+    auto ec = has_storage ? EC_OK : registry_manager_->AddStorage(&empty_context, storage_config);
     if (ec != ErrorCode::EC_OK && ec != ErrorCode::EC_EXIST) {
         KVCM_LOG_ERROR("Register storage failed, storage_uniq_name=[%s], error_code=[%d]",
                        storage_config.global_unique_name().c_str(),
@@ -122,7 +140,7 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
                        ec);
         return false;
     }
-    return true;
+    return !durable || registry_manager_->SaveStartupState("") == EC_OK;
 }
 
 } // namespace kv_cache_manager
