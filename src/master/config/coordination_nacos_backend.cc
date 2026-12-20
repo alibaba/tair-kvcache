@@ -53,6 +53,20 @@ ErrorCode CoordinationNacosBackend::GetNodeInfo(const std::string &id, std::stri
     return EC_NOENT;
 }
 
+bool CoordinationNacosBackend::ShouldPollLease(const std::string &key, bool holding) {
+    std::lock_guard guard(mutex_);
+    auto &seen = observations_[key];
+    auto &next = holding ? seen.next_renew_ms : seen.next_poll_ms;
+    const auto now = TimestampUtil::GetSteadyTimeMs();
+    if (now < next) {
+        return false;
+    }
+    // Poll as a standby or retry a failed renewal at most once per second.
+    // Successful publications schedule the next renewal separately.
+    next = now + 1000;
+    return true;
+}
+
 ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, Lease &lease, Observation &seen) {
     if (key.empty()) {
         return EC_BADARGS;
@@ -91,12 +105,11 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
         return ec;
     }
     const auto deadline = seen.local_epoch == lease.epoch ? seen.local_deadline_ms : seen.deadline_ms;
-    const auto remaining = deadline - TimestampUtil::GetSteadyTimeMs();
-    if (lease.owner.empty() || remaining <= 0) {
+    if (lease.owner.empty() || deadline <= TimestampUtil::GetSteadyTimeMs()) {
         return EC_NOENT;
     }
     owner = lease.owner;
-    expiration_ms = TimestampUtil::GetCurrentTimeMs() + remaining;
+    expiration_ms = deadline;
     return EC_OK;
 }
 
@@ -149,6 +162,7 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
         seen.epoch = epoch = lease.epoch;
         seen.local_epoch = lease.owner.empty() ? 0 : epoch;
         seen.local_deadline_ms = now + lease.ttl_ms;
+        seen.next_renew_ms = now + lease.ttl_ms / 5;
     }
     return ec == EC_MISMATCH && action == LeaseAction::Acquire ? EC_EXIST : ec;
 }

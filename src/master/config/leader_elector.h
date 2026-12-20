@@ -39,8 +39,6 @@ public:
 
     // Fenced elections attach a durable epoch to each new lease.
     void ConfigureFencedElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
-    // A registry can require all-or-nothing recovery even on a plain lock.
-    void SetPromotionHandler(std::function<bool()> promote);
     uint64_t ReadyEpoch() const;
     bool Start();
     bool Start(const std::string &assigned_lock_key);
@@ -122,10 +120,7 @@ private:
     int64_t lease_timeout_us_;
     int64_t loop_interval_us_;
     int64_t NowUs() const;
-    bool observed_leases_ = false;
-    // Accessed only by the single lock-loop thread.
-    int64_t next_renew_us_ = 0;
-    int64_t next_poll_us_ = 0;
+    bool monotonic_clock_ = false;
 
     // 锁状态的修改由 transition_mutex_ 串行，原子变量供查询接口读取。
     std::atomic<bool> lock_acquired_{false}; // 是否持有锁
@@ -152,8 +147,7 @@ private:
     std::atomic<int64_t> last_loop_time_{-1};
 
     // === 回调函数 ===
-    bool fenced_election_ = false;
-    std::function<bool()> promote_;
+    std::function<bool()> fenced_promote_;
     std::function<void(uint64_t, bool)> publish_epoch_;
     uint64_t granted_epoch_ = 0; // last accepted fenced lease; guarded by transition_mutex_
     HandlerFuncType become_leader_handler_;

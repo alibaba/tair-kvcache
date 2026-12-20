@@ -364,24 +364,6 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
     ExpectBackendUnlocked();
 }
 
-TEST_F(LeaderReconcileTest, FailedRegistryRecoveryReleasesPlainLockAndRetries) {
-    elector->SetPromotionHandler([&] { return ++recoveries > 1; });
-    Acquire();
-    Reconcile();
-    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
-    EXPECT_FALSE(elector->IsLeader());
-    EXPECT_EQ(1, cleanups);
-    ExpectBackendUnlocked();
-    Acquire();
-    EXPECT_FALSE(elector->IsLeader());
-    elector->next_can_campaign_time_us_ = 0;
-    Acquire();
-    Reconcile();
-    EXPECT_TRUE(elector->IsLeader());
-    EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
-    EXPECT_EQ(2, recoveries);
-}
-
 TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     std::vector<std::pair<uint64_t, bool>> reports;
     elector->ConfigureFencedElection([]() -> bool { throw std::runtime_error("recover failed"); },
