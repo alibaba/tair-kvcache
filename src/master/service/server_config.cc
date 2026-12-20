@@ -547,6 +547,11 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         fprintf(stderr, "Parse config from environ failed\n");
         return false;
     }
+    // Even replicas configured with the same logical name must advertise
+    // distinct process identities. Unnamed replicas get one in Server.
+    if (!leader_elector_node_id_.empty() && coordination_uri_.rfind("nacos://", 0) == 0) {
+        leader_elector_node_id_ += "_" + StringUtil::GenerateRandomString(16);
+    }
     if (free_busy_initial_backoff_ms_ > free_busy_max_backoff_ms_) {
         fprintf(stderr, "free_busy_initial_backoff_ms must not exceed free_busy_max_backoff_ms\n");
         return false;
@@ -794,11 +799,28 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
 }
 
 bool ServerConfig::Check() {
-    if (UsesNacos() != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
+    const bool nacos = coordination_uri_.rfind("nacos://", 0) == 0;
+    if (nacos != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
         fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
         return false;
     }
-    if (UsesNacos()) {
+    if (nacos) {
+        // Reject credentials before the URI can reach factory diagnostics.
+        for (const auto *uri : {&coordination_uri_, &registry_storage_uri_}) {
+            const auto query = uri->find('?');
+            if (query == std::string::npos || uri->find('@') != std::string::npos) {
+                return false;
+            }
+            std::istringstream params(uri->substr(query + 1));
+            std::string param;
+            while (std::getline(params, param, '&')) {
+                const auto key = param.substr(0, param.find('='));
+                if (key != "group" && key != "cluster_name" && key != "namespace_id") {
+                    fprintf(stderr, "Unsupported Nacos URI parameter\n");
+                    return false;
+                }
+            }
+        }
         if (!explicit_lease_) {
             leader_elector_lease_ms_ = 30000;
         }

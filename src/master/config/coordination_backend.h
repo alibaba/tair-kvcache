@@ -22,14 +22,6 @@ public:
     // Additional local veto for admission and recovery. Never wait for network I/O here.
     virtual bool IsLeaseValid(const std::string &) const { return true; }
 
-    // Backends may carry discovery metadata in the lease itself.
-    virtual ErrorCode SetNodeInfo(const std::string &id, const std::string &info) {
-        return SetValue("_TAIR_KVCM_NODE_INFO_" + id, info);
-    }
-    virtual ErrorCode GetNodeInfo(const std::string &id, std::string &info) {
-        return GetValue("_TAIR_KVCM_NODE_INFO_" + id, info);
-    }
-
     /**
      * @brief Initialize the distributed lock backend
      *

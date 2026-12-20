@@ -14,12 +14,9 @@ namespace kv_cache_manager {
 
 class CoordinationNacosBackend final : public CoordinationBackend {
 public:
-    explicit CoordinationNacosBackend(std::function<int64_t()> clock = TimestampUtil::GetSteadyTimeMs)
-        : now_ms_(std::move(clock)) {}
+    explicit CoordinationNacosBackend(std::function<int64_t()> clock = LeaseTimeMs) : now_ms_(std::move(clock)) {}
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
     bool IsLeaseValid(const std::string &key) const override;
-    ErrorCode SetNodeInfo(const std::string &id, const std::string &info) override;
-    ErrorCode GetNodeInfo(const std::string &id, std::string &info) override;
     ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &key, const std::string &owner, int64_t ttl_ms) override;
@@ -31,6 +28,7 @@ public:
     ErrorCode GetValue(const std::string &key, std::string &value) override;
 
 private:
+    static int64_t LeaseTimeMs();
     struct Observation {
         Observation(const std::string &key, const Observation *next) : key(key), next(next) {}
         const std::string key;

@@ -13,6 +13,7 @@
 #include "src/master/common/string_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
+#include "src/master/config/coordination_nacos_backend.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
@@ -171,20 +172,15 @@ bool Server::Init(const ServerConfig &config) {
         }
         kv_meta_impl_ = std::make_shared<KvMetaServiceImpl>(cache_manager_, kv_meta_manager_, metrics_reporter_, include_access_log_payload);
         kv_meta_impl_->DisableLeaderOnlyRequests();
+        kv_meta_impl_->SetLeaseCheck(lease_check_);
         KVCM_LOG_INFO("KVMeta service enabled on the primary RPC port %d", config_.GetServiceRpcPort());
     }
 
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
 
-    if (config_.UsesNacos()) {
-        auto valid = [elector = leader_elector_] { return elector->IsLeader(); };
-        meta_impl_->SetLeaseCheck(valid);
-        admin_impl_->SetLeaseCheck(valid);
-        if (kv_meta_impl_) {
-            kv_meta_impl_->SetLeaseCheck(valid);
-        }
-    }
+    meta_impl_->SetLeaseCheck(lease_check_);
+    admin_impl_->SetLeaseCheck(lease_check_);
 
     KVCM_LOG_INFO("server init success.");
     return true;
@@ -192,26 +188,22 @@ bool Server::Init(const ServerConfig &config) {
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    std::weak_ptr<LeaderElector> elector = leader_elector_;
-    ErrorCode ec = registry_manager_->DoRecover([elector] {
-        auto current = elector.lock();
-        return current && current->IsLeader();
-    });
+    ErrorCode ec = registry_manager_->DoRecover(lease_check_);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
         return false;
     }
 
-    if (!is_startup_loaded_ || registry_manager_->RequiresFullRecovery()) {
+    if (!is_startup_loaded_ || lease_check_) {
+        is_startup_loaded_ = true;
         StartupConfigLoader loader;
         loader.Init(registry_manager_);
         if (!loader.Load(config_.startup_config())) {
             KVCM_LOG_ERROR("Startup loader failed");
-            if (registry_manager_->RequiresFullRecovery()) {
+            if (lease_check_) {
                 return false;
             }
         }
-        is_startup_loaded_ = true;
     }
 
     ec = cache_manager_->DoRecover();
@@ -620,8 +612,6 @@ bool Server::CreateLeaderElector() {
     if (node_id.empty()) {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
-    } else if (config_.UsesNacos()) {
-        node_id += "_" + StringUtil::GenerateRandomString(16);
     }
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
@@ -634,6 +624,9 @@ bool Server::CreateLeaderElector() {
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
+    if (dynamic_cast<CoordinationNacosBackend *>(coordination_backend_.get())) {
+        lease_check_ = [elector = leader_elector_] { return elector->IsLeader(); };
+    }
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
@@ -671,7 +664,7 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    if (config_.UsesNacos()) {
+    if (lease_check_) {
         leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); }, {});
         return;
     }

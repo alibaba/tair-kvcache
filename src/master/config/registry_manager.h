@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -30,6 +32,9 @@ class StorageConfig;
 class RequestContext;
 class Jsonizable;
 
+class DataStorageBackend;
+class RegistryNacosBackend;
+
 class RegistryManager {
 public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
@@ -40,14 +45,6 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     bool IsRecoverComplete() const;
-    bool RequiresFullRecovery() const { return storage_->RequiresFullRecovery(); }
-    // EC_NOENT means uninitialized. EC_OK with no pending config means complete.
-    ErrorCode LoadStartupState(std::string &pending);
-    ErrorCode SaveStartupState(const std::string &pending);
-    ErrorCode PrepareStartupStorage(RequestContext *request_context,
-                                    const StorageConfig &config,
-                                    const InstanceGroup &group,
-                                    const std::string &new_seed);
     ErrorCode DoCleanup();
 
 public:
@@ -114,7 +111,15 @@ public:
     std::string GetInstanceGroupName(const std::string &instance_id) const;
 
 private:
-    bool ValidateAutomaticQuota(const InstanceGroup &group, std::string &invalid_fields) const;
+    friend class StartupConfigLoader;
+    std::unique_lock<std::shared_mutex> LockStorageMutation();
+    ErrorCode CommitStorage(RequestContext *ctx,
+                            const StorageConfig &config,
+                            const InstanceGroup *bootstrap = nullptr,
+                            const std::string &seed = {});
+    bool ValidateAutomaticQuota(const InstanceGroup &group,
+                                std::string &invalid_fields,
+                                const std::shared_ptr<DataStorageBackend> &staged = {}) const;
     ErrorCode UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable);
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
@@ -154,6 +159,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置
     std::unique_ptr<RegistryStorageBackend> storage_;
+    RegistryNacosBackend *nacos_ = nullptr; // Non-owning, bound once at initialization.
     // 无需清理 - 不包含数据
     mutable std::shared_mutex mutex_;
 

@@ -36,10 +36,37 @@ TEST_F(ServerConfigTest, NacosRequiresBothBackends) {
     EXPECT_FALSE(valid("file:///tmp/lock", nacos));
     EXPECT_FALSE(valid("memory://", nacos));
     EXPECT_FALSE(valid(nacos, "local://"));
+    EXPECT_FALSE(valid(nacos + "&password=secret", nacos));
+    EXPECT_FALSE(valid(nacos, nacos + "&accessKey=key"));
+    EXPECT_FALSE(valid("nacos://user@host:8848?group=g&cluster_name=c", nacos));
     EXPECT_TRUE(valid(nacos, nacos + "-registry"));
     EXPECT_TRUE(valid(redis, redis));
     EXPECT_TRUE(valid("file:///tmp/lock", redis));
     EXPECT_TRUE(valid("memory://", ""));
+}
+
+TEST_F(ServerConfigTest, ProcessIdentityAndLeaseDefaults) {
+    const std::string nacos = "nacos://localhost:8848?group=test&cluster_name=test";
+    const std::string redis = "redis://localhost:6379";
+    ServerConfig config;
+    auto parse = [&](const std::string &uri) {
+        return config.Parse("",
+                            {{"kvcm.coordination.uri", uri},
+                             {"kvcm.registry_storage.uri", uri},
+                             {"kvcm.leader_elector.node_id", "node"}}) &&
+               config.Check();
+    };
+    ASSERT_TRUE(parse(nacos));
+    const auto first = config.GetLeaderElectorNodeId();
+    EXPECT_EQ(0u, first.find("node_"));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(first, config.GetLeaderElectorNodeId());
+    ASSERT_TRUE(parse(nacos));
+    EXPECT_NE(first, config.GetLeaderElectorNodeId());
+    ASSERT_TRUE(parse(redis));
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
+    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
+    EXPECT_EQ(100, config.GetLeaderElectorLoopIntervalMs());
 }
 
 TEST_F(ServerConfigTest, NacosLease) {

@@ -144,6 +144,16 @@ ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
     return ec;
 }
 
+void DataStorageManager::InstallStorage(const std::string &name, std::shared_ptr<DataStorageBackend> backend) {
+    {
+        std::unique_lock lock(rw_lock_);
+        storage_map_[name].swap(backend);
+    }
+    if (backend && backend->Close() != EC_OK) {
+        KVCM_LOG_WARN("Failed to close replaced storage [%s]", name.c_str());
+    }
+}
+
 ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
     auto iter = storage_map_.find(name);
