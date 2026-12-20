@@ -79,7 +79,7 @@ private:
                       std::shared_ptr<FreeBusyTask> protocol);
     const std::shared_ptr<DeleteAdmission> owner_;
     DeleteDemand demand_;
-    // Fixed at admission, also when the protocol switch is off.
+    // Fixed at admission, even when adaptive pacing is off.
     std::map<std::string, std::weak_ptr<DataStorageBackend>, std::less<>> adaptive_storages_;
     std::chrono::steady_clock::time_point submitted_at_;
     bool charged_{false};
@@ -132,7 +132,8 @@ public:
                            uint64_t generation,
                            size_t &end,
                            std::shared_ptr<DeleteReservation> &reservation,
-                           ReclaimScale scale = {});
+                           ReclaimScale scale = {},
+                           bool adaptive = true);
     void SetPaused(bool value);
     bool Accepting(uint64_t generation) const;
     uint64_t Generation() const { return resources->generation.load(); }

@@ -5,6 +5,7 @@
 
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/manager/free_busy.h"
@@ -24,11 +25,41 @@ void FreeBusyResources::RecordRetained(const char *reason, size_t count) const {
     }
 }
 
+void FreeBusyResources::RecordOutcome(const char *outcome, DeleteSize size) const {
+    if (!metrics || !size.locations) {
+        return;
+    }
+    try {
+        const MetricsTags tags{{"outcome", outcome}};
+        metrics->GetCounter("cache_reclaimer.delete_result_locations", tags) += size.locations;
+        metrics->GetCounter("cache_reclaimer.delete_result_bytes", tags) += size.bytes;
+    } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to record reclaim outcome: %s", e.what()); }
+}
+
 namespace {
 using Clock = FreeBusyTask::Clock;
 using Millis = std::chrono::milliseconds;
+
+uint64_t LocationBytes(const CacheLocation &location) {
+    uint64_t bytes = 0;
+    if (location.GetValidatedTotalSize(bytes)) {
+        return bytes;
+    }
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        uint64_t size = 0;
+        if (!location.TryGetSpecSize(i, size)) {
+            size = 0;
+            StandardUri::ExtractValidParamAs<uint64_t>(location.SpecUriView(i, scratch), "size", size);
+        }
+        bytes += size;
+    }
+    return bytes;
+}
+
 // Operational limit for starting another attempt, measured from the first physical delete.
 constexpr Millis kRetryDeadline = std::chrono::seconds(30);
+constexpr unsigned kMaxRouteRetries = 2;
 
 void RecordRetained(const FreeBusyResources &resources, const char *reason, size_t count) {
     resources.RecordRetained(reason, count);
@@ -66,12 +97,14 @@ enum class SpecState : uint8_t {
     kPending = 0,
     kDone = 1,
     kRetained = 2,
+    kFailed = 3,
 };
 
 struct SavedSpec {
     std::string uri;
     SpecState state{SpecState::kPending};
     const char *retain_reason{nullptr};
+    unsigned route_retries{0};
 };
 
 // The delayed closure owns only this batch. Location snapshots, parsed URIs,
@@ -154,7 +187,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
             return true;
         }
         if (expired) {
-            Stop(deadline_reason);
+            Expire(deadline_reason);
             return true;
         }
         return false;
@@ -278,7 +311,15 @@ struct Batch : std::enable_shared_from_this<Batch> {
         Send(current, idx, true);
     }
 
-    bool Cad(const ReclaimDeleteLocations &targets, const std::shared_ptr<MetaIndexer> &idx, bool retry) {
+    bool Cad(const ReclaimDeleteLocations &targets,
+             const std::shared_ptr<MetaIndexer> &idx,
+             bool retry,
+             bool storage_failed = false,
+             bool retry_cad = true) {
+        if (!task->Active() || meta->GetMetaIndexer(instance) != idx) {
+            RecordRetained(*task->resources, "cancelled", targets.size());
+            return false;
+        }
         KeyVector keys;
         LocationIdsPerKey ids;
         std::vector<std::vector<CacheLocationConstPtr>> expected;
@@ -315,16 +356,41 @@ struct Batch : std::enable_shared_from_this<Batch> {
                                                               /*force_delete_on_noent=*/false,
                                                               &expected)
                               : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
-        if (ec != EC_OK || results.size() != keys.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < results.size(); ++i) {
-            if (results[i].size() != (retry ? ids[i].size() : statuses[i].size()) ||
-                std::any_of(results[i].begin(), results[i].end(), [](auto code) { return code != EC_OK; })) {
-                return false;
+        DeleteSize cleared, skipped, unresolved;
+        ReclaimDeleteLocations again;
+        size_t pos = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto n = retry ? ids[i].size() : statuses[i].size();
+            for (size_t j = 0; j < n; ++j) {
+                const auto code = i < results.size() && j < results[i].size() ? results[i][j] : EC_ERROR;
+                const auto &loc = targets[pos++].second;
+                if (storage_failed && retry_cad && (code == EC_TIMEOUT || code == EC_ERROR || code == EC_IO_ERROR)) {
+                    again.emplace_back(keys[i], loc);
+                    continue;
+                }
+                auto &out = code == EC_OK ? cleared : code == EC_MISMATCH || code == EC_NOENT ? skipped : unresolved;
+                ++out.locations;
+                if (task->resources->metrics) {
+                    out.bytes += LocationBytes(*loc);
+                }
             }
         }
-        return true;
+        const auto &resources = *task->resources;
+        resources.RecordOutcome(storage_failed ? "storage_failed" : "released", cleared);
+        resources.RecordOutcome("changed", skipped);
+        resources.RecordOutcome("cad_failed", unresolved);
+        if (unresolved.locations) {
+            KVCM_LOG_WARN("Reclaim CAD failed instance[%s] storage[%s] locations[%lu] ec[%d]",
+                          instance.c_str(),
+                          name.c_str(),
+                          unresolved.locations,
+                          ec);
+        }
+        if (!again.empty()) {
+            // The expected value is checked atomically by CAD. Never send another Free here.
+            return Cad(again, idx, true, storage_failed, false) && !unresolved.locations && !skipped.locations;
+        }
+        return !unresolved.locations && !skipped.locations && ec == EC_OK;
     }
 
     void Send(const ReclaimDeleteLocations &targets,
@@ -402,12 +468,20 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     dispatch_failure_reason = "backend_changed";
                     return {};
                 }
+                if (!current->Writable()) {
+                    dispatch_failure_reason = "backend_unavailable";
+                    return {};
+                }
                 if (const char *reason = stop_reason()) {
                     dispatch_failure_reason = reason;
                     return {};
                 }
                 original_backend = current;
-                return current->Delete(uris_to_send, "location_del_task_trace", DataStorageDeleteOptions{can_send});
+                DataStorageDeleteOptions options{can_send};
+                if (retry) {
+                    options.retry_deadline = deadline;
+                }
+                return current->Delete(uris_to_send, "location_del_task_trace", options);
             });
         }
         ReleaseSlot();
@@ -418,7 +492,9 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 for (const auto &ref : sent_refs) {
                     const auto &[key, loc] = targets[ref.target_idx];
                     auto &saved = records.at({key, loc->id()})[ref.spec_idx];
-                    saved.state = SpecState::kRetained;
+                    saved.state = std::string_view(dispatch_failure_reason) == "dispatch_deadline"
+                                      ? SpecState::kFailed
+                                      : SpecState::kRetained;
                     saved.retain_reason = dispatch_failure_reason;
                 }
             } else {
@@ -429,10 +505,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 if (retry) {
                     task->resources->retry_attempts += reply.requests_sent;
                 }
-                const char *fallback_stop_reason = stop_reason();
-                if (!fallback_stop_reason) {
-                    fallback_stop_reason = "backend_unavailable";
-                }
                 bool has_busy_item = false;
                 for (size_t i = 0; i < sent_refs.size(); ++i) {
                     const auto &ref = sent_refs[i];
@@ -440,24 +512,31 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     auto &saved = records.at({key, loc->id()})[ref.spec_idx];
                     const auto &item = reply.items[i];
                     switch (item.outcome) {
+                    case DataStorageDeleteOutcome::kRouteUnavailable:
+                        saved.retain_reason = "route_unknown";
+                        saved.state =
+                            saved.route_retries++ < kMaxRouteRetries ? SpecState::kPending : SpecState::kFailed;
+                        break;
+                    case DataStorageDeleteOutcome::kFailed:
+                        saved.state = SpecState::kFailed;
+                        saved.retain_reason = item.retain_reason ? item.retain_reason : "storage_error";
+                        break;
                     case DataStorageDeleteOutcome::kBusy:
                         saved.state = SpecState::kPending;
+                        saved.retain_reason = nullptr;
                         has_busy_item = true;
                         break;
                     case DataStorageDeleteOutcome::kRetained:
+                        // A late reply is not evidence that the request missed its dispatch deadline.
                         saved.state = SpecState::kRetained;
-                        saved.retain_reason = item.retain_reason ? item.retain_reason : fallback_stop_reason;
+                        saved.retain_reason = item.retain_reason ? item.retain_reason : "backend_unavailable";
                         break;
                     case DataStorageDeleteOutcome::kDeleted:
                         saved.state = SpecState::kDone;
+                        saved.retain_reason = nullptr;
                         if (item.error != EC_OK && item.error != EC_NOENT) {
-                            KVCM_LOG_WARN(
-                                "Reclaim delete failed, possible leak instance[%s] key[%ld] location[%s] uri[%s]",
-                                instance.c_str(),
-                                key,
-                                loc->id().c_str(),
-                                saved.uri.c_str());
-                            failed = true;
+                            saved.state = SpecState::kFailed;
+                            saved.retain_reason = "storage_error";
                         }
                         break;
                     }
@@ -473,10 +552,57 @@ struct Batch : std::enable_shared_from_this<Batch> {
             effective_busy_count ? std::max(Jitter(next_delay, task->max_ms), reply.retry_after_ms) : 0;
         if (effective_busy_count || reply.recovery_confirmed) {
             // An oversized hint expires this batch, but must not freeze admission for the whole storage.
-            task->Record(name, std::min<uint64_t>(wait, kRetryDeadline.count()));
+            task->Record(name, effective_busy_count ? std::min<uint64_t>(wait, kRetryDeadline.count()) : 0);
         }
+        CompleteTargets(targets, idx, retry, wait, effective_busy_count ? "busy_deadline" : "route_unknown");
+    }
 
+    void Expire(const char *reason) {
+        // A deadline rules out another Free. Revalidate the original URIs for metadata-only cleanup.
+        auto idx = indexer.lock();
+        if (!idx || meta->GetMetaIndexer(instance) != idx) {
+            Stop("instance_changed");
+            return;
+        }
+        ReclaimDeleteLocations current;
+        if (ReadTargets(idx, current) != ReadResult::kOk) {
+            Stop("primary_read");
+            return;
+        }
+        const auto backend = storage->GetDataStorageBackend(name);
+        if (!backend || backend != original_backend.lock() || !backend->SupportsAdaptiveReclaim()) {
+            Stop(backend ? "backend_changed" : "backend_unavailable");
+            return;
+        }
+        if (!backend->Writable()) {
+            Stop("backend_unavailable");
+            return;
+        }
+        for (auto &[id, specs] : records) {
+            for (auto &spec : specs) {
+                if (spec.state == SpecState::kPending) {
+                    spec.state = SpecState::kFailed;
+                    if (!spec.retain_reason) {
+                        spec.retain_reason = reason;
+                    }
+                }
+            }
+        }
+        CompleteTargets(current, idx, true, 0, reason);
+    }
+
+    void CompleteTargets(const ReclaimDeleteLocations &targets,
+                         const std::shared_ptr<MetaIndexer> &idx,
+                         bool retry,
+                         uint64_t wait,
+                         const char *deadline_reason) {
+        if (!task->Active() || meta->GetMetaIndexer(instance) != idx) {
+            Stop("cancelled");
+            return;
+        }
         ReclaimDeleteLocations completed;
+        ReclaimDeleteLocations failed_targets;
+        std::map<std::string_view, size_t> failed_specs;
         uint64_t waiting_bytes = 0;
         for (size_t i = 0; i < targets.size(); ++i) {
             const auto &[key, loc] = targets[i];
@@ -485,17 +611,37 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 continue;
             }
             bool has_pending = false;
+            bool storage_failed = false;
             const char *retain_reason = nullptr;
             for (const auto &saved : record_it->second) {
                 if (saved.state == SpecState::kPending) {
                     has_pending = true;
                 } else if (saved.state == SpecState::kRetained && !retain_reason) {
                     retain_reason = saved.retain_reason ? saved.retain_reason : "backend_unavailable";
+                } else if (saved.state == SpecState::kFailed) {
+                    storage_failed = true;
                 }
             }
             if (has_pending) {
                 waiting_bytes += FreeBusyTask::RecordBytes(*loc, instance.size());
                 continue;
+            }
+            if (storage_failed) {
+                failed = true;
+                for (const auto &saved : record_it->second) {
+                    if (saved.state != SpecState::kFailed) {
+                        continue;
+                    }
+                    ++failed_specs[saved.retain_reason];
+                    KVCM_LOG_WARN(
+                        "Unconfirmed reclaim Free: %s, instance[%s] key[%ld] location[%s] storage[%s] uri[%s]",
+                        saved.retain_reason,
+                        instance.c_str(),
+                        key,
+                        loc->id().c_str(),
+                        name.c_str(),
+                        saved.uri.c_str());
+                }
             }
             records.erase(record_it);
             if (retain_reason) {
@@ -508,7 +654,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                               loc->id().c_str(),
                               name.c_str());
             } else {
-                completed.emplace_back(key, loc);
+                (storage_failed ? failed_targets : completed).emplace_back(key, loc);
             }
         }
         if (!completed.empty() && !Cad(completed, idx, retry)) {
@@ -518,20 +664,34 @@ struct Batch : std::enable_shared_from_this<Batch> {
                           name.c_str(),
                           completed.size());
         }
+        if (!failed_targets.empty()) {
+            Cad(failed_targets, idx, true, true);
+        }
+        if (task->resources->metrics && !failed_specs.empty()) {
+            try {
+                for (const auto &[reason, count] : failed_specs) {
+                    task->resources->metrics->GetCounter("cache_reclaimer.delete_failed_specs",
+                                                         {{"reason", std::string(reason)}}) += count;
+                }
+            } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to count failed reclaim specs: %s", e.what()); }
+        }
         if (records.empty()) {
             Finish(true);
             return;
         }
         task->resources->reserved.fetch_sub(reserved - waiting_bytes);
         reserved = waiting_bytes;
-        KVCM_LOG_DEBUG("Reclaim delete busy instance[%s] storage[%s] locations[%zu] retry[%d] wait_ms[%lu]",
+        if (!wait) {
+            wait = Jitter(next_delay, task->max_ms);
+        }
+        KVCM_LOG_DEBUG("Reclaim delete pending instance[%s] storage[%s] locations[%zu] retry[%d] wait_ms[%lu]",
                        instance.c_str(),
                        name.c_str(),
                        records.size(),
                        retry,
                        wait);
         next_delay = std::min(next_delay * 2, task->max_ms);
-        Schedule(wait, "busy_deadline");
+        Schedule(wait, deadline_reason);
     }
 };
 } // namespace
