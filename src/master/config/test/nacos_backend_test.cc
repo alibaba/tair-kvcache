@@ -1,4 +1,4 @@
-#include <chrono>
+#include <atomic>
 #include <httplib.h>
 #include <mutex>
 #include <thread>
@@ -7,6 +7,8 @@
 #include "src/master/common/unittest.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
+#include "src/master/config/coordination_nacos_backend.h"
+#include "src/master/config/leader_elector.h"
 #include "src/master/config/nacos_config_client.h"
 #include "src/master/config/registry_storage_backend.h"
 #include "src/master/config/registry_storage_backend_factory.h"
@@ -35,9 +37,13 @@ public:
             auto expected = req.get_header_value("casMd5");
             EXPECT_EQ(32u, expected.size());
             std::lock_guard guard(mutex);
-            if (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected) {
+            if (reject_write || (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected)) {
                 res.status = 500;
                 res.set_content(R"({"code":20005})", "application/json");
+                return;
+            }
+            if (unavailable) {
+                res.status = 503;
                 return;
             }
             auto token = std::to_string(++revision);
@@ -45,6 +51,7 @@ public:
                         {"group", "test"},
                         {"content", req.get_param_value("content")},
                         {"md5", std::string(32 - token.size(), '0') + token}};
+            now += response_delay.load();
             res.set_content(R"({"code":0,"data":true})", "application/json");
         });
         int port = server.bind_to_any_port("127.0.0.1");
@@ -65,7 +72,16 @@ public:
     std::thread worker;
     std::string uri;
     std::mutex mutex;
-    int revision = 0;
+    std::shared_ptr<CoordinationNacosBackend> MakeBackend() {
+        auto backend = std::make_shared<CoordinationNacosBackend>([this] { return now.load(); });
+        EXPECT_EQ(EC_OK, backend->Init(StandardUri(uri)));
+        return backend;
+    }
+    std::atomic<int64_t> now{10000};
+    std::atomic<int64_t> response_delay{0};
+    std::atomic<bool> unavailable{false};
+    std::atomic<bool> reject_write{false};
+    std::atomic<int> revision{0};
     bool enforce_cas = true;
     std::map<std::string, Fields> rows;
 };
@@ -98,25 +114,76 @@ TEST_F(NacosBackendTest, VersionsAndIsolation) {
     EXPECT_EQ(EC_NOENT, client.Read("id/x", row));
 }
 
-TEST_F(NacosBackendTest, PollingDoesNotRenewOrPostponeOtherLeases) {
-    auto backend = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
-    ASSERT_TRUE(backend);
-    EXPECT_TRUE(backend->UsesMonotonicClock());
-    EXPECT_TRUE(backend->ShouldPollLease("a", false));
-    EXPECT_FALSE(backend->ShouldPollLease("a", false));
-    EXPECT_TRUE(backend->ShouldPollLease("b", false));
+TEST_F(NacosBackendTest, SkippedPollAndFailedPublishCannotExtendLease) {
+    auto backend = MakeBackend();
+    LeaderElector elector(backend, "key", "owner", 30000, 100);
+    elector.ConfigureFencedElection([] { return true; }, {});
+    const auto wall = TimestampUtil::GetCurrentTimeUs();
+    elector.DoWorkLoop(wall);
+    elector.ReconcileState();
+    ASSERT_GT(elector.ReadyEpoch(), 0u);
+    const auto deadline = elector.GetLeaseExpirationTime();
+    const auto writes = revision.load();
+
+    now += 5999;
+    elector.DoWorkLoop(wall + 5999000);
+    EXPECT_EQ(writes, revision.load());
+    EXPECT_EQ(deadline, elector.GetLeaseExpirationTime());
+    now += 1;
+    unavailable = true;
+    elector.DoWorkLoop(wall + 6000000);
+    EXPECT_TRUE(elector.IsLeader());
+    EXPECT_EQ(deadline, elector.GetLeaseExpirationTime());
+    unavailable = false;
+    now += 999;
+    elector.DoWorkLoop(wall + 6999000);
+    EXPECT_EQ(writes, revision.load());
+    EXPECT_EQ(deadline, elector.GetLeaseExpirationTime());
+    now += 1;
+    elector.DoWorkLoop(wall + 7000000);
+    EXPECT_EQ(writes + 1, revision.load());
+    EXPECT_EQ(deadline + 7000000, elector.GetLeaseExpirationTime());
+
+    // Advance only the monotonic clock. No loop tick or wall-clock expiry.
+    now += 30000;
+    EXPECT_FALSE(elector.IsLeader());
+    EXPECT_EQ(0u, elector.ReadyEpoch());
+    EXPECT_FALSE(elector.DoCheckLeaseTimeout(wall));
+    EXPECT_EQ(-1, elector.GetLeaseExpirationTime());
+}
+
+TEST_F(NacosBackendTest, LateSuccessCannotReviveExpiredLease) {
+    auto backend = MakeBackend();
     uint64_t epoch = 0;
-    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, epoch));
-    EXPECT_FALSE(backend->ShouldPollLease("a", true));
-    EXPECT_TRUE(backend->ShouldPollLease("b", true));
-    EXPECT_FALSE(backend->ShouldPollLease("b", true));
-    ASSERT_EQ(EC_OK, backend->Unlock("a", "owner"));
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("key", "owner", Action::Acquire, 30000, epoch));
+    now += 29000;
+    response_delay = 1001;
+    const auto writes = revision.load();
+    EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
+    EXPECT_EQ(writes + 1, revision.load());
+    EXPECT_FALSE(backend->IsLeaseValid("key"));
+    EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
+}
+
+TEST_F(NacosBackendTest, RejectedCasRevokesLeadership) {
+    auto backend = MakeBackend();
+    LeaderElector elector(backend, "key", "owner", 30000, 100);
+    elector.ConfigureFencedElection([] { return true; }, {});
+    elector.WorkLoop();
+    elector.ReconcileState();
+    ASSERT_TRUE(elector.IsLeader());
+    reject_write = true;
+    now += 6000;
+    elector.WorkLoop();
+    EXPECT_FALSE(backend->IsLeaseValid("key"));
+    EXPECT_FALSE(elector.IsLeader());
+    EXPECT_EQ(0u, elector.ReadyEpoch());
+    EXPECT_EQ(-1, elector.GetLeaseExpirationTime());
 }
 
 TEST_F(NacosBackendTest, FailoverAndRelease) {
-    auto a = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
-    auto b = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
-    ASSERT_TRUE(a && b);
+    auto a = MakeBackend();
+    auto b = MakeBackend();
     EXPECT_EQ(EC_OK, a->CreateValue("columns", "2"));
     EXPECT_EQ(EC_EXIST, b->CreateValue("columns", "3"));
     std::string value;
@@ -131,9 +198,11 @@ TEST_F(NacosBackendTest, FailoverAndRelease) {
     ASSERT_EQ(EC_OK, b->GetNodeInfo("a", value));
     EXPECT_EQ("endpoint", value);
     ASSERT_EQ(EC_EXIST, b->UpdateEpochLease("key", "b", Action::Acquire, 5000, second));
+    EXPECT_EQ(EC_PARTIAL_OK, b->GetLockHolder("key", value, expiration));
+    now += 1000;
     ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "a", Action::Renew, 50, first));
     ASSERT_EQ(EC_OK, b->GetLockHolder("key", value, expiration));
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    now += 80;
     EXPECT_EQ(EC_NOENT, a->RenewLock("key", "a", 5000));
     ASSERT_EQ(EC_OK, b->UpdateEpochLease("key", "b", Action::Acquire, 5000, second));
     EXPECT_GT(second, first);

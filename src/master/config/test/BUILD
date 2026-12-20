@@ -3,9 +3,11 @@ package(default_visibility = ["//visibility:private"])
 cc_test(
     name = "nacos_backend_test",
     srcs = ["nacos_backend_test.cc"],
+    copts = ["-fno-access-control"],
     deps = [
         "//src/master/common:unittest",
         "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
         "//src/master/config:nacos_config_client",
         "//src/master/config:registry_backend",
         "@httplib",
