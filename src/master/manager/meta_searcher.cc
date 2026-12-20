@@ -1003,9 +1003,45 @@ private:
     std::vector<std::uint64_t> extra_;
 };
 
+// Only canonical F<group>_N<node> and L<group>_N<node> names denote shards.
+// An empty result denotes a secondary shard, which cannot supply a match.
+std::string_view CrossNodeSpecName(std::string_view name) {
+    const auto is_id = [](std::string_view id) {
+        return !id.empty() && (id.size() == 1 || id.front() != '0') &&
+               id.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    const size_t suffix = name.find("_N");
+    if (suffix == std::string_view::npos || (name.front() != 'F' && name.front() != 'L') ||
+        !is_id(name.substr(1, suffix - 1)) || !is_id(name.substr(suffix + 2))) {
+        return name;
+    }
+    return name.substr(suffix + 2) == "0" ? name.substr(0, suffix) : std::string_view{};
+}
+
+constexpr size_t kSecondaryShard = std::numeric_limits<size_t>::max();
+
+// Both paths look up physical names in sorted order. Assign aliases the same
+// required bit once per query, without parsing names during block scans.
+template <typename Name>
+std::vector<size_t> CrossNodeSpecBits(const std::vector<Name> &names) {
+    std::map<std::string_view, size_t> logical_bits;
+    std::vector<size_t> bits;
+    bits.reserve(names.size());
+    for (const auto &name : names) {
+        const auto logical = CrossNodeSpecName(name);
+        if (logical.empty()) {
+            bits.push_back(kSecondaryShard);
+        } else {
+            bits.push_back(logical_bits.try_emplace(logical, logical_bits.size()).first->second);
+        }
+    }
+    return bits;
+}
+
 struct SpecCodec {
     SpecCodec(const std::vector<const LocationSpecGroup *> &full_groups,
-              const std::vector<const LocationSpecGroup *> &state_groups)
+              const std::vector<const LocationSpecGroup *> &state_groups,
+              bool cross_node_tp)
         : grouped(!full_groups.empty()) {
         if (!grouped) {
             return;
@@ -1017,12 +1053,16 @@ struct SpecCodec {
         }
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
+        if (cross_node_tp) {
+            cross_node_bits = CrossNodeSpecBits(names);
+        }
         const auto encode_required = [this](const std::vector<const LocationSpecGroup *> &groups, SpecBits &required) {
             for (const LocationSpecGroup *group : groups) {
                 for (const std::string &name : group->spec_names()) {
                     size_t bit = 0;
-                    TryEncode(name, bit);
-                    required.Set(bit);
+                    if (TryEncode(name, bit)) {
+                        required.Set(bit);
+                    }
                 }
             }
         };
@@ -1030,7 +1070,7 @@ struct SpecCodec {
         encode_required(state_groups, state_required);
     }
 
-    bool TryEncode(std::string_view name, size_t &out_bit) const {
+    bool TryEncode(std::string_view name, size_t &out_bit, bool include_secondary = false) const {
         if (!grouped) {
             out_bit = 0;
             return true;
@@ -1040,11 +1080,15 @@ struct SpecCodec {
             return false;
         }
         out_bit = static_cast<size_t>(it - names.begin());
-        return true;
+        if (!cross_node_bits.empty()) {
+            out_bit = cross_node_bits[out_bit];
+        }
+        return out_bit != kSecondaryShard || include_secondary;
     }
 
     bool grouped;
     std::vector<std::string_view> names;
+    std::vector<size_t> cross_node_bits;
     SpecBits full_required;
     SpecBits state_required;
 };
@@ -1143,7 +1187,7 @@ void BuildHostProjection(const CompactLocationsPerKey &compact,
         collect_tair ? &projection.tair_value_indices : nullptr,
         [&](std::string_view host, std::string_view name, bool is_vineyard, std::string_view reporter, bool temporary) {
             size_t bit = 0;
-            if (!codec.TryEncode(name, bit)) {
+            if (!codec.TryEncode(name, bit, collect_tair)) {
                 // Ignore auxiliary specs outside the query's required groups so hosts
                 // carrying only ignored specs do not occupy Top-K candidate slots.
                 return;
@@ -1155,7 +1199,13 @@ void BuildHostProjection(const CompactLocationsPerKey &compact,
                 host = projection.owned_fallback_hosts->emplace_back(host);
                 reporter = host;
             }
-            AppendHostValue(projection.hosts, host).Set(bit);
+            auto &specs = AppendHostValue(projection.hosts, host);
+            if (bit == kSecondaryShard) {
+                // An empty entry distinguishes a known secondary from an unseen
+                // reporter when filling spare Top-K slots with Tair matches.
+                return;
+            }
+            specs.Set(bit);
             if (is_vineyard && peer_projection) {
                 AppendHostValue(peer_projection->peers, reporter).Set(bit);
                 std::vector<std::string_view> &local = AppendHostValue(peer_projection->local_peers, host);
@@ -1175,6 +1225,22 @@ void BuildHostProjection(const CompactLocationsPerKey &compact,
     }
 }
 
+void RemoveSecondaryOnlyHosts(const std::vector<HostKeyProjection> &projection, std::vector<std::string> &candidates) {
+    std::unordered_map<std::string_view, bool> has_primary;
+    for (const auto &key : projection) {
+        for (const auto &[host, specs] : key.hosts) {
+            has_primary[host] |= specs.Any();
+        }
+    }
+    candidates.erase(std::remove_if(candidates.begin(),
+                                    candidates.end(),
+                                    [&](const std::string &host) {
+                                        const auto it = has_primary.find(host);
+                                        return it != has_primary.end() && !it->second;
+                                    }),
+                     candidates.end());
+}
+
 int64_t ComputePrefixMatchBlocks(const std::vector<SpecBits> &specs_by_key, bool use_eagle_pop) {
     int64_t prefix_len = 0;
     for (const SpecBits &specs : specs_by_key) {
@@ -1192,6 +1258,7 @@ int64_t ComputePrefixMatchBlocks(const std::vector<SpecBits> &specs_by_key, bool
 ErrorCode ClassifySpecGroups(RequestContext *request_context,
                              const std::vector<LocationSpecGroup> &location_spec_groups,
                              char state_category,
+                             bool cross_node_tp,
                              std::vector<const LocationSpecGroup *> &full_groups,
                              std::vector<const LocationSpecGroup *> &state_groups) {
     full_groups.clear();
@@ -1210,7 +1277,20 @@ ErrorCode ClassifySpecGroups(RequestContext *request_context,
             continue;
         }
     }
-    if (full_groups.empty() || state_groups.empty()) {
+    const auto has_required_specs = [cross_node_tp](const auto &groups) {
+        if (!cross_node_tp) {
+            return !groups.empty();
+        }
+        for (const auto *group : groups) {
+            for (const auto &name : group->spec_names()) {
+                if (!CrossNodeSpecName(name).empty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (!has_required_specs(full_groups) || !has_required_specs(state_groups)) {
         const std::string error_msg =
             "both F and " + std::string(1, state_category) + " location spec groups are required";
         request_context->error_tracer()->AddErrorMsg(error_msg);
@@ -1476,7 +1556,8 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
                                       size_t top_k_host_count,
                                       const std::vector<DataStorageType> &backend_types,
                                       SelectLocationPolicy *policy,
-                                      size_t window_blocks = 1) {
+                                      size_t window_blocks = 1,
+                                      bool cross_node_tp = false) {
     const bool use_tair =
         std::find(backend_types.begin(), backend_types.end(), DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL) !=
         backend_types.end();
@@ -1505,7 +1586,7 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
         return EC_OK;
     }
 
-    const SpecCodec codec(full_groups, state_groups);
+    const SpecCodec codec(full_groups, state_groups, cross_node_tp);
     std::vector<HostKeyProjection> projection(key_count);
     std::vector<PeerKeyProjection> peer_projection;
     if (enable_p2p) {
@@ -1534,6 +1615,9 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
 
     std::vector<MetaSearcher::HostCacheMatch> matches;
     for (const std::pair<std::string_view, SpecBits> &entry : projection.front().hosts) {
+        if (cross_node_tp && !entry.second.Any()) {
+            continue;
+        }
         matches.push_back({std::string(entry.first), 0, 0});
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherHostPrefixReduce);
@@ -1586,10 +1670,14 @@ ErrorCode PrefixMatchByHostWithRemote(MetaIndexer *meta_indexer,
         std::vector<std::string> candidates = (*list_candidate_hosts)(medium_filter);
         candidates.erase(std::remove_if(candidates.begin(),
                                         candidates.end(),
-                                        [&projection](const std::string &host) {
-                                            return FindHostValue(projection.front().hosts, host) != nullptr;
+                                        [&projection, cross_node_tp](const std::string &host) {
+                                            const auto *first = FindHostValue(projection.front().hosts, host);
+                                            return first && (!cross_node_tp || first->Any());
                                         }),
                          candidates.end());
+        if (cross_node_tp && !candidates.empty()) {
+            RemoveSecondaryOnlyHosts(projection, candidates);
+        }
         std::mt19937_64 random(std::hash<std::string>{}(request_context->trace_id()));
         std::shuffle(candidates.begin(), candidates.end(), random);
         const size_t available_slots = top_k_host_count - matches.size();
@@ -1756,7 +1844,8 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                                                const std::vector<const LocationSpecGroup *> &state_groups,
                                                std::vector<MetaSearcher::HostCacheMatch> &out_matches,
                                                const MetaSearcher::HostCacheQueryCallbacks *callbacks,
-                                               size_t window_blocks) {
+                                               size_t window_blocks,
+                                               bool cross_node_tp) {
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     const MediumViewSet medium_set = BuildMediumViewSet(medium_filter);
 
@@ -1772,16 +1861,21 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
     std::sort(required_spec_names.begin(), required_spec_names.end());
     required_spec_names.erase(std::unique(required_spec_names.begin(), required_spec_names.end()),
                               required_spec_names.end());
+    const auto cross_node_bits = cross_node_tp ? CrossNodeSpecBits(required_spec_names) : std::vector<size_t>{};
     const size_t spec_word_count = WordCountForBits(required_spec_names.size());
     std::vector<std::uint64_t> full_required(spec_word_count, 0);
     std::vector<std::uint64_t> state_required(spec_word_count, 0);
-    auto build_required_mask = [&required_spec_names](const std::vector<const LocationSpecGroup *> &groups,
-                                                      std::vector<std::uint64_t> &mask) {
+    auto build_required_mask = [&](const std::vector<const LocationSpecGroup *> &groups,
+                                   std::vector<std::uint64_t> &mask) {
         for (const auto *group : groups) {
             for (const auto &spec_name : group->spec_names()) {
                 const auto it = std::lower_bound(required_spec_names.begin(), required_spec_names.end(), spec_name);
                 assert(it != required_spec_names.end() && *it == spec_name);
-                const size_t index = static_cast<size_t>(it - required_spec_names.begin());
+                const size_t physical = static_cast<size_t>(it - required_spec_names.begin());
+                const size_t index = cross_node_tp ? cross_node_bits[physical] : physical;
+                if (index == kSecondaryShard) {
+                    continue;
+                }
                 mask[index / 64] |= std::uint64_t{1} << (index % 64);
             }
         }
@@ -1803,6 +1897,7 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                           &medium_set,
                           &candidate_hosts,
                           &required_spec_names,
+                          &cross_node_bits,
                           &full_required,
                           &state_required,
                           &full_prefix_stops,
@@ -1858,7 +1953,7 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                 true,
                 0,
                 nullptr,
-                [&candidate_hosts, &required_spec_names, &seen_words, &host_present, spec_word_count](
+                [&candidate_hosts, &required_spec_names, &cross_node_bits, &seen_words, &host_present, spec_word_count](
                     std::string_view host, std::string_view spec_name, bool, std::string_view, bool) {
                     const auto host_it = std::lower_bound(candidate_hosts.begin(),
                                                           candidate_hosts.end(),
@@ -1880,7 +1975,11 @@ ErrorCode PrefixMatchWithGroupsByHostLocalOnly(MetaIndexer *meta_indexer,
                     if (spec_it == required_spec_names.end() || std::string_view(*spec_it) != spec_name) {
                         return;
                     }
-                    const size_t spec_index = static_cast<size_t>(spec_it - required_spec_names.begin());
+                    const size_t physical = static_cast<size_t>(spec_it - required_spec_names.begin());
+                    const size_t spec_index = cross_node_bits.empty() ? physical : cross_node_bits[physical];
+                    if (spec_index == kSecondaryShard) {
+                        return;
+                    }
                     seen_words[host_index * spec_word_count + spec_index / 64] |= std::uint64_t{1} << (spec_index % 64);
                 });
 
@@ -2661,7 +2760,8 @@ ErrorCode MetaSearcher::PrefixMatchWithMambaByHost(RequestContext *request_conte
                                                    const HostCacheQueryCallbacks *callbacks,
                                                    size_t top_k_host_count,
                                                    const std::vector<DataStorageType> &backend_types,
-                                                   SelectLocationPolicy *policy) const {
+                                                   SelectLocationPolicy *policy,
+                                                   bool cross_node_tp) const {
     return PrefixMatchWithGroupsByHost(request_context,
                                        keys,
                                        use_eagle_pop,
@@ -2673,7 +2773,8 @@ ErrorCode MetaSearcher::PrefixMatchWithMambaByHost(RequestContext *request_conte
                                        backend_types,
                                        policy,
                                        'L',
-                                       1);
+                                       1,
+                                       cross_node_tp);
 }
 
 ErrorCode MetaSearcher::PrefixMatchWithSwaByHost(RequestContext *request_context,
@@ -2712,7 +2813,8 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
                                                     const std::vector<DataStorageType> &backend_types,
                                                     SelectLocationPolicy *policy,
                                                     char state_category,
-                                                    size_t window_blocks) const {
+                                                    size_t window_blocks,
+                                                    bool cross_node_tp) const {
     SPAN_TRACER(request_context);
     out_matches.clear();
     if (keys.empty()) {
@@ -2721,7 +2823,8 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
 
     std::vector<const LocationSpecGroup *> full_groups;
     std::vector<const LocationSpecGroup *> state_groups;
-    auto ec = ClassifySpecGroups(request_context, location_spec_groups, state_category, full_groups, state_groups);
+    auto ec = ClassifySpecGroups(
+        request_context, location_spec_groups, state_category, cross_node_tp, full_groups, state_groups);
     if (ec != EC_OK) {
         return ec;
     }
@@ -2736,7 +2839,8 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
                                                     state_groups,
                                                     out_matches,
                                                     callbacks,
-                                                    window_blocks);
+                                                    window_blocks,
+                                                    cross_node_tp);
     }
     return PrefixMatchByHostWithRemote(meta_indexer_.get(),
                                        check_loc_data_exist_func_,
@@ -2751,7 +2855,8 @@ ErrorCode MetaSearcher::PrefixMatchWithGroupsByHost(RequestContext *request_cont
                                        top_k_host_count,
                                        backend_types,
                                        policy,
-                                       window_blocks);
+                                       window_blocks,
+                                       cross_node_tp);
 }
 
 ErrorCode MetaSearcher::BatchGetLocation(RequestContext *request_context,

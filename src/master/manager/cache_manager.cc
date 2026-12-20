@@ -6514,8 +6514,9 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
         }
     }
     const bool use_eagle_pop = instance_info->model_deployment().use_eagle_pop();
+    const bool cross_node_tp = query_type == QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP;
     if (query_type != QueryType::QT_PREFIX_MATCH && query_type != QueryType::QT_PREFIX_MATCH_WITH_MAMBA &&
-        query_type != QueryType::QT_PREFIX_MATCH_WITH_SWA) {
+        !cross_node_tp && query_type != QueryType::QT_PREFIX_MATCH_WITH_SWA) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN,
                                           EC_BADARGS,
                                           std::vector<HostCacheMatch>,
@@ -6561,7 +6562,8 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                               policy.get());
         break;
     }
-    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA: {
+    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA:
+    case QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP: {
         ec = meta_searcher->PrefixMatchWithMambaByHost(request_context,
                                                        block_cache_keys,
                                                        use_eagle_pop,
@@ -6571,7 +6573,8 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
                                                        &query_callbacks,
                                                        top_k_host_count,
                                                        backend_types,
-                                                       policy.get());
+                                                       policy.get(),
+                                                       cross_node_tp);
         break;
     }
     case QueryType::QT_PREFIX_MATCH_WITH_SWA: {

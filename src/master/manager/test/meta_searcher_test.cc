@@ -7233,6 +7233,23 @@ protected:
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys_, copy, properties).ec);
     }
 
+    ErrorCode QueryCrossNodeMamba(const std::vector<LocationSpecGroup> &groups,
+                                  size_t top_k,
+                                  bool eagle,
+                                  std::vector<MetaSearcher::HostCacheMatch> &matches) {
+        return meta_searcher_->PrefixMatchWithMambaByHost(request_context_.get(),
+                                                          keys_,
+                                                          eagle,
+                                                          {"mem"},
+                                                          groups,
+                                                          matches,
+                                                          nullptr,
+                                                          top_k,
+                                                          {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL},
+                                                          &policy_,
+                                                          /*cross_node_tp=*/true);
+    }
+
     std::map<std::string, std::pair<int64_t, int64_t>>
     Query(size_t count, bool p2p, const std::vector<LocationSpecGroup> &groups = {}, bool eagle = false) {
         std::vector<DataStorageType> backend_types = {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL};
@@ -7429,6 +7446,78 @@ TEST_F(HostCacheRemoteTest, MambaFullAndLinearSpecsCombineWithoutInventingComple
     Add(1, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, "worker:80", {"full_a", "full_b"});
     Store();
     EXPECT_EQ(std::make_pair(1L, 5L), Query(1, true, groups, true).at("worker:80"));
+}
+
+TEST_F(HostCacheRemoteTest, CrossNodeMambaAliasesAreIsolatedFromPhysicalSpecMatching) {
+    const std::vector<LocationSpecGroup> groups = {
+        LocationSpecGroup("F0", {"F0", "F0_N0", "F0_N1"}),
+        LocationSpecGroup("F1", {"F1", "F1_N0"}),
+        LocationSpecGroup("L2", {"L2", "L2_N0", "L2_N12"}),
+        LocationSpecGroup("L3", {"L3", "L3_N0"}),
+    };
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    Add(0, local, "worker:80", {"F0", "F0_N0", "F0_N1", "F1", "F1_N0", "L2", "L2_N0", "L2_N12", "L3", "L3_N0"});
+    Add(1, local, "worker:80", {"F0_N0", "F1_N0", "L2_N0", "L3_N0"});
+    Add(2, local, "worker:80", {"F0", "F1_N0", "L2", "L2_N0"});
+    Add(3, local, "worker:80", {"F0_N0", "F1", "L2_N0", "L3"});
+    Add(4, local, "worker:80", {"F0", "F0_N0", "L2", "L3"});
+    Add(5, local, "worker:80", {"F0", "F1", "L2", "L3"});
+    Add(0, local, "secondary:80", {"F0_N1", "L2_N12"});
+    Store();
+
+    for (size_t top_k : {0, 1}) {
+        for (bool eagle : {false, true}) {
+            std::vector<MetaSearcher::HostCacheMatch> matches;
+            ASSERT_EQ(EC_OK, QueryCrossNodeMamba(groups, top_k, eagle, matches));
+            ASSERT_EQ(1u, matches.size());
+            EXPECT_EQ("worker:80", matches.front().host_ip_port);
+            EXPECT_EQ(eagle ? 2 : 4, matches.front().local);
+            EXPECT_EQ(matches.front().local, matches.front().global);
+        }
+        // The same registered names still require every physical shard in the original mode.
+        EXPECT_EQ(std::make_pair(1L, 1L), Query(top_k, false, groups).at("worker:80"));
+    }
+}
+
+TEST_F(HostCacheRemoteTest, SingleNodeMambaStillRequiresAllPhysicalShards) {
+    std::vector<LocationSpecGroup> groups;
+    std::vector<std::string> all_shards;
+    std::vector<std::string> primary;
+    for (size_t i = 0; i < 66; ++i) {
+        const std::string name = (i < 65 ? "F" : "L") + std::to_string(i);
+        const std::vector<std::string> shards = {name + "_N0", name + "_N1"};
+        groups.emplace_back(name, shards);
+        all_shards.insert(all_shards.end(), shards.begin(), shards.end());
+        primary.push_back(shards.front());
+    }
+    const auto local = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    Add(0, local, "worker:80", all_shards);
+    Add(1, local, "worker:80", primary);
+    primary.pop_back(); // Missing the Linear state beyond the first 64 logical bits.
+    Add(2, local, "worker:80", primary);
+    Store();
+    for (size_t top_k : {0, 1}) {
+        EXPECT_EQ(std::make_pair(1L, 1L), Query(top_k, false, groups).at("worker:80"));
+        std::vector<MetaSearcher::HostCacheMatch> matches;
+        ASSERT_EQ(EC_OK, QueryCrossNodeMamba(groups, top_k, false, matches));
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(2, matches[0].local);
+        EXPECT_EQ(2, matches[0].global);
+    }
+}
+
+TEST_F(HostCacheRemoteTest, CrossNodeMambaRequiresUsableFullAndLinearSpecs) {
+    for (bool missing_full : {false, true}) {
+        const std::vector<LocationSpecGroup> groups = {
+            LocationSpecGroup("F0", {missing_full ? "F0_N1" : "F0"}),
+            LocationSpecGroup("L1", {missing_full ? "L1" : "L1_N12"}),
+        };
+        for (size_t top_k : {0, 1}) {
+            std::vector<MetaSearcher::HostCacheMatch> matches;
+            EXPECT_EQ(EC_BADARGS, QueryCrossNodeMamba(groups, top_k, false, matches));
+            EXPECT_TRUE(matches.empty());
+        }
+    }
 }
 
 TEST_F(HostCacheRemoteTest, NonServingBaseLocationsCannotExtendPrefix) {
