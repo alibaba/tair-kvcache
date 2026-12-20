@@ -119,8 +119,6 @@ private:
     std::string lock_value_;
     int64_t lease_timeout_us_;
     int64_t loop_interval_us_;
-    int64_t NowUs() const;
-    bool monotonic_clock_ = false;
 
     // 锁状态的修改由 transition_mutex_ 串行，原子变量供查询接口读取。
     std::atomic<bool> lock_acquired_{false}; // 是否持有锁

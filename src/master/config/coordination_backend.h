@@ -19,10 +19,8 @@ class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
 
-    // GetLockHolder and the elector must use the same clock for lease deadlines.
-    virtual bool UsesMonotonicClock() const { return false; }
-    // Skipping a poll never extends the lease. By default every tick does I/O.
-    virtual bool ShouldPollLease(const std::string &, bool) { return true; }
+    // Additional local veto for admission and recovery. Never wait for network I/O here.
+    virtual bool IsLeaseValid(const std::string &) const { return true; }
 
     // Backends may carry discovery metadata in the lease itself.
     virtual ErrorCode SetNodeInfo(const std::string &id, const std::string &info) {
@@ -114,6 +112,7 @@ public:
      *        milliseconds (milliseconds since 1970-01-01 00:00:00 UTC).
      * @return ErrorCode error code
      *         - EC_OK: Query successful, lock exists and is not expired
+     *         - EC_PARTIAL_OK: No new observation, preserve the last discovery result
      *         - EC_NOENT: Lock does not exist or has expired
      *         - EC_BADARGS: Invalid arguments
      *         - EC_ERROR: Other errors
@@ -128,6 +127,7 @@ public:
     };
     // For fenced elections. Acquire returns the durable epoch of this lease;
     // Renew and Release require both the same process incarnation and epoch.
+    // Renew may return EC_PARTIAL_OK when no publication was due. Only EC_OK extends the lease.
     virtual ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
         return EC_UNIMPLEMENTED;
