@@ -15,10 +15,38 @@ public:
 public:
 };
 
+TEST_F(ServerConfigTest, NacosRequiresBothBackends) {
+    const std::string nacos = "nacos://localhost:8848?group=test&cluster_name=test";
+    const std::string redis = "redis://localhost:6379";
+    auto valid = [](const std::string &coordination, const std::string &registry) {
+        ServerConfig config;
+        std::unordered_map<std::string, std::string> options;
+        if (!coordination.empty()) {
+            options["kvcm.coordination.uri"] = coordination;
+        }
+        if (!registry.empty()) {
+            options["kvcm.registry_storage.uri"] = registry;
+        }
+        return config.Parse("", options) && config.Check();
+    };
+    EXPECT_FALSE(valid(nacos, redis));
+    EXPECT_FALSE(valid(redis, nacos));
+    EXPECT_FALSE(valid(nacos, ""));
+    EXPECT_FALSE(valid("", nacos));
+    EXPECT_FALSE(valid("file:///tmp/lock", nacos));
+    EXPECT_FALSE(valid("memory://", nacos));
+    EXPECT_FALSE(valid(nacos, "local://"));
+    EXPECT_TRUE(valid(nacos, nacos + "-registry"));
+    EXPECT_TRUE(valid(redis, redis));
+    EXPECT_TRUE(valid("file:///tmp/lock", redis));
+    EXPECT_TRUE(valid("memory://", ""));
+}
+
 TEST_F(ServerConfigTest, NacosLease) {
     ServerConfig config;
     std::unordered_map<std::string, std::string> options{
-        {"kvcm.coordination.uri", "nacos://localhost:8848?group=test&cluster_name=test"}};
+        {"kvcm.coordination.uri", "nacos://localhost:8848?group=test&cluster_name=test"},
+        {"kvcm.registry_storage.uri", "nacos://localhost:8848?group=registry&cluster_name=test"}};
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_TRUE(config.Check());
     EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());

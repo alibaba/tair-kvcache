@@ -85,7 +85,6 @@ bool Server::Init(const ServerConfig &config) {
         KVCM_LOG_ERROR("registry manager init failed");
         return false;
     }
-    ConfigurePromotion();
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
     CacheReclaimerAsyncDeleteConfig async_delete_config;
@@ -178,7 +177,7 @@ bool Server::Init(const ServerConfig &config) {
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
 
-    if (coordination_backend_->UsesObservedLeases()) {
+    if (config_.UsesNacos()) {
         auto valid = [elector = leader_elector_] { return elector->IsLeader(); };
         meta_impl_->SetLeaseCheck(valid);
         admin_impl_->SetLeaseCheck(valid);
@@ -621,7 +620,7 @@ bool Server::CreateLeaderElector() {
     if (node_id.empty()) {
         node_id =
             host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
-    } else if (coordination_uri.rfind("nacos://", 0) == 0) {
+    } else if (config_.UsesNacos()) {
         node_id += "_" + StringUtil::GenerateRandomString(16);
     }
     coordination_backend_ = CreateCoordination(config_, host, node_id);
@@ -635,6 +634,7 @@ bool Server::CreateLeaderElector() {
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
+    ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
@@ -671,12 +671,8 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    if (coordination_backend_->UsesObservedLeases()) {
+    if (config_.UsesNacos()) {
         leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); }, {});
-        return;
-    }
-    if (registry_manager_->RequiresFullRecovery()) {
-        leader_elector_->SetPromotionHandler([this] { return OnBecomeLeader(); });
         return;
     }
     leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });

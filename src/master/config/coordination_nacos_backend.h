@@ -11,7 +11,8 @@ namespace kv_cache_manager {
 class CoordinationNacosBackend final : public CoordinationBackend {
 public:
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
-    bool UsesObservedLeases() const override { return true; }
+    bool UsesMonotonicClock() const override { return true; }
+    bool ShouldPollLease(const std::string &key, bool holding) override;
     ErrorCode SetNodeInfo(const std::string &id, const std::string &info) override;
     ErrorCode GetNodeInfo(const std::string &id, std::string &info) override;
     ErrorCode UpdateEpochLease(
@@ -28,6 +29,8 @@ private:
     struct Observation {
         std::string version;
         int64_t deadline_ms = 0;
+        int64_t next_poll_ms = 0;
+        int64_t next_renew_ms = 0;
         uint64_t epoch = 0;
         uint64_t local_epoch = 0;
         int64_t local_deadline_ms = 0;

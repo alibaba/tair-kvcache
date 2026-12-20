@@ -794,7 +794,11 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
 }
 
 bool ServerConfig::Check() {
-    if (coordination_uri_.rfind("nacos://", 0) == 0) {
+    if (UsesNacos() != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
+        fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
+        return false;
+    }
+    if (UsesNacos()) {
         if (!explicit_lease_) {
             leader_elector_lease_ms_ = 30000;
         }

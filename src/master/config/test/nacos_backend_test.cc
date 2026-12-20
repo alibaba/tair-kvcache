@@ -98,6 +98,21 @@ TEST_F(NacosBackendTest, VersionsAndIsolation) {
     EXPECT_EQ(EC_NOENT, client.Read("id/x", row));
 }
 
+TEST_F(NacosBackendTest, PollingDoesNotRenewOrPostponeOtherLeases) {
+    auto backend = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
+    ASSERT_TRUE(backend);
+    EXPECT_TRUE(backend->UsesMonotonicClock());
+    EXPECT_TRUE(backend->ShouldPollLease("a", false));
+    EXPECT_FALSE(backend->ShouldPollLease("a", false));
+    EXPECT_TRUE(backend->ShouldPollLease("b", false));
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, epoch));
+    EXPECT_FALSE(backend->ShouldPollLease("a", true));
+    EXPECT_TRUE(backend->ShouldPollLease("b", true));
+    EXPECT_FALSE(backend->ShouldPollLease("b", true));
+    ASSERT_EQ(EC_OK, backend->Unlock("a", "owner"));
+}
+
 TEST_F(NacosBackendTest, FailoverAndRelease) {
     auto a = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);
     auto b = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri);

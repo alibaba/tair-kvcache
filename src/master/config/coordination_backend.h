@@ -19,8 +19,10 @@ class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
 
-    // Revision-based leases require a fresh epoch and monotonic local deadlines.
-    virtual bool UsesObservedLeases() const { return false; }
+    // GetLockHolder and the elector must use the same clock for lease deadlines.
+    virtual bool UsesMonotonicClock() const { return false; }
+    // Skipping a poll never extends the lease. By default every tick does I/O.
+    virtual bool ShouldPollLease(const std::string &, bool) { return true; }
 
     // Backends may carry discovery metadata in the lease itself.
     virtual ErrorCode SetNodeInfo(const std::string &id, const std::string &info) {
