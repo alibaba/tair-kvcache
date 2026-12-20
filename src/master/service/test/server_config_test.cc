@@ -15,6 +15,22 @@ public:
 public:
 };
 
+TEST_F(ServerConfigTest, NacosLease) {
+    ServerConfig config;
+    std::unordered_map<std::string, std::string> options{
+        {"kvcm.coordination.uri", "nacos://localhost:8848?group=test&cluster_name=test"}};
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    options["kvcm.leader_elector.lease_ms"] = "10000";
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_FALSE(config.Check());
+    options["kvcm.leader_elector.lease_ms"] = "40000";
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(40000, config.GetLeaderElectorLeaseMs());
+}
+
 TEST_F(ServerConfigTest, TestSimple) {
     // empty config is valid (registry_storage_uri is optional, falls back to local backend)
     {

@@ -19,6 +19,17 @@ class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
 
+    // Revision-based leases require a fresh epoch and monotonic local deadlines.
+    virtual bool UsesObservedLeases() const { return false; }
+
+    // Backends may carry discovery metadata in the lease itself.
+    virtual ErrorCode SetNodeInfo(const std::string &id, const std::string &info) {
+        return SetValue("_TAIR_KVCM_NODE_INFO_" + id, info);
+    }
+    virtual ErrorCode GetNodeInfo(const std::string &id, std::string &info) {
+        return GetValue("_TAIR_KVCM_NODE_INFO_" + id, info);
+    }
+
     /**
      * @brief Initialize the distributed lock backend
      *

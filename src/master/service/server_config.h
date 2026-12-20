@@ -144,6 +144,7 @@ private:
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
     int64_t leader_elector_lease_ms_ = 0;
+    bool explicit_lease_ = false;
     int64_t leader_elector_loop_interval_ms_ = 0;
     int32_t service_io_thread_num_ = 0;
     int32_t service_grpc_max_threads_ = 0;

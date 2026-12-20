@@ -140,6 +140,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
     {"kvcm.leader_elector.lease_ms",
      [](const std::string &value, ServerConfig *config) {
          config->leader_elector_lease_ms_ = std::stol(value);
+         config->explicit_lease_ = true;
          return true;
      }},
     {"kvcm.leader_elector.loop_interval_ms",
@@ -642,6 +643,7 @@ void ServerConfig::UpdateDefaultConfig() {
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
     leader_elector_lease_ms_ = 10000;
+    explicit_lease_ = false;
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
     schedule_plan_migration_worker_budget_ = 1;
@@ -792,6 +794,16 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
 }
 
 bool ServerConfig::Check() {
+    if (coordination_uri_.rfind("nacos://", 0) == 0) {
+        if (!explicit_lease_) {
+            leader_elector_lease_ms_ = 30000;
+        }
+        if (leader_elector_lease_ms_ < 20000 || leader_elector_lease_ms_ > 86400000 ||
+            leader_elector_loop_interval_ms_ <= 0 || leader_elector_loop_interval_ms_ > leader_elector_lease_ms_ / 10) {
+            fprintf(stderr, "Invalid Nacos lease or election loop interval\n");
+            return false;
+        }
+    }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory
     // falls back to local backend. No validation needed for empty value.
 

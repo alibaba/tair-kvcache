@@ -35,7 +35,7 @@ public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
     bool Init();
-    ErrorCode DoRecover();
+    ErrorCode DoRecover(const std::function<bool()> &active = {});
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
