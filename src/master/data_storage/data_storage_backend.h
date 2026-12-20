@@ -51,7 +51,7 @@ enum class DataStorageDeleteOutcome : uint8_t {
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
-    // Lost ownership, invalid local target or cancellation. Do not touch metadata.
+    // Physical release stopped. Reclaim still attempts conditional cleanup of already admitted metadata.
     kRetained = 2,
     // Terminal storage failure. Report it, then conditionally retire the original metadata.
     kFailed = 3,
@@ -203,10 +203,9 @@ public:
 
     // True while the backend still serves reads but can no longer reclaim
     // physical objects because its write path is down (read-only degradation).
-    // Existence verdicts are untrustworthy in this state and a delete cannot
-    // free space, so callers must defer metadata cleanup instead of dropping
-    // metadata and leaking storage. Backends without a read-only degraded mode
-    // keep the default false, which preserves their existing cleanup behaviour.
+    // Defer new eviction and GC candidates while existence verdicts are
+    // untrustworthy. Degradation after admission stops further Free requests
+    // but does not prevent conditional cleanup of the original metadata.
     virtual bool InReadOnlyMode() { return false; }
 
     std::shared_ptr<DataStorageMetricsCollector> GetMetricsCollector() { return metrics_collector_; }
