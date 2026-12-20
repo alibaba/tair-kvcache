@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -31,6 +32,12 @@ public:
 
 private:
     struct Observation {
+        Observation(const std::string &key, const Observation *next) : key(key), next(next) {}
+        const std::string key;
+        const Observation *const next;
+        mutable std::atomic<int64_t> local_deadline_ms{0};
+
+        // Only the election path accesses the remaining fields under mutex_.
         std::string version;
         int64_t deadline_ms = 0;
         int64_t next_poll_ms = 0;
@@ -41,17 +48,17 @@ private:
         std::string endpoint;
     };
     struct Lease;
+    Observation &ObserveLocked(const std::string &key);
     ErrorCode ReadLease(const std::string &key, Lease &lease, Observation &seen);
-    // This mutex never spans I/O. Readers can reject an expired lease even
-    // while the renewal thread is blocked waiting for a CAS response.
     const std::function<int64_t()> now_ms_;
-    mutable std::mutex deadline_mutex_;
-    std::map<std::string, int64_t> deadlines_;
     NacosConfigClient client_;
     std::mutex mutex_;
     std::string self_id_;
     std::string self_info_;
+    // One lease per Master in normal use. Map nodes live until backend destruction.
+    // Publish immutable links once so admission never locks or searches the map.
     std::map<std::string, Observation> observations_;
+    std::atomic<const Observation *> head_{nullptr};
 };
 
 } // namespace kv_cache_manager
