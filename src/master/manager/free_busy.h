@@ -46,6 +46,7 @@ struct FreeBusyResources {
         return false;
     }
     void RecordRetained(const char *reason, size_t count) const;
+    void RecordOutcome(const char *outcome, DeleteSize size) const;
 };
 
 struct FreeBusyTask {

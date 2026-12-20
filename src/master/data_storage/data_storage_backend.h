@@ -51,14 +51,18 @@ enum class DataStorageDeleteOutcome : uint8_t {
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
-    // Physical release unconfirmed or rejected; caller must retain DELETING metadata.
+    // Lost ownership, invalid local target or cancellation. Do not touch metadata.
     kRetained = 2,
+    // Terminal storage failure. Report it, then conditionally retire the original metadata.
+    kFailed = 3,
+    // Transient route failure, explicitly not dispatched. Retry without capacity feedback.
+    kRouteUnavailable = 4,
 };
 
 struct DataStorageDeleteItemResult {
     DataStorageDeleteOutcome outcome = DataStorageDeleteOutcome::kDeleted;
     ErrorCode error = EC_OK;
-    const char *retain_reason = nullptr; // Stable diagnostic label when outcome == kRetained.
+    const char *retain_reason = nullptr; // Stable diagnostic label for retained and failed targets.
 };
 
 struct DataStorageDeleteResult {
@@ -250,9 +254,8 @@ public:
     }
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
-    // Structured Delete overload supporting backpressure feedback (kBusy / retry_after_ms)
-    // and unconfirmed-release retention (kRetained). Default implementation delegates to
-    // ordinary Delete() when `options.can_send` permits dispatch.
+    // Structured Delete overload supporting backpressure feedback and per-item outcomes.
+    // The default implementation delegates to ordinary Delete() when `options.can_send` permits dispatch.
     virtual DataStorageDeleteResult Delete(const std::vector<DataStorageUri> &storage_uris,
                                            const std::string &trace_id,
                                            const DataStorageDeleteOptions &options) {

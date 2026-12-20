@@ -192,7 +192,8 @@ public:
                              const std::shared_ptr<MetaIndexer> &indexer,
                              uint64_t generation,
                              const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
-                             ReclaimScale scale = {});
+                             ReclaimScale scale = {},
+                             bool adaptive = true);
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
