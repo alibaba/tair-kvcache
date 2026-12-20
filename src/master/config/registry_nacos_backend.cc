@@ -84,7 +84,7 @@ ErrorCode RegistryNacosBackend::BeginRecovery(const std::function<bool()> &activ
     return bootstrap ? client_.CompareExchange(kLayout, "", kFormat) : EC_OK;
 }
 
-ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<void(Table &)> &change, bool claim) {
+ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCode(Table &)> &change, bool claim) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         Bucket bucket;
         std::string version;
@@ -96,11 +96,24 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<void(Tab
             return EC_MISMATCH;
         }
         if (change) {
-            change(bucket.table);
+            ec = change(bucket.table);
+            if (ec != EC_OK) {
+                return ec;
+            }
         }
         bucket.writer = writer_;
         bucket.revision = StringUtil::GenerateRandomString(32);
-        ec = client_.CompareExchange(BucketKey(slot), version, bucket.ToJsonString());
+        const auto content = bucket.ToJsonString();
+        ec = client_.CompareExchange(BucketKey(slot), version, content);
+        if (ec == EC_IO_ERROR) {
+            // Only this exact publication (including its unique revision) can
+            // confirm a lost acknowledgement. Never replay an ambiguous write.
+            NacosConfigClient::Record committed;
+            if (client_.Read(BucketKey(slot), committed) == EC_OK && committed.content == content &&
+                (!active_ || active_())) {
+                return EC_OK;
+            }
+        }
         if (ec != EC_MISMATCH) {
             return ec;
         }
@@ -109,6 +122,15 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<void(Tab
 }
 
 ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexcept {
+    return LoadFields(key, out, nullptr);
+}
+
+ErrorCode RegistryNacosBackend::LoadInstanceIndex(const std::string &key, Fields &index, Fields &details) noexcept {
+    details.clear();
+    return LoadFields(key, index, &details);
+}
+
+ErrorCode RegistryNacosBackend::LoadFields(const std::string &key, Fields &out, Fields *details) {
     std::lock_guard guard(mutex_);
     out.clear();
     const size_t first = key == kIndex ? 0 : Slot(key);
@@ -127,6 +149,21 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
         }
         auto it = bucket.table.find(key);
         if (it != bucket.table.end()) {
+            if (details) {
+                for (const auto &[id, entry] : it->second) {
+                    if (Slot(id) != slot) {
+                        return EC_CONFIG_ERROR;
+                    }
+                    if (id != entry) {
+                        continue; // Retired records can already have lost their detail.
+                    }
+                    auto record = bucket.table.find(id);
+                    if (record == bucket.table.end() || record->second.size() != 1 || !record->second.count(id)) {
+                        return EC_CONFIG_ERROR;
+                    }
+                    details->emplace(id, std::move(record->second.at(id)));
+                }
+            }
             found = true;
             out.merge(it->second);
         }
@@ -137,7 +174,10 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
 ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value) noexcept {
     std::lock_guard guard(mutex_);
     if (key != kIndex) {
-        return Update(Slot(key), [&](Table &table) { table[key] = value; });
+        return Update(Slot(key), [&](Table &table) {
+            table[key] = value;
+            return EC_OK;
+        });
     }
     for (size_t slot = 0; slot < kSlots; ++slot) {
         auto ec = Update(slot, [&](Table &table) {
@@ -148,6 +188,7 @@ ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value
                     index.insert(entry);
                 }
             }
+            return EC_OK;
         });
         if (ec != EC_OK) {
             return ec;
@@ -161,7 +202,10 @@ ErrorCode RegistryNacosBackend::Delete(const std::string &key) noexcept {
     const size_t first = key == kIndex ? 0 : Slot(key);
     const size_t end = key == kIndex ? kSlots : first + 1;
     for (size_t slot = first; slot < end; ++slot) {
-        auto ec = Update(slot, [&](Table &table) { table.erase(key); });
+        auto ec = Update(slot, [&](Table &table) {
+            table.erase(key);
+            return EC_OK;
+        });
         if (ec != EC_OK) {
             return ec;
         }
@@ -176,16 +220,32 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         return EC_BADARGS;
     }
     std::lock_guard guard(mutex_);
-    return Update(Slot(id), [&](Table &table) {
+    // The manager's in-memory index may be missing a committed registration
+    // after a lost response. Check the durable pair on every CAS attempt.
+    auto ec = Update(Slot(id), [&](Table &table) {
+        auto &entries = table[index];
+        auto it = entries.find(id);
+        auto record = table.find(id);
+        if (it != entries.end() || record != table.end()) {
+            if (it == entries.end() || it->second != id || record == table.end() || !record->second.count(id)) {
+                return EC_MISMATCH;
+            }
+            return record->second.at(id) == detail ? EC_EXIST : EC_DUPLICATE_ENTITY;
+        }
         table[id][id] = detail;
-        table[index][id] = id;
+        entries[id] = id;
+        return EC_OK;
     });
+    return ec == EC_EXIST ? EC_OK : ec;
 }
 
 ErrorCode
 RegistryNacosBackend::UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept {
     std::lock_guard guard(mutex_);
-    return Update(Slot(key == kIndex ? field : key), [&](Table &table) { table[key][field] = value; });
+    return Update(Slot(key == kIndex ? field : key), [&](Table &table) {
+        table[key][field] = value;
+        return EC_OK;
+    });
 }
 
 ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
@@ -198,6 +258,7 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
                 table.erase(it);
             }
         }
+        return EC_OK;
     });
 }
 

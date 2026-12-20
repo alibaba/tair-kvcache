@@ -24,6 +24,14 @@ public:
     UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept = 0;
     virtual ErrorCode DeleteField(const std::string &key, const std::string &field) noexcept = 0;
 
+    // Backends may return details from the same snapshot as the index.
+    virtual ErrorCode LoadInstanceIndex(const std::string &key,
+                                        std::map<std::string, std::string> &index,
+                                        std::map<std::string, std::string> &details) noexcept {
+        details.clear();
+        return Load(key, index);
+    }
+
     // Backends that co-locate the detail and index can publish both in one write.
     virtual ErrorCode
     RegisterInstance(const std::string &index, const std::string &id, const std::string &detail) noexcept {

@@ -760,7 +760,8 @@ size_t RegistryManager::RecoverInstanceGroupUnsafe() {
 size_t RegistryManager::RecoverInstanceInfoUnsafe() {
     size_t error_count = 0;
     std::map<std::string, std::string> value_map;
-    auto ec = storage_->Load(kRegistryInstanceKey, value_map);
+    std::map<std::string, std::string> details;
+    auto ec = storage_->LoadInstanceIndex(kRegistryInstanceKey, value_map, details);
     if (ec != EC_OK && ec != EC_NOENT) {
         KVCM_LOG_WARN("load registry instance info failed, will retry later");
         return 1;
@@ -787,10 +788,12 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             ++error_count;
             continue;
         }
+        const auto detail = details.find(id);
         std::map<std::string, std::string> instance_map;
-        ec = storage_->Load(id, instance_map);
+        const bool prefetched = detail != details.end();
         auto instance_info = std::make_shared<InstanceInfo>();
-        if (ec != EC_OK || !instance_info->FromJsonString(instance_map[id])) {
+        if ((!prefetched && storage_->Load(id, instance_map) != EC_OK) ||
+            !instance_info->FromJsonString(prefetched ? detail->second : instance_map[id])) {
             KVCM_LOG_WARN("load registry instance info failed, skip. instance id[%s]", id.c_str());
             ++error_count;
             continue;
