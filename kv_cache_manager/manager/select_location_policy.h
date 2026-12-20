@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 
 #include "kv_cache_manager/meta/cache_location.h"
 
@@ -14,6 +15,22 @@ using CheckLocDataExistFunc = std::function<bool(const CacheLocation &loc)>;
 
 class SelectLocationPolicy {
 public:
+    using IsDrainingSpecFunc = std::function<bool(DataStorageType, const LocationSpec &)>;
+    // Read preference only: draining replicas remain valid for fallback and are not pruned.
+    void SetIsDrainingSpecFunc(IsDrainingSpecFunc check) { is_draining_spec_ = std::move(check); }
+    bool IsDrainingForRead(DataStorageType type, const LocationSpec &spec) const {
+        return is_draining_spec_ && is_draining_spec_(type, spec);
+    }
+    bool IsDrainingForRead(const CacheLocation &location) const {
+        if (!is_draining_spec_)
+            return false;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            if (IsDrainingForRead(location.type(), location.CopyLocationSpec(i)))
+                return true;
+        }
+        return false;
+    }
+
     // for match : select best location
     virtual CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
                                                  CheckLocDataExistFunc check_loc_data_exist,
@@ -34,6 +51,9 @@ public:
     bool IsSameDataStorage(const CacheLocation &candidate, const CacheLocation &reference) const;
 
     virtual ~SelectLocationPolicy() = default;
+
+private:
+    IsDrainingSpecFunc is_draining_spec_;
 };
 
 class WeightSLPolicy : public SelectLocationPolicy {

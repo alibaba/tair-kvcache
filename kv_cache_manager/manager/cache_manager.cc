@@ -1476,21 +1476,20 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     // 副本复制旁路：收集真正参与合并的真实候选，按原始 query_keys 逐项对齐。仅当触发器
     // 运行中且确有 storage 排空时才收集，否则传 nullptr，查询链路完全跳过（零开销）。
     LocationsPerKey source_candidates;
-    ec = PerformCacheLocationQuery(request_context,
-                                   service_metrics_collector,
-                                   meta_searcher.get(),
-                                   instance_id,
-                                   query_type,
-                                   keys,
-                                   tokens,
-                                   block_mask,
-                                   sw_size,
-                                   query_keys,
-                                   cache_locations,
-                                   location_spec_names,
-                                   replication_trigger_ && replication_trigger_->WantSourceCandidates()
-                                       ? &source_candidates
-                                       : nullptr);
+    ec = PerformCacheLocationQuery(
+        request_context,
+        service_metrics_collector,
+        meta_searcher.get(),
+        instance_id,
+        query_type,
+        keys,
+        tokens,
+        block_mask,
+        sw_size,
+        query_keys,
+        cache_locations,
+        location_spec_names,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count actual hits (non-empty id), not total returned entries.
     // BatchGet/ReverseRollSW pad misses with empty CacheLocation objects.
@@ -1734,19 +1733,18 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     // 副本复制旁路：合并结果的 "_merged" id 在元数据里不存在，触发器要用真实候选。
     // 仅当触发器运行中且确有 storage 排空时才收集，否则传 nullptr，查询函数完全跳过。
     LocationsPerKey source_candidates;
-    ec = meta_searcher->BatchGetBestLocationByBackendWithStorageCheck(request_context,
-                                                                      query_keys,
-                                                                      locations_per_key,
-                                                                      policy.get(),
-                                                                      backend_selectors,
-                                                                      location_spec_names,
-                                                                      block_mask,
-                                                                      GetRequestCheckLocDataExistFunc(instance_id),
-                                                                      GetCheckStorageLocationsExistFunc(),
-                                                                      instance_id,
-                                                                      replication_trigger_ && replication_trigger_->WantSourceCandidates()
-                                                                          ? &source_candidates
-                                                                          : nullptr);
+    ec = meta_searcher->BatchGetBestLocationByBackendWithStorageCheck(
+        request_context,
+        query_keys,
+        locations_per_key,
+        policy.get(),
+        backend_selectors,
+        location_spec_names,
+        block_mask,
+        GetRequestCheckLocDataExistFunc(instance_id),
+        GetCheckStorageLocationsExistFunc(),
+        instance_id,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -6148,10 +6146,31 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
                                                                             const std::string &instance_id,
                                                                             bool allow_unavailable_storages) const {
     const auto &trace_id = request_context->trace_id();
+    const auto configure_read_preference =
+        [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
+            policy->SetIsDrainingSpecFunc([storage_manager](DataStorageType type, const LocationSpec &spec) {
+                if (type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL &&
+                    type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD) {
+                    return false;
+                }
+                std::string_view storage_name;
+                if (!StandardUri::ExtractHostName(spec.uri(), storage_name)) {
+                    return false;
+                }
+                const auto backend = storage_manager->GetDataStorageBackend(std::string(storage_name));
+                if (!backend || !backend->HasDrainingNodes()) {
+                    return false;
+                }
+                // Cached backend state only; -1 also means draining (unknown deadline).
+                const auto deadlines = backend->GetDrainingDeadlineMs({spec.uri()});
+                return deadlines.size() == 1 && deadlines.front() != 0;
+            });
+            return policy;
+        };
     auto all_storages = registry_manager_->data_storage_manager()->GetAllStorageNames();
     auto all_available_storages = registry_manager_->data_storage_manager()->GetAvailableStorages();
     if (all_available_storages.size() >= all_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info == nullptr) {
@@ -6190,13 +6209,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
         }
     }
     if (group_available_storages.size() >= group_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     if (group_available_storages.empty()) {
         if (allow_unavailable_storages) {
             // Host cache queries can still use local and V6D data. An empty
             // named policy excludes every base storage without changing shared weights.
-            return std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{});
+            return configure_read_preference(
+                std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{}));
         }
         request_context->error_tracer()->AddErrorMsg("all storages are unavailable");
         KVCM_INTERVAL_LOG_WARN(10, "all storages are unavailable!");
@@ -6217,14 +6237,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
             size_t idx = static_cast<size_t>(storage->GetType());
             weight_array[idx] = 1;
         }
-        return std::make_unique<DynamicWeightSLPoliy>(weight_array);
+        return configure_read_preference(std::make_unique<DynamicWeightSLPoliy>(weight_array));
     }
 
     NamedStorageWeightedSLPolicy::WeightMap weight_map;
     for (const auto &storage : group_available_storages) {
         weight_map[storage->GetStorageConfig().global_unique_name()] = 1;
     }
-    return std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map));
+    return configure_read_preference(std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map)));
 }
 
 namespace {

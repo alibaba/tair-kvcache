@@ -6,6 +6,17 @@ fallback spelling. The switch is read once per process and defaults to false. Re
 KVCM logs from before draining through the post-exit read window. INFO logging must be
 enabled; when it is not, no record is constructed at all.
 
+Read selection prefers readable PACE replicas on non-draining providers. Only when
+no such replica is eligible does it fall back to a readable draining replica.
+Storage weights still apply within the selected group; draining status does not
+make a replica invalid or eligible for metadata pruning. When locations contribute
+different specs, duplicate spec names prefer a non-draining provider, while
+specs available only on a draining provider remain readable. Both ordinary and
+backend-specific location queries use this preference. Classification uses cached
+Meta node state, so refresh delay and already-issued URIs can still allow reads
+from the old provider. A nonzero drain deadline (including unknown deadline `-1`)
+marks a draining provider; deadline expiration alone does not prove unreachability.
+
 These are unsampled, per-block diagnostic records and can be high volume. Bound the scope
 with `kvcm.replication_audit.instances` (fallback `kvcm_replication_audit_instances`), a
 comma-separated instance list; empty means every instance. Filtering is preferable to
@@ -63,3 +74,21 @@ jq -c 'select(.block_key == "BLOCK_KEY")' replication-audit.jsonl
 These diagnostics do not change lookup selection, pruning, copy concurrency,
 retry behavior or draining deadlines. They do not retroactively reconstruct
 the address history of replacements performed before the switch was enabled.
+
+## Admission retries and window
+
+Busy-block (`EC_EXIST`) and concurrency-limit (`EC_OUT_OF_LIMIT`) rejections retain
+source tasks and retry without another business read, with a 100 ms backoff. Queue
+capacity includes submitting tasks so new reads cannot displace retries. Clearing
+the drain queue invalidates outstanding batches by generation. Accepted replicas
+keep their source mark; asynchronous terminal failures still release it.
+
+`kvcm.replication.min_remaining_ms` defaults to 10000 (10 seconds). It is read at
+construction, not dynamically reloaded. The replica concurrency upper bound is 64;
+actual concurrency also depends on the shared migration worker budget. Existing
+environment overrides take precedence over defaults. Dedup remains keyed by
+instance, block and real source location ID; source create time remains a copy
+completion validity check, not an extra trigger dedup dimension.
+
+`replica_deferred` records the first retry with source specs and the reason
+`block_busy` or `concurrency_limit`.

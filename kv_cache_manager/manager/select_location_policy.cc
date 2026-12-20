@@ -40,6 +40,7 @@ CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView loca
                                                      std::vector<std::string> &out_prune_loc_ids) const {
     CacheLocationConstPtr first_location;
     int32_t first_weight = 0;
+    bool selecting_draining = true;
     std::vector<CacheLocationConstPtr> serving_locations;
     std::vector<uint32_t> weights;
     out_prune_loc_ids.clear();
@@ -56,6 +57,17 @@ CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView loca
         const int32_t weight = GetWeight(*location);
         if (weight <= 0) {
             continue;
+        }
+        const bool draining = IsDrainingForRead(*location);
+        if (draining && !selecting_draining) {
+            continue;
+        }
+        if (!draining && selecting_draining) {
+            // A readable normal replica supersedes the draining fallback pool.
+            first_location.reset();
+            serving_locations.clear();
+            weights.clear();
+            selecting_draining = false;
         }
         if (!first_location) {
             first_location = location;

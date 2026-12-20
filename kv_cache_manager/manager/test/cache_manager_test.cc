@@ -375,6 +375,8 @@ public:
                 (override));
     MOCK_METHOD(std::vector<bool>, Exist, (const std::vector<DataStorageUri> &), (override));
     MOCK_METHOD(std::vector<bool>, MightExist, (const std::vector<std::string_view> &), (override));
+    MOCK_METHOD(bool, HasDrainingNodes, (), (const, override));
+    MOCK_METHOD(std::vector<int64_t>, GetDrainingDeadlineMs, (const std::vector<std::string_view> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, Lock, (const std::vector<DataStorageUri> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, UnLock, (const std::vector<DataStorageUri> &), (override));
 };
@@ -4517,6 +4519,42 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_InvalidUri) {
     loc.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
     loc.set_location_specs({LocationSpec("tp0", "no_protocol_here")});
     ASSERT_EQ(func(loc), true);
+}
+
+TEST_F(CacheManagerTest, ReadSelectionUsesCachedDrainingStateIncludingUnknownDeadline) {
+    auto backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    registry_manager_->data_storage_manager_->storage_map_["pace_read_test"] = backend;
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    // No data-plane or synchronous existence I/O is allowed for read preference.
+    EXPECT_CALL(*backend, Exist(_)).Times(0);
+    EXPECT_CALL(*backend, MightExist(_)).Times(0);
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).WillRepeatedly([](const auto &uris) {
+        return std::vector<int64_t>{uris.front().find("old") != std::string_view::npos ? -1 : 0};
+    });
+    for (auto type :
+         {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD}) {
+        const auto old = std::make_shared<CacheLocation>(
+            "old", CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/old")});
+        const auto normal = std::make_shared<CacheLocation>(
+            "new", CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/new")});
+        CacheLocationVector locations{old, normal};
+        std::vector<std::string> pruned;
+        for (int i = 0; i < 20; ++i) {
+            EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+            EXPECT_TRUE(pruned.empty());
+        }
+        EXPECT_TRUE(policy->IsDrainingForRead(*old));
+        EXPECT_FALSE(policy->IsDrainingForRead(type, LocationSpec("tp0", "pace://unknown/old")));
+    }
+    EXPECT_FALSE(policy->IsDrainingForRead(DataStorageType::DATA_STORAGE_TYPE_NFS,
+                                           LocationSpec("tp0", "pace://pace_read_test/old")));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(false));
+    EXPECT_FALSE(policy->IsDrainingForRead(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                           LocationSpec("tp0", "pace://pace_read_test/old")));
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_AllExist) {
@@ -13156,14 +13194,13 @@ TEST_F(HostCacheStateWithoutP2PTest, SwaAuxiliaryOnlyHostDoesNotCrowdOutTopKForT
     ReportFrom(host_a, proto::meta::ST_EVENT_REPORT_L1P5, 102, {"draft"});
     AddTair(102, "full");
     AddTair(102, "swa");
-    auto [ec, pure_tair_matches] =
-        cache_manager_->GetHostCacheState(request_context_.get(),
-                                          instance_id_,
-                                          CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
-                                          {102},
-                                          {"mem"},
-                                          1,
-                                          {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+    auto [ec, pure_tair_matches] = cache_manager_->GetHostCacheState(request_context_.get(),
+                                                                     instance_id_,
+                                                                     CacheManager::QueryType::QT_PREFIX_MATCH_WITH_SWA,
+                                                                     {102},
+                                                                     {"mem"},
+                                                                     1,
+                                                                     {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(1u, pure_tair_matches.size());
     EXPECT_EQ(0, pure_tair_matches[0].local);

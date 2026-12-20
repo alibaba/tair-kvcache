@@ -395,17 +395,30 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Prefer the selected replica for each spec. Break ties for missing specs by location ID.
-    std::stable_sort(
-        unique_specs.begin(), unique_specs.end(), [&winner](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
-            if (lhs.Name() != rhs.Name()) {
-                return lhs.Name() < rhs.Name();
+    // Freeze per-spec draining state before sorting.
+    std::unordered_map<const CacheLocation *, std::vector<bool>> draining;
+    for (const auto &ref : unique_specs) {
+        if (draining.count(ref.location) == 0) {
+            auto &flags = draining[ref.location];
+            for (size_t i = 0; i < ref.location->SpecCount(); ++i) {
+                flags.push_back(policy.IsDrainingForRead(ref.location->type(), ref.location->CopyLocationSpec(i)));
             }
-            if (lhs.location == winner.get() || rhs.location == winner.get()) {
-                return lhs.location == winner.get() && rhs.location != winner.get();
-            }
-            return lhs.location->id() < rhs.location->id();
-        });
+        }
+    }
+    std::stable_sort(unique_specs.begin(),
+                     unique_specs.end(),
+                     [&winner, &draining](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
+                         if (lhs.Name() != rhs.Name()) {
+                             return lhs.Name() < rhs.Name();
+                         }
+                         if (draining.at(lhs.location)[lhs.index] != draining.at(rhs.location)[rhs.index]) {
+                             return !draining.at(lhs.location)[lhs.index];
+                         }
+                         if (lhs.location == winner.get() || rhs.location == winner.get()) {
+                             return lhs.location == winner.get() && rhs.location != winner.get();
+                         }
+                         return lhs.location->id() < rhs.location->id();
+                     });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),
@@ -460,10 +473,15 @@ CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy,
                                                    CacheLocationVector *out_merge_sources = nullptr) {
     std::vector<std::string> unused_prune_ids;
     const CacheLocationConstPtr winner = policy->SelectForMatch(locations, nullptr, unused_prune_ids);
-    CacheLocationConstPtr merged = MergeSelectedLocationSpecs(locations, winner, *policy, [&](const std::string &name) {
-        return requested_specs.empty() ||
-               std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
-    }, out_merge_sources);
+    CacheLocationConstPtr merged = MergeSelectedLocationSpecs(
+        locations,
+        winner,
+        *policy,
+        [&](const std::string &name) {
+            return requested_specs.empty() ||
+                   std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
+        },
+        out_merge_sources);
     if (!merged) {
         return std::make_shared<CacheLocation>();
     }
@@ -534,9 +552,12 @@ CacheLocationConstPtr SelectBackendLocation(CacheLocationValueView locations,
     if (!winner || winner->id().empty()) {
         return nullptr;
     }
-    return MergeSelectedLocationSpecs(candidates, winner, *policy, [&](const std::string &name) {
-        return requested_spec_name.empty() || requested_spec_name == name;
-    }, out_merge_sources);
+    return MergeSelectedLocationSpecs(
+        candidates,
+        winner,
+        *policy,
+        [&](const std::string &name) { return requested_spec_name.empty() || requested_spec_name == name; },
+        out_merge_sources);
 }
 
 std::string ExtractPeerAddrFromLocation(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -2262,15 +2283,15 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
     LocationsPerKey query_source_candidates;
-    const ErrorCode ec = PrefixMatchBestLocationImpl(request_context,
-                                                     query_keys,
-                                                     out_locations,
-                                                     policy,
-                                                     check_loc_data_exist,
-                                                     check_storage_locations_exist,
-                                                     requested_specs,
-                                                     out_source_candidates != nullptr ? &query_source_candidates
-                                                                                      : nullptr);
+    const ErrorCode ec =
+        PrefixMatchBestLocationImpl(request_context,
+                                    query_keys,
+                                    out_locations,
+                                    policy,
+                                    check_loc_data_exist,
+                                    check_storage_locations_exist,
+                                    requested_specs,
+                                    out_source_candidates != nullptr ? &query_source_candidates : nullptr);
     if (out_source_candidates != nullptr) {
         // impl 只填命中的未 mask 前缀；散射回原始下标，其余 key 保持空 vector。
         for (size_t i = 0; i < query_source_candidates.size() && i < query_to_original_index.size(); ++i) {
@@ -2380,11 +2401,11 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         if (!valid.empty()) {
             // 收集器在合并处按「真正参与合并的候选」填充；valid 可能借 scratch，
             // 但收集发生在 SelectAndMergeValidLocations 内部、scratch 复用之前。
-            merged = SelectAndMergeValidLocations(policy,
-                                                  valid,
-                                                  requested_specs,
-                                                  out_source_candidates != nullptr ? &(*out_source_candidates)[i]
-                                                                                   : nullptr);
+            merged =
+                SelectAndMergeValidLocations(policy,
+                                             valid,
+                                             requested_specs,
+                                             out_source_candidates != nullptr ? &(*out_source_candidates)[i] : nullptr);
             if (service_metrics_collector) {
                 select_merge_us += TimestampUtil::GetSteadyTimeUs() - select_begin_us;
             }
