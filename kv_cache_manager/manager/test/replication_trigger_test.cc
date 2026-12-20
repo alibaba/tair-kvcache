@@ -376,10 +376,10 @@ TEST_F(ReplicationTriggerTest, TestUnknownDeadlineFallsBackToGrace) {
 }
 
 // 一个 location 的多 spec 可能落在不同节点：只要任一 spec 排空就复制，
-// 截止时间取非零值的最大值（0 表示该 spec 所在节点未排空）。
-TEST_F(ReplicationTriggerTest, TestDeadlineIsMaxOverDrainingSpecs) {
+// 截止时间取非零值的最小值（0 表示该 spec 所在节点未排空）。
+TEST_F(ReplicationTriggerTest, TestDeadlineIsEarliestOverDrainingSpecs) {
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
-    draining_backend_->SetDeadlinePattern({0, 5000, 0});
+    draining_backend_->SetDeadlinePattern({0, 5000, 9000});
 
     const auto location = MakeMultiSpecLocation("loc_12", {MakePaceUri(12, 1), MakePaceUri(12, 2), MakePaceUri(12, 3)});
     Serve({12}, {location});
@@ -422,10 +422,10 @@ TEST_F(ReplicationTriggerTest, TestWindowCutoffDropsBeforeSubmission) {
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
 
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
-    // min_remaining_ms 默认 90000：deadline 差 1ms 即判窗口不足。
+    // min_remaining_ms 默认 10000：deadline 差 1ms 即判窗口不足。
     std::vector<ReplicationTrigger::ReplicationTask> batch;
     batch.push_back(MakeTask(21, now_ms + trigger_->min_remaining_ms_ - 1));
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 21, "loc_21", 4321});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 21, "loc_21"});
     trigger_->SubmitBatch(std::move(batch));
 
     ASSERT_EQ(0, replication_capture_stub::g_calls.load());
@@ -442,7 +442,7 @@ TEST_F(ReplicationTriggerTest, TestWindowBoundarySubmits) {
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
     std::vector<ReplicationTrigger::ReplicationTask> batch;
     batch.push_back(MakeTask(22, now_ms + trigger_->min_remaining_ms_ + 1));
-    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 22, "loc_22", 4321});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 22, "loc_22"});
     trigger_->SubmitBatch(std::move(batch));
 
     ASSERT_EQ(1, replication_capture_stub::g_calls.load());
@@ -512,33 +512,28 @@ TEST_F(ReplicationTriggerTest, TestDedupLifecycleFollowsSubmissionResult) {
     EXPECT_TRUE(trigger_->queue_.empty()); // Repeated read of the same source stays deduplicated.
 }
 
-TEST_F(ReplicationTriggerTest, TestSameBlockSourcesAndIncarnationsAreIndependent) {
+TEST_F(ReplicationTriggerTest, TestSameBlockSourcesAreIndependent) {
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
     auto n0 = MakeLocation("n0", MakePaceUri(7, 3));
     auto n1 = MakeLocation("n1", MakePaceUri(8, 3));
-    auto replacement = MakeLocation("n0", MakePaceUri(9, 3), CLS_SERVING, 4322);
-    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, {{n0, n1, replacement}}, "read");
-    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, {{n0, n1, replacement}}, "read_again");
-    ASSERT_EQ(3u, trigger_->queue_.size());
-    EXPECT_EQ(3u, trigger_->mark_dedup_.size());
-    EXPECT_EQ(3u, trigger_->pending_tasks_.size());
+    auto same_id = MakeLocation("n0", MakePaceUri(9, 3), CLS_SERVING, 4322);
+    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, {{n0, n1, same_id}}, "read");
+    trigger_->OnBackendCacheLocationsServed(kInstance, {7}, {{n0, n1, same_id}}, "read_again");
+    ASSERT_EQ(2u, trigger_->queue_.size());
+    EXPECT_EQ(2u, trigger_->mark_dedup_.size());
+    EXPECT_EQ(2u, trigger_->pending_tasks_.size());
+    EXPECT_EQ(4321, trigger_->queue_[0].src_create_time); // Preserve CAS snapshot, not a dedup dimension.
 
     Stub stub;
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
-    replication_capture_stub::g_results = {EC_OK, EC_EXIST, EC_EXIST};
-    EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
-    ASSERT_EQ(2u, trigger_->queue_.size());
-    EXPECT_EQ("n1", trigger_->queue_[0].src_location_id);
-    EXPECT_EQ("n0", trigger_->queue_[1].src_location_id);
-    EXPECT_EQ(4322, trigger_->queue_[1].src_create_time);
-
     replication_capture_stub::g_results = {EC_OK, EC_EXIST};
     EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
     ASSERT_EQ(1u, trigger_->queue_.size());
+    EXPECT_EQ("n1", trigger_->queue_[0].src_location_id);
     replication_capture_stub::g_results = {EC_OK};
     EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
     EXPECT_TRUE(trigger_->pending_tasks_.empty());
-    EXPECT_EQ(3u, trigger_->mark_dedup_.size());
+    EXPECT_EQ(2u, trigger_->mark_dedup_.size());
 }
 
 TEST_F(ReplicationTriggerTest, TestRetryReservationCannotBeStolenByNewReads) {
@@ -661,9 +656,9 @@ TEST_F(ReplicationTriggerTest, TestOutOfRangeConfigFallsBackToDefault) {
     ScopedEnv dedup("kvcm.replication.mark_dedup_capacity", "0");
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
     ASSERT_TRUE(trigger_->enabled_);
-    ASSERT_EQ(1, trigger_->max_concurrency_);
+    ASSERT_EQ(16, trigger_->max_concurrency_);
     ASSERT_EQ(32, trigger_->batch_size_);
-    ASSERT_EQ(90000, trigger_->min_remaining_ms_);
+    ASSERT_EQ(10000, trigger_->min_remaining_ms_);
     ASSERT_EQ(1000000, trigger_->mark_dedup_capacity_);
     ASSERT_EQ(100000, trigger_->queue_capacity_);
 }
@@ -675,4 +670,88 @@ TEST_F(ReplicationTriggerTest, TestUnderscoreEnvFallback) {
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
     ASSERT_TRUE(trigger_->enabled_);
     ASSERT_EQ(64, trigger_->max_concurrency_);
+}
+
+TEST_F(ReplicationTriggerTest, TestWantSourceCandidatesGate) {
+    // 未开启：Start 不置 running_，开关恒 false。
+    trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
+    trigger_->Start();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 运行中但无排空：仍 false。
+    ASSERT_TRUE(MakeTrigger(false, 0) != nullptr);
+    ASSERT_TRUE(trigger_->IsRunning());
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 运行中且有排空：true。
+    draining_backend_->SetDraining(true);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_TRUE(trigger_->WantSourceCandidates());
+
+    // 排空结束：回到 false。
+    draining_backend_->SetDraining(false);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+
+    // 重新排空后 Stop：回到 false。
+    draining_backend_->SetDraining(true);
+    trigger_->RefreshDrainingSnapshot();
+    ASSERT_TRUE(trigger_->WantSourceCandidates());
+    trigger_->Stop();
+    ASSERT_FALSE(trigger_->WantSourceCandidates());
+}
+
+TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    trigger_->RegisterReplicaTerminalCallback();
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"});
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"});
+    ASSERT_EQ(2u, trigger_->mark_dedup_.size());
+
+    // 受理后终态失败：只释放对应源 location 的去重键，另一个源保留。
+    migration_manager_->NotifyReplicaTerminalFailure(kInstance, 61, "loc_61_a");
+    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(0u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"}));
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"}));
+
+    // Stop 注销回调并清空去重表：此后终态失败不再触碰去重表（weak_ptr 亦防回调已析构的 trigger）。
+    trigger_->Stop();
+    trigger_->mark_dedup_.insert(ReplicationTrigger::DedupKey{kInstance, 62, "loc_62"});
+    migration_manager_->NotifyReplicaTerminalFailure(kInstance, 62, "loc_62");
+    ASSERT_EQ(1u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(ReplicationTrigger::DedupKey{kInstance, 62, "loc_62"}));
+}
+
+TEST_F(ReplicationTriggerTest, TestReplicaTerminalCallbackThroughStartAndRealFailure) {
+    ScopedEnv enabled("kvcm.replication.enabled", "true");
+    draining_backend_->SetDraining(true);
+    draining_backend_->SetDeadlineMs(TimestampUtil::GetCurrentTimeMs() + 600000);
+    trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
+    trigger_->Start(); // Start 内部注册终态回调
+    ASSERT_TRUE(trigger_->IsRunning());
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 71;
+    ctx.src_location_id = "loc_71";
+    ctx.is_replica_request = true;
+    const ReplicationTrigger::DedupKey key{kInstance, 71, "loc_71"};
+
+    // 真实受理后失败：经 Start 注册的回调释放去重键。
+    trigger_->mark_dedup_.insert(key);
+    migration_manager_->FinishCopyTaskAsFailed(ctx, "copy_failed", /*record_completion=*/true);
+    ASSERT_EQ(0u, trigger_->mark_dedup_.count(key));
+
+    // 受理前拒绝（record_completion=false）：不是终态，不通知，去重键保留。
+    trigger_->mark_dedup_.insert(key);
+    migration_manager_->FinishCopyTaskAsFailed(ctx, "rejected_before_acceptance", /*record_completion=*/false);
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(key));
+
+    // 副本已存在（promotion_sync_unconfirmed）：notify_replica_failure=false，保持粘性，
+    // 否则会反复重复复制。成功终态同理不通知（CompleteCopyTaskAsSucceeded 无 notify）。
+    migration_manager_->FinishCopyTaskAsFailed(
+        ctx, "promotion_sync_unconfirmed", /*record_completion=*/true, /*notify_replica_failure=*/false);
+    ASSERT_EQ(1u, trigger_->mark_dedup_.count(key));
+
+    trigger_->Stop();
 }

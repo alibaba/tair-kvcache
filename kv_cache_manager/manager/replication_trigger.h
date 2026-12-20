@@ -44,7 +44,7 @@ class MigrationManager;
  * 线程模型：打标在读请求线程上执行，只做内存查表 + 满了就丢的入队；快照刷新与提交各自
  * 独占一个线程。切主时随 leader 生命周期 Start/Stop，内存态不跨 leader 恢复。
  */
-class ReplicationTrigger {
+class ReplicationTrigger : public std::enable_shared_from_this<ReplicationTrigger> {
 public:
     ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
                        std::shared_ptr<DataStorageManager> data_storage_manager,
@@ -69,8 +69,12 @@ public:
                                 const CacheLocationVector &cache_locations,
                                 const std::string &trace_id);
 
-    // GetCacheLocationsByBackend returns zero or more locations per key. Keep
-    // that association when feeding the same draining and deduplication logic.
+    // Only collect real merge contributors while replication is running and a storage is draining.
+    bool WantSourceCandidates() const {
+        return running_.load(std::memory_order_acquire) && !GetSnapshot()->first_seen_ms.empty();
+    }
+
+    // Keep the original key association for zero or more real source locations per key.
     void OnBackendCacheLocationsServed(const std::string &instance_id,
                                        const KeyVector &query_keys,
                                        const LocationsPerKey &locations_per_key,
@@ -98,11 +102,10 @@ private:
         std::string instance_id;
         int64_t block_key = 0;
         std::string src_location_id;
-        int64_t src_create_time = 0;
 
         bool operator==(const DedupKey &other) const {
             return block_key == other.block_key && instance_id == other.instance_id &&
-                   src_location_id == other.src_location_id && src_create_time == other.src_create_time;
+                   src_location_id == other.src_location_id;
         }
     };
     struct DedupKeyHash {
@@ -129,6 +132,8 @@ private:
         kDropped,   // 队列或去重表已满：丢弃且绝不阻塞
     };
     EnqueueResult EnqueueTask(ReplicationTask task);
+    void RegisterReplicaTerminalCallback();
+    void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
     static DedupKey TaskKey(const ReplicationTask &task);
     // Admission keeps the source-specific mark; terminal rejection/expiry releases it.
     void FinishTask(const ReplicationTask &task, bool keep_mark);

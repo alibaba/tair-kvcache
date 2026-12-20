@@ -446,7 +446,8 @@ private:
                                           const BlockMask &block_mask,
                                           int32_t sw_size,
                                           CacheLocationVector &cache_locations,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs = {},
+                                          LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode PerformCacheLocationQuery(RequestContext *request_context,
                                         ServiceMetricsCollector *service_metrics_collector,
                                         MetaSearcher *meta_searcher,
@@ -458,7 +459,8 @@ private:
                                         int32_t sw_size,
                                         KeyVector &query_keys,
                                         CacheLocationVector &cache_locations,
-                                        const std::vector<std::string> &requested_specs = {}) const;
+                                        const std::vector<std::string> &requested_specs = {},
+                                        LocationsPerKey *out_source_candidates = nullptr) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;

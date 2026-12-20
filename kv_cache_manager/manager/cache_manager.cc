@@ -1315,7 +1315,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   int32_t sw_size,
                                                   KeyVector &query_keys,
                                                   CacheLocationVector &cache_locations,
-                                                  const std::vector<std::string> &requested_specs) const {
+                                                  const std::vector<std::string> &requested_specs,
+                                                  LocationsPerKey *out_source_candidates) const {
     const std::shared_ptr<MetaIndexer> operation_indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
     if (operation_indexer && !operation_indexer->SupportsWriteSession()) {
         return EC_UNIMPLEMENTED;
@@ -1334,7 +1335,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                          block_mask,
                                          sw_size,
                                          cache_locations,
-                                         requested_specs);
+                                         requested_specs,
+                                         out_source_candidates);
     } else {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
@@ -1349,7 +1351,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                          block_mask,
                                          sw_size,
                                          cache_locations,
-                                         requested_specs);
+                                         requested_specs,
+                                         out_source_candidates);
     }
     return ec;
 }
@@ -1376,18 +1379,23 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                            : KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerPrefixMatch);
     CacheLocationVector cache_locations;
     KeyVector query_keys = keys;
-    ec = PerformCacheLocationQuery(request_context,
-                                   service_metrics_collector,
-                                   meta_searcher.get(),
-                                   instance_id,
-                                   query_type,
-                                   keys,
-                                   tokens,
-                                   block_mask,
-                                   sw_size,
-                                   query_keys,
-                                   cache_locations,
-                                   location_spec_names);
+    // 副本复制旁路：收集真正参与合并的真实候选，按原始 query_keys 逐项对齐。仅当触发器
+    // 运行中且确有 storage 排空时才收集，否则传 nullptr，查询链路完全跳过（零开销）。
+    LocationsPerKey source_candidates;
+    ec = PerformCacheLocationQuery(
+        request_context,
+        service_metrics_collector,
+        meta_searcher.get(),
+        instance_id,
+        query_type,
+        keys,
+        tokens,
+        block_mask,
+        sw_size,
+        query_keys,
+        cache_locations,
+        location_spec_names,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count actual hits (non-empty id), not total returned entries.
     // BatchGet/ReverseRollSW pad misses with empty CacheLocation objects.
@@ -1424,8 +1432,10 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     }
     // 副本复制打标：必须在 FilterLocationSpecByName 之前，排空判定要看到完整的 spec 集合；
     // 也必须在下面 std::move(cache_locations) 交出所有权之前。钩子自身完全非阻塞。
+    // 用真实候选而非 cache_locations：合并结果的 "_merged" id 在元数据里不存在，
+    // 且 QT_PREFIX_MATCH 只返回命中前缀，与 query_keys 并不逐项对齐。
     if (replication_trigger_) {
-        replication_trigger_->OnCacheLocationsServed(instance_id, query_keys, cache_locations, trace_id);
+        replication_trigger_->OnBackendCacheLocationsServed(instance_id, query_keys, source_candidates, trace_id);
     }
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
@@ -1623,16 +1633,21 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     }
 
     LocationsPerKey locations_per_key;
-    ec = meta_searcher->BatchGetBestLocationByBackendWithStorageCheck(request_context,
-                                                                      query_keys,
-                                                                      locations_per_key,
-                                                                      policy.get(),
-                                                                      backend_selectors,
-                                                                      location_spec_names,
-                                                                      block_mask,
-                                                                      GetRequestCheckLocDataExistFunc(instance_id),
-                                                                      GetCheckStorageLocationsExistFunc(),
-                                                                      instance_id);
+    // 副本复制旁路：合并结果的 "_merged" id 在元数据里不存在，触发器要用真实候选。
+    // 仅当触发器运行中且确有 storage 排空时才收集，否则传 nullptr，查询函数完全跳过。
+    LocationsPerKey source_candidates;
+    ec = meta_searcher->BatchGetBestLocationByBackendWithStorageCheck(
+        request_context,
+        query_keys,
+        locations_per_key,
+        policy.get(),
+        backend_selectors,
+        location_spec_names,
+        block_mask,
+        GetRequestCheckLocDataExistFunc(instance_id),
+        GetCheckStorageLocationsExistFunc(),
+        instance_id,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -1658,10 +1673,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     for (auto &key_locs : locations_per_key) {
         FillEmptyLocationSpecs(instance_info, key_locs);
     }
-    // Preserve every backend location's key and complete source specs before
-    // per-key spec filtering; this is the read entry point used by V6D.
+    // 副本复制打标：本入口不经过 GetCacheLocation，需要自己的钩子。同 GetCacheLocation
+    // 一样，必须在逐 key 的 FilterLocationSpecByName 之前（排空判定要看到完整的 spec
+    // 集合），也必须在下面 std::move(key_locs) 交出所有权之前。钩子自身完全非阻塞。
+    // 打标用合并前的真实候选：locations_per_key 里的 "_merged" id 无法回查源 location。
     if (replication_trigger_) {
-        replication_trigger_->OnBackendCacheLocationsServed(instance_id, query_keys, locations_per_key, trace_id);
+        replication_trigger_->OnBackendCacheLocationsServed(instance_id, query_keys, source_candidates, trace_id);
     }
     if (!location_spec_names.empty()) {
         for (size_t i = 0; i < locations_per_key.size(); ++i) {
@@ -5625,7 +5642,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                     const BlockMask &block_mask,
                                                     int32_t sw_size,
                                                     CacheLocationVector &cache_locations,
-                                                    const std::vector<std::string> &requested_specs) const {
+                                                    const std::vector<std::string> &requested_specs,
+                                                    LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto policy = genSelectLocationPolicy(request_context, instance_id);
@@ -5635,12 +5653,20 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
     const CheckLocDataExistFunc check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
     const MetaSearcher::CheckStorageLocationsExistFunc check_storage_locations_exist =
         GetCheckStorageLocationsExistFunc();
+    // 仅 GetCacheLocation 传入收集器；其它入口（如 GetCacheLocationLen）为空，
+    // 查询函数据此跳过真实候选收集。
+    LocationsPerKey *source_candidates = out_source_candidates;
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
-        ec = meta_searcher->BatchGetBestLocation(
-            request_context, keys, cache_locations, policy.get(), check_loc_data_exist, check_storage_locations_exist,
-            requested_specs);
+        ec = meta_searcher->BatchGetBestLocation(request_context,
+                                                 keys,
+                                                 cache_locations,
+                                                 policy.get(),
+                                                 check_loc_data_exist,
+                                                 check_storage_locations_exist,
+                                                 requested_specs,
+                                                 source_candidates);
         break;
     }
     case QueryType::QT_PREFIX_MATCH: {
@@ -5651,7 +5677,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                         policy.get(),
                                         check_loc_data_exist,
                                         check_storage_locations_exist,
-                                        requested_specs);
+                                        requested_specs,
+                                        source_candidates);
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
@@ -5666,7 +5693,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                         policy.get(),
                                                         check_loc_data_exist,
                                                         check_storage_locations_exist,
-                                                        requested_specs);
+                                                        requested_specs,
+                                                        source_candidates);
         break;
     }
     default:

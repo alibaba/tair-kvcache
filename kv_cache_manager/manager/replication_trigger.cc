@@ -32,9 +32,9 @@ constexpr auto kWorkerIdleWait = std::chrono::milliseconds(200);
 constexpr auto kAdmissionRetryDelay = std::chrono::milliseconds(100);
 
 constexpr bool kDefaultEnabled = false;
-constexpr int32_t kDefaultMaxConcurrency = 1;
+constexpr int32_t kDefaultMaxConcurrency = 16;
 constexpr int32_t kDefaultBatchSize = 32;
-constexpr int64_t kDefaultMinRemainingMs = 90000;
+constexpr int64_t kDefaultMinRemainingMs = 10000;
 constexpr int64_t kDefaultFallbackGraceMs = 480000;
 constexpr int64_t kDefaultMarkDedupCapacity = 1000000;
 constexpr int32_t kDefaultQueueCapacity = 100000;
@@ -75,12 +75,11 @@ std::size_t ReplicationTrigger::DedupKeyHash::operator()(const DedupKey &key) co
     const std::size_t block_hash = std::hash<int64_t>{}(key.block_key);
     // 乘法打散后再异或，避免 (a, b) 与 (b, a) 之类的对称输入撞桶。
     return instance_hash ^ (block_hash * 0x9e3779b97f4a7c15ULL) ^
-           (std::hash<std::string>{}(key.src_location_id) * 0x517cc1b727220a95ULL) ^
-           std::hash<int64_t>{}(key.src_create_time);
+           (std::hash<std::string>{}(key.src_location_id) * 0x517cc1b727220a95ULL);
 }
 
 ReplicationTrigger::DedupKey ReplicationTrigger::TaskKey(const ReplicationTask &task) {
-    return {task.instance_id, task.block_key, task.src_location_id, task.src_create_time};
+    return {task.instance_id, task.block_key, task.src_location_id};
 }
 
 ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
@@ -137,6 +136,7 @@ void ReplicationTrigger::Start() {
     if (!running_.compare_exchange_strong(expected, true)) {
         return; // already running
     }
+    RegisterReplicaTerminalCallback();
     // 先刷新一次再进周期循环，避免启动后第一秒读路径看到的还是空快照。
     RefreshDrainingSnapshot();
     snapshot_loop_ = LoopThread::CreateLoopThread(
@@ -153,6 +153,9 @@ void ReplicationTrigger::Stop() {
     if (!running_.compare_exchange_strong(expected, false)) {
         return; // not running
     }
+    if (migration_manager_ != nullptr) {
+        migration_manager_->SetReplicaTerminalFailureCallback(nullptr);
+    }
     if (snapshot_loop_ != nullptr) {
         snapshot_loop_->Stop();
         snapshot_loop_.reset();
@@ -165,6 +168,19 @@ void ReplicationTrigger::Stop() {
     PublishSnapshot(std::make_shared<DrainingSnapshot>());
     ClearMarksAndQueue();
     KVCM_LOG_INFO("ReplicationTrigger stopped");
+}
+
+void ReplicationTrigger::RegisterReplicaTerminalCallback() {
+    if (migration_manager_ == nullptr) {
+        return;
+    }
+    std::weak_ptr<ReplicationTrigger> weak_self = weak_from_this();
+    migration_manager_->SetReplicaTerminalFailureCallback(
+        [weak_self](const std::string &instance_id, int64_t block_key, const std::string &src_location_id) {
+            if (auto self = weak_self.lock()) {
+                self->EraseDedup(instance_id, block_key, src_location_id);
+            }
+        });
 }
 
 std::shared_ptr<const ReplicationTrigger::DrainingSnapshot> ReplicationTrigger::GetSnapshot() const {
@@ -286,6 +302,13 @@ void ReplicationTrigger::FinishTask(const ReplicationTask &task, bool keep_mark)
     if (!keep_mark) {
         mark_dedup_.erase(key);
     }
+}
+
+void ReplicationTrigger::EraseDedup(const std::string &instance_id,
+                                    int64_t block_key,
+                                    const std::string &src_location_id) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    mark_dedup_.erase(DedupKey{instance_id, block_key, src_location_id});
 }
 
 bool ReplicationTrigger::RetryTask(ReplicationTask task, const char *reason) {
@@ -415,7 +438,7 @@ void ReplicationTrigger::OnCacheLocationsServed(const std::string &instance_id,
                 }
                 // -1 表示正在排空但截止时间未知（Meta 版本过旧），用本地首次观察时刻兜底。
                 const int64_t resolved = deadlines[u] > 0 ? deadlines[u] : candidate.first_seen_ms + fallback_grace_ms_;
-                deadline_ms = std::max(deadline_ms, resolved);
+                deadline_ms = deadline_ms == 0 ? resolved : std::min(deadline_ms, resolved);
             }
             if (deadline_ms <= 0) {
                 continue; // 没有任何 spec 落在排空节点上
@@ -505,7 +528,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
             }
         }
         // 窗口截断必须在任何分配之前完成：否则 SIGKILL 边界上会留下已分配却从未拷贝的目标 GA。
-        if (now_ms + min_remaining_ms_ > task.deadline_ms) {
+        if (task.deadline_ms <= now_ms || task.deadline_ms - now_ms < min_remaining_ms_) {
             LogMigrationAudit(
                 "replica_skipped", task.instance_id, task.block_key, task.trace_id, [&](MigrationAuditWriter &writer) {
                     AuditString(writer, "src_location_id", task.src_location_id);
@@ -562,7 +585,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
         const ErrorCode ec = i < results.size() ? results[i] : EC_ERROR;
         auto &task = submitted_tasks[i];
         if (ec == EC_OK) {
-            FinishTask(task, true); // Accepted: retain only this source incarnation's mark.
+            FinishTask(task, true); // Accepted: retain this source location's mark until terminal failure.
             continue;
         }
         if (ec == EC_EXIST || ec == EC_OUT_OF_LIMIT) {

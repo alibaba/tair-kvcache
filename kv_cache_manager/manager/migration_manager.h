@@ -138,6 +138,12 @@ public:
                                                    std::vector<MigrationRequest> requests,
                                                    const CopyConcurrencyLimit &copy_limit);
 
+    // 副本复制任务「受理后」到达终态失败/取消时回调 (instance_id, block_key, src_location_id)，
+    // 供 ReplicationTrigger 按源 location 精确释放去重键、让后续读能重新触发；成功不回调
+    // （去重键粘性保留）。回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
+    void
+    SetReplicaTerminalFailureCallback(std::function<void(const std::string &, int64_t, const std::string &)> callback);
+
     // ---- copy 任务完成回调（监控线程驱动，亦可供测试直接调用） ----
     void OnTaskSuccess(const std::string &instance_id, int64_t block_key);
     void OnTaskFailed(const std::string &instance_id, int64_t block_key, ErrorCode reason);
@@ -414,8 +420,12 @@ private:
     bool IsSourceLocationServing(const CopyTaskContext &ctx) const;
     void RecordCopySubmission(const CopyTaskContext &ctx, const std::string &trace_id);
     // Pre-submit rollback owns the same cleanup, but is not a submitted task's terminal event.
-    void
-    CompleteCopyTaskAsFailed(const CopyTaskContext &ctx, const std::string &fail_reason, bool record_completion = true);
+    // notify_replica_failure=false 用于「副本已存在」的收尾（如 promotion_sync_unconfirmed）：
+    // 目标已 SERVING、两份副本都保留，不应释放触发器去重键，否则会反复重复复制。
+    void CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
+                                  const std::string &fail_reason,
+                                  bool record_completion = true,
+                                  bool notify_replica_failure = true);
     void OnTaskFailedInternal(const std::string &instance_id,
                               int64_t block_key,
                               const std::string &fail_reason,
@@ -425,8 +435,10 @@ private:
                                    const std::string &fail_reason,
                                    bool record_completion = true);
     // Release task ownership and record failure without touching either Location.
-    void
-    FinishCopyTaskAsFailed(const CopyTaskContext &ctx, const std::string &fail_reason, bool record_completion = true);
+    void FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
+                                const std::string &fail_reason,
+                                bool record_completion = true,
+                                bool notify_replica_failure = true);
     bool ReserveAsyncCopyCredit(const MigrationRequest &request, uint64_t total_bytes);
     void ReleaseAsyncCopyCredit(const CopyTaskContext &ctx);
 
@@ -497,6 +509,11 @@ private:
     // 取消任务的延迟收尾（monitor 线程，入口不持锁）：删 WRITING 目标（源不动）+ 移除活跃任务
     // + cancelled 终态 metric/event/log。仅由 OnTaskSuccess/OnTaskFailed 在认领到 kWasCancelling 时调用。
     void CompleteCancelledTask(const CopyTaskContext &ctx, bool record_completion = true);
+
+    // 受理后终态失败/取消时通知 ReplicationTrigger（若已注册回调）。锁内拷贝、锁外调用，
+    // 避免回调反向拿锁造成死锁。按源 location 精确释放去重键。
+    void
+    NotifyReplicaTerminalFailure(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -609,6 +626,10 @@ private:
     Counter m_replication_tasks_completed_failed_;
     Counter m_replication_tasks_completed_cancelled_;
     Counter m_replication_copy_bytes_total_;
+
+    // 副本受理后终态失败/取消回调（ReplicationTrigger 注册，用于释放去重键）。
+    std::mutex replica_terminal_cb_mutex_;
+    std::function<void(const std::string &, int64_t, const std::string &)> replica_terminal_failure_cb_;
 
     void UpdateActiveTasksGauge(); // 调用方持有 task_mutex_
     void UpdateMarksActiveGauge(); // best-effort：基于 added-cleared 原子计数

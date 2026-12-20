@@ -137,6 +137,12 @@ public:
 
     static std::string BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results);
 
+    // 下列查询的完整重载带可选出参 out_source_candidates：非空时额外输出「真正参与
+    // 合并/被服务」的真实候选 location（所请求 spec 最终选中的贡献者，
+    // 保留每条真实源记录的完整 spec 快照），供副本复制按真实 location id
+    // 回查元数据 —— 合并生成的合成 location id 带 "_merged" 后缀，元数据索引里并不存在。
+    // 输出按原始入参 keys 逐项对齐，未命中或被 mask 的 key 对应空 vector；出参为空时
+    // 完全跳过收集，读热路径零额外开销。
     ErrorCode PrefixMatch(RequestContext *request_context,
                           const KeyVector &keys,
                           const BlockMask &input_mask,
@@ -155,7 +161,8 @@ public:
                           SelectLocationPolicy *policy,
                           const CheckLocDataExistFunc &check_loc_data_exist,
                           const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                          const std::vector<std::string> &requested_specs = {}) const;
+                          const std::vector<std::string> &requested_specs = {},
+                          LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode BatchGetBestLocation(RequestContext *request_context,
                                    const KeyVector &keys,
                                    CacheLocationVector &out_locations,
@@ -171,7 +178,8 @@ public:
                                    SelectLocationPolicy *policy,
                                    const CheckLocDataExistFunc &check_loc_data_exist,
                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                   const std::vector<std::string> &requested_specs = {}) const;
+                                   const std::vector<std::string> &requested_specs = {},
+                                   LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const KeyVector &keys,
                                             LocationsPerKey &out_locations,
@@ -210,7 +218,8 @@ public:
                                                   const BlockMask &input_mask,
                                                   const CheckLocDataExistFunc &check_loc_data_exist,
                                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                                  const std::string &audit_instance_id = "") const;
+                                                  const std::string &audit_instance_id = "",
+                                                  LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode ReverseRollSlideWindowMatch(RequestContext *request_context,
                                           const KeyVector &keys,
                                           int32_t sw_size,
@@ -229,7 +238,8 @@ public:
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
                                           const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs = {},
+                                          LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode PrefixMatchByHost(RequestContext *request_context,
                                 const KeyVector &keys,
                                 bool use_eagle_pop,
@@ -623,13 +633,16 @@ private:
         int64_t index_deserialize_time_us = 0;
     };
 
+    // out_source_candidates 按本函数的 keys（已去掉 mask 的查询列表）对齐，只填命中
+    // 前缀；由 PrefixMatch 负责散射回原始 key 下标。
     ErrorCode PrefixMatchBestLocationImpl(RequestContext *request_context,
                                           const KeyVector &keys,
                                           CacheLocationVector &out_locations,
                                           SelectLocationPolicy *policy,
                                           const CheckLocDataExistFunc &check_loc_data_exist,
                                           const CheckStorageLocationsExistFunc &check_storage_locations_exist,
-                                          const std::vector<std::string> &requested_specs) const;
+                                          const std::vector<std::string> &requested_specs,
+                                          LocationsPerKey *out_source_candidates = nullptr) const;
 
     std::shared_ptr<MetaIndexer> meta_indexer_;
     CheckLocDataExistFunc check_loc_data_exist_func_;

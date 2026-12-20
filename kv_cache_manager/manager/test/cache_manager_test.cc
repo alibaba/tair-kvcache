@@ -10524,6 +10524,11 @@ TEST_F(CacheManagerTest, TestBackendReadTriggersReplicationBeforeSpecFiltering) 
               cache_manager_->FinishWriteCache(
                   request_context_.get(), instance_id, session.write_session_id(), BlockMask(size_t{2})));
     ASSERT_NE(nullptr, cache_manager_->replication_trigger_);
+    // Enable real-source collection without starting background threads.
+    cache_manager_->replication_trigger_->running_.store(true);
+    auto snapshot = std::make_shared<ReplicationTrigger::DrainingSnapshot>();
+    snapshot->first_seen_ms["test_storage"] = 1;
+    cache_manager_->replication_trigger_->PublishSnapshot(snapshot);
     backend_replication_hook_stub::calls = 0;
     Stub stub;
     stub.set(ADDR(ReplicationTrigger, OnBackendCacheLocationsServed), backend_replication_hook_stub::Capture);
