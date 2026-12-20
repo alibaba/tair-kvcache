@@ -473,7 +473,11 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     return {};
                 }
                 original_backend = current;
-                return current->Delete(uris_to_send, "location_del_task_trace", DataStorageDeleteOptions{can_send});
+                DataStorageDeleteOptions options{can_send};
+                if (retry) {
+                    options.retry_deadline = deadline;
+                }
+                return current->Delete(uris_to_send, "location_del_task_trace", options);
             });
         }
         ReleaseSlot();
@@ -497,10 +501,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 if (retry) {
                     task->resources->retry_attempts += reply.requests_sent;
                 }
-                const char *fallback_stop_reason = stop_reason();
-                if (!fallback_stop_reason) {
-                    fallback_stop_reason = "backend_unavailable";
-                }
                 bool has_busy_item = false;
                 for (size_t i = 0; i < sent_refs.size(); ++i) {
                     const auto &ref = sent_refs[i];
@@ -523,11 +523,9 @@ struct Batch : std::enable_shared_from_this<Batch> {
                         has_busy_item = true;
                         break;
                     case DataStorageDeleteOutcome::kRetained:
+                        // A late reply is not evidence that the request missed its dispatch deadline.
                         saved.state = SpecState::kRetained;
-                        saved.retain_reason = item.retain_reason ? item.retain_reason : fallback_stop_reason;
-                        if (!item.retain_reason && retry && task->Active() && Clock::now() >= deadline) {
-                            saved.state = SpecState::kFailed;
-                        }
+                        saved.retain_reason = item.retain_reason ? item.retain_reason : "backend_unavailable";
                         break;
                     case DataStorageDeleteOutcome::kDeleted:
                         saved.state = SpecState::kDone;
@@ -565,6 +563,11 @@ struct Batch : std::enable_shared_from_this<Batch> {
         ReclaimDeleteLocations current;
         if (ReadTargets(idx, current) != ReadResult::kOk) {
             Stop("primary_read");
+            return;
+        }
+        const auto backend = storage->GetDataStorageBackend(name);
+        if (!backend || backend != original_backend.lock() || !backend->SupportsAdaptiveReclaim()) {
+            Stop(backend ? "backend_changed" : "backend_unavailable");
             return;
         }
         for (auto &[id, specs] : records) {

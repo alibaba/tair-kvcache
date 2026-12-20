@@ -1837,6 +1837,49 @@ TEST_F(FreeBusyDeleteTest, RepeatedBusyRetriesAtTheConfiguredCapAndHonorsLongerB
     EXPECT_TRUE(Locations(1).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, ExpiredBusyRetryRechecksTheOriginalBackendBeforeCleanup) {
+    for (const bool replace : {false, true}) {
+        auto original = Backend("t", {{ScriptedReply::kBusy, UINT64_MAX}});
+        const int64_t key = replace ? 2 : 1;
+        SetLocation(key, "target", type, {"pace://t/101"});
+        auto req = Evict(key, {"target"});
+        // Feedback runs after the registry read lock is released and before the retry hint expires the batch.
+        req.free_busy->on_feedback = [&](const std::string &name, uint64_t) {
+            std::unique_lock<std::shared_mutex> lock(data_storage_manager_->rw_lock_);
+            if (replace) {
+                data_storage_manager_->storage_map_[name] = std::make_shared<FakeAdaptiveBackend>(name);
+            } else {
+                data_storage_manager_->storage_map_.erase(name);
+            }
+        };
+        EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+        EXPECT_EQ(1u, original->calls.size());
+        EXPECT_EQ(CLS_DELETING, Locations(key).at("target")->status());
+        EXPECT_EQ(1u, Retained(replace ? "backend_changed" : "backend_unavailable"));
+        EXPECT_EQ(0u, Outcomes("storage_failed"));
+        EXPECT_EQ(0u, resources->reserved.load());
+    }
+}
+
+TEST_F(FreeBusyDeleteTest, RetryCleansOnlyExplicitDispatchTimeoutAndPreservesUnlabelledRetain) {
+    using Outcome = DataStorageDeleteOutcome;
+    auto backend =
+        Backend("t",
+                {{ScriptedReply::kBusy, 1},
+                 {ScriptedReply::kCustomItems,
+                  0,
+                  false,
+                  {{Outcome::kRetained, EC_ERROR, nullptr}, {Outcome::kFailed, EC_TIMEOUT, "dispatch_deadline"}}}});
+    SetLocation(1, "a", type, {"pace://t/101"});
+    SetLocation(1, "b", type, {"pace://t/102"});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"a", "b"})).status);
+    ASSERT_EQ(2u, backend->calls.size());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("a")->status());
+    EXPECT_EQ(0u, Locations(1).count("b"));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Retained("backend_unavailable"));
+}
+
 TEST_F(FreeBusyDeleteTest, OversizedRetryHintExpiresBatchButBoundsStorageCooldown) {
     auto backend = Backend("pool", {{ScriptedReply::kBusy, UINT64_MAX}});
     SetLocation(1, "loc", type, {"pace://pool/17"});

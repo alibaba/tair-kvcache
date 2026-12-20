@@ -78,6 +78,8 @@ struct DataStorageDeleteResult {
 struct DataStorageDeleteOptions {
     explicit DataStorageDeleteOptions(std::function<bool()> can_send_cb) : can_send(std::move(can_send_cb)) {}
     std::function<bool()> can_send;
+    // A backend that checks the dispatch gate per request can report an expired retry explicitly.
+    std::chrono::steady_clock::time_point retry_deadline = std::chrono::steady_clock::time_point::max();
 };
 
 struct DataStorageCreateRequest {
