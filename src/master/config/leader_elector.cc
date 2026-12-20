@@ -297,7 +297,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
     }
 
     int64_t lease_expiration_time_us = GetLeaseExpirationTime();
-    if (current_time > lease_expiration_time_us - loop_interval_us_ || !coordination_backend_->IsLeaseValid(lock_key_)) {
+    if (current_time > lease_expiration_time_us - loop_interval_us_ || !IsLeader()) {
         KVCM_LOG_WARN("lease timeout, current[%ld] expiration[%ld]", current_time, lease_expiration_time_us);
         LoseLeaseLocked(current_time);
         return false;
@@ -575,7 +575,7 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 // ==================== 查询接口 ====================
 
 bool LeaderElector::IsLeader() const {
-    return lock_acquired_.load() && coordination_backend_->IsLeaseValid(lock_key_);
+    return lock_acquired_.load() && (!coordination_backend_ || coordination_backend_->IsLeaseValid(lock_key_));
 }
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }
