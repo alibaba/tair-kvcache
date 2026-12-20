@@ -1,3 +1,4 @@
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -121,15 +122,60 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
     ASSERT_EQ(nfs_spec1->key_count_per_file(), nfs_spec2->key_count_per_file());
 }
 
+TEST_F(StartupConfigLoaderTest, CorrectedSeedAfterInvalidAutomaticQuota) {
+    struct Durable : RegistryLocalBackend {
+        bool RequiresFullRecovery() const override { return true; }
+    };
+    auto manager = std::make_shared<RegistryManager>("local://", std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager->Init());
+    manager->storage_ = std::make_unique<Durable>();
+    ASSERT_EQ(EC_OK, manager->storage_->Init(StandardUri("local://")));
+    StartupConfigLoader loader;
+    loader.Init(manager);
+    StartupConfig seed;
+    seed.set_storage_config(MakeStorageConfig());
+    auto group = MakeInstanceGroup();
+    QuotaConfig quota(100, DataStorageType::DATA_STORAGE_TYPE_NFS);
+    quota.set_mode("auto");
+    quota.set_ratio(1.0);
+    group.set_quota(InstanceGroupQuota(-1, {quota}));
+    seed.set_instance_group(group);
+    const auto path = GetTestTempRootPath() + "/startup.json";
+    std::ofstream(path) << seed.ToJsonString();
+    EXPECT_FALSE(loader.Load(path));
+    std::string pending;
+    EXPECT_EQ(EC_NOENT, manager->LoadStartupState(pending));
+    EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
+    std::map<std::string, std::string> fields;
+    EXPECT_EQ(EC_NOENT, manager->storage_->Load("storage", fields));
+
+    ASSERT_EQ(EC_OK, manager->DoCleanup());
+    ASSERT_EQ(EC_OK, manager->DoRecover());
+    seed.set_instance_group(MakeInstanceGroup());
+    std::ofstream(path) << seed.ToJsonString();
+    ASSERT_TRUE(loader.Load(path));
+    EXPECT_TRUE(manager->GetInstanceGroupConfig("default"));
+    EXPECT_EQ(EC_OK, manager->LoadStartupState(pending));
+    EXPECT_TRUE(pending.empty());
+}
+
 TEST_F(StartupConfigLoaderTest, ResumeAfterStorageWriteWithoutReapplyingSeed) {
     struct InterruptedBootstrap : RegistryLocalBackend {
         bool RequiresFullRecovery() const override { return true; }
         int storage_writes = 0;
+        bool fail_seed = true;
         bool fail_group = true;
+        ErrorCode Save(const std::string &key, const std::map<std::string, std::string> &value) noexcept override {
+            if (fail_seed) {
+                fail_seed = false;
+                return EC_IO_ERROR;
+            }
+            return RegistryLocalBackend::Save(key, value);
+        }
         ErrorCode
         UpsertField(const std::string &key, const std::string &id, const std::string &value) noexcept override {
-            if (key == "storage") {
-                ++storage_writes;
+            if (key == "storage" && ++storage_writes == 1) {
+                return EC_IO_ERROR;
             }
             if (key == "instance_group" && fail_group) {
                 fail_group = false;
@@ -146,20 +192,30 @@ TEST_F(StartupConfigLoaderTest, ResumeAfterStorageWriteWithoutReapplyingSeed) {
     manager->storage_ = std::move(storage);
     StartupConfigLoader loader;
     loader.Init(manager);
-    ASSERT_FALSE(loader.Load(""));
-    EXPECT_EQ(1, backend->storage_writes);
+    ASSERT_FALSE(loader.Load("")); // Saving the pending seed failed.
+    EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
+    EXPECT_EQ(0, backend->storage_writes);
+    std::string pending;
+    EXPECT_EQ(EC_NOENT, manager->LoadStartupState(pending));
+
+    ASSERT_FALSE(loader.Load("")); // Seed persisted, storage write failed.
+    EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
+    ASSERT_EQ(EC_OK, manager->LoadStartupState(pending));
+    EXPECT_FALSE(pending.empty());
+    ASSERT_FALSE(loader.Load("absent-on-standby.json")); // Only the group write failed.
+    EXPECT_EQ(2, backend->storage_writes);
     ASSERT_EQ(EC_OK, manager->DoCleanup());
     ASSERT_EQ(EC_OK, manager->DoRecover());
     ASSERT_FALSE(manager->GetInstanceGroupConfig("default"));
     ASSERT_TRUE(loader.Load("absent-on-standby.json"));
     ASSERT_TRUE(manager->GetInstanceGroupConfig("default"));
-    EXPECT_EQ(1, backend->storage_writes);
+    EXPECT_EQ(2, backend->storage_writes);
     ASSERT_EQ(EC_OK, backend->DeleteField("instance_group", "default"));
     ASSERT_EQ(EC_OK, manager->DoCleanup());
     ASSERT_EQ(EC_OK, manager->DoRecover());
     ASSERT_TRUE(loader.Load(""));
     EXPECT_FALSE(manager->GetInstanceGroupConfig("default"));
-    EXPECT_EQ(1, backend->storage_writes);
+    EXPECT_EQ(2, backend->storage_writes);
 }
 
 TEST_F(StartupConfigLoaderTest, TestLoad) {
