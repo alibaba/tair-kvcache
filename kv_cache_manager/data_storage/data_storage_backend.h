@@ -51,7 +51,7 @@ enum class DataStorageDeleteOutcome : uint8_t {
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
-    // Physical release stopped. Reclaim still attempts conditional cleanup of already admitted metadata.
+    // Physical release stopped. Only an active reclaim task may conditionally clean up admitted metadata.
     kRetained = 2,
     // Terminal storage failure. Report it, then conditionally retire the original metadata.
     kFailed = 3,

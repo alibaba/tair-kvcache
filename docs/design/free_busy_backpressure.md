@@ -74,7 +74,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 **重发哪些目标。** 等待期间对原 MetaIndexer 和后端只持有弱引用。重发前核对当前注册的仍是原实例和原后端，通过 `GetLocationsFromPrimary` 按 key 批读。只发送仍处于 `DELETING`、storage 和完整 URI 均与原记录一致的 Location。已消失或已变化的目标直接跳过，剩余为空就不发 HTTP。需要延后 CAD 时复用 `BatchDeleteLocations`，传入本次核对的 Location 期望值。[主存储批读](../../kv_cache_manager/meta/meta_indexer.h) · [按期望值删除](../../kv_cache_manager/manager/meta_searcher.h)
 
-重读遇到超时、I/O 错误或后端通用读取错误时，每个 storage 批次有一次额外的读机会。Executor 归还名额，按初始退避间隔加抖动重新投递，沿用原截止时间。整批读完并核对身份后才发 Free。读取失败不会产生 Meta busy 反馈或增加 Free 重试次数。再次读失败、数据损坏或返回结构异常时停止重发，使用保存的快照尝试 CAD。
+重读遇到超时、I/O 错误或后端通用读取错误时，每个 storage 批次有一次额外的读机会。Executor 归还名额，按初始退避间隔加抖动重新投递，沿用原截止时间。整批读完并核对身份后才发 Free。读取失败不会产生 Meta busy 反馈或增加 Free 重试次数。再次读失败、数据损坏或返回结构异常时停止重发，保留该批未核实的目标，记为 `primary_read`。
 
 | 该批最后得到的结果 | KVCM 如何收尾 |
 |---|---|
@@ -82,10 +82,10 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 | 协议拒绝、释放未确认、路由重试耗尽或 Busy 超期 | 报告存储失败，按原目标期望值尝试 CAD。已成功的分段不重发 |
 | Free 已发出并成功 | 按条件删除对应的 Location 元数据 |
 | Free 已发出，遇到网络超时、无匹配协议的 429/5xx 等普通错误 | 首发和重发都沿用已有错误及 CAD 规则。停止自动重发，记录可能未释放的 GA |
-| 标记后预算补足失败、后端只读或失效、缺少客户端、重试读取或投递失败 | 停止发送，按原值尝试 CAD |
-| 降主或停机时仍在等待重发 | 取消后续 Free。原实例索引仍注册时按原值尝试 CAD，索引失效或被替换时停止操作 |
+| 标记后预算补足失败、后端只读或失效、缺少客户端或重试投递失败 | 停止发送，按原值尝试 CAD |
+| 降主或停机导致任务取消 | 停止后续 Free 和 CAD，归还任务名额和预留。取消回调不访问元数据，已经标记的目标可能保留在 `DELETING` |
 
-截止时间只限制新的发送。截止前已发出的 Free 仍按回包结果收尾。结构化删除的 CAD 超时或遇到临时读写错误时，只补试一次失败项的 CAD，不重发 Free。[现有 CAD 处理](../../kv_cache_manager/manager/schedule_plan_executor.cc) · [GC 扫描范围](cache_garbage_collector.md)
+退避超期时从主存储重读，只有仍匹配的目标才计入失败并尝试 CAD。已删除或已变化的目标直接跳过。截止前发出的 Free 在任务仍有效时按回包结果收尾。结构化删除的 CAD 超时或遇到临时读写错误时，只补试一次失败项的 CAD，不重发 Free。[现有 CAD 处理](../../kv_cache_manager/manager/schedule_plan_executor.cc) · [GC 扫描范围](cache_garbage_collector.md)
 
 ### 重试记录的进程级内存上限
 
@@ -133,9 +133,9 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 | 条件 Free 返回 `provider_busy`、`rpc_unknown`、`internal_fault`、`route_unknown` 或协议拒绝 | 只有容量 Busy 触发降额。明确未下发的临时路由错误单独重试。终止的存储失败计入异常并按原值清理 |
 | 分别用 2、8 个 worker，让多组重试同时到期，并安排一批已就绪的首次 Free | 同时执行的重试最多分别为 1、4 批。重试名额占满时，空闲 worker 仍可执行首发。等待名额的批次只挂一次，Meta busy 计数和总截止时间不变，名额归还后可继续重试 |
 | KVCM 重发前读到 RemoveCache、Trim 或 RemoveInstance 已处理同一目标 | 跳过已删除、已换 URI 或已注销实例的目标，无需对它再执行 Free 或 CAD。剩余为空时零次 HTTP |
-| 主存储第一次重读超时，或连续读失败 | 超时后恢复时只重发核对过的目标。连续失败时无新增 Free，使用原快照尝试 CAD，名额和预留均归还 |
+| 主存储第一次重读超时，或连续读失败 | 超时后恢复时只重发核对过的目标。连续失败时不再执行 Free 或 CAD，名额和预留均归还 |
 | 单个 storage 的首发预算补足失败，或同批两个 Location 中一个在退避期间换了 URI | 补额失败的批次零下发，尝试清理原元数据。重试批次在剔除已变更目标后只持有剩余记录的预算 |
-| 首次 CAS 前撤销，或重试时在连接池等待期间撤销或到期 | 首次 CAS 前取消则保持可读。重试取消或超时时，原索引仍有效则核对原目标并尝试 CAD。均无新增 HTTP 请求 |
+| 首次 CAS 前撤销，或重试时在连接池等待期间撤销或到期 | 首次 CAS 前取消则保持可读。取消后停止清理。超期时仅对核对通过的原目标尝试 CAD。均无新增 HTTP 请求 |
 | Meta 的建议等待时间超过剩余总时限，或延迟任务排队至截止、取消、停机切主、后端替换 | 停止重发，仍在等待重试的原目标可定位。截止前已发出的请求按实际结果收尾，重试内存预留和原任务 pending 各释放一次 |
 | 分别使用默认内存预算和显式调低的字节上限，覆盖尚无 busy 和多组同时 busy | 各组预留总和始终在本进程的生效上限内。放不下的新候选保留原状态，已被拒批次复用原预留。归还后恢复准入，集群和来源硬上限始终有效 |
 
@@ -155,7 +155,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 - `delete_admission.cluster_locations` 和 `delete_admission.cluster_bytes` 分别显示每个 mempool 的在途 Location 数和待删字节数。`cluster` 标签取记账用的 `endpoint/<接入地址>` 或 `storage/<存储名>`，`quota=used` 表示当前占用，`quota=effective` 在正常时显示最近检查的组对应的基准额度，退避时显示集群共享的收紧额度。单个组仍须满足自己的基准额度。冷却期间暂停新准入，已接纳的工作仍计入占用。
 - `delete_admission.window_block_count` 按 `source=reclaimer|gc|trim` 统计本地准入受阻的检查次数。`reason=group` 表示组基准额度不足，`cooldown` 表示集群正在冷却，`recovery` 表示恢复中的共享额度不足。重复检查会重复计数，Trim 仅估算空窗口能放多少项时不计数。
 - `delete_admission.trim_wait_count` 统计实际等待准入的 Trim 批次数，每批首次等待时加一。`delete_admission.trim_wait_us` 累计这些批次等待额度的微秒数，包括降主取消前的等待。两个计数均按进程汇总，观察一轮压测前后的增量，可估算每个受阻批次的平均等待时间。
-- `free_busy_retained_location_count{reason}` 按 Location 统计因原实例索引失效而无法继续清理的累计次数。当前残留须单独核实。
+- `free_busy_retained_location_count{reason}` 按 Location 统计因取消、主存储重读失败或原实例索引失效而停止清理的累计次数。当前残留须单独核实。
 - `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果，`cache_reclaimer.delete_failed_specs{reason}` 统计终止的存储错误分段。
 
 ## 6. 三路删除统一流控
