@@ -29,7 +29,6 @@ public:
 
 public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
-    bool UsesNacos() const { return coordination_uri_.rfind("nacos://", 0) == 0; }
     const std::string &GetCoordinationUri() const { return coordination_uri_; }
     const std::string &GetLeaderElectorNodeId() const { return leader_elector_node_id_; }
     int64_t GetLeaderElectorLeaseMs() const { return leader_elector_lease_ms_; }

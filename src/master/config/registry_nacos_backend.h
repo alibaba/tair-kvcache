@@ -12,10 +12,11 @@ class RegistryNacosBackend final : public RegistryStorageBackend {
 public:
     using Fields = std::map<std::string, std::string>;
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
-    ErrorCode BeginRecovery(const std::function<bool()> &active) override;
-    bool RequiresFullRecovery() const override { return true; }
+    ErrorCode BeginRecovery(const std::function<bool()> &active);
+    ErrorCode ReadStartup(std::string &seed);
+    ErrorCode StartBootstrap(const std::string &seed);
+    ErrorCode FinishBootstrap();
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
-    ErrorCode LoadInstanceIndex(const std::string &key, Fields &index, Fields &details) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
     ErrorCode Delete(const std::string &key) noexcept override;
     ErrorCode UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept override;
@@ -26,7 +27,9 @@ public:
 private:
     struct Bucket;
     using Table = std::map<std::string, Fields>;
-    ErrorCode LoadFields(const std::string &key, Fields &out, Fields *details);
+    // Only acknowledged metadata is a valid precondition for the next write.
+    Table confirmed_;
+    Fields prefetched_;
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
     ErrorCode Update(size_t slot, const std::function<ErrorCode(Table &)> &change, bool claim = false);
     NacosConfigClient client_;

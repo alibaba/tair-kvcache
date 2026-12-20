@@ -107,7 +107,9 @@ public:
     void RecordWriteBytes(const std::string &unique_name, std::uint64_t bytes);
 
 private:
+    friend class RegistryManager;
     std::shared_ptr<DataStorageBackend> CreateStorageBackend(const DataStorageType &type);
+    void InstallStorage(const std::string &name, std::shared_ptr<DataStorageBackend> backend);
     std::string ToString(DataStorageType type);
 
 private:

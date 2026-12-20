@@ -656,7 +656,8 @@ std::string LeaderElector::GetLeaderNodeID() const {
 std::string LeaderElector::GetSelfNodeID() const { return lock_value_; }
 
 ErrorCode LeaderElector::SetNodeInfo(const std::string &node_id, const NodeEndpointInfo &node_info) {
-    return coordination_backend_->SetNodeInfo(node_id, node_info.ToJsonString());
+    std::string key = "_TAIR_KVCM_NODE_INFO_" + node_id;
+    return coordination_backend_->SetValue(key, node_info.ToJsonString());
 }
 
 ErrorCode LeaderElector::SetSelfNodeInfo(const NodeEndpointInfo &node_info) {
@@ -678,8 +679,9 @@ ErrorCode LeaderElector::GetSelfNodeInfo(NodeEndpointInfo &out_node_info) const 
 }
 
 ErrorCode LeaderElector::GetNodeInfo(const std::string &node_id, NodeEndpointInfo &out_node_info) {
+    std::string key = "_TAIR_KVCM_NODE_INFO_" + node_id;
     std::string json_str;
-    ErrorCode ec = coordination_backend_->GetNodeInfo(node_id, json_str);
+    ErrorCode ec = coordination_backend_->GetValue(key, json_str);
     if (ec != EC_OK) {
         return ec;
     }

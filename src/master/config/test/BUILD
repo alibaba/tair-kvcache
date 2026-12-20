@@ -3,13 +3,18 @@ package(default_visibility = ["//visibility:private"])
 cc_test(
     name = "nacos_backend_test",
     srcs = ["nacos_backend_test.cc"],
+    linkstatic = True,
+    linkopts = ["-Wl,--wrap=clock_gettime"],
+    local_defines = ["CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=524288"],
     copts = ["-fno-access-control"],
     deps = [
         "//src/master/common:unittest",
+        "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
         "//src/master/config:nacos_config_client",
         "//src/master/config:registry_backend",
+        "//src/master/manager:startup_config_loader",
         "@httplib",
     ],
 )

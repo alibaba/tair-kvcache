@@ -1,5 +1,6 @@
 #include "src/master/config/coordination_nacos_backend.h"
 
+#include <ctime>
 #include <limits>
 
 #include "src/master/common/jsonizable.h"
@@ -29,28 +30,21 @@ struct CoordinationNacosBackend::Lease : Jsonizable {
     }
 };
 
-// Publish the endpoint together with ownership. A process restart must not
-// leave a new permanent config behind for each incarnation of a replica.
-ErrorCode CoordinationNacosBackend::SetNodeInfo(const std::string &id, const std::string &info) {
-    std::lock_guard guard(mutex_);
-    self_id_ = id;
-    self_info_ = info;
-    return EC_OK;
+namespace {
+constexpr std::string_view kNodePrefix = "_TAIR_KVCM_NODE_INFO_";
 }
 
-ErrorCode CoordinationNacosBackend::GetNodeInfo(const std::string &id, std::string &info) {
-    std::lock_guard guard(mutex_);
-    if (!id.empty() && id == self_id_) {
-        info = self_info_;
-        return EC_OK;
+int64_t CoordinationNacosBackend::LeaseTimeMs() {
+#ifdef __linux__
+    // A suspended machine can miss the entire term while a peer takes over.
+    timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        return -1;
     }
-    for (const auto &[key, seen] : observations_) {
-        if (seen.owner == id && !seen.endpoint.empty() && now_ms_() < seen.deadline_ms) {
-            info = seen.endpoint;
-            return EC_OK;
-        }
-    }
-    return EC_NOENT;
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#else
+    return TimestampUtil::GetSteadyTimeMs();
+#endif
 }
 
 CoordinationNacosBackend::Observation &CoordinationNacosBackend::ObserveLocked(const std::string &key) {
@@ -65,14 +59,18 @@ bool CoordinationNacosBackend::IsLeaseValid(const std::string &key) const {
     for (auto *seen = head_.load(std::memory_order_acquire); seen; seen = seen->next) {
         if (seen->key == key) {
             auto deadline = seen->local_deadline_ms.load(std::memory_order_acquire);
-            while (deadline && now_ms_() >= deadline) {
+            while (deadline) {
+                const auto now = now_ms_();
+                if (now >= 0 && now < deadline) {
+                    return true;
+                }
                 // Revoke only the expired deadline. If renewal won the race,
                 // compare_exchange reloads the deadline for the next check.
                 if (seen->local_deadline_ms.compare_exchange_strong(deadline, 0)) {
                     return false;
                 }
             }
-            return deadline != 0;
+            return false;
         }
     }
     return false;
@@ -101,11 +99,15 @@ ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, Lease &lea
         if (seen.local_epoch && (lease.epoch != seen.local_epoch || lease.owner != seen.owner)) {
             seen.local_deadline_ms.store(0, std::memory_order_release);
         }
+        const auto observed = now_ms_();
+        if (observed < 0) {
+            return EC_IO_ERROR;
+        }
         seen.version = row.version;
         seen.epoch = lease.epoch;
         seen.owner = lease.owner;
         seen.endpoint = lease.endpoint;
-        seen.deadline_ms = now_ms_() + lease.ttl_ms + lease.ttl_ms / 10;
+        seen.deadline_ms = observed + lease.ttl_ms + lease.ttl_ms / 10;
     }
     return EC_OK;
 }
@@ -114,6 +116,9 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
     std::lock_guard guard(mutex_);
     auto &seen = ObserveLocked(key);
     const auto now = now_ms_();
+    if (now < 0) {
+        return EC_IO_ERROR;
+    }
     if (now < seen.next_poll_ms) {
         return EC_PARTIAL_OK;
     }
@@ -127,7 +132,11 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
     if (seen.local_epoch == lease.epoch) {
         deadline = seen.local_deadline_ms.load(std::memory_order_relaxed);
     }
-    const auto remaining = deadline - now_ms_();
+    const auto after = now_ms_();
+    if (after < 0) {
+        return EC_IO_ERROR;
+    }
+    const auto remaining = deadline - after;
     if (lease.owner.empty() || remaining <= 0) {
         return EC_NOENT;
     }
@@ -144,6 +153,10 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     std::lock_guard guard(mutex_);
     auto &seen = ObserveLocked(key);
     const auto start = now_ms_();
+    if (start < 0) {
+        seen.local_deadline_ms.store(0, std::memory_order_release);
+        return EC_IO_ERROR;
+    }
     if (action == LeaseAction::Renew) {
         if (!epoch || epoch != seen.local_epoch || owner != seen.owner) {
             return EC_MISMATCH;
@@ -204,6 +217,10 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     // cannot restore an expired term, even if the server committed the write.
     const auto next = start + lease.ttl_ms;
     const auto now = now_ms_();
+    if (now < 0) {
+        seen.local_deadline_ms.store(0, std::memory_order_release);
+        return EC_IO_ERROR;
+    }
     if (action == LeaseAction::Renew) {
         auto deadline = seen.local_deadline_ms.load(std::memory_order_relaxed);
         if (now >= deadline || now >= next || !seen.local_deadline_ms.compare_exchange_strong(deadline, next)) {
@@ -251,6 +268,14 @@ ErrorCode CoordinationNacosBackend::SetValue(const std::string &key, const std::
     if (key.empty()) {
         return EC_BADARGS;
     }
+    // Publish discovery data with the lease instead of accumulating a
+    // permanent configuration for every incarnation of a node.
+    if (key.compare(0, kNodePrefix.size(), kNodePrefix) == 0) {
+        std::lock_guard guard(mutex_);
+        self_id_ = key.substr(kNodePrefix.size());
+        self_info_ = value;
+        return EC_OK;
+    }
     NacosConfigClient::Record row;
     auto ec = client_.Read("kv-" + key, row);
     if (ec != EC_OK && ec != EC_NOENT) {
@@ -270,6 +295,22 @@ ErrorCode CoordinationNacosBackend::CreateValue(const std::string &key, const st
 ErrorCode CoordinationNacosBackend::GetValue(const std::string &key, std::string &value) {
     if (key.empty()) {
         return EC_BADARGS;
+    }
+    if (key.compare(0, kNodePrefix.size(), kNodePrefix) == 0) {
+        std::lock_guard guard(mutex_);
+        const auto id = key.substr(kNodePrefix.size());
+        if (!id.empty() && id == self_id_) {
+            value = self_info_;
+            return EC_OK;
+        }
+        const auto now = now_ms_();
+        for (const auto &[name, seen] : observations_) {
+            if (seen.owner == id && !seen.endpoint.empty() && now >= 0 && now < seen.deadline_ms) {
+                value = seen.endpoint;
+                return EC_OK;
+            }
+        }
+        return EC_NOENT;
     }
     NacosConfigClient::Record row;
     auto ec = client_.Read("kv-" + key, row);

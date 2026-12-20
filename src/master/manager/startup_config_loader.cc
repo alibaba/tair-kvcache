@@ -6,6 +6,8 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/config/registry_nacos_backend.h"
+#include "src/master/data_storage/data_storage_manager.h"
 
 namespace kv_cache_manager {
 
@@ -86,17 +88,15 @@ bool StartupConfigLoader::Init(std::shared_ptr<RegistryManager> registry_manager
 
 bool StartupConfigLoader::Load(const std::string &startup_config_file) {
     std::string config_str;
-    const bool durable = registry_manager_->RequiresFullRecovery();
-    if (durable) {
-        auto ec = registry_manager_->LoadStartupState(config_str);
-        if (ec == EC_OK && config_str.empty()) {
-            return true;
-        }
-        if (ec != EC_OK && ec != EC_NOENT) {
-            return false;
-        }
+    auto *storage = registry_manager_->nacos_;
+    auto ec = storage ? storage->ReadStartup(config_str) : EC_NOENT;
+    if (ec == EC_EXIST) {
+        return true;
     }
-    const bool resuming = !config_str.empty();
+    if (ec != EC_NOENT && ec != EC_OK) {
+        return false;
+    }
+    const bool resuming = ec == EC_OK;
     if (!resuming && !startup_config_file.empty()) {
         std::ifstream ifs(startup_config_file, std::ios::in | std::ios::binary);
         if (!ifs) {
@@ -118,11 +118,26 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
     RequestContext empty_context("system_startup");
     const auto &storage_config = startup_config.storage_config();
     const auto &instance_group = startup_config.instance_group();
-    auto ec = durable
-                  ? registry_manager_->PrepareStartupStorage(
-                        &empty_context, storage_config, instance_group, resuming ? "" : startup_config.ToJsonString())
-                  : registry_manager_->AddStorage(&empty_context, storage_config);
-    if (ec != EC_OK && (durable || ec != EC_EXIST)) {
+    if (storage) {
+        std::string invalid;
+        if (!storage_config.ValidateRequiredFields(invalid) ||
+            !instance_group.quota().ValidateRequiredFields(invalid) || instance_group.name().empty()) {
+            KVCM_LOG_ERROR("Invalid startup configuration: %s", invalid.c_str());
+            return false;
+        }
+        auto existing =
+            registry_manager_->data_storage_manager()->GetDataStorageBackend(storage_config.global_unique_name());
+        if (existing && !resuming) {
+            return false;
+        }
+        ec = existing
+                 ? EC_OK
+                 : registry_manager_->CommitStorage(
+                       &empty_context, storage_config, &instance_group, resuming ? "" : startup_config.ToJsonString());
+    } else {
+        ec = registry_manager_->AddStorage(&empty_context, storage_config);
+    }
+    if (ec != EC_OK && (storage || ec != EC_EXIST)) {
         KVCM_LOG_ERROR("Register storage failed, storage_uniq_name=[%s], error_code=[%d]",
                        storage_config.global_unique_name().c_str(),
                        ec);
@@ -135,7 +150,7 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
                        ec);
         return false;
     }
-    return !durable || registry_manager_->SaveStartupState("") == EC_OK;
+    return !storage || storage->FinishBootstrap() == EC_OK;
 }
 
 } // namespace kv_cache_manager
