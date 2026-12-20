@@ -6,7 +6,6 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/config/registry_manager.h"
-#include "src/master/data_storage/data_storage_manager.h"
 
 namespace kv_cache_manager {
 
@@ -116,23 +115,19 @@ bool StartupConfigLoader::Load(const std::string &startup_config_file) {
         KVCM_LOG_ERROR("Parse startup config failed");
         return false;
     }
-    // Save the parsed seed before either write. A successor can finish an
-    // interrupted bootstrap without access to this replica's startup file.
-    if (durable && !resuming && registry_manager_->SaveStartupState(startup_config.ToJsonString()) != EC_OK) {
-        return false;
-    }
     RequestContext empty_context("system_startup");
-    auto storage_config = startup_config.storage_config();
-    const bool has_storage = durable && registry_manager_->data_storage_manager()->GetDataStorageBackend(
-                                            storage_config.global_unique_name());
-    auto ec = has_storage ? EC_OK : registry_manager_->AddStorage(&empty_context, storage_config);
-    if (ec != ErrorCode::EC_OK && ec != ErrorCode::EC_EXIST) {
+    const auto &storage_config = startup_config.storage_config();
+    const auto &instance_group = startup_config.instance_group();
+    auto ec = durable
+                  ? registry_manager_->PrepareStartupStorage(
+                        &empty_context, storage_config, instance_group, resuming ? "" : startup_config.ToJsonString())
+                  : registry_manager_->AddStorage(&empty_context, storage_config);
+    if (ec != EC_OK && (durable || ec != EC_EXIST)) {
         KVCM_LOG_ERROR("Register storage failed, storage_uniq_name=[%s], error_code=[%d]",
                        storage_config.global_unique_name().c_str(),
                        ec);
         return false;
     }
-    auto instance_group = startup_config.instance_group();
     ec = registry_manager_->CreateInstanceGroup(&empty_context, instance_group);
     if (ec != ErrorCode::EC_OK && ec != ErrorCode::EC_EXIST) {
         KVCM_LOG_ERROR("Create instance group failed, instance_group_name=[%s], error_code=[%d]",

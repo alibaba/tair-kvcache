@@ -861,6 +861,48 @@ ErrorCode RegistryManager::LoadStartupState(std::string &pending) {
     return EC_OK;
 }
 
+ErrorCode RegistryManager::PrepareStartupStorage(RequestContext *request_context,
+                                                 const StorageConfig &config,
+                                                 const InstanceGroup &group,
+                                                 const std::string &new_seed) {
+    std::string invalid_fields;
+    if (!config.ValidateRequiredFields(invalid_fields) || !group.quota().ValidateRequiredFields(invalid_fields) ||
+        group.name().empty()) {
+        KVCM_LOG_ERROR("Invalid startup storage or group [%s]: %s", group.name().c_str(), invalid_fields.c_str());
+        return EC_BADARGS;
+    }
+
+    // Automatic quotas depend on the opened backend. Check them before
+    // persisting anything, and leave previously recovered storage untouched.
+    const auto &name = config.global_unique_name();
+    const bool recovered = data_storage_manager_->GetDataStorageBackend(name) != nullptr;
+    if (!recovered) {
+        auto ec = data_storage_manager_->RegisterStorage(request_context, name, config);
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    auto ec = EC_OK;
+    if (!ValidateAutomaticQuota(group, invalid_fields)) {
+        KVCM_LOG_ERROR("Invalid startup quota: %s", invalid_fields.c_str());
+        ec = EC_BADARGS;
+    } else if (!new_seed.empty()) {
+        // Save the validated seed before either registry write so a successor
+        // can finish bootstrap without this replica's startup file.
+        ec = SaveStartupState(new_seed);
+    }
+    if (recovered) {
+        return ec;
+    }
+    if (ec == EC_OK) {
+        ec = UpsertRegistryField(kRegistryStorageKey, name, &config);
+    }
+    if (ec != EC_OK && data_storage_manager_->UnRegisterStorage(name) != EC_OK) {
+        KVCM_LOG_ERROR("Failed to roll back startup storage [%s]", name.c_str());
+    }
+    return ec;
+}
+
 ErrorCode RegistryManager::SaveStartupState(const std::string &pending) {
     if (pending.empty()) {
         return storage_->Save(kStartupKey, {{"complete", "1"}});

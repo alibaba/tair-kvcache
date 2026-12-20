@@ -194,6 +194,31 @@ TEST_F(NacosBackendTest, LateSuccessCannotReviveExpiredLease) {
     EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
 }
 
+TEST_F(NacosBackendTest, ReaderRechecksDeadlineAfterConcurrentRenewal) {
+    std::atomic<bool> pause{false};
+    std::promise<void> sampled;
+    std::promise<void> resume_reader;
+    CoordinationNacosBackend backend([&] {
+        if (pause.exchange(false)) {
+            sampled.set_value();
+            resume_reader.get_future().wait_for(std::chrono::seconds(5));
+        }
+        return now.load();
+    });
+    ASSERT_EQ(EC_OK, backend.Init(StandardUri(uri)));
+    ASSERT_EQ(EC_OK, backend.TryLock("key", "owner", 30000));
+    now += 29000;
+    pause = true;
+    auto reader = std::async(std::launch::async, [&] { return backend.IsLeaseValid("key"); });
+    ASSERT_EQ(std::future_status::ready, sampled.get_future().wait_for(std::chrono::seconds(2)));
+    ASSERT_EQ(EC_OK, backend.RenewLock("key", "owner", 30000));
+    now += 1000; // Only the deadline sampled by the reader has expired.
+    resume_reader.set_value();
+    EXPECT_TRUE(reader.get());
+    now += 29000;
+    EXPECT_FALSE(backend.IsLeaseValid("key"));
+}
+
 TEST_F(NacosBackendTest, ReadersRejectExpiryWhileRenewalIsInFlight) {
     auto backend = MakeBackend();
     ASSERT_EQ(EC_OK, backend->TryLock("a", "owner", 30000));

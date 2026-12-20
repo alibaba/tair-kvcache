@@ -65,16 +65,14 @@ bool CoordinationNacosBackend::IsLeaseValid(const std::string &key) const {
     for (auto *seen = head_.load(std::memory_order_acquire); seen; seen = seen->next) {
         if (seen->key == key) {
             auto deadline = seen->local_deadline_ms.load(std::memory_order_acquire);
-            if (!deadline) {
-                return false;
+            while (deadline && now_ms_() >= deadline) {
+                // Revoke only the expired deadline. If renewal won the race,
+                // compare_exchange reloads the deadline for the next check.
+                if (seen->local_deadline_ms.compare_exchange_strong(deadline, 0)) {
+                    return false;
+                }
             }
-            if (now_ms_() < deadline) {
-                return true;
-            }
-            // An expired term cannot be revived by a paused renewal thread.
-            // Never clear a newer deadline installed after our load.
-            seen->local_deadline_ms.compare_exchange_strong(deadline, 0);
-            return false;
+            return deadline != 0;
         }
     }
     return false;

@@ -44,6 +44,10 @@ public:
     // EC_NOENT means uninitialized. EC_OK with no pending config means complete.
     ErrorCode LoadStartupState(std::string &pending);
     ErrorCode SaveStartupState(const std::string &pending);
+    ErrorCode PrepareStartupStorage(RequestContext *request_context,
+                                    const StorageConfig &config,
+                                    const InstanceGroup &group,
+                                    const std::string &new_seed);
     ErrorCode DoCleanup();
 
 public:
