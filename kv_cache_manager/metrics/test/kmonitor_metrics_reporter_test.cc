@@ -58,12 +58,20 @@ void CaptureInstanceMetadataMetrics(kmonitor::MutableMetric *metric, const kmoni
 }
 
 thread_local std::map<std::string, double> reported_executor_metrics;
+thread_local std::map<std::string, std::map<MetricsTags, double>> reported_reclaim_metrics;
 thread_local std::vector<double> reported_body_budget_rejections;
 
 void CaptureExecutorMetrics(kmonitor::MutableMetric *metric, const kmonitor::MetricsTags *, double value) {
     const auto offset = metric->metric_name_.find("service.request_");
     if (offset != std::string::npos) {
         reported_executor_metrics[metric->metric_name_.substr(offset)] = value;
+    }
+}
+
+void CaptureReclaimMetrics(kmonitor::MutableMetric *metric, const kmonitor::MetricsTags *tags, double value) {
+    const auto offset = metric->metric_name_.find("cache_reclaimer.");
+    if (offset != std::string::npos && tags) {
+        reported_reclaim_metrics[metric->metric_name_.substr(offset)][tags->GetTagsMap()] = value;
     }
 }
 
@@ -317,6 +325,26 @@ TEST_F(KmonitorMetricsReporterTest, TestReportPerQuery) {
         collector2.Init();
         EXPECT_NO_FATAL_FAILURE(reporter_->ReportPerQuery(&collector));
     }
+}
+
+TEST_F(KmonitorMetricsReporterTest, ReclaimDeleteCountersPreserveOutcomeAndReason) {
+    Stub stub;
+    auto report = static_cast<void (kmonitor::MutableMetric::*)(const kmonitor::MetricsTags *, double)>(
+        &kmonitor::MutableMetric::Report);
+    stub.set(report, CaptureReclaimMetrics);
+    const MetricsTags cleaned{{"outcome", "storage_failed"}};
+    const MetricsTags failed{{"reason", "protocol_rejected"}};
+    const MetricsTags retained{{"reason", "cancelled"}};
+    metrics_registry_->GetCounter("cache_reclaimer.delete_result_locations", cleaned) += 10;
+    metrics_registry_->GetCounter("cache_reclaimer.delete_result_bytes", cleaned) += 80;
+    metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", failed) += 12;
+    metrics_registry_->GetCounter("cache_reclaimer.free_busy_retained_location_count", retained) += 2;
+    reported_reclaim_metrics.clear();
+    reporter_->ReportInterval();
+    EXPECT_DOUBLE_EQ(10, reported_reclaim_metrics["cache_reclaimer.delete_result_locations"][cleaned]);
+    EXPECT_DOUBLE_EQ(80, reported_reclaim_metrics["cache_reclaimer.delete_result_bytes"][cleaned]);
+    EXPECT_DOUBLE_EQ(12, reported_reclaim_metrics["cache_reclaimer.delete_failed_specs"][failed]);
+    EXPECT_DOUBLE_EQ(2, reported_reclaim_metrics["cache_reclaimer.free_busy_retained_location_count"][retained]);
 }
 
 TEST_F(KmonitorMetricsReporterTest, ExecutorWindowMetricsAndCumulativeCountersReachKmonitor) {

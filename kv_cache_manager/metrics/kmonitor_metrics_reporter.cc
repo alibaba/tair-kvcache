@@ -153,6 +153,10 @@ struct KmonitorMetricsReporter::Context {
     DECLARE_METRICS(cache_reclaimer, location_submit_count);
     DECLARE_METRICS(cache_reclaimer, block_del_count);
     DECLARE_METRICS(cache_reclaimer, location_del_count);
+    DECLARE_METRICS(cache_reclaimer, delete_result_locations);
+    DECLARE_METRICS(cache_reclaimer, delete_result_bytes);
+    DECLARE_METRICS(cache_reclaimer, delete_failed_specs);
+    DECLARE_METRICS(cache_reclaimer, free_busy_retained_location_count);
     DECLARE_METRICS(cache_reclaimer, credit_timeout_count);
     DECLARE_METRICS(cache_reclaimer, pending_limit_reject_count);
     DECLARE_METRICS(cache_reclaimer, duplicate_pending_location_filtered_count);
@@ -497,6 +501,10 @@ bool KmonitorMetricsReporter::InitMetrics() {
     REGISTER_GAUGE_METRIC(cache_reclaimer, location_submit_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, block_del_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, location_del_count);
+    REGISTER_GAUGE_METRIC(cache_reclaimer, delete_result_locations);
+    REGISTER_GAUGE_METRIC(cache_reclaimer, delete_result_bytes);
+    REGISTER_GAUGE_METRIC(cache_reclaimer, delete_failed_specs);
+    REGISTER_GAUGE_METRIC(cache_reclaimer, free_busy_retained_location_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, credit_timeout_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, pending_limit_reject_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, duplicate_pending_location_filtered_count);
@@ -1188,6 +1196,14 @@ void KmonitorMetricsReporter::ReportInterval() {
         report_registry_metric(ctx_->service_request_queue_wait_seconds_count_metrics.get(),
                                "service.request_queue_wait_seconds_count");
 
+        report_registry_metric(ctx_->cache_reclaimer_delete_result_locations_metrics.get(),
+                               "cache_reclaimer.delete_result_locations");
+        report_registry_metric(ctx_->cache_reclaimer_delete_result_bytes_metrics.get(),
+                               "cache_reclaimer.delete_result_bytes");
+        report_registry_metric(ctx_->cache_reclaimer_delete_failed_specs_metrics.get(),
+                               "cache_reclaimer.delete_failed_specs");
+        report_registry_metric(ctx_->cache_reclaimer_free_busy_retained_location_count_metrics.get(),
+                               "cache_reclaimer.free_busy_retained_location_count");
         report_registry_metric(ctx_->cache_gc_scan_round_count_metrics.get(), "cache_gc.scan_round_count");
         report_registry_metric(ctx_->cache_manager_group_reference_capacity_metrics.get(),
                                "cache_manager_group.reference_capacity");

@@ -4062,7 +4062,10 @@ TEST_F(CacheReclaimerTest, GroupSwitchChangesNewSelectionsAndKeepsTheOriginalRes
     group->set_adaptive_reclaim_enabled(false);
     ASSERT_TRUE(select());
     EXPECT_EQ(2u, ids.at(0).size());
-    EXPECT_EQ(0u, selection.demand.retry_bytes);
+    EXPECT_GT(selection.demand.retry_bytes, 0u);
+    auto fixed = admission.TryReserve(DeleteSource::Reclaimer, selection.demand);
+    ASSERT_TRUE(fixed && fixed->protocol);
+    EXPECT_FALSE(fixed->protocol->on_feedback);
     EXPECT_TRUE(pending->Active());
     group->set_adaptive_reclaim_enabled(true);
     ASSERT_TRUE(select());
