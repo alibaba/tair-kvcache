@@ -1837,6 +1837,26 @@ TEST_F(FreeBusyDeleteTest, RepeatedBusyRetriesAtTheConfiguredCapAndHonorsLongerB
     EXPECT_TRUE(Locations(1).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, ReadOnlyAfterBusyRetainsTargetsBeforeAndAtExpiry) {
+    for (const bool expire : {false, true}) {
+        const int64_t key = expire ? 2 : 1;
+        auto backend = Backend("t", {{ScriptedReply::kBusy, expire ? UINT64_MAX : 1}, {ScriptedReply::kSuccess}});
+        SetLocation(key, "target", type, {"pace://t/" + std::to_string(key) + "?size=8"});
+        const auto used = indexer->GetStorageUsageByType(type);
+        auto req = Evict(key, {"target"});
+        // Switch to read-only after Busy. An oversized retry hint takes the expiry path immediately.
+        req.free_busy->on_feedback = [backend](const std::string &, uint64_t) { backend->read_only = true; };
+        EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+        EXPECT_EQ(1u, backend->calls.size());
+        const auto remaining = Locations(key);
+        EXPECT_TRUE(remaining.count("target") && remaining.at("target")->status() == CLS_DELETING);
+        EXPECT_EQ(used, indexer->GetStorageUsageByType(type));
+        EXPECT_EQ(0u, resources->reserved.load());
+    }
+    EXPECT_EQ(2u, Retained("backend_unavailable"));
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+}
+
 TEST_F(FreeBusyDeleteTest, ExpiredBusyRetryRechecksTheOriginalBackendBeforeCleanup) {
     for (const bool replace : {false, true}) {
         auto original = Backend("t", {{ScriptedReply::kBusy, UINT64_MAX}});

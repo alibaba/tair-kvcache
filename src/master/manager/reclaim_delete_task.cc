@@ -468,6 +468,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     dispatch_failure_reason = "backend_changed";
                     return {};
                 }
+                if (!current->Writable()) {
+                    dispatch_failure_reason = "backend_unavailable";
+                    return {};
+                }
                 if (const char *reason = stop_reason()) {
                     dispatch_failure_reason = reason;
                     return {};
@@ -568,6 +572,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
         const auto backend = storage->GetDataStorageBackend(name);
         if (!backend || backend != original_backend.lock() || !backend->SupportsAdaptiveReclaim()) {
             Stop(backend ? "backend_changed" : "backend_unavailable");
+            return;
+        }
+        if (!backend->Writable()) {
+            Stop("backend_unavailable");
             return;
         }
         for (auto &[id, specs] : records) {
