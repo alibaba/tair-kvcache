@@ -88,7 +88,8 @@ bool NacosConfigClient::CheckConfig(const std::string &coordination,
 }
 
 ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
-    if (!ValidUri(uri.ToUriString())) {
+    const auto uri_str = uri.ToUriString();
+    if (!ValidUri(uri_str)) {
         return EC_BADARGS;
     }
     host_ = uri.GetHostName();
@@ -100,8 +101,7 @@ ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
     const auto cluster = uri.GetParam("cluster_name");
     port_ = static_cast<int>(uri.GetPort());
     prefix_ = "kvcm-" + std::to_string(cluster.size()) + "-" + Encode(cluster) + "-";
-    context_ = "endpoint=" + host_ + ":" + std::to_string(port_) + " cluster=" + cluster +
-               " namespace=" + (namespace_id_.empty() ? "public" : namespace_id_) + " group=" + group_;
+    context_ = "uri[" + uri_str + "]";
     // Some gateways silently strip casMd5. Test a deliberately wrong token
     // on a dedicated record before allowing writes to a lease or registry.
     constexpr char probe[] = "cas-probe";

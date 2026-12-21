@@ -31,18 +31,15 @@ RegistryStorageBackendFactory::CreateAndInitStorageBackend(const std::string &re
     }
     const auto ec = storage_backend->Init(standard_uri);
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry storage backend init failed type=%s endpoint=%s:%ld cluster=[%s] "
-                       "namespace=[%s] group=[%s] ec=%d",
+        KVCM_LOG_ERROR("registry storage backend init failed, type[%s], uri[%s], ec[%d]",
                        standard_uri.GetProtocol().c_str(),
-                       standard_uri.GetHostName().c_str(),
-                       standard_uri.GetPort(),
-                       standard_uri.GetParam("cluster_name").c_str(),
-                       standard_uri.GetParam("namespace_id").c_str(),
-                       standard_uri.GetParam("group").c_str(),
+                       registry_storage_uri.c_str(),
                        ec);
         return nullptr;
     }
-    KVCM_LOG_INFO("registry storage backend create and init success, type[%s]", standard_uri.GetProtocol().c_str());
+    KVCM_LOG_INFO("registry storage backend create and init success, type[%s], uri[%s]",
+                  standard_uri.GetProtocol().c_str(),
+                  registry_storage_uri.c_str());
     return storage_backend;
 }
 } // namespace kv_cache_manager
