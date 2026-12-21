@@ -136,12 +136,7 @@ bool RegistryManager::ValidateGroupStorages(const InstanceGroup &group,
                                             const std::shared_ptr<DataStorageBackend> &staged) const {
     const auto manager = data_storage_manager();
     const auto associated = GetQuotaStorageNames(group);
-    for (const auto &name : associated) {
-        if ((!staged || name != staged->GetStorageConfig().global_unique_name()) && !manager->GetStorageConfig(name)) {
-            invalid_fields += "{missing storage: " + name + "}";
-            return false;
-        }
-    }
+    // Candidates can be provisioned after the group. Only registered backends have capabilities to check.
     for (const auto &quota : group.quota().quota_config()) {
         if (!quota.automatic()) {
             continue;
@@ -226,12 +221,6 @@ ErrorCode RegistryManager::DisableStorage(RequestContext *request_context, const
 ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const std::string &global_unique_name) {
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
-    for (const auto &[name, group] : instance_group_configs_) {
-        if (GetQuotaStorageNames(*group).count(global_unique_name)) {
-            PREFIX_LOG_S(WARN, "storage is referenced by group [%s]", name.c_str());
-            return EC_BADARGS;
-        }
-    }
     auto ec = DeleteRegistryField(kRegistryStorageKey, global_unique_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "delete storage failed");
     ec = data_storage_manager_->UnRegisterStorage(global_unique_name);
@@ -738,12 +727,6 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
             !group->quota().ValidateRequiredFields(invalid)) {
             KVCM_LOG_ERROR("Invalid instance group [%s]", name.c_str());
             return EC_CONFIG_ERROR;
-        }
-        for (const auto &storage : GetQuotaStorageNames(*group)) {
-            if (!snapshot.storages.count(storage)) {
-                KVCM_LOG_ERROR("Missing storage [%s] for group [%s]", storage.c_str(), name.c_str());
-                return EC_CONFIG_ERROR;
-            }
         }
         group_configs.emplace(name, std::move(group));
     }

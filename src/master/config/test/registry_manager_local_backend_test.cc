@@ -751,51 +751,45 @@ TEST_F(RegistryManagerLocalBackendTest, TestDoCleanupCompleteness) {
     ASSERT_TRUE(storage_configs_after.empty()) << "data_storage_manager_ should have no storages after cleanup";
 }
 
-TEST_F(RegistryManagerLocalBackendTest, RejectDanglingReferencesBeforeCommit) {
+TEST_F(RegistryManagerLocalBackendTest, LiveInstancesRequireTheirGroupButStorageCandidatesMayArriveLater) {
     ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
     auto *ctx = request_context_.get();
     CreateInstanceGroup("g");
     auto group = *registry_manager_->GetInstanceGroupConfig("g");
     group.set_version(1);
     group.set_storage_candidates({"store"});
-    EXPECT_NE(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
-    AddNfsStorage("store", 1);
     ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    AddNfsStorage("store", 1);
     RegisterInstance("g", "live");
     EXPECT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "g"));
-    EXPECT_NE(EC_OK, registry_manager_->RemoveStorage(ctx, "store"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveStorage(ctx, "store"));
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     EXPECT_TRUE(registry_manager_->GetInstanceInfo(ctx, "live"));
     ASSERT_EQ(EC_OK, registry_manager_->RemoveInstance(ctx, "g", "live"));
     ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "g"));
-    ASSERT_EQ(EC_OK, registry_manager_->RemoveStorage(ctx, "store"));
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("g"));
 }
 
-TEST_F(RegistryManagerLocalBackendTest, ConcurrentGroupUpdateAndStorageRemovalNeverLeaveDanglingReferences) {
+TEST_F(RegistryManagerLocalBackendTest, ConcurrentRegistrationAndGroupRemovalPreserveRequiredReferences) {
     ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
-    auto *ctx = request_context_.get();
     CreateInstanceGroup("g");
-    AddNfsStorage("store", 1);
-    auto group = *registry_manager_->GetInstanceGroupConfig("g");
-    group.set_version(1);
-    group.set_storage_candidates({"store"});
     std::promise<void> start;
-    auto update = std::async(std::launch::async, [&] {
-        RequestContext writer("group_update");
+    auto registration = std::async(std::launch::async, [&] {
+        RequestContext writer("register");
         start.get_future().wait();
-        return registry_manager_->UpdateInstanceGroup(&writer, group, 0);
+        return registry_manager_->RegisterInstance(&writer, "g", "live", 1024, {LocationSpecInfo()}, {}, {}, 0);
     });
     start.set_value();
-    const bool removed = registry_manager_->RemoveStorage(ctx, "store") == EC_OK;
-    EXPECT_NE(removed, update.get() == EC_OK);
+    auto *ctx = request_context_.get();
+    const bool removed = registry_manager_->RemoveInstanceGroup(ctx, "g") == EC_OK;
+    EXPECT_NE(removed, registration.get() == EC_OK);
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
-    EXPECT_EQ(removed, registry_manager_->GetInstanceGroupConfig("g")->storage_candidates().empty());
-    EXPECT_EQ(!removed, registry_manager_->data_storage_manager()->GetStorageConfig("store").has_value());
+    EXPECT_EQ(!removed, bool(registry_manager_->GetInstanceGroupConfig("g")));
+    EXPECT_EQ(!removed, bool(registry_manager_->GetInstanceInfo(ctx, "live")));
 }
 
 TEST_F(RegistryManagerLocalBackendTest, IncompleteRegistryRequiresFreshRecovery) {
@@ -823,11 +817,6 @@ TEST_F(RegistryManagerLocalBackendTest, IncompleteRegistryRequiresFreshRecovery)
     ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "other", groups.at("g")));
     reject();
     ASSERT_EQ(EC_OK, store->DeleteField("instance_group", "other"));
-    InstanceGroup group;
-    ASSERT_TRUE(group.FromJsonString(groups.at("g")));
-    group.set_storage_candidates({"missing"});
-    ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "g", group.ToJsonString()));
-    reject();
     ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "g", groups.at("g")));
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     EXPECT_TRUE(registry_manager_->IsRecoverComplete());
