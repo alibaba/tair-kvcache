@@ -1257,7 +1257,10 @@ TEST_F(KvMetaManagerTest, RemoveRetainsAllocationAndReportsMissingGraceGroup) {
     Commit(kDefaultInstance, "group-race", 31);
     const auto before = pace_backend_->delete_count();
     policy_backend->after_sync = [&]() {
-        ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        ASSERT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        // Admin protects live references. Inject the missing group directly to exercise defensive cleanup.
+        std::unique_lock lock(registry_manager_->mutex_);
+        registry_manager_->instance_group_configs_.erase("default");
     };
 
     EXPECT_EQ(EC_ERROR, manager_->Remove(&context_, kDefaultInstance, {"group-race"}));

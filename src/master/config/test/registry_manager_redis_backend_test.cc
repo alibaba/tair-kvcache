@@ -82,6 +82,25 @@ void RegistryManagerRedisBackendTest::RegisterInstance(const std::string &instan
     ASSERT_EQ(EC_OK, ec);
 }
 
+TEST_F(RegistryManagerRedisBackendTest, StorageCandidatesCanBeProvisionedAfterRecovery) {
+    ASSERT_TRUE(InitRegistryManager());
+    auto *ctx = request_context_.get();
+    CreateInstanceGroup("legacy");
+    auto group = *registry_manager_->GetInstanceGroupConfig("legacy");
+    group.set_storage_candidates({"later"});
+    group.set_version(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    RegisterInstance("legacy", "live");
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(ctx, "live"));
+    EXPECT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "legacy"));
+    AddStorage("later");
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveStorage(ctx, "later"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstance(ctx, "legacy", "live"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "legacy"));
+}
+
 TEST_F(RegistryManagerRedisBackendTest, RejectsIncompleteRegistryAndRetriesStartupAfterRepair) {
     const auto uri = redis_test::Uri(
         "test_redis_user:test_redis_password", redis_test::kRegistryManagerDb, "cluster_name=complete_recovery");
