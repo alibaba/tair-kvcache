@@ -64,9 +64,11 @@ ErrorCode RegistryNacosBackend::Read(size_t slot, Bucket &bucket, std::string &v
     return EC_OK;
 }
 
-ErrorCode RegistryNacosBackend::BeginRecovery(const std::function<bool()> &active) {
+ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup) {
     std::lock_guard guard(mutex_);
-    active_ = active;
+    lease_ = std::move(lease);
+    startup = {Startup::Empty, {}};
+    claimed_.clear();
     confirmed_.clear();
     prefetched_.clear();
     writer_ = StringUtil::GenerateRandomString(32);
@@ -79,9 +81,10 @@ ErrorCode RegistryNacosBackend::BeginRecovery(const std::function<bool()> &activ
     // Fence every bucket before loading any of them. A previous writer's
     // delayed CAS cannot overwrite the new owner's revision. Never physically
     // delete a bucket: Nacos can insert a missing row even with a stale MD5.
+    std::vector<Table> snapshot(kSlots);
     for (size_t slot = 0; slot < kSlots; ++slot) {
-        ec = Update(slot, {}, true);
-        if (ec == EC_NOENT && bootstrap && (!active_ || active_())) {
+        ec = Update(slot, {}, &snapshot[slot]);
+        if (ec == EC_NOENT && bootstrap && lease_.IsValid()) {
             Bucket empty;
             empty.writer = writer_;
             empty.revision = StringUtil::GenerateRandomString(32);
@@ -91,13 +94,40 @@ ErrorCode RegistryNacosBackend::BeginRecovery(const std::function<bool()> &activ
             return ec;
         }
     }
-    if (active_ && !active_()) {
+    if (!lease_.IsValid()) {
         return EC_MISMATCH;
     }
-    return bootstrap ? client_.CompareExchange(kLayout, "", kFormat) : EC_OK;
+    if (bootstrap) {
+        ec = client_.CompareExchange(kLayout, "", kFormat);
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    for (auto key : {"storage", "instance_group", "account", kStartup}) {
+        auto &table = snapshot[Slot(key)];
+        if (auto it = table.find(key); it != table.end()) {
+            confirmed_[key] = it->second;
+        }
+    }
+    if (auto marker = confirmed_.extract(kStartup); marker) {
+        if (marker.mapped().size() != 1) {
+            return EC_CONFIG_ERROR;
+        }
+        const auto &[key, value] = *marker.mapped().begin();
+        if (key == "complete" && value == "1") {
+            startup.state = Startup::Complete;
+        } else if (key == "pending" && !value.empty()) {
+            startup = {Startup::Pending, value};
+        } else {
+            return EC_CONFIG_ERROR;
+        }
+    }
+    claimed_ = std::move(snapshot);
+    return EC_OK;
 }
 
-ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCode(Table &)> &change, bool claim) {
+ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCode(Table &)> &change, Table *claim) {
+    claimed_.clear();
     if (writer_.empty()) {
         return EC_MISMATCH;
     }
@@ -108,15 +138,8 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
         if (ec != EC_OK) {
             return ec;
         }
-        if ((active_ && !active_()) || (!claim && bucket.writer != writer_)) {
+        if (!lease_.IsValid() || (!claim && bucket.writer != writer_)) {
             return EC_MISMATCH;
-        }
-        if (claim) {
-            for (auto key : {"storage", "instance_group", "account"}) {
-                if (auto it = bucket.table.find(key); it != bucket.table.end()) {
-                    confirmed_[key] = it->second;
-                }
-            }
         }
         if (change) {
             ec = change(bucket.table);
@@ -132,10 +155,12 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
             // Only this exact publication (including its unique revision) can
             // confirm a lost acknowledgement. Never replay an ambiguous write.
             NacosConfigClient::Record committed;
-            if (client_.Read(BucketKey(slot), committed) == EC_OK && committed.content == content &&
-                (!active_ || active_())) {
-                return EC_OK;
+            if (client_.Read(BucketKey(slot), committed) == EC_OK && committed.content == content && lease_.IsValid()) {
+                ec = EC_OK;
             }
+        }
+        if (ec == EC_OK && claim) {
+            *claim = std::move(bucket.table);
         }
         if (ec != EC_MISMATCH) {
             return ec;
@@ -147,8 +172,20 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
 ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexcept {
     std::lock_guard guard(mutex_);
     out.clear();
+    std::vector<Table> snapshot;
+    if (!lease_.IsValid()) {
+        return EC_MISMATCH;
+    }
     if (key == kIndex) {
+        snapshot.swap(claimed_);
         prefetched_.clear();
+    } else if (!claimed_.empty() && Metadata(key)) {
+        const auto it = confirmed_.find(key);
+        if (it == confirmed_.end()) {
+            return EC_NOENT;
+        }
+        out = it->second;
+        return EC_OK;
     } else if (auto detail = prefetched_.extract(key); detail) {
         out.insert(std::move(detail));
         return EC_OK;
@@ -158,14 +195,18 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
     bool found = false;
     for (size_t slot = first; slot < end; ++slot) {
         Bucket bucket;
-        std::string version;
-        auto ec = Read(slot, bucket, version);
-        if (ec == EC_NOENT && writer_.empty()) {
-            continue;
-        }
-        if (ec != EC_OK || (!writer_.empty() && writer_ != bucket.writer)) {
-            out.clear();
-            return EC_IO_ERROR;
+        if (!snapshot.empty()) {
+            bucket.table = std::move(snapshot[slot]);
+        } else {
+            std::string version;
+            auto ec = Read(slot, bucket, version);
+            if (ec == EC_NOENT && writer_.empty()) {
+                continue;
+            }
+            if (ec != EC_OK || (!writer_.empty() && writer_ != bucket.writer)) {
+                out.clear();
+                return EC_IO_ERROR;
+            }
         }
         auto it = bucket.table.find(key);
         if (it != bucket.table.end()) {
@@ -201,29 +242,15 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
     return found ? EC_OK : EC_NOENT;
 }
 
-ErrorCode RegistryNacosBackend::ReadStartup(std::string &seed) {
-    Fields state;
-    auto ec = Load(kStartup, state);
-    if (ec != EC_OK) {
-        return ec;
+ErrorCode RegistryNacosBackend::SaveStartup(const Startup &startup) {
+    if (startup.state == Startup::Complete) {
+        return Save(kStartup, {{"complete", "1"}});
     }
-    if (state.size() != 1) {
-        return EC_CONFIG_ERROR;
+    if (startup.state != Startup::Pending || startup.seed.empty()) {
+        return EC_BADARGS;
     }
-    const auto &[key, value] = *state.begin();
-    if (key == "complete" && value == "1") {
-        return EC_EXIST;
-    }
-    if (key != "pending" || value.empty()) {
-        return EC_CONFIG_ERROR;
-    }
-    seed = value;
-    return EC_OK;
+    return Save(kStartup, {{"pending", startup.seed}});
 }
-
-ErrorCode RegistryNacosBackend::StartBootstrap(const std::string &seed) { return Save(kStartup, {{"pending", seed}}); }
-
-ErrorCode RegistryNacosBackend::FinishBootstrap() { return Save(kStartup, {{"complete", "1"}}); }
 
 ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value) noexcept {
     std::lock_guard guard(mutex_);

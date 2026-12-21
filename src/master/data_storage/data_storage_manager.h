@@ -48,6 +48,18 @@ public:
     ErrorCode DisableStorage(const std::string &name);
     ErrorCode
     RegisterStorage(RequestContext *request_context, const std::string &name, const StorageConfig &storage_config);
+    // A prepared backend is never visible before installation. Dropping it
+    // closes the candidate, swapping it closes the previous backend instead.
+    struct PreparedStorage {
+        PreparedStorage() = default;
+        PreparedStorage(const PreparedStorage &) = delete;
+        PreparedStorage &operator=(const PreparedStorage &) = delete;
+        ~PreparedStorage();
+        std::shared_ptr<DataStorageBackend> backend;
+    };
+    ErrorCode PrepareStorage(RequestContext *ctx, const StorageConfig &config, PreparedStorage &prepared);
+    void InstallStorage(PreparedStorage &&prepared);
+
     ErrorCode UnRegisterStorage(const std::string &name);
     ErrorCode DoCleanup();
 
@@ -107,9 +119,7 @@ public:
     void RecordWriteBytes(const std::string &unique_name, std::uint64_t bytes);
 
 private:
-    friend class RegistryManager;
     std::shared_ptr<DataStorageBackend> CreateStorageBackend(const DataStorageType &type);
-    void InstallStorage(const std::string &name, std::shared_ptr<DataStorageBackend> backend);
     std::string ToString(DataStorageType type);
 
 private:

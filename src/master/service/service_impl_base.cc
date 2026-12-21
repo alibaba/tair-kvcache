@@ -9,7 +9,9 @@ void ServiceImplBase::DisableLeaderOnlyRequests() {
     KVCM_LOG_INFO("Service stopped accepting new leader-only requests");
 }
 
-void ServiceImplBase::EnableLeaderOnlyRequests() {
+void ServiceImplBase::EnableLeaderOnlyRequests(LeaseTerm lease) {
+    std::unique_lock lock(state_mutex_);
+    lease_ = std::move(lease);
     is_accepting_leader_only_requests_.store(true, std::memory_order_release);
     KVCM_LOG_INFO("Service started accepting new leader-only requests");
 }
@@ -24,7 +26,7 @@ void ServiceImplBase::WaitForAllLeaderOnlyRequestsToComplete() {
 bool ServiceImplBase::CheckAndIncrementRequestCount(bool is_leader_only) {
     std::shared_lock<std::shared_mutex> lock(state_mutex_);
     if (is_leader_only) {
-        if (!AcceptingLeaderRequests()) {
+        if (!is_accepting_leader_only_requests_.load(std::memory_order_acquire) || !lease_.IsValid()) {
             return false;
         }
         active_leader_only_request_count_.fetch_add(1, std::memory_order_relaxed);

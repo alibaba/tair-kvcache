@@ -119,39 +119,50 @@ ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
                                               const StorageConfig &storage_config) {
     SPAN_TRACER(request_context);
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
-    const std::string &trace_id = request_context->trace_id();
     if (storage_map_.find(name) != storage_map_.end()) {
         KVCM_LOG_WARN("RegisterStorage failed, name: %s already exist", name.c_str());
         return EC_EXIST;
     }
-    std::shared_ptr<DataStorageBackend> storage_backend = CreateStorageBackend(storage_config.type());
-    if (storage_backend == nullptr) {
-        KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, create storage backend failed",
-                      name.c_str(),
-                      static_cast<uint8_t>(storage_config.type()));
-        return EC_ERROR;
-    }
-    auto ec = storage_backend->Open(storage_config, trace_id);
+    PreparedStorage prepared;
+    auto ec = PrepareStorage(request_context, storage_config, prepared);
     if (ec != EC_OK) {
-        KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, open storage backend failed with error code: %d",
-                      name.c_str(),
-                      static_cast<uint8_t>(storage_config.type()),
-                      ec);
         return ec;
     }
+    storage_map_[name] = std::move(prepared.backend);
     KVCM_LOG_INFO("RegisterStorage success, name: %s", name.c_str());
-    storage_map_[name] = storage_backend;
-    return ec;
+    return EC_OK;
 }
 
-void DataStorageManager::InstallStorage(const std::string &name, std::shared_ptr<DataStorageBackend> backend) {
-    {
-        std::unique_lock lock(rw_lock_);
-        storage_map_[name].swap(backend);
-    }
+DataStorageManager::PreparedStorage::~PreparedStorage() {
     if (backend && backend->Close() != EC_OK) {
-        KVCM_LOG_WARN("Failed to close replaced storage [%s]", name.c_str());
+        KVCM_LOG_WARN("Failed to close storage backend");
     }
+}
+
+ErrorCode DataStorageManager::PrepareStorage(RequestContext *ctx,
+                                             const StorageConfig &config,
+                                             PreparedStorage &prepared) {
+    auto backend = CreateStorageBackend(config.type());
+    if (!backend) {
+        KVCM_LOG_WARN("Cannot create storage backend, type: %d", static_cast<int>(config.type()));
+        return EC_ERROR;
+    }
+    auto ec = backend->Open(config, ctx->trace_id());
+    if (ec != EC_OK) {
+        KVCM_LOG_WARN("Cannot open storage [%s], ec=%d", config.global_unique_name().c_str(), ec);
+        return ec;
+    }
+    prepared.backend = std::move(backend);
+    return EC_OK;
+}
+
+void DataStorageManager::InstallStorage(PreparedStorage &&prepared) {
+    const auto &config = prepared.backend->GetStorageConfig();
+    if (!config.is_available()) {
+        prepared.backend->SetAvailable(false);
+    }
+    std::unique_lock lock(rw_lock_);
+    storage_map_[config.global_unique_name()].swap(prepared.backend);
 }
 
 ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {

@@ -366,8 +366,8 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
 
 TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     std::vector<std::pair<uint64_t, bool>> reports;
-    elector->ConfigureFencedElection([]() -> bool { throw std::runtime_error("recover failed"); },
-                                        [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
+    elector->ConfigurePromotion([]() -> bool { throw std::runtime_error("recover failed"); },
+                                [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
     Acquire();
     Reconcile();
     ASSERT_EQ(2u, reports.size());

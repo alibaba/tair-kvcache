@@ -11,7 +11,7 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
-#include "src/master/config/registry_nacos_backend.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/config/registry_storage_backend_factory.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
@@ -166,71 +166,60 @@ bool RegistryManager::Init() {
                        registry_storage_uri_.c_str());
         return false;
     }
-    nacos_ = dynamic_cast<RegistryNacosBackend *>(storage_.get());
     KVCM_LOG_INFO("registry manager init and recover success, storage uri[%s]", registry_storage_uri_.c_str());
     return true;
 }
 
-// Legacy UpdateStorage already holds mutex_ while calling RemoveStorage.
-// Nacos commits replacements directly and serializes all storage mutations.
+// A conditional write must serialize checking the previous resource, the
+// remote CAS and the local swap. Legacy updates already hold mutex_.
 std::unique_lock<std::shared_mutex> RegistryManager::LockStorageMutation() {
-    return nacos_ ? std::unique_lock(mutex_) : std::unique_lock<std::shared_mutex>();
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (storage_->write_mode == RegistryStorageBackend::WriteMode::Conditional) {
+        lock.lock();
+    }
+    return lock;
 }
 
-// Called with exclusive ownership of registry mutations (or during bootstrap,
-// before admission). Never publish an unopened backend or remove the old one
-// before its replacement is durable.
-ErrorCode RegistryManager::CommitStorage(RequestContext *ctx,
-                                         const StorageConfig &config,
-                                         const InstanceGroup *bootstrap,
-                                         const std::string &seed) {
-    const auto &name = config.global_unique_name();
-    auto backend = data_storage_manager_->CreateStorageBackend(config.type());
-    if (!backend) {
-        return EC_BADARGS;
-    }
-    auto ec = backend->Open(config, ctx->trace_id());
-    if (ec != EC_OK) {
-        return ec;
-    }
-    std::string invalid;
-    if (bootstrap && !ValidateAutomaticQuota(*bootstrap, invalid, backend)) {
-        KVCM_LOG_ERROR("Invalid startup quota: %s", invalid.c_str());
-        ec = EC_BADARGS;
-    } else if (!seed.empty()) {
-        ec = nacos_->StartBootstrap(seed);
-    }
-    if (ec == EC_OK) {
-        ec = UpsertRegistryField(kRegistryStorageKey, name, &config);
-    }
-    if (ec != EC_OK) {
-        if (backend->Close() != EC_OK) {
-            KVCM_LOG_WARN("Failed to close staged storage [%s]", name.c_str());
+ErrorCode RegistryManager::CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed) {
+    DataStorageManager::PreparedStorage prepared;
+    auto ec = data_storage_manager_->PrepareStorage(ctx, config, prepared);
+    RETURN_IF_EC_NOT_OK(ec);
+    if (seed) {
+        std::string invalid;
+        if (!ValidateAutomaticQuota(seed->instance_group(), invalid, prepared.backend)) {
+            KVCM_LOG_ERROR("Invalid startup quota: %s", invalid.c_str());
+            return EC_BADARGS;
         }
-        return ec;
+        ec = storage_->SaveStartup({Startup::Pending, seed->ToJsonString()});
+        RETURN_IF_EC_NOT_OK(ec);
     }
-    if (!config.is_available()) {
-        backend->SetAvailable(false);
-    }
-    data_storage_manager_->InstallStorage(name, std::move(backend));
+    ec = UpsertRegistryField(kRegistryStorageKey, config.global_unique_name(), &config);
+    RETURN_IF_EC_NOT_OK(ec);
+    data_storage_manager_->InstallStorage(std::move(prepared));
     return EC_OK;
 }
 
-ErrorCode RegistryManager::AddStorage(RequestContext *request_context, const StorageConfig &storage_config) {
-    const auto &trace_id = request_context->request_id();
-    const auto &global_unique_name = storage_config.global_unique_name();
-    if (nacos_) {
-        std::unique_lock lock(mutex_);
-        return data_storage_manager_->GetDataStorageBackend(global_unique_name)
-                   ? EC_EXIST
-                   : CommitStorage(request_context, storage_config);
+ErrorCode RegistryManager::WriteStorage(RequestContext *ctx, const StorageConfig &config, bool replace) {
+    const auto &name = config.global_unique_name();
+    if (storage_->write_mode == RegistryStorageBackend::WriteMode::Conditional) {
+        const bool exists = data_storage_manager_->GetDataStorageBackend(name) != nullptr;
+        if (exists != replace) {
+            return exists ? EC_EXIST : EC_NOENT;
+        }
+        return CommitStorage(ctx, config);
     }
-    auto ec = UpsertRegistryField(kRegistryStorageKey, global_unique_name, &storage_config);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "upsert storage failed");
-    ec = data_storage_manager_->RegisterStorage(request_context, global_unique_name, storage_config);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "add storage failed");
-    PREFIX_LOG_S(INFO, "add storage OK");
-    return ec;
+    if (replace) {
+        auto ec = RemoveStorage(ctx, name);
+        RETURN_IF_EC_NOT_OK(ec);
+    }
+    auto ec = UpsertRegistryField(kRegistryStorageKey, name, &config);
+    RETURN_IF_EC_NOT_OK(ec);
+    return data_storage_manager_->RegisterStorage(ctx, name, config);
+}
+
+ErrorCode RegistryManager::AddStorage(RequestContext *request_context, const StorageConfig &storage_config) {
+    auto lock = LockStorageMutation();
+    return WriteStorage(request_context, storage_config, false);
 }
 
 ErrorCode RegistryManager::EnableStorage(RequestContext *request_context, const std::string &global_unique_name) {
@@ -299,16 +288,7 @@ ErrorCode RegistryManager::UpdateStorage(RequestContext *request_context,
             return EC_BADARGS;
         }
     }
-    if (nacos_) {
-        return current_backend ? CommitStorage(request_context, storage_config) : EC_NOENT;
-    }
-    // 重建期间短暂不可用
-    auto ec = RemoveStorage(request_context, global_unique_name);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "update storage failed: remove storage failed");
-    ec = AddStorage(request_context, storage_config);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "update storage failed: add storage failed");
-    PREFIX_LOG_S(INFO, "update storage OK");
-    return EC_OK;
+    return WriteStorage(request_context, storage_config, true);
 }
 
 std::pair<ErrorCode, std::vector<StorageConfig>> RegistryManager::ListStorage(RequestContext *request_context) {
@@ -898,17 +878,65 @@ ErrorCode RegistryManager::DoRecoverOnce() {
 
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
 
-ErrorCode RegistryManager::DoRecover(const std::function<bool()> &active) {
-    if (nacos_) {
-        auto ec = nacos_->BeginRecovery(active);
-        return ec == EC_OK ? DoRecoverOnce() : ec;
-    }
-    auto ec = DoRecoverOnce();
-    if (ec == EC_OK) {
+ErrorCode RegistryManager::Bootstrap(const Startup &startup, const std::string &file) {
+    if (startup.state == Startup::Complete) {
         return EC_OK;
     }
-    KVCM_LOG_WARN("registry manager DoRecover partially failed, starting retry loop in background");
-    StartRecoverRetryLoop();
+    StartupConfig config;
+    const bool resume = startup.state == Startup::Pending;
+    if (!(resume ? config.FromJsonString(startup.seed) : config.Load(file))) {
+        return EC_CONFIG_ERROR;
+    }
+    RequestContext ctx("system_startup");
+    const auto &storage = config.storage_config();
+    const auto &group = config.instance_group();
+    std::string invalid;
+    if (!storage.ValidateRequiredFields(invalid) || !group.quota().ValidateRequiredFields(invalid) ||
+        group.name().empty()) {
+        return EC_CONFIG_ERROR;
+    }
+    auto existing = data_storage_manager_->GetDataStorageBackend(storage.global_unique_name());
+    auto previous = GetInstanceGroupConfig(group.name());
+    // A partial seed may only complete the exact same records. Check both
+    // before persisting anything, including the initial pending marker.
+    if ((existing && (!resume || existing->GetStorageConfig().ToJsonString() != storage.ToJsonString())) ||
+        (previous && (!resume || previous->ToJsonString() != group.ToJsonString()))) {
+        return EC_MISMATCH;
+    }
+    if (!existing) {
+        auto ec = CommitStorage(&ctx, storage, resume ? nullptr : &config);
+        RETURN_IF_EC_NOT_OK(ec);
+    }
+    if (!previous) {
+        auto ec = CreateInstanceGroup(&ctx, group);
+        RETURN_IF_EC_NOT_OK(ec);
+    }
+    return storage_->SaveStartup({Startup::Complete, {}});
+}
+
+ErrorCode RegistryManager::DoRecover(LeaseTerm lease,
+                                     const std::optional<std::string> &startup_file) {
+    Startup startup;
+    auto ec = storage_->BeginRecovery(std::move(lease), startup);
+    RETURN_IF_EC_NOT_OK(ec);
+    ec = DoRecoverOnce();
+    if (startup.state != Startup::Local) {
+        if (ec == EC_OK && startup_file) {
+            ec = Bootstrap(startup, *startup_file);
+            recover_complete_.store(ec == EC_OK);
+        }
+        return ec;
+    }
+    if (ec != EC_OK) {
+        KVCM_LOG_WARN("registry manager DoRecover partially failed, starting retry loop in background");
+        StartRecoverRetryLoop();
+    }
+    if (startup_file && !startup_loaded_) {
+        startup_loaded_ = true;
+        if (!StartupConfig::LoadLocal(*startup_file, *this)) {
+            KVCM_LOG_ERROR("Startup loader failed");
+        }
+    }
     return EC_OK;
 }
 
