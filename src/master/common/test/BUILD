@@ -1,6 +1,15 @@
 package(default_visibility = ["//visibility:private"])
 
 cc_test(
+    name = "lite_thread_pool_test",
+    srcs = ["lite_thread_pool_test.cc"],
+    deps = [
+        "//src/master/common:lite_thread_pool",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "bounded_parallel_test",
     srcs = ["bounded_parallel_test.cc"],
     deps = [
