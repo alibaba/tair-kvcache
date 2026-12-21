@@ -142,6 +142,20 @@ cc_test(
 )
 
 cc_test(
+    name = "ReplicationDedupBenchmark",
+    srcs = ["replication_dedup_benchmark.cc"],
+    copts = ["-fno-access-control"],
+    tags = ["manual"],
+    deps = [
+        "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/data_storage",
+        "//kv_cache_manager/manager:migration_manager",
+        "//kv_cache_manager/manager:replication_trigger",
+        "//kv_cache_manager/metrics:metrics_registry",
+    ],
+)
+
+cc_test(
     name = "MetaSearcherManagerTest",
     srcs = [
         "meta_searcher_manager_test.cc",
