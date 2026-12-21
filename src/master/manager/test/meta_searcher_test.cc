@@ -6106,6 +6106,117 @@ TEST_F(MetaSearcherTest, TestPrefixMatchMergesSpecsByStorageType) {
     }
 }
 
+// 副本复制旁路：合并结果的 id 带 "_merged" 后缀、并非持久化 location，不能作复制源
+// （BatchAddLocation 按 id 回查会 EC_NOENT）。out_source_candidates 必须给出合并前的
+// 真实候选（真实 id），供 ReplicationTrigger 使用。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesAreRealNotMerged) {
+    MetaSearcher::KeyVector keys = {51000, 51001};
+    std::vector<LocationSpec> specs_a = {MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///a/tp0")};
+    CacheLocationConstPtr loc_a =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs_a);
+    std::vector<LocationSpec> specs_b = {MetaSearcherTestHelper::CreateLocationSpec("tp1", "nfs:///b/tp1")};
+    CacheLocationConstPtr loc_b =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs_b);
+
+    std::vector<std::string> out_ids_a;
+    ASSERT_EQ(EC_OK,
+              BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_a, loc_a}, out_ids_a));
+    std::vector<std::string> out_ids_b;
+    ASSERT_EQ(EC_OK,
+              BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_b, loc_b}, out_ids_b));
+    std::vector<std::vector<MetaSearcher::LocationUpdateTask>> batch_tasks;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        batch_tasks.push_back({{out_ids_a[i], CLS_SERVING}, {out_ids_b[i], CLS_SERVING}});
+    }
+    std::vector<std::vector<ErrorCode>> update_results;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, batch_tasks, update_results));
+
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+
+    ASSERT_EQ(out_locations.size(), keys.size());
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // 返回值是合并结果（合成 id）；旁路给的是两个真实候选。
+        EXPECT_NE(out_locations[i]->id().find("_merged"), std::string::npos) << "key index " << i;
+        ASSERT_EQ(source_candidates[i].size(), 2u) << "key index " << i;
+        for (const auto &candidate : source_candidates[i]) {
+            ASSERT_TRUE(candidate != nullptr) << "key index " << i;
+            EXPECT_FALSE(candidate->id().empty()) << "key index " << i;
+            EXPECT_EQ(candidate->id().find("_merged"), std::string::npos) << "source must be a real location";
+        }
+    }
+}
+
+// 副本复制旁路：prefix-match 会丢弃被 mask 的 key、且只返回命中前缀，返回序列与原始 keys
+// 并不逐项对齐。out_source_candidates 必须按原始 keys 对齐：被 mask/未命中的 key 为空，
+// 命中的 key 落在其原始下标上（否则触发器会把副本建到错误的 block 上）。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesAlignToOriginalKeysWithMask) {
+    MetaSearcher::KeyVector keys = {52000, 52001, 52002};
+    std::vector<std::string> out_ids;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> specs = {
+            MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///loc" + std::to_string(i) + "/tp0")};
+        CacheLocationConstPtr loc =
+            MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+        std::vector<std::string> ids;
+        ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), {keys[i]}, {loc}, ids));
+        out_ids.push_back(ids[0]);
+        std::vector<std::vector<MetaSearcher::LocationUpdateTask>> tasks = {{{ids[0], CLS_SERVING}}};
+        std::vector<std::vector<ErrorCode>> res;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), {keys[i]}, tasks, res));
+    }
+
+    // 掩掉下标 0：查询从 52001 开始，命中前缀 {52001, 52002}，返回 2 项。
+    BlockMask mask = static_cast<size_t>(1);
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+    ASSERT_EQ(out_locations.size(), 2u);
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    EXPECT_TRUE(source_candidates[0].empty()) << "masked key must have no candidates";
+    ASSERT_EQ(source_candidates[1].size(), 1u);
+    ASSERT_EQ(source_candidates[2].size(), 1u);
+    EXPECT_EQ(source_candidates[1][0]->id(), out_ids[1]) << "candidates must align to original key 52001";
+    EXPECT_EQ(source_candidates[2][0]->id(), out_ids[2]) << "candidates must align to original key 52002";
+}
+
+// 同 storage 两个 location 持完全相同的 spec：合并后仅 winner 贡献 spec，另一个健康全副本
+// 不得进入复制源（否则会触发冗余的第 3 副本拷贝）。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesExcludeNonContributors) {
+    MetaSearcher::KeyVector keys = {53000};
+    std::vector<LocationSpec> specs = {MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///full/tp0"),
+                                       MetaSearcherTestHelper::CreateLocationSpec("tp1", "nfs:///full/tp1")};
+    CacheLocationConstPtr loc_full =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    CacheLocationConstPtr loc_dup =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    std::vector<std::string> ids_full;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_full}, ids_full));
+    std::vector<std::string> ids_dup;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_dup}, ids_dup));
+    std::vector<std::vector<MetaSearcher::LocationUpdateTask>> tasks = {
+        {{ids_full[0], CLS_SERVING}, {ids_dup[0], CLS_SERVING}}};
+    std::vector<std::vector<ErrorCode>> res;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, tasks, res));
+
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    EXPECT_EQ(source_candidates[0].size(), 1u) << "identical-spec replica must not become a replication source";
+}
+
 TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
     const KeyVector keys{71, 72, 73};
     const auto serving = [](const std::string &id) {
