@@ -855,11 +855,16 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
 
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
+    std::unordered_map<std::string, bool> deferred_by_storage;
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::vector<MetaSearcher::LocationCASTask> cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_maps[block_key_idx]) {
             if (!loc_kv.second) {
                 continue;
+            }
+            if (ShouldDeferDelete(*loc_kv.second, deferred_by_storage, /*trim=*/true)) {
+                HandleErrorPromise(promise, EC_ERROR, "Storage still opening during instance cleanup");
+                return future;
             }
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
         }
@@ -1004,8 +1009,10 @@ bool SchedulePlanExecutor::FillActualTask(
     return true;
 }
 
-bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
-    const CacheLocation &location, std::unordered_map<std::string, bool> &read_only_by_storage) const {
+bool SchedulePlanExecutor::ShouldDeferDelete(const CacheLocation &location,
+                                             std::unordered_map<std::string, bool> &deferred_by_storage,
+                                             bool trim,
+                                             const DeleteReservation *reservation) const {
     if (!data_storage_manager_ || IsEventReportStorageType(location.type())) {
         return false;
     }
@@ -1017,17 +1024,26 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
             continue;
         }
         std::string storage_unique_name(hostname);
-        const auto memo = read_only_by_storage.find(storage_unique_name);
-        if (memo != read_only_by_storage.end()) {
+        const auto memo = deferred_by_storage.find(storage_unique_name);
+        if (memo != deferred_by_storage.end()) {
             if (memo->second) {
                 return true;
             }
             continue;
         }
         const auto backend = data_storage_manager_->GetDataStorageBackend(storage_unique_name);
-        const bool read_only = backend != nullptr && backend->InReadOnlyMode();
-        read_only_by_storage.emplace(std::move(storage_unique_name), read_only);
-        if (read_only) {
+        // A configured backend missing from the open set may still own physical data.
+        // If Open completed since selection, an adaptive backend needs a fresh reservation.
+        bool defer;
+        if (!backend) {
+            defer = data_storage_manager_->GetStorageConfig(storage_unique_name).has_value();
+        } else {
+            defer = (!trim && backend->InReadOnlyMode()) ||
+                    (reservation && backend->SupportsAdaptiveReclaim() &&
+                     reservation->ExpectedBackend(storage_unique_name).expired());
+        }
+        deferred_by_storage.emplace(std::move(storage_unique_name), defer);
+        if (defer) {
             return true;
         }
     }
@@ -1157,8 +1173,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::vector<const CacheLocationMap *> batch_snapshots;
-    size_t read_only_deferred_locations = 0;
-    std::unordered_map<std::string, bool> read_only_by_storage;
+    size_t deferred_locations = 0;
+    std::unordered_map<std::string, bool> deferred_by_storage;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
     // A null target list represents CacheMetaDelRequest and selects every non-deleting location.
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
@@ -1200,10 +1216,13 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             if (target_location_ids != nullptr && target_ids.find(location.id()) == target_ids.end()) {
                 continue;
             }
-            if (!trim && IsLocationBlockedByReadOnlyStorage(location, read_only_by_storage)) {
-                // Preserve the serving location until its backend is writable.
+            if (ShouldDeferDelete(location, deferred_by_storage, trim, reservation)) {
+                if (trim) {
+                    admission_result.result = MakeErrorResult(EC_ERROR, "Storage not ready for trim");
+                    return admission_result;
+                }
                 // Reclaim/GC can retry without hiding readable data.
-                ++read_only_deferred_locations;
+                ++deferred_locations;
                 continue;
             }
             std::string expected_location_value;
@@ -1241,12 +1260,12 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             batch_snapshots.push_back(&location_map);
         }
     }
-    if (read_only_deferred_locations > 0) {
+    if (deferred_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,
-                               "location delete deferred by read-only storage, instance[%s] deferred_locations[%zu] "
+                               "location delete deferred by storage, instance[%s] deferred_locations[%zu] "
                                "admitted_blocks[%zu]",
                                instance_id.c_str(),
-                               read_only_deferred_locations,
+                               deferred_locations,
                                batch_cas_tasks.size());
     }
     if (batch_cas_block_keys.empty()) {

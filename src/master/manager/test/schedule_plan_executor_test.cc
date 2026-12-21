@@ -1871,6 +1871,70 @@ TEST_F(FreeBusyDeleteTest, RepeatedBusyRetriesAtTheConfiguredCapAndHonorsLongerB
     EXPECT_TRUE(Locations(1).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, PendingStorageDefersWholeLocationsButNotHealthyNeighbors) {
+    const auto files = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto healthy = AddBackend("ready", files);
+    data_storage_manager_->pending_.try_emplace("opening");
+    SetLocation(1, "mixed", files, {"nfs://ready/1", "nfs://opening/1"});
+    SetLocation(1, "ok", files, {"nfs://ready/2"});
+    EXPECT_EQ(EC_OK, Run(Request(1, {"mixed", "ok"}, {})).status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://ready/2"}), DeletedUris(*healthy));
+    ASSERT_EQ(1u, Locations(1).count("mixed"));
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("mixed")->status());
+
+    data_storage_manager_->pending_.erase("opening");
+    auto restored = AddBackend("opening", files);
+    EXPECT_EQ(EC_OK, Run(Request(1, {"mixed"}, {})).status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://opening/1"}), DeletedUris(*restored));
+    EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, OpeningBetweenSelectionAndAdmissionRequiresFreshReservation) {
+    data_storage_manager_->pending_.try_emplace("pool");
+    SetLocation(1, "loc", type, {"pace://pool/1?node_id=1&alloc_generation=1&size=8"});
+    auto reserved = [&] {
+        auto req = Request(1, {"loc"}, {});
+        auto &admission = executor->Deletes();
+        req.demand.Add(
+            admission.Describe(*Locations(1).at("loc"), kTestInstanceName.size(), DeleteSource::GC, {}, req.demand));
+        req.reservation = admission.TryReserve(DeleteSource::GC, req.demand);
+        req.free_busy = req.reservation->protocol;
+        return req;
+    };
+    SetLocation(2, "pending", type, {"pace://pool/2?size=8"});
+    EXPECT_EQ(EC_OK, Run(Evict(2, {"pending"})).status);
+    EXPECT_EQ(1u, Locations(2).count("pending"));
+    auto stale = reserved();
+    data_storage_manager_->pending_.erase("pool");
+    auto pool = Backend("pool", {{ScriptedReply::kSuccess}});
+    EXPECT_EQ(EC_OK, Run(stale).status);
+    ASSERT_EQ(1u, Locations(1).count("loc"));
+    EXPECT_EQ(16u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("loc")->status());
+    EXPECT_EQ(0u, pool->ordinary_calls);
+    EXPECT_TRUE(pool->calls.empty());
+    EXPECT_EQ(EC_OK, Run(reserved()).status);
+    EXPECT_EQ(1u, pool->calls.size());
+    EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, TrimAndInstanceRemovalReportPendingStorageBeforeMarkingDeleting) {
+    data_storage_manager_->pending_.try_emplace("files");
+    const auto files = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    SetLocation(1, "file", files, {"nfs://files/1"});
+    CacheMetaDelRequest page{kTestInstanceName, {1}};
+    auto collect = [](std::future<PlanExecuteResult> future) { return future.get().status == EC_OK; };
+    EXPECT_NE(EC_OK, executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), collect));
+    EXPECT_NE(EC_OK, executor->Submit(page, indexer).get().status);
+    ASSERT_EQ(1u, Locations(1).count("file"));
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("file")->status());
+    data_storage_manager_->pending_.erase("files");
+    auto opened = AddBackend("files", files);
+    EXPECT_EQ(EC_OK, executor->Submit(page, indexer).get().status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/1"}), DeletedUris(*opened));
+    EXPECT_TRUE(Locations(1).empty());
+}
+
 TEST_F(FreeBusyDeleteTest, ReadOnlyBeforeAdmissionDefersButAfterAdmissionOnlyStopsFree) {
     auto backend = Backend("pool", {});
     SetLocation(1, "loc", type, {"pace://pool/7?node_id=1&alloc_generation=1&size=8"});
