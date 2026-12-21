@@ -29,12 +29,24 @@ bundle_files(
     prefix = "etc",
 )
 
+filegroup(
+    name = "empty_extra_scripts",
+    srcs = [],
+)
+
+label_flag(
+    name = "extra_bin_scripts",
+    build_setting_default = ":empty_extra_scripts",
+    visibility = ["//visibility:public"],
+)
+
 bundle_files(
     name = "pkg_script",
     srcs = [
         "//package/script:decode_stack_trace_script",
         "//package/script:start_server_script",
         "//package/script:start_server_spectrum_script",
+        ":extra_bin_scripts",
     ],
     prefix = "bin",
 )

@@ -78,6 +78,7 @@ The embedding root supplies its own compiler configuration and final linkage.
 | Client SDK extension | `//kv_cache_manager/client/src/internal/sdk:sdk_extension_impl` |
 | Service discovery | `//src/master/common:service_discovery_extension_impl` |
 | Metrics reporter | `//src/master/metrics:reporter_extension` |
+| Extra package launcher scripts | `//package:extra_bin_scripts` |
 
 For example, an extension project with `//extensions:process_extension` uses:
 
