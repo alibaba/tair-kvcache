@@ -41,7 +41,6 @@
 #include "src/master/manager/migration_manager.h"
 #include "src/master/manager/reclaimer_task_supervisor.h"
 #include "src/master/manager/schedule_plan_executor.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
@@ -745,22 +744,16 @@ public:
 
         std::shared_ptr<InstanceInfo> instance_info = std::make_shared<InstanceInfo>(
             "test_quota_group", "default", "test_instance", 64, createLocationSpecInfos(), createModelDeployment());
+        EXPECT_TRUE(registry_manager_->Init());
+        EXPECT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_["test_instance"] = instance_info;
-        registry_manager_->Init();
-        // Mark registry as recovered since data was injected directly (not via backend)
-        registry_manager_->recover_complete_.store(true);
         std::unique_ptr<CacheManager> cache_manager =
             std::make_unique<CacheManager>(metrics_registry, registry_manager_);
 
         // Two workers let the trim tests fill both the executor and its queue with eight pages.
         EXPECT_TRUE(cache_manager->Init(/*schedule_plan_executor_thread_count=*/2));
 
-        // load first because we need default group
-        // in real usage, we load startup config after recover
-        StartupConfigLoader loader;
-        loader.Init(registry_manager_);
-        loader.Load("");
 
         EXPECT_EQ(EC_OK, cache_manager->DoRecover());
 

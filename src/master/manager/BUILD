@@ -26,7 +26,6 @@ cc_library(
         ":meta_searcher",
         ":migration_manager",
         ":reclaimer_task_supervisor",
-        ":startup_config_loader",
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
@@ -209,16 +208,6 @@ cc_library(
     deps = [
         ":schedule_plan_executor",
         "@havenask//aios/autil:lock_free",
-    ],
-)
-
-cc_library(
-    name = "startup_config_loader",
-    srcs = ["startup_config_loader.cc"],
-    hdrs = ["startup_config_loader.h"],
-    deps = [
-        "//src/master/config",
-        "//src/master/data_storage",
     ],
 )
 

@@ -14,7 +14,6 @@ cc_test(
         "//src/master/config:leader_elector_base",
         "//src/master/config:nacos_config_client",
         "//src/master/config:registry_backend",
-        "//src/master/manager:startup_config_loader",
         "@httplib",
     ],
 )
@@ -28,6 +27,7 @@ cc_binary(
     deps = [
         "//src/master/common:redis_client_ext",
         "//src/master/common:unittest",
+        "//src/master/config:registry_backend",
         "//src/master/config:coordination_backend",
     ],
 )

@@ -14,16 +14,16 @@ class RegistryStorageBackend {
 public:
     virtual ~RegistryStorageBackend() {}
 
+    using Fields = std::map<std::string, std::string>;
     struct Startup {
         enum State {
-            Local,
             Empty,
             Pending,
             Complete
-        } state = Local;
+        } state = Empty;
         std::string seed;
+        ErrorCode Decode(const Fields &fields);
     };
-    using Fields = std::map<std::string, std::string>;
     struct Snapshot {
         Fields storages, accounts, groups, instances;
         std::vector<std::string> retired;
@@ -32,7 +32,7 @@ public:
 
     // One promotion owns the result. An error invalidates the entire snapshot.
     virtual ErrorCode LoadAll(LeaseTerm, Snapshot &out);
-    virtual ErrorCode SaveStartup(const Startup &) { return EC_UNIMPLEMENTED; }
+    ErrorCode SaveStartup(const Startup &startup);
 
     virtual ErrorCode Init(const StandardUri &standard_uri) noexcept = 0;
     virtual ErrorCode Load(const std::string &key, std::map<std::string, std::string> &out_value) noexcept = 0;

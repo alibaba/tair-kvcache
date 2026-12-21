@@ -22,7 +22,6 @@
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/migration_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
@@ -70,15 +69,13 @@ public:
         md.set_tp_size(1);
         auto instance_info =
             std::make_shared<InstanceInfo>("test_quota_group", "default", kInstance, 64, spec_infos, md);
+        ASSERT_TRUE(registry_manager_->Init());
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_[kInstance] = instance_info;
-        registry_manager_->Init();
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init());
-        StartupConfigLoader loader;
-        loader.Init(registry_manager_);
-        loader.Load("");
         ASSERT_EQ(EC_OK, cache_manager_->DoRecover());
         cache_manager_->migration_manager()->DebugEnableCopySubmissionsForTest();
 

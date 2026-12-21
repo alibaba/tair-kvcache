@@ -5,6 +5,7 @@
 #include "src/master/common/redis_client_ext.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/coordination_redis_backend.h"
+#include "src/master/config/registry_redis_backend.h"
 
 namespace kv_cache_manager {
 
@@ -51,6 +52,31 @@ TEST_F(CoordinationRedisEpochClusterTest, EpochLeaseUsesOneSlotAndFencesPrevious
             ASSERT_EQ(EC_OK, client.Pttl(backend.GetRedisEpochKey(key), ttl));
             EXPECT_EQ(-1, ttl);
         }
+    }
+}
+
+TEST_F(CoordinationRedisEpochClusterTest, RegistrySeedReceiptsShareEachDataSlot) {
+    using Startup = RegistryStorageBackend::Startup;
+    for (const auto &cluster : {"demo", "{demo}", "{}demo", "demo}", "{demo"}) {
+        const auto uri = StandardUri::FromUri(uri_ + "&cluster_name=" + cluster);
+        RegistryRedisBackend first, next;
+        ASSERT_EQ(EC_OK, first.Init(uri));
+        ASSERT_EQ(EC_OK, next.Init(uri));
+        ASSERT_EQ(EC_OK, first.SaveStartup({Startup::Pending, "seed"}));
+        RegistryStorageBackend::Snapshot snapshot;
+        ASSERT_EQ(EC_OK, next.LoadAll({}, snapshot));
+        ASSERT_EQ(Startup::Pending, snapshot.startup.state);
+        for (auto key : {"storage", "instance_group"}) {
+            ASSERT_EQ(EC_OK, next.UpsertField(key, "a", "original"));
+        }
+        ASSERT_EQ(EC_OK, next.SaveStartup({Startup::Complete, {}}));
+        for (auto key : {"storage", "instance_group"}) {
+            ASSERT_EQ(EC_OK, next.DeleteField(key, "a"));
+            EXPECT_EQ(EC_MISMATCH, first.UpsertField(key, "a", "original"));
+        }
+        ASSERT_EQ(EC_OK, first.LoadAll({}, snapshot));
+        EXPECT_EQ(Startup::Complete, snapshot.startup.state);
+        EXPECT_TRUE(snapshot.storages.empty() && snapshot.groups.empty());
     }
 }
 

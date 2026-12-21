@@ -70,7 +70,7 @@ cc_library(
         ":nacos_config_client",
         "//src/master/common",
         "//src/master/common:concurrent_hash_map",
-        "//src/master/common:redis_client",
+        "//src/master/common:redis_client_ext",
     ],
 )
 

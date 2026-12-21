@@ -155,7 +155,7 @@ Server::Init()
 **OnBecomeLeader（晋升为 Leader）：**
 
 1. 一次读取完整 Registry，校验存储、账号、实例组、实例索引和详情。损坏、必要引用缺失或写入隔离失败时拒绝晋升。
-2. 启动配置加载（首次启动时加载 startup_config）
+2. 根据 Registry 状态执行[首次初始化或中断续做](../configuration.md#registry-首次初始化与升级)。已完成的 Registry 不再读取启动文件。
 3. CacheManager 数据恢复（重建缓存索引）
 4. 恢复 CacheReclaimer（缓存回收线程）
 5. 通过 RunIfCurrentPromotionValid 校验持锁轮次与租约后，启用业务请求
@@ -287,7 +287,7 @@ message NodeEndpoint {
 |---|---|---|
 | `kvcm.coordination.uri` | 空（单节点模式） | 协调后端 URI。为空时使用内存后端（单节点）。旧配置名 `kvcm.distributed_lock.uri` 向后兼容。 |
 | `kvcm.leader_elector.node_id` | 自动生成 | 节点标识。不指定则自动生成（格式：`{host}:{admin_http_port}_{随机串}`）。 |
-| `kvcm.leader_elector.lease_ms` | 10000 | 租约时间（毫秒）。 |
+| `kvcm.leader_elector.lease_ms` | 30000 | 租约时间（毫秒）。Redis 可配置更短，Nacos 最小 30000。 |
 | `kvcm.leader_elector.loop_interval_ms` | 100 | 选主循环间隔。建议 < lease_ms / 10。 |
 | `kvcm.service.advertised_host` | 空（自动检测） | 对外广告的主机地址。为空时使用 NetUtil::GetLocalIp()。 |
 
@@ -327,7 +327,7 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 1. Leader 停止续约，租约在 `lease_ms` 后过期。
 2. Follower 的 LeaderLock 线程检测到锁未被持有，`TryLock` 成功。
 3. 新 Leader 执行 OnBecomeLeader 回调，恢复数据后开始服务。
-4. **故障转移时间** ≈ `lease_ms`（最差情况）。
+4. Redis 的剩余锁过期时间取决于上次续约。Nacos 备节点需连续观察同一版本至少 1.1 倍租期。重新竞选、恢复与重试也会影响切换耗时。
 
 ### 7.2 Leader 主动降级（Demote）
 

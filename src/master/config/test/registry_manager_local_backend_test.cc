@@ -69,6 +69,46 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 };
 
+TEST_F(RegistryManagerLocalBackendTest, BootstrapOnlyOnceAcrossEmptyColdRestart) {
+    const auto uri = "local://" + GetPrivateTestRuntimeDataPath() + "/seed.json";
+    RequestContext ctx("seed");
+    {
+        RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(manager.Init());
+        ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+        ASSERT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "default"));
+        ASSERT_EQ(EC_OK, manager.RemoveStorage(&ctx, "nfs_01"));
+    }
+    RegistryManager next(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(next.Init());
+    ASSERT_EQ(EC_OK, next.DoRecover({}, "missing-on-standby.json"));
+    EXPECT_TRUE(next.ListStorage(&ctx).second.empty());
+    EXPECT_FALSE(next.GetInstanceGroupConfig("default"));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, FailedPublishKeepsPendingSeed) {
+    const auto path = GetPrivateTestRuntimeDataPath() + "/publish.json";
+    const StandardUri uri("local://" + path);
+    using Startup = RegistryStorageBackend::Startup;
+    RegistryLocalBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init(uri));
+    ASSERT_EQ(EC_OK, backend.SaveStartup({Startup::Pending, "original"}));
+    std::filesystem::rename(path, path + ".old");
+    std::filesystem::create_directory(path);
+    EXPECT_EQ(EC_IO_ERROR, backend.SaveStartup({Startup::Complete, {}}));
+    std::filesystem::remove(path);
+    std::filesystem::rename(path + ".old", path);
+    RegistryLocalBackend cold;
+    ASSERT_EQ(EC_OK, cold.Init(uri));
+    for (auto *reader : {&backend, &cold}) {
+        RegistryStorageBackend::Snapshot snapshot;
+        ASSERT_EQ(EC_OK, reader->LoadAll({}, snapshot));
+        EXPECT_EQ(Startup::Pending, snapshot.startup.state);
+        EXPECT_EQ("original", snapshot.startup.seed);
+    }
+    EXPECT_EQ(EC_OK, cold.SaveStartup({Startup::Complete, {}}));
+}
+
 void RegistryManagerLocalBackendTest::SetUp() {
     metrics_registry_ = std::make_shared<MetricsRegistry>();
     request_context_ = std::make_shared<RequestContext>("test");

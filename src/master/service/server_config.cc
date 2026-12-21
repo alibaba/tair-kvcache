@@ -140,9 +140,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.leader_elector.lease_ms",
      [](const std::string &value, ServerConfig *config) {
-         config->leader_elector_lease_ms_ = std::stol(value);
-         config->explicit_lease_ = true;
-         return true;
+         size_t end = 0;
+         config->leader_elector_lease_ms_ = std::stol(value, &end);
+         return end == value.size();
      }},
     {"kvcm.leader_elector.loop_interval_ms",
      [](const std::string &value, ServerConfig *config) {
@@ -643,8 +643,11 @@ void ServerConfig::UpdateDefaultConfig() {
     prometheus_prefix_ = "kvcm";
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
-    leader_elector_lease_ms_ = 10000;
-    explicit_lease_ = false;
+    coordination_uri_.clear();
+    registry_storage_uri_.clear();
+    startup_config_.clear();
+    leader_elector_node_id_.clear();
+    leader_elector_lease_ms_ = 30000;
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
     schedule_plan_migration_worker_budget_ = 1;
@@ -800,18 +803,10 @@ bool ServerConfig::Check() {
         fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
         return false;
     }
-    if (nacos) {
-        if (!NacosConfigClient::ValidUri(coordination_uri_) || !NacosConfigClient::ValidUri(registry_storage_uri_)) {
-            fprintf(stderr, "Invalid Nacos URI or unsupported parameter\n");
-            return false;
-        }
-        if (!explicit_lease_) {
-            leader_elector_lease_ms_ = NacosConfigClient::kDefaultLeaseMs;
-        }
-        if (!NacosConfigClient::ValidLease(leader_elector_lease_ms_, leader_elector_loop_interval_ms_)) {
-            fprintf(stderr, "Invalid Nacos lease or election loop interval\n");
-            return false;
-        }
+    if (nacos &&
+        !NacosConfigClient::CheckConfig(
+            coordination_uri_, registry_storage_uri_, GetLeaderElectorLeaseMs(), leader_elector_loop_interval_ms_)) {
+        return false;
     }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory
     // falls back to local backend. No validation needed for empty value.

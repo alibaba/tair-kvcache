@@ -159,16 +159,13 @@ bool RegistryManager::ValidateGroupStorages(const InstanceGroup &group,
 bool RegistryManager::Init() {
     data_storage_manager_.reset(new DataStorageManager(metrics_registry_));
     storage_ = RegistryStorageBackendFactory::CreateAndInitStorageBackend(registry_storage_uri_);
-    if (!storage_) {
-        KVCM_LOG_ERROR("Registry initialization failed");
-        return false;
-    }
-    return true;
+    return storage_ != nullptr;
 }
 
 ErrorCode RegistryManager::CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed) {
     std::string invalid;
     if (!config.ValidateRequiredFields(invalid)) {
+        KVCM_LOG_WARN("Invalid storage=[%s] fields=[%s]", config.global_unique_name().c_str(), invalid.c_str());
         return EC_BADARGS;
     }
     DataStorageManager::PreparedStorage prepared;
@@ -222,7 +219,7 @@ ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const 
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
     auto ec = DeleteRegistryField(kRegistryStorageKey, global_unique_name);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "delete storage failed");
+    RETURN_IF_EC_NOT_OK(ec);
     ec = data_storage_manager_->UnRegisterStorage(global_unique_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "remove storage failed");
     PREFIX_LOG_S(INFO, "remove storage OK");
@@ -293,7 +290,7 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
+    RETURN_IF_EC_NOT_OK(ec);
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
     PREFIX_LOG_G(INFO, "create instance group OK");
     return EC_OK;
@@ -335,7 +332,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
+    RETURN_IF_EC_NOT_OK(ec);
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
     PREFIX_LOG_G(INFO, "update instance group OK");
     return EC_OK;
@@ -360,7 +357,7 @@ ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
     }
     // delete from storage backend
     auto ec = DeleteRegistryField(kRegistryGroupKey, instance_group_name);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "delete instance group failed");
+    RETURN_IF_EC_NOT_OK(ec);
     instance_group_configs_.erase(iter);
     PREFIX_LOG_G(INFO, "remove instance group OK");
     return EC_OK;
@@ -476,9 +473,9 @@ ErrorCode RegistryManager::RemoveInstance(RequestContext *request_context,
     }
     // first, delete instance id from instance key
     auto ec = DeleteRegistryField(kRegistryInstanceKey, instance_id);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "delete instance id failed");
+    RETURN_IF_EC_NOT_OK(ec);
     ec = DeleteRegistryField(instance_id, instance_id);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "delete instance info failed");
+    RETURN_IF_EC_NOT_OK(ec);
     instance_infos_.erase(instance_id);
     PREFIX_LOG_I(INFO, "remove instance OK");
     return EC_OK;
@@ -609,7 +606,7 @@ ErrorCode RegistryManager::AddAccount(RequestContext *request_context,
     }
     std::shared_ptr<Account> account = std::make_shared<Account>(user_name, password, role);
     auto ec = UpsertRegistryField(kRegistryAccountKey, user_name, account.get());
-    RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, ec, "upsert account failed");
+    RETURN_IF_EC_NOT_OK(ec);
     accounts_[user_name] = account;
     PREFIX_LOG_A(INFO, "add account OK");
     return EC_OK;
@@ -622,7 +619,7 @@ ErrorCode RegistryManager::DeleteAccount(RequestContext *request_context, const 
         RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, EC_NOENT, "delete account failed: account not found");
     }
     auto ec = DeleteRegistryField(kRegistryAccountKey, user_name);
-    RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, ec, "delete account failed");
+    RETURN_IF_EC_NOT_OK(ec);
     accounts_.erase(user_name);
     PREFIX_LOG_A(INFO, "delete account OK");
     return EC_OK;
@@ -671,7 +668,7 @@ ErrorCode
 RegistryManager::UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable) {
     const ErrorCode ec = storage_->UpsertField(key, id, jsonizable ? jsonizable->ToJsonString() : id);
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("Upsert %s to storage backend failed, id[%s], ec[%d]", key.c_str(), id.c_str(), ec);
+        KVCM_INTERVAL_LOG_WARN(30, "Registry upsert failed key=[%s] id=[%s] ec=%d", key.c_str(), id.c_str(), ec);
         return ec;
     }
     return EC_OK;
@@ -680,7 +677,7 @@ RegistryManager::UpsertRegistryField(const std::string &key, const std::string &
 ErrorCode RegistryManager::DeleteRegistryField(const std::string &key, const std::string &id) {
     const ErrorCode ec = storage_->DeleteField(key, id);
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("Delete field in %s from storage backend failed, id[%s], ec[%d]", key.c_str(), id.c_str(), ec);
+        KVCM_INTERVAL_LOG_WARN(30, "Registry delete failed key=[%s] id=[%s] ec=%d", key.c_str(), id.c_str(), ec);
         return ec;
     }
     return EC_OK;
@@ -707,7 +704,7 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
         std::string invalid;
         if (!config.FromJsonString(value) || config.global_unique_name() != name ||
             !config.ValidateRequiredFields(invalid)) {
-            KVCM_LOG_ERROR("Invalid storage [%s]", name.c_str());
+            KVCM_LOG_ERROR("Invalid registry storage=[%s] fields=[%s]", name.c_str(), invalid.c_str());
             return EC_CONFIG_ERROR;
         }
     }
@@ -725,7 +722,7 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
         std::string invalid;
         if (name.empty() || !group->FromJsonString(value) || group->name() != name || !group->cache_config() ||
             !group->quota().ValidateRequiredFields(invalid)) {
-            KVCM_LOG_ERROR("Invalid instance group [%s]", name.c_str());
+            KVCM_LOG_ERROR("Invalid registry group=[%s] fields=[%s]", name.c_str(), invalid.c_str());
             return EC_CONFIG_ERROR;
         }
         group_configs.emplace(name, std::move(group));
@@ -734,7 +731,9 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
         auto info = std::make_shared<InstanceInfo>();
         if (!info->FromJsonString(value) || info->instance_id() != id ||
             !group_configs.count(info->instance_group_name())) {
-            KVCM_LOG_ERROR("Invalid instance or missing group [%s]", id.c_str());
+            KVCM_LOG_ERROR("Invalid instance or missing group id=[%s] group=[%s]",
+                           id.c_str(),
+                           info->instance_group_name().c_str());
             return EC_CONFIG_ERROR;
         }
         if (info->state() == InstanceInfo::State::kDeleting) {
@@ -760,13 +759,23 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
 
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
 
-ErrorCode RegistryManager::Bootstrap(const Startup &startup, const std::string &file) {
+ErrorCode RegistryManager::Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file) {
+    const auto &startup = snapshot.startup;
     if (startup.state == Startup::Complete) {
         return EC_OK;
     }
-    StartupConfig config;
     const bool resume = startup.state == Startup::Pending;
+    // An unmarked, valid legacy registry is authoritative, even if an
+    // administrator removed either or both of the original seed records.
+    if (!resume && (!snapshot.storages.empty() || !snapshot.groups.empty() || !snapshot.accounts.empty() ||
+                    !snapshot.instances.empty() || !snapshot.retired.empty())) {
+        return storage_->SaveStartup({Startup::Complete, {}});
+    }
+    StartupConfig config;
     if (!(resume ? config.FromJsonString(startup.seed) : config.Load(file))) {
+        if (resume) {
+            KVCM_LOG_ERROR("Invalid pending registry seed, bytes=%zu", startup.seed.size());
+        }
         return EC_CONFIG_ERROR;
     }
     RequestContext ctx("system_startup");
@@ -774,15 +783,22 @@ ErrorCode RegistryManager::Bootstrap(const Startup &startup, const std::string &
     const auto &group = config.instance_group();
     std::string invalid;
     if (!storage.ValidateRequiredFields(invalid) || !group.quota().ValidateRequiredFields(invalid) ||
-        group.name().empty()) {
+        group.name().empty() || !group.cache_config()) {
+        KVCM_LOG_ERROR("Invalid startup storage=[%s] group=[%s] fields=[%s]",
+                       storage.global_unique_name().c_str(),
+                       group.name().c_str(),
+                       invalid.c_str());
         return EC_CONFIG_ERROR;
     }
     auto existing = data_storage_manager_->GetStorageConfig(storage.global_unique_name());
     auto previous = GetInstanceGroupConfig(group.name());
     // A partial seed may only complete the exact same records. Check both
     // before persisting anything, including the initial pending marker.
-    if ((existing && (!resume || existing->ToJsonString() != storage.ToJsonString())) ||
-        (previous && (!resume || previous->ToJsonString() != group.ToJsonString()))) {
+    if ((existing && existing->ToJsonString() != storage.ToJsonString()) ||
+        (previous && previous->ToJsonString() != group.ToJsonString())) {
+        KVCM_LOG_ERROR("Conflicting startup records storage=[%s] group=[%s]",
+                       storage.global_unique_name().c_str(),
+                       group.name().c_str());
         return EC_MISMATCH;
     }
     if (!existing) {
@@ -808,16 +824,8 @@ ErrorCode RegistryManager::DoRecover(LeaseTerm lease, const std::optional<std::s
         ec = Restore(snapshot);
     }
     RETURN_IF_EC_NOT_OK(ec);
-    const auto &startup = snapshot.startup;
-    if (startup.state == Startup::Local) {
-        if (startup_file && !startup_loaded_) {
-            startup_loaded_ = StartupConfig::LoadLocal(*startup_file, *this);
-            if (!startup_loaded_) {
-                ec = EC_CONFIG_ERROR;
-            }
-        }
-    } else if (startup_file || startup.state == Startup::Pending) {
-        ec = Bootstrap(startup, startup_file.value_or(""));
+    if (lease.IsValid() && (startup_file || snapshot.startup.state == Startup::Pending)) {
+        ec = Bootstrap(snapshot, startup_file.value_or(""));
     }
     if (ec != EC_OK || !lease.IsValid()) {
         DoCleanup();

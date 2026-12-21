@@ -81,7 +81,6 @@ bool Server::Init(const ServerConfig &config) {
     auto registry_storage_uri = config_.GetRegistryStorageUri();
     registry_manager_.reset(new RegistryManager(registry_storage_uri, metrics_registry_));
     if (!registry_manager_->Init()) {
-        KVCM_LOG_ERROR("registry manager init failed");
         return false;
     }
 
@@ -185,13 +184,13 @@ bool Server::OnBecomeLeader() {
     const auto term = leader_elector_->CurrentTerm();
     ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager recover failed");
+        KVCM_LOG_ERROR("registry_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
 
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager recover failed");
+        KVCM_LOG_ERROR("cache_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
@@ -259,11 +258,11 @@ void Server::OnNoLongerLeader() {
 
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager DoCleanup failed");
+        KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d", ec);
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager DoCleanup failed");
+        KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d", ec);
     }
     KVCM_LOG_INFO("Server cleanup completed");
 }
@@ -597,7 +596,6 @@ bool Server::CreateLeaderElector() {
     }
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
-        KVCM_LOG_ERROR("Coordination backend initialization failed");
         return false;
     }
 

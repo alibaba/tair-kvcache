@@ -389,7 +389,6 @@ cc_test(
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
         "//src/master/metrics:metrics_registry",
         "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/protocol/protobuf:service_cc_proto",

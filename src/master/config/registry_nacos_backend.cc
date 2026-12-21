@@ -1,6 +1,7 @@
 #include "src/master/config/registry_nacos_backend.h"
 
 #include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
 
 namespace kv_cache_manager {
@@ -67,6 +68,10 @@ ErrorCode RegistryNacosBackend::Read(size_t slot, Bucket &bucket, std::string &v
     rapidjson::Document doc;
     doc.Parse(row.content.data(), row.content.size());
     if (!bucket.FromRapidValue(doc)) {
+        KVCM_LOG_ERROR("Invalid Nacos registry bucket=%zu bytes=%zu parse_error=%d",
+                       slot,
+                       row.content.size(),
+                       doc.GetParseError());
         return EC_CONFIG_ERROR;
     }
     version = std::move(row.version);
@@ -77,8 +82,6 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     std::lock_guard guard(mutex_);
     lease_ = std::move(lease);
     out = {};
-    auto &startup = out.startup;
-    startup.state = Startup::Empty;
     confirmed_.clear();
     uncertain_instances_.clear();
     uncertain_groups_.clear();
@@ -86,7 +89,11 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     NacosConfigClient::Record layout;
     auto ec = client_.Read(kLayout, layout);
     const bool bootstrap = ec == EC_NOENT;
-    if (!bootstrap && (ec != EC_OK || layout.content != kFormat)) {
+    if (!bootstrap && ec != EC_OK) {
+        return ec;
+    }
+    if (!bootstrap && layout.content != kFormat) {
+        KVCM_LOG_ERROR("Unsupported Nacos registry layout expected=%s", kFormat);
         return EC_CONFIG_ERROR;
     }
     // Claim each bucket before using its data. A previous writer's
@@ -102,6 +109,9 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
             ec = client_.CompareExchange(BucketKey(slot), "", empty.ToJsonString());
         }
         if (ec != EC_OK) {
+            if (ec == EC_NOENT) {
+                KVCM_LOG_ERROR("Missing Nacos registry bucket=%zu layout=%s", slot, kFormat);
+            }
             return ec;
         }
         // The successful CAS returns this bucket's exact contents. Decode
@@ -109,6 +119,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
         if (auto index = table.extract(kIndex); index) {
             for (const auto &[id, entry] : index.mapped()) {
                 if (!ValidId(id) || Slot(id) != slot) {
+                    KVCM_LOG_ERROR("Registry misplaced index bucket=%zu instance=[%s]", slot, id.c_str());
                     return EC_CONFIG_ERROR;
                 }
                 auto record = table.extract(id);
@@ -117,9 +128,11 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
                     continue;
                 }
                 if (!record || record.mapped().size() != 1 || !record.mapped().count(id)) {
+                    KVCM_LOG_ERROR("Registry missing or invalid detail bucket=%zu instance=[%s]", slot, id.c_str());
                     return EC_CONFIG_ERROR;
                 }
                 if (entry != id && !(entry.empty() && Deleting(record.mapped().at(id)))) {
+                    KVCM_LOG_ERROR("Registry inconsistent deletion state bucket=%zu instance=[%s]", slot, id.c_str());
                     return EC_CONFIG_ERROR;
                 }
                 out.instances.merge(record.mapped());
@@ -127,6 +140,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
         }
         for (auto &[key, fields] : table) {
             if ((!Metadata(key) && key != kStartup) || Slot(key) != slot) {
+                KVCM_LOG_ERROR("Unexpected registry record bucket=%zu key=[%s]", slot, key.c_str());
                 return EC_CONFIG_ERROR;
             }
             confirmed_.emplace(key, std::move(fields));
@@ -145,17 +159,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     out.accounts = confirmed_["account"];
     out.groups = confirmed_["instance_group"];
     if (auto marker = confirmed_.extract(kStartup); marker) {
-        if (marker.mapped().size() != 1) {
-            return EC_CONFIG_ERROR;
-        }
-        const auto &[key, value] = *marker.mapped().begin();
-        if (key == "complete" && value == "1") {
-            startup.state = Startup::Complete;
-        } else if (key == "pending" && !value.empty()) {
-            startup = {Startup::Pending, value};
-        } else {
-            return EC_CONFIG_ERROR;
-        }
+        return out.startup.Decode(marker.mapped());
     }
     return EC_OK;
 }
@@ -172,6 +176,11 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
             return ec;
         }
         if (!lease_.IsValid() || (!claim && bucket.writer != writer_)) {
+            KVCM_INTERVAL_LOG_WARN(30,
+                                   "Nacos registry write fenced bucket=%zu claim=%d writer_changed=%d",
+                                   slot,
+                                   claim != nullptr,
+                                   bucket.writer != writer_);
             return EC_MISMATCH;
         }
         if (change) {
@@ -231,16 +240,6 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
         }
     }
     return found ? EC_OK : EC_NOENT;
-}
-
-ErrorCode RegistryNacosBackend::SaveStartup(const Startup &startup) {
-    if (startup.state == Startup::Complete) {
-        return Save(kStartup, {{"complete", "1"}});
-    }
-    if (startup.state != Startup::Pending || startup.seed.empty()) {
-        return EC_BADARGS;
-    }
-    return Save(kStartup, {{"pending", startup.seed}});
 }
 
 ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value) noexcept {
