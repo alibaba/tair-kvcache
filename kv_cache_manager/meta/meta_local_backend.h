@@ -348,6 +348,10 @@ public:
                                          const KeyTypeVec &keys,
                                          const std::vector<std::string> &field_names,
                                          PropertyMapVector &out_properties) noexcept override;
+    std::vector<ErrorCode> GetPropertiesForMaintenance(RequestContext *request_context,
+                                                       const KeyTypeVec &keys,
+                                                       const std::vector<std::string> &field_names,
+                                                       PropertyMapVector &out_properties) noexcept override;
     std::vector<ErrorCode> Exists(RequestContext *request_context,
                                   const KeyTypeVec &keys,
                                   std::vector<bool> &out_is_exist_vec) noexcept override;
@@ -460,6 +464,10 @@ private:
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids);
+    template <bool TouchLru>
+    std::vector<ErrorCode> GetPropertiesImpl(const KeyTypeVec &keys,
+                                             const std::vector<std::string> &field_names,
+                                             PropertyMapVector &out_properties) noexcept;
     template <bool kNeedStoredTime = false, typename OnHit, typename OnMiss>
     void BatchLookupItems(const KeyType *keys,
                           size_t key_count,

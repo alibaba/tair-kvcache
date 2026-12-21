@@ -20,6 +20,11 @@ cc_library(
 )
 
 cc_library(
+    name = "sub_block_util",
+    hdrs = ["sub_block_util.h"],
+)
+
+cc_library(
     name = "cache_manager",
     srcs = [
         "cache_manager.cc",
@@ -40,6 +45,7 @@ cc_library(
         ":migration_manager",
         ":reclaimer_task_supervisor",
         ":startup_config_loader",
+        ":sub_block_util",
         ":replication_trigger",
         ":write_location_manager",
         "//kv_cache_manager/common",
@@ -122,6 +128,7 @@ cc_library(
         "//kv_cache_manager/manager:meta_searcher",
         "//kv_cache_manager/manager:migration_manager",
         "//kv_cache_manager/manager:schedule_plan_executor",
+        "//kv_cache_manager/manager:sub_block_util",
         "//kv_cache_manager/manager:write_location_manager",
         "//kv_cache_manager/meta",
         "//kv_cache_manager/metrics:metrics_registry",

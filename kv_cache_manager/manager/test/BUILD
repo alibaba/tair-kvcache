@@ -300,3 +300,26 @@ cc_test(
         "//kv_cache_manager/metrics:metrics_lifecycle",
     ],
 )
+
+cc_test(
+    name = "sub_block_test",
+    srcs = ["sub_block_test.cc"],
+    copts = ["-fno-access-control"],
+    linkstatic = True,
+    deps = [
+        "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/config",
+        "//kv_cache_manager/data_storage",
+        "//kv_cache_manager/data_storage:common_define",
+        "//kv_cache_manager/manager:cache_manager",
+        "//kv_cache_manager/manager:cache_reclaimer",
+        "//kv_cache_manager/manager:hash_util",
+        "//kv_cache_manager/manager:startup_config_loader",
+        "//kv_cache_manager/manager:sub_block_util",
+        "//kv_cache_manager/meta",
+        "//kv_cache_manager/meta:meta_local_backend",
+        "//kv_cache_manager/meta:meta_storage_backend_manager",
+        "//kv_cache_manager/metrics:metrics_registry",
+        "//kv_cache_manager/metrics:revisit_interval_histogram",
+    ],
+)

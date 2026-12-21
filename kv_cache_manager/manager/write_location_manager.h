@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -12,10 +13,17 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "kv_cache_manager/manager/cache_location_view.h"
 
 namespace kv_cache_manager {
+
+struct SubBlockBindingInfo {
+    int64_t main_block_key{0};
+    int32_t sub_block_len{0};
+    int64_t sub_block_key{0};
+};
 
 class WriteLocationManager {
 public:
@@ -49,6 +57,7 @@ public:
         std::vector<int64_t> keys;
         std::vector<std::string> location_ids;
         std::unordered_set<std::string> location_spec_names;
+        std::vector<SubBlockBindingInfo> sub_block_bindings;
     };
     enum class TakeResult {
         SUCCESS,
@@ -72,6 +81,14 @@ public:
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,
              std::unordered_set<std::string> &&location_spec_names,
+             int64_t write_timeout_seconds,
+             CallBack callback);
+    void Put(const std::string &write_session_id,
+             std::string instance_id,
+             std::vector<int64_t> &&keys,
+             std::vector<std::string> &&location_ids,
+             std::unordered_set<std::string> &&location_spec_names,
+             std::vector<SubBlockBindingInfo> &&sub_block_bindings,
              int64_t write_timeout_seconds,
              CallBack callback);
     void Put(const std::string &write_session_id,

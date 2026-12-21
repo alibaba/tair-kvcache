@@ -335,6 +335,20 @@ enum QueryType {
     QT_PREFIX_MATCH_WITH_SWA = 5;
 }
 
+message SubBlockBinding {
+    int64 main_block_key = 1;
+    int32 sub_block_len = 2;
+    int64 sub_block_key = 3;
+}
+
+message SubBlockLocation {
+    int32 main_block_index = 1;
+    int64 main_block_key = 2;
+    int32 sub_block_len = 3;
+    int64 sub_block_key = 4;
+    repeated CacheLocation locations = 5;
+}
+
 message GetCacheLocationRequest {
     string trace_id = 1;
     string instance_id = 2;
@@ -347,6 +361,8 @@ message GetCacheLocationRequest {
     // Opt in to stored checksum values on returned locations. False avoids the
     // value copy and protobuf-binary encoding; JSON may still print defaults.
     bool include_checksums = 9;
+    bool include_sub_blocks = 10;
+    repeated int64 sub_block_fallback_main_keys = 11;
 }
 
 message CacheLocationVector {
@@ -376,11 +392,14 @@ message GetCacheLocationsByBackendRequest {
     repeated string location_spec_names = 8;
     repeated BackendLocationSelector backend_selectors = 9;
     bool include_checksums = 10;
+    bool include_sub_blocks = 11;
+    repeated int64 sub_block_fallback_main_keys = 12;
 }
 
 message GetCacheLocationsByBackendResponse {
     CommonResponseHeader header = 1;
     repeated CacheLocationVector key_locations = 2;
+    repeated SubBlockLocation sub_blocks = 3;
 }
 
 message GetCacheLocationLenRequest {
@@ -395,6 +414,7 @@ message GetCacheLocationLenRequest {
 message GetCacheLocationResponse {
     CommonResponseHeader header = 1;
     repeated CacheLocation locations = 2; // 多个key的列表
+    repeated SubBlockLocation sub_blocks = 3;
 }
 
 message GetCacheLocationLenResponse {
@@ -456,6 +476,7 @@ message StartWriteCacheRequest {
         // Accept the original snake_case and camelCase HTTP request field names.
         bytes refresh_skipped_key_meta = 11;
     }
+    repeated SubBlockBinding sub_block_bindings = 12;
 }
 
 message StartWriteCacheResponse {

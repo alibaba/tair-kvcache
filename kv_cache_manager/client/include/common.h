@@ -126,6 +126,28 @@ struct BackendLocation {
 // Positional by input key, including masked keys and misses.
 using BackendLocations = std::vector<std::vector<BackendLocation>>;
 
+struct SubBlockBinding {
+    int64_t main_block_key{0};
+    int32_t sub_block_len{0};
+    int64_t sub_block_key{0};
+};
+
+struct SubBlockLocation {
+    int32_t main_block_index{-1}; // Informational only (-1 if from fallback main key)
+    int64_t main_block_key{0};    // Authoritative parent main block key
+    int32_t sub_block_len{0};
+    int64_t sub_block_key{0};
+    Location location;            // Best serving location specs for GetCacheLocation
+};
+
+struct BackendSubBlockLocation {
+    int32_t main_block_index{-1};
+    int64_t main_block_key{0};
+    int32_t sub_block_len{0};
+    int64_t sub_block_key{0};
+    std::vector<BackendLocation> locations; // Per-backend locations for GetCacheLocationsByBackend
+};
+
 struct HostCacheMatch {
     std::string host_ip_port;
     int64_t local{0};

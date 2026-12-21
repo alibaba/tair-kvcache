@@ -92,6 +92,10 @@ public:
     std::vector<ErrorCode> GetLocationMapsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
                                                          CacheLocationMapVector &out_locations) noexcept;
+    std::vector<ErrorCode> GetPropertiesForMaintenance(RequestContext *request_context,
+                                                       const KeyVector &keys,
+                                                       const std::vector<std::string> &field_names,
+                                                       PropertyMapVector &out_properties) noexcept;
     std::vector<ErrorCode> Get(RequestContext *request_context,
                                const KeyVector &keys,
                                CacheLocationMapVector &out_locations,

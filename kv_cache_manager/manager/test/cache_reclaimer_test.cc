@@ -55,6 +55,7 @@
 #include "kv_cache_manager/meta/meta_local_backend.h"
 #include "kv_cache_manager/meta/meta_storage_backend_manager.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
+#include "kv_cache_manager/metrics/revisit_interval_histogram.h"
 #include "stub.h"
 
 using namespace kv_cache_manager;
@@ -470,6 +471,7 @@ std::shared_ptr<MetaSearcher> MetaSearcherManager_GetMetaSearcher_stub(void *obj
 std::chrono::milliseconds ms_batchgetloc_delay{0};
 ErrorCode batch_get_loc_result;
 std::vector<CacheLocationMap> batch_get_loc_out_maps;
+std::map<KeyType, CacheLocationMap> batch_get_loc_maps_by_key;
 int batch_get_loc_call_counter;
 
 ErrorCode MetaSearcher_BatchGetLocation_stub(void *obj,
@@ -479,7 +481,15 @@ ErrorCode MetaSearcher_BatchGetLocation_stub(void *obj,
                                              std::vector<CacheLocationMap> &out_loc_maps) {
     ++batch_get_loc_call_counter;
     if (batch_get_loc_result == ErrorCode::EC_OK) {
-        out_loc_maps = batch_get_loc_out_maps;
+        if (batch_get_loc_maps_by_key.empty()) {
+            out_loc_maps = batch_get_loc_out_maps;
+        } else {
+            out_loc_maps.clear();
+            for (const auto key : kv) {
+                const auto it = batch_get_loc_maps_by_key.find(key);
+                out_loc_maps.push_back(it == batch_get_loc_maps_by_key.end() ? CacheLocationMap{} : it->second);
+            }
+        }
     }
     std::this_thread::sleep_for(ms_batchgetloc_delay);
     return batch_get_loc_result;
@@ -607,6 +617,11 @@ GroupLruLocations_stub(void *obj, RequestContext *, const KeyVector &keys, Cache
 
 class CacheReclaimerTest : public TESTBASE {
 public:
+    struct AdaptiveBackend : DummyBackend {
+        using DummyBackend::DummyBackend;
+        bool SupportsAdaptiveReclaim() const override { return true; }
+    };
+
     void SetUp() override {
         // set up stubs
         stub_.set(ADDR(RegistryManager, ListInstanceGroup), RegistryManager_ListInstanceGroup_stub);
@@ -615,6 +630,7 @@ public:
                   SchedulePlanExecutor_SubmitAsync_stub);
         stub_.set(ADDR(MetaIndexerManager, GetMetaIndexer), MetaIndexerManager_GetMetaIndexer_stub);
         stub_.set(ADDR(MetaIndexer, GetProperties), MetaIndexer_GetProperties_stub);
+        stub_.set(ADDR(MetaIndexer, GetPropertiesForMaintenance), MetaIndexer_GetProperties_stub);
         stub_.set(ADDR(MetaIndexer, RandomSample), MetaIndexer_RandomSample_stub);
         stub_.set(ADDR(MetaIndexer, SampleReclaimCandidates), MetaIndexer_SampleReclaimCandidates_stub);
         stub_.set(ADDR(MetaIndexer, GetKeyCount), MetaIndexer_GetKeyCount_stub);
@@ -701,6 +717,8 @@ public:
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, reclaim_job_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, block_submit_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, block_submit_count));
+        cache_reclaimer_->METRICS_(cache_reclaimer, sub_block_cascade_reclaim_count) =
+            mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, sub_block_cascade_reclaim_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, location_submit_count) =
             mr_->GetCounter(SCOPED_METRICS_NAME_(CacheReclaimer, cache_reclaimer, location_submit_count));
         cache_reclaimer_->METRICS_(cache_reclaimer, block_del_count) =
@@ -877,6 +895,7 @@ public:
         random_sample_keys.clear();
         sample_reclaim_keys.clear();
         batch_get_loc_out_maps.clear();
+        batch_get_loc_maps_by_key.clear();
         sample_reclaim_call_counter = 0;
         batch_get_loc_call_counter = 0;
         {
@@ -892,6 +911,7 @@ public:
         stub_.reset(static_cast<spe_submit_async_loc>(ADDR(SchedulePlanExecutor, SubmitAsync)));
         stub_.reset(ADDR(MetaIndexerManager, GetMetaIndexer));
         stub_.reset(ADDR(MetaIndexer, GetProperties));
+        stub_.reset(ADDR(MetaIndexer, GetPropertiesForMaintenance));
         stub_.reset(ADDR(MetaIndexer, RandomSample));
         stub_.reset(ADDR(MetaIndexer, SampleReclaimCandidates));
         stub_.reset(ADDR(MetaIndexer, SampleReclaimKeys));
@@ -1284,6 +1304,7 @@ TEST_F(CacheReclaimerTest, TestStartStop) {
     stub_.reset(static_cast<spe_submit_async_loc>(ADDR(SchedulePlanExecutor, SubmitAsync)));
     stub_.reset(ADDR(MetaIndexerManager, GetMetaIndexer));
     stub_.reset(ADDR(MetaIndexer, GetProperties));
+    stub_.reset(ADDR(MetaIndexer, GetPropertiesForMaintenance));
     stub_.reset(ADDR(MetaIndexer, RandomSample));
     stub_.reset(ADDR(MetaIndexer, SampleReclaimCandidates));
     stub_.reset(ADDR(MetaIndexer, GetKeyCount));
@@ -2838,6 +2859,118 @@ TEST_F(CacheReclaimerTest, TestReclaimByLRU04) {
     ASSERT_EQ(1, req.block_keys.size());
     // the 1 keys with minimal time point should be included
     ASSERT_TRUE(VecContains(req.block_keys, 9)); // time point -> 2
+}
+
+TEST_F(CacheReclaimerTest, LruCascadeCoversTierAlignmentAndAdaptivePadding) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    dsm_->storage_map_["cold"] = std::make_shared<AdaptiveBackend>(mr_);
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto pace = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const auto adaptive = MakeCacheLocation("sub_cold", CLS_SERVING, pace, "pace://cold/11?size=32");
+    batch_get_loc_maps_by_key = {
+        {1, {{"main", MakeCacheLocation("main", CLS_SERVING, nfs, "nfs://hot/1?size=64")}}},
+        {11, {{"sub_cold", adaptive},
+              {"sub_hot", MakeCacheLocation("sub_hot", CLS_SERVING, nfs, "nfs://hot/11?size=16")}}},
+        {12, {{"sub", MakeCacheLocation("sub", CLS_SERVING, nfs, "nfs://hot/12?size=8")}}},
+    };
+    sample_reclaim_keys = {1};
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11,16:12,24:11,32:1"}}};
+    cache_reclaimer_->job_state_flag_ = true;
+    cache_reclaimer_->sampling_size_ = 1;
+    CacheReclaimer::WaterLevelExceed scope;
+    scope.SetWaterLevelExceedByType(nfs, true);
+    ASSERT_TRUE(cache_reclaimer_->ReclaimByLRU(request_context_, instance_infos.front(), scope, 0));
+    auto requests = SubmittedDelRequestsSnapshot();
+    ASSERT_EQ(1u, requests.size());
+    EXPECT_EQ((KeyVector{1, 11, 12}), requests.front().block_keys);
+    EXPECT_THAT(requests.front().location_ids[1], UnorderedElementsAre("sub_hot", "sub_cold"));
+    ASSERT_EQ(3u, requests.front().expected_locations.size());
+    EXPECT_TRUE(std::any_of(requests.front().expected_locations[1].begin(),
+                            requests.front().expected_locations[1].end(),
+                            [](const auto &location) { return location == nullptr; }));
+}
+
+TEST_F(CacheReclaimerTest, LruCascadeSkipsProtectedWorkAndStillSubmitsMain) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    const auto group = InstanceGroupFactory();
+    auto migration = std::make_shared<MigrationStrategy>();
+    migration->set_source_storage_name("hot");
+    migration->set_target_storage_name("cold");
+    group->cache_config_->set_migration_strategies({migration});
+    rm_->instance_group_configs_[group->name()] = group;
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto reporter = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    batch_get_loc_maps_by_key = {
+        {1, {{"hot", MakeCacheLocation("hot", CLS_SERVING, nfs, "nfs://hot/1?size=8")},
+             {"cold", MakeCacheLocation("cold", CLS_SERVING, nfs, "nfs://cold/1?size=8")}}},
+        {2, {{"hot", MakeCacheLocation("hot", CLS_SERVING, nfs, "nfs://hot/2?size=8")},
+             {"reported", MakeCacheLocation("reported", CLS_SERVING, reporter, "")}}},
+    };
+    sample_reclaim_keys = {1, 2};
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11"}}, {{PROPERTY_SUB_BLOCKS, "8:12"}}};
+    cache_reclaimer_->job_state_flag_ = true;
+    cache_reclaimer_->sampling_size_ = 2;
+    cache_reclaimer_->batching_size_ = 2;
+    CacheReclaimer::WaterLevelExceed scope;
+    scope.SetGroupBytesWaterLevelExceed(true);
+    ASSERT_TRUE(cache_reclaimer_->ReclaimByLRU(request_context_, instance_infos.front(), scope, 0));
+    auto requests = SubmittedDelRequestsSnapshot();
+    ASSERT_EQ(1u, requests.size());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"hot"}, {"hot"}}), requests.front().location_ids);
+
+    ClearSubmittedDelRequests();
+    batch_get_loc_out_maps = MakeServingLocationMaps(1);
+    batch_get_loc_maps_by_key.clear();
+    get_out_properties.clear();
+    sample_reclaim_keys = {1};
+    cache_reclaimer_->job_state_flag_ = true;
+    cache_reclaimer_->sampling_size_ = 1;
+    cache_reclaimer_->batching_size_ = 1;
+    cache_reclaimer_->SetSubBlockCascadeEnabled(false);
+    ASSERT_FALSE(cache_reclaimer_->IsSubBlockCascadeEnabled());
+    ASSERT_TRUE(cache_reclaimer_->ReclaimByLRU(request_context_, instance_infos.front(), scope, 0));
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    get_result = EC_ERROR;
+    sample_reclaim_keys = {2};
+    cache_reclaimer_->job_state_flag_ = true;
+    ASSERT_TRUE(cache_reclaimer_->ReclaimByLRU(request_context_, instance_infos.front(), scope, 0));
+    requests = SubmittedDelRequestsSnapshot();
+    ASSERT_EQ(2u, requests.size());
+    EXPECT_EQ(KeyVector{1}, requests[0].block_keys);
+    EXPECT_EQ(KeyVector{2}, requests[1].block_keys);
+
+}
+
+TEST_F(CacheReclaimerTest, CascadeSkipsPendingAndActiveWritesButAdmitsOrphans) {
+    const auto writes = std::make_shared<WriteLocationManager>();
+    CacheReclaimer reclaimer(1, 1, 1, 10, 1, rm_, mim_, msm_, spe_, mr_, em_, writes, {}, mm_);
+    reclaimer.SetSubBlockCascadeEnabled(true);
+    const auto &info = *instance_infos.front();
+    writes->Put("session", {13}, {"active"}, 60, [](std::unique_ptr<WriteLocationManager::WriteLocationInfo>) {});
+    mm_->DebugInsertActiveCopyTask(info.instance_id(), 14, "copy");
+    reclaimer.pending_locations_.insert(CacheReclaimer::PendingLocationKey{info.instance_id(), 12, "pending"});
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto reporter = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    batch_get_loc_maps_by_key = {
+        {11, {{"already", MakeCacheLocation("already", CLS_SERVING, nfs, "")}}},
+        {12, {{"pending", MakeCacheLocation("pending", CLS_SERVING, nfs, "")}}},
+        {13, {{"active", MakeCacheLocation("active", CLS_WRITING, nfs, "")}}},
+        {14, {{"copy", MakeCacheLocation("copy", CLS_WRITING, nfs, "")}}},
+        {15, {{"orphan", MakeCacheLocation("orphan", CLS_WRITING, nfs, "nfs://store/15?size=8")},
+              {"reported", MakeCacheLocation("reported", CLS_SERVING, reporter, "")}}},
+    };
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "1:11,2:12,3:13,4:14,5:15,6:16"}}};
+    CacheLocationDelRequest request;
+    request.instance_id = info.instance_id();
+    request.block_keys = {1, 11};
+    request.location_ids = {{"main"}, {"already"}};
+    request.demand = NonPaceDemand(info.instance_group_name(), nfs, 2, 32);
+    CacheReclaimer::BytesByStorageType bytes{};
+    CacheReclaimer::CountsByStorageType counts{};
+    std::uint64_t predicted = 2;
+    reclaimer.AppendCascadeSubBlocks(request_context_.get(), info, {1}, false, request, bytes, counts, predicted);
+    EXPECT_EQ((KeyVector{1, 11, 15}), request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"main"}, {"already"}, {"orphan"}}), request.location_ids);
 }
 
 TEST_F(CacheReclaimerTest, TestCandidateTimestampFailureDegradesToZeroWithoutGetPropertiesCall) {
@@ -6140,6 +6273,107 @@ TEST_F(CacheReclaimerTest, TestGroupLruReusesEligibilityLocationsAndRespectsPend
     EXPECT_EQ((std::vector<std::string>{"a", "b"}), group_lru_location_reads);
     EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"b", 1}, {"a", 2}, {"b", 2}}),
               GroupLruSubmittedBlocks());
+}
+
+TEST_F(CacheReclaimerTest, GroupLruSkipsLookupAndPreservesRejectedColdState) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    const auto group = SetUpGroupLruScenario({"a"});
+    auto *backend = UseRealLocalReclaimBackend("a");
+    cache_reclaimer_->sampling_size_ = 1;
+    cache_reclaimer_->batching_size_ = 1;
+    stub_.reset(ADDR(MetaIndexer, GetProperties));
+    stub_.reset(ADDR(MetaIndexer, GetPropertiesForMaintenance));
+    ASSERT_TRUE(backend->cache_->ApplyToEntryNoTouch(
+        MetaLocalBackend::KeyToView(1), [](Cache::ObjectPtr value, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+            return static_cast<MetaMemCacheItem *>(value)->MergeProperties({{PROPERTY_SUB_BLOCKS, "8:11"}});
+        }));
+    const auto histogram = std::make_shared<RevisitIntervalHistogram>();
+    ASSERT_TRUE(histogram->Init(mr_, {1.0}, "a"));
+    backend->SetRevisitHistogram(histogram);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}),
+              backend->GetPropertiesForMaintenance(nullptr, {1, 99}, {PROPERTY_SUB_BLOCKS, PROPERTY_LRU_TIME}, properties));
+    KeyVector order;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimKeys(nullptr, 2, order));
+    EXPECT_EQ((KeyVector{1, 2}), order);
+    std::vector<int64_t> times;
+    ASSERT_EQ(std::vector<ErrorCode>(2, EC_OK), backend->GetLastAccessTimesForMaintenance(nullptr, {1, 11}, times));
+    EXPECT_EQ((std::vector<int64_t>{100, 1100}), times);
+    EXPECT_EQ(0u, histogram->GetCount());
+    ClearSubmittedDelRequests();
+    spe_submit_accepted = false;
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((KeyVector{1, 11}), SubmittedDelRequestsSnapshot().front().block_keys);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend->GetProperties(nullptr, {1}, {PROPERTY_SUB_BLOCKS}, properties));
+}
+
+TEST_F(CacheReclaimerTest, GroupLruSkipsSubBlockLookupByDefault) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->sampling_size_ = 1;
+    cache_reclaimer_->batching_size_ = 1;
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11"}}};
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(KeyVector{1}, SubmittedDelRequestsSnapshot().front().block_keys);
+    EXPECT_EQ(0, mi_getprop_call_count.load());
+}
+
+TEST_F(CacheReclaimerTest, GroupLruDeduplicatesCascadeWithinRemainingBudget) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->sampling_size_ = 2;
+    cache_reclaimer_->batching_size_ = 2;
+    const auto before = TimestampUtil::GetCurrentTimeUs();
+    group_lru_test_backends.at("a").times[1] = std::to_string(before - 1000000);
+    group_lru_test_backends.at("a").times[2] = std::to_string(before - 1000000);
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11"}}, {{PROPERTY_SUB_BLOCKS, "16:11"}}};
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto &admission = spe_->Deletes();
+    ASSERT_TRUE(admission.TryReserve(
+        DeleteSource::Reclaimer,
+        NonPaceDemand(group->name(), nfs, admission.limits.reclaimer_per_group_type.locations - 3, 0)));
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    const auto elapsed = TimestampUtil::GetCurrentTimeUs() - before;
+    const auto requests = SubmittedDelRequestsSnapshot();
+    ASSERT_EQ(1u, requests.size());
+    EXPECT_EQ((KeyVector{1, 2, 11}), requests.front().block_keys);
+    EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {11}}), group_lru_read_keys);
+    const auto ages = GroupLruAgeMetrics();
+    EXPECT_GE(ages[0], 1000000);
+    EXPECT_LE(ages[0], 1000000 + elapsed);
+    EXPECT_EQ(ages[0], ages[1]);
+    EXPECT_EQ(ages[0], ages[2]);
+}
+
+TEST_F(CacheReclaimerTest, GroupLruSkipsPartialMainAndIgnoresSubReadFailure) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->sampling_size_ = 1;
+    cache_reclaimer_->batching_size_ = 1;
+    const auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    group_lru_test_backends.at("a").locations.at(1)["second"] =
+        MakeCacheLocation("second", CLS_SERVING, nfs, "nfs://store/second?size=1");
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11"}}};
+    auto &admission = spe_->Deletes();
+    auto quota = admission.TryReserve(
+        DeleteSource::Reclaimer,
+        NonPaceDemand(group->name(), nfs, admission.limits.reclaimer_per_group_type.locations - 1, 0));
+    ASSERT_TRUE(quota);
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(KeyVector{1}, SubmittedDelRequestsSnapshot().front().block_keys);
+}
+
+TEST_F(CacheReclaimerTest, GroupLruSubLocationReadFailureDoesNotAbortMain) {
+    cache_reclaimer_->SetSubBlockCascadeEnabled(true);
+    const auto group = SetUpGroupLruScenario({"a"});
+    cache_reclaimer_->sampling_size_ = 1;
+    cache_reclaimer_->batching_size_ = 1;
+    get_out_properties = {{{PROPERTY_SUB_BLOCKS, "8:11"}}};
+    group_lru_location_read_hook = [] { group_lru_test_backends.at("a").location_error = EC_ERROR; };
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<KeyVector>{{1}, {11}}), group_lru_read_keys);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}}), GroupLruSubmittedBlocks());
+    EXPECT_EQ(1u, cache_reclaimer_->GetPredictedDeletedKeys(group->name()));
+    EXPECT_EQ(0u, cache_reclaimer_->sub_block_cascade_reclaim_count());
 }
 
 TEST_F(CacheReclaimerTest, TestGroupLruReusesKeepBothColdReplicaProtection) {

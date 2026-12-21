@@ -49,7 +49,9 @@ public:
                      const BlockMask &block_mask,
                      int32_t sw_size,
                      const std::vector<std::string> &location_spec_names,
-                     std::vector<std::string> *cache_key_metas = nullptr) = 0;
+                     std::vector<std::string> *cache_key_metas = nullptr,
+                     std::optional<int64_t> fallback_sub_main_key = std::nullopt,
+                     std::vector<SubBlockLocation> *out_sub_blocks = nullptr) = 0;
 
     virtual std::pair<ClientErrorCode, int64_t> GetCacheLocationLen(const std::string &trace_id,
                                                                     const std::string &instance_id,
@@ -68,7 +70,8 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_existing_key_meta = {}) = 0;
+                    const std::string &refresh_existing_key_meta = {},
+                    const std::vector<SubBlockBinding> &sub_block_bindings = {}) = 0;
     virtual ClientErrorCode FinishWriteCache(const std::string &trace_id,
                                              const std::string &instance_id,
                                              const std::string write_session_id,
@@ -91,7 +94,9 @@ public:
                                const std::vector<std::string> &location_spec_names,
                                StorageType backend_type,
                                BackendSelectStrategy strategy,
-                               std::vector<std::vector<std::string>> *cache_key_metas = nullptr) = 0;
+                               std::vector<std::vector<std::string>> *cache_key_metas = nullptr,
+                               std::optional<int64_t> fallback_sub_main_key = std::nullopt,
+                               std::vector<BackendSubBlockLocation> *out_sub_blocks = nullptr) = 0;
 
     virtual std::pair<ClientErrorCode, HostCacheState>
     GetHostCacheState(const std::string &trace_id,

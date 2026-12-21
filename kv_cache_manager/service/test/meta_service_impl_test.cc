@@ -30,7 +30,8 @@ std::pair<ErrorCode, CacheLocationViewVecWrapper> GetCacheLocationForMetrics(Cac
                                                                              const CacheManager::TokenIdsVector &,
                                                                              const BlockMask &,
                                                                              int32_t,
-                                                                             const std::vector<std::string> &) {
+                                                                             const std::vector<std::string> &,
+                                                                             CacheManager::SubBlockQuery *) {
     return {RequestResult(context), CacheLocationViewVecWrapper{}};
 }
 
@@ -43,7 +44,8 @@ std::pair<ErrorCode, BatchLocationsView> GetCacheLocationsByBackendForMetrics(Ca
                                                                               const BlockMask &,
                                                                               int32_t,
                                                                               const std::vector<std::string> &,
-                                                                              const std::vector<BackendSelector> &) {
+                                                                              const std::vector<BackendSelector> &,
+                                                                              CacheManager::SubBlockQuery *) {
     return {RequestResult(context), BatchLocationsView{}};
 }
 
@@ -58,7 +60,8 @@ StartWriteCacheForMetrics(CacheManager *,
                           int32_t,
                           std::optional<CacheManager::StorageReplicaRequirement>,
                           const std::vector<std::string> &,
-                          const std::string &) {
+                          const std::string &,
+                          const std::vector<SubBlockBindingInfo> &) {
     return {RequestResult(context), StartWriteCacheInfo{}};
 }
 

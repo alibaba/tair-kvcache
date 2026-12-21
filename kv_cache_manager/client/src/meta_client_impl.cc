@@ -332,6 +332,29 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
                               const std::vector<std::string> &cache_key_metas,
                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
                               const std::string &refresh_existing_key_meta) {
+    return StartWriteWithSubBlocks(trace_id,
+                                   keys,
+                                   tokens,
+                                   location_spec_group_names,
+                                   write_timeout_seconds,
+                                   min_replica_count,
+                                   cache_key_metas,
+                                   std::move(storage_replica_requirement),
+                                   refresh_existing_key_meta,
+                                   {});
+}
+
+std::pair<ClientErrorCode, WriteLocation>
+MetaClient::StartWriteWithSubBlocks(const std::string &trace_id,
+                                    const std::vector<int64_t> &keys,
+                                    const std::vector<int64_t> &tokens,
+                                    const std::vector<std::string> &location_spec_group_names,
+                                    int64_t write_timeout_seconds,
+                                    int32_t min_replica_count,
+                                    const std::vector<std::string> &cache_key_metas,
+                                    std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                                    const std::string &refresh_existing_key_meta,
+                                    const std::vector<SubBlockBinding> &sub_block_bindings) {
     if (!keys.empty() && !cache_key_metas.empty() && keys.size() != cache_key_metas.size()) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -347,7 +370,7 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
     }
     return stub->StartWriteCache(trace_id, instance_id, keys, tokens, location_spec_group_names,
                                  write_timeout_seconds, min_replica_count, storage_replica_requirement, cache_key_metas,
-                                 refresh_existing_key_meta);
+                                 refresh_existing_key_meta, sub_block_bindings);
 }
 
 std::pair<ClientErrorCode, Locations>
@@ -359,14 +382,34 @@ MetaClient::MatchLocationWithMeta(const std::string &trace_id,
                                   int32_t sw_size,
                                   const std::vector<std::string> &location_spec_names,
                                   std::vector<std::string> &cache_key_metas) {
-    cache_key_metas.clear();
+    std::vector<SubBlockLocation> unused;
+    return MatchLocationWithSubBlocks(trace_id, query_type, keys, tokens, block_mask, sw_size, location_spec_names,
+                                     &cache_key_metas, false, std::nullopt, unused);
+}
+
+std::pair<ClientErrorCode, Locations>
+MetaClient::MatchLocationWithSubBlocks(const std::string &trace_id,
+                                      QueryType query_type,
+                                      const std::vector<int64_t> &keys,
+                                      const std::vector<int64_t> &tokens,
+                                      const BlockMask &block_mask,
+                                      int32_t sw_size,
+                                      const std::vector<std::string> &location_spec_names,
+                                      std::vector<std::string> *cache_key_metas,
+                                      bool include_sub_blocks,
+                                      std::optional<int64_t> fallback_sub_main_key,
+                                      std::vector<SubBlockLocation> &out_sub_blocks) {
+    out_sub_blocks.clear();
+    if (cache_key_metas) {
+        cache_key_metas->clear();
+    }
     Stub *stub = nullptr;
     std::string instance_id;
     auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
     if (ec == ER_SERVICE_UNSUPPORTED) {
         auto result = MatchLocation(trace_id, query_type, keys, tokens, block_mask, sw_size, location_spec_names);
-        if (result.first == ER_OK) {
-            cache_key_metas.resize(result.second.size());
+        if (result.first == ER_OK && cache_key_metas) {
+            cache_key_metas->resize(result.second.size());
         }
         return result;
     }
@@ -374,7 +417,8 @@ MetaClient::MatchLocationWithMeta(const std::string &trace_id,
         return {ec, {}};
     }
     return stub->GetCacheLocation(trace_id, instance_id, query_type, keys, tokens, block_mask, sw_size,
-                                  location_spec_names, &cache_key_metas);
+                                  location_spec_names, cache_key_metas, fallback_sub_main_key,
+                                  include_sub_blocks ? &out_sub_blocks : nullptr);
 }
 
 std::pair<ClientErrorCode, BackendLocations>
@@ -386,16 +430,36 @@ MetaClient::GetCacheLocationsByBackendWithMeta(const std::string &trace_id,
                                                StorageType backend_type,
                                                BackendSelectStrategy strategy,
                                                std::vector<std::vector<std::string>> &cache_key_metas) {
-    cache_key_metas.clear();
+    std::vector<BackendSubBlockLocation> unused;
+    return GetCacheLocationsByBackendWithSubBlocks(trace_id, keys, tokens, block_mask, location_spec_names,
+                                                  backend_type, strategy, &cache_key_metas, false, std::nullopt, unused);
+}
+
+std::pair<ClientErrorCode, BackendLocations>
+MetaClient::GetCacheLocationsByBackendWithSubBlocks(const std::string &trace_id,
+                                                   const std::vector<int64_t> &keys,
+                                                   const std::vector<int64_t> &tokens,
+                                                   const BlockMask &block_mask,
+                                                   const std::vector<std::string> &location_spec_names,
+                                                   StorageType backend_type,
+                                                   BackendSelectStrategy strategy,
+                                                   std::vector<std::vector<std::string>> *cache_key_metas,
+                                                   bool include_sub_blocks,
+                                                   std::optional<int64_t> fallback_sub_main_key,
+                                                   std::vector<BackendSubBlockLocation> &out_sub_blocks) {
+    out_sub_blocks.clear();
+    if (cache_key_metas) {
+        cache_key_metas->clear();
+    }
     Stub *stub = nullptr;
     std::string instance_id;
     auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
     if (ec == ER_SERVICE_UNSUPPORTED) {
         auto result = GetCacheLocationsByBackend(trace_id, keys, tokens, block_mask, location_spec_names,
                                                  backend_type, strategy);
-        if (result.first == ER_OK) {
+        if (result.first == ER_OK && cache_key_metas) {
             for (const auto &replicas : result.second) {
-                cache_key_metas.emplace_back(replicas.size());
+                cache_key_metas->emplace_back(replicas.size());
             }
         }
         return result;
@@ -404,7 +468,8 @@ MetaClient::GetCacheLocationsByBackendWithMeta(const std::string &trace_id,
         return {ec, {}};
     }
     return stub->GetCacheLocationsByBackend(trace_id, instance_id, keys, tokens, block_mask, location_spec_names,
-                                           backend_type, strategy, &cache_key_metas);
+                                           backend_type, strategy, cache_key_metas, fallback_sub_main_key,
+                                           include_sub_blocks ? &out_sub_blocks : nullptr);
 }
 
 std::unique_ptr<MetaClient> MetaClient::Create(const std::string &client_config, const InitParams &init_params) {

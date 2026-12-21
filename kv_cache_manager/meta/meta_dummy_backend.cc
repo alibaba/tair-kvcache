@@ -358,6 +358,21 @@ std::vector<ErrorCode> MetaDummyBackend::GetProperties(RequestContext * /*reques
                                                        const KeyTypeVec &keys,
                                                        const std::vector<std::string> &field_names,
                                                        PropertyMapVector &out_properties) noexcept {
+    return GetPropertiesImpl(keys, field_names, out_properties, true);
+}
+
+std::vector<ErrorCode> MetaDummyBackend::GetPropertiesForMaintenance(RequestContext *,
+                                                                     const KeyTypeVec &keys,
+                                                                     const std::vector<std::string> &field_names,
+                                                                     PropertyMapVector &out_properties) noexcept {
+    out_properties.clear();
+    return GetPropertiesImpl(keys, field_names, out_properties, false);
+}
+
+std::vector<ErrorCode> MetaDummyBackend::GetPropertiesImpl(const KeyTypeVec &keys,
+                                                           const std::vector<std::string> &field_names,
+                                                           PropertyMapVector &out_properties,
+                                                           bool touch_lru) noexcept {
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     out_properties.resize(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -371,7 +386,7 @@ std::vector<ErrorCode> MetaDummyBackend::GetProperties(RequestContext * /*reques
         });
         if (!found) {
             results[i] = EC_NOENT;
-        } else {
+        } else if (touch_lru) {
             table_.FindAndModify(keys[i], [](DummyItem &item) {
                 item.properties[PROPERTY_LRU_TIME] = std::to_string(TimestampUtil::GetCurrentTimeUs());
             });

@@ -99,7 +99,9 @@ public:
                  const BlockMask &block_mask,
                  int32_t sw_size,
                  const std::vector<std::string> &location_spec_names,
-                 std::vector<std::string> *cache_key_metas),
+                 std::vector<std::string> *cache_key_metas,
+                 std::optional<int64_t> fallback_sub_main_key,
+                 std::vector<SubBlockLocation> *out_sub_blocks),
                 (override));
 
     MOCK_METHOD((std::pair<ClientErrorCode, int64_t>),
@@ -123,7 +125,8 @@ public:
                  int32_t min_replica_count,
                  std::optional<StorageReplicaRequirement> storage_replica_requirement,
                  const std::vector<std::string> &cache_key_metas,
-                 const std::string &refresh_existing_key_meta),
+                 const std::string &refresh_existing_key_meta,
+                 const std::vector<SubBlockBinding> &sub_block_bindings),
                 (override));
 
     MOCK_METHOD(ClientErrorCode,
@@ -148,7 +151,7 @@ public:
                 GetCacheLocationsByBackend,
                 (const std::string&, const std::string&, const KeyVector&, const TokenIdsVector&,
                  const BlockMask&, const std::vector<std::string>&, StorageType, BackendSelectStrategy,
-                 std::vector<std::vector<std::string>> *),
+                 std::vector<std::vector<std::string>> *, std::optional<int64_t>, std::vector<BackendSubBlockLocation> *),
                 (override));
     MOCK_METHOD((std::pair<ClientErrorCode, HostCacheState>),
                 GetHostCacheState,
@@ -205,7 +208,7 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                 ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
                                     return requirement && requirement->storage_type == StorageType::ST_TAIRMEMPOOL &&
                                            requirement->min_location_count == 2;
-                                }), ::testing::IsEmpty(), ::testing::IsEmpty()))
+                                }), ::testing::IsEmpty(), ::testing::IsEmpty(), ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(
         ER_OK,
@@ -226,7 +229,7 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                            requirement->excluded_storage_types ==
                                                std::vector<StorageType>{StorageType::ST_EVENT_REPORT_L1P5,
                                                                         StorageType::ST_EVENT_REPORT_L2};
-                                }), ::testing::IsEmpty(), ::testing::IsEmpty()))
+                                }), ::testing::IsEmpty(), ::testing::IsEmpty(), ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK,
               client
@@ -258,13 +261,41 @@ TEST_F(MetaClientTest, TestStartWriteMetadataAndStorageReplicaRequirement) {
                                 ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
                                     return requirement && requirement->storage_type == StorageType::ST_NFS &&
                                            requirement->min_location_count == 1;
-                                }), metadata, ::testing::IsEmpty()))
+                                }), metadata, ::testing::IsEmpty(), ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK, client->StartWriteWithMeta("target-meta", {42}, {}, {}, 60, 0, metadata,
                                                StorageReplicaRequirement{StorageType::ST_NFS, 1}).first);
-    EXPECT_CALL(*mock_stub, StartWriteCache("refresh-meta", "test_instance", _, _, _, 60, 0, _, _, "P"))
+    EXPECT_CALL(*mock_stub, StartWriteCache("refresh-meta", "test_instance", _, _, _, 60, 0, _, _, "P", _))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK, client->StartWriteWithMeta("refresh-meta", {42}, {}, {}, 60, 0, {"P"}, std::nullopt, "P").first);
+    EXPECT_CALL(*mock_stub,
+                StartWriteCache("sub-write", "test_instance", _, _, _, 60, 2, _, metadata, "D",
+                                ::testing::Truly([](const std::vector<SubBlockBinding> &bindings) {
+                                    return bindings.size() == 1 && bindings[0].main_block_key == 41 &&
+                                           bindings[0].sub_block_key == 42 && bindings[0].sub_block_len == 7;
+                                })))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
+    EXPECT_EQ(ER_OK, client->StartWriteWithSubBlocks(
+        "sub-write", {42}, {}, {}, 60, 2, metadata, std::nullopt, "D", {{41, 7, 42}}).first);
+
+    std::vector<SubBlockLocation> subs(1);
+    EXPECT_CALL(*mock_stub, GetCacheLocation("sub-read", "test_instance", _, _, _, _, _, _, nullptr,
+                                             std::optional<int64_t>{41}, &subs))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, Locations{})));
+    EXPECT_EQ(ER_OK, client->MatchLocationWithSubBlocks(
+        "sub-read", QueryType::QT_BATCH_GET, {}, {}, BlockMaskOffset{0}, 0, {}, nullptr, true, 41, subs).first);
+    EXPECT_TRUE(subs.empty());
+
+    std::vector<BackendSubBlockLocation> backend_subs(1);
+    std::vector<std::vector<std::string>> metas{{"old"}};
+    EXPECT_CALL(*mock_stub, GetCacheLocationsByBackend("backend", "test_instance", _, _, _, _, _, _, &metas,
+                                                       std::optional<int64_t>{41}, &backend_subs))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, BackendLocations{})));
+    EXPECT_EQ(ER_OK, client->GetCacheLocationsByBackendWithSubBlocks(
+        "backend", {}, {}, BlockMaskOffset{0}, {}, StorageType::ST_NFS, BackendSelectStrategy::LSS_WEIGHTED_RANDOM,
+        &metas, true, 41, backend_subs).first);
+    EXPECT_TRUE(backend_subs.empty());
+    EXPECT_TRUE(metas.empty());
 }
 
 TEST_F(MetaClientTest, TestCreateWithLeaderMode) {

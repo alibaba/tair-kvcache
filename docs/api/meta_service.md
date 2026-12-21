@@ -86,6 +86,35 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 C++ SDK 提供 `KVCM_HAS_START_WRITE_EXISTING_KEY_META` 和带末尾刷新值的 `StartWriteWithMeta` 重载，保留原宏 `KVCM_HAS_START_WRITE_SKIPPED_KEY_META`。新旧 SDK 都使用 Protobuf 字段编号 10。HTTP 接受 `refresh_existing_key_meta` 和旧拼写 `refresh_skipped_key_meta`，也接受各自的 camelCase 形式。每次请求填写其中一种即可。
 
+`StartWriteCache` 可选传入 `"sub_block_bindings":[{"main_block_key":"10","sub_block_len":600,"sub_block_key":"11"}]`。
+子块以独立的普通块写入，子键必须在本次写入的键中且不同于主键，长度为 1 至 1048576。
+`KVCM_MAX_SUB_BLOCKS_PER_MAIN_BLOCK` 默认 `0`（关闭），范围 0 至 64。设为 `4` 或调用
+`CacheManager::SetMaxSubBlocksPerMainBlock(4)` 可启用，每个主块最多保留 4 个子块。
+
+关闭时，`StartWriteCache` 跳过 `sub_block_bindings` 中所有子键，不分配位置、不刷新标签、不建立绑定。
+`block_mask` 按原请求顺序标记跳过的子键，`locations` 只包含需要写入的块；整批跳过仍返回成功，`locations` 为空。
+`GetCacheLocation` 和 `GetCacheLocationsByBackend` 不查询或返回已有绑定，包括回退主键的绑定。
+`RemoveCache` 和 `CacheReclaimer` 不查询绑定，也不级联删除子块。运行时切回 `0` 不会主动清除已有绑定。
+
+启用时，主块和子块都必须有 `CLS_SERVING` 副本才能绑定。跳写的子块如果只有 `CLS_WRITING` 副本，
+不提前绑定。本次新写的主块或子块要等 `FinishWriteCache` 确认成功后才绑定；任一写入失败则跳过该绑定。
+更新主块 FIFO 前会再次确认子块仍可读，避免并发重绑已淘汰的子块。
+
+FIFO 淘汰旧绑定后，KVCM 尝试分两阶段回收旧子块，跳过 `CLS_WRITING`、已在删除的副本和 EventReport 副本。
+先校验副本快照并同步标记 `CLS_SERVING -> CLS_DELETING`，新读不再命中；再等实例组配置的 `delay_before_delete_ms`
+毫秒，给在途读留出时间，随后仅删除仍匹配的旧副本数据和元数据。回收失败不影响写入结果。
+按键生成路径的后端为新写入的子块分配独立存储键，避免重写复用旧路径。跳写绑定的 Dummy、HF3FS 共享文件不做 FIFO 回收。
+
+启用时，`RemoveCache` 同时删除仍关联的子块，`CacheReclaimer` 仅在主块的全部副本都获准删除时尝试回收关联子块。
+`K > 0` 时，FIFO 淘汰或 `CacheReclaimer`（LRU / Group LRU）回收包含纯 DRAM PACE 副本的批次，以及配置了该候选后端的实例组执行
+`RemoveCache` 级联删除沿用请求原有的删除延迟。FIFO 淘汰回收沿用实例组
+`reclaim_strategy.delay_before_delete_ms`，未配置时为 `0`。
+
+`GetCacheLocation` 和 `GetCacheLocationsByBackend` 可设 `"include_sub_blocks":true`，并可传一个本地已命中的主键
+`"sub_block_fallback_main_keys":["10"]`（此时允许不传键和 token）。响应 `sub_blocks` 独立于主块结果，包含 `main_block_key`、
+`main_block_index`（回退主键为 -1）、`sub_block_len`、`sub_block_key` 和未按主块名称过滤的 `locations`。
+客户端须按主键和长度重算子键，确认匹配后再读。C++ SDK 通过 `KVCM_HAS_SUB_BLOCKS` 和对应的 `WithSubBlocks` 接口启用。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
   -H "Content-Type: application/json" \

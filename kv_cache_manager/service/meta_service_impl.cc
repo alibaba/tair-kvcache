@@ -461,6 +461,24 @@ void MetaServiceImpl::GetInstanceInfo(RequestContext *request_context,
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 
+namespace {
+
+template <typename Response>
+void AppendSubBlocks(const CacheManager::SubBlockQuery &query, bool include_checksums, Response *response) {
+    for (const auto &match : query.matches) {
+        auto *sub = response->add_sub_blocks();
+        sub->set_main_block_index(match.main_block_index);
+        sub->set_main_block_key(match.binding.main_block_key);
+        sub->set_sub_block_len(match.binding.sub_block_len);
+        sub->set_sub_block_key(match.binding.sub_block_key);
+        for (const auto &location : match.locations) {
+            ProtoConvert::CacheLocationViewToProto(CacheLocationView(*location), sub->add_locations(), include_checksums);
+        }
+    }
+}
+
+} // namespace
+
 void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
                                        const proto::meta::GetCacheLocationRequest *request,
                                        proto::meta::GetCacheLocationResponse *response) {
@@ -475,7 +493,13 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
     }
-    if (request->block_keys().empty() && request->token_ids().empty()) {
+    if (request->sub_block_fallback_main_keys_size() > 1) {
+        CHECK_REQUIRED_FIELDS_VALIDATION("GetCacheLocation", "sub_block_fallback_main_keys", true);
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
+    if (request->block_keys().empty() && request->token_ids().empty() &&
+        !(request->include_sub_blocks() && !request->sub_block_fallback_main_keys().empty())) {
         CHECK_REQUIRED_FIELDS_VALIDATION("GetCacheLocation", "block_keys and token_ids", true);
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
@@ -488,6 +512,11 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         location_spec_names.push_back(name);
     }
 
+    std::optional<CacheManager::SubBlockQuery> sub_blocks;
+    if (request->include_sub_blocks()) {
+        const auto &fallback = request->sub_block_fallback_main_keys();
+        sub_blocks.emplace().fallback_main_keys.assign(fallback.begin(), fallback.end());
+    }
     std::pair<ErrorCode, CacheLocationViewVecWrapper> get_cache_meta = cache_manager_->GetCacheLocation(
         request_context,
         request->instance_id(),
@@ -496,7 +525,8 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
         block_mask_req,
         request->sw_size(),
-        location_spec_names);
+        location_spec_names,
+        sub_blocks ? &*sub_blocks : nullptr);
     ErrorCode ec_info = get_cache_meta.first;
     const CacheLocationViewVec &cache_locations_res = get_cache_meta.second.cache_locations_view();
     if (ec_info != EC_OK) {
@@ -510,6 +540,9 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         for (const CacheLocationView &cache_location : cache_locations_res) {
             ProtoConvert::CacheLocationViewToProto(
                 cache_location, response->add_locations(), request->include_checksums());
+        }
+        if (sub_blocks) {
+            AppendSubBlocks(*sub_blocks, request->include_checksums(), response);
         }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
@@ -534,7 +567,13 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
     }
-    if (request->block_keys().empty() && request->token_ids().empty()) {
+    if (request->sub_block_fallback_main_keys_size() > 1) {
+        CHECK_REQUIRED_FIELDS_VALIDATION("GetCacheLocationsByBackend", "sub_block_fallback_main_keys", true);
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
+    if (request->block_keys().empty() && request->token_ids().empty() &&
+        !(request->include_sub_blocks() && !request->sub_block_fallback_main_keys().empty())) {
         CHECK_REQUIRED_FIELDS_VALIDATION("GetCacheLocationsByBackend", "block_keys and token_ids", true);
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
@@ -560,6 +599,11 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         });
     }
 
+    std::optional<CacheManager::SubBlockQuery> sub_blocks;
+    if (request->include_sub_blocks()) {
+        const auto &fallback = request->sub_block_fallback_main_keys();
+        sub_blocks.emplace().fallback_main_keys.assign(fallback.begin(), fallback.end());
+    }
     auto [ec_info, batch_result] = cache_manager_->GetCacheLocationsByBackend(
         request_context,
         request->instance_id(),
@@ -569,7 +613,8 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
         block_mask_req,
         request->sw_size(),
         location_spec_names,
-        backend_selectors);
+        backend_selectors,
+        sub_blocks ? &*sub_blocks : nullptr);
     if (ec_info != EC_OK) {
         status->set_code(ToMetaPbError(ec_info));
         request_context->set_status_code(status->code());
@@ -586,6 +631,9 @@ void MetaServiceImpl::GetCacheLocationsByBackend(RequestContext *request_context
                 ProtoConvert::CacheLocationViewToProto(
                     view, key_locs_proto->add_locations(), request->include_checksums());
             }
+        }
+        if (sub_blocks) {
+            AppendSubBlocks(*sub_blocks, request->include_checksums(), response);
         }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
@@ -745,6 +793,11 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         }
     }
 
+    std::vector<SubBlockBindingInfo> bindings;
+    bindings.reserve(request->sub_block_bindings_size());
+    for (const auto &binding : request->sub_block_bindings()) {
+        bindings.push_back({binding.main_block_key(), binding.sub_block_len(), binding.sub_block_key()});
+    }
     const auto &refresh_target =
         request->existing_key_meta_refresh_case() == proto::meta::StartWriteCacheRequest::kRefreshSkippedKeyMeta
             ? request->refresh_skipped_key_meta()
@@ -759,7 +812,8 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         request->min_replica_count(),
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
-        refresh_target);
+        refresh_target,
+        bindings);
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();

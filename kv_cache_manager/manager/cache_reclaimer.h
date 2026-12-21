@@ -265,6 +265,16 @@ public:
      */
     [[nodiscard]] bool IsPaused() const noexcept;
 
+    void SetSubBlockCascadeEnabled(bool enabled) noexcept {
+        sub_block_cascade_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool IsSubBlockCascadeEnabled() const noexcept {
+        return sub_block_cascade_enabled_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t sub_block_cascade_reclaim_count() const noexcept {
+        return sub_block_cascade_reclaim_count_.load(std::memory_order_relaxed);
+    }
+
     /**
      * @brief Get the current sampling size
      *
@@ -363,6 +373,8 @@ private:
 
     // communicates the pause/resume status with the working thread
     std::atomic<bool> pause_flag_;
+    std::atomic<bool> sub_block_cascade_enabled_{false};
+    std::atomic<std::uint64_t> sub_block_cascade_reclaim_count_{0};
 
     // controls how many keys would be sampled per instance in a single
     // reclaiming round
@@ -1071,7 +1083,25 @@ private:
                          CacheLocationDelRequest *output = nullptr,
                          std::size_t *out_quota_deferred_keys = nullptr,
                          CacheLocationMapVector *out_loc_maps = nullptr,
-                         const CacheLocationMapVector *prefetched_loc_maps = nullptr) noexcept;
+                         const CacheLocationMapVector *prefetched_loc_maps = nullptr,
+                         std::vector<std::int64_t> *out_fully_evicted_keys = nullptr) noexcept;
+
+    bool ReadReclaimLocations(RequestContext *request_context,
+                              const InstanceInfo &instance_info,
+                              const std::vector<std::int64_t> &keys,
+                              bool maintenance_read,
+                              CacheLocationMapVector &locations) const noexcept;
+
+    bool IsOrphanedWriting(const std::string &instance_id, std::int64_t key, const CacheLocation &loc) const noexcept;
+
+    void AppendCascadeSubBlocks(RequestContext *request_context,
+                                const InstanceInfo &instance_info,
+                                const std::vector<std::int64_t> &fully_evicted_keys,
+                                bool maintenance_read,
+                                CacheLocationDelRequest &request,
+                                BytesByStorageType &bytes_by_type,
+                                CountsByStorageType &location_counts_by_type,
+                                std::uint64_t &predicted_deleted_keys) noexcept;
 
     /**
      * @brief 评估并执行一个 instance group 的多层存储迁移（水位触发）。
@@ -1107,6 +1137,7 @@ private:
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(reclaim_cron_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(reclaim_job_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(block_submit_count)
+    KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(sub_block_cascade_reclaim_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(location_submit_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(block_del_count)
     KVCM_COUNTER_METRICS_FOR_CACHE_RECLAIMER(location_del_count)

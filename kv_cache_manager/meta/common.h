@@ -24,6 +24,7 @@ static const std::string PROPERTY_TTL = "BP#ttl";
 static const std::string PROPERTY_HIT_COUNT = "BP#hit_count";
 static const std::string PROPERTY_LRU_TIME = "BP#lru_time";
 static const std::string PROPERTY_PREV_BLOCK_KEY = "BP#prev_key";
+static const std::string PROPERTY_SUB_BLOCKS = "BP#sub_blocks";
 
 // Instance-level metadata (under "metadata" key, not per-block hashes).
 static const std::string METADATA_PROPERTY_KEY_COUNT = "__key_count__";

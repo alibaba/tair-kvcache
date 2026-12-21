@@ -830,6 +830,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         std::uint64_t predicted_keys = 0;
         AgeStats ages;
         std::size_t quota_deferred_keys = 0;
+        std::vector<std::int64_t> fully_evicted_keys;
         if (!FilterLocIDImpl(request_context.get(),
                              info,
                              request.block_keys,
@@ -844,7 +845,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                              &request,
                              &quota_deferred_keys,
                              nullptr,
-                             &prefetched_locations)) {
+                             &prefetched_locations,
+                             IsSubBlockCascadeEnabled() ? &fully_evicted_keys : nullptr)) {
             continue;
         }
         refill += quota_deferred_keys;
@@ -854,12 +856,20 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         if (nonempty_blocks == 0) {
             continue;
         }
+        const std::size_t orig_block_count = request.block_keys.size();
+        AppendCascadeSubBlocks(
+            request_context.get(), *info, fully_evicted_keys, true, request, bytes, counts, predicted_keys);
         if (!IsRunning() || IsPaused() || !scope_active()) {
             break;
         }
         ++attempted_requests;
         METRICS_(cache_reclaimer, group_lru_delete_request_count) += 1;
         if (SubmitDelReq(request_context, info, request, bytes, counts, predicted_keys)) {
+            if (request.block_keys.size() > orig_block_count) {
+                const auto cascade_count = request.block_keys.size() - orig_block_count;
+                sub_block_cascade_reclaim_count_.fetch_add(cascade_count, std::memory_order_relaxed);
+                METRICS_(cache_reclaimer, sub_block_cascade_reclaim_count) += cascade_count;
+            }
             // These gauges describe the last accepted request, not the whole
             // candidate pool. Blocks removed by the final Location filter do
             // not contribute; creation ages already cover its selected Locations.
@@ -867,7 +877,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
             const auto now_us = TimestampUtil::GetCurrentTimeUs();
             __int128 age_sum = 0;
             std::size_t age_count = 0;
-            for (std::size_t i = 0; i < request.block_keys.size(); ++i) {
+            for (std::size_t i = 0; i < orig_block_count; ++i) {
                 const auto time_us = candidates[request_begin + i].candidate.lru_time_us;
                 if (request.location_ids[i].empty() || time_us <= 0) {
                     continue;

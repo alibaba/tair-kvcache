@@ -411,6 +411,51 @@ TEST_F(GrpcStubTest, TestStartWriteCache) {
     }
 }
 
+TEST_F(GrpcStubTest, SubBlocksRoundTripWithMetadataAndFallbackOnlyReads) {
+    cache_manager_->SetMaxSubBlocksPerMainBlock(4);
+    const std::string instance = "sub_blocks";
+    ASSERT_EQ(ER_OK, stub_->RegisterInstance(
+        "register", "default", instance, 256, createLocationSpecInfos(2), createModelDeployment(2, 1), {}).first);
+    auto [write_ec, write] = stub_->StartWriteCache(
+        "write", instance, {10, -11}, {}, {}, 60, 1, std::nullopt, {"P", "D"}, "P", {{10, 600, -11}});
+    ASSERT_EQ(ER_OK, write_ec);
+    ASSERT_EQ(2u, write.locations.size());
+    ASSERT_EQ(ER_OK, stub_->FinishWriteCache("finish", instance, write.write_session_id, BlockMaskOffset{2}, {}));
+
+    std::vector<std::string> metas;
+    std::vector<SubBlockLocation> subs;
+    auto [read_ec, locations] = stub_->GetCacheLocation(
+        "read", instance, QueryType::QT_BATCH_GET, {10}, {}, BlockMaskOffset{0}, 0, {"tp0"}, &metas, {}, &subs);
+    ASSERT_EQ(ER_OK, read_ec);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(1u, locations.front().size());
+    EXPECT_THAT(metas, ElementsAre("P"));
+    ASSERT_EQ(1u, subs.size());
+    EXPECT_EQ(0, subs.front().main_block_index);
+    EXPECT_EQ(10, subs.front().main_block_key);
+    EXPECT_EQ(-11, subs.front().sub_block_key);
+    EXPECT_EQ(600, subs.front().sub_block_len);
+    ExpectLocationsEq({write.locations.at(1)}, {subs.front().location});
+    EXPECT_EQ(ER_OK, stub_->GetCacheLocation(
+        "fallback", instance, QueryType::QT_BATCH_GET, {}, {}, BlockMaskOffset{0}, 0, {}, &metas, 10, &subs).first);
+    EXPECT_TRUE(metas.empty());
+    ASSERT_EQ(1u, subs.size());
+    EXPECT_EQ(-1, subs.front().main_block_index);
+
+    std::vector<BackendSubBlockLocation> backend_subs;
+    auto [backend_ec, backend] = stub_->GetCacheLocationsByBackend(
+        "backend", instance, {}, {}, BlockMaskOffset{0}, {}, StorageType::ST_NFS,
+        BackendSelectStrategy::LSS_WEIGHTED_RANDOM, nullptr, 10, &backend_subs);
+    ASSERT_EQ(ER_OK, backend_ec);
+    EXPECT_TRUE(backend.empty());
+    ASSERT_EQ(1u, backend_subs.size());
+    EXPECT_EQ(-1, backend_subs.front().main_block_index);
+    EXPECT_EQ(10, backend_subs.front().main_block_key);
+    ASSERT_EQ(1u, backend_subs.front().locations.size());
+    EXPECT_EQ(StorageType::ST_NFS, backend_subs.front().locations.front().type);
+    ExpectLocationsEq({write.locations.at(1)}, {backend_subs.front().locations.front().location_specs});
+}
+
 TEST_F(GrpcStubTest, StartWriteRefreshesOnlyExistingKeysWithTheRequestedTag) {
     const std::string instance = "skip_key_meta";
     ASSERT_EQ(ER_OK, stub_->RegisterInstance(

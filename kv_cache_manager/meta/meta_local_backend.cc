@@ -1779,23 +1779,55 @@ std::vector<ErrorCode> MetaLocalBackend::GetProperties(RequestContext * /*reques
                                                        const KeyTypeVec &keys,
                                                        const std::vector<std::string> &field_names,
                                                        PropertyMapVector &out_properties) noexcept {
+    return GetPropertiesImpl<true>(keys, field_names, out_properties);
+}
+
+std::vector<ErrorCode> MetaLocalBackend::GetPropertiesForMaintenance(RequestContext *,
+                                                                     const KeyTypeVec &keys,
+                                                                     const std::vector<std::string> &field_names,
+                                                                     PropertyMapVector &out_properties) noexcept {
+    out_properties.clear();
+    return GetPropertiesImpl<false>(keys, field_names, out_properties);
+}
+
+template <bool TouchLru>
+std::vector<ErrorCode> MetaLocalBackend::GetPropertiesImpl(const KeyTypeVec &keys,
+                                                           const std::vector<std::string> &field_names,
+                                                           PropertyMapVector &out_properties) noexcept {
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     out_properties.resize(keys.size());
     const bool include_lru_time =
         std::find(field_names.begin(), field_names.end(), PROPERTY_LRU_TIME) != field_names.end();
-    BatchLookupItems<true>(
-        keys.data(),
-        keys.size(),
-        results,
-        [this, &keys, &field_names, &out_properties, include_lru_time](
-            size_t i, MetaMemCacheItem *item, int64_t stored_time) {
-            std::shared_lock lock(ItemMutex(keys[i]));
-            item->CopySelectedProperties(field_names, out_properties[i]);
-            if (include_lru_time) {
-                out_properties[i][PROPERTY_LRU_TIME] = std::to_string(stored_time);
+    const auto copy_properties = [&](size_t index, const MetaMemCacheItem *item, int64_t stored_time) {
+        std::shared_lock lock(ItemMutex(keys[index]));
+        item->CopySelectedProperties(field_names, out_properties[index]);
+        if (include_lru_time) {
+            out_properties[index][PROPERTY_LRU_TIME] = std::to_string(stored_time);
+        }
+    };
+    if constexpr (TouchLru) {
+        BatchLookupItems<true>(keys.data(), keys.size(), results, copy_properties, [](size_t) {});
+    } else {
+        if (!cache_) {
+            std::fill(results.begin(), results.end(), EC_ERROR);
+            return results;
+        }
+        for (size_t index = 0; index < keys.size(); ++index) {
+            const bool found = cache_->ApplyToEntryNoTouch(
+                KeyToView(keys[index]), [&](Cache::ObjectPtr value, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+                    const auto *item = static_cast<const MetaMemCacheItem *>(value);
+                    if (item) {
+                        copy_properties(index, item, include_lru_time ? item->GetLastAccessTime() : 0);
+                    } else {
+                        results[index] = EC_ERROR;
+                    }
+                    return 0;
+                });
+            if (!found) {
+                results[index] = EC_NOENT;
             }
-        },
-        [](size_t) {});
+        }
+    }
     return results;
 }
 

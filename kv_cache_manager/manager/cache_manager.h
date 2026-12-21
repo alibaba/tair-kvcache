@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,16 @@ public:
         std::vector<DataStorageType> excluded_storage_types{};
     };
 
+    struct SubBlockQuery {
+        struct Match {
+            int32_t main_block_index;
+            SubBlockBindingInfo binding;
+            CacheLocationVector locations;
+        };
+        KeyVector fallback_main_keys;
+        std::vector<Match> matches;
+    };
+
     CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
                  std::shared_ptr<RegistryManager> registry_manager,
                  std::shared_ptr<MetricsLifecycle> metrics_lifecycle = nullptr);
@@ -171,7 +182,8 @@ public:
                      const TokenIdsVector &tokens,
                      const BlockMask &block_mask,
                      int32_t sw_size,
-                     const std::vector<std::string> &location_spec_names);
+                     const std::vector<std::string> &location_spec_names,
+                     SubBlockQuery *sub_blocks = nullptr);
 
     ErrorCode ReportOptimizerEvent(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -190,7 +202,8 @@ public:
                                const BlockMask &block_mask,
                                int32_t sw_size,
                                const std::vector<std::string> &location_spec_names,
-                               const std::vector<BackendSelector> &backend_selectors = {});
+                               const std::vector<BackendSelector> &backend_selectors = {},
+                               SubBlockQuery *sub_blocks = nullptr);
 
     std::pair<ErrorCode, int64_t> GetCacheLocationLen(RequestContext *request_context,
                                                       const std::string &instance_id,
@@ -209,7 +222,8 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_existing_key_meta = {});
+                    const std::string &refresh_existing_key_meta = {},
+                    const std::vector<SubBlockBindingInfo> &sub_block_bindings = {});
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -310,6 +324,14 @@ public:
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
     std::shared_ptr<ReplicationTrigger> replication_trigger() { return replication_trigger_; }
 
+    void SetMaxSubBlocksPerMainBlock(size_t limit);
+    uint64_t sub_block_bind_ok() const { return sub_block_bind_ok_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_bind_skip() const { return sub_block_bind_skip_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_fifo_evict() const { return sub_block_fifo_evict_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_fifo_reclaim() const { return sub_block_fifo_reclaim_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_query_hit() const { return sub_block_query_hit_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_query_miss() const { return sub_block_query_miss_.load(std::memory_order_relaxed); }
+
     // Set revisit interval histogram configuration for per-instance tracking.
     // Must be called before any MetaIndexer is created.
     void SetRevisitHistogramConfig(const std::vector<double> &boundaries);
@@ -336,6 +358,25 @@ private:
     };
 
     struct ExistingKeyMetaRefresh;
+    void BindSubBlocksToMainKeys(RequestContext *request_context,
+                                 const std::string &instance_id,
+                                 const std::shared_ptr<MetaIndexer> &indexer,
+                                 const std::vector<SubBlockBindingInfo> &bindings,
+                                 std::unordered_set<KeyType> serving_keys = {});
+    void ScheduleFifoEvictedSubBlockDeletes(RequestContext *request_context,
+                                            const std::string &instance_id,
+                                            const std::shared_ptr<MetaIndexer> &indexer,
+                                            const KeyVector &evicted_sub_keys);
+    template <typename MainLocations, typename Lookup>
+    void ResolveTailSubBlocks(RequestContext *request_context,
+                              const std::string &instance_id,
+                              const KeyVector &keys,
+                              const BlockMask &block_mask,
+                              bool compact_prefix,
+                              const MainLocations &locations,
+                              size_t full_spec_count,
+                              SubBlockQuery &query,
+                              Lookup lookup) const;
     ErrorCode FilterWriteCache(RequestContext *request_context,
                                const std::string &instance_id,
                                MetaSearcher *meta_searcher,
@@ -419,7 +460,8 @@ private:
     CheckInputAndGetMetaSearcher(RequestContext *request_context,
                                  const std::string &instance_id,
                                  const KeyVector &keys,
-                                 const TokenIdsVector &tokens) const;
+                                 const TokenIdsVector &tokens,
+                                 SubBlockQuery *sub_blocks = nullptr) const;
     std::pair<ErrorCode, int64_t> GetBlockSize(RequestContext *request_context, const std::string &instance_id) const;
     void FilterLocationSpecByName(CacheLocationVector &locations, const std::vector<std::string> &location_spec_names);
     ErrorCode CheckLocationSpecGroupNames(RequestContext *request_context,
@@ -451,7 +493,8 @@ private:
                                           int32_t sw_size,
                                           CacheLocationVector &cache_locations,
                                           const std::vector<std::string> &requested_specs = {},
-                                          LocationsPerKey *out_source_candidates = nullptr) const;
+                                          LocationsPerKey *out_source_candidates = nullptr,
+                                          SubBlockQuery *sub_blocks = nullptr) const;
     ErrorCode PerformCacheLocationQuery(RequestContext *request_context,
                                         ServiceMetricsCollector *service_metrics_collector,
                                         MetaSearcher *meta_searcher,
@@ -464,7 +507,8 @@ private:
                                         KeyVector &query_keys,
                                         CacheLocationVector &cache_locations,
                                         const std::vector<std::string> &requested_specs = {},
-                                        LocationsPerKey *out_source_candidates = nullptr) const;
+                                        LocationsPerKey *out_source_candidates = nullptr,
+                                        SubBlockQuery *sub_blocks = nullptr) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
                                                                   bool allow_unavailable_storages = false) const;
@@ -535,6 +579,13 @@ private:
     // 需要清理 - 避免有metrics遗留
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder_;
     // 无需清理
+    std::atomic<size_t> max_sub_blocks_per_main_block_{0};
+    std::atomic<uint64_t> sub_block_bind_ok_{0};
+    std::atomic<uint64_t> sub_block_bind_skip_{0};
+    std::atomic<uint64_t> sub_block_fifo_evict_{0};
+    std::atomic<uint64_t> sub_block_fifo_reclaim_{0};
+    mutable std::atomic<uint64_t> sub_block_query_hit_{0};
+    mutable std::atomic<uint64_t> sub_block_query_miss_{0};
     OnInstanceRemovedFn on_instance_removed_;
     // 无需清理 - serialize recovery and cleanup; stop retry before locking.
     std::mutex recover_run_mutex_;

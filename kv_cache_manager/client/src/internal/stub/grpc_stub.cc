@@ -67,6 +67,15 @@ namespace {
 
 kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::ErrorCode service_error);
 
+kv_cache_manager::Location GenLocation(const kv_cache_manager::proto::meta::CacheLocation &location) {
+    kv_cache_manager::Location specs;
+    specs.reserve(location.location_specs_size());
+    for (const auto &spec : location.location_specs()) {
+        specs.push_back({spec.name(), spec.uri()});
+    }
+    return specs;
+}
+
 kv_cache_manager::Locations GenLocations(
     const google::protobuf::RepeatedPtrField<::kv_cache_manager::proto::meta::CacheLocation> &proto_locations,
     std::vector<std::string> *cache_key_metas = nullptr) {
@@ -79,12 +88,7 @@ kv_cache_manager::Locations GenLocations(
         if (cache_key_metas) {
             cache_key_metas->push_back(proto_location.cache_key_meta());
         }
-        const auto &location_specs = proto_location.location_specs();
-        locations.push_back({});
-        locations.back().reserve(location_specs.size());
-        for (const auto &location_spec : location_specs) {
-            locations.back().push_back({location_spec.name(), location_spec.uri()});
-        }
+        locations.push_back(GenLocation(proto_location));
     }
     return locations;
 }
@@ -342,12 +346,21 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
                                                                  const BlockMask &block_mask,
                                                                  int32_t sw_size,
                                                                  const std::vector<std::string> &location_spec_names,
-                                                                 std::vector<std::string> *cache_key_metas) {
+                                                                 std::vector<std::string> *cache_key_metas,
+                                                                 std::optional<int64_t> fallback_sub_main_key,
+                                                                 std::vector<SubBlockLocation> *out_sub_blocks) {
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationRequest request;
+    if (out_sub_blocks) {
+        out_sub_blocks->clear();
+        request.set_include_sub_blocks(true);
+        if (fallback_sub_main_key) {
+            request.add_sub_block_fallback_main_keys(*fallback_sub_main_key);
+        }
+    }
+    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
     request.set_sw_size(sw_size);
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
@@ -363,6 +376,15 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
     CHECK_COMMON_HEADER_WITH_TYPE(response);
     auto locations = GenLocations(response.locations(), cache_key_metas);
+    if (out_sub_blocks) {
+        out_sub_blocks->reserve(response.sub_blocks_size());
+        for (const auto &sub : response.sub_blocks()) {
+            if (sub.locations_size() == 1) {
+                out_sub_blocks->push_back({sub.main_block_index(), sub.main_block_key(), sub.sub_block_len(),
+                                           sub.sub_block_key(), GenLocation(sub.locations(0))});
+            }
+        }
+    }
     KVCM_LOG_DEBUG("get cache location success, locations: %s", DebugStringUtil::ToString(locations).c_str());
     return {ER_OK, std::move(locations)};
 }
@@ -398,7 +420,8 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
                           int32_t min_replica_count,
                           std::optional<StorageReplicaRequirement> storage_replica_requirement,
                           const std::vector<std::string> &cache_key_metas,
-                          const std::string &refresh_existing_key_meta) {
+                          const std::string &refresh_existing_key_meta,
+                          const std::vector<SubBlockBinding> &sub_block_bindings) {
     if (min_replica_count < 0 || (!cache_key_metas.empty() && !keys.empty() && cache_key_metas.size() != keys.size())) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -440,6 +463,12 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
     }
     for (const auto &meta : cache_key_metas) {
         request.add_cache_key_metas(meta);
+    }
+    for (const auto &binding : sub_block_bindings) {
+        auto *sub = request.add_sub_block_bindings();
+        sub->set_main_block_key(binding.main_block_key);
+        sub->set_sub_block_len(binding.sub_block_len);
+        sub->set_sub_block_key(binding.sub_block_key);
     }
     grpc::ClientContext context;
     proto::meta::StartWriteCacheResponse response;
@@ -515,12 +544,21 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
                                      const std::vector<std::string> &location_spec_names,
                                      StorageType backend_type,
                                      BackendSelectStrategy strategy,
-                                     std::vector<std::vector<std::string>> *cache_key_metas) {
+                                     std::vector<std::vector<std::string>> *cache_key_metas,
+                                     std::optional<int64_t> fallback_sub_main_key,
+                                     std::vector<BackendSubBlockLocation> *out_sub_blocks) {
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationsByBackendRequest request;
+    if (out_sub_blocks) {
+        out_sub_blocks->clear();
+        request.set_include_sub_blocks(true);
+        if (fallback_sub_main_key) {
+            request.add_sub_block_fallback_main_keys(*fallback_sub_main_key);
+        }
+    }
+    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     request.set_query_type(proto::meta::QT_BATCH_GET);
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
@@ -553,15 +591,26 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
             if (static_cast<StorageType>(location.type()) != backend_type) {
                 return {ER_SERVICE_NO_STATUS, {}};
             }
-            BackendLocation parsed;
-            parsed.type = static_cast<StorageType>(location.type());
-            parsed.spec_size = location.spec_size();
-            for (const auto &spec : location.location_specs()) {
-                parsed.location_specs.push_back({spec.name(), spec.uri()});
-            }
-            result.back().push_back(std::move(parsed));
+            result.back().push_back({backend_type, location.spec_size(), GenLocation(location)});
             if (cache_key_metas) {
                 parsed_metas.back().push_back(location.cache_key_meta());
+            }
+        }
+    }
+    if (out_sub_blocks) {
+        out_sub_blocks->reserve(response.sub_blocks_size());
+        for (const auto &sub : response.sub_blocks()) {
+            BackendSubBlockLocation parsed{
+                sub.main_block_index(), sub.main_block_key(), sub.sub_block_len(), sub.sub_block_key(), {}};
+            for (const auto &location : sub.locations()) {
+                if (static_cast<StorageType>(location.type()) != backend_type) {
+                    out_sub_blocks->clear();
+                    return {ER_SERVICE_NO_STATUS, {}};
+                }
+                parsed.locations.push_back({backend_type, location.spec_size(), GenLocation(location)});
+            }
+            if (!parsed.locations.empty()) {
+                out_sub_blocks->push_back(std::move(parsed));
             }
         }
     }
