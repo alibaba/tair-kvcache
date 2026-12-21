@@ -591,9 +591,10 @@ bool Server::CreateLeaderElector() {
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
-        node_id =
-            host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
+        node_id = host + ":" + std::to_string(config_.GetServiceAdminHttpPort());
     }
+    // A configured prefix may be shared across replicas and restarts, a lease owner must not be.
+    node_id += "_" + StringUtil::GenerateRandomString(16);
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
         return false;
@@ -636,8 +637,8 @@ bool Server::CreateLeaderElector() {
 }
 
 std::shared_ptr<CoordinationBackend>
-Server::CreateCoordination(const ServerConfig &config, const std::string &, std::string &node_id) {
-    return CoordinationBackendFactory::CreateAndInitCoordinationBackend(config.GetCoordinationUri(), &node_id);
+Server::CreateCoordination(const ServerConfig &config, const std::string &, std::string &) {
+    return CoordinationBackendFactory::CreateAndInitCoordinationBackend(config.GetCoordinationUri());
 }
 
 void Server::ConfigurePromotion() {

@@ -71,7 +71,7 @@ CacheReclaimer 异步删除相关参数的生命周期语义见
 # kvcm.coordination.uri=redis://your_auth_token@127.0.0.1:6379/?db=2&cluster_name=kvcm_app_0
 # 旧配置 kvcm.distributed_lock.uri 仍可使用（向后兼容），但新配置优先
 
-# 指定选主时当前节点使用的node_id（如果不指定会自动生成）
+# 选主节点名前缀，留空使用 host:admin_http_port。所有后端都会追加下划线和 16 位随机串。
 # kvcm.leader_elector.node_id=node_0
 
 # 所有选主后端默认 30000 ms。Nacos 最小 30000 ms，文件和环境变量合并后按最终值校验。

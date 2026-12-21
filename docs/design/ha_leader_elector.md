@@ -143,12 +143,20 @@ Server::Init()
   └─ CreateLeaderElector()
        ├─ 1. 解析 coordination_uri
        ├─ 2. 确定 host（advertised_host > NetUtil::GetLocalIp()）
-       ├─ 3. 确定 node_id（配置指定 > 自动生成）
+       ├─ 3. 生成 node_id（配置前缀或 host:admin_http_port，追加一次随机后缀）
        ├─ 4. 创建 CoordinationBackend 并 Init
        ├─ 5. 创建 LeaderElector
        ├─ 6. 注册回调: OnBecomeLeader / OnNoLongerLeader / 快速关闭业务门禁
        └─ 7. WriteNodeInfo 将本节点端点信息写入 CoordinationBackend
 ```
+
+所有后端共用同一条身份生成路径。一个选主器在续约、退主和再次竞选时沿用同一 ID，重启后生成新 ID。锁持有者、节点注册与发现响应都使用完整 ID。需要稳定标签时可配置 `kvcm.service.custom_info`。
+
+**Redis 升级注意事项**
+
+- 旧版显式指定的 `node_id` 是固定值。依赖精确匹配该值的监控、脚本和客户端应改用发现接口返回的完整 ID。Redis 锁键、续约比较和端点 JSON 格式不变，新旧节点可以按锁值互相发现。旧版节点之间仍须使用不同的固定 ID。
+- Redis 中的 `_TAIR_KVCM_NODE_INFO_<完整 ID>` 记录没有 TTL。显式指定前缀后每次重启也会留下记录，旧记录不会参与竞选。按当前锁值查找地址，不要用记录数推算存活数。清理前确认对应进程已经永久退出，保留所有运行中副本（包括备节点）的记录。
+- 身份兼容不代表旧版能识别 Registry 初始化标记。升级前备份 Registry，避免旧版继续写入或重新补齐已删除的配置。
 
 ### 4.2 角色变更回调
 
@@ -286,7 +294,7 @@ message NodeEndpoint {
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
 | `kvcm.coordination.uri` | 空（单节点模式） | 协调后端 URI。为空时使用内存后端（单节点）。旧配置名 `kvcm.distributed_lock.uri` 向后兼容。 |
-| `kvcm.leader_elector.node_id` | 自动生成 | 节点标识。不指定则自动生成（格式：`{host}:{admin_http_port}_{随机串}`）。 |
+| `kvcm.leader_elector.node_id` | 自动生成 | 节点名前缀，默认取 host:admin_http_port。每次启动都追加下划线和 16 位随机串。 |
 | `kvcm.leader_elector.lease_ms` | 30000 | 租约时间（毫秒）。Redis 可配置更短，Nacos 最小 30000。 |
 | `kvcm.leader_elector.loop_interval_ms` | 100 | 选主循环间隔。建议 < lease_ms / 10。 |
 | `kvcm.service.advertised_host` | 空（自动检测） | 对外广告的主机地址。为空时使用 NetUtil::GetLocalIp()。 |

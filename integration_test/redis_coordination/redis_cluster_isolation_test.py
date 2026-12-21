@@ -159,11 +159,11 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
         self._assert_cluster_leader(self.CLUSTER_B, leader_b, admin_clients)
 
         self.assertEqual(
-            self._node_id(self.CLUSTER_A, follower_a),
+            self._node_id(admin_clients[follower_a]),
             self._redis.command("GET", f"kvcm_{self.CLUSTER_A}_lock:_TAIR_KVCM_LEADER_KEY"),
         )
         self.assertEqual(
-            self._node_id(self.CLUSTER_B, leader_b),
+            self._node_id(admin_clients[leader_b]),
             self._redis.command("GET", f"kvcm_{self.CLUSTER_B}_lock:_TAIR_KVCM_LEADER_KEY"),
         )
 
@@ -339,7 +339,8 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
         self.assertEqual(cluster_resp["leader_node_id"], cluster_resp["self_node_id"])
         leader_ep = cluster_resp["leader_endpoint"]
         node_idx = self.CLUSTER_WORKERS[cluster].index(leader_id)
-        self.assertEqual(leader_ep["node_id"], f"{cluster}_node_{node_idx}")
+        self.assertEqual(leader_ep["node_id"], cluster_resp["self_node_id"])
+        self.assertRegex(leader_ep["node_id"], rf"^{cluster}_node_{node_idx}_[a-z0-9]{{16}}$")
         advertised = KVCMHttpClient(f"http://{leader_ep['host']}:{leader_ep['admin_http_port']}")
         self.assertTrue(advertised.check_health({"trace_id": "advertised-endpoint"})["is_leader"])
         self.assertEqual(leader_ep["custom_info"], f"{cluster}-worker-{node_idx}")
@@ -357,7 +358,7 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
             resp = admin_clients[worker_id].get_manager_cluster_info({
                 "trace_id": f"trace_assert_leader_{cluster}_{worker_id}",
             })
-            self.assertEqual(resp["leader_node_id"], self._node_id(cluster, expected_leader_id))
+            self.assertEqual(resp["leader_node_id"], self._node_id(admin_clients[expected_leader_id]))
             self.assertEqual(resp["leader_endpoint"]["admin_http_port"],
                              self.worker_manager.get_worker(expected_leader_id).env.admin_http_port)
 
@@ -406,9 +407,8 @@ class RedisClusterIsolationTest(TestBase, unittest.TestCase):
     def _cluster_redis_uri(self, cluster):
         return f"{self._redis.uri}?cluster_name={cluster}"
 
-    def _node_id(self, cluster, worker_id):
-        node_idx = self.CLUSTER_WORKERS[cluster].index(worker_id)
-        return f"{cluster}_node_{node_idx}"
+    def _node_id(self, client):
+        return client.get_manager_cluster_info({"trace_id": "self_id"})["self_node_id"]
 
     def _other_worker(self, cluster, worker_id):
         return next(candidate for candidate in self.CLUSTER_WORKERS[cluster] if candidate != worker_id)

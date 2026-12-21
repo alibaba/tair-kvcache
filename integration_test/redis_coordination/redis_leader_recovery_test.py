@@ -37,6 +37,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
     def setUp(self):
         logging.basicConfig(level=logging.INFO)
         self.clean_workdir()
+        self.owners = {}
         self.redis = RedisServer(self.get_workdir())
         self.addCleanup(self.redis.stop)
         self.redis.start()
@@ -57,11 +58,15 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             **({"kvcm.registry_storage.uri": f"'{backend.uri}?cluster_name={self.CLUSTER}'"} if registry else {}),
             **({"kvcm.startup_config": seed} if seed else {}),
             "kvcm.coordination.uri": "'" + uri + "'",
-            "kvcm.leader_elector.node_id": self._node(worker_id),
+            "kvcm.leader_elector.node_id": self.CLUSTER,
             **({"kvcm.leader_elector.lease_ms": self.LEASE_MS} if self.LEASE_MS is not None else {}),
             "kvcm.leader_elector.loop_interval_ms": 100,
         }))
         self._wait(lambda: self._status(self._post(worker_id, "checkHealth")) == "OK")
+        owner = self._post(worker_id, "getManagerClusterInfo")["self_node_id"]
+        self.assertRegex(owner, rf"^{self.CLUSTER}_[a-z0-9]{{16}}$")
+        self.assertNotIn(owner, self.owners.values())
+        self.owners[worker_id] = owner
         if through_proxy:
             # CoordinationRedisBackend.Init loads all scripts before serving.
             missing = {"renew", "unlock"} - self.proxy.loaded_script_kinds
@@ -140,10 +145,37 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         return self._log(worker_id).count("Server promoted to leader, starting recover")
 
     def _node(self, worker_id):
-        return f"{self.CLUSTER}_node_{worker_id}"
+        return self.owners[worker_id]
 
     def _lock_key(self):
         return f"kvcm_{self.CLUSTER}_lock:_TAIR_KVCM_LEADER_KEY"
+
+    def test_legacy_owner_and_restart_with_the_same_prefix(self):
+        prefix = f"kvcm_{self.CLUSTER}_kv:_TAIR_KVCM_NODE_INFO_"
+        old = json.dumps({"node_id": self.CLUSTER, "host": "127.0.0.1", "admin_http_port": 43210})
+        self.redis.command("SET", prefix + self.CLUSTER, old)
+        self.redis.command("SET", self._lock_key(), self.CLUSTER, "PX", 30000)
+        self._start(0, through_proxy=False, registry=True)
+        self._wait_closed(0)
+        self._wait(lambda: self._post(0, "getManagerClusterInfo").get("leader_node_id") == self.CLUSTER)
+        endpoint = self._post(0, "getManagerClusterInfo")["leader_endpoint"]
+        self.assertEqual(self.CLUSTER, endpoint["node_id"])
+        self.assertEqual(43210, endpoint["admin_http_port"])
+        self.redis.command("PEXPIRE", self._lock_key(), 1)
+        self._wait_ready(0)
+        first = self._node(0)
+        self.worker_manager.stop_worker(0)
+        self._start(0, through_proxy=False, registry=True)
+        self._wait_ready(0)
+        self.assertNotEqual(first, self._node(0))
+        self.assertEqual(old, self.redis.command("GET", prefix + self.CLUSTER))
+        self.assertEqual(-1, self.redis.command("PTTL", prefix + first))
+        self._start(1, through_proxy=False, registry=True)
+        self._wait(lambda: self._post(1, "getManagerClusterInfo").get("leader_node_id") == self._node(0))
+        current = self._post(1, "getManagerClusterInfo")["leader_endpoint"]
+        self.assertEqual(self._node(0), current["node_id"])
+        self.assertEqual(self.worker_manager.get_worker(0).env.admin_http_port, current["admin_http_port"])
+        self._assert_single_serving_node(0)
 
     def test_default_lease_and_explicit_short_lease(self):
         self.LEASE_MS = None
