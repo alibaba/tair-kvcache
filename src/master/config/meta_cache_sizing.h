@@ -23,6 +23,12 @@ struct MetaCacheSizing {
     bool capacity_auto = false;
     bool num_shard_bits_auto = false;
     double capacity_ratio = 0.75; // Applies only when capacity_auto is true.
+
+    // Preserve the requested MiB for policy reporting. The host cap can fall between MiB boundaries.
+    size_t effective_capacity_bytes = 0;
+    size_t EffectiveCapacityBytes() const {
+        return effective_capacity_bytes ? effective_capacity_bytes : capacity_mib * kCacheMiB;
+    }
 };
 
 // Runtime only. Keep the admitted size while the index is being created or retired.
@@ -49,10 +55,17 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
 std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::string &error);
 // Only for existing registry entries. StandardUri has already kept the last value of each key.
 std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
-std::optional<MetaCacheSizing>
-CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> limit, std::string &error);
+// A zero MemTotal preserves the requested size when the host limit is unavailable.
+uint64_t ReadHostMemoryBytes();
+size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept;
+std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
+                                               std::optional<uint64_t> limit,
+                                               std::string &error,
+                                               uint64_t total_memory_bytes = 0);
 
 using MemoryLimitProbe = std::optional<uint64_t> (*)();
-std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri, MemoryLimitProbe probe = nullptr);
+std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
+                                                      MemoryLimitProbe probe = nullptr,
+                                                      uint64_t total_memory_bytes = 0);
 
 } // namespace kv_cache_manager

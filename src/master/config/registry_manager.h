@@ -121,7 +121,9 @@ public:
 
 private:
     bool ValidateAutomaticQuota(const InstanceGroup &group, std::string &invalid_fields) const;
-    bool ValidateCacheSizingUnsafe(const InstanceGroup &group, std::string &error) const;
+    bool ValidateCacheSizingUnsafe(const InstanceGroup &group,
+                                   std::string &error,
+                                   const InstanceGroup *current = nullptr) const;
     bool PrepareIndexConfigUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
     ErrorCode UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable);
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
@@ -131,7 +133,7 @@ private:
     size_t RecoverAccountUnsafe();
     size_t RecoverInstanceGroupUnsafe();
     size_t RecoverInstanceInfoUnsafe();
-    bool HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const;
+    bool RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated = nullptr) const;
 
 private:
     /***
@@ -151,6 +153,7 @@ private:
     // Process settings survive leadership changes. Tests can inject a finite limit.
     double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
     MemoryLimitProbe memory_limit_probe_ = nullptr;
+    uint64_t (*system_memory_probe_)() = nullptr;
     // 需要清理 - 在DoCleanup()中调用UnRegisterStorage所有存储
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     // 需要清理 - 在DoCleanup()中clear()

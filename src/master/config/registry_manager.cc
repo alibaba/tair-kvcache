@@ -171,6 +171,52 @@ std::shared_ptr<MetaIndexerConfig> LocalIndexConfig(const InstanceGroup &group) 
     return index;
 }
 
+// Keep the raw endpoint, credentials and all non-capacity options (including repeats).
+// A cleanup retry must never be redirected to a different persistent store.
+std::string WithoutCapacityParams(const std::string &uri, std::string *capacity_query = nullptr) {
+    const auto query = uri.find('?');
+    if (query == std::string::npos) {
+        return uri;
+    }
+    auto result = uri.substr(0, query);
+    char separator = '?';
+    for (const auto &field : StringUtil::Split(uri.substr(query + 1), "&")) {
+        const auto key = field.substr(0, field.find('='));
+        if (key != "capacity" && key != "capacity_ratio") {
+            result += separator;
+            result += field;
+            separator = '&';
+        } else if (capacity_query) {
+            *capacity_query += capacity_query->empty() ? '?' : '&';
+            *capacity_query += field;
+        }
+    }
+    return result;
+}
+
+bool IsCapacityOnlyUpdate(const InstanceGroup &current, const InstanceGroup &updated) {
+    const auto previous = LocalIndexConfig(current);
+    const auto next = LocalIndexConfig(updated);
+    if (!previous || !next) {
+        return false;
+    }
+    const auto &old_uri = previous->GetMetaStorageBackendConfig()->GetStorageUri();
+    const auto &new_uri = next->GetMetaStorageBackendConfig()->GetStorageUri();
+    const auto &type = previous->GetMetaStorageBackendConfig()->GetStorageType();
+    const auto original = old_uri.empty() && type == "local" ? "local://" : WithoutCapacityParams(old_uri);
+    if (old_uri == new_uri || original != WithoutCapacityParams(new_uri)) {
+        return false;
+    }
+    // Compare the full persisted group after allowing just the version and the checked URI.
+    InstanceGroup expected;
+    if (!expected.FromJsonString(current.ToJsonString())) {
+        return false;
+    }
+    expected.set_version(updated.version());
+    expected.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(new_uri);
+    return expected.ToJsonString() == updated.ToJsonString();
+}
+
 std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std::string &error, bool stored) {
     const auto &raw = config.GetMetaStorageBackendConfig()->GetStorageUri();
     StandardUri uri;
@@ -187,9 +233,10 @@ std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std:
 std::optional<MetaCacheSizing> GroupSizing(const MetaIndexerConfig &config,
                                            std::optional<uint64_t> limit,
                                            std::string &error,
-                                           bool stored) {
+                                           bool stored,
+                                           uint64_t total_memory_bytes = 0) {
     const auto policy = GroupPolicy(config, error, stored);
-    return policy ? CalculateSizing(*policy, limit, error) : std::nullopt;
+    return policy ? CalculateSizing(*policy, limit, error, total_memory_bytes) : std::nullopt;
 }
 
 const MetaCacheBudget *InstanceBudget(const InstanceInfo &instance) {
@@ -214,13 +261,32 @@ std::optional<MetaCacheSizing> RegistryManager::GetInstanceCacheSizing(const Ins
     return budget ? budget->LiveSizing() : std::nullopt;
 }
 
-bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group, std::string &error) const {
+bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
+                                                std::string &error,
+                                                const InstanceGroup *current) const {
     const auto config = LocalIndexConfig(group);
     if (!config) {
         return true;
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
-    return GroupSizing(*config, limit, error, /*stored=*/false).has_value();
+    // A metadata-only update need not rewrite a legacy URI. A new backend or URI must pass strict validation.
+    const auto previous = current ? LocalIndexConfig(*current) : nullptr;
+    const auto &backend = config->GetMetaStorageBackendConfig();
+    const auto old_backend = previous ? previous->GetMetaStorageBackendConfig() : nullptr;
+    const bool stored = old_backend && old_backend->GetStorageType() == backend->GetStorageType() &&
+                        old_backend->GetStorageUri() == backend->GetStorageUri();
+    if (GroupSizing(*config, limit, error, stored)) {
+        return true;
+    }
+    if (stored || !current || !RemovalBlocksGroupChangeUnsafe(*current) || !IsCapacityOnlyUpdate(*current, group)) {
+        return false;
+    }
+    // Cleanup may have to retain a legacy shard option. Strictly validate all editable fields.
+    std::string query;
+    WithoutCapacityParams(backend->GetStorageUri(), &query);
+    error.clear();
+    return ValidateCapacityQuery(query, error) && ParseSizingPolicy(StandardUri("local://" + query), error) &&
+           GroupSizing(*config, limit, error, /*stored=*/true).has_value();
 }
 
 // Called under mutex_ before writing either registry record. Publish the reservation
@@ -237,7 +303,8 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
         return true;
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
-    const auto sizing = GroupSizing(*config, limit, error, /*stored=*/true);
+    const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
+    const auto sizing = GroupSizing(*config, limit, error, /*stored=*/true, host_bytes);
     if (!sizing) {
         return false;
     }
@@ -252,7 +319,7 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
         if (const auto capacity = budget->LiveCapacityBytes()) {
             serving = AddBytes(serving, *capacity);
         } else if (!retired) {
-            reserved = AddBytes(reserved, budget->sizing().capacity_mib * kCacheMiB);
+            reserved = AddBytes(reserved, budget->sizing().EffectiveCapacityBytes());
         } else {
             // Retrying registry cleanup cannot recreate a retired index.
             return;
@@ -265,7 +332,7 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
     for (const auto &[_, pending] : removing_instance_infos_) {
         count_budget(*pending.info, pending.retired);
     }
-    const uint64_t requested = sizing->capacity_mib * kCacheMiB;
+    const uint64_t requested = sizing->EffectiveCapacityBytes();
     const auto existing = AddBytes(serving, reserved);
     const auto total = AddBytes(existing, requested);
     if (!limit && any_auto) {
@@ -277,7 +344,7 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
         std::ostringstream message;
         message << "LRU capacity budget exceeded (OOM risk): existing=" << existing / kCacheMiB
                 << " MiB (serving=" << serving / kCacheMiB << ", reserved=" << reserved / kCacheMiB
-                << "), requested=" << sizing->capacity_mib << " MiB, total=" << total / kCacheMiB
+                << "), requested=" << requested / kCacheMiB << " MiB, total=" << total / kCacheMiB
                 << " MiB, allowed=" << CapacityBytes(*limit, max_total_capacity_ratio_) / kCacheMiB
                 << " MiB, container=" << *limit / kCacheMiB
                 << " MiB, max_total_capacity_ratio=" << max_total_capacity_ratio_
@@ -420,6 +487,10 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     if (instance_group_configs_.find(instance_group_name) != instance_group_configs_.end()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_EXIST, "create instance group failed: instance group already existed");
     }
+    // A deletion can recover before its group. Do not overwrite the original cleanup destination.
+    if (RemovalBlocksGroupChangeUnsafe(instance_group)) {
+        RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_ERROR, "create instance group failed: instance removal pending");
+    }
     if (!ValidateCacheSizingUnsafe(instance_group, invalid_fields)) {
         if (validation_error) {
             *validation_error += invalid_fields;
@@ -454,7 +525,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     if (iter == instance_group_configs_.end()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_NOENT, "update instance group failed: instance group not found");
     }
-    if (HasRemovingInstanceInGroupUnsafe(instance_group_name)) {
+    if (RemovalBlocksGroupChangeUnsafe(*iter->second, &instance_group)) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_ERROR, "update instance group failed: instance removal pending");
     }
     if (current_version != iter->second->version() || instance_group.version() <= iter->second->version()) {
@@ -467,7 +538,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
                                        instance_group.version(),
                                        iter->second->version());
     }
-    if (!ValidateCacheSizingUnsafe(instance_group, invalid_fields)) {
+    if (!ValidateCacheSizingUnsafe(instance_group, invalid_fields, iter->second.get())) {
         if (validation_error) {
             *validation_error += invalid_fields;
         }
@@ -490,7 +561,7 @@ ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
     if (iter == instance_group_configs_.end()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_NOENT, "remove instance group failed: instance group not found");
     }
-    if (HasRemovingInstanceInGroupUnsafe(instance_group_name)) {
+    if (RemovalBlocksGroupChangeUnsafe(*iter->second)) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_ERROR, "remove instance group failed: instance removal pending");
     }
     // delete from storage backend
@@ -709,13 +780,20 @@ std::vector<std::shared_ptr<const InstanceInfo>> RegistryManager::ListRemovingIn
     return result;
 }
 
-bool RegistryManager::HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const {
+bool RegistryManager::RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated) const {
+    bool pending = false;
     for (const auto &[id, entry] : removing_instance_infos_) {
-        if (entry.info->instance_group_name() == instance_group_name) {
+        if (entry.info->instance_group_name() != current.name()) {
+            continue;
+        }
+        // A recovered deletion may need a smaller capacity before it can open its index for cleanup.
+        // Once any removal has a binding, preserve it through retirement and registry cleanup.
+        if (!updated || entry.retired || entry.info->runtime_index_config()) {
             return true;
         }
+        pending = true;
     }
-    return false;
+    return pending && !IsCapacityOnlyUpdate(current, *updated);
 }
 
 std::pair<ErrorCode, std::shared_ptr<const InstanceGroup>>
@@ -1052,6 +1130,13 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             ++error_count;
             continue;
         }
+        if (instance_info->state() == InstanceInfo::State::kDeleting) {
+            // Restore the deletion fence even if cleanup would currently exceed the budget.
+            // PrepareIndexCreation admits the index only when RemoveInstance retries cleanup.
+            removing_instance_infos_[id] = {std::move(instance_info)};
+            pending_recovery_ids_.erase(id);
+            continue;
+        }
         const auto group = instance_group_configs_.find(instance_info->instance_group_name());
         // Defer until the group is available. Publishing an unbudgeted instance
         // would make the next incremental recovery skip its admission check.
@@ -1066,15 +1151,7 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             ++error_count;
             continue;
         }
-        if (instance_info->state() == InstanceInfo::State::kDeleting) {
-            auto &pending = removing_instance_infos_[id];
-            if (!pending.info) {
-                pending.info = std::move(instance_info);
-            }
-            instance_infos_.erase(id);
-        } else if (removing_instance_infos_.count(id) == 0) {
-            instance_infos_[id] = std::move(instance_info);
-        }
+        instance_infos_[id] = std::move(instance_info);
         pending_recovery_ids_.erase(id);
     }
     return error_count;
@@ -1088,6 +1165,13 @@ ErrorCode RegistryManager::DoRecoverOnce() {
     error_count += RecoverAccountUnsafe();
     error_count += RecoverInstanceGroupUnsafe();
     error_count += RecoverInstanceInfoUnsafe();
+    // Incremental recovery skips already restored IDs. Keep retrying a missing cleanup group.
+    for (const auto &[id, pending] : removing_instance_infos_) {
+        if (!pending.retired && !instance_group_configs_.count(pending.info->instance_group_name())) {
+            KVCM_LOG_WARN("cannot clean up instance[%s] before its group is available", id.c_str());
+            ++error_count;
+        }
+    }
 
     KVCM_LOG_INFO("registry manager do recover once done, error_count[%lu], account num[%lu], "
                   "instance group num[%lu], instance info num[%lu], removing instance info num[%lu]",

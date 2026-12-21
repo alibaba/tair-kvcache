@@ -1,5 +1,6 @@
 #include "src/master/config/meta_cache_sizing.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include "src/master/common/cache/sharded_cache.h"
 #include "src/master/common/cgroup_memory.h"
 #include "src/master/common/logger.h"
+#include "src/master/common/memory_util.h"
 #include "src/master/common/standard_uri.h"
 
 namespace kv_cache_manager {
@@ -26,16 +28,15 @@ bool ParseNumber(const std::string &value, T &out, bool stored, const char *fiel
         out = number;
         return true;
     }
-    if (stored && parsed.ec != std::errc::result_out_of_range) {
-        // Legacy GetParamAs left the default intact even when only a prefix parsed.
+    if (stored) {
+        // Legacy GetParamAs kept the default on parse failure, including integer overflow.
         KVCM_LOG_WARN("using default for malformed stored index parameter %s", field);
         return true;
     }
     return false;
 }
 
-// StandardUri consumes raw keys. Match escaped spellings only to reject them,
-// without decoding or rewriting unrelated backend parameters.
+// StandardUri consumes raw keys. Detect escaped spellings without applying them to the index.
 bool MatchesQueryKey(std::string_view key, std::string_view expected) {
     for (char ch : expected) {
         if (key.empty()) {
@@ -78,7 +79,8 @@ std::optional<MetaCacheSizing> MetaCacheBudget::LiveSizing() const {
         return std::nullopt; // An admission reservation is not a running LRU.
     }
     auto live = sizing_;
-    live.capacity_mib = cache->GetCapacity() / kCacheMiB;
+    live.effective_capacity_bytes = cache->GetCapacity();
+    live.capacity_mib = live.effective_capacity_bytes / kCacheMiB;
     live.shard_bits = cache->GetNumShardBits();
     return live;
 }
@@ -124,6 +126,10 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
         const auto item = std::string_view(raw).substr(begin, pos - begin);
         const auto key = item.substr(0, item.find('='));
         if (MatchesQueryKey(key, "max_total_capacity_ratio")) {
+            if (stored && key != "max_total_capacity_ratio") {
+                KVCM_LOG_WARN("ignoring escaped stored index parameter max_total_capacity_ratio");
+                continue;
+            }
             error = "max_total_capacity_ratio belongs in the Master startup configuration";
             return false;
         }
@@ -131,7 +137,11 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
             if (!MatchesQueryKey(key, keys[i])) {
                 continue;
             }
-            if (key != keys[i] || (seen[i] && !stored)) {
+            if (stored && key != keys[i]) {
+                KVCM_LOG_WARN("ignoring escaped stored index parameter %s", keys[i].data());
+                break;
+            }
+            if (!stored && (key != keys[i] || seen[i])) {
                 error = std::string(keys[i]) + " must appear once as an unescaped key";
                 return false;
             }
@@ -183,8 +193,27 @@ std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, s
     return ParsePolicy(uri, true, error);
 }
 
-std::optional<MetaCacheSizing>
-CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> limit, std::string &error) {
+uint64_t ReadHostMemoryBytes() {
+    uint64_t bytes = 0;
+    if (!ReadSystemTotalMemoryBytes(kProcMemInfoPath, bytes)) {
+        KVCM_LOG_WARN("failed to read system MemTotal from %s, keeping configured capacity", kProcMemInfoPath);
+    }
+    return bytes;
+}
+
+size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
+    if (total_memory_bytes == 0) {
+        return configured_bytes;
+    }
+    constexpr double kMaxHostMemoryRatio = 0.85;
+    const auto max_bytes = std::max<uint64_t>(1, CapacityBytes(total_memory_bytes, kMaxHostMemoryRatio));
+    return std::min<uint64_t>(configured_bytes, max_bytes);
+}
+
+std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
+                                               std::optional<uint64_t> limit,
+                                               std::string &error,
+                                               uint64_t total_memory_bytes) {
     if (sizing.capacity_auto) {
         if (!limit) {
             error = "capacity=auto requires a finite cgroup memory limit, configure capacity in MiB";
@@ -197,24 +226,27 @@ CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> limit, std::stri
         }
         sizing.capacity_mib = static_cast<size_t>(budget);
     }
+    sizing.effective_capacity_bytes = ClampCacheCapacityBytes(sizing.capacity_mib * kCacheMiB, total_memory_bytes);
     if (sizing.num_shard_bits_auto) {
         sizing.shard_bits = 0;
-        for (size_t count = sizing.capacity_mib / kTargetShardMiB; count > 1 && sizing.shard_bits < kMaxShardBits;
-             count >>= 1) {
+        const auto target = sizing.effective_capacity_bytes / (kTargetShardMiB * kCacheMiB);
+        for (size_t count = target; count > 1 && sizing.shard_bits < kMaxShardBits; count >>= 1) {
             ++sizing.shard_bits;
         }
     }
     return sizing;
 }
 
-std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri, MemoryLimitProbe probe) {
+std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
+                                                      MemoryLimitProbe probe,
+                                                      uint64_t total_memory_bytes) {
     std::optional<uint64_t> limit;
     if (uri.GetParam("capacity") == "auto") {
         limit = probe ? probe() : DetectCgroupMemoryLimit();
     }
     std::string error;
     const auto policy = ParseSizingPolicy(uri, error);
-    auto sizing = policy ? CalculateSizing(*policy, limit, error) : std::nullopt;
+    auto sizing = policy ? CalculateSizing(*policy, limit, error, total_memory_bytes) : std::nullopt;
     if (!sizing) {
         KVCM_LOG_ERROR("%s", error.c_str());
     }

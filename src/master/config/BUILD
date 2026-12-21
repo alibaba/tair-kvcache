@@ -60,6 +60,7 @@ cc_library(
         "//src/master/common/cache",
         "//src/master/common:cgroup_memory",
         "//src/master/common:logger",
+        "//src/master/common:memory_util",
         "//src/master/common:standard_uri",
     ],
 )

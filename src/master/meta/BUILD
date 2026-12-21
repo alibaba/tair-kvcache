@@ -240,7 +240,6 @@ cc_library(
         ":meta_cache_base_backend",
         ":utils",
         "//src/master/common:lru_cache",
-        "//src/master/common:memory_util",
         "//src/master/common:standard_uri",
         "//src/master/common:string_util",
         "//src/master/config:meta_cache_sizing",

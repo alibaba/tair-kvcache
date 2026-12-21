@@ -30,9 +30,32 @@ std::string DecodePath(std::string path) {
     return path;
 }
 
+// v1 uses LONG_MAX rounded down to the page size for an unlimited group.
+constexpr uint64_t kV1Unlimited = uint64_t{1} << 62;
+
+// A subtree mount can hide a stricter ancestor. The member's memory.stat
+// reflects it even when the ancestor's own limit file is not accessible.
+std::optional<uint64_t> ReadV1HierarchicalLimit(const fs::path &member) {
+    std::ifstream stats(member / "memory.stat");
+    std::string name, value;
+    while (stats >> name >> value) {
+        if (name != "hierarchical_memory_limit") {
+            continue;
+        }
+        uint64_t bytes = 0;
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, bytes);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && bytes < kV1Unlimited) {
+            return bytes;
+        }
+        break;
+    }
+    return std::nullopt;
+}
+
 std::optional<uint64_t> ReadHierarchy(const fs::path &mount, const fs::path &relative, bool unified) {
-    std::optional<uint64_t> limit;
     auto current = relative == "." ? mount : mount / relative;
+    auto limit = unified ? std::nullopt : ReadV1HierarchicalLimit(current);
     for (;;) {
         std::string token;
         const auto file = current / (unified ? "memory.max" : "memory.limit_in_bytes");
@@ -50,8 +73,7 @@ std::optional<uint64_t> ReadHierarchy(const fs::path &mount, const fs::path &rel
             if (parsed.ec != std::errc{} || parsed.ptr != end) {
                 return std::nullopt;
             }
-            // v1 reports LONG_MAX rounded down to the page size for unlimited groups.
-            if (unified || bytes < (uint64_t{1} << 62)) {
+            if (unified || bytes < kV1Unlimited) {
                 limit = std::min(limit.value_or(bytes), bytes);
             }
         }

@@ -1218,6 +1218,31 @@ TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveF
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
 }
 
+TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRepair) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("pending"));
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+
+    registry_manager_->SetMaxTotalCapacityRatio(0.70);
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    ASSERT_TRUE(registry_manager_->GetRemovingInstanceInfo("pending"));
+    RequestContext blocked("delete_over_budget");
+    EXPECT_EQ(EC_BADARGS, cache_manager_->RemoveInstance(&blocked, "default", "pending"));
+    EXPECT_NE(std::string::npos, blocked.error_tracer()->ToJsonString().find("LRU capacity budget exceeded"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("pending"));
+    EXPECT_TRUE(registry_manager_->GetRemovingInstanceInfo("pending"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.5");
+    RequestContext retry("delete_after_repair");
+    EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "pending"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("pending"));
+}
+
 TEST_F(CacheManagerTest, RegisterInstanceRechecksBudgetAfterRedisInitFailure) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
