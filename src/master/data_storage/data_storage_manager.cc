@@ -121,9 +121,11 @@ ErrorCode DataStorageManager::SetEnabled(const std::string &name, bool enabled) 
     }
     auto it = storage_map_.find(name);
     if (it == storage_map_.end()) {
+        KVCM_LOG_WARN("%sStorage failed, name: %s not exist", enabled ? "Enable" : "Disable", name.c_str());
         return EC_NOENT;
     }
     it->second->SetEnabled(enabled);
+    KVCM_LOG_INFO("storage [%s] is %s", name.c_str(), enabled ? "enabled" : "disabled");
     return EC_OK;
 }
 

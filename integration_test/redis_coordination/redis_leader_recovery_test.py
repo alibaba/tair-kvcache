@@ -194,6 +194,8 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self._start(0, registry=True)
         self._wait(lambda: "registry_manager recover failed" in self._log())
         self._wait_closed(0)
+        self.assertEqual(self._log().count("registry manager init success, storage uri["), 1)
+        self.assertNotIn("registry manager do recover once done", self._log())
         self._wait(lambda: not self.redis.command("GET", self._lock_key()))
         self.redis.command("HSET", prefix + "account", "broken", "invalid")
         self.redis.command("HDEL", prefix + "instance", "missing")
@@ -207,6 +209,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         leader = [self._node(i) for i in (0, 1)].index(owner)
         self._wait_ready(leader)
         self._assert_single_serving_node(leader)
+        self.assertIn("registry manager do recover once done", self._log(leader))
         self.assertTrue(self.redis.hgetall(prefix + "storage"))
 
     def test_corrupt_marker_blocks_until_repaired_even_on_empty_registry(self):

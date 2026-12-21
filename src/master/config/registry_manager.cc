@@ -159,7 +159,13 @@ bool RegistryManager::ValidateGroupStorages(const InstanceGroup &group,
 bool RegistryManager::Init() {
     data_storage_manager_.reset(new DataStorageManager(metrics_registry_));
     storage_ = RegistryStorageBackendFactory::CreateAndInitStorageBackend(registry_storage_uri_);
-    return storage_ != nullptr;
+    if (!storage_) {
+        KVCM_LOG_ERROR("registry storage backend create and init failed, storage uri[%s]",
+                       registry_storage_uri_.c_str());
+        return false;
+    }
+    KVCM_LOG_INFO("registry manager init success, storage uri[%s]", registry_storage_uri_.c_str());
+    return true;
 }
 
 ErrorCode RegistryManager::CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed) {
@@ -187,10 +193,15 @@ ErrorCode RegistryManager::CommitStorage(RequestContext *ctx, const StorageConfi
 
 ErrorCode RegistryManager::AddStorage(RequestContext *ctx, const StorageConfig &config) {
     std::unique_lock lock(mutex_);
-    if (data_storage_manager_->GetStorageConfig(config.global_unique_name())) {
+    const auto &trace_id = ctx->request_id();
+    const auto &global_unique_name = config.global_unique_name();
+    if (data_storage_manager_->GetStorageConfig(global_unique_name)) {
         return EC_EXIST;
     }
-    return CommitStorage(ctx, config);
+    auto ec = CommitStorage(ctx, config);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "add storage failed");
+    PREFIX_LOG_S(INFO, "add storage OK");
+    return ec;
 }
 
 ErrorCode RegistryManager::EnableStorage(RequestContext *request_context, const std::string &global_unique_name) {
@@ -219,7 +230,7 @@ ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const 
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
     auto ec = DeleteRegistryField(kRegistryStorageKey, global_unique_name);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "delete storage failed");
     ec = data_storage_manager_->UnRegisterStorage(global_unique_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "remove storage failed");
     PREFIX_LOG_S(INFO, "remove storage OK");
@@ -261,7 +272,10 @@ ErrorCode RegistryManager::UpdateStorage(RequestContext *request_context,
     }
     auto replacement = storage_config;
     replacement.set_is_available(current->is_available());
-    return CommitStorage(request_context, replacement);
+    auto ec = CommitStorage(request_context, replacement);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "update storage failed");
+    PREFIX_LOG_S(INFO, "update storage OK");
+    return ec;
 }
 
 std::pair<ErrorCode, std::vector<StorageConfig>> RegistryManager::ListStorage(RequestContext *request_context) {
@@ -290,7 +304,7 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
     PREFIX_LOG_G(INFO, "create instance group OK");
     return EC_OK;
@@ -332,7 +346,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
     PREFIX_LOG_G(INFO, "update instance group OK");
     return EC_OK;
@@ -357,7 +371,7 @@ ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
     }
     // delete from storage backend
     auto ec = DeleteRegistryField(kRegistryGroupKey, instance_group_name);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "delete instance group failed");
     instance_group_configs_.erase(iter);
     PREFIX_LOG_G(INFO, "remove instance group OK");
     return EC_OK;
@@ -473,9 +487,9 @@ ErrorCode RegistryManager::RemoveInstance(RequestContext *request_context,
     }
     // first, delete instance id from instance key
     auto ec = DeleteRegistryField(kRegistryInstanceKey, instance_id);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "delete instance id failed");
     ec = DeleteRegistryField(instance_id, instance_id);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "delete instance info failed");
     instance_infos_.erase(instance_id);
     PREFIX_LOG_I(INFO, "remove instance OK");
     return EC_OK;
@@ -606,7 +620,7 @@ ErrorCode RegistryManager::AddAccount(RequestContext *request_context,
     }
     std::shared_ptr<Account> account = std::make_shared<Account>(user_name, password, role);
     auto ec = UpsertRegistryField(kRegistryAccountKey, user_name, account.get());
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, ec, "upsert account failed");
     accounts_[user_name] = account;
     PREFIX_LOG_A(INFO, "add account OK");
     return EC_OK;
@@ -619,7 +633,7 @@ ErrorCode RegistryManager::DeleteAccount(RequestContext *request_context, const 
         RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, EC_NOENT, "delete account failed: account not found");
     }
     auto ec = DeleteRegistryField(kRegistryAccountKey, user_name);
-    RETURN_IF_EC_NOT_OK(ec);
+    RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, ec, "delete account failed");
     accounts_.erase(user_name);
     PREFIX_LOG_A(INFO, "delete account OK");
     return EC_OK;
@@ -668,7 +682,7 @@ ErrorCode
 RegistryManager::UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable) {
     const ErrorCode ec = storage_->UpsertField(key, id, jsonizable ? jsonizable->ToJsonString() : id);
     if (ec != EC_OK) {
-        KVCM_INTERVAL_LOG_WARN(30, "Registry upsert failed key=[%s] id=[%s] ec=%d", key.c_str(), id.c_str(), ec);
+        KVCM_LOG_ERROR("Upsert %s to storage backend failed, id[%s], ec[%d]", key.c_str(), id.c_str(), ec);
         return ec;
     }
     return EC_OK;
@@ -677,7 +691,7 @@ RegistryManager::UpsertRegistryField(const std::string &key, const std::string &
 ErrorCode RegistryManager::DeleteRegistryField(const std::string &key, const std::string &id) {
     const ErrorCode ec = storage_->DeleteField(key, id);
     if (ec != EC_OK) {
-        KVCM_INTERVAL_LOG_WARN(30, "Registry delete failed key=[%s] id=[%s] ec=%d", key.c_str(), id.c_str(), ec);
+        KVCM_LOG_ERROR("Delete field in %s from storage backend failed, id[%s], ec[%d]", key.c_str(), id.c_str(), ec);
         return ec;
     }
     return EC_OK;
@@ -686,6 +700,7 @@ ErrorCode RegistryManager::DeleteRegistryField(const std::string &key, const std
 ErrorCode RegistryManager::UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available) {
     auto config = data_storage_manager_->GetStorageConfig(global_unique_name);
     if (!config) {
+        KVCM_LOG_ERROR("get storage backend failed, name: %s not exist", global_unique_name.c_str());
         return EC_NOENT;
     }
     config->set_is_available(is_available);
@@ -803,11 +818,21 @@ ErrorCode RegistryManager::Bootstrap(const RegistryStorageBackend::Snapshot &sna
     }
     if (!existing) {
         auto ec = CommitStorage(&ctx, storage, resume ? nullptr : &config);
-        RETURN_IF_EC_NOT_OK(ec);
+        if (ec != EC_OK) {
+            KVCM_LOG_ERROR("Register storage failed, storage_uniq_name=[%s], error_code=[%d]",
+                           storage.global_unique_name().c_str(),
+                           ec);
+            return ec;
+        }
     }
     if (!previous) {
         auto ec = CreateInstanceGroup(&ctx, group);
-        RETURN_IF_EC_NOT_OK(ec);
+        if (ec != EC_OK) {
+            KVCM_LOG_ERROR("Create instance group failed, instance_group_name=[%s], error_code=[%d]",
+                           group.name().c_str(),
+                           ec);
+            return ec;
+        }
     }
     return storage_->SaveStartup({Startup::Complete, {}});
 }
@@ -831,6 +856,13 @@ ErrorCode RegistryManager::DoRecover(LeaseTerm lease, const std::optional<std::s
         DoCleanup();
         return ec == EC_OK ? EC_ERROR : ec;
     }
+    std::shared_lock lock(mutex_);
+    KVCM_LOG_INFO("registry manager do recover once done, account num[%lu], "
+                  "instance group num[%lu], instance info num[%lu], removing instance info num[%lu]",
+                  accounts_.size(),
+                  instance_group_configs_.size(),
+                  instance_infos_.size(),
+                  removing_instance_infos_.size());
     recover_complete_.store(true);
     return EC_OK;
 }

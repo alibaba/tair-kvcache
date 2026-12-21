@@ -16,7 +16,11 @@ ErrorCode RegistryLocalBackend::Init(const StandardUri &standard_uri) noexcept {
     path_ = standard_uri.GetPath();
 
     enable_persistence_ = !path_.empty();
-    return Recover();
+    auto ec = Recover();
+    if (ec != EC_OK) {
+        KVCM_LOG_ERROR("fail to recover table, file path: %s", path_.c_str());
+    }
+    return ec;
 }
 
 ErrorCode RegistryLocalBackend::Recover() {
@@ -36,14 +40,14 @@ ErrorCode RegistryLocalBackend::Recover() {
 
     std::ifstream ifs(path_);
     if (!ifs.is_open()) {
-        KVCM_LOG_ERROR("Cannot open registry path=[%s] errno=%d", path_.c_str(), errno);
+        KVCM_LOG_ERROR("fail to open file[%s], errno=%d", path_.c_str(), errno);
         return EC_IO_ERROR;
     }
 
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     std::map<std::string, std::string> tmp_table;
     if (!Jsonizable::FromJsonString(content, tmp_table)) {
-        KVCM_LOG_ERROR("Invalid registry file [%s]", path_.c_str());
+        KVCM_LOG_ERROR("fail to parse full json from file[%s]", path_.c_str());
         return EC_ERROR;
     }
     for (auto &pair : tmp_table) {
