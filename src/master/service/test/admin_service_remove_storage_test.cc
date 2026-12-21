@@ -3,8 +3,10 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "src/master/common/request_context.h"
@@ -48,6 +50,22 @@ public:
         ASSERT_EQ(EC_OK, ec);
     }
 
+    // Compare identities, including all tags. Process-wide counters are independent of storage lifetime.
+    using MetricKeys = std::set<std::pair<std::string, MetricsTags>>;
+    MetricKeys MetricKeysExceptStorage(const std::string &excluded = {}) const {
+        std::vector<MetricsRegistry::metrics_tuple_t> all;
+        metrics_registry_->GetAllMetrics(all);
+        MetricKeys keys;
+        for (const auto &[name, tags, value] : all) {
+            const auto it = tags.find("unique_name");
+            if (!excluded.empty() && it != tags.end() && it->second == excluded) {
+                continue;
+            }
+            keys.emplace(name, tags);
+        }
+        return keys;
+    }
+
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;
@@ -61,7 +79,9 @@ TEST_F(AdminServiceRemoveStorageTest, PurgesUniqueNameTaggedMetrics) {
     metrics_registry_->GetGauge("data_storage.healthy_status", {{"unique_name", "store1"}, {"type", "DUMMY"}});
     metrics_registry_->GetGauge("data_storage.storage_usage_ratio", {{"unique_name", "store1"}, {"type", "DUMMY"}});
     metrics_registry_->GetCounter("m1", {{"instance_id", "other"}});
-    ASSERT_GT(metrics_registry_->GetSize(), 1u);
+    const auto expected = MetricKeysExceptStorage("store1");
+    ASSERT_LT(expected.size(), metrics_registry_->GetSize());
+    ASSERT_EQ(1u, expected.count({"m1", {{"instance_id", "other"}}}));
 
     RequestContext rc("test-trace");
     proto::admin::RemoveStorageRequest request;
@@ -71,13 +91,7 @@ TEST_F(AdminServiceRemoveStorageTest, PurgesUniqueNameTaggedMetrics) {
 
     ASSERT_EQ(proto::admin::OK, response.header().status().code());
 
-    // storage-tagged metrics should be purged; only "other" remains
-    ASSERT_EQ(1, metrics_registry_->GetSize());
-    std::vector<MetricsRegistry::metrics_tuple_t> all;
-    metrics_registry_->GetAllMetrics(all);
-    ASSERT_EQ(1, all.size());
-    auto &[name, tags, _] = all[0];
-    ASSERT_EQ("other", tags.at("instance_id"));
+    EXPECT_EQ(expected, MetricKeysExceptStorage());
 }
 
 TEST_F(AdminServiceRemoveStorageTest, RemoveNonexistentStorageReturnsError) {
@@ -146,17 +160,9 @@ TEST_F(AdminServiceRemoveStorageTest, PurgesOnlyTargetedStorageMetrics) {
     metrics_registry_->GetGauge("data_storage.healthy_status", {{"unique_name", "store1"}, {"type", "DUMMY"}});
     metrics_registry_->GetGauge("data_storage.storage_usage_ratio", {{"unique_name", "store1"}, {"type", "DUMMY"}});
     metrics_registry_->GetGauge("data_storage.healthy_status", {{"unique_name", "store2"}, {"type", "DUMMY"}});
-    // The shared production registry also contains the backend's own metrics.
-    std::vector<MetricsRegistry::metrics_tuple_t> before;
-    metrics_registry_->GetAllMetrics(before);
-    size_t keeper_count = 0;
-    for (const auto &[name, tags, value] : before) {
-        const auto storage = tags.find("unique_name");
-        if (storage != tags.end() && storage->second == "store2") {
-            ++keeper_count;
-        }
-    }
-    ASSERT_GT(keeper_count, 0u);
+    const auto expected = MetricKeysExceptStorage("store1");
+    ASSERT_LT(expected.size(), metrics_registry_->GetSize());
+    ASSERT_EQ(1u, expected.count({"data_storage.healthy_status", {{"unique_name", "store2"}, {"type", "DUMMY"}}}));
 
     RequestContext rc("test-trace");
     proto::admin::RemoveStorageRequest request;
@@ -166,14 +172,7 @@ TEST_F(AdminServiceRemoveStorageTest, PurgesOnlyTargetedStorageMetrics) {
 
     ASSERT_EQ(proto::admin::OK, response.header().status().code());
 
-    // only store2 metrics remain
-    ASSERT_EQ(keeper_count, metrics_registry_->GetSize());
-    std::vector<MetricsRegistry::metrics_tuple_t> all;
-    metrics_registry_->GetAllMetrics(all);
-    ASSERT_EQ(keeper_count, all.size());
-    for (const auto &[name, tags, value] : all) {
-        ASSERT_EQ("store2", tags.at("unique_name"));
-    }
+    EXPECT_EQ(expected, MetricKeysExceptStorage());
 }
 
 // race ReportInterval (reader: shared lifecycle lock) against
