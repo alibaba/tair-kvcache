@@ -107,7 +107,7 @@ public:
 
 private:
     using Startup = RegistryStorageBackend::Startup;
-    ErrorCode Bootstrap(const Startup &startup, const std::string &file);
+    ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
     bool ValidateGroupStorages(const InstanceGroup &group,
                                std::string &invalid_fields,
@@ -147,7 +147,6 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置
     std::unique_ptr<RegistryStorageBackend> storage_;
-    bool startup_loaded_ = false; // Process-local initialization survives demotion.
     // 无需清理 - 不包含数据
     mutable std::shared_mutex mutex_;
 

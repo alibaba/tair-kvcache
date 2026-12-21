@@ -22,7 +22,6 @@
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/kv_meta_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/kv_meta_service.grpc.pb.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
@@ -133,14 +132,10 @@ protected:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry_);
         ASSERT_TRUE(registry_manager_->Init());
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init());
-
-        StartupConfigLoader loader;
-        ASSERT_TRUE(loader.Init(registry_manager_));
-        ASSERT_TRUE(loader.Load(""));
 
         auto pace_spec = std::make_shared<TairMemPoolStorageSpec>();
         pace_spec->set_domain("test-pace");

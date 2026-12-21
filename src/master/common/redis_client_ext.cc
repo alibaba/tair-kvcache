@@ -8,6 +8,36 @@
 #include "src/master/common/logger.h"
 
 namespace kv_cache_manager {
+namespace {
+uint16_t RedisSlot(std::string_view value) {
+    uint16_t crc = 0;
+    for (unsigned char byte : value) {
+        crc ^= static_cast<uint16_t>(byte) << 8;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+        }
+    }
+    return crc % 16384;
+}
+} // namespace
+
+std::string RedisClientExt::SlotTag(const std::string &key) {
+    const auto open = key.find('{');
+    const auto close = open == std::string::npos ? std::string::npos : key.find('}', open + 1);
+    std::string tag = key;
+    if (close != std::string::npos && close > open + 1) {
+        tag = key.substr(open + 1, close - open - 1);
+    } else if (key.find('}') != std::string::npos) {
+        // Empty or unmatched braces make Redis hash the entire key.
+        // Find a printable tag for that slot instead of embedding those braces.
+        const auto slot = RedisSlot(key);
+        uint32_t candidate = 0;
+        do {
+            tag = std::to_string(candidate++);
+        } while (RedisSlot(tag) != slot);
+    }
+    return tag;
+}
 
 ErrorCode RedisClientExt::Eval(const std::string &script,
                                const std::vector<std::string> &keys,

@@ -32,7 +32,6 @@
 #include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/kv_meta_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
@@ -408,17 +407,13 @@ protected:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry_);
         ASSERT_TRUE(registry_manager_->Init());
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init(2, 100, 100, 100, 100, 16, DeleteConfig()));
         // These tests replace live backends with test doubles. Join the metrics
         // reader before any replacement can destroy a backend it is sampling.
         cache_manager_->metrics_recorder()->Stop();
-
-        StartupConfigLoader loader;
-        ASSERT_TRUE(loader.Init(registry_manager_));
-        ASSERT_TRUE(loader.Load(""));
 
         auto pace_spec = std::make_shared<TairMemPoolStorageSpec>();
         pace_spec->set_domain("test-pace");

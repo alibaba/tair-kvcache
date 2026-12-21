@@ -13,7 +13,6 @@ class RegistryNacosBackend final : public RegistryStorageBackend {
 public:
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
     ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
-    ErrorCode SaveStartup(const Startup &startup) override;
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
     ErrorCode Delete(const std::string &key) noexcept override;

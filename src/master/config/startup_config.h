@@ -9,13 +9,10 @@
 
 namespace kv_cache_manager {
 
-class RegistryManager;
-
 class StartupConfig : public Jsonizable {
 
 public:
     bool Load(const std::string &path);
-    static bool LoadLocal(const std::string &path, RegistryManager &registry);
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
     void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept override;
 

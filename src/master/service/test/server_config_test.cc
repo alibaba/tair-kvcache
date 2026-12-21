@@ -62,8 +62,17 @@ TEST_F(ServerConfigTest, ProcessIdentityAndLeaseDefaults) {
     EXPECT_EQ("node", config.GetLeaderElectorNodeId());
     ASSERT_TRUE(parse(redis));
     EXPECT_EQ("node", config.GetLeaderElectorNodeId());
-    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
     EXPECT_EQ(100, config.GetLeaderElectorLoopIntervalMs());
+    ASSERT_TRUE(config.Parse("", {{"kvcm.coordination.uri", redis}, {"kvcm.leader_elector.lease_ms", "10000"}}));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
+    for (auto uri : {"file:///tmp/lock", "memory://"}) {
+        ASSERT_TRUE(config.Parse("", {{"kvcm.coordination.uri", uri}}));
+        ASSERT_TRUE(config.Check());
+        EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+        EXPECT_TRUE(config.GetLeaderElectorNodeId().empty());
+    }
 }
 
 TEST_F(ServerConfigTest, NacosLease) {
@@ -74,13 +83,39 @@ TEST_F(ServerConfigTest, NacosLease) {
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_TRUE(config.Check());
     EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
-    options["kvcm.leader_elector.lease_ms"] = "10000";
+    const std::string key = "kvcm.leader_elector.lease_ms";
+    for (int ttl : {-1, 0, 10000, 20000, 29999, 30000, 40000, 86400000, 86400001}) {
+        options[key] = std::to_string(ttl);
+        ASSERT_TRUE(config.Parse("", options));
+        EXPECT_EQ(ttl, config.GetLeaderElectorLeaseMs());
+        EXPECT_EQ(ttl >= 30000 && ttl <= 86400000, config.Check()) << ttl;
+    }
+    options.erase(key);
+    options["kvcm.leader_elector.loop_interval_ms"] = "3001";
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_FALSE(config.Check());
-    options["kvcm.leader_elector.lease_ms"] = "40000";
-    ASSERT_TRUE(config.Parse("", options));
+    options.erase("kvcm.leader_elector.loop_interval_ms");
+    const auto file = GetTestTempRootPath() + "/lease.conf";
+    std::ofstream(file) << key << "=10000\nkvcm.coordination.uri=" << options.at("kvcm.coordination.uri")
+                        << "\nkvcm.registry_storage.uri=" << options.at("kvcm.registry_storage.uri") << "\n";
+    ASSERT_TRUE(config.Parse(file, {}));
+    EXPECT_FALSE(config.Check());
+    ASSERT_TRUE(config.Parse(file, {{key, "40000"}}));
     EXPECT_TRUE(config.Check());
     EXPECT_EQ(40000, config.GetLeaderElectorLeaseMs());
+    {
+        ScopedEnv env("kvcm_leader_elector_lease_ms", "0");
+        ASSERT_TRUE(config.Parse(file, {{key, "40000"}}));
+        EXPECT_FALSE(config.Check());
+        EXPECT_EQ(0, config.GetLeaderElectorLeaseMs());
+    }
+    std::remove(file.c_str());
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
 }
 
 TEST_F(ServerConfigTest, TestSimple) {

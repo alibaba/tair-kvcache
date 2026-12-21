@@ -23,13 +23,23 @@ RegistryStorageBackendFactory::CreateAndInitStorageBackend(const std::string &re
     } else if (registry_storage_uri.empty()) {
         KVCM_LOG_WARN("registry storage uri not configured, use registry local backend");
         storage_backend = std::make_unique<RegistryLocalBackend>();
+        standard_uri = StandardUri::FromUri("local://");
     } else {
-        KVCM_LOG_ERROR("create registry storage backedn fail, unknown registry storage type[%s]",
+        KVCM_LOG_ERROR("create registry storage backend failed, unknown registry storage type[%s]",
                        standard_uri.GetProtocol().c_str());
         return nullptr;
     }
-    if (storage_backend->Init(standard_uri) != EC_OK) {
-        KVCM_LOG_ERROR("registry storage backend init failed, type[%s]", standard_uri.GetProtocol().c_str());
+    const auto ec = storage_backend->Init(standard_uri);
+    if (ec != EC_OK) {
+        KVCM_LOG_ERROR("registry storage backend init failed type=%s endpoint=%s:%ld cluster=[%s] "
+                       "namespace=[%s] group=[%s] ec=%d",
+                       standard_uri.GetProtocol().c_str(),
+                       standard_uri.GetHostName().c_str(),
+                       standard_uri.GetPort(),
+                       standard_uri.GetParam("cluster_name").c_str(),
+                       standard_uri.GetParam("namespace_id").c_str(),
+                       standard_uri.GetParam("group").c_str(),
+                       ec);
         return nullptr;
     }
     KVCM_LOG_INFO("registry storage backend create and init success, type[%s]", standard_uri.GetProtocol().c_str());

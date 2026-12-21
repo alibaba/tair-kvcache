@@ -1,11 +1,10 @@
 #include "src/master/config/startup_config.h"
 
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 
 #include "src/master/common/logger.h"
-#include "src/master/common/request_context.h"
-#include "src/master/config/registry_manager.h"
 
 namespace kv_cache_manager {
 
@@ -85,26 +84,16 @@ bool StartupConfig::Load(const std::string &path) {
     }
     std::ifstream file(path, std::ios::in | std::ios::binary);
     if (!file) {
-        KVCM_LOG_ERROR("Read startup config file [%s] failed.", path.c_str());
+        KVCM_LOG_ERROR("Cannot open startup config [%s], errno=%d", path.c_str(), errno);
         return false;
     }
     std::ostringstream contents;
     contents << file.rdbuf();
-    return FromJsonString(contents.str());
-}
-
-bool StartupConfig::LoadLocal(const std::string &path, RegistryManager &registry) {
-    StartupConfig config;
-    if (!config.Load(path)) {
+    if (!FromJsonString(contents.str())) {
+        KVCM_LOG_ERROR("Invalid startup config path=[%s]", path.c_str());
         return false;
     }
-    RequestContext ctx("system_startup");
-    auto ec = registry.AddStorage(&ctx, config.storage_config());
-    if (ec != EC_OK && ec != EC_EXIST) {
-        return false;
-    }
-    ec = registry.CreateInstanceGroup(&ctx, config.instance_group());
-    return ec == EC_OK || ec == EC_EXIST;
+    return true;
 }
 
 } // namespace kv_cache_manager

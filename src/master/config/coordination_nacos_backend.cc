@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "src/master/common/jsonizable.h"
+#include "src/master/common/logger.h"
 #include "src/master/common/timestamp_util.h"
 
 namespace kv_cache_manager {
@@ -64,12 +65,18 @@ ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, LeaseRecor
     auto ec = client_.Read("lease-" + key, row);
     if (ec == EC_NOENT) {
         // Lease rows survive release. Do not reset a previously observed epoch.
-        return seen.epoch ? EC_IO_ERROR : EC_NOENT;
+        if (seen.epoch) {
+            KVCM_INTERVAL_LOG_WARN(30, "Missing Nacos lease key=[%s] last_epoch=%lu", key.c_str(), seen.epoch);
+            return EC_IO_ERROR;
+        }
+        return EC_NOENT;
     }
     if (ec != EC_OK) {
         return ec;
     }
     if (!lease.FromJsonString(row.content) || lease.epoch < seen.epoch) {
+        KVCM_INTERVAL_LOG_WARN(
+            30, "Invalid Nacos lease key=[%s] epoch=%lu last_epoch=%lu", key.c_str(), lease.epoch, seen.epoch);
         return EC_IO_ERROR;
     }
     // A contender must observe the SAME revision for a full TTL. The
@@ -206,6 +213,14 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
             return EC_NOENT;
         }
     } else if (action == LeaseAction::Acquire && now >= next) {
+        KVCM_INTERVAL_LOG_WARN(30,
+                               "Nacos acquisition expired before acknowledgement key=[%s] node=[%s] "
+                               "epoch=%lu elapsed_ms=%ld ttl_ms=%ld",
+                               key.c_str(),
+                               owner.c_str(),
+                               lease.epoch,
+                               now - start,
+                               ttl_ms);
         return EC_NOENT;
     }
     seen.epoch = epoch = lease.epoch;

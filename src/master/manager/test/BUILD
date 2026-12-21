@@ -174,7 +174,6 @@ cc_test(
         "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/config:instance_info",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
     ],
 )
 
@@ -194,7 +193,6 @@ cc_test(
         "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/config:instance_info",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
     ],
 )
 

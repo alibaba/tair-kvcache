@@ -21,8 +21,8 @@
 #include "src/master/config/registry_nacos_backend.h"
 #include "src/master/config/registry_storage_backend.h"
 #include "src/master/config/registry_storage_backend_factory.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/metrics_registry.h"
 
 // Simulate Linux suspend without pausing the machine or advancing the
@@ -88,7 +88,7 @@ public:
                         {"group", "test"},
                         {"content", req.get_param_value("content")},
                         {"md5", std::string(32 - token.size(), '0') + token}};
-            if (lose_response.exchange(false)) {
+            if (lose_response.exchange(false) || (lose_at > 0 && --lose_at == 0)) {
                 res.status = 503; // Upstream committed, but the proxy lost the acknowledgement.
                 unavailable = lose_readback.load();
                 return;
@@ -139,6 +139,7 @@ public:
     std::atomic<bool> lose_response{false};
     std::atomic<bool> lose_readback{false};
     std::atomic<int> fail_at{0};
+    std::atomic<int> lose_at{0};
     std::atomic<bool> unavailable{false};
     std::atomic<bool> reject_write{false};
     std::atomic<int> revision{0};
@@ -326,6 +327,32 @@ TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
         ASSERT_EQ(EC_OK, manager->DoCleanup());
         ASSERT_EQ(EC_OK, manager->DoRecover({}, ""));
         EXPECT_FALSE(manager->GetInstanceGroupConfig("default"));
+    }
+}
+
+TEST_F(NacosBackendTest, BootstrapAfterLostCommitAndReadback) {
+    for (int step = 1; step <= 4; ++step) {
+        SCOPED_TRACE(step);
+        const auto name = uri + std::to_string(step);
+        {
+            RegistryManager leader(name, std::make_shared<MetricsRegistry>());
+            ASSERT_TRUE(leader.Init());
+            lose_at = 17 + step;
+            lose_readback = true;
+            EXPECT_EQ(EC_IO_ERROR, leader.DoRecover({}, ""));
+            EXPECT_FALSE(leader.IsRecoverComplete());
+            ASSERT_TRUE(unavailable);
+        }
+        unavailable = lose_readback = false;
+        RegistryManager next(name, std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(next.Init());
+        const auto before = revision.load();
+        ASSERT_EQ(EC_OK, next.DoRecover({}, "absent-on-standby.json"));
+        EXPECT_EQ(16 + 4 - step, revision.load() - before);
+        EXPECT_TRUE(next.GetInstanceGroupConfig("default"));
+        Fields state;
+        ASSERT_EQ(EC_OK, next.storage_->Load("", state));
+        EXPECT_EQ("1", state.at("complete"));
     }
 }
 

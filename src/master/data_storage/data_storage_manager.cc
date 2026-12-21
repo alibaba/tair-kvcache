@@ -103,7 +103,7 @@ std::shared_ptr<DataStorageBackend> DataStorageManager::GetDataStorageBackend(co
     if (it != storage_map_.end()) {
         return it->second;
     }
-    KVCM_LOG_WARN("GetDataStorageBackend failed, name: %s not exist", name.c_str());
+    // Missing and still opening are both expected during selection and recovery.
     return nullptr;
 }
 
@@ -165,7 +165,11 @@ std::shared_ptr<DataStorageManager::Opening> DataStorageManager::StartOpen(const
                                                                            const std::string &trace) {
     auto backend = CreateStorageBackend(config.type());
     if (!backend) {
-        KVCM_LOG_WARN("Cannot create storage [%s]", config.global_unique_name().c_str());
+        KVCM_INTERVAL_LOG_WARN(12,
+                               "Cannot create storage=[%s] type=%d trace=[%s]",
+                               config.global_unique_name().c_str(),
+                               static_cast<int>(config.type()),
+                               trace.c_str());
         return {};
     }
     auto attempt = std::make_shared<Opening>();
@@ -177,8 +181,11 @@ std::shared_ptr<DataStorageManager::Opening> DataStorageManager::StartOpen(const
         ErrorCode ec = EC_ERROR;
         try {
             ec = backend->Open(config, trace);
+        } catch (const std::exception &e) {
+            KVCM_INTERVAL_LOG_ERROR(
+                12, "Storage Open exception name=[%s] error=%s", config.global_unique_name().c_str(), e.what());
         } catch (...) {
-            KVCM_LOG_ERROR("Storage [%s] threw during Open", config.global_unique_name().c_str());
+            KVCM_INTERVAL_LOG_ERROR(12, "Storage Open exception name=[%s]", config.global_unique_name().c_str());
         }
         if (ec == EC_OK || backend->IsOpen()) {
             active->candidate.backend = backend;
@@ -186,6 +193,10 @@ std::shared_ptr<DataStorageManager::Opening> DataStorageManager::StartOpen(const
         return ec;
     });
     if (!result) {
+        KVCM_INTERVAL_LOG_WARN(12,
+                               "Storage Open submission rejected name=[%s] trace=[%s]",
+                               config.global_unique_name().c_str(),
+                               trace.c_str());
         return {};
     }
     attempt->result = std::move(*result);
@@ -199,11 +210,17 @@ DataStorageManager::PrepareStorage(RequestContext *ctx, const StorageConfig &con
         return EC_ERROR;
     }
     if (open->result.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+        KVCM_LOG_WARN("Storage Open timed out name=[%s] timeout_ms=3000", config.global_unique_name().c_str());
         return EC_TIMEOUT;
     }
     auto ec = open->result.get();
     if (ec == EC_OK) {
         prepared.backend = std::move(open->candidate.backend);
+    } else {
+        KVCM_LOG_WARN("Storage Open failed name=[%s] type=%d ec=%d",
+                      config.global_unique_name().c_str(),
+                      static_cast<int>(config.type()),
+                      ec);
     }
     return ec;
 }
@@ -252,7 +269,8 @@ void DataStorageManager::RetryPending(std::chrono::steady_clock::time_point dead
                 continue;
             }
             auto finished = std::move(entry.opening);
-            if (finished->result.get() == EC_OK) {
+            const auto ec = finished->result.get();
+            if (ec == EC_OK) {
                 auto &backend = finished->candidate.backend;
                 if (!entry.config.is_available()) {
                     backend->SetEnabled(false);
@@ -261,9 +279,13 @@ void DataStorageManager::RetryPending(std::chrono::steady_clock::time_point dead
                 it = pending_.erase(it);
                 continue;
             }
+            KVCM_INTERVAL_LOG_WARN(12,
+                                   "Storage restore Open failed name=[%s] type=%d ec=%d retry_s=5",
+                                   name.c_str(),
+                                   static_cast<int>(entry.config.type()),
+                                   ec);
         }
         if (entry.retry_at <= std::chrono::steady_clock::now()) {
-            KVCM_LOG_WARN("Storage [%s] unavailable, retrying in 5 seconds", name.c_str());
             entry.retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         }
         ++it;
