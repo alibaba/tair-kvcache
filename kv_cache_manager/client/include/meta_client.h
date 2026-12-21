@@ -38,6 +38,24 @@ public:
                int64_t write_timeout_seconds,
                int32_t min_replica_count = 0,
                std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt) = 0;
+    virtual std::pair<ClientErrorCode, WriteLocation>
+    StartWrite(const std::string &trace_id,
+               const std::vector<int64_t> &keys,
+               const std::vector<int64_t> &tokens,
+               const std::vector<std::string> &location_spec_group_names,
+               int64_t write_timeout_seconds,
+               int32_t min_replica_count,
+               std::optional<StorageReplicaRequirement> storage_replica_requirement,
+               const std::string &session_id) {
+        return StartWrite(trace_id,
+                          keys,
+                          tokens,
+                          location_spec_group_names,
+                          write_timeout_seconds,
+                          min_replica_count,
+                          storage_replica_requirement);
+    }
+
     // Empty metadata means legacy/unknown. Otherwise send one opaque byte string per key.
     // Legacy user-defined clients delegate these methods to their existing write and match
     // implementations and report empty metadata, as an older service does.

@@ -78,6 +78,8 @@ def create_instance_group(args) -> InstanceGroup:
     meta_indexer_config._legacy_search_cache_capacity = args.search_cache_capacity
     meta_indexer_config._legacy_search_cache_shard_bits = args.search_cache_shard_bits
     cache_config = CacheConfig(data_storage_strategy=args.data_storage_strategy,
+                               cell_size=args.cell_size,
+                               cell_prefer_policy=args.cell_prefer_policy,
                                reclaim_strategy=reclaim_strategy,
                                meta_indexer_config=meta_indexer_config)
     instance_group = InstanceGroup(name=args.name,

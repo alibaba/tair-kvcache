@@ -560,6 +560,8 @@ class ConnectorScheduler:
                 # Per-block state completeness must be read here, in the
                 # scheduler loop: it comes from vLLM's block table, which the
                 # http_executor thread would race against later steps.
+                params = getattr(ledger.vllm_request, "kv_transfer_params", None) or {}
+                session_id = getattr(ledger.vllm_request, "session_id", None) or params.get("session_id")
                 self._http_executor.submit(
                     self.start_save_kvcache_async,
                     ledger.vllm_request.request_id,
@@ -570,6 +572,7 @@ class ConnectorScheduler:
                     ],
                     target_save_num,
                     self._state_complete_mask(ledger, range(target_save_num)),
+                    session_id=session_id,
                 )
             ledger.has_saved_block_num = target_save_num
 
@@ -637,6 +640,7 @@ class ConnectorScheduler:
         token_ids: List[int],
         target_save_num: int,
         state_complete_mask: List[bool],
+        session_id: Optional[str] = None,
     ) -> None:
         """Ask the manager for write locations for a request's first
         ``target_save_num`` manager blocks.
@@ -670,6 +674,8 @@ class ConnectorScheduler:
                     state_complete_mask.count(False),
                     target_save_num,
                 )
+        if isinstance(session_id, str) and session_id:
+            request["session_id"] = session_id
         try:
             response = self._manager_client.start_write_cache(request)
         except Exception as e:

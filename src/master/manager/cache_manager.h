@@ -208,7 +208,8 @@ public:
                     int32_t min_replica_count = 0,
                     std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt,
                     const std::vector<std::string> &cache_key_metas = {},
-                    const std::string &refresh_existing_key_meta = {});
+                    const std::string &refresh_existing_key_meta = {},
+                    const std::string &session_id = "");
     struct FinishWriteCacheOptions {
         std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info_internal;
         struct ChecksumBatch {
@@ -371,7 +372,8 @@ private:
                                CacheLocationVector &new_locations,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               const std::vector<std::string_view> &cache_key_metas = {});
+                               const std::vector<std::string_view> &cache_key_metas = {},
+                               const std::string &session_id = "");
     // 按 LocationSpec URI 汇总各 storage 的预估写入字节并记录到 per-storage 指标。
     // URI 约定：hostname = storage unique_name（DataStorageManager::Create 设置），
     // size 参数 = 该 spec 的字节数（各 backend Create 时写入）。解析失败的 spec 跳过。
@@ -387,7 +389,8 @@ private:
                                         const std::string &storage_name,
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
-                                        const std::vector<std::string_view> &cache_key_metas = {});
+                                        const std::vector<std::string_view> &cache_key_metas = {},
+                                        const DataStorageCreateOptions &options = {});
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
                               const KeyVector &keys,
@@ -403,7 +406,8 @@ private:
                                   std::vector<DataStorageUri> &allocated_uris,
                                   std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
                                   bool &is_create_success,
-                                  int64_t common_size);
+                                  int64_t common_size,
+                                  const DataStorageCreateOptions &options = {});
     ErrorCode CreateBySpec(RequestContext *request_context,
                            const std::string &instance_id,
                            const CacheManager::KeyVector &keys,
@@ -413,7 +417,8 @@ private:
                            const std::string &unique_name,
                            std::vector<DataStorageUri> &allocated_uris,
                            std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                           bool &is_create_success);
+                           bool &is_create_success,
+                           const DataStorageCreateOptions &options = {});
 
     ErrorCode TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id);
     std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>

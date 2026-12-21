@@ -1126,7 +1126,9 @@ class HiCacheKVCM(HiCacheStorage):
                 "location_spec_group_names": location_spec_group_names,
                 "write_timeout_seconds": self.write_timeout_seconds,
             }
-            logger.debug(f"start_write_cache {request=}")
+            session_id = getattr(extra_info, "session_id", None)
+            if isinstance(session_id, str) and session_id:
+                request["session_id"] = session_id
             try:
                 result = self._manager_client.start_write_cache(request)
             except Exception as e:
@@ -1427,6 +1429,9 @@ class HiCacheKVCM(HiCacheStorage):
                         "location_spec_group_names": [spec_group] * len(block_keys),
                         "write_timeout_seconds": self.write_timeout_seconds,
                     }
+                    session_id = getattr(extra_info, "session_id", None)
+                    if isinstance(session_id, str) and session_id:
+                        request["session_id"] = session_id
                     try:
                         write_result = self._manager_client.start_write_cache(request)
                     except Exception as e:

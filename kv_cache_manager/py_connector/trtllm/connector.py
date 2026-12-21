@@ -378,7 +378,9 @@ class KVCMKvCacheConnectorLeader(KvCacheConnectorScheduler):
                 "block_keys": block_keys,
                 "write_timeout_seconds": self.write_timeout_seconds,
             }
-            logger.debug(f"start_write_cache {request=}")
+            session_id = getattr(req, "session_id", None)
+            if isinstance(session_id, str) and session_id:
+                request["session_id"] = session_id
             try:
                 result = self.manager_client.start_write_cache(request)
                 logger.debug(f"start_write_cache {result=}")

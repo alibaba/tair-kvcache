@@ -70,9 +70,11 @@ ManagerClientImpl::StartWrite(const std::string &trace_id,
                               const std::vector<int64_t> &keys,
                               const std::vector<int64_t> &tokens,
                               const std::vector<std::string> &location_spec_group_names,
-                              int64_t write_timeout_seconds) {
+                              int64_t write_timeout_seconds,
+                              const std::string &session_id) {
     CHECK_CLIENT_WITH_TYPE(meta_client_);
-    return meta_client_->StartWrite(trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds);
+    return meta_client_->StartWrite(
+        trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds, 0, std::nullopt, session_id);
 }
 
 ClientErrorCode ManagerClientImpl::FinishWrite(const std::string &trace_id,

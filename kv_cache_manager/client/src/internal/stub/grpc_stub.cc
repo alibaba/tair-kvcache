@@ -398,7 +398,8 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
                           int32_t min_replica_count,
                           std::optional<StorageReplicaRequirement> storage_replica_requirement,
                           const std::vector<std::string> &cache_key_metas,
-                          const std::string &refresh_existing_key_meta) {
+                          const std::string &refresh_existing_key_meta,
+                          const std::string &session_id) {
     if (min_replica_count < 0 || (!cache_key_metas.empty() && !keys.empty() && cache_key_metas.size() != keys.size())) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -420,6 +421,9 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
     }
     auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::StartWriteCacheRequest request;
+    if (!session_id.empty()) {
+        request.set_session_id(session_id);
+    }
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     // 添加location_spec_group_names参数
     for (const auto &name : location_spec_group_names) {

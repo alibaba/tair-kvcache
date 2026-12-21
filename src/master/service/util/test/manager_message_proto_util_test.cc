@@ -21,6 +21,22 @@ TEST_F(ManagerMessageProtoUtilTest, CacheKeyMetaRoundTripsThroughLocationAndQuer
     EXPECT_EQ(bytes, admin.cache_key_meta());
 }
 
+TEST_F(ManagerMessageProtoUtilTest, CellConfigRoundTripAndDefaults) {
+    proto::admin::CacheConfig proto;
+    proto.set_cell_size(8);
+    proto.set_cell_prefer_policy("strict");
+    CacheConfig config;
+    ProtoConvert::CacheConfigFromProto(&proto, config);
+    proto.Clear();
+    ProtoConvert::CacheConfigToProto(config, &proto);
+    EXPECT_EQ(8u, proto.cell_size());
+    EXPECT_EQ("strict", proto.cell_prefer_policy());
+    proto.Clear();
+    ProtoConvert::CacheConfigFromProto(&proto, config);
+    EXPECT_EQ(0u, config.cell_size());
+    EXPECT_TRUE(config.cell_prefer_policy().empty());
+}
+
 TEST_F(ManagerMessageProtoUtilTest, EmbeddedNulChecksumSurvivesProtoAndQueryView) {
     CacheLocation loc;
     std::vector<LocationSpec> specs;

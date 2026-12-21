@@ -15,6 +15,49 @@ public:
     void TearDown() override {}
 };
 
+TEST_F(RegistryManagerTest, CellSettingsAreValidatedAndUpdatedAsOneSnapshot) {
+    RegistryManager registry("local://?cluster_name=test", std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    RequestContext context("cell");
+    InstanceGroup group{};
+    group.set_name("test");
+    auto config = std::make_shared<CacheConfig>();
+    config->set_cache_prefer_strategy(CachePreferStrategy::CPS_PREFER_3FS);
+    config->set_reclaim_strategy(std::make_shared<CacheReclaimStrategy>());
+    config->set_meta_indexer_config(std::make_shared<MetaIndexerConfig>());
+    config->reclaim_strategy()->set_storage_unique_name("storage");
+    config->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageType("local");
+    group.set_cache_config(config);
+    ASSERT_EQ(EC_OK, registry.CreateInstanceGroup(&context, group));
+    for (uint32_t size : {4, 8, 64, 1, 0}) {
+        const auto previous = registry.GetInstanceGroupConfig("test");
+        const auto old_size = previous->cache_config()->cell_size();
+        config = std::make_shared<CacheConfig>(*previous->cache_config());
+        config->set_cell_size(size);
+        config->set_cell_prefer_policy(size == 4 ? "strict" : "best_effort");
+        group.set_cache_config(config);
+        group.set_version(previous->version() + 1);
+        ASSERT_EQ(EC_OK, registry.UpdateInstanceGroup(&context, group, previous->version()));
+        EXPECT_EQ(old_size, previous->cache_config()->cell_size());
+        CacheConfig parsed;
+        ASSERT_TRUE(parsed.FromJsonString(registry.GetInstanceGroupConfig("test")->cache_config()->ToJsonString()));
+        EXPECT_EQ(size, parsed.cell_size());
+        EXPECT_EQ(config->cell_prefer_policy(), parsed.cell_prefer_policy());
+        std::string invalid;
+        EXPECT_TRUE(parsed.ValidateRequiredFields(invalid)) << invalid;
+        ASSERT_TRUE(parsed.FromJsonString("{}"));
+        EXPECT_EQ(0u, parsed.cell_size());
+        EXPECT_TRUE(parsed.cell_prefer_policy().empty());
+    }
+    CacheConfig invalid_config(*config);
+    invalid_config.set_cell_size(65);
+    invalid_config.set_cell_prefer_policy("invalid");
+    std::string invalid;
+    EXPECT_FALSE(invalid_config.ValidateRequiredFields(invalid));
+    EXPECT_NE(std::string::npos, invalid.find("cell_size"));
+    EXPECT_NE(std::string::npos, invalid.find("cell_prefer_policy"));
+}
+
 TEST_F(RegistryManagerTest, TestSimple) {
     // RegistryManager requires a valid storage backend; basic construction test only.
     RegistryManager registry_manager("fake_uri", nullptr);

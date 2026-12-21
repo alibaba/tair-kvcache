@@ -211,6 +211,8 @@ void ProtoConvert::StorageFromProto(const proto::admin::StorageConfig *proto_sto
 
 void ProtoConvert::CacheConfigToProto(const CacheConfig &cache_config_info,
                                       proto::admin::CacheConfig *proto_cache_config) {
+    proto_cache_config->set_cell_size(cache_config_info.cell_size());
+    proto_cache_config->set_cell_prefer_policy(cache_config_info.cell_prefer_policy());
     // 转换reclaim_strategy
     auto *reclaim_strategy = proto_cache_config->mutable_reclaim_strategy();
     reclaim_strategy->set_storage_unique_name(cache_config_info.reclaim_strategy()->storage_unique_name());
@@ -307,6 +309,8 @@ void ProtoConvert::CacheConfigToProto(const CacheConfig &cache_config_info,
 
 void ProtoConvert::CacheConfigFromProto(const proto::admin::CacheConfig *proto_cache_config,
                                         CacheConfig &cache_config_info) {
+    cache_config_info.set_cell_size(proto_cache_config->cell_size());
+    cache_config_info.set_cell_prefer_policy(proto_cache_config->cell_prefer_policy());
     // 转换reclaim_strategy
     std::shared_ptr<CacheReclaimStrategy> reclaim_strategy = std::make_shared<CacheReclaimStrategy>();
     reclaim_strategy->set_storage_unique_name(proto_cache_config->reclaim_strategy().storage_unique_name());

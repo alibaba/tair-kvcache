@@ -122,6 +122,10 @@ curl -g -vvv -X POST http://localhost:6492/api/listStorage \
 
 ## Create Instance Group
 
+`cache_config.cell_size` 默认 0，沿用集群分配。设为 1 到 64（推荐 4 或 8）后，支持亲和分配的后端会按写请求的 `session_id` 选取一组节点。组数为节点槽位数除以 `cell_size` 向下取整，最少一组。槽位按组数交错分布，余数分散到各组。节点暂时不可用时保留槽位。
+
+`cache_config.cell_prefer_policy` 为空或 `best_effort` 时，组内无法分配可回退到集群分配。`strict` 限制在选中的组内分配，组内无可用节点时写入失败。两个字段都可以通过 `UpdateInstanceGroup` 热更新，影响后续分配，不迁移已有数据。
+
 `reclaim_strategy.instance_reclaim_budget_policy` 可选 `GROUP_LRU`（默认，跨 Instance 按访问时间逐出）、`USAGE_PROPORTIONAL`（用量比例预算加跨轮轮转）和 `FIXED_PER_INSTANCE`（旧固定预算）。已有显式配置不会被新默认值覆盖。Group LRU 仅支持 `POLICY_LRU` 或 `POLICY_UNSPECIFIED`；升级、旧客户端零值和回滚约束见[配置指南](../configuration.md)。以下示例显式选择容量比例模式。
 
 ```bash

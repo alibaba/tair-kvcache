@@ -384,7 +384,8 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
                                                                              const std::string &unique_name,
                                                                              const std::vector<std::string> &keys,
                                                                              size_t size_per_key,
-                                                                             std::function<void()> cb) {
+                                                                             std::function<void()> cb,
+                                                                             const DataStorageCreateOptions &options) {
     SPAN_TRACER(request_context);
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
     const std::string &trace_id = request_context->trace_id();
@@ -403,7 +404,7 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
     const auto dsmc = storage_backend->GetMetricsCollector();
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
     std::vector<std::pair<ErrorCode, DataStorageUri>> create_result =
-        storage_backend->Create(keys, size_per_key, trace_id, cb);
+        storage_backend->Create(keys, size_per_key, trace_id, cb, options);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
     KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, keys.size());
     if (request_context) {
@@ -420,7 +421,8 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
 DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *request_context,
                                                              const std::string &unique_name,
                                                              const std::vector<DataStorageCreateRequest> &requests,
-                                                             std::function<void()> cb) {
+                                                             std::function<void()> cb,
+                                                             const DataStorageCreateOptions &options) {
     SPAN_TRACER(request_context);
     size_t key_count = 0;
     for (const auto &request : requests) {
@@ -440,7 +442,7 @@ DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *req
             const auto &storage_backend = iter->second;
             const auto dsmc = storage_backend->GetMetricsCollector();
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
-            results = storage_backend->CreateBatch(requests, request_context->trace_id(), nullptr);
+            results = storage_backend->CreateBatch(requests, request_context->trace_id(), nullptr, options);
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
             KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, key_count);
             if (request_context) {

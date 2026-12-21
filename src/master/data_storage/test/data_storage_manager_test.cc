@@ -61,6 +61,22 @@ public:
 class RecordingBatchBackend : public RecordingCreateBackend {
 public:
     using RecordingCreateBackend::RecordingCreateBackend;
+    DataStorageCreateOptions seen;
+    DataStorageCreateResult Create(const std::vector<std::string> &keys,
+                                   size_t size,
+                                   const std::string &trace,
+                                   std::function<void()> cb,
+                                   const DataStorageCreateOptions &options) override {
+        seen = options;
+        return RecordingCreateBackend::Create(keys, size, trace, std::move(cb));
+    }
+    DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
+                                             const std::string &trace,
+                                             std::function<void()> cb,
+                                             const DataStorageCreateOptions &options) override {
+        seen = options;
+        return CreateBatch(requests, trace, std::move(cb));
+    }
 
     bool Writable() override { return writable && Available(); }
 
@@ -751,6 +767,14 @@ TEST_F(DataStorageManagerTest, TestCreateBatchForwardsRequestsAndAnnotatesSucces
     spec->set_root_path("memory://");
     ASSERT_EQ(EC_OK, backend->Open(StorageConfig(DataStorageType::DATA_STORAGE_TYPE_DUMMY, "storage1", spec), "open"));
     manager.storage_map_["storage1"] = backend;
+    const DataStorageCreateOptions options{"chat", 4, "strict"};
+    RequestContext single("single");
+    manager.Create(&single, "storage1", {"a"}, 128, nullptr, options);
+    EXPECT_EQ("chat", backend->seen.session_id);
+    EXPECT_EQ(4u, backend->seen.cell_size);
+    EXPECT_EQ("strict", backend->seen.cell_prefer_policy);
+    backend->requests.clear();
+    backend->seen = {};
     backend->batch_result = {
         {{EC_OK, DataStorageUri("file://backend/first")}, {EC_OK, DataStorageUri("file://backend/extra")}},
         {},
@@ -759,10 +783,18 @@ TEST_F(DataStorageManagerTest, TestCreateBatchForwardsRequestsAndAnnotatesSucces
     RequestContext context("batch__kvcm_need_span_tracer");
     const auto caller = std::this_thread::get_id();
     size_t callbacks = 0;
-    const auto results = manager.CreateBatch(&context, "storage1", requests, [&] {
-        ++callbacks;
-        EXPECT_EQ(caller, std::this_thread::get_id());
-    });
+    const auto results = manager.CreateBatch(
+        &context,
+        "storage1",
+        requests,
+        [&] {
+            ++callbacks;
+            EXPECT_EQ(caller, std::this_thread::get_id());
+        },
+        options);
+    EXPECT_EQ("chat", backend->seen.session_id);
+    EXPECT_EQ(4u, backend->seen.cell_size);
+    EXPECT_EQ("strict", backend->seen.cell_prefer_policy);
 
     EXPECT_EQ(1u, callbacks);
     EXPECT_EQ(1u, backend->batch_call_count);

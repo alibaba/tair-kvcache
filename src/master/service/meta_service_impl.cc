@@ -131,6 +131,15 @@ RequestContext::JsonFragment BuildProtoMessageDebugJson(const google::protobuf::
     return fragment;
 }
 
+RequestContext::JsonFragment BuildStartWriteRequestDebugJson(const proto::meta::StartWriteCacheRequest *request) {
+    if (request->session_id().empty()) {
+        return BuildProtoMessageDebugJson(request);
+    }
+    auto redacted = *request;
+    redacted.clear_session_id();
+    return BuildProtoMessageDebugJson(&redacted);
+}
+
 const char *FirstBlockKeyFromEvent(const proto::meta::EventItem &event) {
     if (event.has_block_add()) {
         return event.block_add().block_key().c_str();
@@ -705,7 +714,12 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
                                       const proto::meta::StartWriteCacheRequest *request,
                                       proto::meta::StartWriteCacheResponse *response) {
     SPAN_TRACER(request_context);
-    API_CALL_GUARD("StartWriteCache", true);
+    API_CALL_GUARD_WITH_DEBUG("StartWriteCache",
+                              true,
+                              BuildStartWriteRequestDebugJson(request),
+                              BuildProtoMessageDebugJson(response),
+                              RequestContext::ResponseJsonKind::kFullMessage,
+                              false);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
     CHECK_FAULT_INJECTION("StartWriteCache");
@@ -759,7 +773,8 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         request->min_replica_count(),
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
-        refresh_target);
+        refresh_target,
+        request->session_id());
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();

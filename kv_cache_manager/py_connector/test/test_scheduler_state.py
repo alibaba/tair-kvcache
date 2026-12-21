@@ -498,6 +498,15 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
             ["full", "attn", "full"],
         )
 
+    def test_optional_session_id(self):
+        conn = self._conn(num_state_groups=0)
+        for session_id in (None, "", "chat"):
+            conn.start_save_kvcache_async("r0", list(range(32)), 2, [True, True], session_id)
+            if session_id:
+                self.assertEqual(self._request_sent(conn)["session_id"], session_id)
+            else:
+                self.assertNotIn("session_id", self._request_sent(conn))
+
     def test_full_attention_omits_group_names(self):
         conn = self._conn(num_state_groups=0)
         conn.start_save_kvcache_async("r0", list(range(32)), 2, [True, True])

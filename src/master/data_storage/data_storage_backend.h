@@ -82,6 +82,12 @@ struct DataStorageDeleteOptions {
     std::chrono::steady_clock::time_point retry_deadline = std::chrono::steady_clock::time_point::max();
 };
 
+struct DataStorageCreateOptions {
+    std::string session_id;
+    uint32_t cell_size = 0;
+    std::string cell_prefer_policy;
+};
+
 struct DataStorageCreateRequest {
     std::vector<std::string> keys;
     size_t size_per_key;
@@ -231,6 +237,20 @@ public:
                                                                      size_t size_per_key,
                                                                      const std::string &trace_id,
                                                                      std::function<void()> cb) = 0;
+    virtual DataStorageCreateResult Create(const std::vector<std::string> &keys,
+                                           size_t size_per_key,
+                                           const std::string &trace_id,
+                                           std::function<void()> cb,
+                                           const DataStorageCreateOptions &options) {
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+    virtual DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
+                                                     const std::string &trace_id,
+                                                     std::function<void()> cb,
+                                                     const DataStorageCreateOptions &options) {
+        return CreateBatch(requests, trace_id, std::move(cb));
+    }
+
     // Preserve request/key order. The default keeps spec boundaries and stops
     // after the first failed Create; unexecuted requests have empty results.
     // Keep returned allocations, including malformed responses, for caller rollback.

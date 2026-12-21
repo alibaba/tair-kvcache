@@ -332,7 +332,11 @@ class CacheConfig(JsonData):
                  data_storage_strategy: str = "CPS_PREFER_3FS",
                  reclaim_strategy: ReclaimStrategy = ReclaimStrategy(),
                  meta_indexer_config: MetaIndexerConfig = MetaIndexerConfig(),
-                 migration_config: dict = None):
+                 migration_config: dict = None,
+                 cell_size: int = 0,
+                 cell_prefer_policy: str = ""):
+        self._cell_size = cell_size
+        self._cell_prefer_policy = cell_prefer_policy
         self._data_storage_strategy = data_storage_strategy
         self._reclaim_strategy = reclaim_strategy
         self._meta_indexer_config = meta_indexer_config
@@ -344,6 +348,8 @@ class CacheConfig(JsonData):
         data = {
             "reclaim_strategy": self._reclaim_strategy.to_json_data(),
             "data_storage_strategy": self._data_storage_strategy,
+            "cell_size": self._cell_size,
+            "cell_prefer_policy": self._cell_prefer_policy,
             "meta_indexer_config": self._meta_indexer_config.to_json_data()
         }
         if self._migration_config is not None:
@@ -351,6 +357,10 @@ class CacheConfig(JsonData):
         return data
 
     def check(self) -> bool:
+        if type(self._cell_size) is not int or not 0 <= self._cell_size <= 64:
+            raise RuntimeError("cell_size must be an integer in [0, 64]")
+        if self._cell_prefer_policy not in ("", "best_effort", "strict"):
+            raise RuntimeError("cell_prefer_policy must be empty, best_effort or strict")
         _data_storage_strategy = self._data_storage_strategy.upper()
         valid_strategies = [
             "CPS_ALWAYS_3FS", "CPS_PREFER_3FS",
@@ -373,7 +383,9 @@ class CacheConfig(JsonData):
             reclaim_strategy = ReclaimStrategy.from_json_data(json_data["reclaim_strategy"])
         if JsonData.expect_exist("meta_indexer_config", json_data, dict):
             meta_indexer_config = MetaIndexerConfig.from_json_data(json_data["meta_indexer_config"])
-        return cls(data_storage_strategy, reclaim_strategy, meta_indexer_config, json_data.get("migration_config"))
+        return cls(data_storage_strategy, reclaim_strategy, meta_indexer_config,
+                   json_data.get("migration_config"),
+                   json_data.get("cell_size", 0), json_data.get("cell_prefer_policy", ""))
 
 
 # Aligned with server-side StringUtil::ParseBucketBoundaries: comma separated,
@@ -615,6 +627,12 @@ def parse_instance_group_args(is_create: bool):
             "On update, omit to keep the server-side value"
         )
     )
+
+    parser.add_argument("--cell_size", type=int, default=0 if is_create else argparse.SUPPRESS,
+                        help="Session affinity cell size (1..64, 0 disables affinity)")
+    parser.add_argument("--cell_prefer_policy", choices=["", "best_effort", "strict"],
+                        default="" if is_create else argparse.SUPPRESS,
+                        help="Allocation policy within a cell (default best_effort)")
 
     parser.add_argument(
         "--group_lru_location_read_batch_size",

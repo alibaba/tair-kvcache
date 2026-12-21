@@ -1179,9 +1179,13 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     const std::vector<int64_t> keys{1, 2, 3};
     EXPECT_EQ(ER_OK, stub.StartWriteCache("write", "instance", keys, {}, {}, 600, 3).first);
     EXPECT_EQ(service.write.min_replica_count(), 3);
+    EXPECT_TRUE(service.write.session_id().empty());
     EXPECT_FALSE(service.write.has_storage_replica_requirement());
     const StorageReplicaRequirement requirement{StorageType::ST_TAIRMEMPOOL, 2};
-    ASSERT_EQ(ER_OK, stub.StartWriteCache("target-write", "instance", keys, {}, {}, 600, 0, requirement).first);
+    ASSERT_EQ(
+        ER_OK,
+        stub.StartWriteCache("target-write", "instance", keys, {}, {}, 600, 0, requirement, {}, {}, "conversation").first);
+    EXPECT_EQ("conversation", service.write.session_id());
     ASSERT_TRUE(service.write.has_storage_replica_requirement());
     EXPECT_EQ(0, service.write.min_replica_count());
     EXPECT_EQ(proto::meta::ST_TAIRMEMPOOL, service.write.storage_replica_requirement().storage_type());

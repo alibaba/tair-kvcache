@@ -80,14 +80,16 @@ public:
                                                              const std::string &unique_name,
                                                              const std::vector<std::string> &keys,
                                                              size_t size_per_key,
-                                                             std::function<void()> cb);
+                                                             std::function<void()> cb,
+                                                             const DataStorageCreateOptions &options = {});
 
     // cb runs once on the calling thread after result processing and releasing
     // the storage lock, so it may reenter this manager.
     DataStorageBatchCreateResult CreateBatch(RequestContext *request_context,
                                              const std::string &unique_name,
                                              const std::vector<DataStorageCreateRequest> &requests,
-                                             std::function<void()> cb);
+                                             std::function<void()> cb,
+                                             const DataStorageCreateOptions &options = {});
 
     std::vector<ErrorCode> Delete(RequestContext *request_context,
                                   const std::string &unique_name,

@@ -262,6 +262,17 @@ void VerifyConformance(const Message &source) {
 
 class FastProtoJsonCodecConformanceTest : public TESTBASE {};
 
+TEST_F(FastProtoJsonCodecConformanceTest, StartWriteSessionIsOptionalInHttpJson) {
+    proto::meta::StartWriteCacheRequest request;
+    ASSERT_TRUE(FastProtoJsonCodec::TryFromJson(R"({"instance_id":"i"})", &request));
+    EXPECT_TRUE(request.session_id().empty());
+    for (const auto *json : {R"({"session_id":"chat"})", R"({"sessionId":"chat"})"}) {
+        request.Clear();
+        ASSERT_TRUE(FastProtoJsonCodec::TryFromJson(json, &request));
+        EXPECT_EQ("chat", request.session_id());
+    }
+}
+
 TEST_F(FastProtoJsonCodecConformanceTest, TestAllRegisteredProtocolMessagesMatchProtobufJsonSemantics) {
     int verified_message_cases = 0;
     for (const FileDescriptor *file : kProtocolFiles) {

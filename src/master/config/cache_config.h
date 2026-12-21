@@ -85,7 +85,12 @@ public:
     int64_t migration_copy_connect_timeout_ms() const { return migration_config_.copy_connect_timeout_ms(); }
     int64_t migration_copy_submit_timeout_ms() const { return migration_config_.copy_submit_timeout_ms(); }
     int64_t migration_copy_query_timeout_ms() const { return migration_config_.copy_query_timeout_ms(); }
+    uint32_t cell_size() const { return cell_size_; }
+    const std::string &cell_prefer_policy() const { return cell_prefer_policy_; }
+
     // Setters
+    void set_cell_size(uint32_t value) { cell_size_ = value; }
+    void set_cell_prefer_policy(const std::string &value) { cell_prefer_policy_ = value; }
     void set_reclaim_strategy(const std::shared_ptr<CacheReclaimStrategy> &reclaim_strategy) {
         reclaim_strategy_ = reclaim_strategy;
     }
@@ -147,6 +152,8 @@ private:
     std::shared_ptr<CacheReclaimStrategy> reclaim_strategy_;
     std::shared_ptr<MetaIndexerConfig> meta_indexer_config_;
     MigrationConfig migration_config_;
+    uint32_t cell_size_ = 0;
+    std::string cell_prefer_policy_;
 };
 
 using CacheConfigConstPtr = std::shared_ptr<const CacheConfig>;

@@ -76,6 +76,8 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 ## Start Write Cache
 
+`StartWriteCache` 可传字符串 `session_id` 作为分配亲和键。同一会话应使用稳定的值。省略、传空字符串、未开启 `cell_size` 或尚无节点拓扑时沿用集群分配。该字段不参与缓存匹配，也不改变 Instance 隔离。完成写入仍使用服务端返回的 `write_session_id`。
+
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
 可选的 `cache_key_metas` 按输入 block 顺序携带引擎自定义字节，每项最多 256 字节，HTTP JSON 使用 Base64。省略数组或单项为空表示来源未知。新分配的副本使用该块提供的值，已有副本默认保留原值。

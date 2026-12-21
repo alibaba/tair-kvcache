@@ -33,7 +33,13 @@ RTPLLMClientImpl::GetWriteLocation(const std::string &trace_id,
                                    const std::vector<std::string> &location_spec_group_names,
                                    int64_t write_timeout_seconds,
                                    const ForwardContext &forward_context) {
-    return manager_client_->StartWrite(trace_id, keys, {}, location_spec_group_names, write_timeout_seconds);
+    const auto session = forward_context.metas.find("session_id");
+    return manager_client_->StartWrite(trace_id,
+                                       keys,
+                                       {},
+                                       location_spec_group_names,
+                                       write_timeout_seconds,
+                                       session == forward_context.metas.end() ? "" : session->second);
 }
 ClientErrorCode RTPLLMClientImpl::FinishWrite(const std::string &trace_id,
                                               const std::string &write_session_id,

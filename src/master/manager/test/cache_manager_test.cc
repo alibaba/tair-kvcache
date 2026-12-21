@@ -14937,6 +14937,22 @@ TEST_F(CacheManagerTest, TestFilterWriteCacheTieredMarkChecksSpecGroupOnTarget) 
 class MockBatchBackend : public MockDataStorageBackend {
 public:
     using MockDataStorageBackend::MockDataStorageBackend;
+    DataStorageCreateOptions seen;
+    DataStorageCreateResult Create(const std::vector<std::string> &keys,
+                                   size_t size,
+                                   const std::string &trace,
+                                   std::function<void()> cb,
+                                   const DataStorageCreateOptions &options) override {
+        seen = options;
+        return MockDataStorageBackend::Create(keys, size, trace, std::move(cb));
+    }
+    DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
+                                             const std::string &trace,
+                                             std::function<void()> cb,
+                                             const DataStorageCreateOptions &options) override {
+        seen = options;
+        return CreateBatch(requests, trace, std::move(cb));
+    }
     MOCK_METHOD(DataStorageBatchCreateResult,
                 CreateBatch,
                 (const std::vector<DataStorageCreateRequest> &, const std::string &, std::function<void()>),
@@ -15080,6 +15096,36 @@ TEST_F(BatchAllocationTest, MixedSizesForwardTwentySpecRequestsInOneBatchForEver
         CacheLocationVector locations;
         ASSERT_EQ(EC_OK, Allocate(keys, {}, locations));
         CheckLocations(keys, locations, {specs, specs});
+    }
+}
+
+TEST_F(BatchAllocationTest, SessionAndCurrentGroupConfigReachBothAllocationPaths) {
+    for (uint32_t size : {4, 8, 0}) {
+        const bool merge = size == 4;
+        Prepare({{"a", 512}, {"b", merge ? 512 : 1024}});
+        registry_manager_->instance_infos_[instance_id_] = instance_info_;
+        auto group = std::make_shared<InstanceGroup>();
+        auto config = std::make_shared<CacheConfig>();
+        config->set_cell_size(size);
+        config->set_cell_prefer_policy("strict");
+        group->set_cache_config(config);
+        registry_manager_->instance_group_configs_[instance_info_->instance_group_name()] = group;
+        if (merge) {
+            EXPECT_CALL(*backend_, Create(_, _, _, _))
+                .WillOnce([&](const auto &keys, size_t bytes, const auto &, auto) { return Succeed(keys, bytes); });
+        } else {
+            EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _)).WillOnce([&](const auto &requests, const auto &, auto) {
+                return SucceedBatch(requests);
+            });
+        }
+        CacheLocationVector locations;
+        ASSERT_EQ(
+            EC_OK,
+            cache_manager_->GenWriteLocation(
+                request_context_.get(), instance_id_, {1}, {}, {storage_name_}, locations, std::nullopt, {}, {}, "chat"));
+        EXPECT_EQ("chat", batch_backend_->seen.session_id);
+        EXPECT_EQ(size, batch_backend_->seen.cell_size);
+        EXPECT_EQ("strict", batch_backend_->seen.cell_prefer_policy);
     }
 }
 

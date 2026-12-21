@@ -9,6 +9,7 @@
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
 #include "src/master/service/meta_service_impl.h"
+#include "src/master/service/util/proto_message_json_util.h"
 #include "stub.h"
 
 namespace kv_cache_manager {
@@ -56,7 +57,13 @@ StartWriteCacheForMetrics(CacheManager *,
                           const std::vector<std::string> &,
                           int64_t,
                           int32_t,
-                          std::optional<CacheManager::StorageReplicaRequirement>) {
+                          std::optional<CacheManager::StorageReplicaRequirement>,
+                          const std::vector<std::string> &,
+                          const std::string &,
+                          const std::string &session_id) {
+    EXPECT_EQ("conversation", session_id);
+    EXPECT_NE(std::string::npos, context->request_debug_json().json.find("test-instance"));
+    EXPECT_EQ(std::string::npos, context->request_debug_json().json.find(session_id));
     return {RequestResult(context), StartWriteCacheInfo{}};
 }
 
@@ -306,11 +313,13 @@ TEST_F(MetaServiceImplTest, GetCacheLocationsByBackendErrorMetrics) {
 }
 
 TEST_F(MetaServiceImplTest, StartWriteCacheErrorMetrics) {
+    service_ =
+        std::make_unique<MetaServiceImpl>(cache_manager_, reporter_, nullptr, MetaServiceImpl::AccessLogOptions{true});
     Stub stub;
     stub.set(ADDR(CacheManager, StartWriteCache), StartWriteCacheForMetrics);
     proto::meta::StartWriteCacheRequest request;
-    request.set_instance_id("test-instance");
-    request.add_block_keys(1);
+    ASSERT_TRUE(ProtoMessageJsonUtil::FromJson(
+        R"({"instance_id":"test-instance","block_keys":["1"],"session_id":"conversation"})", &request));
     CheckErrorMetrics("StartWriteCache", request, &MetaServiceImpl::StartWriteCache);
 }
 

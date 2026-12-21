@@ -392,9 +392,6 @@ MetaServiceHttp::StartWriteCache(coro_http::coro_http_connection *http_conn,
                 request_context->set_status_code(status->code());
                 return std::nullopt;
             }
-            KVCM_LOG_DEBUG("[traceId: %s] StartWriteCache request details: %s",
-                           request->trace_id().c_str(),
-                           request->ShortDebugString().c_str());
             meta_service_impl_->StartWriteCache(request_context, request, response);
             return request_context->TakeReusableResponseJson();
         });
