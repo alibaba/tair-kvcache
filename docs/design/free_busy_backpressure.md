@@ -72,7 +72,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 延迟回调到期后先检查取消和总截止时间，再尝试取一个名额。取到才开始核对元数据，Free 返回就归还。若整批无需重发，或因读取失败、取消而提前结束，退出时也归还名额。名额用满时，回调用原批次记录错开时间再投递，立即让出 worker。排队和退避期间不占重试名额，原 pending、内存预留和总截止时间继续沿用。等待本地名额不计作 Meta busy，不触发降额或下一档退避。
 
-**重发哪些目标。** 等待期间对原 MetaIndexer 和后端只持有弱引用。重发前核对当前注册的仍是原实例和原后端，通过 `GetLocationsFromPrimary` 按 key 批读。只发送仍处于 `DELETING`、storage 和完整 URI 均与原记录一致的 Location。已消失或已变化的目标直接跳过，剩余为空就不发 HTTP。需要延后 CAD 时复用 `BatchDeleteLocations`，传入本次核对的 Location 期望值。[主存储批读](../../src/master/meta/meta_indexer.h) · [按期望值删除](../../src/master/manager/meta_searcher.h)
+**重发哪些目标。** 等待期间对原 MetaIndexer 和后端只持有弱引用。重发前核对当前注册的仍是原实例和原后端，通过 `GetLocationsFromPrimary` 按 key 批读。只发送仍处于 `DELETING`、storage 和完整 URI 均与原记录一致的 Location。已消失或已变化的目标直接跳过，剩余为空就不发 HTTP。结构化删除在首次 Free 和重试后的 CAD 都通过 `BatchDeleteLocations` 校验本次核对的 Location 快照，避免删除同 ID 的新分配。[主存储批读](../../src/master/meta/meta_indexer.h) · [按期望值删除](../../src/master/manager/meta_searcher.h)
 
 重读遇到超时、I/O 错误或后端通用读取错误时，每个 storage 批次有一次额外的读机会。Executor 归还名额，按初始退避间隔加抖动重新投递，沿用原截止时间。整批读完并核对身份后才发 Free。读取失败不会产生 Meta busy 反馈或增加 Free 重试次数。再次读失败、数据损坏或返回结构异常时停止重发，保留该批未核实的目标，记为 `primary_read`。
 
@@ -156,7 +156,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 - `delete_admission.window_block_count` 按 `source=reclaimer|gc|trim` 统计本地准入受阻的检查次数。`reason=group` 表示组基准额度不足，`cooldown` 表示集群正在冷却，`recovery` 表示恢复中的共享额度不足。重复检查会重复计数，Trim 仅估算空窗口能放多少项时不计数。
 - `delete_admission.trim_wait_count` 统计实际等待准入的 Trim 批次数，每批首次等待时加一。`delete_admission.trim_wait_us` 累计这些批次等待额度的微秒数，包括降主取消前的等待。两个计数均按进程汇总，观察一轮压测前后的增量，可估算每个受阻批次的平均等待时间。
 - `free_busy_retained_location_count{reason}` 按 Location 统计因取消、主存储重读失败或原实例索引失效而停止清理的累计次数。当前残留须单独核实。
-- `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果，`cache_reclaimer.delete_failed_specs{reason}` 统计终止的存储错误分段。
+- `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果。每个分段首次确认终止失败时计入 `cache_reclaimer.delete_failed_specs{reason}`，同一 Location 的其他分段退避期间不重复计数。每轮按存储和原因汇总告警，附一个 URI 样例。
 
 ## 6. 三路删除统一流控
 
@@ -219,7 +219,7 @@ Executor 按注册的存储唯一名（`storage/<unique_name>`）建立自适应
 
 原先每次 Trim 调用最多有 `2 × Executor worker 数` 批在途。现在每个 KVCM 进程的所有 Trim 调用**合计最多 32 个已接纳、尚未收尾的批次**。单个 Trim 可以用足这 32 个名额，各批仍须满足目标集群的 Location 数和字节额度。在 Linux 集成环境分别运行单个大 Trim、多个并行 Trim，并与后台回收混跑，用 Trim 完成耗时、Meta busy 次数和超时次数验证 32 批的默认值。[Trim 提交与等待](../../src/master/manager/cache_manager.cc)
 
-对于整批能放进当前有效上限、只是部分额度正被占用的情况，Trim 提交方保留当前批，等可用额度足够时再提交。等待期间 Executor 的 worker 继续处理在途任务。整次 Trim 在所有批次完成且元数据收尾成功后返回成功。
+开启调速时，整批能放进当前有效上限、只是部分额度正被占用的情况下，Trim 提交方保留当前批，等可用额度足够时再提交。关闭调速时，按当前可用重试内存先提交页内能容纳的连续前缀，首个 Location 暂时放不下时等待。等待期间 Executor 的 worker 继续处理在途任务。整次 Trim 在所有批次完成且元数据收尾成功后返回成功。
 
 **整页超过有效上限时按 Location 拆批。** Trim 每次扫描以 256 个 key 为一页的提示值。假设下一页有 100 个 Location，当前额度是 40 个，字节和其他上限均有余量。额度稳定时，Trim 依次提交 40、40、20 个。额度恢复后，剩余部分按新额度计算。未提交的目标暂存在当前页。单个 Location 超过临时字节额度时适用第 2 节的单独放行规则，超过硬上限时明确报错。已收到 Meta busy 的批次仍按原批重试。
 

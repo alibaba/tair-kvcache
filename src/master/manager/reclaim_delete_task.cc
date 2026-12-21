@@ -344,7 +344,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
 
     bool Cad(const ReclaimDeleteLocations &targets,
              const std::shared_ptr<MetaIndexer> &idx,
-             bool retry,
              bool storage_failed = false,
              bool retry_cad = true) {
         if (!task->Active()) {
@@ -355,49 +354,38 @@ struct Batch : std::enable_shared_from_this<Batch> {
             RecordRetained(*task->resources, "instance_changed", targets.size());
             return false;
         }
-        const bool check_snapshot = retry || storage_failed;
+        // A successful first Free can also race with replacement of the same location ID.
         KeyVector keys;
         LocationIdsPerKey ids;
         std::vector<std::vector<CacheLocationConstPtr>> expected;
-        std::vector<std::vector<MetaSearcher::LocationCADTask>> statuses;
         for (const auto &[key, loc] : targets) {
             if (keys.empty() || keys.back() != key) {
                 keys.push_back(key);
-                if (check_snapshot) {
-                    ids.emplace_back();
-                    expected.emplace_back();
-                } else {
-                    statuses.emplace_back();
-                }
+                ids.emplace_back();
+                expected.emplace_back();
             }
-            if (check_snapshot) {
-                ids.back().push_back(loc->id());
-                expected.back().push_back(loc);
-            } else {
-                statuses.back().push_back({loc->id(), CacheLocationStatus::CLS_DELETING});
-            }
+            ids.back().push_back(loc->id());
+            expected.back().push_back(loc);
         }
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
         static const std::vector<std::vector<std::string>> kEmptyExpectedValues;
-        const auto ec = check_snapshot ? searcher.BatchDeleteLocations(&ctx,
-                                                                       keys,
-                                                                       ids,
-                                                                       results,
-                                                                       kEmptyExpectedValues,
-                                                                       /*adjust_storage_usage=*/true,
-                                                                       /*adjust_reclaimed_key_count=*/true,
-                                                                       /*maintenance_no_touch=*/false,
-                                                                       /*force_delete_on_noent=*/false,
-                                                                       &expected)
-                                       : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
+        const auto ec = searcher.BatchDeleteLocations(&ctx,
+                                                      keys,
+                                                      ids,
+                                                      results,
+                                                      kEmptyExpectedValues,
+                                                      /*adjust_storage_usage=*/true,
+                                                      /*adjust_reclaimed_key_count=*/true,
+                                                      /*maintenance_no_touch=*/false,
+                                                      /*force_delete_on_noent=*/false,
+                                                      &expected);
         DeleteSize cleared, skipped, unresolved;
         ReclaimDeleteLocations again;
         size_t pos = 0;
         for (size_t i = 0; i < keys.size(); ++i) {
-            const auto n = check_snapshot ? ids[i].size() : statuses[i].size();
-            for (size_t j = 0; j < n; ++j) {
+            for (size_t j = 0; j < ids[i].size(); ++j) {
                 const auto code = i < results.size() && j < results[i].size() ? results[i][j] : EC_ERROR;
                 const auto &loc = targets[pos++].second;
                 if (retry_cad && (code == EC_TIMEOUT || code == EC_ERROR || code == EC_IO_ERROR)) {
@@ -424,7 +412,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         if (!again.empty()) {
             // Recheck task ownership and the expected value on retry. Never send another Free here.
-            return Cad(again, idx, true, storage_failed, false) && !unresolved.locations && !skipped.locations;
+            return Cad(again, idx, storage_failed, /*retry_cad=*/false) && !unresolved.locations && !skipped.locations;
         }
         return !unresolved.locations && !skipped.locations && ec == EC_OK;
     }
@@ -599,7 +587,12 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         ReclaimDeleteLocations completed;
         ReclaimDeleteLocations failed_targets;
-        std::map<std::string_view, size_t> failed_specs;
+        struct FailureSummary {
+            size_t count = 0;
+            size_t target = 0;
+            size_t spec = 0;
+        };
+        std::map<std::string_view, FailureSummary> failed_specs;
         uint64_t waiting_bytes = 0;
         for (size_t i = 0; i < targets.size(); ++i) {
             const auto &[key, loc] = targets[i];
@@ -610,7 +603,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
             bool has_pending = false;
             auto &specs = record_it->second.specs;
             bool storage_failed = stop && specs.empty();
-            for (auto &saved : specs) {
+            for (size_t j = 0; j < specs.size(); ++j) {
+                auto &saved = specs[j];
                 if (stop && saved.state == SpecState::kPending) {
                     saved.state = SpecState::kFailed;
                     if (!saved.retain_reason) {
@@ -618,34 +612,28 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     }
                 }
                 has_pending |= saved.state == SpecState::kPending;
-                storage_failed |= saved.state == SpecState::kFailed;
+                if (saved.state == SpecState::kFailed) {
+                    storage_failed = true;
+                    // Consume the reason once. A Busy sibling can keep this record across retries.
+                    if (const char *reason = std::exchange(saved.retain_reason, nullptr)) {
+                        auto &summary = failed_specs[reason];
+                        if (++summary.count == 1) {
+                            summary.target = i;
+                            summary.spec = j;
+                        }
+                    }
+                }
             }
+            // ReadTargets may drop this Location during backoff. Its terminal failure still counts.
+            failed |= storage_failed;
             if (has_pending) {
                 waiting_bytes += FreeBusyTask::RecordBytes(*loc, instance.size());
                 continue;
             }
-            if (storage_failed) {
-                failed = true;
-                for (size_t j = 0; j < specs.size(); ++j) {
-                    const auto &saved = specs[j];
-                    if (saved.state != SpecState::kFailed) {
-                        continue;
-                    }
-                    ++failed_specs[saved.retain_reason];
-                    KVCM_LOG_WARN(
-                        "Unconfirmed reclaim Free: %s, instance[%s] key[%ld] location[%s] storage[%s] uri[%s]",
-                        saved.retain_reason,
-                        instance.c_str(),
-                        key,
-                        loc->id().c_str(),
-                        name.c_str(),
-                        loc->SpecUriString(j).c_str());
-                }
-            }
             records.erase(record_it);
             (storage_failed ? failed_targets : completed).emplace_back(key, loc);
         }
-        if (!completed.empty() && !Cad(completed, idx, retry)) {
+        if (!completed.empty() && !Cad(completed, idx)) {
             failed = true;
             KVCM_LOG_WARN("Reclaim CAD failed instance[%s] storage[%s] locations[%zu]",
                           instance.c_str(),
@@ -653,13 +641,26 @@ struct Batch : std::enable_shared_from_this<Batch> {
                           completed.size());
         }
         if (!failed_targets.empty()) {
-            Cad(failed_targets, idx, retry, /*storage_failed=*/true);
+            Cad(failed_targets, idx, /*storage_failed=*/true);
+        }
+        for (const auto &[reason, summary] : failed_specs) {
+            const auto &[key, loc] = targets[summary.target];
+            KVCM_LOG_WARN("Unconfirmed reclaim Free: %s, instance[%s] storage[%s] batch_locations[%zu] "
+                          "failed_specs[%zu] sample_key[%ld] sample_location[%s] sample_uri[%s]",
+                          reason.data(),
+                          instance.c_str(),
+                          name.c_str(),
+                          targets.size(),
+                          summary.count,
+                          key,
+                          loc->id().c_str(),
+                          loc->SpecUriString(summary.spec).c_str());
         }
         if (task->resources->metrics && !failed_specs.empty()) {
             try {
-                for (const auto &[reason, count] : failed_specs) {
+                for (const auto &[reason, summary] : failed_specs) {
                     task->resources->metrics->GetCounter("cache_reclaimer.delete_failed_specs",
-                                                         {{"reason", std::string(reason)}}) += count;
+                                                         {{"reason", std::string(reason)}}) += summary.count;
                 }
             } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to count failed reclaim specs: %s", e.what()); }
         }
@@ -730,11 +731,6 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
             }
         }
         if (!valid) {
-            KVCM_LOG_WARN("Invalid reclaim target instance[%s] key[%ld] storage[%s] location[%s]",
-                          request.instance_id.c_str(),
-                          key,
-                          name.c_str(),
-                          loc->ToJsonString().c_str());
             // The empty host is reserved for metadata-only cleanup of malformed targets.
             groups[""].locations.emplace_back(key, loc);
             result = {EC_PARTIAL_OK, "invalid reclaim Location", true};
@@ -780,7 +776,15 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
         auto batch =
             std::make_shared<Batch>(*this, data_storage_manager_, meta_manager_, indexer, request, name, completion);
         if (!group.has_requests) {
-            batch->Finish(batch->Cad(targets, indexer, /*retry=*/false, /*storage_failed=*/name.empty()));
+            if (name.empty()) {
+                const auto &[key, loc] = targets.front();
+                KVCM_LOG_WARN("Invalid reclaim targets instance[%s] locations[%zu] sample_key[%ld] sample_location[%s]",
+                              request.instance_id.c_str(),
+                              targets.size(),
+                              key,
+                              loc->id().c_str());
+            }
+            batch->Finish(batch->Cad(targets, indexer, /*storage_failed=*/name.empty()));
             continue;
         }
         uint64_t bytes = 0;
@@ -792,7 +796,7 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
                           request.instance_id.c_str(),
                           name.c_str(),
                           targets.size());
-            batch->Cad(targets, indexer, /*retry=*/false, /*storage_failed=*/true);
+            batch->Cad(targets, indexer, /*storage_failed=*/true);
             batch->Finish(false);
             continue;
         }
