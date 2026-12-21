@@ -1,6 +1,7 @@
 #include "src/master/common/logger.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -20,8 +21,8 @@ alog.appender.rootAppender=FileAppender
 alog.appender.rootAppender.fileName=logs/kv_cache_manager.log
 alog.appender.rootAppender.layout=PatternLayout
 alog.appender.rootAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m
-alog.appender.rootAppender.async_flush=false
-alog.appender.rootAppender.flush=true
+alog.appender.rootAppender.async_flush=true
+alog.appender.rootAppender.flush=false
 alog.appender.rootAppender.compress=false
 
 alog.logger.access=INFO, accessAppender
@@ -43,7 +44,7 @@ alog.appender.metricsAppender=FileAppender
 alog.appender.metricsAppender.fileName=logs/metrics.log
 alog.appender.metricsAppender.layout=PatternLayout
 alog.appender.metricsAppender.layout.LogPattern=%%m
-alog.appender.metricsAppender.async_flush=false
+alog.appender.metricsAppender.async_flush=true
 alog.appender.metricsAppender.flush_threshold=10240
 alog.appender.metricsAppender.flush_interval=100
 alog.appender.metricsAppender.compress=false
@@ -71,6 +72,7 @@ alog.appender.consoleAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m
 )";
 
 uint32_t LoggerBroker::base_log_level_ = 0;
+std::atomic<const ExternalLogRouter *> LoggerBroker::external_router_{nullptr};
 std::recursive_mutex LoggerBroker::logger_mutex_;
 std::unique_ptr<Logger> LoggerBroker::logger_;
 std::unique_ptr<Logger> LoggerBroker::access_logger_;
@@ -177,6 +179,26 @@ bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_fr
         return false;
     }
 
+    const auto kvcm_log_file = EnvUtil::GetEnv("KVCM_LOG_FILE", "");
+    if (!kvcm_log_file.empty()) {
+        const auto directory = std::filesystem::path(kvcm_log_file).parent_path();
+        if (!directory.empty()) {
+            std::filesystem::create_directories(directory);
+        }
+        auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(kvcm_log_file.c_str()));
+        auto *layout = new alog::PatternLayout();
+        layout->setLogPattern("[%%d] [%%l] [%%p:%%t] %%m");
+        appender->setLayout(layout);
+        const bool async = EnvUtil::GetEnv("KVCM_LOG_ASYNC", 1) == 1;
+        appender->setAutoFlush(!async);
+        appender->setFlushIntervalInMS(100);
+        appender->setAsyncFlush(async);
+        appender->registerAsyncFlush();
+        auto *logger = alog::Logger::getLogger("rootLogger");
+        logger->setAppender(appender);
+        logger->setInheritFlag(false);
+    }
+
     // 初始化logger
     if (EnvUtil::GetEnv("KVCM_LOG_TO_CONSOLE", 0) == 1) {
         auto alog_console_logger = alog::Logger::getLogger("console");
@@ -230,7 +252,16 @@ bool LoggerBroker::InitLoggerForClient() {
     return true;
 }
 
+void LoggerBroker::SetExternalRouter(const ExternalLogRouter *router) {
+    external_router_.store(router, std::memory_order_release);
+}
+
 void LoggerBroker::InitLoggerForClientOnce() {
+    if (const auto *router = external_router_.load(std::memory_order_acquire)) {
+        if (router->should_skip_client_init && router->should_skip_client_init()) {
+            return;
+        }
+    }
     static std::once_flag once_flag;
     std::call_once(once_flag, []() {
         std::cout << "init kv cache manager client logger." << std::endl;
@@ -312,6 +343,17 @@ void LoggerBroker::SetLogLevel(uint32_t level) {
     }
 
 void LoggerBroker::Log(int level, const char *file, int line, const char *func, const char *format, ...) {
+    if (const auto *router = external_router_.load(std::memory_order_acquire)) {
+        if (router->try_log) {
+            va_list args;
+            va_start(args, format);
+            const bool handled = router->try_log(static_cast<uint32_t>(level), file, line, func, format, args);
+            va_end(args);
+            if (handled) {
+                return;
+            }
+        }
+    }
     CHECK_LOGGER_INITED();
     va_list args;
     va_start(args, format);
@@ -364,7 +406,7 @@ void Logger::Log(uint32_t level, const char *file, int line, const char *func, c
     std::vsnprintf(&format_str[0], static_cast<size_t>(needed) + 1, format, args_copy);
     va_end(args_copy);
     impl_->logger_->log(level, "%s:%d %s() - %s", file, line, func, format_str.c_str());
-    if (level >= impl_->logger_->getLevel() || level <= alog::LOG_LEVEL_ERROR) {
+    if (level <= alog::LOG_LEVEL_ERROR) {
         impl_->logger_->flush();
     }
 }

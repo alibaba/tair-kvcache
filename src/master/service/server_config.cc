@@ -773,12 +773,12 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
     // 替换为 `_` 后查（如 kvcm_registry_storage_uri），兼容 bash 等不支持
     // 变量名包含 `.` 的场景。
     auto collect = [&](const std::string &key, bool keep_empty) {
-        const char *value = std::getenv(key.c_str());
+        const char *value = EnvUtil::GetEnvRaw(key.c_str());
         if (!value || (!*value && !keep_empty)) {
             std::string underscore_key = key;
             std::replace(underscore_key.begin(), underscore_key.end(), '.', '_');
             if (underscore_key != key) {
-                value = std::getenv(underscore_key.c_str());
+                value = EnvUtil::GetEnvRaw(underscore_key.c_str());
             }
         }
         if (value && (*value || keep_empty)) {

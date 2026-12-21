@@ -517,16 +517,13 @@ bool Server::StartHttpServer() {
     auto listen = [io_thread_num](CoroHttpService &service, const char *role, int32_t port) {
         if (service.StartListening(port, io_thread_num)) {
             KVCM_LOG_INFO("%s HTTP server listening on port %d", role, port);
-        } else {
-            KVCM_LOG_ERROR("Failed to start %s HTTP server on port %d", role, port);
+            return true;
         }
+        KVCM_LOG_ERROR("Failed to start %s HTTP server on port %d", role, port);
+        return false;
     };
-    listen(*meta_http_service_, "Meta", http_port);
-    listen(*admin_http_service_, "Admin", admin_http_port);
-    if (config_.IsEnableDebugService()) {
-        listen(*debug_http_service_, "Debug", http_port + 3000);
-    }
-    return true;
+    return listen(*meta_http_service_, "Meta", http_port) && listen(*admin_http_service_, "Admin", admin_http_port) &&
+           (!config_.IsEnableDebugService() || listen(*debug_http_service_, "Debug", http_port + 3000));
 }
 
 void Server::CreateMetricsReporter() {

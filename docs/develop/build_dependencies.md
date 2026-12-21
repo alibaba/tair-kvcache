@@ -91,6 +91,12 @@ This is build-time selection. The public sources do not name the extension proje
 repository, load its build rules, or discover its source paths. The concrete
 implementation may be called at runtime through the public interface.
 
+For lightweight process-wide hooks that do not need a build-time factory target,
+an embedding host may also register callbacks at runtime via
+`EnvUtil::SetEnvLookup` (custom environment lookup before falling back to
+`std::getenv`) and `LoggerBroker::SetExternalRouter` (custom embedded client log
+routing). Passing `nullptr` restores the standalone defaults.
+
 An explicit `sdk_extension_impl` selection is always linked; it does not require
 the standalone `ENABLE_TAIR_MEMPOOL` define. Without a selection, the standalone
 defaults retain their existing optional-backend configuration.

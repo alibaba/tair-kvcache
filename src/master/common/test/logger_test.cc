@@ -245,5 +245,45 @@ TEST_F(LoggerTest, TestUpdateLogLevel) {
     KVCM_LOG_DEBUG("test debug, logger info update");
     KVCM_LOG_INFO("test info, logger info update");
     stop = true;
+    f.wait();
     ASSERT_EQ(Logger::LEVEL_INFO, LoggerBroker::base_log_level_);
+    LoggerBroker::DestroyLogger();
+}
+
+TEST_F(LoggerTest, TestExternalLogRouter) {
+    static std::atomic<int> skip_init_calls{0};
+    static std::atomic<int> level_calls{0};
+    static std::atomic<int> log_calls{0};
+    skip_init_calls = 0;
+    level_calls = 0;
+    log_calls = 0;
+
+    static const ExternalLogRouter kRouter = {
+        []() -> bool {
+            skip_init_calls.fetch_add(1);
+            return true;
+        },
+        [](uint32_t level, bool *enabled) -> bool {
+            level_calls.fetch_add(1);
+            if (enabled != nullptr) {
+                *enabled = (level <= Logger::LEVEL_WARN);
+            }
+            return true;
+        },
+        [](uint32_t, const char *, int, const char *, const char *, va_list) -> bool {
+            log_calls.fetch_add(1);
+            return true;
+        },
+    };
+
+    LoggerBroker::SetExternalRouter(&kRouter);
+    LoggerBroker::InitLoggerForClientOnce();
+    EXPECT_EQ(1, skip_init_calls.load());
+    EXPECT_TRUE(LoggerBroker::IsLevelEnable(Logger::LEVEL_WARN));
+    EXPECT_FALSE(LoggerBroker::IsLevelEnable(Logger::LEVEL_INFO));
+    KVCM_LOG_WARN("routed warn %d", 42);
+    KVCM_LOG_INFO("filtered info %d", 42);
+    EXPECT_GE(level_calls.load(), 4);
+    EXPECT_EQ(1, log_calls.load());
+    LoggerBroker::SetExternalRouter(nullptr);
 }

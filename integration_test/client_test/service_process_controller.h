@@ -122,6 +122,17 @@ private:
     }
 
     bool GenFreePorts() {
+        if (const char *base = std::getenv("KVCM_TEST_CLIENT_FIRST_PORT")) {
+            char *end = nullptr;
+            const long first = std::strtol(base, &end, 10);
+            if (*end != 0 || first < 1024 || first > 65535 - 3000 - 1) {
+                return false;
+            }
+            for (size_t i = 0; i < service_ports_.size(); ++i) {
+                service_ports_[i] = static_cast<int>(first) + static_cast<int>(i);
+            }
+            return true;
+        }
         for (int i = 0; i < service_ports_.size(); ++i) {
             auto port = GetFreePort();
             if (!port.has_value()) {
