@@ -594,9 +594,13 @@ DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<Delet
         DeleteDemand prefix;
         prefix.scale = scale;
         prefix.adaptive = adaptive;
+        // Fixed Trim can make progress while another source holds part of the retry budget.
+        // Always try the first target so temporary pressure waits instead of returning TooLarge.
+        const auto retry_budget = adaptive ? 0 : resources->memory_limit - resources->reserved.load();
         end = begin;
         for (; end < targets.size(); ++end) {
-            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr)) {
+            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr) ||
+                (!adaptive && end != begin && Sum(prefix.retry_bytes, targets[end].retry_bytes) > retry_budget)) {
                 break;
             }
             prefix.Add(targets[end]);

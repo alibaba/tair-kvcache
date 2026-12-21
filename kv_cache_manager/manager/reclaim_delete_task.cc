@@ -599,7 +599,12 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         ReclaimDeleteLocations completed;
         ReclaimDeleteLocations failed_targets;
-        std::map<std::string_view, size_t> failed_specs;
+        struct FailureSummary {
+            size_t count = 0;
+            size_t target = 0;
+            size_t spec = 0;
+        };
+        std::map<std::string_view, FailureSummary> failed_specs;
         uint64_t waiting_bytes = 0;
         for (size_t i = 0; i < targets.size(); ++i) {
             const auto &[key, loc] = targets[i];
@@ -610,7 +615,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
             bool has_pending = false;
             auto &specs = record_it->second.specs;
             bool storage_failed = stop && specs.empty();
-            for (auto &saved : specs) {
+            for (size_t j = 0; j < specs.size(); ++j) {
+                auto &saved = specs[j];
                 if (stop && saved.state == SpecState::kPending) {
                     saved.state = SpecState::kFailed;
                     if (!saved.retain_reason) {
@@ -618,29 +624,23 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     }
                 }
                 has_pending |= saved.state == SpecState::kPending;
-                storage_failed |= saved.state == SpecState::kFailed;
+                if (saved.state == SpecState::kFailed) {
+                    storage_failed = true;
+                    // Consume the reason once. A Busy sibling can keep this record across retries.
+                    if (const char *reason = std::exchange(saved.retain_reason, nullptr)) {
+                        auto &summary = failed_specs[reason];
+                        if (++summary.count == 1) {
+                            summary.target = i;
+                            summary.spec = j;
+                        }
+                    }
+                }
             }
+            // ReadTargets may drop this Location during backoff. Its terminal failure still counts.
+            failed |= storage_failed;
             if (has_pending) {
                 waiting_bytes += FreeBusyTask::RecordBytes(*loc, instance.size());
                 continue;
-            }
-            if (storage_failed) {
-                failed = true;
-                for (size_t j = 0; j < specs.size(); ++j) {
-                    const auto &saved = specs[j];
-                    if (saved.state != SpecState::kFailed) {
-                        continue;
-                    }
-                    ++failed_specs[saved.retain_reason];
-                    KVCM_LOG_WARN(
-                        "Unconfirmed reclaim Free: %s, instance[%s] key[%ld] location[%s] storage[%s] uri[%s]",
-                        saved.retain_reason,
-                        instance.c_str(),
-                        key,
-                        loc->id().c_str(),
-                        name.c_str(),
-                        loc->SpecUriString(j).c_str());
-                }
             }
             records.erase(record_it);
             (storage_failed ? failed_targets : completed).emplace_back(key, loc);
@@ -655,11 +655,24 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (!failed_targets.empty()) {
             Cad(failed_targets, idx, retry, /*storage_failed=*/true);
         }
+        for (const auto &[reason, summary] : failed_specs) {
+            const auto &[key, loc] = targets[summary.target];
+            KVCM_LOG_WARN("Unconfirmed reclaim Free: %s, instance[%s] storage[%s] batch_locations[%zu] "
+                          "failed_specs[%zu] sample_key[%ld] sample_location[%s] sample_uri[%s]",
+                          reason.data(),
+                          instance.c_str(),
+                          name.c_str(),
+                          targets.size(),
+                          summary.count,
+                          key,
+                          loc->id().c_str(),
+                          loc->SpecUriString(summary.spec).c_str());
+        }
         if (task->resources->metrics && !failed_specs.empty()) {
             try {
-                for (const auto &[reason, count] : failed_specs) {
+                for (const auto &[reason, summary] : failed_specs) {
                     task->resources->metrics->GetCounter("cache_reclaimer.delete_failed_specs",
-                                                         {{"reason", std::string(reason)}}) += count;
+                                                         {{"reason", std::string(reason)}}) += summary.count;
                 }
             } catch (const std::exception &e) { KVCM_LOG_WARN("Failed to count failed reclaim specs: %s", e.what()); }
         }
@@ -730,11 +743,6 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
             }
         }
         if (!valid) {
-            KVCM_LOG_WARN("Invalid reclaim target instance[%s] key[%ld] storage[%s] location[%s]",
-                          request.instance_id.c_str(),
-                          key,
-                          name.c_str(),
-                          loc->ToJsonString().c_str());
             // The empty host is reserved for metadata-only cleanup of malformed targets.
             groups[""].locations.emplace_back(key, loc);
             result = {EC_PARTIAL_OK, "invalid reclaim Location", true};
@@ -780,6 +788,14 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
         auto batch =
             std::make_shared<Batch>(*this, data_storage_manager_, meta_manager_, indexer, request, name, completion);
         if (!group.has_requests) {
+            if (name.empty()) {
+                const auto &[key, loc] = targets.front();
+                KVCM_LOG_WARN("Invalid reclaim targets instance[%s] locations[%zu] sample_key[%ld] sample_location[%s]",
+                              request.instance_id.c_str(),
+                              targets.size(),
+                              key,
+                              loc->id().c_str());
+            }
             batch->Finish(batch->Cad(targets, indexer, /*retry=*/false, /*storage_failed=*/name.empty()));
             continue;
         }
