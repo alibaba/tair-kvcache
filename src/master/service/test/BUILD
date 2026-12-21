@@ -5,6 +5,7 @@ cc_test(
     srcs = ["server_hot_retry_test.cc"],
     copts = ["-fno-access-control"],
     deps = [
+        "//src/master/common:loop_thread",
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",

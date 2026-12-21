@@ -30,6 +30,8 @@ RocksDB 使用 Put 写完整字段、Merge 更新字段或删除指定位置、D
 
 ### 热备只读与 Proxy 接入
 
+开启复制后，节点必须成功监听 Meta 和 Admin 两个 HTTP 端口。任一端口启动失败，节点会在参与选主前退出。
+
 通过各节点 Admin 端口的 [`POST /api/checkHealth`](../api/admin_service.md#check-health) 查询读写资格。复制模式下可按下表分流。发现接口 `GetManagerClusterInfo` 仍只公布 Ready 主节点地址，备机地址需要由部署配置或节点上报提供。已有客户端无需改变路由。
 
 | `is_leader` | `read_ready` | Proxy 可以发送的请求 |

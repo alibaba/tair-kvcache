@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <unordered_map>
 
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/cache_config.h"
@@ -386,6 +387,31 @@ TEST_F(ServerHotStandbyTest, HealthChecksDoNotInterruptCampaignsOrHandoff) {
     }
     EXPECT_TRUE(server_->leader_elector_->campaign_enabled_.load());
     EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    EXPECT_TRUE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, RecoveryWakesRoleMonitorAfterContention) {
+    using namespace std::chrono_literals;
+    auto first = std::make_shared<std::promise<void>>();
+    auto retry = std::make_shared<std::promise<void>>();
+    std::unique_lock lock(server_->metadata_recovery_mutex_);
+    server_->metadata_read_generation_.store(0);
+    server_->metadata_role_thread_ = LoopThread::CreateLoopThread(
+        [server = server_.get(), first, retry, ticks = 0]() mutable {
+            server->RefreshMetadataRole();
+            if (++ticks == 1) {
+                first->set_value();
+            } else if (ticks == 2) {
+                retry->set_value();
+            }
+        },
+        60000000,
+        "test-role");
+    ASSERT_EQ(std::future_status::ready, first->get_future().wait_for(2s));
+    EXPECT_FALSE(server_->ReadReady());
+    lock.unlock();
+    server_->RefreshMetadataRecovery();
+    ASSERT_EQ(std::future_status::ready, retry->get_future().wait_for(2s));
     EXPECT_TRUE(server_->ReadReady());
 }
 

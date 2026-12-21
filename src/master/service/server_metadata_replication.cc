@@ -790,8 +790,14 @@ void Server::RefreshMetadataRole() {
         if (role == MetadataRole::kPromoting || role == MetadataRole::kNeedsRecovery) {
             return;
         }
+        // Equal polling intervals can otherwise keep the role monitor losing every race to recovery.
+        metadata_role_refresh_pending_.store(true);
         std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
-        if (!recovery_lock.owns_lock() || metadata_role_.load() != role) {
+        if (!recovery_lock.owns_lock()) {
+            return;
+        }
+        metadata_role_refresh_pending_.store(false);
+        if (metadata_role_.load() != role) {
             return;
         }
         if (metadata_recovery_loading_.load() || metadata_replication_->RecoveryRunning()) {

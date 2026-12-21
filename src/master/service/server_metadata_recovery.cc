@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <filesystem>
 
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/string_util.h"
@@ -184,6 +185,13 @@ bool Server::RefreshRecoveryRegistry() {
 }
 
 void Server::RefreshMetadataRecovery() {
+    TryRecoverMetadata();
+    if (metadata_role_refresh_pending_.exchange(false) && !stop_.load() && metadata_role_thread_) {
+        metadata_role_thread_->RunOnce();
+    }
+}
+
+void Server::TryRecoverMetadata() {
     std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
     if (!recovery_lock.owns_lock() || stop_.load() || !config_.MetaRecoveryEnabled() || !metadata_replication_ ||
         metadata_role_.load() == MetadataRole::kServing || metadata_role_.load() == MetadataRole::kPromoting ||

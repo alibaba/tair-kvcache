@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
 import unittest
 import urllib.request
 
+from integration_test.testlib.ranged_port_util import RangedPortUtil
 from integration_test.testlib.redis_server import RedisServer
 from integration_test.testlib.test_base import TestBase
 
@@ -35,15 +35,15 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
         self.addCleanup(self.redis.stop)
         self.redis.start()
         self.processes = {}
+        allocator = RangedPortUtil(*self.get_hash_range(str(self.root)))
+        self.port_holders = []
+        for _ in range(self.node_count):
+            # Keep the five-port block's guard across restarts until all nodes have stopped.
+            holder = allocator.get_unused_ports(4)
+            self.addCleanup(holder.release)
+            self.port_holders.append(holder)
+        self.ports = [holder.get_ports()[:3] for holder in self.port_holders]
         self.addCleanup(self._stop_all)
-        self.listeners = []
-        self.addCleanup(lambda: [listener.close() for listener in self.listeners])
-        for _ in range(3 * self.node_count):
-            listener = socket.socket()
-            listener.bind(("127.0.0.1", 0))
-            self.listeners.append(listener)
-        self.ports = [[listener.getsockname()[1] for listener in self.listeners[i:i + 3]]
-                      for i in range(0, len(self.listeners), 3)]
         self.uri = self.redis.uri + "?cluster_name=replication-it&timeout_ms=500"
         self.replica_uris = [self._rocks_uri(self.root / f"replica-{i}") for i in range(self.node_count)]
         self._seed_registry(from_startup=self.bootstrap_from_startup)
@@ -86,8 +86,7 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
         self.startup.write_text(json.dumps({"storage_config": storage, "instance_group": group}))
 
     def _start(self, node, extra_settings=None):
-        for listener in self.listeners[node * 3:node * 3 + 3]:
-            listener.close()
+        self.port_holders[node].release_socket()
         rpc, http, admin = self.ports[node]
         peer = getattr(self, "replication_peer_indices", {}).get(node, 1 - node)
         settings = {"kvcm.coordination.uri": self.uri, "kvcm.registry_storage.uri": self.uri,
@@ -256,6 +255,15 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
 
 
 class ServerReplicationTest(ServerReplicationTestBase):
+    def test_required_http_port_conflict_prevents_election(self):
+        for setting, port in (("kvcm.service.http_port", self.ports[1][1]),
+                              ("kvcm.service.admin_http_port", self.ports[1][2])):
+            with self.subTest(setting=setting):
+                self._start(0, {setting: port})
+                self.assertGreater(self.processes[0].wait(timeout=10), 0)
+                self.assertIn("Worker start failed.", (self.root / "node-0.log").read_text())
+                self.assertFalse(self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready"))
+
     def test_http_source_and_standby_durable_replication(self):
         self._start(1)
         self._wait(lambda: self._status(self._post(1, "listStorage")) == "OK")

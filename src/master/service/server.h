@@ -109,6 +109,7 @@ private:
     bool ValidateRecoverySource(const MetadataReplicationOrigin &origin);
     void ConfigureMetadataRecovery();
     void RefreshMetadataRecovery();
+    void TryRecoverMetadata();
     bool PauseMetadataCampaignForRecovery();
     bool RefreshRecoveryRegistry();
     MetadataRecoveryFailure RecoverLocalMetadata(const std::string &owner,
@@ -219,6 +220,7 @@ private:
     std::shared_ptr<LoopThread> metadata_role_thread_;
     std::shared_ptr<LoopThread> metadata_recovery_thread_;
     std::mutex metadata_recovery_mutex_;
+    std::atomic<bool> metadata_role_refresh_pending_{false};
     std::atomic<bool> metadata_recovery_loading_{false};
     std::atomic<bool> metadata_local_recovered_{false};
     std::atomic<bool> metadata_recovery_attempt_active_{false};

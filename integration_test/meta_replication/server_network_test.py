@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import sys
 import time
 import unittest
@@ -321,15 +320,9 @@ class ServerNetworkTest(ServerNetworkTestBase):
 
 
 class ServerMembershipNetworkTest(ServerNetworkTestBase):
+    node_count = 3
+
     def _start_replacement(self):
-        ports = []
-        for _ in range(3):
-            listener = socket.socket()
-            listener.bind(("127.0.0.1", 0))
-            self.listeners.append(listener)
-            ports.append(listener.getsockname()[1])
-        self.ports.append(ports)
-        self.replica_uris.append(self._rocks_uri(self.root / "replica-2"))
         self.coordination_uris.append(self.uri)
         self.replication.append(self._relay(("127.0.0.1", self.ports[1][0])))
         self._start(2, {"kvcm.meta_recovery.retry_interval_ms": 200})

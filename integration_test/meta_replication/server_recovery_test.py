@@ -5,7 +5,6 @@ import shutil
 import re
 import signal
 import urllib.request
-import socket
 import sys
 import unittest
 
@@ -14,6 +13,7 @@ from integration_test.meta_replication.server_replication_test import ServerRepl
 
 
 class ServerRecoveryTest(ServerReplicationTestBase):
+    node_count = 3
     lease_ms = 2000
     loop_interval_ms = 50
     _query = failover.ServerFailoverTest._query
@@ -22,14 +22,6 @@ class ServerRecoveryTest(ServerReplicationTestBase):
 
     def setUp(self):
         super().setUp()
-        extra = []
-        for _ in range(3):
-            listener = socket.socket()
-            listener.bind(("127.0.0.1", 0))
-            self.listeners.append(listener)
-            extra.append(listener.getsockname()[1])
-        self.ports.append(extra)
-        self.replica_uris.append(self._rocks_uri(self.root / "replica-2"))
         self.replication_peer_indices = {0: 1, 1: 0, 2: 0}
 
     def _caught_up(self, source=1, minimum=2):
