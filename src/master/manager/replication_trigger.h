@@ -104,6 +104,8 @@ private:
         std::vector<LocationSpec> src_specs;
         int64_t src_create_time = 0;
         std::string src_cache_key_meta;
+        uint64_t generation = 0;
+        uint32_t retry_count = 0;
     };
 
     // 去重粒度到源 location：同一排空节点上同一 block 可能有多行持久化 location，
@@ -145,7 +147,7 @@ private:
 
     void RefreshDrainingSnapshot();
     void WorkerLoop();
-    void SubmitBatch(std::vector<ReplicationTask> batch);
+    bool SubmitBatch(std::vector<ReplicationTask> batch);
     enum class EnqueueResult {
         kAccepted,
         kDuplicate, // 已标记过（成功态是粘性的），不计入丢弃
@@ -157,6 +159,9 @@ private:
     void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
     // 深拷贝 src_specs 之前的廉价判重：已标记的热块直接跳过，避免重复读触发无谓拷贝与锁竞争。
     bool IsMarked(const std::string &instance_id, int64_t block_key, const std::string &src_location_id) const;
+    static DedupKey TaskKey(const ReplicationTask &task);
+    void FinishTask(const ReplicationTask &task, bool keep_mark);
+    bool RetryTask(ReplicationTask task, const char *reason);
     void ClearMarksAndQueue();
 
     // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。
@@ -185,7 +190,10 @@ private:
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::unordered_set<DedupKey, DedupKeyHash> mark_dedup_;
+    // Reserve queue capacity while tasks are being submitted, so retries cannot be displaced.
+    std::unordered_set<DedupKey, DedupKeyHash> pending_tasks_;
     std::deque<ReplicationTask> queue_;
+    uint64_t generation_ = 0;
 
     std::shared_ptr<LoopThread> snapshot_loop_;
     std::thread worker_thread_;

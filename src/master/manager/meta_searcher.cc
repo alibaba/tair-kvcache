@@ -394,17 +394,32 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Prefer the selected replica for each spec. Break ties for missing specs by location ID.
-    std::stable_sort(
-        unique_specs.begin(), unique_specs.end(), [&winner](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
-            if (lhs.Name() != rhs.Name()) {
-                return lhs.Name() < rhs.Name();
+    // Freeze per-spec draining state before sorting.
+    std::unordered_map<const CacheLocation *, std::vector<bool>> draining;
+    for (const auto &ref : unique_specs) {
+        if (draining.count(ref.location) == 0) {
+            auto &flags = draining[ref.location];
+            for (size_t i = 0; i < ref.location->SpecCount(); ++i) {
+                flags.push_back(policy.IsDrainingForRead(ref.location->type(), ref.location->CopyLocationSpec(i)));
             }
-            if (lhs.location == winner.get() || rhs.location == winner.get()) {
-                return lhs.location == winner.get() && rhs.location != winner.get();
-            }
-            return lhs.location->id() < rhs.location->id();
-        });
+        }
+    }
+    // Prefer a non-draining provider for a duplicate spec name, then the selected replica.
+    // Break ties for missing specs by location ID.
+    std::stable_sort(unique_specs.begin(),
+                     unique_specs.end(),
+                     [&winner, &draining](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
+                         if (lhs.Name() != rhs.Name()) {
+                             return lhs.Name() < rhs.Name();
+                         }
+                         if (draining.at(lhs.location)[lhs.index] != draining.at(rhs.location)[rhs.index]) {
+                             return !draining.at(lhs.location)[lhs.index];
+                         }
+                         if (lhs.location == winner.get() || rhs.location == winner.get()) {
+                             return lhs.location == winner.get() && rhs.location != winner.get();
+                         }
+                         return lhs.location->id() < rhs.location->id();
+                     });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),

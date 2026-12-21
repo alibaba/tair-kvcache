@@ -1659,33 +1659,31 @@ TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
     const MetaSearcher::KeyVector keys = {120400};
     const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
     const std::string host_b = "10.0.0.2:8080";
-    const auto make_loc = [](const std::string &id,
-                             DataStorageType type,
-                             const std::string &uri,
-                             const std::vector<std::string> &names) {
-        std::vector<LocationSpec> specs;
-        for (const auto &name : names) {
-            specs.emplace_back(name, uri);
-        }
-        return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
-    };
+    const auto make_loc =
+        [](const std::string &id, DataStorageType type, const std::string &uri, const std::vector<std::string> &names) {
+            std::vector<LocationSpec> specs;
+            for (const auto &name : names) {
+                specs.emplace_back(name, uri);
+            }
+            return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
+        };
 
     // SWA: A holds only auxiliary Draft, B holds Full, Tair holds Window.
     // With top_k_host_count=1, A must not crowd out B.
     {
         CacheLocationMapVector locations(1);
-        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_a,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_a + "/mem",
-            {"draft"});
-        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_b,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_b + "/mem",
-            {"full"});
-        locations[0]["tair#swa"] = make_loc(
-            "tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_a,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_a + "/mem",
+                     {"draft"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_b,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_b + "/mem",
+                     {"full"});
+        locations[0]["tair#swa"] =
+            make_loc("tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
         PropertyMapVector properties;
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
 
@@ -1717,18 +1715,18 @@ TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
     {
         const MetaSearcher::KeyVector mamba_keys = {120401};
         CacheLocationMapVector locations(1);
-        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_a,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_a + "/mem",
-            {"swa"});
-        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_b,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_b + "/mem",
-            {"full"});
-        locations[0]["tair#linear"] = make_loc(
-            "tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_a,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_a + "/mem",
+                     {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_b,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_b + "/mem",
+                     {"full"});
+        locations[0]["tair#linear"] =
+            make_loc("tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
         PropertyMapVector properties;
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), mamba_keys, locations, properties).ec);
 
@@ -6398,6 +6396,60 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     ASSERT_THAT(out_locations, ElementsAre(Pointee(Property(&CacheLocation::SpecCount, sorted->spec_size()))));
     EXPECT_TRUE(out_locations.front()->cache_key_meta().empty());
     EXPECT_EQ("producer", sorted->cache_key_meta());
+}
+
+TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
+    StaticWeightSLPolicy policy;
+    policy.SetIsDrainingSpecFunc(
+        [](DataStorageType, const LocationSpec &spec) { return spec.uri().find("old") != std::string::npos; });
+    const auto replica = [](const std::string &id, const std::vector<LocationSpec> &specs) {
+        return std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
+    };
+    // Neither location is wholly normal. The merge must prefer a normal URI
+    // independently for tp0/tp1, but retain tp2 which only exists on the old node.
+    auto a = replica("a",
+                     {LocationSpec("tp0", "pace://storage/old0"),
+                      LocationSpec("tp1", "pace://storage/new1"),
+                      LocationSpec("tp2", "pace://storage/old2")});
+    auto b = replica("b", {LocationSpec("tp0", "pace://storage/new0"), LocationSpec("tp1", "pace://storage/old1")});
+    a->set_cache_key_meta("same-meta");
+    b->set_cache_key_meta("same-meta");
+    const KeyVector keys{62900, 62901};
+    CacheLocationMapVector maps{{{"a", a}, {"b", b}}, {{"a", a}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+    const auto check = [&](const CacheLocationConstPtr &location, bool fallback) {
+        ASSERT_TRUE(location);
+        std::vector<LocationSpec> specs;
+        for (size_t i = 0; i < location->SpecCount(); ++i)
+            specs.push_back(location->CopyLocationSpec(i));
+        ASSERT_EQ(3u, specs.size());
+        EXPECT_EQ(fallback ? "pace://storage/old0" : "pace://storage/new0", specs[0].uri());
+        EXPECT_EQ("pace://storage/new1", specs[1].uri());
+        EXPECT_EQ("pace://storage/old2", specs[2].uri());
+        EXPECT_EQ("same-meta", location->cache_key_meta());
+    };
+    for (int i = 0; i < 20; ++i) {
+        CacheLocationVector ordinary;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, ordinary, &policy));
+        ASSERT_EQ(2u, ordinary.size());
+        check(ordinary[0], false);
+        check(ordinary[1], true);
+        LocationsPerKey by_backend;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(),
+                                                                keys,
+                                                                by_backend,
+                                                                &policy,
+                                                                {{DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                                  LocationSelectStrategy::LSS_WEIGHTED_RANDOM}}));
+        ASSERT_EQ(2u, by_backend.size());
+        ASSERT_EQ(1u, by_backend[0].size());
+        ASSERT_EQ(1u, by_backend[1].size());
+        check(by_backend[0][0], false);
+        check(by_backend[1][0], true);
+    }
 }
 
 TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
