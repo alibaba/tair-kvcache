@@ -28,7 +28,7 @@ private:
     // Only acknowledged metadata is a valid precondition for the next write.
     Table confirmed_;
     // A lost reply can leave the in-memory reference graph one commit behind.
-    std::set<std::string> uncertain_instances_, uncertain_groups_, uncertain_storages_;
+    std::set<std::string> uncertain_instances_, uncertain_groups_;
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
     ErrorCode Update(size_t slot, const std::function<ErrorCode(Table &)> &change, Table *claim = nullptr);
     NacosConfigClient client_;
