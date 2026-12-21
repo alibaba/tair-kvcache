@@ -365,7 +365,8 @@ TEST_F(NacosBackendTest, UnconfirmedChildCannotLoseItsParent) {
     lose_response = lose_readback = true;
     EXPECT_EQ(EC_IO_ERROR, manager.CreateInstanceGroup(&ctx, Group(1)));
     unavailable = lose_readback = false;
-    EXPECT_NE(EC_OK, manager.RemoveStorage(&ctx, "files"));
+    // Candidates may be removed independently, even while group publication is unconfirmed.
+    EXPECT_EQ(EC_OK, manager.RemoveStorage(&ctx, "files"));
     ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
     lose_response = lose_readback = true;
     EXPECT_EQ(EC_IO_ERROR, manager.RegisterInstance(&ctx, "group", "live", 16, {}, {}, {}, 0));
@@ -374,6 +375,22 @@ TEST_F(NacosBackendTest, UnconfirmedChildCannotLoseItsParent) {
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     ASSERT_EQ(EC_OK, manager.DoRecover());
     EXPECT_TRUE(manager.GetInstanceInfo(&ctx, "live"));
+}
+
+TEST_F(NacosBackendTest, UnconfirmedStorageDoesNotBlockGroupWrites) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("independent");
+    lose_response = lose_readback = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.AddStorage(&ctx, FileConfig("original")));
+    unavailable = lose_readback = false;
+    EXPECT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+    EXPECT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("group"));
+    EXPECT_TRUE(manager.data_storage_manager()->GetDataStorageBackend("files"));
 }
 
 TEST_F(NacosBackendTest, ConcentratedMetadataCanRecoverAndShrinkAtLimit) {

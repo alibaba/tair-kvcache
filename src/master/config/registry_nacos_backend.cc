@@ -82,7 +82,6 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     confirmed_.clear();
     uncertain_instances_.clear();
     uncertain_groups_.clear();
-    uncertain_storages_.clear();
     writer_ = StringUtil::GenerateRandomString(32);
     NacosConfigClient::Record layout;
     auto ec = client_.Read(kLayout, layout);
@@ -321,9 +320,6 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
     if (key == kIndex && !ValidId(field)) {
         return EC_BADARGS;
     }
-    if (key == "instance_group" && !uncertain_storages_.empty()) {
-        return EC_MISMATCH;
-    }
     const bool metadata = Metadata(key);
     auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
         auto &fields = table[key];
@@ -359,16 +355,12 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
     if (ec == EC_OK && metadata) {
         confirmed_[key][field] = value;
     }
-    if (key == "instance_group") {
-        return TrackWrite(uncertain_groups_, field, ec);
-    }
-    return key == "storage" ? TrackWrite(uncertain_storages_, field, ec) : ec;
+    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec) : ec;
 }
 
 ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
     std::lock_guard guard(mutex_);
-    if ((key == "instance_group" && !uncertain_instances_.empty()) ||
-        (key == "storage" && !uncertain_groups_.empty())) {
+    if (key == "instance_group" && !uncertain_instances_.empty()) {
         return EC_MISMATCH;
     }
     auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
@@ -398,10 +390,7 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
     if (ec == EC_OK && confirmed_.count(key)) {
         confirmed_.at(key).erase(field);
     }
-    if (key == "instance_group") {
-        return TrackWrite(uncertain_groups_, field, ec);
-    }
-    return key == "storage" ? TrackWrite(uncertain_storages_, field, ec) : ec;
+    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec) : ec;
 }
 
 } // namespace kv_cache_manager
