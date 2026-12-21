@@ -1,8 +1,8 @@
 #include "src/master/config/nacos_config_client.h"
 
 #include <httplib.h>
-#include <sstream>
 #include <rapidjson/document.h>
+#include <sstream>
 
 #include "src/master/common/logger.h"
 
@@ -51,10 +51,9 @@ bool NacosConfigClient::ValidUri(const std::string &uri) {
         }
     }
     const StandardUri parsed(uri);
-    return parsed.GetProtocol() == "nacos" && !parsed.GetHostName().empty() &&
-           parsed.GetPort() > 0 && parsed.GetPort() <= 65535 && parsed.GetUserInfo().empty() &&
-           !parsed.GetParam("cluster_name").empty() && !parsed.GetParam("group").empty() &&
-           (parsed.GetPath().empty() || parsed.GetPath() == "/");
+    return parsed.GetProtocol() == "nacos" && !parsed.GetHostName().empty() && parsed.GetPort() > 0 &&
+           parsed.GetPort() <= 65535 && parsed.GetUserInfo().empty() && !parsed.GetParam("cluster_name").empty() &&
+           !parsed.GetParam("group").empty() && (parsed.GetPath().empty() || parsed.GetPath() == "/");
 }
 
 ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
@@ -131,8 +130,12 @@ ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
                                              const std::string &expected,
                                              const std::string &value) const {
     const auto id = prefix_ + Encode(key);
-    if (key.empty() || id.size() > 255 || value.empty() || value.size() > 100 * 1024 ||
-        (!expected.empty() && !ValidVersion(expected))) {
+    constexpr size_t limit = 100 * 1024;
+    if (value.size() > limit) {
+        KVCM_LOG_WARN("Nacos config [%s] exceeds capacity: bytes=%zu limit=%zu", key.c_str(), value.size(), limit);
+        return EC_BADARGS;
+    }
+    if (key.empty() || id.size() > 255 || value.empty() || (!expected.empty() && !ValidVersion(expected))) {
         return EC_BADARGS;
     }
     httplib::Client client(host_, port_);

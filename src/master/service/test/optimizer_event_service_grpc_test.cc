@@ -315,6 +315,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReportsOptimizerEventWithoutCacheLocat
     RequestContext request_context("seed-report-instance");
     InstanceGroup instance_group;
     instance_group.set_name("report-group");
+    instance_group.set_cache_config(std::make_shared<CacheConfig>());
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&request_context, instance_group));
     ASSERT_EQ(EC_OK,
               registry_manager_->RegisterInstance(&request_context,
@@ -431,6 +432,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReturnsInstanceConfigurationSnapshot) 
     InstanceGroupQuota quota;
     quota.set_capacity(3LL * 1024 * 1024 * 1024);
     instance_group.set_quota(quota);
+    instance_group.set_cache_config(std::make_shared<CacheConfig>());
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&request_context, instance_group));
 
     ASSERT_EQ(EC_OK,

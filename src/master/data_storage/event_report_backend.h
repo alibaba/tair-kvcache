@@ -46,6 +46,11 @@ public:
     // Dynamic disable is also an admission cancellation event. Wake snapshot
     // and delta waiters so they fail immediately instead of waiting for the
     // configured drain timeout before observing the unavailable state.
+    // Report admission and grace-window changes must be serialized with maintenance.
+    void SetEnabled(bool enabled) override {
+        DataStorageBackend::SetEnabled(enabled);
+        SetAvailable(enabled);
+    }
     void SetAvailable(bool available) override;
     double GetStorageUsageRatio(const std::string &trace_id) const override;
     ErrorCode Open(const StorageConfig &config, const std::string &trace_id) override;

@@ -128,7 +128,7 @@ public:
         EXPECT_EQ(EC_OK, backend->Init(StandardUri(uri)));
         return backend;
     }
-    RegistryStorageBackend::Startup startup;
+    RegistryStorageBackend::Snapshot snapshot;
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
     std::atomic<bool> hold_request{false};
@@ -313,7 +313,8 @@ TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
         ASSERT_TRUE(manager->Init());
         fail_at = 17 + step; // pending seed, storage, group, completion marker
         ASSERT_NE(EC_OK, manager->DoRecover({}, ""));
-        EXPECT_EQ(step > 2, !!manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
+        EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
+        EXPECT_FALSE(manager->IsRecoverComplete());
         Fields state;
         EXPECT_EQ(step == 1 ? EC_NOENT : EC_OK, manager->storage_->Load("", state));
         ASSERT_EQ(EC_OK, manager->DoCleanup());
@@ -333,6 +334,7 @@ TEST_F(NacosBackendTest, GroupUpdateChecksDurableVersionAfterLostAcknowledgement
     ASSERT_TRUE(manager.Init());
     ASSERT_EQ(EC_OK, manager.DoRecover());
     RequestContext ctx("test");
+    ASSERT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
     ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
     lose_response = lose_readback = true;
     ASSERT_EQ(EC_IO_ERROR, manager.UpdateInstanceGroup(&ctx, Group(3), 1));
@@ -354,12 +356,68 @@ TEST_F(NacosBackendTest, GroupUpdateChecksDurableVersionAfterLostAcknowledgement
     ASSERT_EQ(EC_OK, manager.UpdateInstanceGroup(&ctx, Group(4), 3));
 }
 
+TEST_F(NacosBackendTest, UnconfirmedChildCannotLoseItsParent) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("reference");
+    ASSERT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
+    lose_response = lose_readback = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.CreateInstanceGroup(&ctx, Group(1)));
+    unavailable = lose_readback = false;
+    EXPECT_NE(EC_OK, manager.RemoveStorage(&ctx, "files"));
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+    lose_response = lose_readback = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.RegisterInstance(&ctx, "group", "live", 16, {}, {}, {}, 0));
+    unavailable = lose_readback = false;
+    EXPECT_NE(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    EXPECT_TRUE(manager.GetInstanceInfo(&ctx, "live"));
+}
+
+TEST_F(NacosBackendTest, ConcentratedMetadataCanRecoverAndShrinkAtLimit) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("metadata");
+    ASSERT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1, "")));
+    auto bytes = [&] {
+        std::lock_guard guard(mutex);
+        for (const auto &[name, row] : rows) {
+            const auto &value = row.at("content");
+            if (value.find("\"instance_group\"") != std::string::npos) {
+                return value.size();
+            }
+        }
+        return size_t{0};
+    };
+    ASSERT_GT(bytes(), 0u);
+    std::string payload(102400 - bytes(), 'x');
+    ASSERT_EQ(EC_OK, manager.UpdateInstanceGroup(&ctx, Group(2, payload), 1));
+    ASSERT_EQ(102400u, bytes());
+    const auto before = revision.load();
+    EXPECT_EQ(EC_BADARGS, manager.UpdateInstanceGroup(&ctx, Group(3, payload + "x"), 2));
+    EXPECT_EQ(before, revision.load());
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    ASSERT_TRUE(manager.GetInstanceGroupConfig("group"));
+    EXPECT_EQ(payload, manager.GetInstanceGroupConfig("group")->user_data());
+    ASSERT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+    EXPECT_EQ(0u, bytes());
+    EXPECT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+}
+
 TEST_F(NacosBackendTest, FullBucketCanRetireMultipleInstancesAcrossRecovery) {
     auto check = [&](size_t limit) {
         SCOPED_TRACE(limit);
         RegistryManager manager(uri + std::to_string(limit), std::make_shared<MetricsRegistry>());
         ASSERT_TRUE(manager.Init());
         ASSERT_EQ(EC_OK, manager.DoRecover());
+        RequestContext ctx("full");
+        ASSERT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
+        ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
         const auto key = "kvcm-8-ha" + std::to_string(limit) + "-registry-v1-4";
         auto size = [&] {
             std::lock_guard guard(mutex);
@@ -528,9 +586,7 @@ TEST_F(NacosBackendTest, ReadersRejectExpiryWhileRenewalIsInFlight) {
     auto renewal = std::async(std::launch::async, [&] { return backend->RenewLock("a", "owner", 30000); });
     ASSERT_EQ(std::future_status::ready, committed.get_future().wait_for(std::chrono::seconds(2)));
     now += 1000;
-    auto readers = std::async(std::launch::async, [&] {
-        return !a->IsValid() && b->IsValid() && !missing->IsValid();
-    });
+    auto readers = std::async(std::launch::async, [&] { return !a->IsValid() && b->IsValid() && !missing->IsValid(); });
     EXPECT_EQ(std::future_status::ready, readers.wait_for(std::chrono::seconds(1)));
     resume.set_value();
     EXPECT_TRUE(readers.get());
@@ -641,7 +697,7 @@ TEST_F(NacosBackendTest, FailoverAndRelease) {
 TEST_F(NacosBackendTest, LostAcknowledgementCannotOverwriteRegistration) {
     auto a = MakeRegistry();
     ASSERT_TRUE(a);
-    ASSERT_EQ(EC_OK, a->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, a->LoadAll({}, snapshot));
     lose_response = true;
     EXPECT_EQ(EC_OK, a->RegisterInstance("instance", "one", "original"));
 
@@ -658,7 +714,7 @@ TEST_F(NacosBackendTest, LostAcknowledgementCannotOverwriteRegistration) {
     EXPECT_EQ(before, revision.load());
     auto b = MakeRegistry();
     ASSERT_TRUE(b);
-    ASSERT_EQ(EC_OK, b->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, b->LoadAll({}, snapshot));
     Fields out;
     ASSERT_EQ(EC_OK, b->Load("instance", out));
     EXPECT_EQ((Fields{{"one", "one"}, {"two", "two"}}), out);
@@ -673,11 +729,11 @@ TEST_F(NacosBackendTest, InFlightRegistrationCannotOverwriteNewWriter) {
     auto old = MakeRegistry();
     auto next = MakeRegistry();
     ASSERT_TRUE(old && next);
-    ASSERT_EQ(EC_OK, old->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, old->LoadAll({}, snapshot));
     hold_request = true;
     auto delayed = std::async(std::launch::async, [&] { return old->RegisterInstance("instance", "abc", "old"); });
     ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
-    ASSERT_EQ(EC_OK, next->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, next->LoadAll({}, snapshot));
     ASSERT_EQ(EC_OK, next->RegisterInstance("instance", "abc", "new"));
     resume.set_value();
     EXPECT_EQ(EC_MISMATCH, delayed.get());
@@ -689,41 +745,30 @@ TEST_F(NacosBackendTest, InFlightRegistrationCannotOverwriteNewWriter) {
 TEST_F(NacosBackendTest, RecoversIndexAndDetailsInOnePass) {
     auto backend = MakeRegistry();
     ASSERT_TRUE(backend);
-    ASSERT_EQ(EC_OK, backend->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, backend->LoadAll({}, snapshot));
     Fields expected;
     for (int i = 0; i < 40; ++i) {
         auto id = "test-" + std::to_string(i);
         expected[id] = "detail-" + id;
         ASSERT_EQ(EC_OK, backend->RegisterInstance("instance", id, expected[id]));
     }
-    Fields index;
-    Fields details;
     reads = 0;
-    ASSERT_EQ(EC_OK, backend->BeginRecovery({}, startup));
-    EXPECT_EQ(17, reads.load()); // Layout and sixteen conditional claims.
-    Fields storage;
-    ASSERT_EQ(EC_NOENT, backend->Load("storage", storage));
-    ASSERT_EQ(EC_OK, backend->Load("instance", index));
-    for (const auto &[id, entry] : index) {
-        Fields row;
-        ASSERT_EQ(EC_OK, backend->Load(id, row));
-        details.merge(row);
-    }
-    EXPECT_EQ(17, reads.load()); // No second scan and no per-instance GETs.
-    EXPECT_EQ(expected, details);
-    EXPECT_EQ(expected.size(), index.size());
+    ASSERT_EQ(EC_OK, backend->LoadAll({}, snapshot));
+    EXPECT_EQ(17, reads.load()); // One layout read plus sixteen claims, including all details.
+    EXPECT_EQ(expected, snapshot.instances);
     ASSERT_EQ(EC_OK, backend->DeleteField("test-0", "test-0"));
-    EXPECT_EQ(EC_CONFIG_ERROR, backend->Load("instance", index));
+    EXPECT_EQ(EC_CONFIG_ERROR, backend->LoadAll({}, snapshot));
     ASSERT_EQ(EC_OK, backend->UpsertField("instance", "test-0", "test-0:retired"));
-    EXPECT_EQ(EC_OK, backend->Load("instance", index));
-    EXPECT_EQ(39u, backend->prefetched_.size());
+    EXPECT_EQ(EC_OK, backend->LoadAll({}, snapshot));
+    EXPECT_EQ(39u, snapshot.instances.size());
+    EXPECT_EQ(std::vector<std::string>{"test-0"}, snapshot.retired);
 }
 
 TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
     auto a = MakeRegistry();
     auto b = MakeRegistry();
     ASSERT_TRUE(a && b);
-    ASSERT_EQ(EC_OK, a->BeginRecovery({}, startup));
+    ASSERT_EQ(EC_OK, a->LoadAll({}, snapshot));
     const Fields storage{{"nfs", "path + /?x=1&y=2"}};
     ASSERT_EQ(EC_OK, a->Save("storage", storage));
     ASSERT_EQ(EC_BADARGS, a->RegisterInstance("instance", "storage", "details"));
@@ -731,7 +776,7 @@ TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
     ASSERT_EQ(EC_OK, a->RegisterInstance("instance", "abc", "details"));
     auto lease = std::make_shared<Lease>([this] { return now.load(); });
     lease->Grant(1, now + 1000);
-    ASSERT_EQ(EC_OK, b->BeginRecovery(LeaseTerm(lease), startup));
+    ASSERT_EQ(EC_OK, b->LoadAll(LeaseTerm(lease), snapshot));
     EXPECT_EQ(EC_MISMATCH, a->Delete("storage"));
     Fields out;
     ASSERT_EQ(EC_OK, b->Load("storage", out));
@@ -753,7 +798,7 @@ TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
         std::lock_guard guard(mutex);
         ASSERT_EQ(1u, rows.erase("kvcm-2-ha-registry-v1-0"));
     }
-    EXPECT_NE(EC_OK, a->BeginRecovery({}, startup));
+    EXPECT_NE(EC_OK, a->LoadAll({}, snapshot));
 }
 } // namespace
 } // namespace kv_cache_manager

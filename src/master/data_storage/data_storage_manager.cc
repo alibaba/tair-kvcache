@@ -1,5 +1,6 @@
 #include "data_storage_manager.h"
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -50,6 +51,9 @@ std::vector<std::string> DataStorageManager::GetAllStorageNames() const {
             all.emplace_back(pair.first);
         }
     });
+    for (const auto &[name, config] : pending_) {
+        all.push_back(name);
+    }
     return all;
 }
 
@@ -69,10 +73,28 @@ std::vector<StorageConfig> DataStorageManager::ListStorageConfig() {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
     std::vector<StorageConfig> result;
     std::for_each(storage_map_.begin(), storage_map_.end(), [&result](auto const &pair) {
-        // TODO: check available
         result.push_back(pair.second->GetStorageConfig());
+        result.back().set_is_available(pair.second->Enabled());
     });
+    for (const auto &[name, entry] : pending_) {
+        result.push_back(entry.config);
+        result.back().set_is_available(false);
+    }
     return result;
+}
+
+std::optional<StorageConfig> DataStorageManager::GetStorageConfig(const std::string &name) const {
+    std::shared_lock lock(rw_lock_);
+    if (auto it = pending_.find(name); it != pending_.end()) {
+        return it->second.config;
+    }
+    auto it = storage_map_.find(name);
+    if (it == storage_map_.end()) {
+        return std::nullopt;
+    }
+    auto config = it->second->GetStorageConfig();
+    config.set_is_available(it->second->Enabled());
+    return config;
 }
 
 std::shared_ptr<DataStorageBackend> DataStorageManager::GetDataStorageBackend(const std::string &name) {
@@ -86,40 +108,35 @@ std::shared_ptr<DataStorageBackend> DataStorageManager::GetDataStorageBackend(co
 }
 
 bool DataStorageManager::ShouldSkipConfirmedMissingDelete(const std::string &name) {
-    const auto backend = GetDataStorageBackend(name);
-    return !backend || backend->ShouldSkipConfirmedMissingBackendDelete();
+    std::shared_lock lock(rw_lock_);
+    auto it = storage_map_.find(name);
+    return it == storage_map_.end() ? !pending_.count(name) : it->second->ShouldSkipConfirmedMissingBackendDelete();
 }
 
-ErrorCode DataStorageManager::EnableStorage(const std::string &name) {
-    std::unique_lock<std::shared_mutex> lock(rw_lock_);
-    auto iter = storage_map_.find(name);
-    if (iter == storage_map_.end()) {
-        KVCM_LOG_WARN("EnableStorage failed, name: %s not exist", name.c_str());
+ErrorCode DataStorageManager::SetEnabled(const std::string &name, bool enabled) {
+    std::unique_lock lock(rw_lock_);
+    if (auto it = pending_.find(name); it != pending_.end()) {
+        it->second.config.set_is_available(enabled);
+        return EC_OK;
+    }
+    auto it = storage_map_.find(name);
+    if (it == storage_map_.end()) {
         return EC_NOENT;
     }
-    iter->second->SetAvailable(true);
-    KVCM_LOG_INFO("storage [%s] is enabled", name.c_str());
+    it->second->SetEnabled(enabled);
     return EC_OK;
 }
 
-ErrorCode DataStorageManager::DisableStorage(const std::string &name) {
-    std::unique_lock<std::shared_mutex> lock(rw_lock_);
-    auto iter = storage_map_.find(name);
-    if (iter == storage_map_.end()) {
-        KVCM_LOG_WARN("DisableStorage failed, name: %s not exist", name.c_str());
-        return EC_NOENT;
-    }
-    iter->second->SetAvailable(false);
-    KVCM_LOG_INFO("storage [%s] is disabled", name.c_str());
-    return EC_OK;
-}
+ErrorCode DataStorageManager::EnableStorage(const std::string &name) { return SetEnabled(name, true); }
+
+ErrorCode DataStorageManager::DisableStorage(const std::string &name) { return SetEnabled(name, false); }
 
 ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
                                               const std::string &name,
                                               const StorageConfig &storage_config) {
     SPAN_TRACER(request_context);
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
-    if (storage_map_.find(name) != storage_map_.end()) {
+    if (storage_map_.count(name) || pending_.count(name)) {
         KVCM_LOG_WARN("RegisterStorage failed, name: %s already exist", name.c_str());
         return EC_EXIST;
     }
@@ -127,6 +144,9 @@ ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
     auto ec = PrepareStorage(request_context, storage_config, prepared);
     if (ec != EC_OK) {
         return ec;
+    }
+    if (!storage_config.is_available()) {
+        prepared.backend->SetEnabled(false);
     }
     storage_map_[name] = std::move(prepared.backend);
     KVCM_LOG_INFO("RegisterStorage success, name: %s", name.c_str());
@@ -139,34 +159,140 @@ DataStorageManager::PreparedStorage::~PreparedStorage() {
     }
 }
 
-ErrorCode DataStorageManager::PrepareStorage(RequestContext *ctx,
-                                             const StorageConfig &config,
-                                             PreparedStorage &prepared) {
+// An SDK Open may outlive its caller. Never capture the manager or a request
+// context. Unlike std::async, dropping this future cannot join a blocked Open.
+// The limit includes abandoned opens from previous elections.
+std::future<DataStorageManager::OpenResult> DataStorageManager::StartOpen(const StorageConfig &config,
+                                                                          const std::string &trace) {
     auto backend = CreateStorageBackend(config.type());
     if (!backend) {
-        KVCM_LOG_WARN("Cannot create storage backend, type: %d", static_cast<int>(config.type()));
+        KVCM_LOG_WARN("Cannot create storage [%s]", config.global_unique_name().c_str());
+        return {};
+    }
+    std::packaged_task<OpenResult()> task([backend, config, trace, count = opening_] {
+        auto prepared = std::make_unique<PreparedStorage>();
+        ErrorCode ec = EC_ERROR;
+        try {
+            ec = backend->Open(config, trace);
+        } catch (...) {
+            KVCM_LOG_ERROR("Storage [%s] threw during Open", config.global_unique_name().c_str());
+        }
+        if (ec == EC_OK || backend->IsOpen()) {
+            prepared->backend = backend;
+        }
+        --*count;
+        return OpenResult{ec, std::move(prepared)};
+    });
+    auto result = task.get_future();
+    if (opening_->fetch_add(1) >= 16) {
+        --*opening_;
+        return {};
+    }
+    try {
+        std::thread(std::move(task)).detach();
+    } catch (const std::system_error &) {
+        --*opening_;
+        return {};
+    }
+    return result;
+}
+
+ErrorCode
+DataStorageManager::PrepareStorage(RequestContext *ctx, const StorageConfig &config, PreparedStorage &prepared) {
+    auto open = StartOpen(config, ctx->trace_id());
+    if (!open.valid()) {
         return EC_ERROR;
     }
-    auto ec = backend->Open(config, ctx->trace_id());
-    if (ec != EC_OK) {
-        KVCM_LOG_WARN("Cannot open storage [%s], ec=%d", config.global_unique_name().c_str(), ec);
-        return ec;
+    if (open.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+        return EC_TIMEOUT;
     }
-    prepared.backend = std::move(backend);
-    return EC_OK;
+    auto [ec, candidate] = open.get();
+    if (ec == EC_OK) {
+        prepared.backend = std::move(candidate->backend);
+    }
+    return ec;
 }
 
 void DataStorageManager::InstallStorage(PreparedStorage &&prepared) {
     const auto &config = prepared.backend->GetStorageConfig();
     if (!config.is_available()) {
-        prepared.backend->SetAvailable(false);
+        prepared.backend->SetEnabled(false);
     }
     std::unique_lock lock(rw_lock_);
+    pending_.erase(config.global_unique_name());
     storage_map_[config.global_unique_name()].swap(prepared.backend);
+}
+
+DataStorageManager::~DataStorageManager() { StopRetries(); }
+
+void DataStorageManager::RestoreStorages(const std::vector<StorageConfig> &configs) {
+    std::unique_lock lock(rw_lock_);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    for (const auto &config : configs) {
+        pending_[config.global_unique_name()] = {config, StartOpen(config, "registry_restore")};
+    }
+    RetryPending(deadline);
+    if (!pending_.empty()) {
+        retry_thread_ = std::thread([this] {
+            std::unique_lock guard(rw_lock_);
+            while (!pending_.empty() &&
+                   !retry_cv_.wait_for(guard, std::chrono::milliseconds(100), [this] { return stopping_; })) {
+                RetryPending(std::chrono::steady_clock::now());
+            }
+        });
+    }
+}
+
+// Called under rw_lock_. Only the initial pass may wait, sharing a single
+// deadline across all backends. Retry completion never blocks another Open.
+void DataStorageManager::RetryPending(std::chrono::steady_clock::time_point deadline) {
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        auto &[name, entry] = *it;
+        if (!entry.result.valid() && entry.retry_at <= std::chrono::steady_clock::now()) {
+            entry.result = StartOpen(entry.config, "storage_retry");
+        }
+        if (entry.result.valid()) {
+            if (entry.result.wait_until(deadline) != std::future_status::ready) {
+                ++it;
+                continue;
+            }
+            auto [ec, prepared] = entry.result.get();
+            if (ec == EC_OK) {
+                if (!entry.config.is_available()) {
+                    prepared->backend->SetEnabled(false);
+                }
+                storage_map_[name] = std::move(prepared->backend);
+                it = pending_.erase(it);
+                continue;
+            }
+        }
+        if (entry.retry_at <= std::chrono::steady_clock::now()) {
+            KVCM_LOG_WARN("Storage [%s] unavailable, retrying in 5 seconds", name.c_str());
+            entry.retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+        ++it;
+    }
+}
+
+void DataStorageManager::StopRetries() {
+    {
+        std::unique_lock guard(rw_lock_);
+        stopping_ = true;
+        pending_.clear();
+    }
+    retry_cv_.notify_all();
+    if (retry_thread_.joinable()) {
+        retry_thread_.join();
+    }
+    std::unique_lock guard(rw_lock_);
+    stopping_ = false;
 }
 
 ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
+    if (pending_.erase(name)) {
+        return EC_OK;
+    }
     auto iter = storage_map_.find(name);
     if (iter == storage_map_.end()) {
         KVCM_LOG_WARN("UnRegisterStorage failed, name: %s not exist", name.c_str());
@@ -188,6 +314,7 @@ ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
 }
 
 ErrorCode DataStorageManager::DoCleanup() {
+    StopRetries();
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
     KVCM_LOG_INFO("data storage manager start cleanup");
     ErrorCode result = EC_OK;

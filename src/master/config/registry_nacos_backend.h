@@ -2,7 +2,7 @@
 
 #include <functional>
 #include <mutex>
-#include <vector>
+#include <set>
 
 #include "src/master/config/nacos_config_client.h"
 #include "src/master/config/registry_storage_backend.h"
@@ -11,10 +11,8 @@ namespace kv_cache_manager {
 
 class RegistryNacosBackend final : public RegistryStorageBackend {
 public:
-    RegistryNacosBackend() : RegistryStorageBackend(WriteMode::Conditional) {}
-    using Fields = std::map<std::string, std::string>;
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
-    ErrorCode BeginRecovery(LeaseTerm lease, Startup &startup) override;
+    ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
     ErrorCode SaveStartup(const Startup &startup) override;
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
@@ -29,8 +27,8 @@ private:
     using Table = std::map<std::string, Fields>;
     // Only acknowledged metadata is a valid precondition for the next write.
     Table confirmed_;
-    std::vector<Table> claimed_; // Consumed by the first index scan, invalidated by any write.
-    Fields prefetched_;
+    // A lost reply can leave the in-memory reference graph one commit behind.
+    std::set<std::string> uncertain_instances_, uncertain_groups_, uncertain_storages_;
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
     ErrorCode Update(size_t slot, const std::function<ErrorCode(Table &)> &change, Table *claim = nullptr);
     NacosConfigClient client_;

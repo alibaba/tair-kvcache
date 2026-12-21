@@ -1,8 +1,8 @@
 #include "src/master/config/coordination_backend_factory.h"
 
 #include "src/master/common/logger.h"
-#include "src/master/common/string_util.h"
 #include "src/master/common/standard_uri.h"
+#include "src/master/common/string_util.h"
 #include "src/master/config/coordination_file_backend.h"
 #include "src/master/config/coordination_memory_backend.h"
 #include "src/master/config/coordination_nacos_backend.h"
@@ -15,7 +15,7 @@ static const std::string COORDINATION_MEMORY_BACKEND_TYPE_STR = "memory";
 
 std::unique_ptr<CoordinationBackend>
 CoordinationBackendFactory::CreateAndInitCoordinationBackend(const std::string &coordination_backend_uri,
-                                                                std::string *node_id) {
+                                                             std::string *node_id) {
     auto standard_uri = StandardUri::FromUri(coordination_backend_uri);
     std::unique_ptr<CoordinationBackend> backend;
     if (standard_uri.GetProtocol() == COORDINATION_REDIS_BACKEND_TYPE_STR) {
@@ -40,14 +40,10 @@ CoordinationBackendFactory::CreateAndInitCoordinationBackend(const std::string &
         return nullptr;
     }
     if (backend->Init(standard_uri) != EC_OK) {
-        KVCM_LOG_ERROR("coordination backend init failed, type[%s], uri[%s]",
-                       standard_uri.GetProtocol().c_str(),
-                       coordination_backend_uri.c_str());
+        KVCM_LOG_ERROR("coordination backend init failed, type[%s]", standard_uri.GetProtocol().c_str());
         return nullptr;
     }
-    KVCM_LOG_INFO("coordination backend create and init success, type[%s], uri[%s]",
-                  standard_uri.GetProtocol().c_str(),
-                  coordination_backend_uri.c_str());
+    KVCM_LOG_INFO("coordination backend create and init success, type[%s]", standard_uri.GetProtocol().c_str());
     return backend;
 }
 } // namespace kv_cache_manager

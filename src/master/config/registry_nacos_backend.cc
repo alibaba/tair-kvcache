@@ -31,6 +31,15 @@ bool Deleting(const std::string &detail) {
     return doc.IsObject() && doc.HasMember("state") && doc["state"] == "deleting";
 }
 
+ErrorCode TrackWrite(std::set<std::string> &uncertain, const std::string &id, ErrorCode ec) {
+    if (ec == EC_IO_ERROR) {
+        uncertain.insert(id);
+    } else if (ec == EC_OK) {
+        uncertain.erase(id);
+    }
+    return ec;
+}
+
 std::string BucketKey(size_t slot) { return "registry-v1-" + std::to_string(slot); }
 } // namespace
 
@@ -64,13 +73,16 @@ ErrorCode RegistryNacosBackend::Read(size_t slot, Bucket &bucket, std::string &v
     return EC_OK;
 }
 
-ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup) {
+ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     std::lock_guard guard(mutex_);
     lease_ = std::move(lease);
-    startup = {Startup::Empty, {}};
-    claimed_.clear();
+    out = {};
+    auto &startup = out.startup;
+    startup.state = Startup::Empty;
     confirmed_.clear();
-    prefetched_.clear();
+    uncertain_instances_.clear();
+    uncertain_groups_.clear();
+    uncertain_storages_.clear();
     writer_ = StringUtil::GenerateRandomString(32);
     NacosConfigClient::Record layout;
     auto ec = client_.Read(kLayout, layout);
@@ -78,12 +90,12 @@ ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup)
     if (!bootstrap && (ec != EC_OK || layout.content != kFormat)) {
         return EC_CONFIG_ERROR;
     }
-    // Fence every bucket before loading any of them. A previous writer's
+    // Claim each bucket before using its data. A previous writer's
     // delayed CAS cannot overwrite the new owner's revision. Never physically
     // delete a bucket: Nacos can insert a missing row even with a stale MD5.
-    std::vector<Table> snapshot(kSlots);
     for (size_t slot = 0; slot < kSlots; ++slot) {
-        ec = Update(slot, {}, &snapshot[slot]);
+        Table table;
+        ec = Update(slot, {}, &table);
         if (ec == EC_NOENT && bootstrap && lease_.IsValid()) {
             Bucket empty;
             empty.writer = writer_;
@@ -92,6 +104,33 @@ ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup)
         }
         if (ec != EC_OK) {
             return ec;
+        }
+        // The successful CAS returns this bucket's exact contents. Decode
+        // the index and details together, without per-instance network reads.
+        if (auto index = table.extract(kIndex); index) {
+            for (const auto &[id, entry] : index.mapped()) {
+                if (!ValidId(id) || Slot(id) != slot) {
+                    return EC_CONFIG_ERROR;
+                }
+                auto record = table.extract(id);
+                if (entry == id + ":retired") {
+                    out.retired.push_back(id);
+                    continue;
+                }
+                if (!record || record.mapped().size() != 1 || !record.mapped().count(id)) {
+                    return EC_CONFIG_ERROR;
+                }
+                if (entry != id && !(entry.empty() && Deleting(record.mapped().at(id)))) {
+                    return EC_CONFIG_ERROR;
+                }
+                out.instances.merge(record.mapped());
+            }
+        }
+        for (auto &[key, fields] : table) {
+            if ((!Metadata(key) && key != kStartup) || Slot(key) != slot) {
+                return EC_CONFIG_ERROR;
+            }
+            confirmed_.emplace(key, std::move(fields));
         }
     }
     if (!lease_.IsValid()) {
@@ -103,12 +142,9 @@ ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup)
             return ec;
         }
     }
-    for (auto key : {"storage", "instance_group", "account", kStartup}) {
-        auto &table = snapshot[Slot(key)];
-        if (auto it = table.find(key); it != table.end()) {
-            confirmed_[key] = it->second;
-        }
-    }
+    out.storages = confirmed_["storage"];
+    out.accounts = confirmed_["account"];
+    out.groups = confirmed_["instance_group"];
     if (auto marker = confirmed_.extract(kStartup); marker) {
         if (marker.mapped().size() != 1) {
             return EC_CONFIG_ERROR;
@@ -122,12 +158,10 @@ ErrorCode RegistryNacosBackend::BeginRecovery(LeaseTerm lease, Startup &startup)
             return EC_CONFIG_ERROR;
         }
     }
-    claimed_ = std::move(snapshot);
     return EC_OK;
 }
 
 ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCode(Table &)> &change, Table *claim) {
-    claimed_.clear();
     if (writer_.empty()) {
         return EC_MISMATCH;
     }
@@ -159,6 +193,9 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
                 ec = EC_OK;
             }
         }
+        if (!lease_.IsValid()) {
+            return EC_MISMATCH;
+        }
         if (ec == EC_OK && claim) {
             *claim = std::move(bucket.table);
         }
@@ -172,71 +209,26 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
 ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexcept {
     std::lock_guard guard(mutex_);
     out.clear();
-    std::vector<Table> snapshot;
     if (!lease_.IsValid()) {
         return EC_MISMATCH;
-    }
-    if (key == kIndex) {
-        snapshot.swap(claimed_);
-        prefetched_.clear();
-    } else if (!claimed_.empty() && Metadata(key)) {
-        const auto it = confirmed_.find(key);
-        if (it == confirmed_.end()) {
-            return EC_NOENT;
-        }
-        out = it->second;
-        return EC_OK;
-    } else if (auto detail = prefetched_.extract(key); detail) {
-        out.insert(std::move(detail));
-        return EC_OK;
     }
     const size_t first = key == kIndex ? 0 : Slot(key);
     const size_t end = key == kIndex ? kSlots : first + 1;
     bool found = false;
     for (size_t slot = first; slot < end; ++slot) {
         Bucket bucket;
-        if (!snapshot.empty()) {
-            bucket.table = std::move(snapshot[slot]);
-        } else {
-            std::string version;
-            auto ec = Read(slot, bucket, version);
-            if (ec == EC_NOENT && writer_.empty()) {
-                continue;
-            }
-            if (ec != EC_OK || (!writer_.empty() && writer_ != bucket.writer)) {
-                out.clear();
-                return EC_IO_ERROR;
-            }
+        std::string version;
+        auto ec = Read(slot, bucket, version);
+        if (ec == EC_NOENT && writer_.empty()) {
+            continue;
         }
-        auto it = bucket.table.find(key);
-        if (it != bucket.table.end()) {
-            if (key == kIndex) {
-                for (auto &[id, entry] : it->second) {
-                    if (Slot(id) != slot || !ValidId(id)) {
-                        return EC_CONFIG_ERROR;
-                    }
-                    if (entry == id + ":retired") {
-                        continue; // Retired records can already have lost their detail.
-                    }
-                    auto record = bucket.table.find(id);
-                    if (record == bucket.table.end() || record->second.size() != 1 || !record->second.count(id)) {
-                        return EC_CONFIG_ERROR;
-                    }
-                    auto &detail = record->second.at(id);
-                    if (entry.empty()) {
-                        if (!Deleting(detail)) {
-                            return EC_CONFIG_ERROR;
-                        }
-                        entry = id;
-                    }
-                    if (entry != id) {
-                        return EC_CONFIG_ERROR;
-                    }
-                    prefetched_.emplace(id, std::move(detail));
-                }
-            }
+        if (ec != EC_OK || (!writer_.empty() && writer_ != bucket.writer)) {
+            out.clear();
+            return EC_IO_ERROR;
+        }
+        if (auto row = bucket.table.extract(key); row) {
             found = true;
-            out.merge(it->second);
+            out.merge(row.mapped());
         }
     }
     return found ? EC_OK : EC_NOENT;
@@ -301,6 +293,9 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         return EC_BADARGS;
     }
     std::lock_guard guard(mutex_);
+    if (!uncertain_groups_.empty()) {
+        return EC_MISMATCH;
+    }
     // The manager's in-memory index may be missing a committed registration
     // after a lost response. Check the durable pair on every CAS attempt.
     auto ec = Update(Slot(id), [&](Table &table) {
@@ -317,15 +312,17 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         entries[id] = id;
         return EC_OK;
     });
-    return ec == EC_EXIST ? EC_OK : ec;
+    return TrackWrite(uncertain_instances_, id, ec == EC_EXIST ? EC_OK : ec);
 }
 
 ErrorCode
 RegistryNacosBackend::UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept {
     std::lock_guard guard(mutex_);
-    prefetched_.erase(key);
     if (key == kIndex && !ValidId(field)) {
         return EC_BADARGS;
+    }
+    if (key == "instance_group" && !uncertain_storages_.empty()) {
+        return EC_MISMATCH;
     }
     const bool metadata = Metadata(key);
     auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
@@ -348,7 +345,6 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
             // Retire after resource cleanup. Drop the detail in the same CAS
             // so even an already full bucket has room for the marker.
             table.erase(field);
-            prefetched_.erase(field);
         } else if (key == field && Deleting(value)) {
             // "deleting" costs one byte more than "serving". The index key
             // already contains the ID, so omit its redundant non-empty copy.
@@ -363,12 +359,18 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
     if (ec == EC_OK && metadata) {
         confirmed_[key][field] = value;
     }
-    return ec;
+    if (key == "instance_group") {
+        return TrackWrite(uncertain_groups_, field, ec);
+    }
+    return key == "storage" ? TrackWrite(uncertain_storages_, field, ec) : ec;
 }
 
 ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
     std::lock_guard guard(mutex_);
-    prefetched_.erase(key);
+    if ((key == "instance_group" && !uncertain_instances_.empty()) ||
+        (key == "storage" && !uncertain_groups_.empty())) {
+        return EC_MISMATCH;
+    }
     auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
         auto it = table.find(key);
         if (it == table.end() || !it->second.count(field)) {
@@ -380,6 +382,9 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
             if (old == known.end() || old->second != it->second.at(field)) {
                 return EC_MISMATCH;
             }
+        }
+        if (key == kIndex) {
+            table.erase(field);
         }
         it->second.erase(field);
         if (it->second.empty()) {
@@ -393,7 +398,10 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
     if (ec == EC_OK && confirmed_.count(key)) {
         confirmed_.at(key).erase(field);
     }
-    return ec;
+    if (key == "instance_group") {
+        return TrackWrite(uncertain_groups_, field, ec);
+    }
+    return key == "storage" ? TrackWrite(uncertain_storages_, field, ec) : ec;
 }
 
 } // namespace kv_cache_manager
