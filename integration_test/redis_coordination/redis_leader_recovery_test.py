@@ -30,10 +30,11 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self.addCleanup(self.stop_worker)
         self.addCleanup(self.proxy.restore)
 
-    def _start(self, worker_id, through_proxy=True):
+    def _start(self, worker_id, through_proxy=True, registry=False):
         uri = self.proxy.uri if through_proxy else self.redis.uri
         uri += f"?cluster_name={self.CLUSTER}&timeout_ms=100&retry_count=3&client_max_pool_size=2"
         self.assertTrue(self.worker_manager.start_worker(worker_id, **{
+            **({"kvcm.registry_storage.uri": f"'{self.redis.uri}?cluster_name={self.CLUSTER}'"} if registry else {}),
             "kvcm.coordination.uri": "'" + uri + "'",
             "kvcm.leader_elector.node_id": self._node(worker_id),
             "kvcm.leader_elector.lease_ms": self.LEASE_MS,
@@ -122,6 +123,54 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
 
     def _lock_key(self):
         return f"kvcm_{self.CLUSTER}_lock:_TAIR_KVCM_LEADER_KEY"
+
+    def test_invalid_registry_releases_lock_and_recovers_after_repair(self):
+        prefix = f"kvcache_registry:{self.CLUSTER}:"
+        self.redis.command("HSET", prefix + "instance", "missing", "missing")
+        self._start(0, registry=True)
+        self._wait(lambda: "registry_manager recover failed" in self._log())
+        self._wait_closed(0)
+        self._wait(lambda: not self.redis.command("GET", self._lock_key()))
+        self.redis.command("HSET", prefix + "account", "broken", "invalid")
+        self.redis.command("HDEL", prefix + "instance", "missing")
+        self._start(1, through_proxy=False, registry=True)
+        self._wait(lambda: "registry_manager recover failed" in self._log(1))
+        self._wait_closed(1)
+        self._wait(lambda: not self.redis.command("GET", self._lock_key()))
+        self.assertFalse(self.redis.hgetall(prefix + "storage"))
+        self.redis.command("HDEL", prefix + "account", "broken")
+        owner = self._wait(lambda: self.redis.command("GET", self._lock_key()))
+        leader = [self._node(i) for i in (0, 1)].index(owner)
+        self._wait_ready(leader)
+        self._assert_single_serving_node(leader)
+        self.assertTrue(self.redis.hgetall(prefix + "storage"))
+
+    def test_unavailable_storage_keeps_admin_and_healthy_storage_online(self):
+        key = f"kvcache_registry:{self.CLUSTER}:storage"
+        path = os.path.abspath(os.path.join(self.get_workdir(), "blocked-root"))
+        with open(path, "w"):
+            pass
+        config = json.dumps({"type": "dummy", "global_unique_name": "offline", "is_available": True,
+                             "storage_spec": {"root_path": path, "key_count_per_file": 1}})
+        self.redis.command("HSET", key, "offline", config)
+        self._start(0, registry=True)
+        self._wait_ready(0)
+        rows = self._post(0, "listStorage")["storage"]
+        self.assertIn("offline", [s["global_unique_name"] for s in rows])
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(config, self.redis.hgetall(key)["offline"])
+        self.assertEqual("OK", self._status(self._post(0, "disableStorage", {"storage_unique_name": "offline"})))
+        os.unlink(path)
+        self._wait(lambda: os.path.isdir(path))
+        self.assertFalse(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
+        self._wait_ready(0)
+        self._start(1, through_proxy=False, registry=True)
+        self.proxy.disconnect()
+        self._wait_ready(1)
+        self._assert_single_serving_node(1)
+        self.assertFalse(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
+        self.assertEqual("OK", self._status(self._post(1, "enableStorage", {"storage_unique_name": "offline"})))
+        self.assertTrue(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
 
     def test_external_lock_deletion_during_recovery_waits_for_cleanup_before_reacquiring(self):
         # The driver blocks lifecycle callbacks while using real Redis Lua and

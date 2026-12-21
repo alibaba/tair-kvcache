@@ -589,7 +589,6 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
     KVCM_LOG_INFO("create and register optimizer gRPC event publisher OK, rpc_port=%d", config_.GetServiceRpcPort());
 }
 bool Server::CreateLeaderElector() {
-    auto coordination_uri = config_.GetCoordinationUri();
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
@@ -598,7 +597,7 @@ bool Server::CreateLeaderElector() {
     }
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
-        KVCM_LOG_ERROR("coordination_backend[%s] init failed", coordination_uri.c_str());
+        KVCM_LOG_ERROR("Coordination backend initialization failed");
         return false;
     }
 

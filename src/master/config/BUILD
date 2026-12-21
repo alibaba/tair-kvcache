@@ -55,6 +55,7 @@ cc_library(
         "registry_local_backend.cc",
         "registry_nacos_backend.cc",
         "registry_redis_backend.cc",
+        "registry_storage_backend.cc",
         "registry_storage_backend_factory.cc",
     ],
     hdrs = [

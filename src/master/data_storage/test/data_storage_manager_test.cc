@@ -6,10 +6,12 @@
 #include <unistd.h>
 
 #include "src/master/common/unittest.h"
+#include "src/master/data_storage/backend_factory.h"
 #include "src/master/data_storage/common_define.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/dummy_backend.h"
 #include "src/master/metrics/metrics_registry.h"
+#include "stub.h"
 
 using namespace kv_cache_manager;
 
@@ -142,6 +144,107 @@ public:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
 };
 
+namespace {
+struct OpenGate {
+    std::promise<void> resume;
+    std::shared_future<void> released = resume.get_future();
+    std::atomic<int> waiting{0};
+    std::atomic<int> closed{0};
+};
+std::shared_ptr<OpenGate> gate;
+
+class DelayedBackend : public DummyBackend {
+public:
+    using DummyBackend::DummyBackend;
+    ErrorCode DoOpen(const StorageConfig &config, const std::string &trace) override {
+        const auto &name = config.global_unique_name();
+        if (name == "retry" && trace == "registry_restore") {
+            return EC_IO_ERROR;
+        }
+        if (name != "healthy" && name != "retry" && trace == "registry_restore") {
+            blocked = gate;
+            ++blocked->waiting;
+            if (blocked->released.wait_for(std::chrono::seconds(8)) != std::future_status::ready) {
+                return EC_TIMEOUT;
+            }
+        }
+        return DummyBackend::DoOpen(config, trace);
+    }
+    ErrorCode Close() override {
+        if (blocked) {
+            ++blocked->closed;
+        }
+        return DummyBackend::Close();
+    }
+    std::shared_ptr<OpenGate> blocked;
+};
+
+std::shared_ptr<DataStorageBackend> NewDelayedBackend(const DataStorageType &,
+                                                      std::shared_ptr<MetricsRegistry> metrics) {
+    return std::make_shared<DelayedBackend>(metrics);
+}
+} // namespace
+
+TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutation) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    Stub stub;
+    stub.set(CreateStorageBackendExtension, NewDelayedBackend);
+    gate = std::make_shared<OpenGate>();
+    DataStorageManager manager(metrics_registry_);
+    auto config = [](const std::string &name) {
+        auto spec = std::make_shared<DummyStorageSpec>();
+        spec->set_root_path("memory://");
+        return StorageConfig(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, name, spec);
+    };
+    const auto begin = Clock::now();
+    manager.RestoreStorages(
+        {config("delete"), config("update"), config("disable"), config("healthy"), config("retry")});
+    EXPECT_LT(Clock::now() - begin, 2s);
+    EXPECT_TRUE(manager.GetDataStorageBackend("healthy"));
+    EXPECT_EQ(3, gate->waiting);
+    EXPECT_EQ(EC_OK, manager.DisableStorage("disable"));
+    EXPECT_EQ(EC_OK, manager.UnRegisterStorage("delete"));
+    RequestContext ctx("replace");
+    DataStorageManager::PreparedStorage candidate;
+    ASSERT_EQ(EC_OK, manager.PrepareStorage(&ctx, config("update"), candidate));
+    auto replacement = candidate.backend;
+    manager.InstallStorage(std::move(candidate));
+    {
+        std::unique_lock lock(manager.rw_lock_);
+        manager.pending_.at("retry").retry_at = {};
+    }
+    auto wait = [](auto predicate) {
+        const auto until = Clock::now() + 2s;
+        while (!predicate() && Clock::now() < until) {
+            std::this_thread::sleep_for(10ms);
+        }
+        return bool(predicate());
+    };
+    EXPECT_TRUE(wait([&] { return manager.GetDataStorageBackend("retry"); }));
+    gate->resume.set_value();
+    ASSERT_TRUE(wait([&] { return manager.GetDataStorageBackend("disable"); }));
+    EXPECT_TRUE(wait([] { return gate->closed == 2; }));
+    EXPECT_FALSE(manager.GetDataStorageBackend("disable")->Writable());
+    EXPECT_FALSE(manager.GetDataStorageBackend("delete"));
+    EXPECT_EQ(replacement, manager.GetDataStorageBackend("update"));
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+
+    gate = std::make_shared<OpenGate>();
+    manager.RestoreStorages({config("old")});
+    EXPECT_EQ(1, gate->waiting);
+    const auto demote = Clock::now();
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+    EXPECT_LT(Clock::now() - demote, 1s);
+    ASSERT_EQ(EC_OK, manager.RegisterStorage(&ctx, "old", config("old")));
+    const auto current = manager.GetDataStorageBackend("old");
+    gate->resume.set_value();
+    EXPECT_TRUE(wait([] { return gate->closed == 1; }));
+    EXPECT_EQ(current, manager.GetDataStorageBackend("old"));
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+    gate.reset();
+}
+
 TEST_F(DataStorageManagerTest, CapacitySnapshotsReadBackendCacheAndResetOnRemoval) {
     DataStorageManager manager(metrics_registry_);
     auto backend = std::make_shared<CapacityBackend>(metrics_registry_);
@@ -209,12 +312,20 @@ TEST_F(DataStorageManagerTest, TestSimple) {
     ASSERT_EQ(EC_OK, data_storage_manager.DisableStorage("storage1"));
     EXPECT_FALSE(data_storage_backend->Available());
     ASSERT_EQ(EC_NOENT, data_storage_manager.DisableStorage("storage2"));
+    // Repeated successful health probes cannot reverse an administrative ban.
+    for (int i = 0; i < 3; ++i) {
+        data_storage_backend->SetAvailable(true);
+        EXPECT_FALSE(data_storage_backend->Writable());
+    }
     auto disabled_create = data_storage_manager.Create(&request_context, "storage1", {"disabled_key"}, 128, []() {});
     ASSERT_EQ(1u, disabled_create.size());
     EXPECT_EQ(EC_NOENT, disabled_create[0].first);
 
-    // enable storage
+    // Re-enabling cannot override a failed health probe either.
+    data_storage_backend->SetAvailable(false);
     ASSERT_EQ(EC_OK, data_storage_manager.EnableStorage("storage1"));
+    EXPECT_FALSE(data_storage_backend->Writable());
+    data_storage_backend->SetAvailable(true);
     EXPECT_TRUE(data_storage_backend->Available());
     ASSERT_EQ(EC_NOENT, data_storage_manager.EnableStorage("storage2"));
 

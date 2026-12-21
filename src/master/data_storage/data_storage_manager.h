@@ -1,9 +1,14 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -23,7 +28,7 @@ class DataStorageManager {
 public:
     DataStorageManager() = delete;
     explicit DataStorageManager(std::shared_ptr<MetricsRegistry> metrics_registry);
-    ~DataStorageManager() = default;
+    ~DataStorageManager();
 
     DataStorageManager(const DataStorageManager &) = delete;
     DataStorageManager &operator=(const DataStorageManager &) = delete;
@@ -59,6 +64,9 @@ public:
     };
     ErrorCode PrepareStorage(RequestContext *ctx, const StorageConfig &config, PreparedStorage &prepared);
     void InstallStorage(PreparedStorage &&prepared);
+    // A valid persisted configuration remains manageable while Open is retried.
+    void RestoreStorages(const std::vector<StorageConfig> &configs);
+    std::optional<StorageConfig> GetStorageConfig(const std::string &name) const;
 
     ErrorCode UnRegisterStorage(const std::string &name);
     ErrorCode DoCleanup();
@@ -121,12 +129,28 @@ public:
 private:
     std::shared_ptr<DataStorageBackend> CreateStorageBackend(const DataStorageType &type);
     std::string ToString(DataStorageType type);
+    using OpenResult = std::pair<ErrorCode, std::unique_ptr<PreparedStorage>>;
+    std::future<OpenResult> StartOpen(const StorageConfig &config, const std::string &trace);
+    void RetryPending(std::chrono::steady_clock::time_point deadline);
+    void StopRetries();
+    ErrorCode SetEnabled(const std::string &name, bool enabled);
 
 private:
     mutable std::shared_mutex rw_lock_;
     // stroage unique name -> storage_backend
     std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // Each future belongs only to its entry. Erasing it discards any late result.
+    struct Pending {
+        StorageConfig config;
+        std::future<OpenResult> result;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    std::map<std::string, Pending> pending_;
+    std::shared_ptr<std::atomic<int>> opening_ = std::make_shared<std::atomic<int>>(0);
+    std::condition_variable_any retry_cv_;
+    std::thread retry_thread_;
+    bool stopping_ = false;
 };
 
 } // namespace kv_cache_manager

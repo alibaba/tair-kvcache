@@ -82,22 +82,24 @@ void RegistryManagerRedisBackendTest::RegisterInstance(const std::string &instan
     ASSERT_EQ(EC_OK, ec);
 }
 
-TEST_F(RegistryManagerRedisBackendTest, PartialRecoveryRetriesAndStartupIsAttemptedOnce) {
-    const auto uri = redis_test::Uri("test_redis_user:test_redis_password", redis_test::kRegistryManagerDb,
-                                     "cluster_name=incremental_recovery");
+TEST_F(RegistryManagerRedisBackendTest, RejectsIncompleteRegistryAndRetriesStartupAfterRepair) {
+    const auto uri = redis_test::Uri(
+        "test_redis_user:test_redis_password", redis_test::kRegistryManagerDb, "cluster_name=complete_recovery");
     RegistryManager manager(uri, metrics_registry_);
     ASSERT_TRUE(manager.Init());
     ASSERT_EQ(EC_OK, manager.storage_->UpsertField("storage", "broken", "{"));
-    ASSERT_EQ(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
+    EXPECT_NE(EC_OK, manager.DoRecover({}, ""));
     EXPECT_FALSE(manager.IsRecoverComplete());
-    EXPECT_TRUE(manager.recover_retry_thread_.joinable());
-    ASSERT_EQ(EC_OK, manager.storage_->DeleteField("storage", "broken"));
-    manager.StopRecoverRetryLoop();
-    ASSERT_EQ(EC_OK, manager.DoRecoverOnce());
-    EXPECT_TRUE(manager.IsRecoverComplete());
-    ASSERT_EQ(EC_OK, manager.DoCleanup());
-    ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
     EXPECT_FALSE(manager.GetInstanceGroupConfig("default"));
+    ASSERT_EQ(EC_OK, manager.storage_->DeleteField("storage", "broken"));
+    EXPECT_NE(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
+    EXPECT_FALSE(manager.IsRecoverComplete());
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+    EXPECT_TRUE(manager.IsRecoverComplete());
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
 }
 
 TEST_F(RegistryManagerRedisBackendTest, TestInit) {

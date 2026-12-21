@@ -29,14 +29,10 @@ RegistryStorageBackendFactory::CreateAndInitStorageBackend(const std::string &re
         return nullptr;
     }
     if (storage_backend->Init(standard_uri) != EC_OK) {
-        KVCM_LOG_ERROR("registry storage backend init failed, type[%s], uri[%s]",
-                       standard_uri.GetProtocol().c_str(),
-                       registry_storage_uri.c_str());
+        KVCM_LOG_ERROR("registry storage backend init failed, type[%s]", standard_uri.GetProtocol().c_str());
         return nullptr;
     }
-    KVCM_LOG_INFO("registry storage backend create and init success, type[%s], uri[%s]",
-                  standard_uri.GetProtocol().c_str(),
-                  registry_storage_uri.c_str());
+    KVCM_LOG_INFO("registry storage backend create and init success, type[%s]", standard_uri.GetProtocol().c_str());
     return storage_backend;
 }
 } // namespace kv_cache_manager

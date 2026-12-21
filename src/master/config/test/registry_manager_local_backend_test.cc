@@ -1,3 +1,7 @@
+#include <filesystem>
+#include <fstream>
+#include <future>
+
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/account.h"
@@ -159,7 +163,7 @@ TEST_F(RegistryManagerLocalBackendTest, TestRemovingInstanceIntentSurvivesRecove
                   request_context_.get(), "group1", "instance1", 1024, {LocationSpecInfo{}}, ModelDeployment{}, {}, 0));
 
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     ASSERT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo("instance1"));
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "instance1"));
@@ -188,7 +192,7 @@ TEST_F(RegistryManagerLocalBackendTest, TestRetiredInstanceRecordRecovery) {
     ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField("retired_without_info", "retired_without_info"));
 
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     std::map<std::string, std::string> fields;
     EXPECT_EQ(EC_NOENT, registry_manager_->storage_->Load("retired_with_info", fields));
     EXPECT_EQ(EC_NOENT, registry_manager_->storage_->Load("retired_without_info", fields));
@@ -234,13 +238,13 @@ TEST_F(RegistryManagerLocalBackendTest, TestAmbiguousFinalIndexDeleteDoesNotRecr
     EXPECT_EQ(EC_NOENT, registry_manager_->storage_->Load(instance_id, fields));
 
     ASSERT_TRUE(InitRegistryManager(uri)); // Simulate a restart before the next CompleteRemoveInstance.
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(instance_id));
     EXPECT_EQ(EC_NOENT, registry_manager_->storage_->Load(instance_id, fields));
     RegisterInstance("group1", instance_id);
 }
 
-TEST_F(RegistryManagerLocalBackendTest, TestRetiredRemovalPhaseSurvivesRegistryRecoveryRetry) {
+TEST_F(RegistryManagerLocalBackendTest, RetiredRemovalRetriesFailedMarker) {
     const std::string path = GetPrivateTestRuntimeDataPath() + "_retired_removal_phase";
     const std::string uri = "local://" + path + "?cluster_name=test";
     const std::string instance_id = "instance1";
@@ -256,13 +260,12 @@ TEST_F(RegistryManagerLocalBackendTest, TestRetiredRemovalPhaseSurvivesRegistryR
     EXPECT_EQ(EC_ERROR, registry_manager_->CompleteRemoveInstance(instance_id));
     EXPECT_TRUE(registry_manager_->IsInstanceRemovalRetired(instance_id));
 
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
     EXPECT_TRUE(registry_manager_->IsInstanceRemovalRetired(instance_id));
     EXPECT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(instance_id));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(instance_id));
 }
 
-TEST_F(RegistryManagerLocalBackendTest, TestMalformedDeletingRecordDoesNotHideServingInstances) {
+TEST_F(RegistryManagerLocalBackendTest, MalformedRecordPreventsPartialPublication) {
     const std::string path = GetPrivateTestRuntimeDataPath() + "_malformed_deleting_registry";
     ASSERT_TRUE(InitRegistryManager("local://" + path + "?cluster_name=test"));
     CreateInstanceGroup("group1");
@@ -271,8 +274,8 @@ TEST_F(RegistryManagerLocalBackendTest, TestMalformedDeletingRecordDoesNotHideSe
     ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("broken_instance", "broken_instance", "invalid_json"));
 
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    EXPECT_EQ(EC_ERROR, registry_manager_->DoRecoverOnce());
-    EXPECT_NE(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "healthy_instance"));
+    EXPECT_NE(EC_OK, registry_manager_->DoRecover());
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "healthy_instance"));
 }
 
 TEST_F(RegistryManagerLocalBackendTest, TestStorageManagement) {
@@ -748,90 +751,90 @@ TEST_F(RegistryManagerLocalBackendTest, TestDoCleanupCompleteness) {
     ASSERT_TRUE(storage_configs_after.empty()) << "data_storage_manager_ should have no storages after cleanup";
 }
 
-TEST_F(RegistryManagerLocalBackendTest, TestDoRecoverOnceIdempotent) {
-    std::string local_path = GetPrivateTestRuntimeDataPath() + "_registry_local_backend_recover_idempotent_test";
-    std::string uri = "local://" + local_path + "?cluster_name=test";
-
-    // Setup initial data
-    {
-        ASSERT_TRUE(InitRegistryManager(uri));
-        AddNfsStorage("storage1", 1);
-        AddNfsStorage("storage2", 2);
-        ASSERT_EQ(EC_OK, registry_manager_->DisableStorage(request_context_.get(), "storage2"));
-        CreateInstanceGroup("group1");
-        RegisterInstance("group1", "instance1");
-        ASSERT_EQ(EC_OK,
-                  registry_manager_->AddAccount(request_context_.get(), "user1", "pwd1", AccountRole::ROLE_USER));
-    }
-
-    // Re-init and call DoRecoverOnce multiple times - should be idempotent
-    {
-        ASSERT_TRUE(InitRegistryManager(uri));
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
-
-        // Second call should also succeed (skip already-recovered items)
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
-
-        // Third call
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
-
-        // Verify data is correct (not duplicated)
-        auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
-        ASSERT_TRUE(storage1);
-        ASSERT_TRUE(storage1->Available());
-
-        auto storage2 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage2");
-        ASSERT_TRUE(storage2);
-        ASSERT_FALSE(storage2->Available());
-
-        auto [ec_groups, groups] = registry_manager_->ListInstanceGroup(request_context_.get());
-        ASSERT_EQ(EC_OK, ec_groups);
-        ASSERT_EQ(1, groups.size());
-
-        auto instance_info = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
-        ASSERT_TRUE(instance_info);
-        ASSERT_EQ("instance1", instance_info->instance_id());
-
-        auto [ec_accounts, accounts] = registry_manager_->ListAccount(request_context_.get());
-        ASSERT_EQ(EC_OK, ec_accounts);
-        ASSERT_EQ(1, accounts.size());
-    }
-}
-
-TEST_F(RegistryManagerLocalBackendTest, PartialRecoveryRetriesPreserveRegistrationAndUpdatedGroup) {
-    const std::string path = GetPrivateTestRuntimeDataPath() + "_recover_registration_identity";
-    ASSERT_TRUE(InitRegistryManager("local://" + path + "?cluster_name=test"));
-    CreateInstanceGroup("group1");
-    RegisterInstance("group1", "instance1");
-    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("account", "broken", "invalid_json"));
+TEST_F(RegistryManagerLocalBackendTest, RejectDanglingReferencesBeforeCommit) {
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
+    auto *ctx = request_context_.get();
+    CreateInstanceGroup("g");
+    auto group = *registry_manager_->GetInstanceGroupConfig("g");
+    group.set_version(1);
+    group.set_storage_candidates({"store"});
+    EXPECT_NE(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    AddNfsStorage("store", 1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    RegisterInstance("g", "live");
+    EXPECT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "g"));
+    EXPECT_NE(EC_OK, registry_manager_->RemoveStorage(ctx, "store"));
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-
-    EXPECT_EQ(EC_ERROR, registry_manager_->DoRecoverOnce());
-    const auto registration = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
-    ASSERT_NE(nullptr, registration);
-    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
-    EXPECT_EQ(EC_ERROR, registry_manager_->DoRecoverOnce());
-    EXPECT_EQ(registration, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
-
-    // Recovery retries fill missing entries; runtime configuration updates remain authoritative.
-    const auto group = registry_manager_->GetInstanceGroupConfig("group1");
-    ASSERT_NE(nullptr, group);
-    auto updated_group = *group;
-    updated_group.set_version(group->version() + 1);
-    updated_group.set_user_data("updated while recovery is incomplete");
-    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated_group, group->version()));
-    const auto current_group = registry_manager_->GetInstanceGroupConfig("group1");
-    EXPECT_EQ(EC_ERROR, registry_manager_->DoRecoverOnce());
-    EXPECT_EQ(current_group, registry_manager_->GetInstanceGroupConfig("group1"));
-    EXPECT_EQ(registration, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
-
-    ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField("account", "broken"));
-    EXPECT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
-    EXPECT_TRUE(registry_manager_->IsRecoverComplete());
-    EXPECT_EQ(registration, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(ctx, "live"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstance(ctx, "g", "live"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "g"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveStorage(ctx, "store"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("g"));
 }
 
-TEST_F(RegistryManagerLocalBackendTest, RecoveryRetryPreservesFailedRemovalIntentWithoutRevivingServingRecord) {
+TEST_F(RegistryManagerLocalBackendTest, ConcurrentGroupUpdateAndStorageRemovalNeverLeaveDanglingReferences) {
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
+    auto *ctx = request_context_.get();
+    CreateInstanceGroup("g");
+    AddNfsStorage("store", 1);
+    auto group = *registry_manager_->GetInstanceGroupConfig("g");
+    group.set_version(1);
+    group.set_storage_candidates({"store"});
+    std::promise<void> start;
+    auto update = std::async(std::launch::async, [&] {
+        RequestContext writer("group_update");
+        start.get_future().wait();
+        return registry_manager_->UpdateInstanceGroup(&writer, group, 0);
+    });
+    start.set_value();
+    const bool removed = registry_manager_->RemoveStorage(ctx, "store") == EC_OK;
+    EXPECT_NE(removed, update.get() == EC_OK);
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_EQ(removed, registry_manager_->GetInstanceGroupConfig("g")->storage_candidates().empty());
+    EXPECT_EQ(!removed, registry_manager_->data_storage_manager()->GetStorageConfig("store").has_value());
+}
+
+TEST_F(RegistryManagerLocalBackendTest, IncompleteRegistryRequiresFreshRecovery) {
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
+    AddNfsStorage("s", 1);
+    CreateInstanceGroup("g");
+    RegisterInstance("g", "i");
+    auto &store = registry_manager_->storage_;
+    std::map<std::string, std::string> detail, groups;
+    ASSERT_EQ(EC_OK, store->Load("i", detail));
+    ASSERT_EQ(EC_OK, store->Load("instance_group", groups));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    auto reject = [&] {
+        EXPECT_NE(EC_OK, registry_manager_->DoRecover());
+        EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+        EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("g"));
+        EXPECT_FALSE(registry_manager_->data_storage_manager()->GetStorageConfig("s"));
+        EXPECT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "i"));
+    };
+    ASSERT_EQ(EC_OK, store->DeleteField("i", "i"));
+    reject();
+    ASSERT_EQ(EC_OK, store->UpsertField("i", "i", detail.at("i")));
+    ASSERT_EQ(EC_OK, store->DeleteField("instance_group", "g"));
+    reject();
+    ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "other", groups.at("g")));
+    reject();
+    ASSERT_EQ(EC_OK, store->DeleteField("instance_group", "other"));
+    InstanceGroup group;
+    ASSERT_TRUE(group.FromJsonString(groups.at("g")));
+    group.set_storage_candidates({"missing"});
+    ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "g", group.ToJsonString()));
+    reject();
+    ASSERT_EQ(EC_OK, store->UpsertField("instance_group", "g", groups.at("g")));
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_TRUE(registry_manager_->IsRecoverComplete());
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "i"));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, FailedRemovalIntentBlocksRegistrationUntilRetry) {
     const std::string path = GetPrivateTestRuntimeDataPath() + "_recover_pending_identity";
     const std::string uri = "local://" + path + "?cluster_name=test";
     ASSERT_TRUE(InitRegistryManager(uri));
@@ -853,7 +856,6 @@ TEST_F(RegistryManagerLocalBackendTest, RecoveryRetryPreservesFailedRemovalInten
     ASSERT_TRUE(durable.FromJsonString(fields.at("instance1")));
     ASSERT_EQ(InstanceInfo::State::kServing, durable.state());
 
-    EXPECT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
     EXPECT_EQ(pending, registry_manager_->GetRemovingInstanceInfo("instance1"));
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
     EXPECT_EQ(EC_ERROR,
@@ -872,11 +874,10 @@ TEST_F(RegistryManagerLocalBackendTest, CleanupAndReregistrationCreateNewRegistr
     const auto original = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
     ASSERT_NE(nullptr, original);
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     const auto reloaded = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
     ASSERT_NE(nullptr, reloaded);
     EXPECT_NE(original, reloaded);
-    EXPECT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
     EXPECT_EQ(reloaded, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
 
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "instance1"));
@@ -885,146 +886,46 @@ TEST_F(RegistryManagerLocalBackendTest, CleanupAndReregistrationCreateNewRegistr
     const auto reregistered = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
     ASSERT_NE(nullptr, reregistered);
     EXPECT_NE(reloaded, reregistered);
-    // Register/remove and recovery serialize on the registry mutex, including background retries.
-    EXPECT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
     EXPECT_EQ(reregistered, registry_manager_->GetInstanceInfo(request_context_.get(), "instance1"));
 }
 
-TEST_F(RegistryManagerLocalBackendTest, TestDoRecoverOncePartialFailure) {
-    std::string local_path = GetPrivateTestRuntimeDataPath() + "_recover_partial_fail_test";
-    std::string uri = "local://" + local_path + "?cluster_name=test";
-
-    // Setup valid data first
-    ASSERT_TRUE(InitRegistryManager(uri));
-    AddNfsStorage("storage1", 1);
-    CreateInstanceGroup("group1");
-    RegisterInstance("group1", "instance1");
-    ASSERT_EQ(EC_OK, registry_manager_->AddAccount(request_context_.get(), "user1", "pwd1", AccountRole::ROLE_USER));
-
-    // Inject invalid entries directly via storage_ backend
-    std::map<std::string, std::string> storage_map;
-    registry_manager_->storage_->Load("storage", storage_map);
-    storage_map["bad_storage"] = "this_is_not_valid_json";
-    registry_manager_->storage_->Save("storage", storage_map);
-
-    std::map<std::string, std::string> account_map;
-    registry_manager_->storage_->Load("account", account_map);
-    account_map["bad_account"] = "invalid_json";
-    registry_manager_->storage_->Save("account", account_map);
-
-    // Re-init from persistent storage containing both valid and invalid entries
-    ASSERT_TRUE(InitRegistryManager(uri));
-    auto ec = registry_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_ERROR, ec) << "Should report error due to invalid entries";
-
-    // Valid data should still be recovered
-    auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
-    ASSERT_TRUE(storage1) << "Valid storage1 should be recovered";
-    ASSERT_TRUE(storage1->Available());
-
-    auto bad_storage = registry_manager_->data_storage_manager()->GetDataStorageBackend("bad_storage");
-    ASSERT_FALSE(bad_storage) << "Invalid bad_storage should not be recovered";
-
-    auto [ec_groups, groups] = registry_manager_->ListInstanceGroup(request_context_.get());
-    ASSERT_EQ(EC_OK, ec_groups);
-    ASSERT_EQ(1, groups.size());
-
-    auto instance_info = registry_manager_->GetInstanceInfo(request_context_.get(), "instance1");
-    ASSERT_TRUE(instance_info);
-
-    auto [ec_accounts, accounts] = registry_manager_->ListAccount(request_context_.get());
-    ASSERT_EQ(EC_OK, ec_accounts);
-    ASSERT_EQ(1, accounts.size()) << "Valid user1 recovered, bad_account skipped";
-
-    // Call again - idempotent (valid items skipped, bad items still fail)
-    ec = registry_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_ERROR, ec);
-    storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
-    ASSERT_TRUE(storage1);
-}
-
-TEST_F(RegistryManagerLocalBackendTest, TestDoRecoverFixedAfterRetry) {
-    std::string local_path = GetPrivateTestRuntimeDataPath() + "_recover_fix_after_retry_test";
-    std::string uri = "local://" + local_path + "?cluster_name=test";
-
-    // Setup valid data
-    ASSERT_TRUE(InitRegistryManager(uri));
-    AddNfsStorage("storage1", 1);
-
-    // Inject invalid entry
-    std::map<std::string, std::string> storage_map;
-    registry_manager_->storage_->Load("storage", storage_map);
-    storage_map["bad_storage"] = "invalid";
-    registry_manager_->storage_->Save("storage", storage_map);
-
-    // Cleanup and recover - partial failure
+TEST_F(RegistryManagerLocalBackendTest, UnavailableStorageDoesNotBlockRecoveryOrChangeDesiredState) {
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=test"));
+    auto *ctx = request_context_.get();
+    AddNfsStorage("healthy", 1);
+    const auto path = GetPrivateTestRuntimeDataPath() + "_offline_root";
+    auto spec = std::make_shared<DummyStorageSpec>();
+    spec->set_root_path(path);
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_DUMMY, "offline", spec);
+    ASSERT_EQ(EC_OK, registry_manager_->AddStorage(ctx, config));
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    auto ec = registry_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_ERROR, ec);
-
-    // Fix the bad entry by removing it from backend
-    registry_manager_->storage_->Load("storage", storage_map);
-    storage_map.erase("bad_storage");
-    registry_manager_->storage_->Save("storage", storage_map);
-
-    // Retry should now succeed
-    ec = registry_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_OK, ec);
-}
-
-TEST_F(RegistryManagerLocalBackendTest, TestDoRecoverStartsRetryOnFailure) {
-    std::string local_path = GetPrivateTestRuntimeDataPath() + "_recover_starts_retry_test";
-    std::string uri = "local://" + local_path + "?cluster_name=test";
-
-    // Setup valid data + inject bad entry
-    ASSERT_TRUE(InitRegistryManager(uri));
-    AddNfsStorage("storage1", 1);
-
-    std::map<std::string, std::string> storage_map;
-    registry_manager_->storage_->Load("storage", storage_map);
-    storage_map["bad_storage"] = "invalid";
-    registry_manager_->storage_->Save("storage", storage_map);
-
-    // Cleanup memory, then DoRecover - should return EC_OK but start retry loop
+    ASSERT_TRUE(std::filesystem::remove(path));
+    ASSERT_TRUE(std::ofstream(path).good());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    auto manager = registry_manager_->data_storage_manager();
+    ASSERT_TRUE(registry_manager_->IsRecoverComplete());
+    ASSERT_TRUE(manager->GetDataStorageBackend("healthy"));
+    EXPECT_FALSE(manager->GetDataStorageBackend("offline"));
+    EXPECT_FALSE(manager->ShouldSkipConfirmedMissingDelete("offline"));
+    EXPECT_EQ(2u, manager->ListStorageConfig().size());
+    EXPECT_EQ(EC_EXIST, registry_manager_->AddStorage(ctx, config));
+    std::map<std::string, std::string> stored;
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->Load("storage", stored));
+    EXPECT_EQ(config.ToJsonString(), stored.at("offline"));
+    ASSERT_EQ(EC_OK, registry_manager_->DisableStorage(ctx, "offline"));
+    ASSERT_TRUE(std::filesystem::remove(path));
+    {
+        std::unique_lock lock(manager->rw_lock_);
+        manager->pending_.at("offline").retry_at = {};
+        manager->RetryPending(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    }
+    auto backend = manager->GetDataStorageBackend("offline");
+    ASSERT_TRUE(backend);
+    EXPECT_FALSE(backend->Available());
+    ASSERT_EQ(EC_OK, registry_manager_->EnableStorage(ctx, "offline"));
+    EXPECT_TRUE(backend->Available());
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
-    auto ec = registry_manager_->DoRecover();
-    ASSERT_EQ(EC_OK, ec) << "DoRecover tolerates errors and returns OK";
-
-    // Valid storage should still be recovered
-    auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
-    ASSERT_TRUE(storage1);
-
-    // Stop the retry thread
-    registry_manager_->StopRecoverRetryLoop();
-}
-
-TEST_F(RegistryManagerLocalBackendTest, TestRecoverRetryLoopLifecycle) {
-    std::string local_path = GetPrivateTestRuntimeDataPath() + "_recover_retry_lifecycle_test";
-    std::string uri = "local://" + local_path + "?cluster_name=test";
-
-    // StopRecoverRetryLoop should be safe to call even without active thread
-    {
-        ASSERT_TRUE(InitRegistryManager(uri));
-        registry_manager_->StopRecoverRetryLoop();
-        registry_manager_->StopRecoverRetryLoop(); // double-stop should not crash
-    }
-
-    // StartRecoverRetryLoop + StopRecoverRetryLoop lifecycle
-    {
-        ASSERT_TRUE(InitRegistryManager(uri));
-        registry_manager_->StartRecoverRetryLoop();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        registry_manager_->StopRecoverRetryLoop(); // should join within ~100ms
-    }
-
-    // Destructor should properly stop retry thread via DoCleanup
-    {
-        auto rm = std::make_shared<RegistryManager>(uri, std::make_shared<MetricsRegistry>());
-        ASSERT_TRUE(rm->Init());
-        rm->StartRecoverRetryLoop();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        rm.reset(); // destructor -> DoCleanup -> StopRecoverRetryLoop
-    }
+    ASSERT_TRUE(std::filesystem::remove(path));
 }
 
 } // namespace kv_cache_manager

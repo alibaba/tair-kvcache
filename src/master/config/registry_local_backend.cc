@@ -49,15 +49,14 @@ ErrorCode RegistryLocalBackend::Recover() {
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     std::map<std::string, std::string> tmp_table;
     if (!Jsonizable::FromJsonString(content, tmp_table)) {
-        KVCM_LOG_ERROR("fail to parse full json from file[%s], content[%s]", path_.c_str(), content.c_str());
+        KVCM_LOG_ERROR("Invalid registry file [%s]", path_.c_str());
         return EC_ERROR;
     }
     for (auto &pair : tmp_table) {
         std::map<std::string, std::string> tmp_field_table;
         if (!Jsonizable::FromJsonString(pair.second, tmp_field_table)) {
-            KVCM_LOG_WARN(
-                "skip unparseable field map json during recover, file[%s] key[%s]", path_.c_str(), pair.first.c_str());
-            continue;
+            KVCM_LOG_ERROR("Invalid registry record in [%s]", path_.c_str());
+            return EC_CONFIG_ERROR;
         }
         table_.Emplace(pair.first, std::move(tmp_field_table));
     }

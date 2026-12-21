@@ -2,6 +2,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/standard_uri.h"
@@ -13,22 +14,24 @@ class RegistryStorageBackend {
 public:
     virtual ~RegistryStorageBackend() {}
 
-    // Write-through preserves the original register-after-save ordering.
-    // Conditional updates must keep the old resource until CAS succeeds.
-    enum class WriteMode { WriteThrough, Conditional };
-    explicit RegistryStorageBackend(WriteMode mode = WriteMode::WriteThrough) : write_mode(mode) {}
-    const WriteMode write_mode;
-
     struct Startup {
-        enum State { Local, Empty, Pending, Complete } state = Local;
+        enum State {
+            Local,
+            Empty,
+            Pending,
+            Complete
+        } state = Local;
         std::string seed;
     };
-    // Local registries recover incrementally. A durable bootstrap belongs to
-    // the exclusive writer that claimed the registry before loading any rows.
-    virtual ErrorCode BeginRecovery(LeaseTerm, Startup &startup) {
-        startup = {};
-        return EC_OK;
-    }
+    using Fields = std::map<std::string, std::string>;
+    struct Snapshot {
+        Fields storages, accounts, groups, instances;
+        std::vector<std::string> retired;
+        Startup startup;
+    };
+
+    // One promotion owns the result. An error invalidates the entire snapshot.
+    virtual ErrorCode LoadAll(LeaseTerm, Snapshot &out);
     virtual ErrorCode SaveStartup(const Startup &) { return EC_UNIMPLEMENTED; }
 
     virtual ErrorCode Init(const StandardUri &standard_uri) noexcept = 0;
