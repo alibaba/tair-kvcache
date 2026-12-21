@@ -11,6 +11,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -86,7 +87,8 @@ std::atomic<std::size_t> sync_thread_hash{0};
 // Only the deletion worker writes these entries; tests read them after its Future completes.
 std::vector<std::string> physical_delete_warnings;
 void CapturePhysicalDeleteWarnings(int level, const char *, int, const char *func, const char *format, ...) {
-    if (level != Logger::LEVEL_WARN || std::string(func) != "DoLocationDelTask") {
+    if (level != Logger::LEVEL_WARN ||
+        (std::string_view(func) != "DoLocationDelTask" && std::string_view(func) != "CompleteTargets")) {
         return;
     }
     char message[4096];
@@ -1041,6 +1043,30 @@ TEST_F(FreeBusyDeleteTest, CleansMixedLocationWhenOneSpecIsRejectedAndAnotherLat
               backend->calls);
     EXPECT_TRUE(Locations(1).empty());
     EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(
+        1u,
+        metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "protocol_rejected"}}).Get());
+    EXPECT_EQ(0u, resources->reserved.load());
+}
+
+TEST_F(FreeBusyDeleteTest, MixedFailureSurvivesTargetReplacementDuringBusyBackoff) {
+    using Outcome = DataStorageDeleteOutcome;
+    auto backend =
+        Backend("pool",
+                {{ScriptedReply::kCustomItems,
+                  1,
+                  false,
+                  {{Outcome::kFailed, EC_ERROR, "protocol_rejected"}, {Outcome::kBusy, EC_ERROR, nullptr}}}});
+    SetLocation(1, "loc", type, {"pace://pool/1", "pace://pool/2"});
+    backend->on_first = [&] { SetLocation(1, "loc", type, {"pace://pool/3?size=6"}, CLS_DELETING); };
+
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ("pace://pool/3?size=6", Locations(1).at("loc")->SpecUriString(0));
+    EXPECT_EQ(
+        1u,
+        metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "protocol_rejected"}}).Get());
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
     EXPECT_EQ(0u, resources->reserved.load());
 }
 
@@ -1143,6 +1169,8 @@ TEST_F(FreeBusyDeleteTest, CancelledRetryCannotRetireANewAllocationOrDetachedIns
 
 TEST_F(FreeBusyDeleteTest, WholeBatchAndPartialFailuresRetireMetadataInBothPacingModes) {
     using Outcome = DataStorageDeleteOutcome;
+    Stub log_stub;
+    log_stub.set(ADDR(LoggerBroker, Log), CapturePhysicalDeleteWarnings);
     auto &admission = executor->Deletes();
     for (bool adaptive : {false, true}) {
         for (const auto &failure :
@@ -1173,7 +1201,11 @@ TEST_F(FreeBusyDeleteTest, WholeBatchAndPartialFailuresRetireMetadataInBothPacin
             ASSERT_TRUE(req.reservation);
             req.free_busy = req.reservation->protocol;
             ASSERT_TRUE(req.free_busy);
+            physical_delete_warnings.clear();
             EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+            ASSERT_EQ(1u, physical_delete_warnings.size());
+            EXPECT_THAT(physical_delete_warnings.front(),
+                        testing::HasSubstr("failed_specs[" + std::to_string(failed_count) + "]"));
             ASSERT_EQ(route ? 3u : 1u, backend->calls.size());
             ASSERT_EQ(1000u, backend->calls.front().size());
             if (route) {
@@ -1701,6 +1733,39 @@ TEST_F(FreeBusyDeleteTest, BothTrimModesCanCleanUpAnAlreadyDeletingLocation) {
     EXPECT_TRUE(Locations(2).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, TrimSkipsSameIdReplacementBetweenAdmissionAndFree) {
+    auto backend = Backend("pool", {{ScriptedReply::kSuccess}, {ScriptedReply::kSuccess}});
+    for (bool adaptive : {false, true}) {
+        const std::string original = "pace://pool/7?alloc_generation=1&node_id=8";
+        const std::string replacement = "pace://pool/7?alloc_generation=2&node_id=8";
+        SetLocation(1, "loc", type, {original});
+        SetLocation(2, "loc", type, {"pace://pool/8"});
+        // Hold the only worker until the calling thread has replaced the admitted Location.
+        std::promise<void> started, release;
+        ASSERT_TRUE(executor->SubmitTask([&started, wait = release.get_future().share()] {
+            started.set_value();
+            wait.wait();
+        }));
+        started.get_future().wait();
+        std::future<PlanExecuteResult> done;
+        auto submit = [&](std::future<PlanExecuteResult> future) {
+            done = std::move(future);
+            return true;
+        };
+        CacheMetaDelRequest page{kTestInstanceName, {1, 2}};
+        EXPECT_EQ(
+            EC_OK,
+            executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), submit, {}, adaptive));
+        SetLocation(1, "loc", type, {replacement}, CLS_DELETING);
+        release.set_value();
+        ASSERT_TRUE(done.valid());
+        EXPECT_EQ(EC_OK, done.get().status);
+        EXPECT_EQ(replacement, Locations(1).at("loc")->SpecUriString(0));
+        EXPECT_TRUE(Locations(2).empty());
+    }
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://pool/8"}, {"pace://pool/8"}}), backend->calls);
+}
+
 TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) {
     DeleteLimits limits;
     limits.reclaimer_per_group_type.locations = 2;
@@ -1749,6 +1814,45 @@ TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
     EXPECT_EQ(1u, backend->ordinary_calls);
     EXPECT_TRUE(backend->calls.empty());
     EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, FixedTrimTakesAvailablePrefixUnderRetryMemoryPressure) {
+    DeleteLimits limits;
+    limits.retry_memory_bytes = 30;
+    auto admission = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
+    DeleteTargetCost target{"t", "", {1, 10}, 10};
+    DeleteDemand occupied;
+    occupied.Add(target);
+    auto gc = admission->TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+    const std::vector<DeleteTargetCost> page(3, target);
+    size_t end = 0;
+    std::shared_ptr<DeleteReservation> trim;
+    auto reserve = [&](size_t start) {
+        return admission->ReserveTrim(page, start, admission->Generation(), end, trim, {}, false);
+    };
+    auto first = std::async(std::launch::async, reserve, 0);
+    if (first.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        admission->SetPaused(true);
+        FAIL() << "Fixed Trim waited for the whole page";
+    }
+    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, first.get());
+    ASSERT_EQ(2u, end);
+
+    // GC and the admitted prefix hold the entire budget. The last item waits for GC to finish.
+    auto prefix = std::move(trim);
+    auto wait_count = metrics_registry_->GetCounter("delete_admission.trim_wait_count");
+    auto last = std::async(std::launch::async, reserve, end);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!wait_count.Get() && std::chrono::steady_clock::now() < deadline &&
+           last.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {}
+    EXPECT_EQ(1u, wait_count.Get());
+    gc->Finish();
+    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, last.get());
+    EXPECT_EQ(3u, end);
+    prefix->Finish();
+    trim->Finish();
+    EXPECT_EQ(0u, admission->resources->reserved.load());
 }
 
 TEST_F(FreeBusyDeleteTest, TrimWaitsForAnIntactPageAndWakesOnDemotion) {

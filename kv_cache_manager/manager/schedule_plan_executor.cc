@@ -1218,7 +1218,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                         admission_result.actual_task,
                         error_message,
                         batch_snapshots,
-                        expected_locations != nullptr)) {
+                        trim_batch != nullptr || expected_locations != nullptr)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_ERROR, StringUtil::FormatString("FillActualTask error: %s", error_message.c_str()));
         return admission_result;
