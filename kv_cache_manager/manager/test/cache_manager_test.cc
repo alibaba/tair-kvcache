@@ -4557,6 +4557,51 @@ TEST_F(CacheManagerTest, ReadSelectionUsesCachedDrainingStateIncludingUnknownDea
                                            LocationSpec("tp0", "pace://pace_read_test/old")));
 }
 
+TEST_F(CacheManagerTest, ReadPreferenceResolvesEachStorageOncePerRequest) {
+    auto backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetDrainingDeadlineMs(_)).WillByDefault([](const auto &uris) {
+        return std::vector<int64_t>{uris.front().find("old") != std::string_view::npos ? -1 : 0};
+    });
+    registry_manager_->data_storage_manager_->storage_map_["pace_memo_test"] = backend;
+
+    const auto old =
+        std::make_shared<CacheLocation>("old",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_memo_test/old"),
+                                                                  LocationSpec("tp1", "pace://pace_memo_test/old1")});
+    const auto normal =
+        std::make_shared<CacheLocation>("new",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_memo_test/new")});
+    CacheLocationVector locations{old, normal};
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    std::vector<std::string> pruned;
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+    }
+    ASSERT_TRUE(policy->IsDrainingForRead(*old));
+
+    // The backend was resolved on first use and memoized for this request. Unregistering it must
+    // not change the verdict: a per-spec re-lookup would now find nothing and drop the preference.
+    registry_manager_->data_storage_manager_->storage_map_.erase("pace_memo_test");
+    EXPECT_TRUE(policy->IsDrainingForRead(*old));
+    EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+
+    // The memo is per request, not process-wide: a fresh policy re-resolves and sees no backend.
+    auto fresh = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(fresh);
+    EXPECT_FALSE(fresh->IsDrainingForRead(*old));
+}
+
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_AllExist) {
     // inject a mock backend where MightExist returns all true;
     // the functor should return true

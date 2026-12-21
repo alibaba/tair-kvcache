@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -6150,23 +6151,36 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
     const auto &trace_id = request_context->trace_id();
     const auto configure_read_preference =
         [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
-            policy->SetIsDrainingSpecFunc([storage_manager](DataStorageType type, const LocationSpec &spec) {
-                if (type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL &&
-                    type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD) {
-                    return false;
-                }
-                std::string_view storage_name;
-                if (!StandardUri::ExtractHostName(spec.uri(), storage_name)) {
-                    return false;
-                }
-                const auto backend = storage_manager->GetDataStorageBackend(std::string(storage_name));
-                if (!backend || !backend->HasDrainingNodes()) {
-                    return false;
-                }
-                // Cached backend state only; -1 also means draining (unknown deadline).
-                const auto deadlines = backend->GetDrainingDeadlineMs({spec.uri()});
-                return deadlines.size() == 1 && deadlines.front() != 0;
-            });
+            // Resolve each storage once per request instead of once per spec: GetDataStorageBackend
+            // takes the process-wide DataStorageManager lock, and this predicate runs inside the
+            // per-key / per-location / per-spec loops of both selection and merging. The policy is
+            // built per request and only used from sequential loops, so the memo needs no lock.
+            // Keyed with std::less<> so lookups take a string_view without allocating. HasDrainingNodes
+            // stays per-spec: it is a cached-state read on the backend, not a locked map lookup.
+            policy->SetIsDrainingSpecFunc(
+                [storage_manager, backends = std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>>{}](
+                    DataStorageType type, const LocationSpec &spec) mutable {
+                    if (!IsTairMempoolStorageType(type)) {
+                        return false;
+                    }
+                    std::string_view storage_name;
+                    if (!StandardUri::ExtractHostName(spec.uri(), storage_name)) {
+                        return false;
+                    }
+                    auto cached = backends.find(storage_name);
+                    if (cached == backends.end()) {
+                        std::string name(storage_name);
+                        auto backend = storage_manager->GetDataStorageBackend(name);
+                        cached = backends.emplace(std::move(name), std::move(backend)).first;
+                    }
+                    const auto &backend = cached->second;
+                    if (!backend || !backend->HasDrainingNodes()) {
+                        return false;
+                    }
+                    // Cached backend state only; -1 also means draining (unknown deadline).
+                    const auto deadlines = backend->GetDrainingDeadlineMs({spec.uri()});
+                    return deadlines.size() == 1 && deadlines.front() != 0;
+                });
             return policy;
         };
     auto all_storages = registry_manager_->data_storage_manager()->GetAllStorageNames();
