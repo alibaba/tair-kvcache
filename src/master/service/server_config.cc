@@ -12,6 +12,7 @@
 
 #include "src/master/common/env_util.h"
 #include "src/master/common/string_util.h"
+#include "src/master/config/nacos_config_client.h"
 #include "src/master/manager/cache_garbage_collector.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/metrics/metrics_reporter_factory.h"
@@ -547,11 +548,6 @@ bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &envir
         fprintf(stderr, "Parse config from environ failed\n");
         return false;
     }
-    // Even replicas configured with the same logical name must advertise
-    // distinct process identities. Unnamed replicas get one in Server.
-    if (!leader_elector_node_id_.empty() && coordination_uri_.rfind("nacos://", 0) == 0) {
-        leader_elector_node_id_ += "_" + StringUtil::GenerateRandomString(16);
-    }
     if (free_busy_initial_backoff_ms_ > free_busy_max_backoff_ms_) {
         fprintf(stderr, "free_busy_initial_backoff_ms must not exceed free_busy_max_backoff_ms\n");
         return false;
@@ -805,27 +801,14 @@ bool ServerConfig::Check() {
         return false;
     }
     if (nacos) {
-        // Reject credentials before the URI can reach factory diagnostics.
-        for (const auto *uri : {&coordination_uri_, &registry_storage_uri_}) {
-            const auto query = uri->find('?');
-            if (query == std::string::npos || uri->find('@') != std::string::npos) {
-                return false;
-            }
-            std::istringstream params(uri->substr(query + 1));
-            std::string param;
-            while (std::getline(params, param, '&')) {
-                const auto key = param.substr(0, param.find('='));
-                if (key != "group" && key != "cluster_name" && key != "namespace_id") {
-                    fprintf(stderr, "Unsupported Nacos URI parameter\n");
-                    return false;
-                }
-            }
+        if (!NacosConfigClient::ValidUri(coordination_uri_) || !NacosConfigClient::ValidUri(registry_storage_uri_)) {
+            fprintf(stderr, "Invalid Nacos URI or unsupported parameter\n");
+            return false;
         }
         if (!explicit_lease_) {
-            leader_elector_lease_ms_ = 30000;
+            leader_elector_lease_ms_ = NacosConfigClient::kDefaultLeaseMs;
         }
-        if (leader_elector_lease_ms_ < 20000 || leader_elector_lease_ms_ > 86400000 ||
-            leader_elector_loop_interval_ms_ <= 0 || leader_elector_loop_interval_ms_ > leader_elector_lease_ms_ / 10) {
+        if (!NacosConfigClient::ValidLease(leader_elector_lease_ms_, leader_elector_loop_interval_ms_)) {
             fprintf(stderr, "Invalid Nacos lease or election loop interval\n");
             return false;
         }

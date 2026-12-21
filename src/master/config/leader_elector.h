@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/lease.h"
 
 namespace kv_cache_manager {
 
@@ -37,8 +38,9 @@ public:
     LeaderElector(const LeaderElector &) = delete;
     LeaderElector &operator=(const LeaderElector &) = delete;
 
-    // Fenced elections attach a durable epoch to each new lease.
-    void ConfigureFencedElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
+    // Epoch publishers and backends with a local lease require fenced elections.
+    // Plain locks keep their original best-effort recovery callback.
+    void ConfigurePromotion(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish = {});
     uint64_t ReadyEpoch() const;
     bool Start();
     bool Start(const std::string &assigned_lock_key);
@@ -46,6 +48,7 @@ public:
 
     // 角色状态查询
     bool IsLeader() const;
+    LeaseTerm CurrentTerm() const { return LeaseTerm(lease_); }
     RoleState GetRoleState() const;
     bool IsStableState() const;
 
@@ -115,6 +118,7 @@ private:
 private:
     // === 分布式锁相关 ===
     std::shared_ptr<CoordinationBackend> coordination_backend_;
+    std::shared_ptr<Lease> lease_;
     std::string lock_key_;
     std::string lock_value_;
     int64_t lease_timeout_us_;

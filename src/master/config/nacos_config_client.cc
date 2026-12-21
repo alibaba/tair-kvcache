@@ -1,6 +1,7 @@
 #include "src/master/config/nacos_config_client.h"
 
 #include <httplib.h>
+#include <sstream>
 #include <rapidjson/document.h>
 
 #include "src/master/common/logger.h"
@@ -36,7 +37,30 @@ bool ValidVersion(const std::string &version) {
 }
 } // namespace
 
+bool NacosConfigClient::ValidUri(const std::string &uri) {
+    const auto query = uri.find('?');
+    if (query == std::string::npos || uri.find('@') != std::string::npos) {
+        return false;
+    }
+    std::istringstream params(uri.substr(query + 1));
+    std::string param;
+    while (std::getline(params, param, '&')) {
+        const auto key = param.substr(0, param.find('='));
+        if (key != "group" && key != "cluster_name" && key != "namespace_id") {
+            return false;
+        }
+    }
+    const StandardUri parsed(uri);
+    return parsed.GetProtocol() == "nacos" && !parsed.GetHostName().empty() &&
+           parsed.GetPort() > 0 && parsed.GetPort() <= 65535 && parsed.GetUserInfo().empty() &&
+           !parsed.GetParam("cluster_name").empty() && !parsed.GetParam("group").empty() &&
+           (parsed.GetPath().empty() || parsed.GetPath() == "/");
+}
+
 ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
+    if (!ValidUri(uri.ToUriString())) {
+        return EC_BADARGS;
+    }
     host_ = uri.GetHostName();
     group_ = uri.GetParam("group");
     namespace_id_ = uri.GetParam("namespace_id");
@@ -44,11 +68,6 @@ ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
         namespace_id_.clear();
     }
     const auto cluster = uri.GetParam("cluster_name");
-    if (uri.GetProtocol() != "nacos" || host_.empty() || uri.GetPort() <= 0 || uri.GetPort() > 65535 ||
-        !uri.GetUserInfo().empty() || uri.HasParam("auth") || uri.HasParam("password") || cluster.empty() ||
-        group_.empty() || uri.HasParam("namespace") || (!uri.GetPath().empty() && uri.GetPath() != "/")) {
-        return EC_BADARGS;
-    }
     port_ = static_cast<int>(uri.GetPort());
     prefix_ = "kvcm-" + std::to_string(cluster.size()) + "-" + Encode(cluster) + "-";
     // Some gateways silently strip casMd5. Test a deliberately wrong token

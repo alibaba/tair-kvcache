@@ -1,6 +1,7 @@
 #include "src/master/config/coordination_backend_factory.h"
 
 #include "src/master/common/logger.h"
+#include "src/master/common/string_util.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/coordination_file_backend.h"
 #include "src/master/config/coordination_memory_backend.h"
@@ -13,13 +14,18 @@ static const std::string COORDINATION_FILE_BACKEND_TYPE_STR = "file";
 static const std::string COORDINATION_MEMORY_BACKEND_TYPE_STR = "memory";
 
 std::unique_ptr<CoordinationBackend>
-CoordinationBackendFactory::CreateAndInitCoordinationBackend(const std::string &coordination_backend_uri) {
+CoordinationBackendFactory::CreateAndInitCoordinationBackend(const std::string &coordination_backend_uri,
+                                                                std::string *node_id) {
     auto standard_uri = StandardUri::FromUri(coordination_backend_uri);
     std::unique_ptr<CoordinationBackend> backend;
     if (standard_uri.GetProtocol() == COORDINATION_REDIS_BACKEND_TYPE_STR) {
         backend = std::make_unique<CoordinationRedisBackend>();
     } else if (standard_uri.GetProtocol() == "nacos") {
         backend = std::make_unique<CoordinationNacosBackend>();
+        // A configured name can be reused across processes, a lease owner cannot.
+        if (node_id) {
+            *node_id += "_" + StringUtil::GenerateRandomString(16);
+        }
     } else if (standard_uri.GetProtocol() == COORDINATION_FILE_BACKEND_TYPE_STR) {
         backend = std::make_unique<CoordinationFileBackend>();
     } else if (standard_uri.GetProtocol() == COORDINATION_MEMORY_BACKEND_TYPE_STR) {

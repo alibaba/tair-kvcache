@@ -17,6 +17,7 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
                              int64_t lease_ms,
                              int64_t loop_interval_ms)
     : coordination_backend_(coordination_backend)
+    , lease_(coordination_backend ? coordination_backend->BindLease(lock_key) : nullptr)
     , lock_key_(lock_key)
     , lock_value_(lock_value)
     , lease_timeout_us_(lease_ms * 1000)
@@ -28,8 +29,11 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
 
 LeaderElector::~LeaderElector() { Stop(); }
 
-void LeaderElector::ConfigureFencedElection(std::function<bool()> promote,
-                                            std::function<void(uint64_t, bool)> publish) {
+void LeaderElector::ConfigurePromotion(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish) {
+    if (!lease_ && !publish) {
+        SetBecomeLeaderHandler(std::move(promote));
+        return;
+    }
     fenced_promote_ = std::move(promote);
     publish_epoch_ = std::move(publish);
 }
@@ -44,6 +48,7 @@ uint64_t LeaderElector::ReadyEpoch() const {
 
 bool LeaderElector::Start(const std::string &assigned_lock_key) {
     lock_key_ = assigned_lock_key;
+    lease_ = coordination_backend_->BindLease(lock_key_);
     return Start();
 }
 
@@ -524,6 +529,9 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
     bool was_acquired = lock_acquired_.exchange(false);
     lease_expiration_time_us_.store(-1);
     if (was_acquired) {
+        if (lease_) {
+            lease_->Revoke();
+        }
         int64_t forbid_time = forbid_campaign_time_ms_.load();
         if (forbid_time > 0) {
             int64_t next_campaign_time = current_time + forbid_time * 1000;
@@ -575,7 +583,7 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 // ==================== 查询接口 ====================
 
 bool LeaderElector::IsLeader() const {
-    return lock_acquired_.load() && (!coordination_backend_ || coordination_backend_->IsLeaseValid(lock_key_));
+    return lock_acquired_.load() && (!lease_ || lease_->IsValid());
 }
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }

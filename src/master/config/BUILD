@@ -1,6 +1,11 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "lease",
+    hdrs = ["lease.h"],
+)
+
+cc_library(
     name = "nacos_config_client",
     srcs = ["nacos_config_client.cc"],
     hdrs = ["nacos_config_client.h"],
@@ -22,6 +27,7 @@ cc_library(
     ],
     deps = [
         ":coordination_backend",
+        ":lease",
         "//src/master/common",
         "//src/master/common:loop_thread",
     ],
@@ -59,6 +65,7 @@ cc_library(
         "registry_storage_backend_factory.h",
     ],
     deps = [
+        ":lease",
         ":nacos_config_client",
         "//src/master/common",
         "//src/master/common:concurrent_hash_map",
@@ -80,6 +87,7 @@ cc_library(
         "migration_strategy.cc",
         "quota_config.cc",
         "registry_manager.cc",
+        "startup_config.cc",
         "trigger_strategy.cc",
     ],
     hdrs = [
@@ -95,6 +103,7 @@ cc_library(
         "migration_strategy.h",
         "quota_config.h",
         "registry_manager.h",
+        "startup_config.h",
         "trigger_strategy.h",
     ],
     deps = [
@@ -126,6 +135,7 @@ cc_library(
         "coordination_redis_backend.h",
     ],
     deps = [
+        ":lease",
         ":nacos_config_client",
         "//src/master/common",
         "//src/master/common:client_pool",

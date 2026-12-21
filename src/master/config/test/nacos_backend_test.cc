@@ -128,6 +128,7 @@ public:
         EXPECT_EQ(EC_OK, backend->Init(StandardUri(uri)));
         return backend;
     }
+    RegistryStorageBackend::Startup startup;
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
     std::atomic<bool> hold_request{false};
@@ -150,7 +151,7 @@ TEST_F(NacosBackendTest, SuspendExpiresLeaseBeforeNextElectionTick) {
     auto backend = std::make_shared<CoordinationNacosBackend>();
     ASSERT_EQ(EC_OK, backend->Init(StandardUri(uri)));
     LeaderElector elector(backend, "key", "owner", 30000, 100);
-    elector.ConfigureFencedElection([] { return true; }, {});
+    elector.ConfigurePromotion([] { return true; });
     elector.WorkLoop();
     elector.ReconcileState();
     ASSERT_TRUE(elector.IsLeader());
@@ -170,10 +171,10 @@ TEST_F(NacosBackendTest, SuspendExpiresLeaseBeforeNextElectionTick) {
 
     ASSERT_EQ(EC_OK, backend->TryLock("other", "owner", 30000));
     suspend_seconds = -1;
-    EXPECT_FALSE(backend->IsLeaseValid("other"));
+    EXPECT_FALSE(backend->BindLease("other")->IsValid());
     EXPECT_NE(EC_OK, backend->TryLock("third", "owner", 30000));
     suspend_seconds = 0;
-    EXPECT_FALSE(backend->IsLeaseValid("other"));
+    EXPECT_FALSE(backend->BindLease("other")->IsValid());
 }
 
 static StorageConfig FileConfig(const std::string &path) {
@@ -267,12 +268,17 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
     return group;
 }
 
+TEST_F(NacosBackendTest, ConfiguredNamesHaveDistinctProcessOwners) {
+    std::string first = "node", second = first;
+    ASSERT_TRUE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri, &first));
+    ASSERT_TRUE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri, &second));
+    EXPECT_EQ(0u, first.find("node_"));
+    EXPECT_NE(first, second);
+}
+
 TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {
     auto manager = std::make_shared<RegistryManager>(uri, std::make_shared<MetricsRegistry>());
     ASSERT_TRUE(manager->Init());
-    ASSERT_EQ(EC_OK, manager->DoRecover());
-    StartupConfigLoader loader;
-    loader.Init(manager);
     StartupConfig seed;
     seed.set_storage_config(FileConfig("original"));
     auto group = Group(1);
@@ -283,19 +289,20 @@ TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {
     seed.set_instance_group(group);
     const auto path = GetTestTempRootPath() + "/startup.json";
     std::ofstream(path) << seed.ToJsonString();
-    EXPECT_FALSE(loader.Load(path));
-    std::string pending;
-    EXPECT_EQ(EC_NOENT, manager->nacos_->ReadStartup(pending));
+    EXPECT_NE(EC_OK, manager->DoRecover({}, path));
+    EXPECT_FALSE(manager->IsRecoverComplete());
+    Fields state;
+    EXPECT_EQ(EC_NOENT, manager->storage_->Load("", state));
     EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("files"));
     Fields fields;
     EXPECT_EQ(EC_NOENT, manager->storage_->Load("storage", fields));
     ASSERT_EQ(EC_OK, manager->DoCleanup());
-    ASSERT_EQ(EC_OK, manager->DoRecover());
     seed.set_instance_group(Group(1));
     std::ofstream(path) << seed.ToJsonString();
-    ASSERT_TRUE(loader.Load(path));
+    ASSERT_EQ(EC_OK, manager->DoRecover({}, path));
     EXPECT_TRUE(manager->GetInstanceGroupConfig("group"));
-    EXPECT_EQ(EC_EXIST, manager->nacos_->ReadStartup(pending));
+    ASSERT_EQ(EC_OK, manager->storage_->Load("", fields));
+    EXPECT_EQ("1", fields.at("complete"));
 }
 
 TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
@@ -304,24 +311,19 @@ TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
         auto manager =
             std::make_shared<RegistryManager>(uri + std::to_string(step), std::make_shared<MetricsRegistry>());
         ASSERT_TRUE(manager->Init());
-        ASSERT_EQ(EC_OK, manager->DoRecover());
-        StartupConfigLoader loader;
-        loader.Init(manager);
-        fail_at = step; // pending seed, storage, group, completion marker
-        ASSERT_FALSE(loader.Load(""));
+        fail_at = 17 + step; // pending seed, storage, group, completion marker
+        ASSERT_NE(EC_OK, manager->DoRecover({}, ""));
         EXPECT_EQ(step > 2, !!manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
-        std::string pending;
-        EXPECT_EQ(step == 1 ? EC_NOENT : EC_OK, manager->nacos_->ReadStartup(pending));
+        Fields state;
+        EXPECT_EQ(step == 1 ? EC_NOENT : EC_OK, manager->storage_->Load("", state));
         ASSERT_EQ(EC_OK, manager->DoCleanup());
-        ASSERT_EQ(EC_OK, manager->DoRecover());
         const auto before = revision.load();
-        ASSERT_TRUE(loader.Load(step == 1 ? "" : "absent-on-standby.json"));
-        EXPECT_EQ(5 - step, revision.load() - before);
+        ASSERT_EQ(EC_OK, manager->DoRecover({}, step == 1 ? "" : "absent-on-standby.json"));
+        EXPECT_EQ(16 + 5 - step, revision.load() - before);
         ASSERT_TRUE(manager->GetInstanceGroupConfig("default"));
         ASSERT_EQ(EC_OK, manager->storage_->DeleteField("instance_group", "default"));
         ASSERT_EQ(EC_OK, manager->DoCleanup());
-        ASSERT_EQ(EC_OK, manager->DoRecover());
-        ASSERT_TRUE(loader.Load(""));
+        ASSERT_EQ(EC_OK, manager->DoRecover({}, ""));
         EXPECT_FALSE(manager->GetInstanceGroupConfig("default"));
     }
 }
@@ -441,7 +443,7 @@ TEST_F(NacosBackendTest, VersionsAndIsolation) {
 TEST_F(NacosBackendTest, SkippedPollAndFailedPublishCannotExtendLease) {
     auto backend = MakeBackend();
     LeaderElector elector(backend, "key", "owner", 30000, 100);
-    elector.ConfigureFencedElection([] { return true; }, {});
+    elector.ConfigurePromotion([] { return true; });
     const auto wall = TimestampUtil::GetCurrentTimeUs();
     elector.DoWorkLoop(wall);
     elector.ReconcileState();
@@ -485,7 +487,7 @@ TEST_F(NacosBackendTest, LateSuccessCannotReviveExpiredLease) {
     const auto writes = revision.load();
     EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
     EXPECT_EQ(writes + 1, revision.load());
-    EXPECT_FALSE(backend->IsLeaseValid("key"));
+    EXPECT_FALSE(backend->BindLease("key")->IsValid());
     EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
 }
 
@@ -504,40 +506,46 @@ TEST_F(NacosBackendTest, ReaderRechecksDeadlineAfterConcurrentRenewal) {
     ASSERT_EQ(EC_OK, backend.TryLock("key", "owner", 30000));
     now += 29000;
     pause = true;
-    auto reader = std::async(std::launch::async, [&] { return backend.IsLeaseValid("key"); });
+    auto reader = std::async(std::launch::async, [&] { return backend.BindLease("key")->IsValid(); });
     ASSERT_EQ(std::future_status::ready, sampled.get_future().wait_for(std::chrono::seconds(2)));
     ASSERT_EQ(EC_OK, backend.RenewLock("key", "owner", 30000));
     now += 1000; // Only the deadline sampled by the reader has expired.
     resume_reader.set_value();
     EXPECT_TRUE(reader.get());
     now += 29000;
-    EXPECT_FALSE(backend.IsLeaseValid("key"));
+    EXPECT_FALSE(backend.BindLease("key")->IsValid());
 }
 
 TEST_F(NacosBackendTest, ReadersRejectExpiryWhileRenewalIsInFlight) {
     auto backend = MakeBackend();
     ASSERT_EQ(EC_OK, backend->TryLock("a", "owner", 30000));
     ASSERT_EQ(EC_OK, backend->TryLock("b", "owner", 60000));
+    auto a = backend->BindLease("a");
+    auto b = backend->BindLease("b");
+    auto missing = backend->BindLease("missing");
     now += 29000;
     hold_response = true;
     auto renewal = std::async(std::launch::async, [&] { return backend->RenewLock("a", "owner", 30000); });
     ASSERT_EQ(std::future_status::ready, committed.get_future().wait_for(std::chrono::seconds(2)));
     now += 1000;
     auto readers = std::async(std::launch::async, [&] {
-        return !backend->IsLeaseValid("a") && backend->IsLeaseValid("b") && !backend->IsLeaseValid("missing");
+        return !a->IsValid() && b->IsValid() && !missing->IsValid();
     });
     EXPECT_EQ(std::future_status::ready, readers.wait_for(std::chrono::seconds(1)));
     resume.set_value();
     EXPECT_TRUE(readers.get());
     EXPECT_EQ(EC_NOENT, renewal.get());
-    EXPECT_FALSE(backend->IsLeaseValid("a"));
-    EXPECT_TRUE(backend->IsLeaseValid("b"));
+    EXPECT_FALSE(a->IsValid());
+    EXPECT_TRUE(b->IsValid());
 }
 
 TEST_F(NacosBackendTest, ConcurrentReadersAndIndependentEpochs) {
     auto backend = MakeBackend();
     uint64_t first = 0, second = 0;
     ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, first));
+    auto a = backend->BindLease("a");
+    auto b = backend->BindLease("b");
+    auto missing = backend->BindLease("missing");
     std::atomic<bool> done{false};
     std::atomic<int> ready{0};
     std::atomic<int> errors{0};
@@ -546,7 +554,7 @@ TEST_F(NacosBackendTest, ConcurrentReadersAndIndependentEpochs) {
         readers.emplace_back([&] {
             ++ready;
             while (!done.load()) {
-                if (!backend->IsLeaseValid("a") || backend->IsLeaseValid("missing")) {
+                if (!a->IsValid() || missing->IsValid()) {
                     ++errors;
                 }
                 std::this_thread::yield();
@@ -566,29 +574,33 @@ TEST_F(NacosBackendTest, ConcurrentReadersAndIndependentEpochs) {
         reader.join();
     }
     EXPECT_EQ(0, errors.load());
-    EXPECT_FALSE(backend->IsLeaseValid("b"));
-    EXPECT_TRUE(backend->IsLeaseValid("a"));
+    EXPECT_FALSE(b->IsValid());
+    EXPECT_TRUE(a->IsValid());
+    const LeaseTerm previous(a);
+    ASSERT_TRUE(previous.IsValid());
     ASSERT_EQ(EC_OK, backend->Unlock("a", "owner"));
-    EXPECT_FALSE(backend->IsLeaseValid("a"));
+    EXPECT_FALSE(a->IsValid());
     ASSERT_EQ(EC_OK, backend->UpdateEpochLease("a", "owner", Action::Acquire, 30000, second));
     ASSERT_GT(second, first);
+    EXPECT_FALSE(previous.IsValid());
+    EXPECT_TRUE(LeaseTerm(a).IsValid());
     EXPECT_EQ(EC_MISMATCH, backend->UpdateEpochLease("a", "owner", Action::Renew, 30000, first));
     EXPECT_EQ(EC_MISMATCH, backend->UpdateEpochLease("a", "owner", Action::Release, 0, first));
-    EXPECT_TRUE(backend->IsLeaseValid("a"));
-    EXPECT_FALSE(backend->IsLeaseValid("b"));
+    EXPECT_TRUE(a->IsValid());
+    EXPECT_FALSE(b->IsValid());
 }
 
 TEST_F(NacosBackendTest, RejectedCasRevokesLeadership) {
     auto backend = MakeBackend();
     LeaderElector elector(backend, "key", "owner", 30000, 100);
-    elector.ConfigureFencedElection([] { return true; }, {});
+    elector.ConfigurePromotion([] { return true; });
     elector.WorkLoop();
     elector.ReconcileState();
     ASSERT_TRUE(elector.IsLeader());
     reject_write = true;
     now += 6000;
     elector.WorkLoop();
-    EXPECT_FALSE(backend->IsLeaseValid("key"));
+    EXPECT_FALSE(backend->BindLease("key")->IsValid());
     EXPECT_FALSE(elector.IsLeader());
     EXPECT_EQ(0u, elector.ReadyEpoch());
     EXPECT_EQ(-1, elector.GetLeaseExpirationTime());
@@ -629,7 +641,7 @@ TEST_F(NacosBackendTest, FailoverAndRelease) {
 TEST_F(NacosBackendTest, LostAcknowledgementCannotOverwriteRegistration) {
     auto a = MakeRegistry();
     ASSERT_TRUE(a);
-    ASSERT_EQ(EC_OK, a->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, a->BeginRecovery({}, startup));
     lose_response = true;
     EXPECT_EQ(EC_OK, a->RegisterInstance("instance", "one", "original"));
 
@@ -646,7 +658,7 @@ TEST_F(NacosBackendTest, LostAcknowledgementCannotOverwriteRegistration) {
     EXPECT_EQ(before, revision.load());
     auto b = MakeRegistry();
     ASSERT_TRUE(b);
-    ASSERT_EQ(EC_OK, b->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, b->BeginRecovery({}, startup));
     Fields out;
     ASSERT_EQ(EC_OK, b->Load("instance", out));
     EXPECT_EQ((Fields{{"one", "one"}, {"two", "two"}}), out);
@@ -661,11 +673,11 @@ TEST_F(NacosBackendTest, InFlightRegistrationCannotOverwriteNewWriter) {
     auto old = MakeRegistry();
     auto next = MakeRegistry();
     ASSERT_TRUE(old && next);
-    ASSERT_EQ(EC_OK, old->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, old->BeginRecovery({}, startup));
     hold_request = true;
     auto delayed = std::async(std::launch::async, [&] { return old->RegisterInstance("instance", "abc", "old"); });
     ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
-    ASSERT_EQ(EC_OK, next->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, next->BeginRecovery({}, startup));
     ASSERT_EQ(EC_OK, next->RegisterInstance("instance", "abc", "new"));
     resume.set_value();
     EXPECT_EQ(EC_MISMATCH, delayed.get());
@@ -677,7 +689,7 @@ TEST_F(NacosBackendTest, InFlightRegistrationCannotOverwriteNewWriter) {
 TEST_F(NacosBackendTest, RecoversIndexAndDetailsInOnePass) {
     auto backend = MakeRegistry();
     ASSERT_TRUE(backend);
-    ASSERT_EQ(EC_OK, backend->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, backend->BeginRecovery({}, startup));
     Fields expected;
     for (int i = 0; i < 40; ++i) {
         auto id = "test-" + std::to_string(i);
@@ -687,13 +699,17 @@ TEST_F(NacosBackendTest, RecoversIndexAndDetailsInOnePass) {
     Fields index;
     Fields details;
     reads = 0;
+    ASSERT_EQ(EC_OK, backend->BeginRecovery({}, startup));
+    EXPECT_EQ(17, reads.load()); // Layout and sixteen conditional claims.
+    Fields storage;
+    ASSERT_EQ(EC_NOENT, backend->Load("storage", storage));
     ASSERT_EQ(EC_OK, backend->Load("instance", index));
     for (const auto &[id, entry] : index) {
         Fields row;
         ASSERT_EQ(EC_OK, backend->Load(id, row));
         details.merge(row);
     }
-    EXPECT_EQ(16, reads.load());
+    EXPECT_EQ(17, reads.load()); // No second scan and no per-instance GETs.
     EXPECT_EQ(expected, details);
     EXPECT_EQ(expected.size(), index.size());
     ASSERT_EQ(EC_OK, backend->DeleteField("test-0", "test-0"));
@@ -707,14 +723,15 @@ TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
     auto a = MakeRegistry();
     auto b = MakeRegistry();
     ASSERT_TRUE(a && b);
-    ASSERT_EQ(EC_OK, a->BeginRecovery({}));
+    ASSERT_EQ(EC_OK, a->BeginRecovery({}, startup));
     const Fields storage{{"nfs", "path + /?x=1&y=2"}};
     ASSERT_EQ(EC_OK, a->Save("storage", storage));
     ASSERT_EQ(EC_BADARGS, a->RegisterInstance("instance", "storage", "details"));
     ASSERT_EQ(EC_BADARGS, a->RegisterInstance("instance", "too-big", std::string(102400, 'x')));
     ASSERT_EQ(EC_OK, a->RegisterInstance("instance", "abc", "details"));
-    bool active = true;
-    ASSERT_EQ(EC_OK, b->BeginRecovery([&] { return active; }));
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(1, now + 1000);
+    ASSERT_EQ(EC_OK, b->BeginRecovery(LeaseTerm(lease), startup));
     EXPECT_EQ(EC_MISMATCH, a->Delete("storage"));
     Fields out;
     ASSERT_EQ(EC_OK, b->Load("storage", out));
@@ -727,13 +744,16 @@ TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
     EXPECT_EQ("details", out.at("abc"));
     ASSERT_EQ(EC_OK, b->DeleteField("instance", "abc"));
     EXPECT_EQ(EC_NOENT, b->Load("instance", out));
-    active = false;
+    lease->Revoke();
     EXPECT_EQ(EC_MISMATCH, b->Delete("storage"));
+    lease->Grant(2, now + 1000);
+    EXPECT_EQ(EC_MISMATCH, b->Delete("storage"));
+    EXPECT_EQ(EC_MISMATCH, b->Load("storage", out));
     {
         std::lock_guard guard(mutex);
         ASSERT_EQ(1u, rows.erase("kvcm-2-ha-registry-v1-0"));
     }
-    EXPECT_NE(EC_OK, a->BeginRecovery({}));
+    EXPECT_NE(EC_OK, a->BeginRecovery({}, startup));
 }
 } // namespace
 } // namespace kv_cache_manager

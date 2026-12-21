@@ -57,12 +57,9 @@ TEST_F(ServerConfigTest, ProcessIdentityAndLeaseDefaults) {
                config.Check();
     };
     ASSERT_TRUE(parse(nacos));
-    const auto first = config.GetLeaderElectorNodeId();
-    EXPECT_EQ(0u, first.find("node_"));
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
     ASSERT_TRUE(config.Check());
-    EXPECT_EQ(first, config.GetLeaderElectorNodeId());
-    ASSERT_TRUE(parse(nacos));
-    EXPECT_NE(first, config.GetLeaderElectorNodeId());
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
     ASSERT_TRUE(parse(redis));
     EXPECT_EQ("node", config.GetLeaderElectorNodeId());
     EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());

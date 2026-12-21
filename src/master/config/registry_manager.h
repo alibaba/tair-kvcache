@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,14 +32,15 @@ class RequestContext;
 class Jsonizable;
 
 class DataStorageBackend;
-class RegistryNacosBackend;
+class StartupConfig;
 
 class RegistryManager {
 public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
     bool Init();
-    ErrorCode DoRecover(const std::function<bool()> &active = {});
+    ErrorCode DoRecover(LeaseTerm lease = {},
+                        const std::optional<std::string> &startup_file = std::nullopt);
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
@@ -111,12 +111,11 @@ public:
     std::string GetInstanceGroupName(const std::string &instance_id) const;
 
 private:
-    friend class StartupConfigLoader;
+    using Startup = RegistryStorageBackend::Startup;
+    ErrorCode Bootstrap(const Startup &startup, const std::string &file);
+    ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
     std::unique_lock<std::shared_mutex> LockStorageMutation();
-    ErrorCode CommitStorage(RequestContext *ctx,
-                            const StorageConfig &config,
-                            const InstanceGroup *bootstrap = nullptr,
-                            const std::string &seed = {});
+    ErrorCode WriteStorage(RequestContext *ctx, const StorageConfig &config, bool replace);
     bool ValidateAutomaticQuota(const InstanceGroup &group,
                                 std::string &invalid_fields,
                                 const std::shared_ptr<DataStorageBackend> &staged = {}) const;
@@ -159,7 +158,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置
     std::unique_ptr<RegistryStorageBackend> storage_;
-    RegistryNacosBackend *nacos_ = nullptr; // Non-owning, bound once at initialization.
+    bool startup_loaded_ = false; // Process-local initialization survives demotion.
     // 无需清理 - 不包含数据
     mutable std::shared_mutex mutex_;
 

@@ -16,7 +16,7 @@ class CoordinationNacosBackend final : public CoordinationBackend {
 public:
     explicit CoordinationNacosBackend(std::function<int64_t()> clock = LeaseTimeMs) : now_ms_(std::move(clock)) {}
     ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
-    bool IsLeaseValid(const std::string &key) const override;
+    std::shared_ptr<Lease> BindLease(const std::string &key) override;
     ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
     ErrorCode TryLock(const std::string &key, const std::string &owner, int64_t ttl_ms) override;
@@ -30,12 +30,8 @@ public:
 private:
     static int64_t LeaseTimeMs();
     struct Observation {
-        Observation(const std::string &key, const Observation *next) : key(key), next(next) {}
-        const std::string key;
-        const Observation *const next;
-        mutable std::atomic<int64_t> local_deadline_ms{0};
-
-        // Only the election path accesses the remaining fields under mutex_.
+        explicit Observation(const std::function<int64_t()> &clock) : lease(std::make_shared<Lease>(clock)) {}
+        std::shared_ptr<Lease> lease;
         std::string version;
         int64_t deadline_ms = 0;
         int64_t next_poll_ms = 0;
@@ -45,18 +41,15 @@ private:
         std::string owner;
         std::string endpoint;
     };
-    struct Lease;
+    struct LeaseRecord;
     Observation &ObserveLocked(const std::string &key);
-    ErrorCode ReadLease(const std::string &key, Lease &lease, Observation &seen);
+    ErrorCode ReadLease(const std::string &key, LeaseRecord &lease, Observation &seen);
     const std::function<int64_t()> now_ms_;
     NacosConfigClient client_;
     std::mutex mutex_;
     std::string self_id_;
     std::string self_info_;
-    // One lease per Master in normal use. Map nodes live until backend destruction.
-    // Publish immutable links once so admission never locks or searches the map.
     std::map<std::string, Observation> observations_;
-    std::atomic<const Observation *> head_{nullptr};
 };
 
 } // namespace kv_cache_manager

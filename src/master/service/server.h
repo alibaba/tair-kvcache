@@ -3,7 +3,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 
@@ -91,8 +90,6 @@ protected:
 
 private:
     std::atomic<bool> stop_{false};
-    std::function<bool()> lease_check_;
-    bool is_startup_loaded_ = false;
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;

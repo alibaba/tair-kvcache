@@ -3,6 +3,7 @@
 #include <string>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/lease.h"
 
 namespace kv_cache_manager {
 class StandardUri;
@@ -19,8 +20,8 @@ class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
 
-    // Additional local veto for admission and recovery. Never wait for network I/O here.
-    virtual bool IsLeaseValid(const std::string &) const { return true; }
+    // Bind once, before campaigning. Traditional locks rely on the elector alone.
+    virtual std::shared_ptr<Lease> BindLease(const std::string &) { return {}; }
 
     /**
      * @brief Initialize the distributed lock backend

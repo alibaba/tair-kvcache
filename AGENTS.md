@@ -18,7 +18,7 @@ flowchart TD
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     service --> manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
-    meta --> config["config（注册表/选主）"]
+    meta --> config["config（注册表/启动配置/选主任期）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
     manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
