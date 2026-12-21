@@ -327,6 +327,54 @@ TEST_F(ReplicationTriggerTest, TestMarkSkipsIneligibleLocations) {
     ASSERT_EQ(0, draining_backend_->deadline_call_count());
 }
 
+// 一次多 key 请求整批入队：去重、指标与逐候选实现口径一致，重复整批读不再新增。
+TEST_F(ReplicationTriggerTest, TestBatchedMarkingAcceptsWholeRequestInOnePass) {
+    ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
+
+    KeyVector keys;
+    LocationsPerKey locations_per_key;
+    for (int64_t block_key = 1; block_key <= 64; ++block_key) {
+        keys.push_back(block_key);
+        locations_per_key.push_back({MakeLocation("loc_" + std::to_string(block_key), MakeBackendUri(block_key, 3))});
+    }
+
+    ServeBatch(keys, locations_per_key);
+    ASSERT_EQ(64u, trigger_->queue_.size());
+    ASSERT_EQ(64u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(64u, trigger_->pending_tasks_.size());
+    ASSERT_EQ(64u, CounterValue("replication.marked_total"));
+    ASSERT_EQ(0u, CounterValue("replication.mark_dropped_total"));
+
+    // 同一批再读一次：预筛全部判重，既不深拷贝也不入队，指标不变。
+    ServeBatch(keys, locations_per_key);
+    ASSERT_EQ(64u, trigger_->queue_.size());
+    ASSERT_EQ(64u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(64u, CounterValue("replication.marked_total"));
+    ASSERT_EQ(0u, CounterValue("replication.mark_dropped_total"));
+}
+
+// 容量在单次请求内逐项生效：先到的占额度，超出的按丢弃计，不越过上限。
+TEST_F(ReplicationTriggerTest, TestBatchedMarkingHonorsCapacityWithinOneRequest) {
+    ScopedEnv queue_capacity("kvcm.replication.queue_capacity", "3");
+    ScopedEnv enabled("kvcm.replication.enabled", "true");
+    ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
+    ASSERT_EQ(3, trigger_->queue_capacity_);
+
+    KeyVector keys;
+    LocationsPerKey locations_per_key;
+    for (int64_t block_key = 1; block_key <= 5; ++block_key) {
+        keys.push_back(block_key);
+        locations_per_key.push_back({MakeLocation("loc_" + std::to_string(block_key), MakeBackendUri(block_key, 3))});
+    }
+
+    ServeBatch(keys, locations_per_key);
+    ASSERT_EQ(3u, trigger_->queue_.size());
+    ASSERT_EQ(3u, trigger_->mark_dedup_.size());
+    ASSERT_EQ(3u, trigger_->pending_tasks_.size());
+    ASSERT_EQ(3u, CounterValue("replication.marked_total"));
+    ASSERT_EQ(2u, CounterValue("replication.mark_dropped_total"));
+}
+
 // 队列满即丢弃：绝不阻塞读线程，也绝不越过容量上限。
 TEST_F(ReplicationTriggerTest, TestQueueCapacityDropsWithoutBlocking) {
     ScopedEnv queue_capacity("kvcm.replication.queue_capacity", "2");

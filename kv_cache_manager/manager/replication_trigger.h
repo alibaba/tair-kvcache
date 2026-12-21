@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -113,6 +114,9 @@ private:
         std::string instance_id;
         int64_t block_key = 0;
         std::string src_location_id;
+        // 预计算的哈希，供热路径在锁外算好。0 表示未预计算，DedupKeyHash 会现算，
+        // 因此聚合初始化构造的键依然正确（否则会落到错误桶，count 静默返回 0）。
+        std::size_t hash = 0;
 
         bool operator==(const DedupKey &other) const {
             return block_key == other.block_key && instance_id == other.instance_id &&
@@ -121,6 +125,43 @@ private:
     };
     struct DedupKeyHash {
         std::size_t operator()(const DedupKey &key) const;
+    };
+    static DedupKey MakeDedupKey(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
+
+    // 去重表按哈希分片，每片独立互斥量：读路径的查重/登记只锁键所属的一片，
+    // 最长连续持锁与候选总数解耦。对外保持与 std::unordered_set 相同的调用形状
+    // （size/empty/count/insert/erase/clear），因此调用方与测试无需感知分片。
+    // mark_dedup_ 与 pending_tasks_ **共用同一组片锁**，因此「复核两个集合 + 同时登记」
+    // 可以在一次片锁内原子完成，不需要回滚路径。
+    static constexpr std::size_t kDedupShardCount = 16; // 2 的幂，用位与取模
+    using DedupShardMutexes = std::array<std::mutex, kDedupShardCount>;
+
+    class ShardedKeySet {
+    public:
+        explicit ShardedKeySet(DedupShardMutexes &mutexes) : mutexes_(mutexes) {}
+
+        std::size_t size() const { return total_.load(std::memory_order_relaxed); }
+        bool empty() const { return size() == 0; }
+        std::size_t count(const DedupKey &key) const;
+        bool insert(const DedupKey &key);
+        std::size_t erase(const DedupKey &key);
+        void clear();
+
+        // 批级容量预留：一次原子操作为整批申请 want 个槽位，返回实际获批数（<= want）。
+        // 先占再退，因此并发批次也不会越过全局上限；未用完的槽位由 Release 归还。
+        std::size_t Reserve(std::size_t want, std::size_t capacity);
+        void Release(std::size_t count);
+
+        // 以下 *_Locked 要求调用方已持有该键所属片锁；total_ 由预留/归还负责，这里不动。
+        std::size_t CountLocked(const DedupKey &key) const { return sets_[ShardIndex(key)].count(key); }
+        void InsertLocked(const DedupKey &key) { sets_[ShardIndex(key)].insert(key); }
+
+        static std::size_t ShardIndex(const DedupKey &key) { return DedupKeyHash{}(key) & (kDedupShardCount - 1); }
+
+    private:
+        DedupShardMutexes &mutexes_;
+        std::array<std::unordered_set<DedupKey, DedupKeyHash>, kDedupShardCount> sets_;
+        std::atomic<std::size_t> total_{0};
     };
 
     // storage unique_name -> 本地墙钟 ms，表示该 storage 首次被「连续观察到」排空的时刻。
@@ -152,12 +193,9 @@ private:
         kDuplicate, // 已标记过（成功态是粘性的），不计入丢弃
         kDropped,   // 队列或去重表已满：丢弃且绝不阻塞
     };
-    EnqueueResult EnqueueTask(ReplicationTask task);
     // 终态失败/提交被拒清掉去重键让后续读重新触发；成功态与窗口过期保留（粘性），
     // 否则热块每次被读都会重新入队白白消耗提交准入。按源 location 精确清除。
     void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
-    // 深拷贝 src_specs 之前的廉价判重：已标记的热块直接跳过，避免重复读触发无谓拷贝与锁竞争。
-    bool IsMarked(const std::string &instance_id, int64_t block_key, const std::string &src_location_id) const;
     static DedupKey TaskKey(const ReplicationTask &task);
     void FinishTask(const ReplicationTask &task, bool keep_mark);
     bool RetryTask(ReplicationTask task, const char *reason);
@@ -185,14 +223,18 @@ private:
     mutable std::shared_mutex snapshot_mutex_;
     std::shared_ptr<const DrainingSnapshot> snapshot_;
 
-    // 同一把锁保护去重表与队列，保证「查重 + 入队 + 登记」是一个原子动作。
+    // 去重表与 pending 表各自分片加锁；队列仍是单一 FIFO，由 queue_mutex_ 保护。
+    // 「认领」（复核去重 + 容量预留 + pending 登记）在键所属分片内原子完成；入队是独立的
+    // 短临界区。安全性由「认领已独占该键」保证：并发批次看到 pending 里已有该键即跳过，
+    // 不会重复入队。
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
-    std::unordered_set<DedupKey, DedupKeyHash> mark_dedup_;
+    DedupShardMutexes dedup_mutexes_;
+    ShardedKeySet mark_dedup_{dedup_mutexes_};
     // Reserve queue capacity while tasks are being submitted, so retries cannot be displaced.
-    std::unordered_set<DedupKey, DedupKeyHash> pending_tasks_;
+    ShardedKeySet pending_tasks_{dedup_mutexes_};
     std::deque<ReplicationTask> queue_;
-    uint64_t generation_ = 0;
+    std::atomic<uint64_t> generation_{0};
 
     std::shared_ptr<LoopThread> snapshot_loop_;
     std::thread worker_thread_;
