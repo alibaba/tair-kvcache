@@ -119,8 +119,9 @@ public:
         auto group = std::make_shared<InstanceGroup>();
         group->cache_config_ = std::make_shared<CacheConfig>();
         group->cache_config_->meta_indexer_config_ = std::make_shared<MetaIndexerConfig>();
-        group->cache_config_->meta_indexer_config_->meta_storage_backend_config_->storage_type_ =
-            META_LOCAL_BACKEND_TYPE_STR;
+        const auto backend = group->cache_config_->meta_indexer_config_->GetMetaStorageBackendConfig();
+        backend->SetStorageType(META_LOCAL_BACKEND_TYPE_STR);
+        backend->SetStorageUri("local://?capacity_ratio=0.4");
         server_.registry_manager_->instance_group_configs_[kGroup] = group;
         server_.cache_manager_ = std::make_shared<CacheManager>(server_.metrics_registry_, server_.registry_manager_);
         ASSERT_TRUE(server_.cache_manager_->Init());

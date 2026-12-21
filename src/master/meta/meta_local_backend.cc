@@ -549,10 +549,6 @@ void SingleLocationRmwScratch::ReleaseRetainedHandles() noexcept {
 
 std::string MetaLocalBackend::GetStorageType() noexcept { return "local"; }
 
-size_t MetaLocalBackend::ClampCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
-    return ClampCacheCapacityBytes(configured_bytes, total_memory_bytes);
-}
-
 ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                                  const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
     if (instance_id.empty()) {
@@ -594,15 +590,7 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
         return EC_BADARGS;
     }
 
-    // Registry admission already resolved the host cap and automatic sharding together.
     const size_t capacity_bytes = sizing->EffectiveCapacityBytes();
-    if (capacity_bytes < capacity * kCacheMiB) {
-        KVCM_LOG_WARN("instance[%s] clamp local backend capacity from %zu bytes to %zu bytes based on system MemTotal",
-                      instance_id.c_str(),
-                      static_cast<size_t>(capacity * kCacheMiB),
-                      capacity_bytes);
-    }
-
     shard_mask_ = (1 << num_shard_bits) - 1;
     item_mutex_shard_mask_ = (uint32_t{1} << num_item_mutex_shard_bits) - 1;
     item_mutexes_.reset(new (std::nothrow) std::shared_mutex[item_mutex_shard_mask_ + 1]);

@@ -734,6 +734,8 @@ public:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         std::shared_ptr<MetricsRegistry> &metrics_registry = metrics_registry_;
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry);
+        registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+        registry_manager_->system_memory_probe_ = []() -> uint64_t { return 1024 * kCacheMiB; };
         std::shared_ptr<InstanceGroup> instance_group = std::make_shared<InstanceGroup>();
         auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
         instance_group->cache_config_ = std::make_shared<CacheConfig>();
@@ -760,7 +762,11 @@ public:
         // in real usage, we load startup config after recover
         StartupConfigLoader loader;
         loader.Init(registry_manager_);
-        loader.Load("");
+        EXPECT_TRUE(loader.Load(""));
+        // TestRegisterInstance keeps up to 41 indexes live within the 800 MiB budget.
+        const auto backend =
+            registry_manager_->GetCacheConfig("default")->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageUri("local://?capacity=16");
 
         EXPECT_EQ(EC_OK, cache_manager->DoRecover());
 
@@ -1180,7 +1186,6 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
 
 TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
-    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
     ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
     const auto failed = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
@@ -1202,7 +1207,6 @@ TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
 
 TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveFailure) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
-    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
     ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
 
@@ -1220,7 +1224,6 @@ TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveF
 
 TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRepair) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
-    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
     ASSERT_EQ(EC_OK, RegisterIndexInstance("pending"));
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "pending"));
@@ -1245,7 +1248,6 @@ TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRep
 
 TEST_F(CacheManagerTest, RegisterInstanceRechecksBudgetAfterRedisInitFailure) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
-    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     UpdateIndexBackend("redis", ""); // The empty URI fails before opening a connection.
     ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
     ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));

@@ -219,6 +219,16 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     };
     const auto backend =
         registry_manager_->GetCacheConfig("default")->meta_indexer_config()->GetMetaStorageBackendConfig();
+    backend->SetStorageUri("");
+    const auto defaults = get_group();
+    ASSERT_TRUE(defaults.has_cache_sizing());
+    EXPECT_TRUE(defaults.cache_sizing().capacity_auto());
+    EXPECT_TRUE(defaults.cache_sizing().num_shard_bits_auto());
+    EXPECT_FALSE(defaults.cache_sizing().has_capacity_mib());
+    EXPECT_FALSE(defaults.cache_sizing().has_num_shard_bits());
+    EXPECT_DOUBLE_EQ(0.75, defaults.cache_sizing().capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.90, defaults.cache_sizing().max_total_capacity_ratio());
+
     backend->SetStorageUri("local://?capacity=24&num_shard_bits=0");
     const auto fixed = get_group();
     ASSERT_TRUE(fixed.has_cache_sizing());

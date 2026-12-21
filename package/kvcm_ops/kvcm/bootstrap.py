@@ -107,9 +107,8 @@ META_STORAGE_URI_DEFAULTS = (
     ("retry_count", "3"),
 )
 
+# Leave omitted capacity and num_shard_bits to the Master, as for local storage.
 CACHED_META_STORAGE_URI_DEFAULTS = (
-    ("capacity", "65536"),
-    ("num_shard_bits", "15"),
     ("sample_times", "1024"),
     ("persistent_type", "async_redis"),
     ("cache_type", "local"),

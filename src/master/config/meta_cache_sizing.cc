@@ -1,6 +1,5 @@
 #include "src/master/config/meta_cache_sizing.h"
 
-#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -79,8 +78,7 @@ std::optional<MetaCacheSizing> MetaCacheBudget::LiveSizing() const {
         return std::nullopt; // An admission reservation is not a running LRU.
     }
     auto live = sizing_;
-    live.effective_capacity_bytes = cache->GetCapacity();
-    live.capacity_mib = live.effective_capacity_bytes / kCacheMiB;
+    live.capacity_mib = cache->GetCapacity() / kCacheMiB;
     live.shard_bits = cache->GetNumShardBits();
     return live;
 }
@@ -159,7 +157,7 @@ namespace {
 std::optional<MetaCacheSizing> ParsePolicy(const StandardUri &uri, bool stored, std::string &error) {
     MetaCacheSizing sizing;
     const auto capacity = uri.GetParam("capacity");
-    sizing.capacity_auto = capacity == "auto";
+    sizing.capacity_auto = !uri.HasParam("capacity") || capacity == "auto";
     if (uri.HasParam("capacity_ratio") && !ParseCapacityRatio(uri.GetParam("capacity_ratio"), sizing.capacity_ratio)) {
         if (!stored || sizing.capacity_auto) {
             error = "capacity_ratio must be a decimal in (0, 1] with at most 6 decimal places";
@@ -167,15 +165,15 @@ std::optional<MetaCacheSizing> ParsePolicy(const StandardUri &uri, bool stored, 
         }
         KVCM_LOG_WARN("ignoring malformed stored capacity_ratio for fixed capacity");
     }
-    if (!sizing.capacity_auto && uri.HasParam("capacity") &&
+    if (!sizing.capacity_auto &&
         (!ParseNumber(capacity, sizing.capacity_mib, stored, "capacity") || !sizing.capacity_mib ||
          sizing.capacity_mib > std::numeric_limits<size_t>::max() / kCacheMiB)) {
         error = "invalid local cache capacity in MiB";
         return std::nullopt;
     }
     const auto bits = uri.GetParam("num_shard_bits");
-    sizing.num_shard_bits_auto = bits == "auto";
-    if (!sizing.num_shard_bits_auto && uri.HasParam("num_shard_bits") &&
+    sizing.num_shard_bits_auto = !uri.HasParam("num_shard_bits") || bits == "auto";
+    if (!sizing.num_shard_bits_auto &&
         (!ParseNumber(bits, sizing.shard_bits, stored, "num_shard_bits") || sizing.shard_bits < 0 ||
          sizing.shard_bits > kMaxShardBits)) {
         error = "invalid local cache num_shard_bits, expected 0..19 or auto";
@@ -201,29 +199,15 @@ uint64_t ReadHostMemoryBytes() {
     return bytes;
 }
 
-uint64_t CacheMemoryLimitBytes(uint64_t cgroup_bytes, uint64_t total_memory_bytes) noexcept {
-    return total_memory_bytes == 0 ? cgroup_bytes : std::min(cgroup_bytes, total_memory_bytes);
-}
-
-size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
-    if (total_memory_bytes == 0) {
-        return configured_bytes;
+std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes) {
+    if (total_memory_bytes && (!cgroup_bytes || total_memory_bytes < *cgroup_bytes)) {
+        return total_memory_bytes;
     }
-    constexpr double kMaxHostMemoryRatio = 0.85;
-    const auto max_bytes = std::max<uint64_t>(1, CapacityBytes(total_memory_bytes, kMaxHostMemoryRatio));
-    return std::min<uint64_t>(configured_bytes, max_bytes);
+    return cgroup_bytes;
 }
 
-std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
-                                               std::optional<uint64_t> limit,
-                                               std::string &error,
-                                               uint64_t total_memory_bytes) {
+std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error) {
     if (sizing.capacity_auto) {
-        if (!limit) {
-            error = "capacity=auto requires a finite cgroup memory limit, configure capacity in MiB";
-            return std::nullopt;
-        }
-        const auto memory_bytes = CacheMemoryLimitBytes(*limit, total_memory_bytes);
         const uint64_t budget = CapacityBytes(memory_bytes, sizing.capacity_ratio) / kCacheMiB;
         if (budget == 0 || budget > std::numeric_limits<size_t>::max() / kCacheMiB) {
             error = "effective memory limit and capacity_ratio yield an invalid local cache capacity";
@@ -231,10 +215,9 @@ std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
         }
         sizing.capacity_mib = static_cast<size_t>(budget);
     }
-    sizing.effective_capacity_bytes = ClampCacheCapacityBytes(sizing.capacity_mib * kCacheMiB, total_memory_bytes);
     if (sizing.num_shard_bits_auto) {
         sizing.shard_bits = 0;
-        const auto target = sizing.effective_capacity_bytes / (kTargetShardMiB * kCacheMiB);
+        const auto target = sizing.capacity_mib / kTargetShardMiB;
         for (size_t count = target; count > 1 && sizing.shard_bits < kMaxShardBits; count >>= 1) {
             ++sizing.shard_bits;
         }
@@ -245,15 +228,28 @@ std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
 std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
                                                       MemoryLimitProbe probe,
                                                       uint64_t total_memory_bytes) {
-    std::optional<uint64_t> limit;
-    if (uri.GetParam("capacity") == "auto") {
-        limit = probe ? probe() : DetectCgroupMemoryLimit();
-    }
     std::string error;
     const auto policy = ParseSizingPolicy(uri, error);
-    auto sizing = policy ? CalculateSizing(*policy, limit, error, total_memory_bytes) : std::nullopt;
+    if (!policy) {
+        KVCM_LOG_ERROR("%s", error.c_str());
+        return std::nullopt;
+    }
+    const auto memory = CacheMemoryLimitBytes(probe ? probe() : DetectCgroupMemoryLimit(), total_memory_bytes);
+    if (!memory) {
+        KVCM_LOG_ERROR("cannot determine local index budget from cgroup or MemTotal");
+        return std::nullopt;
+    }
+    const auto sizing = CalculateSizing(*policy, *memory, error);
     if (!sizing) {
         KVCM_LOG_ERROR("%s", error.c_str());
+        return std::nullopt;
+    }
+    const auto allowed = CapacityBytes(*memory, kDefaultMaxTotalCapacityRatio);
+    if (sizing->EffectiveCapacityBytes() > allowed) {
+        KVCM_LOG_ERROR("standalone LRU capacity budget exceeded: requested=%zu MiB, allowed=%lu MiB",
+                       sizing->capacity_mib,
+                       allowed / kCacheMiB);
+        return std::nullopt;
     }
     return sizing;
 }

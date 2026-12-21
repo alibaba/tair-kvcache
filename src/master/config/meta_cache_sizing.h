@@ -12,6 +12,7 @@ namespace kv_cache_manager {
 class Cache;
 class StandardUri;
 
+// Fallbacks only for malformed numeric fields in legacy registry entries.
 inline constexpr size_t META_LOCAL_BACKEND_DEFAULT_CAPACITY = 64ULL * 1024;
 inline constexpr int32_t META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS = 15;
 inline constexpr double kDefaultMaxTotalCapacityRatio = 0.80;
@@ -24,11 +25,7 @@ struct MetaCacheSizing {
     bool num_shard_bits_auto = false;
     double capacity_ratio = 0.75; // Applies only when capacity_auto is true.
 
-    // Preserve the requested MiB for policy reporting. The host cap can fall between MiB boundaries.
-    size_t effective_capacity_bytes = 0;
-    size_t EffectiveCapacityBytes() const {
-        return effective_capacity_bytes ? effective_capacity_bytes : capacity_mib * kCacheMiB;
-    }
+    size_t EffectiveCapacityBytes() const { return capacity_mib * kCacheMiB; }
 };
 
 // Runtime only. Keep the admitted size while the index is being created or retired.
@@ -55,16 +52,13 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
 std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::string &error);
 // Only for existing registry entries. StandardUri has already kept the last value of each key.
 std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
-// A missing MemTotal (zero) leaves the cgroup limit unchanged.
 uint64_t ReadHostMemoryBytes();
-uint64_t CacheMemoryLimitBytes(uint64_t cgroup_bytes, uint64_t total_memory_bytes) noexcept;
-size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept;
-std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
-                                               std::optional<uint64_t> limit,
-                                               std::string &error,
-                                               uint64_t total_memory_bytes = 0);
+// Use the tighter available bound. A finite cgroup limit of zero is binding.
+std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes);
+std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error);
 
 using MemoryLimitProbe = std::optional<uint64_t> (*)();
+// Standalone backends have no registry reservation. Check their single index against the default budget.
 std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
                                                       MemoryLimitProbe probe = nullptr,
                                                       uint64_t total_memory_bytes = 0);

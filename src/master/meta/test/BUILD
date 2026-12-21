@@ -145,8 +145,9 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:meta_local_backend",
     ],
 )
@@ -212,8 +213,9 @@ cc_test(
     deps = [
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
         "//src/master/meta:meta_dummy_backend",

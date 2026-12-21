@@ -231,12 +231,12 @@ std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std:
 }
 
 std::optional<MetaCacheSizing> GroupSizing(const MetaIndexerConfig &config,
-                                           std::optional<uint64_t> limit,
+                                           std::optional<uint64_t> memory,
                                            std::string &error,
-                                           bool stored,
-                                           uint64_t total_memory_bytes) {
+                                           bool stored) {
     const auto policy = GroupPolicy(config, error, stored);
-    return policy ? CalculateSizing(*policy, limit, error, total_memory_bytes) : std::nullopt;
+    // Settings can be saved before memory is known. Admission always requires a verified budget.
+    return policy && memory ? CalculateSizing(*policy, *memory, error) : policy;
 }
 
 const MetaCacheBudget *InstanceBudget(const InstanceInfo &instance) {
@@ -270,13 +270,14 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
     const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
+    const auto memory = CacheMemoryLimitBytes(limit, host_bytes);
     // A metadata-only update need not rewrite a legacy URI. A new backend or URI must pass strict validation.
     const auto previous = current ? LocalIndexConfig(*current) : nullptr;
     const auto &backend = config->GetMetaStorageBackendConfig();
     const auto old_backend = previous ? previous->GetMetaStorageBackendConfig() : nullptr;
     const bool stored = old_backend && old_backend->GetStorageType() == backend->GetStorageType() &&
                         old_backend->GetStorageUri() == backend->GetStorageUri();
-    if (GroupSizing(*config, limit, error, stored, host_bytes)) {
+    if (GroupSizing(*config, memory, error, stored)) {
         return true;
     }
     if (stored || !current || !RemovalBlocksGroupChangeUnsafe(*current) || !IsCapacityOnlyUpdate(*current, group)) {
@@ -287,7 +288,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     WithoutCapacityParams(backend->GetStorageUri(), &query);
     error.clear();
     return ValidateCapacityQuery(query, error) && ParseSizingPolicy(StandardUri("local://" + query), error) &&
-           GroupSizing(*config, limit, error, /*stored=*/true, host_bytes).has_value();
+           GroupSizing(*config, memory, error, /*stored=*/true).has_value();
 }
 
 // Called under mutex_ before writing either registry record. Publish the reservation
@@ -305,11 +306,15 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
     const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
-    const auto sizing = GroupSizing(*config, limit, error, /*stored=*/true, host_bytes);
+    const auto memory = CacheMemoryLimitBytes(limit, host_bytes);
+    if (!memory) {
+        error = "cannot determine local index budget from cgroup or MemTotal";
+        return false;
+    }
+    const auto sizing = GroupSizing(*config, memory, error, /*stored=*/true);
     if (!sizing) {
         return false;
     }
-    bool any_auto = sizing->capacity_auto;
     uint64_t serving = 0;
     uint64_t reserved = 0;
     const auto count_budget = [&](const InstanceInfo &info, bool retired) {
@@ -321,11 +326,7 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
             serving = AddBytes(serving, *capacity);
         } else if (!retired) {
             reserved = AddBytes(reserved, budget->sizing().EffectiveCapacityBytes());
-        } else {
-            // Retrying registry cleanup cannot recreate a retired index.
-            return;
         }
-        any_auto |= budget->sizing().capacity_auto;
     };
     for (const auto &[_, active] : instance_infos_) {
         count_budget(*active, /*retired=*/false);
@@ -336,30 +337,23 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
     const uint64_t requested = sizing->EffectiveCapacityBytes();
     const auto existing = AddBytes(serving, reserved);
     const auto total = AddBytes(existing, requested);
-    if (!limit && any_auto) {
-        error = "cannot verify automatic cache budgets without a finite cgroup limit, "
-                "set a limit or use fixed capacities";
-        return false;
-    }
-    const auto allowed =
-        limit ? CapacityBytes(CacheMemoryLimitBytes(*limit, host_bytes), max_total_capacity_ratio_) : 0;
-    if (limit && total > allowed) {
+    const auto allowed = CapacityBytes(*memory, max_total_capacity_ratio_);
+    if (total > allowed) {
         std::ostringstream message;
         message << "LRU capacity budget exceeded (OOM risk): existing=" << existing / kCacheMiB
                 << " MiB (serving=" << serving / kCacheMiB << ", reserved=" << reserved / kCacheMiB
                 << "), requested=" << requested / kCacheMiB << " MiB, total=" << total / kCacheMiB
-                << " MiB, allowed=" << allowed / kCacheMiB << " MiB, container=" << *limit / kCacheMiB << " MiB";
-        if (host_bytes && host_bytes < *limit) {
+                << " MiB, allowed=" << allowed / kCacheMiB << " MiB";
+        if (limit) {
+            message << ", container=" << *limit / kCacheMiB << " MiB";
+        }
+        if (host_bytes && (!limit || host_bytes < *limit)) {
             message << ", MemTotal=" << host_bytes / kCacheMiB << " MiB";
         }
         message << ", max_total_capacity_ratio=" << max_total_capacity_ratio_
                 << ". Reduce capacity_ratio or fixed capacity and rebuild existing indexes to apply changes.";
-        if (any_auto) {
-            error = message.str();
-            return false;
-        }
-        KVCM_LOG_WARN(
-            "allowing fixed capacity for instance[%s]: %s", instance.instance_id().c_str(), message.str().c_str());
+        error = message.str();
+        return false;
     }
     auto prepared = std::make_shared<MetaIndexerConfig>(*config);
     auto backend = std::make_shared<MetaStorageBackendConfig>(*config->GetMetaStorageBackendConfig());
