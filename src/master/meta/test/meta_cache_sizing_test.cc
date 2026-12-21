@@ -222,6 +222,24 @@ TEST_F(MetaCacheSizingTest, RatioIsPerInstanceAndRoundedDownInMiB) {
     EXPECT_EQ(UINT64_MAX, CapacityBytes(UINT64_MAX, 1.0));
 }
 
+TEST_F(MetaCacheSizingTest, AutoCapacityUsesSmallerLimitBeforeApplyingRatio) {
+    constexpr uint64_t kGiB = 1024 * kMiB;
+    const StandardUri uri("local://?capacity=auto&num_shard_bits=auto");
+    const auto probe = []() -> std::optional<uint64_t> { return 64 * kGiB; };
+    const auto host_limited = ResolveMetaCacheSizing(uri, probe, 20 * kGiB);
+    ASSERT_TRUE(host_limited);
+    EXPECT_EQ(15 * kGiB, host_limited->EffectiveCapacityBytes());
+    EXPECT_EQ(12, host_limited->shard_bits);
+    for (const uint64_t host_bytes : {uint64_t{0}, 128 * kGiB}) {
+        const auto container_limited = ResolveMetaCacheSizing(uri, probe, host_bytes);
+        ASSERT_TRUE(container_limited);
+        EXPECT_EQ(48 * kGiB, container_limited->EffectiveCapacityBytes());
+    }
+    const auto unlimited = []() -> std::optional<uint64_t> { return std::nullopt; };
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, unlimited, 20 * kGiB));
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, probe, kMiB));
+}
+
 TEST_F(MetaCacheSizingTest, HostLimitPrecedesAutomaticSharding) {
     constexpr uint64_t kGiB = 1024 * kMiB;
     const auto sized = ResolveMetaCacheSizing(

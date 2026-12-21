@@ -88,6 +88,8 @@ void RegistryManagerLocalBackendTest::SetUp() {
 
 bool RegistryManagerLocalBackendTest::InitRegistryManager(const std::string &uri) {
     registry_manager_ = std::make_shared<RegistryManager>(uri, metrics_registry_);
+    // Keep simulated container limits independent of the test runner's MemTotal.
+    registry_manager_->system_memory_probe_ = []() -> uint64_t { return 8 * 1024 * kCacheMiB; };
     return registry_manager_->Init();
 }
 
@@ -537,6 +539,34 @@ TEST_F(RegistryManagerLocalBackendTest, LiveCapacityReplacesReservationAcrossGro
     EXPECT_EQ(EC_OK, TryRegister("two", "b"));
     cache.reset();
     EXPECT_FALSE(registry_manager_->GetInstanceCacheSizing(*instance));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, HostMemoryBoundsAutomaticCapacityAndTotalBudget) {
+    constexpr uint64_t kGiB = 1024 * kCacheMiB;
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=host_budget"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 64 * kGiB; };
+    registry_manager_->system_memory_probe_ = []() -> uint64_t { return 20 * kGiB; };
+    CreateInstanceGroup("default");
+    UpdateSizing("default", "capacity=auto");
+    ASSERT_EQ(EC_OK, TryRegister("default", "a"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
+    ASSERT_TRUE(instance);
+    ASSERT_TRUE(instance->runtime_index_config());
+    const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    ASSERT_TRUE(budget);
+    EXPECT_EQ(15 * kGiB, budget->sizing().EffectiveCapacityBytes());
+    EXPECT_EQ(12, budget->sizing().shard_bits);
+    EXPECT_EQ(EC_BADARGS, TryRegister("default", "b"));
+
+    // The remaining 5% of host memory fits exactly, including after registry recovery.
+    CreateInstanceGroup("small");
+    UpdateSizing("small", "capacity=auto&capacity_ratio=0.05");
+    ASSERT_EQ(EC_OK, TryRegister("small", "c"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "a"));
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "c"));
+    EXPECT_EQ(EC_BADARGS, TryRegister("small", "d"));
 }
 
 TEST_F(RegistryManagerLocalBackendTest, ClampedReservationsRecoverInEitherOrder) {

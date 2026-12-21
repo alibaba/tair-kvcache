@@ -234,7 +234,7 @@ std::optional<MetaCacheSizing> GroupSizing(const MetaIndexerConfig &config,
                                            std::optional<uint64_t> limit,
                                            std::string &error,
                                            bool stored,
-                                           uint64_t total_memory_bytes = 0) {
+                                           uint64_t total_memory_bytes) {
     const auto policy = GroupPolicy(config, error, stored);
     return policy ? CalculateSizing(*policy, limit, error, total_memory_bytes) : std::nullopt;
 }
@@ -269,13 +269,14 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
         return true;
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
+    const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
     // A metadata-only update need not rewrite a legacy URI. A new backend or URI must pass strict validation.
     const auto previous = current ? LocalIndexConfig(*current) : nullptr;
     const auto &backend = config->GetMetaStorageBackendConfig();
     const auto old_backend = previous ? previous->GetMetaStorageBackendConfig() : nullptr;
     const bool stored = old_backend && old_backend->GetStorageType() == backend->GetStorageType() &&
                         old_backend->GetStorageUri() == backend->GetStorageUri();
-    if (GroupSizing(*config, limit, error, stored)) {
+    if (GroupSizing(*config, limit, error, stored, host_bytes)) {
         return true;
     }
     if (stored || !current || !RemovalBlocksGroupChangeUnsafe(*current) || !IsCapacityOnlyUpdate(*current, group)) {
@@ -286,7 +287,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     WithoutCapacityParams(backend->GetStorageUri(), &query);
     error.clear();
     return ValidateCapacityQuery(query, error) && ParseSizingPolicy(StandardUri("local://" + query), error) &&
-           GroupSizing(*config, limit, error, /*stored=*/true).has_value();
+           GroupSizing(*config, limit, error, /*stored=*/true, host_bytes).has_value();
 }
 
 // Called under mutex_ before writing either registry record. Publish the reservation
@@ -340,14 +341,18 @@ bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
                 "set a limit or use fixed capacities";
         return false;
     }
-    if (limit && total > CapacityBytes(*limit, max_total_capacity_ratio_)) {
+    const auto allowed =
+        limit ? CapacityBytes(CacheMemoryLimitBytes(*limit, host_bytes), max_total_capacity_ratio_) : 0;
+    if (limit && total > allowed) {
         std::ostringstream message;
         message << "LRU capacity budget exceeded (OOM risk): existing=" << existing / kCacheMiB
                 << " MiB (serving=" << serving / kCacheMiB << ", reserved=" << reserved / kCacheMiB
                 << "), requested=" << requested / kCacheMiB << " MiB, total=" << total / kCacheMiB
-                << " MiB, allowed=" << CapacityBytes(*limit, max_total_capacity_ratio_) / kCacheMiB
-                << " MiB, container=" << *limit / kCacheMiB
-                << " MiB, max_total_capacity_ratio=" << max_total_capacity_ratio_
+                << " MiB, allowed=" << allowed / kCacheMiB << " MiB, container=" << *limit / kCacheMiB << " MiB";
+        if (host_bytes && host_bytes < *limit) {
+            message << ", MemTotal=" << host_bytes / kCacheMiB << " MiB";
+        }
+        message << ", max_total_capacity_ratio=" << max_total_capacity_ratio_
                 << ". Reduce capacity_ratio or fixed capacity and rebuild existing indexes to apply changes.";
         if (any_auto) {
             error = message.str();

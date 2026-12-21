@@ -196,9 +196,13 @@ std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, s
 uint64_t ReadHostMemoryBytes() {
     uint64_t bytes = 0;
     if (!ReadSystemTotalMemoryBytes(kProcMemInfoPath, bytes)) {
-        KVCM_LOG_WARN("failed to read system MemTotal from %s, keeping configured capacity", kProcMemInfoPath);
+        KVCM_LOG_WARN("failed to read system MemTotal from %s, skipping host memory limits", kProcMemInfoPath);
     }
     return bytes;
+}
+
+uint64_t CacheMemoryLimitBytes(uint64_t cgroup_bytes, uint64_t total_memory_bytes) noexcept {
+    return total_memory_bytes == 0 ? cgroup_bytes : std::min(cgroup_bytes, total_memory_bytes);
 }
 
 size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
@@ -219,9 +223,10 @@ std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
             error = "capacity=auto requires a finite cgroup memory limit, configure capacity in MiB";
             return std::nullopt;
         }
-        const uint64_t budget = CapacityBytes(*limit, sizing.capacity_ratio) / kCacheMiB;
+        const auto memory_bytes = CacheMemoryLimitBytes(*limit, total_memory_bytes);
+        const uint64_t budget = CapacityBytes(memory_bytes, sizing.capacity_ratio) / kCacheMiB;
         if (budget == 0 || budget > std::numeric_limits<size_t>::max() / kCacheMiB) {
-            error = "cgroup memory limit and capacity_ratio yield an invalid local cache capacity";
+            error = "effective memory limit and capacity_ratio yield an invalid local cache capacity";
             return std::nullopt;
         }
         sizing.capacity_mib = static_cast<size_t>(budget);

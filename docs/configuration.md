@@ -513,12 +513,14 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 | 配置位置 | 参数 | 作用 |
 | --- | --- | --- |
-| 实例组存储 URI | `capacity=auto` | 取 Linux cgroup v1/v2 能探测到的最小有限内存上限乘以 `capacity_ratio`，向下取整到 MiB。没有有限上限或结果不足 1 MiB 时拒绝。 |
+| 实例组存储 URI | `capacity=auto` | 按下述内存基数乘以 `capacity_ratio`，向下取整到 MiB。没有有限的 cgroup 内存上限或结果不足 1 MiB 时拒绝。 |
 | 实例组存储 URI | `capacity_ratio=0.75` | 每个实例单独使用该比例，默认 0.75。固定容量时忽略此比例。 |
 | 实例组存储 URI | `num_shard_bits=auto` | 按每片至少 2 MiB 选择最大的分片位数，范围 0～19。容量不足 2 MiB 时使用一片。 |
 | Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 该 Master 所有实例组共用的本地索引总预算比例，默认 0.80。 |
 
-两个比例均取大于 0 且不超过 1 的十进制数，最多六位小数。例如在 512 GiB 限额下，默认自动容量为 393216 MiB，自动分片为 17 位（131072 片）。若要在同一 Master 上运行两个等容量实例，可分别使用 `capacity=auto&capacity_ratio=0.40&num_shard_bits=auto`，两者之和正好等于默认总预算。
+自动容量和 Master 总预算都以 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值为基数。读不到 `MemTotal` 时沿用 cgroup 上限。例如 cgroup 限额为 64 GiB、`MemTotal` 为 20 GiB 时，默认单实例自动容量为 15 GiB，总预算为 16 GiB。
+
+两个比例均取大于 0 且不超过 1 的十进制数，最多六位小数。例如在 512 GiB 内存基数下，默认自动容量为 393216 MiB，自动分片为 17 位（131072 片）。若要在同一 Master 上运行两个等容量实例，可分别使用 `capacity=auto&capacity_ratio=0.40&num_shard_bits=auto`，两者之和正好等于默认总预算。
 
 cgroup v1 还会读取当前组 `memory.stat` 中的 `hierarchical_memory_limit`，以识别挂载点外的父级限制。固定容量和自动容量都受系统 `MemTotal` 的 85% 上限约束。预算预留、自动分片和 LRU 创建使用同一份裁剪后的字节数。手动指定的分片位数保持不变。
 

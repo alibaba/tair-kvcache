@@ -55,8 +55,9 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
 std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::string &error);
 // Only for existing registry entries. StandardUri has already kept the last value of each key.
 std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
-// A zero MemTotal preserves the requested size when the host limit is unavailable.
+// A missing MemTotal (zero) leaves the cgroup limit unchanged.
 uint64_t ReadHostMemoryBytes();
+uint64_t CacheMemoryLimitBytes(uint64_t cgroup_bytes, uint64_t total_memory_bytes) noexcept;
 size_t ClampCacheCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept;
 std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing,
                                                std::optional<uint64_t> limit,
