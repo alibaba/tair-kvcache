@@ -1854,14 +1854,25 @@ TEST_F(FreeBusyDeleteTest, FixedTrimTakesAvailablePrefixUnderRetryMemoryPressure
         return admission->ReserveTrim(page, start, admission->Generation(), end, trim, {}, false);
     };
     auto first = std::async(std::launch::async, reserve, 0);
-    // Release the competing reservation even if the old implementation waits for the whole page.
-    EXPECT_EQ(std::future_status::ready, first.wait_for(std::chrono::seconds(2)));
-    gc->Finish();
+    if (first.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        admission->SetPaused(true);
+        FAIL() << "Fixed Trim waited for the whole page";
+    }
     ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, first.get());
     ASSERT_EQ(2u, end);
-    trim->Finish();
-    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, reserve(end));
+
+    // GC and the admitted prefix hold the entire budget. The last item waits for GC to finish.
+    auto prefix = std::move(trim);
+    auto wait_count = metrics_registry_->GetCounter("delete_admission.trim_wait_count");
+    auto last = std::async(std::launch::async, reserve, end);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!wait_count.Get() && std::chrono::steady_clock::now() < deadline &&
+           last.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {}
+    EXPECT_EQ(1u, wait_count.Get());
+    gc->Finish();
+    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, last.get());
     EXPECT_EQ(3u, end);
+    prefix->Finish();
     trim->Finish();
     EXPECT_EQ(0u, admission->resources->reserved.load());
 }
