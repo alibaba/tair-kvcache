@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/master/common/lite_thread_pool.h"
 #include "src/master/common/request_context.h"
 #include "src/master/data_storage/data_storage_backend.h"
 
@@ -129,8 +129,11 @@ public:
 private:
     std::shared_ptr<DataStorageBackend> CreateStorageBackend(const DataStorageType &type);
     std::string ToString(DataStorageType type);
-    using OpenResult = std::pair<ErrorCode, std::unique_ptr<PreparedStorage>>;
-    std::future<OpenResult> StartOpen(const StorageConfig &config, const std::string &trace);
+    struct Opening {
+        PreparedStorage candidate;
+        std::future<ErrorCode> result;
+    };
+    std::shared_ptr<Opening> StartOpen(const StorageConfig &config, const std::string &trace);
     void RetryPending(std::chrono::steady_clock::time_point deadline);
     void StopRetries();
     ErrorCode SetEnabled(const std::string &name, bool enabled);
@@ -140,14 +143,14 @@ private:
     // stroage unique name -> storage_backend
     std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
-    // Each future belongs only to its entry. Erasing it discards any late result.
+    // Each attempt belongs to one entry. Erasing it cancels queued work and discards late results.
     struct Pending {
         StorageConfig config;
-        std::future<OpenResult> result;
+        std::shared_ptr<Opening> opening;
         std::chrono::steady_clock::time_point retry_at{};
     };
     std::map<std::string, Pending> pending_;
-    std::shared_ptr<std::atomic<int>> opening_ = std::make_shared<std::atomic<int>>(0);
+    LiteThreadPool open_pool_{16, 16};
     std::condition_variable_any retry_cv_;
     std::thread retry_thread_;
     bool stopping_ = false;

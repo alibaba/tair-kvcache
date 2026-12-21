@@ -245,6 +245,81 @@ TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutat
     gate.reset();
 }
 
+TEST_F(DataStorageManagerTest, SaturationIsBoundedAcrossElectionsAndQueuedStaleOpensNeverRun) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    Stub stub;
+    stub.set(CreateStorageBackendExtension, NewDelayedBackend);
+    gate = std::make_shared<OpenGate>();
+    auto config = [](const std::string &name) {
+        auto spec = std::make_shared<DummyStorageSpec>();
+        spec->set_root_path("memory://");
+        return StorageConfig(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, name, spec);
+    };
+    DataStorageManager manager(metrics_registry_);
+    std::vector<StorageConfig> configs;
+    for (int i = 0; i < 16; ++i) {
+        configs.push_back(config("old-" + std::to_string(i)));
+    }
+    manager.RestoreStorages(configs);
+    EXPECT_EQ(16, gate->waiting);
+    auto begin = Clock::now();
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    // All workers are still in the SDK. The next term fills the bounded queue.
+    manager.RestoreStorages(configs);
+    RequestContext ctx("admin");
+    DataStorageManager::PreparedStorage rejected;
+    EXPECT_EQ(EC_ERROR, manager.PrepareStorage(&ctx, config("overflow"), rejected));
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+    manager.RestoreStorages({config("healthy")});
+    ASSERT_TRUE(manager.GetStorageConfig("healthy"));
+    EXPECT_FALSE(manager.GetDataStorageBackend("healthy"));
+    EXPECT_LT(Clock::now() - begin, 2s);
+    gate->resume.set_value();
+    const auto deadline = Clock::now() + 3s;
+    while (gate->closed < 16 && Clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    {
+        std::unique_lock lock(manager.rw_lock_);
+        manager.pending_.at("healthy").retry_at = {};
+    }
+    while (!manager.GetDataStorageBackend("healthy") && Clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_TRUE(manager.GetDataStorageBackend("healthy"));
+    EXPECT_EQ(EC_OK, manager.DoCleanup());
+    manager.open_pool_.Stop();
+    EXPECT_EQ(16, gate->waiting);
+    EXPECT_EQ(16, gate->closed);
+    gate.reset();
+}
+
+TEST_F(DataStorageManagerTest, DemotionReturnsButDestructionJoinsRunningOpens) {
+    using namespace std::chrono_literals;
+    Stub stub;
+    stub.set(CreateStorageBackendExtension, NewDelayedBackend);
+    gate = std::make_shared<OpenGate>();
+    auto manager = std::make_unique<DataStorageManager>(metrics_registry_);
+    auto spec = std::make_shared<DummyStorageSpec>();
+    spec->set_root_path("memory://");
+    manager->RestoreStorages({StorageConfig(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, "old", spec)});
+    ASSERT_EQ(1, gate->waiting);
+    ASSERT_EQ(EC_OK, manager->DoCleanup());
+    std::promise<void> destroying;
+    auto exit = std::async(std::launch::async, [&] {
+        destroying.set_value();
+        manager.reset();
+    });
+    destroying.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout, exit.wait_for(50ms));
+    gate->resume.set_value();
+    EXPECT_EQ(std::future_status::ready, exit.wait_for(2s));
+    exit.get();
+    EXPECT_EQ(1, gate->closed);
+    gate.reset();
+}
+
 TEST_F(DataStorageManagerTest, CapacitySnapshotsReadBackendCacheAndResetOnRemoval) {
     DataStorageManager manager(metrics_registry_);
     auto backend = std::make_shared<CapacityBackend>(metrics_registry_);

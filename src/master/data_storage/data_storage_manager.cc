@@ -159,18 +159,21 @@ DataStorageManager::PreparedStorage::~PreparedStorage() {
     }
 }
 
-// An SDK Open may outlive its caller. Never capture the manager or a request
-// context. Unlike std::async, dropping this future cannot join a blocked Open.
-// The limit includes abandoned opens from previous elections.
-std::future<DataStorageManager::OpenResult> DataStorageManager::StartOpen(const StorageConfig &config,
-                                                                          const std::string &trace) {
+// Keep the pool across elections. Only an already running Open can outlive
+// its entry, and it owns neither the manager nor a request context.
+std::shared_ptr<DataStorageManager::Opening> DataStorageManager::StartOpen(const StorageConfig &config,
+                                                                           const std::string &trace) {
     auto backend = CreateStorageBackend(config.type());
     if (!backend) {
         KVCM_LOG_WARN("Cannot create storage [%s]", config.global_unique_name().c_str());
         return {};
     }
-    std::packaged_task<OpenResult()> task([backend, config, trace, count = opening_] {
-        auto prepared = std::make_unique<PreparedStorage>();
+    auto attempt = std::make_shared<Opening>();
+    auto result = open_pool_.Submit([weak = std::weak_ptr(attempt), backend, config, trace] {
+        auto active = weak.lock();
+        if (!active) {
+            return EC_ERROR;
+        }
         ErrorCode ec = EC_ERROR;
         try {
             ec = backend->Open(config, trace);
@@ -178,37 +181,29 @@ std::future<DataStorageManager::OpenResult> DataStorageManager::StartOpen(const 
             KVCM_LOG_ERROR("Storage [%s] threw during Open", config.global_unique_name().c_str());
         }
         if (ec == EC_OK || backend->IsOpen()) {
-            prepared->backend = backend;
+            active->candidate.backend = backend;
         }
-        --*count;
-        return OpenResult{ec, std::move(prepared)};
+        return ec;
     });
-    auto result = task.get_future();
-    if (opening_->fetch_add(1) >= 16) {
-        --*opening_;
+    if (!result) {
         return {};
     }
-    try {
-        std::thread(std::move(task)).detach();
-    } catch (const std::system_error &) {
-        --*opening_;
-        return {};
-    }
-    return result;
+    attempt->result = std::move(*result);
+    return attempt;
 }
 
 ErrorCode
 DataStorageManager::PrepareStorage(RequestContext *ctx, const StorageConfig &config, PreparedStorage &prepared) {
     auto open = StartOpen(config, ctx->trace_id());
-    if (!open.valid()) {
+    if (!open) {
         return EC_ERROR;
     }
-    if (open.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+    if (open->result.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
         return EC_TIMEOUT;
     }
-    auto [ec, candidate] = open.get();
+    auto ec = open->result.get();
     if (ec == EC_OK) {
-        prepared.backend = std::move(candidate->backend);
+        prepared.backend = std::move(open->candidate.backend);
     }
     return ec;
 }
@@ -248,20 +243,21 @@ void DataStorageManager::RestoreStorages(const std::vector<StorageConfig> &confi
 void DataStorageManager::RetryPending(std::chrono::steady_clock::time_point deadline) {
     for (auto it = pending_.begin(); it != pending_.end();) {
         auto &[name, entry] = *it;
-        if (!entry.result.valid() && entry.retry_at <= std::chrono::steady_clock::now()) {
-            entry.result = StartOpen(entry.config, "storage_retry");
+        if (!entry.opening && entry.retry_at <= std::chrono::steady_clock::now()) {
+            entry.opening = StartOpen(entry.config, "storage_retry");
         }
-        if (entry.result.valid()) {
-            if (entry.result.wait_until(deadline) != std::future_status::ready) {
+        if (entry.opening) {
+            if (entry.opening->result.wait_until(deadline) != std::future_status::ready) {
                 ++it;
                 continue;
             }
-            auto [ec, prepared] = entry.result.get();
-            if (ec == EC_OK) {
+            auto finished = std::move(entry.opening);
+            if (finished->result.get() == EC_OK) {
+                auto &backend = finished->candidate.backend;
                 if (!entry.config.is_available()) {
-                    prepared->backend->SetEnabled(false);
+                    backend->SetEnabled(false);
                 }
-                storage_map_[name] = std::move(prepared->backend);
+                storage_map_[name] = std::move(backend);
                 it = pending_.erase(it);
                 continue;
             }

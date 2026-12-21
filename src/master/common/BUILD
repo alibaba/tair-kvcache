@@ -3,6 +3,12 @@ load("//bazel:version.bzl", "version_info_cc")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "lite_thread_pool",
+    srcs = ["lite_thread_pool.cc"],
+    hdrs = ["lite_thread_pool.h"],
+)
+
+cc_library(
     name = "bounded_parallel",
     hdrs = ["bounded_parallel.h"],
     deps = [
