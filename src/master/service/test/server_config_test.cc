@@ -68,6 +68,40 @@ TEST_F(ServerConfigTest, MetadataReplicationRequiresExplicitBootstrapAndRedis) {
     EXPECT_FALSE(config.Check());
 }
 
+TEST_F(ServerConfigTest, MetadataReplicationValidatesStaticMultiStandbyTopology) {
+    auto settings = ReplicationSettings();
+    settings.erase("kvcm.meta_replication.peer_endpoint");
+    settings["kvcm.meta_replication.members"] = "node0:6380,node1:6381,node2:6382,node3:6383";
+    settings["kvcm.meta_replication.local_slot"] = "2";
+    settings["kvcm.meta_replication.worker_count"] = "3";
+    settings["kvcm.service.advertised_host"] = "node2";
+    settings["kvcm.service.rpc_port"] = "6382";
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    ASSERT_TRUE(config.MetaReplicationLocalSlot());
+    EXPECT_EQ(2, *config.MetaReplicationLocalSlot());
+    EXPECT_EQ(settings["kvcm.meta_replication.members"], config.MetaReplicationTopologyId());
+
+    for (const auto &[key, value] : std::vector<std::pair<std::string, std::string>>{
+             {"kvcm.meta_replication.local_slot", "1"},
+             {"kvcm.meta_replication.worker_count", "2"},
+             {"kvcm.meta_replication.peer_endpoint", "node1:6381"},
+             {"kvcm.meta_recovery.enabled", "false"}}) {
+        auto invalid = settings;
+        invalid[key] = value;
+        ASSERT_TRUE(config.Parse("", invalid));
+        EXPECT_FALSE(config.Check());
+    }
+    for (const auto *members : {"node0:6380,node0:6380,node2:6382,node3:6383",
+                                "node0:6380,node1:6381,node2:6382,node3:6383,",
+                                "node0:6380,node1:6381,node2:0,node3:6383"}) {
+        auto invalid = settings;
+        invalid["kvcm.meta_replication.members"] = members;
+        EXPECT_FALSE(config.Parse("", invalid));
+    }
+}
+
 TEST_F(ServerConfigTest, MetadataReplicationRejectsKvMetaWhileOrdinaryKvMetaRemainsSupported) {
     ServerConfig config;
     auto settings = ReplicationSettings();

@@ -73,12 +73,19 @@ message Mutation {
     repeated bytes erase_fields = 4;
 }
 
+// 多备建流时绑定目标；单备协议不携带该字段。
+message ReplicaTarget {
+    string topology_id = 1;
+    uint32 slot = 2;
+}
+
 message OpenSessionRequest {
     Origin origin = 1;
     bool requires_existing_baseline = 2;
     bool recovery_required = 3;
     string replica_session_id = 4;
     string replica_process_id = 5;
+    ReplicaTarget target = 6;
 }
 
 message OpenSessionResponse {
@@ -87,6 +94,9 @@ message OpenSessionResponse {
     string replica_process_id = 3;
     repeated LaneProgress lanes = 4;
     BackupStatus backup = 5;
+    ReplicaTarget target = 6;
+    string replica_copy_id = 7;
+    string replica_owner = 8;
 }
 
 message ApplyBatchRequest {
@@ -122,6 +132,7 @@ message PrepareRecoveryRequest {
     string receiver_endpoint = 3;
     string receiver_process_id = 4;
     string request_id = 5;
+    ReplicaTarget target = 6;
 }
 
 message RecoveryInstance {
@@ -135,6 +146,7 @@ message PrepareRecoveryResponse {
     Status status = 1;
     string recovery_token = 2;
     repeated RecoveryInstance instances = 3;
+    ReplicaTarget target = 4;
 }
 
 message RecoveryManifestRequest {

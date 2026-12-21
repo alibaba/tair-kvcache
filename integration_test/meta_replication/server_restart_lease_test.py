@@ -7,7 +7,9 @@ import time
 import unittest
 
 from integration_test.meta_replication import server_failover_test as failover
-from integration_test.meta_replication.server_replication_test import ServerReplicationTestBase
+from integration_test.meta_replication.server_replication_test import (
+    MultiStandbyReplicationTestBase, ServerReplicationTestBase,
+)
 
 
 class ServerRestartLeaseTest(ServerReplicationTestBase):
@@ -118,7 +120,7 @@ class ServerRestartLeaseTest(ServerReplicationTestBase):
         observed = time.monotonic()
         remaining_ms = self.redis.command("PTTL", self._lock_key())
         self.assertGreater(remaining_ms, self.lease_ms // 2)
-        self._start(1)
+        self._start(1, {"kvcm.meta_recovery.retry_interval_ms": 100})
         self._wait(lambda: self._status(self._post(1, "listStorage")) == "SERVER_NOT_LEADER")
         self.assertEqual(old_owner, self._lock_owner())
         self._assert_write_rejected(0, self.KEY + 3)
@@ -126,7 +128,9 @@ class ServerRestartLeaseTest(ServerReplicationTestBase):
         self.assertGreaterEqual((time.monotonic() - observed) * 1000, remaining_ms - 2)
         self.assertNotEqual(old_owner, self._lock_owner())
         self.assertEqual(expected, self._query(0, self.KEY)["locations"])
-        self._write(0, self.KEY + 1)
+        fresh = self._write(0, self.KEY + 1)
+        self._wait_readable_standby(1)
+        self._wait(lambda: self._query(1, self.KEY + 1).get("locations") == fresh)
 
     def test_paused_primary_keeps_lease_when_another_process_uses_its_guard_file(self):
         self._start(1)
@@ -180,6 +184,31 @@ class ServerRestartLeaseTest(ServerReplicationTestBase):
         self._wait(lambda: self._status(self._post(1, "listStorage")) == "SERVER_NOT_LEADER")
         self.assertEqual(new_owner, self._lock_owner())
         self._write(0, self.KEY + 1)
+
+
+class MultiStandbyRestartLeaseTest(MultiStandbyReplicationTestBase):
+    node_count = 4
+    lease_ms = 3000
+
+    def test_restart_at_previous_ready_endpoint_recovers_from_new_primary(self):
+        record = self.root / "primary.lease"
+        settings = {"kvcm.meta_replication.restart_lease_file": record,
+                    "kvcm.meta_recovery.retry_interval_ms": 100}
+        self._start_member(0, settings)
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
+        for node in range(1, self.node_count):
+            self._start_member(node)
+            self._wait_readable_standby(node)
+        expected = self._write_replicated(0, self.KEY)
+
+        primary = self.processes.pop(0)
+        primary.kill()
+        primary.wait(timeout=5)
+        record.unlink()
+        self._start_member(0, settings)
+        leader = self._wait_leader()
+        self.assertNotEqual(0, leader)
+        self._verify_group(leader, self.KEY, expected)
 
 
 if __name__ == "__main__":

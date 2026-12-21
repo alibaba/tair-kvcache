@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <grpcpp/grpcpp.h>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 
@@ -129,7 +131,7 @@ protected:
         ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
     }
 
-    void CreateReceiver() {
+    void CreateReceiver(std::optional<uint32_t> slot = std::nullopt) {
         Controller::Callbacks receiver_callbacks;
         receiver_callbacks.validate_source = [this](const auto &) {
             ++open_calls_;
@@ -155,6 +157,10 @@ protected:
         receiver_callbacks.get_progress = [this](const auto &id) { return store_->GetProgress(id); };
         receiver_callbacks.get_backup_status = [this](const auto &id) { return store_->GetBackupStatus(id); };
         auto options = Options();
+        options.local_slot = slot;
+        if (slot) {
+            options.topology_id = "checkpoint-test";
+        }
         receiver_ = std::make_unique<Controller>(options, std::move(receiver_callbacks));
         auto receiver_recovery = RecoveryCallbacks();
         receiver_->SetRecoveryCallbacks(std::move(receiver_recovery));
@@ -177,6 +183,7 @@ protected:
 
     Controller::RecoveryCallbacks RecoveryCallbacks() {
         Controller::RecoveryCallbacks callbacks;
+        callbacks.can_retry_prepare = [this] { return retry_prepare_.load(); };
         callbacks.validate_recovery_source = [this](const auto &origin) {
             return authorized_.load() && origin.history_id == origin_.history_id &&
                    origin.source_id == origin_.source_id && origin.leader_epoch == origin_.leader_epoch;
@@ -264,6 +271,7 @@ protected:
     std::atomic<unsigned> open_calls_{0};
     std::atomic<unsigned> store_open_calls_{0};
     std::atomic<bool> allow_initial_source_{false};
+    std::atomic<bool> retry_prepare_{true};
     std::atomic<bool> authorized_{true};
     std::atomic<bool> stream_authorized_{true};
     std::atomic<unsigned> exports_{0};
@@ -362,6 +370,80 @@ TEST_F(MetadataBootstrapTest, LegacySourceFailsBeforeInstallingAnyBaseline) {
     EXPECT_EQ(0, store_open_calls_.load());
 }
 
+TEST_F(MetadataBootstrapTest, FrozenHotCopySurvivesRejectedPrepareUntilRetryIsAdmitted) {
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return Complete() && !receiver_->GetRecoverySnapshot().finishing; }));
+    std::vector<MetadataReplicationOrigin> hot;
+    ASSERT_EQ(EC_OK, store_->GetHotOrigins(hot));
+    ASSERT_TRUE(receiver_->HasHealthyReceiverStreams(hot));
+    ASSERT_NE(0, receiver_->ReceiverReadGeneration());
+
+    struct Peer final : wire::MetadataReplicationService::Service {
+        MetadataReplicationOrigin origin;
+        std::atomic<unsigned> calls{0};
+        grpc::Status PrepareRecoveryV2(grpc::ServerContext *,
+                                       const wire::PrepareRecoveryRequest *,
+                                       wire::PrepareRecoveryResponse *response) override {
+            switch (++calls) {
+            case 1:
+                response->mutable_status()->set_code(wire::NOT_READY);
+                return grpc::Status::OK;
+            case 2:
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "source unavailable");
+            default:
+                response->mutable_status()->set_code(wire::OK);
+                response->set_recovery_token("test-token");
+                for (int i = 0; i < 2; ++i) {
+                    auto *entry = response->add_instances();
+                    metadata_replication_detail::EncodeOrigin(origin, *entry->mutable_origin());
+                    for (uint32_t lane = 0; lane < origin.lane_count; ++lane)
+                        entry->add_start_sequences(0);
+                }
+                auto *other = response->mutable_instances(1)->mutable_origin();
+                other->set_instance_id("other");
+                other->set_history_id("different-history");
+                return grpc::Status::OK;
+            }
+        }
+    } peer;
+    peer.origin = origin_;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&peer);
+    auto server = builder.BuildAndStart();
+    ASSERT_NE(nullptr, server);
+    const auto endpoint = "127.0.0.1:" + std::to_string(port);
+    const auto resets = std::make_shared<std::atomic<unsigned>>(0);
+    const auto reset = [store = store_, resets] {
+        ++*resets;
+        store->ResetForRecovery();
+    };
+    ASSERT_FALSE(receiver_->StartRecovery("", receiver_endpoint_, reset));
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams(hot));
+    EXPECT_EQ(0, receiver_->ReceiverReadGeneration());
+    retry_prepare_.store(false);
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        ASSERT_TRUE(receiver_->StartRecovery(endpoint, receiver_endpoint_, reset));
+        ASSERT_TRUE(Wait([&] { return !receiver_->RecoveryRunning(); }));
+        EXPECT_EQ(Controller::RecoveryState::kFailed, receiver_->GetRecoverySnapshot().state);
+        EXPECT_EQ(attempt, peer.calls.load());
+        EXPECT_EQ(0, resets->load());
+        EXPECT_EQ(0, receiver_->ReceiverReadGeneration());
+        EXPECT_TRUE(receiver_->HasHealthyReceiverStreams(hot));
+        EXPECT_EQ("baseline", Value());
+    }
+    server->Shutdown();
+    server->Wait();
+    retry_prepare_.store(true);
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_, reset));
+    ASSERT_TRUE(Wait([&] { return Complete(); })) << receiver_->GetRecoverySnapshot().error;
+    EXPECT_EQ(1, resets->load());
+    EXPECT_NE(0, receiver_->ReceiverReadGeneration());
+    EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
+    EXPECT_EQ("baseline", Value());
+}
+
 TEST_F(MetadataBootstrapTest, LocalFailuresRemainVisibleAcrossRetriesAndRemoteSuccess) {
     using Failure = MetadataRecoveryFailure;
     for (uint64_t attempt = 1; attempt <= 2; ++attempt) {
@@ -458,6 +540,115 @@ TEST_F(MetadataBootstrapTest, FreshReceiverCannotJoinPublishedSourceWithAnEmptyL
     EXPECT_EQ(wire::NEEDS_BOOTSTRAP, response.status().code());
     EXPECT_EQ(0, store_open_calls_.load());
     EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
+}
+
+TEST_F(MetadataBootstrapTest, MultiPeerRecoveryDoesNotPauseHealthyPeerAndResumesPush) {
+    sender_->Stop();
+    source_server_->Shutdown();
+    source_server_->Wait();
+    source_server_.reset();
+    sender_.reset();
+    receiver_->Stop();
+    receiver_server_->Shutdown();
+    receiver_server_->Wait();
+    receiver_server_.reset();
+    CreateReceiver(1);
+
+    auto healthy_store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{
+        "rocksdb://" + root_ + "/healthy?capacity=16&num_shard_bits=0&num_item_mutex_shard_bits=2"});
+    Controller::Callbacks healthy_callbacks;
+    healthy_callbacks.validate_source = [this](const auto &origin) { return origin.history_id == origin_.history_id; };
+    healthy_callbacks.open_instance = [healthy_store](const auto &origin, const auto &admitted) {
+        return healthy_store->OpenInstance(origin, admitted);
+    };
+    healthy_callbacks.apply_batch = [healthy_store](const auto &id, auto lane, auto first, const auto &mutations) {
+        return healthy_store->ApplyBatch(id, lane, first, mutations);
+    };
+    healthy_callbacks.get_progress = [healthy_store](const auto &id) { return healthy_store->GetProgress(id); };
+    auto healthy_options = Options();
+    healthy_options.local_slot = 5;
+    healthy_options.topology_id = "checkpoint-test";
+    Controller healthy(healthy_options, std::move(healthy_callbacks));
+    std::unique_ptr<grpc::Server> healthy_server;
+    const auto healthy_endpoint = Serve(healthy, healthy_server);
+
+    auto options = Options();
+    options.local_slot = 0;
+    options.topology_id = "checkpoint-test";
+    options.source_peers = {{1, receiver_endpoint_}, {5, healthy_endpoint}};
+    sender_ = std::make_unique<Controller>(options, Controller::Callbacks{});
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    PromiseRelease unlock{release};
+    auto exporting = entered->get_future();
+    auto gate = release.get_future().share();
+    Controller::RecoveryCallbacks recovery;
+    recovery.validate_primary = [this](const auto &origin) { return origin.history_id == origin_.history_id; };
+    recovery.create_checkpoint = [this, entered, gate](const auto &, const auto &path, auto &checkpoint) {
+        entered->set_value();
+        gate.wait();
+        return rocks_->CreateCheckpoint(path, checkpoint);
+    };
+    sender_->SetRecoveryCallbacks(std::move(recovery));
+    source_endpoint_ = Serve(*sender_, source_server_);
+    MetadataReplicationBuffer::Options window;
+    window.consumer_slots = 2;
+    buffer_ = std::make_shared<MetadataReplicationBuffer>(window);
+    ASSERT_EQ(EC_OK, buffer_->RegisterInstance(origin_.instance_id, origin_));
+    ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+    ASSERT_TRUE(Wait([&] { return healthy.HasHealthyReceiverStreams(); }));
+    auto stub = wire::MetadataReplicationService::NewStub(
+        grpc::CreateChannel(source_endpoint_, grpc::InsecureChannelCredentials()));
+    const auto prepare = [&](const std::string &endpoint, uint32_t slot) {
+        wire::PrepareRecoveryRequest request;
+        request.set_group_id(origin_.group_id);
+        request.set_baseline_id(origin_.baseline_id);
+        request.set_receiver_endpoint(endpoint);
+        request.set_receiver_process_id("another-process");
+        request.set_request_id("another-recovery");
+        request.mutable_target()->set_topology_id("checkpoint-test");
+        request.mutable_target()->set_slot(slot);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 1s);
+        wire::PrepareRecoveryResponse response;
+        EXPECT_TRUE(stub->PrepareRecoveryV2(&context, request, &response).ok());
+        return response;
+    };
+    const auto mismatched = prepare(receiver_endpoint_, 5);
+    EXPECT_EQ(wire::INVALID_ARGUMENT, mismatched.status().code());
+    EXPECT_TRUE(mismatched.recovery_token().empty());
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_EQ(std::future_status::ready, exporting.wait_for(5s));
+    const auto second_export = prepare(healthy_endpoint, 5);
+    EXPECT_EQ(wire::NOT_READY, second_export.status().code());
+    EXPECT_TRUE(second_export.recovery_token().empty());
+    const auto lane = HashKey(1) % origin_.lane_count;
+    const auto memory = [&](const auto &store) {
+        const auto progress = store->GetProgress(origin_.instance_id);
+        return progress.first.empty() ? 0 : progress.first[lane];
+    };
+    Update("while-exporting");
+    ASSERT_TRUE(Wait([&] { return memory(healthy_store) == 1; }));
+    EXPECT_TRUE(healthy.HasHealthyReceiverStreams());
+    EXPECT_TRUE(receiver_->RecoveryRunning());
+    const auto streams = sender_->GetSnapshot();
+    EXPECT_TRUE(std::any_of(streams.begin(), streams.end(), [&](const auto &stream) {
+        return stream.peer_endpoint == receiver_endpoint_ && stream.state == MetadataReplicationState::kRecovering;
+    }));
+    release.set_value();
+    ASSERT_TRUE(Wait([&] {
+        const auto streams = sender_->GetSnapshot();
+        return Complete() && std::any_of(streams.begin(), streams.end(), [&](const auto &stream) {
+            return stream.peer_endpoint == receiver_endpoint_ && stream.state == MetadataReplicationState::kStreaming;
+        });
+    }));
+    EXPECT_EQ("while-exporting", Value());
+    Update("after-recovery");
+    ASSERT_TRUE(Wait([&] { return memory(healthy_store) == 2 && memory(store_) == 2; }));
+    EXPECT_EQ("after-recovery", Value());
+    sender_->StopSource();
+    healthy_server->Shutdown();
+    healthy_server->Wait();
 }
 
 TEST_F(MetadataBootstrapTest, RemoteCheckpointAndNewPeerContinueWithMemoryOnlyChanges) {

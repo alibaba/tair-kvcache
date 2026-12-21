@@ -7,7 +7,9 @@ import unittest
 from urllib.parse import urlsplit
 
 from integration_test.meta_replication import server_failover_test as failover
-from integration_test.meta_replication.server_replication_test import ServerReplicationTestBase
+from integration_test.meta_replication.server_replication_test import (
+    MultiStandbyReplicationTestBase, ServerReplicationTestBase,
+)
 from integration_test.redis_coordination.redis_fault_proxy import RedisFaultProxy
 
 
@@ -44,18 +46,13 @@ class CoordinationReplyGate(RedisFaultProxy):
         return None
 
 
-class ServerActivationFaultTest(ServerReplicationTestBase):
+class ActivationFaultTestBase(ServerReplicationTestBase):
     lease_ms = 2000
     loop_interval_ms = 50
-    _boot_pair = failover.ServerFailoverTest._boot_pair
-    _query = failover.ServerFailoverTest._query
-    _write = failover.ServerFailoverTest._write
-    _kill_primary = failover.ServerFailoverTest._kill_primary
-    _memory_caught_up = failover.ServerFailoverTest._memory_caught_up
 
     def setUp(self):
         super().setUp()
-        self.gates = [CoordinationReplyGate(self.redis.port) for _ in range(2)]
+        self.gates = [CoordinationReplyGate(self.redis.port) for _ in range(self.node_count)]
         for gate in self.gates:
             gate.start()
             self.addCleanup(gate.stop)
@@ -71,6 +68,44 @@ class ServerActivationFaultTest(ServerReplicationTestBase):
         keys = self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready")
         self.assertLessEqual(len(keys), 1)
         return self.redis.hgetall(keys[0]) if keys else {}
+
+
+class MultiStandbyActivationFaultTest(ActivationFaultTestBase, MultiStandbyReplicationTestBase):
+    node_count = 4
+
+    def test_handoff_target_dies_after_lease_acquire_before_ready(self):
+        self._boot_group()
+        expected = self._write_replicated(0, self.KEY)
+        first = self._ready()
+        for gate in self.gates[1:]:
+            gate.arm("acquire", "hold")
+        result = self._post(0, "leaderDemote")
+        self.assertEqual("OK", self._status(result), result)
+        pinned = self._ready()
+        self.assertTrue(pinned["pin_id"], pinned)
+        target = int(pinned["pin_slot"])
+        self.assertNotEqual(0, target)
+        self.assertTrue(self.gates[target].fault_entered.wait(5))
+        self.assertEqual(first["epoch"], self._ready()["epoch"])
+        process = self.processes.pop(target)
+        process.kill()
+        process.wait(timeout=5)
+        for gate in self.gates:
+            gate.restore()
+
+        leader = self._wait_leader()
+        self.assertNotEqual(0, leader)
+        current = self._ready()
+        self.assertGreater(int(current["epoch"]), int(first["epoch"]))
+        self.assertFalse(current["pin_id"], current)
+        self._start_member(target)
+        self._verify_group(leader, self.KEY, expected)
+
+
+class ServerActivationFaultTest(ActivationFaultTestBase):
+    _boot_pair = failover.ServerFailoverTest._boot_pair
+    _kill_primary = failover.ServerFailoverTest._kill_primary
+    _memory_caught_up = failover.ServerFailoverTest._memory_caught_up
 
     def _assert_closed(self, node):
         for endpoint, body in (("getCacheLocation", {"block_keys": [self.KEY], "query_type": "QT_PREFIX_MATCH"}),

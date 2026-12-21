@@ -132,6 +132,180 @@ TEST(MetadataReplicationTest, RegistrationCountIsBoundedWithoutBlockingAnExistin
     EXPECT_EQ(EC_OK, window.RegisterInstance("b", Origin("b")));
 }
 
+TEST(MetadataReplicationTest, SharedWindowTrimsOnlyAfterEveryProtectedConsumerAcknowledges) {
+    MetadataReplicationBuffer::Options options;
+    options.consumer_slots = 3;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
+    const auto fast = window.RegisterConsumer("instance", 0, 0, 0);
+    const auto slow = window.RegisterConsumer("instance", 0, 1, 0);
+    ASSERT_NE(0, fast);
+    ASSERT_NE(0, slow);
+    window.OnMutations("instance", {Mutation(1), Mutation(2), Mutation(3)});
+
+    EXPECT_FALSE(window.Acknowledge("instance", 0, 3));
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 0, fast, 1));
+    const auto all = window.ReadForConsumer("instance", 0, 0, fast, 3, 1u << 20);
+    ASSERT_EQ(3, all.records.size());
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, fast, 3));
+    EXPECT_EQ(3, window.Stats().buffered_records);
+
+    const auto first = window.ReadForConsumer("instance", 0, 1, slow, 1, 1u << 20);
+    ASSERT_EQ(1, first.records.size());
+    EXPECT_EQ(all.records.front().get(), first.records.front().get());
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 1, slow, 2));
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 1, slow, 1));
+    EXPECT_EQ(2, window.Stats("instance").lanes[0].first_available_sequence);
+    EXPECT_EQ(2, window.Stats().buffered_records);
+    ASSERT_TRUE(window.RemoveConsumer("instance", 0, 1, slow));
+    EXPECT_EQ(0, window.Stats().buffered_records);
+}
+
+TEST(MetadataReplicationTest, WindowPressureRevokesOnlyConsumersThatLoseTheirPrefix) {
+    MetadataReplicationBuffer::Options options;
+    options.max_records = 2;
+    options.consumer_slots = 2;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
+    const auto fast = window.RegisterConsumer("instance", 0, 0, 0);
+    const auto slow = window.RegisterConsumer("instance", 0, 1, 0);
+    ASSERT_NE(0, fast);
+    ASSERT_NE(0, slow);
+    window.OnMutations("instance", {Mutation(1), Mutation(2)});
+    ASSERT_EQ(2, window.ReadForConsumer("instance", 0, 0, fast, 2, 1u << 20).records.size());
+    ASSERT_EQ(2, window.ReadForConsumer("instance", 0, 1, slow, 2, 1u << 20).records.size());
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, fast, 2));
+    window.OnMutations("instance", {Mutation(3)});
+
+    EXPECT_FALSE(window.Stats("instance").capture_failed);
+    EXPECT_LE(window.Stats().buffered_records, options.max_records);
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 1, slow, 2));
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+              window.ReadForConsumer("instance", 0, 1, slow, 2, 1u << 20).status);
+    const auto next = window.ReadForConsumer("instance", 0, 0, fast, 2, 1u << 20);
+    ASSERT_EQ(1, next.records.size());
+    EXPECT_EQ(3, next.records.front()->sequence);
+    EXPECT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, fast, 3));
+}
+
+TEST(MetadataReplicationTest, WindowPressurePrefersLaggingConsumerOverInFlightLane) {
+    // Exercise both stripe orders. Only the stalled consumer still needs the backlog.
+    for (uint32_t backlog : {0u, 1u}) {
+        const uint32_t inflight = 1 - backlog;
+        MetadataReplicationBuffer::Options options;
+        options.max_records = 3;
+        options.consumer_slots = 3;
+        MetadataReplicationBuffer window(options);
+        ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin("instance", 2)));
+        const auto fast = window.RegisterConsumer("instance", backlog, 0, 0);
+        const auto slow = window.RegisterConsumer("instance", backlog, 1, 0);
+        const auto pending = window.RegisterConsumer("instance", inflight, 0, 0);
+        const auto sibling = window.RegisterConsumer("instance", inflight, 2, 0);
+        ASSERT_NE(0, window.RegisterConsumer("instance", inflight, 1, 0));
+        KeyType key = 0;
+        while (HashKey(key) % 2 != backlog) {
+            ++key;
+        }
+        KeyType other = 0;
+        while (HashKey(other) % 2 != inflight) {
+            ++other;
+        }
+        window.OnMutations("instance", {Mutation(key), Mutation(key), Mutation(other)});
+        ASSERT_EQ(2, window.ReadForConsumer("instance", backlog, 0, fast, 2, 4096).records.size());
+        ASSERT_TRUE(window.AcknowledgeConsumer("instance", backlog, 0, fast, 2));
+        ASSERT_EQ(1, window.ReadForConsumer("instance", inflight, 2, sibling, 1, 4096).records.size());
+        ASSERT_TRUE(window.AcknowledgeConsumer("instance", inflight, 2, sibling, 1));
+        ASSERT_EQ(1, window.ReadForConsumer("instance", inflight, 0, pending, 1, 4096).records.size());
+
+        window.OnMutations("instance", {Mutation(key)});
+        EXPECT_TRUE(window.AcknowledgeConsumer("instance", inflight, 0, pending, 1));
+        EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+                  window.ReadForConsumer("instance", backlog, 1, slow, 1, 4096).status);
+        EXPECT_EQ(2, window.Stats().buffered_records);
+    }
+}
+
+TEST(MetadataReplicationTest, ReplacementRequiresCoveredStartAndRejectsRetiredGeneration) {
+    MetadataReplicationBuffer::Options options;
+    options.consumer_slots = 2;
+    MetadataReplicationBuffer window(options);
+    auto origin = Origin();
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", origin));
+    const auto old = window.RegisterConsumer("instance", 0, 0, 0);
+    ASSERT_NE(0, old);
+    window.OnMutations("instance", {Mutation(1), Mutation(2), Mutation(3)});
+    ASSERT_EQ(2, window.ReadForConsumer("instance", 0, 0, old, 2, 1u << 20).records.size());
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, old, 2));
+    EXPECT_EQ(0, window.RegisterConsumer("instance", 0, 0, 1, old));
+    EXPECT_EQ(0, window.RegisterConsumer("instance", 0, 0, 4, old));
+    EXPECT_EQ(0, window.RegisterConsumer("instance", 0, 0, 2));
+    EXPECT_EQ(1, window.ReadForConsumer("instance", 0, 0, old, 2, 1u << 20).records.size());
+
+    const auto replacement = window.RegisterConsumer("instance", 0, 0, 2, old);
+    ASSERT_NE(0, replacement);
+    ASSERT_NE(old, replacement);
+    EXPECT_EQ(0, window.RegisterConsumer("instance", 0, 0, 2, old));
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 0, old, 3));
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 0, replacement, 3));
+    EXPECT_FALSE(window.RemoveConsumer("instance", 0, 0, old));
+    EXPECT_EQ(1, window.Stats().buffered_records);
+
+    window.UnregisterInstance("instance");
+    origin.instance_generation = "replacement-instance";
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", origin));
+    ASSERT_NE(0, window.RegisterConsumer("instance", 0, 0, 0));
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 0, replacement, 2));
+}
+
+TEST(MetadataReplicationTest, RecoveryReceiptCannotSubstituteForAnAppliedHandoffPosition) {
+    MetadataReplicationBuffer::Options options;
+    options.consumer_slots = 2;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));
+    const auto live = window.RegisterConsumer("instance", 0, 0, 0);
+    const auto recovery = window.RegisterConsumer("instance", 0, 1, 0);
+    ASSERT_NE(0, live);
+    ASSERT_NE(0, recovery);
+    window.OnMutations("instance", {Mutation(1), Mutation(2), Mutation(3)});
+    ASSERT_EQ(3, window.ReadForConsumer("instance", 0, 0, live, 3, 1u << 20).records.size());
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, live, 3));
+    ASSERT_EQ(2, window.ReadForConsumer("instance", 0, 1, recovery, 2, 1u << 20).records.size());
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 1, recovery, 2));
+    ASSERT_EQ(3, window.Stats("instance").lanes[0].first_available_sequence);
+
+    EXPECT_EQ(0, window.RegisterConsumer("instance", 0, 1, 1, recovery));
+    const auto streaming = window.RegisterConsumer("instance", 0, 1, 2, recovery);
+    ASSERT_NE(0, streaming);
+    EXPECT_FALSE(window.RemoveConsumer("instance", 0, 1, recovery));
+    EXPECT_FALSE(window.AcknowledgeConsumer("instance", 0, 1, streaming, 3));
+    const auto next = window.ReadForConsumer("instance", 0, 1, streaming, 2, 1u << 20);
+    ASSERT_EQ(1, next.records.size());
+    EXPECT_EQ(3, next.records.front()->sequence);
+    ASSERT_TRUE(window.AcknowledgeConsumer("instance", 0, 1, streaming, 3));
+    EXPECT_EQ(0, window.Stats().buffered_records);
+}
+
+TEST(MetadataReplicationTest, OversizedMutationRevokesOnlyConsumersOnTheBrokenLane) {
+    MetadataReplicationBuffer::Options options;
+    options.max_batch_bytes = 256;
+    options.consumer_slots = 2;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin("instance", 2)));
+    auto lane0_key = KeyType{0};
+    while (HashKey(lane0_key) % 2 != 0) {
+        ++lane0_key;
+    }
+    const auto lane0 = window.RegisterConsumer("instance", 0, 0, 0);
+    const auto lane1 = window.RegisterConsumer("instance", 1, 0, 0);
+    ASSERT_NE(0, lane0);
+    ASSERT_NE(0, lane1);
+    window.OnMutations("instance", {Mutation(lane0_key, std::string(512, 'x'))});
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+              window.ReadForConsumer("instance", 0, 0, lane0, 1, 256).status);
+    EXPECT_EQ(MetadataReplicationReadStatus::kWait, window.ReadForConsumer("instance", 1, 0, lane1, 1, 256).status);
+    EXPECT_FALSE(window.Stats("instance").capture_failed);
+}
+
 TEST(MetadataReplicationTest, RecordLimitEvictsOldWindowAndExposesMissingRange) {
     MetadataReplicationBuffer window({2, 1u << 20});
     ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin()));

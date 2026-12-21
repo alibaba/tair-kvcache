@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "src/master/common/error_code.h"
 
@@ -53,6 +54,8 @@ public:
     // Set before Start. The predicate runs under transition_mutex_ and must
     // only read local state; it must not call back into the elector or do I/O.
     void SetCampaignEligibility(std::function<bool()> predicate);
+    // Set before Start. Called outside transition_mutex_ only for a vacant fenced lease.
+    void SetCampaignPreference(std::function<bool()> predicate) { campaign_preference_ = std::move(predicate); }
     bool Start();
     bool Start(const std::string &assigned_lock_key);
     void Stop();
@@ -181,6 +184,7 @@ private:
     std::atomic<int64_t> forbid_campaign_time_ms_{0};
     std::atomic<bool> campaign_enabled_{true};
     std::function<bool()> campaign_eligibility_;
+    std::function<bool()> campaign_preference_;
 
     // === 自身节点信息缓存 ===
     std::unique_ptr<NodeEndpointInfo> self_node_info_cache_;

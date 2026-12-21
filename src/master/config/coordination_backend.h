@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "src/master/common/error_code.h"
@@ -155,6 +158,105 @@ public:
                                          const std::string &generation) {
         return EC_UNIMPLEMENTED;
     }
+    static constexpr uint32_t kReplicaSlotCount = 6;
+    static constexpr size_t kMaxReplicaBarrierBytes = 1u << 20;
+    struct ReplicaMember {
+        std::string owner;
+        std::string copy_id;
+        std::string revision;
+    };
+    struct ReplicaHandoff {
+        uint32_t slot = 0;
+        std::string id;
+        std::string barrier;
+        // Grace period for the target, starting when Redis first observes a vacant lease.
+        uint32_t timeout_ms = 2000;
+    };
+    struct ReplicaFallback {
+        std::string owner;
+        uint64_t epoch = 0;
+        std::string history;
+        std::string barrier;
+        std::array<ReplicaMember, kReplicaSlotCount> members;
+    };
+    struct ReplicaReady {
+        std::string owner;
+        uint64_t epoch = 0;
+        std::string payload;
+        std::string topology;
+        int64_t remaining_ttl_ms = 0;
+        std::array<ReplicaMember, kReplicaSlotCount> members;
+        uint32_t handoff_version = 0;
+        std::optional<ReplicaHandoff> handoff;
+        uint32_t primary_slot = 0;
+        std::optional<ReplicaFallback> fallback = std::nullopt;
+    };
+    struct ReplicaActivation {
+        uint64_t previous_epoch = 0;
+        uint32_t slot = 0;
+        std::string copy_id;
+        std::string member_revision;
+        std::string handoff_id;
+        // Previous process owning the verified disk copy, or self on a lost publication reply.
+        std::string recovered_owner = {};
+        std::string barrier = {};
+        bool use_fallback = false;
+    };
+
+    // 从首次初始化或上一轮已登记的副本进入 Ready，原子消费交接记录并清空旧名册。
+    virtual ErrorCode PublishReplicaReady(const std::string &key,
+                                          const std::string &owner,
+                                          uint64_t epoch,
+                                          const std::string &payload,
+                                          const std::string &baseline,
+                                          const std::string &topology,
+                                          const ReplicaActivation &activation) {
+        return EC_UNIMPLEMENTED;
+    }
+    // 非 live 结果仅用于候选节点校验上一轮历史，不能作为读写授权。
+    // 无人持租时，轮询同时推进交接超时；超时后按普通故障接管重新竞选。
+    virtual ErrorCode GetReplicaReady(const std::string &key, bool live_only, ReplicaReady &ready) {
+        return EC_UNIMPLEMENTED;
+    }
+    // An election preference is only a hint. The candidate must still acquire a lease and publish Ready.
+    virtual ErrorCode PreferReplicaCandidate(const std::string &key,
+                                             uint64_t previous_epoch,
+                                             uint32_t slot,
+                                             const ReplicaMember &member,
+                                             uint64_t applied,
+                                             uint32_t wait_ms,
+                                             bool &preferred) {
+        preferred = false;
+        return EC_UNIMPLEMENTED;
+    }
+    // owner 和 copy_id 同时为空表示撤销；新 revision 仍保留，以拒绝迟到的空槽登记。
+    virtual ErrorCode UpdateReplicaMember(const std::string &key,
+                                          const std::string &owner,
+                                          uint64_t epoch,
+                                          const std::string &topology,
+                                          uint32_t slot,
+                                          const std::string &expected_revision,
+                                          const ReplicaMember &member) {
+        return EC_UNIMPLEMENTED;
+    }
+    virtual ErrorCode PinReplicaHandoff(const std::string &key,
+                                        const std::string &owner,
+                                        uint64_t epoch,
+                                        const std::string &topology,
+                                        uint32_t expected_handoff_version,
+                                        const ReplicaHandoff &handoff,
+                                        const ReplicaMember &expected_member) {
+        return EC_UNIMPLEMENTED;
+    }
+    // 只有旧主尚持同一租约且尚未开始释放时才允许撤销计划交接。
+    virtual ErrorCode CancelReplicaHandoff(const std::string &key,
+                                           const std::string &owner,
+                                           uint64_t epoch,
+                                           const std::string &topology,
+                                           const std::string &handoff_id) {
+        return EC_UNIMPLEMENTED;
+    }
+
     // A persistent first-baseline marker prevents a restarted empty node from
     // replacing an existing dataset. Creation requires a current epoch lease.
     virtual ErrorCode

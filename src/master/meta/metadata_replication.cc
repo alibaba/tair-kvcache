@@ -84,6 +84,7 @@ RecordSize RecordBytes(const MetadataMutation &mutation) {
 
 struct MetadataReplicationBuffer::Impl {
     static constexpr size_t kStripeCount = 64;
+    static constexpr uint32_t kMaxConsumerSlots = 5;
     struct Stream;
     struct Entry {
         // Directory or retirement operations retain the Stream until every
@@ -99,11 +100,17 @@ struct MetadataReplicationBuffer::Impl {
         mutable std::mutex mutex;
         Entries entries;
     };
+    struct Consumer {
+        ConsumerGeneration generation = 0;
+        uint64_t sequence = 0;
+        uint64_t offered = 0;
+    };
     struct alignas(64) Lane {
         uint64_t published = 0;
         uint64_t acknowledged = 0;
         size_t bytes = 0;
         std::deque<Entries::iterator> entries;
+        std::vector<Consumer> consumers;
     };
     struct Stream {
         MetadataReplicationOrigin origin;
@@ -171,7 +178,83 @@ struct MetadataReplicationBuffer::Impl {
         retired.splice(retired.end(), stripe.entries, entry);
     }
 
+    static uint64_t FirstAvailable(const Lane &lane) noexcept {
+        return lane.entries.empty() ? lane.published + 1 : lane.entries.front()->record->sequence;
+    }
+
+    static bool Covers(const Lane &lane, uint64_t after_sequence) noexcept {
+        return after_sequence <= lane.published && after_sequence + 1 >= FirstAvailable(lane);
+    }
+
+    static Consumer *CurrentConsumer(Lane &lane, uint32_t slot, ConsumerGeneration generation) noexcept {
+        if (!generation || slot >= lane.consumers.size() || lane.consumers[slot].generation != generation) {
+            return nullptr;
+        }
+        return &lane.consumers[slot];
+    }
+
+    ConsumerGeneration NextConsumerGeneration() noexcept {
+        auto generation = consumer_generation.load(std::memory_order_relaxed);
+        while (generation != std::numeric_limits<ConsumerGeneration>::max()) {
+            if (consumer_generation.compare_exchange_weak(generation, generation + 1, std::memory_order_relaxed)) {
+                return generation + 1;
+            }
+        }
+        return 0;
+    }
+
+    static Budget TrimPrefix(Stripe &stripe, Lane &lane, uint64_t limit, Entries &retired) {
+        Budget removed;
+        while (!lane.entries.empty() && lane.entries.front()->record->sequence <= limit) {
+            const auto entry = lane.entries.front();
+            ++removed.records;
+            removed.bytes += entry->bytes;
+            Retire(stripe, entry, retired);
+        }
+        return removed;
+    }
+
+    static Budget TrimConsumers(Stripe &stripe, Lane &lane, Entries &retired) {
+        auto minimum = std::numeric_limits<uint64_t>::max();
+        for (const auto &consumer : lane.consumers) {
+            if (consumer.generation) {
+                minimum = std::min(minimum, consumer.sequence);
+            }
+        }
+        if (minimum == std::numeric_limits<uint64_t>::max()) {
+            lane.acknowledged = 0;
+            return {};
+        }
+        lane.acknowledged = minimum;
+        return TrimPrefix(stripe, lane, minimum, retired);
+    }
+
+    // Compare only the heads while under pressure. A nearly empty lane can
+    // have unacknowledged RPCs even when another lane has a long stalled prefix.
+    size_t BackloggedStripe(size_t first) const {
+        size_t best = first, largest = 0;
+        for (size_t offset = 0; offset < kStripeCount; ++offset) {
+            const size_t index = (first + offset) % kStripeCount;
+            const auto &stripe = stripes[index];
+            std::lock_guard lock(stripe.mutex);
+            if (stripe.entries.empty()) {
+                continue;
+            }
+            const auto &head = stripe.entries.front();
+            const auto &lane = head.stream->lanes[head.lane_id];
+            if (lane.entries.size() > largest) {
+                largest = lane.entries.size();
+                best = index;
+            }
+        }
+        return best;
+    }
+
     void EvictFor(size_t records, size_t bytes) {
+        size_t first = eviction_cursor.fetch_add(1) % kStripeCount;
+        if (options.consumer_slots > 1) {
+            first = BackloggedStripe(first);
+        }
         const auto snapshot = BudgetSnapshot();
         const size_t needed_records =
             records > options.max_records - snapshot.records ? records - (options.max_records - snapshot.records) : 0;
@@ -180,7 +263,6 @@ struct MetadataReplicationBuffer::Impl {
         if (!needed_records && !needed_bytes) {
             return;
         }
-        const size_t first = eviction_cursor.fetch_add(1) % kStripeCount;
         Entries retired;
         size_t removed_records = 0, removed_bytes = 0;
         for (size_t offset = 0; offset < kStripeCount; ++offset) {
@@ -188,11 +270,26 @@ struct MetadataReplicationBuffer::Impl {
             std::lock_guard lock(stripe.mutex);
             size_t stripe_records = 0, stripe_bytes = 0;
             while (!stripe.entries.empty() && (removed_records < needed_records || removed_bytes < needed_bytes)) {
-                ++stripe_records;
-                ++removed_records;
-                stripe_bytes += stripe.entries.front().bytes;
-                removed_bytes += stripe.entries.front().bytes;
-                Retire(stripe, stripe.entries.begin(), retired);
+                const auto entry = stripe.entries.begin();
+                auto &lane = entry->stream->lanes[entry->lane_id];
+                bool invalidated = false;
+                for (auto &consumer : lane.consumers) {
+                    if (consumer.generation && consumer.sequence < entry->record->sequence) {
+                        consumer = {};
+                        invalidated = true;
+                    }
+                }
+                Budget removed{1, entry->bytes};
+                Retire(stripe, entry, retired);
+                if (invalidated) {
+                    const auto acknowledged = TrimConsumers(stripe, lane, retired);
+                    removed.records += acknowledged.records;
+                    removed.bytes += acknowledged.bytes;
+                }
+                stripe_records += removed.records;
+                removed_records += removed.records;
+                stripe_bytes += removed.bytes;
+                removed_bytes += removed.bytes;
             }
             if (stripe_records) {
                 Release(stripe_records, stripe_bytes);
@@ -228,11 +325,39 @@ struct MetadataReplicationBuffer::Impl {
         stats.lane_id = index;
         stats.published_sequence = lane.published;
         stats.acknowledged_sequence = lane.acknowledged;
-        stats.first_available_sequence =
-            lane.entries.empty() ? lane.published + 1 : lane.entries.front()->record->sequence;
+        stats.first_available_sequence = FirstAvailable(lane);
         stats.buffered_records = lane.entries.size();
         stats.buffered_bytes = lane.bytes;
         return stats;
+    }
+
+    static void ReadLane(const Lane &lane,
+                         uint64_t after_sequence,
+                         size_t max_records,
+                         size_t max_bytes,
+                         MetadataReplicationReadResult &result) {
+        result.published_sequence = lane.published;
+        result.first_available_sequence = FirstAvailable(lane);
+        if (!Covers(lane, after_sequence)) {
+            result.status = MetadataReplicationReadStatus::kNeedsBootstrap;
+            return;
+        }
+        if (after_sequence == lane.published) {
+            result.status = MetadataReplicationReadStatus::kWait;
+            return;
+        }
+        const auto start = static_cast<size_t>(after_sequence + 1 - result.first_available_sequence);
+        size_t bytes = BatchHeaderBytes(result.origin.instance_id);
+        for (size_t i = start; i < lane.entries.size() && result.records.size() < max_records; ++i) {
+            const auto entry = lane.entries[i];
+            if (bytes > max_bytes || entry->wire_bytes > max_bytes - bytes) {
+                break;
+            }
+            result.records.push_back(entry->record);
+            bytes += entry->wire_bytes;
+        }
+        result.status = result.records.empty() ? MetadataReplicationReadStatus::kInvalidArgument
+                                               : MetadataReplicationReadStatus::kBatch;
     }
 
     void Notify(const std::shared_ptr<Stream> &stream, uint32_t lane_id) noexcept {
@@ -270,6 +395,10 @@ struct MetadataReplicationBuffer::Impl {
             return false;
         }
         record.sequence = ++lane.published;
+        if (!lane.consumers.empty()) {
+            std::fill(lane.consumers.begin(), lane.consumers.end(), Consumer{});
+            lane.acknowledged = 0;
+        }
         const auto bytes = lane.bytes;
         while (!lane.entries.empty()) {
             Retire(stripe, lane.entries.front(), retired);
@@ -347,6 +476,7 @@ struct MetadataReplicationBuffer::Impl {
     mutable std::mutex budget_mutex;
     Budget budget;
     std::atomic<size_t> eviction_cursor{0};
+    std::atomic<ConsumerGeneration> consumer_generation{0};
     std::atomic<bool> stopped{false};
     std::atomic<bool> failed{false};
     std::shared_ptr<const WakeCallback> wake;
@@ -365,7 +495,8 @@ ErrorCode MetadataReplicationBuffer::RegisterInstance(const std::string &instanc
             origin.source_id.empty() || origin.history_id.empty() || origin.instance_generation.empty() ||
             origin.baseline_id.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
             origin.lane_count > 2048 || origin.hash_version != 1 || impl_->options.max_records == 0 ||
-            impl_->options.max_bytes == 0 || impl_->options.max_instances == 0 || impl_->options.max_batch_bytes == 0) {
+            impl_->options.max_bytes == 0 || impl_->options.max_instances == 0 || impl_->options.max_batch_bytes == 0 ||
+            impl_->options.consumer_slots > Impl::kMaxConsumerSlots) {
             return EC_BADARGS;
         }
         std::unique_lock lock(impl_->directory_mutex);
@@ -442,37 +573,16 @@ MetadataReplicationReadResult MetadataReplicationBuffer::ReadAfter(const std::st
         result.status = MetadataReplicationReadStatus::kNeedsBootstrap;
         return result;
     }
-    const auto &lane = stream->lanes[lane_id];
-    result.published_sequence = lane.published;
-    result.first_available_sequence = Impl::LaneStats(lane_id, lane).first_available_sequence;
-    if (after_sequence > lane.published ||
-        (after_sequence < lane.published && after_sequence + 1 < result.first_available_sequence)) {
-        result.status = MetadataReplicationReadStatus::kNeedsBootstrap;
-        return result;
-    }
-    if (after_sequence == lane.published) {
-        result.status = MetadataReplicationReadStatus::kWait;
-        return result;
-    }
-    // A lane is contiguous and eviction/acknowledgment only removes its prefix.
-    const auto start = static_cast<size_t>(after_sequence + 1 - result.first_available_sequence);
-    size_t bytes = BatchHeaderBytes(instance_id);
-    for (size_t i = start; i < lane.entries.size() && result.records.size() < max_records; ++i) {
-        const auto entry = lane.entries[i];
-        if (bytes > max_bytes || entry->wire_bytes > max_bytes - bytes) {
-            break;
-        }
-        result.records.push_back(entry->record);
-        bytes += entry->wire_bytes;
-    }
-    result.status = result.records.empty() ? MetadataReplicationReadStatus::kInvalidArgument
-                                           : MetadataReplicationReadStatus::kBatch;
+    Impl::ReadLane(stream->lanes[lane_id], after_sequence, max_records, max_bytes, result);
     return result;
 }
 
 bool MetadataReplicationBuffer::Acknowledge(const std::string &instance_id,
                                             uint32_t lane_id,
                                             uint64_t sequence) noexcept {
+    if (impl_->options.consumer_slots != 0) {
+        return false;
+    }
     const auto stream = impl_->Find(instance_id);
     if (!stream || lane_id >= stream->lanes.size()) {
         return false;
@@ -488,15 +598,136 @@ bool MetadataReplicationBuffer::Acknowledge(const std::string &instance_id,
         return false;
     }
     lane.acknowledged = std::max(lane.acknowledged, sequence);
-    size_t records = 0, bytes = 0;
-    while (!lane.entries.empty() && lane.entries.front()->record->sequence <= lane.acknowledged) {
-        const auto entry = lane.entries.front();
-        ++records;
-        bytes += entry->bytes;
-        Impl::Retire(stripe, entry, retired);
+    const auto removed = Impl::TrimPrefix(stripe, lane, lane.acknowledged, retired);
+    if (removed.records) {
+        impl_->Release(removed.records, removed.bytes);
     }
-    if (records) {
-        impl_->Release(records, bytes);
+    return true;
+}
+
+bool MetadataReplicationBuffer::SupportsConsumerSlot(uint32_t slot) const noexcept {
+    return slot < impl_->options.consumer_slots;
+}
+
+MetadataReplicationBuffer::ConsumerGeneration MetadataReplicationBuffer::RegisterConsumer(
+    const std::string &instance_id,
+    uint32_t lane_id,
+    uint32_t slot,
+    uint64_t after_sequence,
+    ConsumerGeneration expected_generation) noexcept {
+    if (slot >= impl_->options.consumer_slots) {
+        return 0;
+    }
+    try {
+        const auto stream = impl_->Find(instance_id);
+        if (!stream || lane_id >= stream->lanes.size()) {
+            return 0;
+        }
+        auto &stripe = impl_->stripes[impl_->StripeIndex(*stream, lane_id)];
+        std::lock_guard lock(stripe.mutex);
+        auto &lane = stream->lanes[lane_id];
+        if (!impl_->Active(*stream) || !Impl::Covers(lane, after_sequence)) {
+            return 0;
+        }
+        const auto current_generation = lane.consumers.empty() ? 0 : lane.consumers[slot].generation;
+        if (current_generation != expected_generation) {
+            return 0;
+        }
+        if (lane.consumers.empty()) {
+            lane.consumers.resize(impl_->options.consumer_slots);
+        }
+        const auto generation = impl_->NextConsumerGeneration();
+        if (generation) {
+            lane.consumers[slot] = {generation, after_sequence, after_sequence};
+        }
+        return generation;
+    } catch (...) {
+        return 0;
+    }
+}
+
+MetadataReplicationReadResult MetadataReplicationBuffer::ReadForConsumer(const std::string &instance_id,
+                                                                          uint32_t lane_id,
+                                                                          uint32_t slot,
+                                                                          ConsumerGeneration generation,
+                                                                          size_t max_records,
+                                                                          size_t max_bytes) {
+    MetadataReplicationReadResult result;
+    const auto stream = impl_->Find(instance_id);
+    if (!stream) {
+        return result;
+    }
+    result.origin = stream->origin;
+    if (lane_id >= stream->lanes.size() || slot >= impl_->options.consumer_slots || generation == 0 ||
+        max_records == 0 || max_bytes == 0) {
+        result.status = MetadataReplicationReadStatus::kInvalidArgument;
+        return result;
+    }
+    auto &stripe = impl_->stripes[impl_->StripeIndex(*stream, lane_id)];
+    std::lock_guard lock(stripe.mutex);
+    if (impl_->stopped.load() || stream->retired.load()) {
+        return result;
+    }
+    auto &lane = stream->lanes[lane_id];
+    auto *consumer = Impl::CurrentConsumer(lane, slot, generation);
+    if (!impl_->Active(*stream) || !consumer) {
+        result.status = MetadataReplicationReadStatus::kNeedsBootstrap;
+        result.published_sequence = lane.published;
+        result.first_available_sequence = Impl::FirstAvailable(lane);
+        return result;
+    }
+    Impl::ReadLane(lane, consumer->sequence, max_records, max_bytes, result);
+    if (!result.records.empty()) {
+        consumer->offered = std::max(consumer->offered, result.records.back()->sequence);
+    }
+    return result;
+}
+
+bool MetadataReplicationBuffer::AcknowledgeConsumer(const std::string &instance_id,
+                                                    uint32_t lane_id,
+                                                    uint32_t slot,
+                                                    ConsumerGeneration generation,
+                                                    uint64_t sequence) noexcept {
+    const auto stream = impl_->Find(instance_id);
+    if (!stream || lane_id >= stream->lanes.size()) {
+        return false;
+    }
+    Impl::Entries retired;
+    auto &stripe = impl_->stripes[impl_->StripeIndex(*stream, lane_id)];
+    std::lock_guard lock(stripe.mutex);
+    auto &lane = stream->lanes[lane_id];
+    auto *consumer = Impl::CurrentConsumer(lane, slot, generation);
+    if (!impl_->Active(*stream) || !consumer || sequence > consumer->offered) {
+        return false;
+    }
+    consumer->sequence = std::max(consumer->sequence, sequence);
+    const auto removed = Impl::TrimConsumers(stripe, lane, retired);
+    if (removed.records) {
+        impl_->Release(removed.records, removed.bytes);
+    }
+    return true;
+}
+
+bool MetadataReplicationBuffer::RemoveConsumer(const std::string &instance_id,
+                                               uint32_t lane_id,
+                                               uint32_t slot,
+                                               ConsumerGeneration generation) noexcept {
+    const auto stream = impl_->Find(instance_id);
+    if (!stream || lane_id >= stream->lanes.size()) {
+        return false;
+    }
+    Impl::Entries retired;
+    auto &stripe = impl_->stripes[impl_->StripeIndex(*stream, lane_id)];
+    std::lock_guard lock(stripe.mutex);
+    auto &lane = stream->lanes[lane_id];
+    auto *consumer = Impl::CurrentConsumer(lane, slot, generation);
+    if (!impl_->Active(*stream) || !consumer) {
+        return false;
+    }
+    *consumer = {};
+    const auto removed = Impl::TrimConsumers(stripe, lane, retired);
+    if (removed.records) {
+        impl_->Release(removed.records, removed.bytes);
     }
     return true;
 }

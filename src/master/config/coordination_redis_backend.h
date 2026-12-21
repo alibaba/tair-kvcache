@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "src/master/common/client_pool.h"
 #include "src/master/common/error_code.h"
@@ -48,6 +49,40 @@ public:
                                  const std::string &owner,
                                  uint64_t epoch,
                                  const std::string &generation) override;
+    ErrorCode PublishReplicaReady(const std::string &key,
+                                  const std::string &owner,
+                                  uint64_t epoch,
+                                  const std::string &payload,
+                                  const std::string &baseline,
+                                  const std::string &topology,
+                                  const ReplicaActivation &activation) override;
+    ErrorCode GetReplicaReady(const std::string &key, bool live_only, ReplicaReady &ready) override;
+    ErrorCode PreferReplicaCandidate(const std::string &key,
+                                     uint64_t previous_epoch,
+                                     uint32_t slot,
+                                     const ReplicaMember &member,
+                                     uint64_t applied,
+                                     uint32_t wait_ms,
+                                     bool &preferred) override;
+    ErrorCode UpdateReplicaMember(const std::string &key,
+                                  const std::string &owner,
+                                  uint64_t epoch,
+                                  const std::string &topology,
+                                  uint32_t slot,
+                                  const std::string &expected_revision,
+                                  const ReplicaMember &member) override;
+    ErrorCode PinReplicaHandoff(const std::string &key,
+                                const std::string &owner,
+                                uint64_t epoch,
+                                const std::string &topology,
+                                uint32_t expected_handoff_version,
+                                const ReplicaHandoff &handoff,
+                                const ReplicaMember &expected_member) override;
+    ErrorCode CancelReplicaHandoff(const std::string &key,
+                                   const std::string &owner,
+                                   uint64_t epoch,
+                                   const std::string &topology,
+                                   const std::string &handoff_id) override;
     ErrorCode ClaimEpochBootstrap(const std::string &key,
                                   const std::string &owner,
                                   uint64_t epoch,
@@ -82,6 +117,10 @@ private:
     std::string GetRedisEpochKey(const std::string &key) const;
 
     RedisClientHandle AcquireClient();
+    ErrorCode ExecuteReplicaReadyScript(const std::string &key,
+                                        const std::string &baseline,
+                                        const std::vector<std::string> &args,
+                                        std::string &result);
     std::string GetCachedScriptSha1(const std::string &cached_sha1) const;
     void UpdateCachedScriptSha1(std::string &cached_sha1, const std::string &new_sha1);
 
@@ -179,6 +218,7 @@ private:
     std::string get_epoch_ready_sha1_;
     std::string get_last_epoch_ready_sha1_;
     std::string select_epoch_standby_sha1_;
+    std::string replica_ready_sha1_;
     std::string claim_epoch_bootstrap_sha1_;
     std::string get_epoch_bootstrap_sha1_;
     std::string try_lock_sha1_;

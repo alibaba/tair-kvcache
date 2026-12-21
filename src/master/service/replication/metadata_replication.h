@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +64,11 @@ struct MetadataReplicationStreamProgress {
     std::vector<uint64_t> memory;
     std::vector<uint64_t> durable;
     MetadataBackupStatus backup;
+    std::string peer_endpoint;
+    std::optional<uint32_t> peer_slot;
+    std::string peer_owner;
+    std::string copy_id;
+    bool confirmed = false;
 };
 
 class MetadataReplicationServiceGRpc;
@@ -85,6 +91,10 @@ enum class MetadataRecoveryFailure {
 
 class MetadataReplicationController {
 public:
+    struct SourcePeer {
+        uint32_t slot;
+        std::string endpoint;
+    };
     struct Options {
         std::string peer_endpoint;
         std::string group_id;
@@ -101,6 +111,11 @@ public:
         uint64_t recovery_bytes_per_second = 64u << 20;
         std::string recovery_target_directory;
         uint64_t recovery_min_free_bytes = 0;
+        // 仅供多备发送层使用；恢复和交接接入之前，Server 不配置此字段。
+        std::vector<SourcePeer> source_peers;
+        std::optional<uint32_t> local_slot;
+        std::string topology_id;
+        std::string local_owner;
     };
 
     using Progress = std::pair<std::vector<uint64_t>, std::vector<uint64_t>>;
@@ -138,6 +153,7 @@ public:
         std::function<ErrorCode(const std::string &, const std::string &, const std::vector<uint64_t> &)> complete;
         std::function<void(const std::string &, const std::string &)> cancel;
         std::function<void(bool, const std::string &)> finished;
+        std::function<bool()> can_retry_prepare;
     };
 
     enum class RecoveryState {
@@ -163,9 +179,19 @@ public:
     };
 
     class HandoffTarget {
+    public:
+        std::optional<uint32_t> PeerSlot() const noexcept { return peer_slot_; }
+        const std::string &PeerProcessId() const noexcept { return peer_process_id_; }
+        const std::string &PeerOwner() const noexcept { return peer_owner_; }
+        const std::string &ReplicaCopyId() const noexcept { return copy_id_; }
+        std::vector<std::pair<std::string, std::vector<uint64_t>>> PublishedPositions() const;
+
     private:
         friend class MetadataReplicationController;
         struct Stream {
+            size_t index = 0;
+            uint64_t session_generation = 0;
+            std::string instance_id;
             std::string session_id;
             std::string peer_process_id;
             std::vector<uint64_t> published;
@@ -173,6 +199,10 @@ public:
         uint64_t id_ = 0;
         uint64_t source_generation_ = 0;
         uint64_t transport_generation_ = 0;
+        std::optional<uint32_t> peer_slot_;
+        std::string peer_process_id_;
+        std::string peer_owner_;
+        std::string copy_id_;
         std::vector<Stream> streams_;
     };
 
@@ -182,7 +212,10 @@ public:
     MetadataReplicationController &operator=(const MetadataReplicationController &) = delete;
 
     void SetRecoveryCallbacks(RecoveryCallbacks callbacks);
-    bool StartRecovery(const std::string &source_endpoint, const std::string &receiver_endpoint);
+    // With before_begin, keep the frozen hot copy until the source admits recovery.
+    bool StartRecovery(const std::string &source_endpoint,
+                       const std::string &receiver_endpoint,
+                       std::function<void()> before_begin = {});
     bool RunLocalRecovery(const std::function<MetadataRecoveryFailure()> &recover);
     bool CanInstallCheckpoint(const MetadataCheckpoint &checkpoint) const;
     void CancelRecovery() noexcept;
@@ -211,7 +244,9 @@ public:
     std::vector<MetadataReplicationStreamProgress> GetSnapshot() const;
     // Capture after draining the memory mutation publishers. Check schedules live
     // peer probes and returns EC_NOENT until every lane is confirmed in memory.
-    ErrorCode CaptureHandoffTarget(uint64_t epoch, HandoffTarget &target);
+    ErrorCode CaptureHandoffTarget(uint64_t epoch,
+                                   HandoffTarget &target,
+                                   std::optional<uint32_t> peer_slot = std::nullopt);
     ErrorCode CheckHandoffTarget(const HandoffTarget &target);
     void CancelHandoffTarget(const HandoffTarget &target) noexcept;
 

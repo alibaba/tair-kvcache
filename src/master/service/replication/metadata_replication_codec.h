@@ -12,6 +12,8 @@ inline constexpr uint32_t kReplicationProtocolVersion = 2;
 inline constexpr size_t kRecoveryMessageBytes = 16u << 20;
 inline std::shared_ptr<grpc::Channel> RecoveryChannel(const std::string &endpoint) {
     grpc::ChannelArguments arguments;
+    // A role change can retire a recovery channel while replication reconnects to the same peer.
+    arguments.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
     arguments.SetMaxReceiveMessageSize(kRecoveryMessageBytes);
     arguments.SetMaxSendMessageSize(kRecoveryMessageBytes);
     return grpc::CreateCustomChannel(endpoint, grpc::InsecureChannelCredentials(), arguments);

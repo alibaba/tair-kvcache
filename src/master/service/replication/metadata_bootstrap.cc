@@ -218,6 +218,9 @@ struct MetadataBootstrap::Impl {
         std::string previous_copy_id;
         std::vector<uint64_t> start;
         std::vector<uint64_t> offered;
+        std::optional<uint32_t> consumer_slot;
+        std::vector<MetadataReplicationBuffer::ConsumerGeneration> cursors;
+        std::vector<uint64_t> received;
         std::vector<uint64_t> target;
         ExportState state = ExportState::kNone;
         std::shared_ptr<const MetadataCheckpoint> checkpoint;
@@ -258,12 +261,14 @@ struct MetadataBootstrap::Impl {
     Controller::Options options;
     Controller::RecoveryCallbacks callbacks;
     Hooks hooks;
-    std::string process_id = StringUtil::GenerateRandomString(32);
+    std::string process_id = hooks.receiver_process_id.empty() ? StringUtil::GenerateRandomString(32)
+                                                              : hooks.receiver_process_id;
     StagingDirectory staging;
     mutable std::mutex source_mutex;
     std::condition_variable source_wake;
     std::shared_ptr<Source> source;
     std::shared_ptr<Source> completed_source;
+    std::unordered_map<std::string, std::shared_ptr<Source>> completed_peers;
     std::vector<std::shared_ptr<Source>> retired;
     std::thread exporter;
     mutable std::mutex client_mutex;
@@ -670,7 +675,9 @@ struct MetadataBootstrap::Impl {
         return false;
     }
 
-    void ClientLoop(const std::shared_ptr<Client> &work, const std::string &receiver_endpoint) {
+    void ClientLoop(const std::shared_ptr<Client> &work,
+                    const std::string &receiver_endpoint,
+                    const std::function<void()> &before_begin) {
         bool success = false;
         Failure reason = Failure::kSource;
         std::string error = "recovery cancelled, expired, or source changed";
@@ -682,6 +689,10 @@ struct MetadataBootstrap::Impl {
             request.set_receiver_endpoint(receiver_endpoint);
             request.set_receiver_process_id(process_id);
             request.set_request_id(StringUtil::GenerateRandomString(32));
+            if (options.local_slot) {
+                request.mutable_target()->set_slot(*options.local_slot);
+                request.mutable_target()->set_topology_id(options.topology_id);
+            }
             wire::PrepareRecoveryResponse prepared;
             while (Live(work)) {
                 if (Rpc(work,
@@ -694,23 +705,41 @@ struct MetadataBootstrap::Impl {
                         }) &&
                     prepared.status().code() == wire::OK)
                     break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(options.retry_interval_ms));
+                if (callbacks.can_retry_prepare && !callbacks.can_retry_prepare())
+                    throw std::runtime_error("recovery source is no longer available");
+                WaitForRetry(work);
             }
-            if (!Live(work) || prepared.recovery_token().empty() || prepared.instances_size() == 0 ||
-                prepared.instances_size() > 1024)
+            if (!Live(work) || prepared.recovery_token().empty() || prepared.recovery_token().size() > 256 ||
+                prepared.instances_size() == 0 || prepared.instances_size() > 1024)
                 throw std::runtime_error(error);
+            if (request.has_target() != prepared.has_target() ||
+                (request.has_target() && (prepared.target().slot() != request.target().slot() ||
+                                          prepared.target().topology_id() != request.target().topology_id()))) {
+                throw std::runtime_error("recovery target was not confirmed");
+            }
             work->token = prepared.recovery_token();
             std::unordered_set<std::string> ids;
+            std::vector<MetadataReplicationOrigin> validated;
+            validated.reserve(prepared.instances_size());
             for (const auto &entry : prepared.instances()) {
                 auto origin = DecodeOrigin(entry.origin());
                 origin.local_copy_id = request.request_id();
-                if (entry.origin().protocol_version() != kReplicationProtocolVersion ||
+                if (entry.origin().protocol_version() != kReplicationProtocolVersion || !ValidOrigin(origin) ||
                     origin.group_id != options.group_id || origin.baseline_id != options.baseline_id ||
-                    origin.lane_count == 0 || origin.lane_count > 2048 ||
+                    origin.registration_fingerprint.empty() ||
                     entry.start_sequences_size() != static_cast<int>(origin.lane_count) ||
                     !ids.insert(origin.instance_id).second || !callbacks.validate_recovery_source(origin))
                     throw std::runtime_error("recovery source identity was rejected");
-                work->origins.push_back(origin);
+                validated.push_back(std::move(origin));
+            }
+            work->origins.reserve(validated.size());
+            if (!Live(work))
+                throw std::runtime_error(error);
+            if (before_begin)
+                before_begin();
+            for (int i = 0; i < prepared.instances_size(); ++i) {
+                const auto &entry = prepared.instances(i);
+                const auto &origin = work->origins.emplace_back(std::move(validated[i]));
                 std::vector<uint64_t> start(entry.start_sequences().begin(), entry.start_sequences().end());
                 if (callbacks.begin(origin, start, work->token) != EC_OK) {
                     reason = Failure::kInbox;
@@ -892,7 +921,9 @@ MetadataBootstrap::MetadataBootstrap(Controller::Options options, Controller::Re
     : impl_(std::make_unique<Impl>(std::move(options), std::move(callbacks), std::move(hooks))) {}
 MetadataBootstrap::~MetadataBootstrap() { Stop(); }
 
-bool MetadataBootstrap::Start(const std::string &source_endpoint, const std::string &receiver_endpoint) {
+bool MetadataBootstrap::Start(const std::string &source_endpoint,
+                              const std::string &receiver_endpoint,
+                              std::function<void()> before_begin) {
     std::lock_guard lifecycle(impl_->client_lifecycle);
     std::unique_lock lock(impl_->client_mutex);
     if (impl_->stopped.load() || impl_->snapshot.state == Controller::RecoveryState::kRunning ||
@@ -926,7 +957,7 @@ bool MetadataBootstrap::Start(const std::string &source_endpoint, const std::str
             wire::MetadataReplicationService::NewStub(metadata_replication_detail::RecoveryChannel(source_endpoint));
         impl_->client = work;
         impl_->client_worker =
-            std::thread([this, work, receiver_endpoint] { impl_->ClientLoop(work, receiver_endpoint); });
+            std::thread(&Impl::ClientLoop, impl_.get(), work, receiver_endpoint, std::move(before_begin));
     } catch (const std::exception &error) {
         impl_->client.reset();
         const auto *fs_error = dynamic_cast<const std::filesystem::filesystem_error *>(&error);
@@ -1024,6 +1055,16 @@ bool MetadataBootstrap::Allows(const MetadataReplicationOrigin &origin) const {
 }
 
 void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wire::PrepareRecoveryResponse &response) {
+    const auto &peers = impl_->options.source_peers;
+    if (request.has_target() != !peers.empty() ||
+        (request.has_target() && (request.target().topology_id() != impl_->options.topology_id ||
+                                  std::none_of(peers.begin(), peers.end(), [&](const auto &peer) {
+                                      return peer.endpoint == request.receiver_endpoint() &&
+                                             peer.slot == request.target().slot();
+                                  })))) {
+        Status(*response.mutable_status(), wire::INVALID_ARGUMENT, "recovery target mismatch");
+        return;
+    }
     if (request.group_id() != impl_->options.group_id || request.baseline_id() != impl_->options.baseline_id ||
         !ValidEndpoint(request.receiver_endpoint()) || request.receiver_process_id().empty() ||
         request.receiver_process_id().size() > 128 || request.request_id().empty() ||
@@ -1044,9 +1085,13 @@ void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wir
             impl_->hooks.abandon_source(session->transport_token);
         session.reset();
     }
-    if (impl_->completed_source && impl_->completed_source->request_id == request.request_id() &&
-        impl_->completed_source->process_id == request.receiver_process_id() &&
-        impl_->completed_source->endpoint == request.receiver_endpoint()) {
+    auto completed = impl_->completed_source;
+    if (request.has_target()) {
+        const auto it = impl_->completed_peers.find(request.receiver_endpoint());
+        completed = it == impl_->completed_peers.end() ? nullptr : it->second;
+    }
+    if (completed && completed->request_id == request.request_id() &&
+        completed->process_id == request.receiver_process_id() && completed->endpoint == request.receiver_endpoint()) {
         Status(*response.mutable_status(), wire::STALE_SESSION, "recovery request already completed");
         return;
     }
@@ -1098,8 +1143,17 @@ void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wir
                 entry.previous_copy_id = std::move(stream.previous_copy_id);
                 start = std::move(stream.memory);
             }
-            for (size_t lane = 0; lane < start.size(); ++lane) {
-                if (!spec.buffer->Acknowledge(spec.origin.instance_id, lane, start[lane])) {
+            entry.consumer_slot = stream.consumer_slot;
+            for (uint32_t lane = 0; lane < start.size(); ++lane) {
+                if (entry.consumer_slot) {
+                    const auto cursor = impl_->hooks.reserve_recovery_cursor(
+                        prepared->transport_token, spec.origin.instance_id, lane, start[lane]);
+                    if (!cursor) {
+                        Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "cannot retain recovery start");
+                        return;
+                    }
+                    entry.cursors.push_back(cursor);
+                } else if (!spec.buffer->Acknowledge(spec.origin.instance_id, lane, start[lane])) {
                     Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP, "cannot establish live start");
                     return;
                 }
@@ -1107,6 +1161,7 @@ void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wir
             entry.spec = spec;
             entry.start = std::move(start);
             entry.offered = entry.start;
+            entry.received = entry.start;
             prepared->instances.push_back(std::move(entry));
         }
         session = prepared;
@@ -1115,6 +1170,9 @@ void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wir
     }
     session->last_activity_us.store(Impl::NowUs());
     response.set_recovery_token(session->token);
+    if (request.has_target()) {
+        *response.mutable_target() = request.target();
+    }
     for (const auto &entry : session->instances) {
         auto *out = response.add_instances();
         EncodeOrigin(entry.spec.origin, *out->mutable_origin());
@@ -1224,6 +1282,7 @@ void MetadataBootstrap::Pull(const wire::PullRecoveryRequest &request, wire::Pul
         return;
     }
     MetadataReplicationStreamSpec spec;
+    std::optional<MetadataReplicationReadResult> retained;
     {
         std::lock_guard lock(impl_->source_mutex);
         if (!impl_->Current(session)) {
@@ -1237,17 +1296,35 @@ void MetadataBootstrap::Pull(const wire::PullRecoveryRequest &request, wire::Pul
         }
         spec = entry->spec;
         const auto lane = request.lane_id();
-        if (request.received_sequence() < entry->start[lane] || request.received_sequence() > entry->offered[lane] ||
-            !spec.buffer->Acknowledge(spec.origin.instance_id, lane, request.received_sequence())) {
+        const auto received = request.received_sequence();
+        if (received < entry->start[lane] || received > entry->offered[lane]) {
+            Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+            return;
+        }
+        if (entry->consumer_slot) {
+            const auto cursor = entry->cursors[lane];
+            if (received < entry->received[lane] ||
+                !spec.buffer->AcknowledgeConsumer(spec.origin.instance_id, lane, *entry->consumer_slot, cursor, received)) {
+                Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+                return;
+            }
+            entry->received[lane] = received;
+            retained = spec.buffer->ReadForConsumer(spec.origin.instance_id,
+                                                    lane,
+                                                    *entry->consumer_slot,
+                                                    cursor,
+                                                    impl_->options.max_batch_records,
+                                                    impl_->options.max_batch_bytes);
+        } else if (!spec.buffer->Acknowledge(spec.origin.instance_id, lane, received)) {
             Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
             return;
         }
     }
-    const auto batch = spec.buffer->ReadAfter(spec.origin.instance_id,
-                                              request.lane_id(),
-                                              request.received_sequence(),
-                                              impl_->options.max_batch_records,
-                                              impl_->options.max_batch_bytes);
+    const auto batch = retained ? std::move(*retained) : spec.buffer->ReadAfter(spec.origin.instance_id,
+                                                                              request.lane_id(),
+                                                                              request.received_sequence(),
+                                                                              impl_->options.max_batch_records,
+                                                                              impl_->options.max_batch_bytes);
     if (batch.status == MetadataReplicationReadStatus::kWait) {
         Status(*response.mutable_status(), wire::OK);
         return;
@@ -1286,7 +1363,12 @@ void MetadataBootstrap::Finish(const wire::FinishRecoveryRequest &request, wire:
     std::lock_guard lock(impl_->source_mutex);
     auto session = impl_->Find(request.recovery_token());
     if (!session) {
-        const auto completed = impl_->completed_source;
+        auto completed = impl_->completed_source;
+        if (!impl_->options.source_peers.empty()) {
+            const auto it = std::find_if(impl_->completed_peers.begin(), impl_->completed_peers.end(),
+                                         [&](const auto &entry) { return entry.second->token == request.recovery_token(); });
+            completed = it == impl_->completed_peers.end() ? nullptr : it->second;
+        }
         const bool current =
             completed && completed->token == request.recovery_token() && Clock::now() < completed->deadline &&
             impl_->callbacks.validate_primary &&
@@ -1299,6 +1381,28 @@ void MetadataBootstrap::Finish(const wire::FinishRecoveryRequest &request, wire:
     if (request.cancel()) {
         if (impl_->hooks.abandon_source)
             impl_->hooks.abandon_source(session->transport_token);
+    } else if (impl_->hooks.resume_peer) {
+        std::vector<RecoveredProgress> progress;
+        progress.reserve(session->instances.size());
+        for (const auto &entry : session->instances) {
+            if (entry.state != Impl::ExportState::kReady || entry.target.size() != entry.received.size()) {
+                Status(*response.mutable_status(), wire::NOT_READY, "recovery checkpoint is not ready");
+                return;
+            }
+            auto required = entry.received;
+            for (size_t i = 0; i < required.size(); ++i) {
+                required[i] = std::max(required[i], entry.target[i]);
+                if (required[i] > entry.offered[i]) {
+                    Status(*response.mutable_status(), wire::NOT_READY, "recovery target was not offered");
+                    return;
+                }
+            }
+            progress.push_back({entry.spec.origin.instance_id, entry.received, entry.offered, std::move(required)});
+        }
+        if (!impl_->hooks.resume_peer(session->transport_token, session->process_id, session->request_id, progress)) {
+            Status(*response.mutable_status(), wire::NOT_READY);
+            return;
+        }
     } else if (!impl_->hooks.resume_source ||
                (impl_->callbacks.select_standby &&
                 !impl_->callbacks.select_standby(session->instances.front().spec.origin, session->request_id)) ||
@@ -1307,8 +1411,13 @@ void MetadataBootstrap::Finish(const wire::FinishRecoveryRequest &request, wire:
         return;
     }
     session->revoked.store(true);
-    if (!request.cancel())
-        impl_->completed_source = session;
+    if (!request.cancel()) {
+        if (impl_->options.source_peers.empty()) {
+            impl_->completed_source = session;
+        } else {
+            impl_->completed_peers[session->endpoint] = session;
+        }
+    }
     impl_->retired.push_back(session);
     std::atomic_store(&impl_->source, std::shared_ptr<Impl::Source>{});
     Status(*response.mutable_status(), wire::OK);

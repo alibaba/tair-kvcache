@@ -12,6 +12,9 @@ import unittest
 import urllib.request
 
 from integration_test.meta_replication.server_recovery_fault_test import ServerRecoveryFaultTestBase
+from integration_test.meta_replication.server_replication_test import (
+    MultiStandbyReplicationTestBase, ServerReplicationTestBase,
+)
 from integration_test.redis_coordination.redis_fault_proxy import _read_frame
 
 
@@ -34,7 +37,7 @@ class RegistryGate(socketserver.BaseRequestHandler):
             pass
 
 
-class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
+class WorkerStallFixture:
     lease_ms = 1200
 
     def _request(self, endpoint, **body):
@@ -61,7 +64,7 @@ class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
         self.addCleanup(self.pool.shutdown)
         self.addCleanup(gate.release.set)
         self.gate = gate
-        self._start(1, {
+        self._start_primary({
             "kvcm.registry_storage.uri": f"redis://127.0.0.1:{gate.server_address[1]}/"
                                          "?cluster_name=replication-it&timeout_ms=15000",
             "kvcm.service.worker_thread_num": 1, "kvcm.service.worker_queue_capacity": 1,
@@ -80,6 +83,42 @@ class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
     def _queue_lookup(self):
         return self.pool.submit(self._request, "getCacheLocation", instance_id=self.INSTANCE,
                                 block_keys=[self.KEY], query_type="QT_PREFIX_MATCH")
+
+
+class MultiStandbyWorkerStallTest(WorkerStallFixture, MultiStandbyReplicationTestBase):
+    node_count = 4
+
+    def _start_primary(self, settings):
+        self._start_member(1, settings)
+
+    def test_blocked_primary_yields_to_one_of_three_standbys(self):
+        standbys = [0, 2, 3]
+        for node in standbys:
+            self._start_member(node)
+        for node in standbys:
+            self._wait_readable_standby(node)
+        original = self._write_replicated(1, self.KEY)
+        active = self._block_registration()
+        pending = self._queue_lookup()
+
+        def elected():
+            leaders = [node for node in standbys if self._post(node, "checkHealth")["is_leader"]]
+            self.assertLessEqual(len(leaders), 1, leaders)
+            self.assertFalse(active.done(), "blocked worker recovered before the primary yielded")
+            return leaders
+
+        leader, = self._wait(elected)
+        self._wait(lambda: self._event_counts(1, "leader_demotions").get("worker_stall") == 1)
+        self.assertFalse(active.done())
+        self.gate.release.set()
+        self.assertEqual("SERVER_NOT_LEADER", active.result())
+        self.assertEqual("SERVER_NOT_LEADER", pending.result())
+        self._verify_group(leader, self.KEY, original)
+
+
+class ServerWorkerStallTest(WorkerStallFixture, ServerRecoveryFaultTestBase):
+    def _start_primary(self, settings):
+        self._start(1, settings)
 
     def test_blocked_workers_release_only_after_demand_stalls(self):
         self._start(0)
@@ -128,5 +167,5 @@ class ServerWorkerStallTest(ServerRecoveryFaultTestBase):
 
 
 if __name__ == "__main__":
-    ServerWorkerStallTest.master_binary = os.path.abspath(sys.argv.pop(1))
+    ServerReplicationTestBase.master_binary = os.path.abspath(sys.argv.pop(1))
     unittest.main()

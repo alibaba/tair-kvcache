@@ -56,7 +56,7 @@ bool Server::ValidateRecoverySource(const MetadataReplicationOrigin &origin) {
     int64_t ttl_ms = 0;
     const auto begin = leader_elector_->GetLeaseClockTimeUs();
     if (key.empty() || begin < 0 ||
-        coordination_backend_->GetEpochReady(key, owner, epoch, payload, &ttl_ms) != EC_OK ||
+        ReadMetadataReady(true, owner, epoch, payload, &ttl_ms) != EC_OK ||
         !MatchesActivation(origin, owner, epoch, payload)) {
         return false;
     }
@@ -82,6 +82,15 @@ void Server::ConfigureMetadataRecovery() {
                origin.baseline_id == config_.MetaReplicationBaselineId();
     };
     callbacks.validate_recovery_source = [this](const auto &origin) { return ValidateRecoverySource(origin); };
+    if (config_.MetaReplicationMulti()) {
+        callbacks.can_retry_prepare = [this] {
+            // Prepare has no origin to validate yet. Reuse the role monitor's lease observation.
+            const auto authority = std::atomic_load(&metadata_authority_);
+            const auto now = leader_elector_->GetLeaseClockTimeUs();
+            return !stop_.load() && authority && authority->epoch == metadata_recovery_source_epoch_.load() &&
+                   now >= 0 && now < authority->deadline_us;
+        };
+    }
     callbacks.validate_target = [this](const std::string &endpoint, const std::string &process_id) {
         const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
         return !process_id.empty() && endpoint != host + ":" + std::to_string(config_.GetServiceRpcPort()) &&
@@ -198,26 +207,27 @@ void Server::RefreshMetadataRecovery() {
             }
         }
         if (metadata_retry_adopted_.load()) {
-            const auto adopted = std::atomic_load(&metadata_adopted_origins_);
-            if (adopted && !adopted->empty()) {
-                const auto &key = replication_lock_key_;
+            const auto adopted = std::atomic_load(&metadata_adopted_replica_);
+            if (adopted && !adopted->origins.empty()) {
                 std::string owner, payload, standby;
                 uint64_t epoch = 0;
-                const auto ready = coordination_backend_->GetEpochReady(key, owner, epoch, payload, nullptr, &standby);
+                CoordinationBackend::ReplicaReady roster;
+                const auto ready = ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby, &roster);
                 if (ready == EC_NOENT) {
-                    if (coordination_backend_->GetLastEpochReady(key, owner, epoch, payload, &standby) != EC_OK) {
+                    if (ReadMetadataReady(false, owner, epoch, payload, nullptr, &standby, &roster,
+                                          metadata_local_recovered_.load()) != EC_OK) {
                         return;
                     }
                 } else if (ready != EC_OK) {
                     return;
                 }
+                const auto &origins = adopted->origins;
                 const bool compatible =
-                    (MatchesActivation(adopted->front(), owner, epoch, payload) &&
-                     std::all_of(adopted->begin(),
-                                 adopted->end(),
-                                 [&](const auto &copy) {
-                                     return IsSelectedCopy(copy, standby, metadata_local_recovered_.load());
-                                 })) ||
+                    (MatchesActivation(origins.front(), owner, epoch, payload) &&
+                     std::all_of(origins.begin(), origins.end(), [&](const auto &copy) {
+                         return IsSelectedCopy(copy, standby, metadata_local_recovered_.load());
+                     })) ||
+                    (ready == EC_NOENT && MatchesReplicaFallback(origins, roster, adopted.get())) ||
                     (owner == leader_elector_->GetSelfNodeID() && !metadata_ever_served_.load() &&
                      payload.find('\n') != std::string::npos &&
                      payload.substr(payload.find('\n') + 1) == config_.MetaReplicationBaselineId());
@@ -253,11 +263,11 @@ void Server::RefreshMetadataRecovery() {
             cache_manager_->DoCleanup();
             registry_manager_->DoCleanup();
             metadata_replica_store_->ResetForRecovery();
-            std::atomic_store(&metadata_adopted_origins_,
-                              std::shared_ptr<const std::vector<MetadataReplicationOrigin>>{});
+            std::atomic_store(&metadata_adopted_replica_, std::shared_ptr<const AdoptedReplica>{});
             metadata_retry_adopted_.store(false);
             metadata_local_recovered_.store(false);
             metadata_bound_source_.store(false);
+            metadata_no_ready_since_ = {};
             metadata_cleanup_required_.store(false);
             metadata_role_.store(MetadataRole::kPreparing);
         }
@@ -270,7 +280,11 @@ void Server::RefreshMetadataRecovery() {
         }
         std::string owner, payload, standby;
         uint64_t epoch = 0;
-        const auto ready = coordination_backend_->GetEpochReady(key, owner, epoch, payload, nullptr, &standby);
+        CoordinationBackend::ReplicaReady roster;
+        const auto ready = ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby, &roster);
+        if (ready != EC_NOENT) {
+            metadata_no_ready_since_ = {};
+        }
         std::vector<MetadataReplicationOrigin> hot;
         // Redis may have selected this copy before the source resumed streaming.
         // If the source is gone, keep the completed copy available for takeover.
@@ -278,10 +292,13 @@ void Server::RefreshMetadataRecovery() {
         const bool healthy = metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
                              metadata_replication_->HasHealthyReceiverStreams(hot, require_connection) &&
                              cache_manager_->ValidateHotReplica(hot) == EC_OK;
-        if (healthy && (ready == EC_NOENT || (ready == EC_OK && MatchesActivation(hot.front(), owner, epoch, payload) &&
-                                              std::all_of(hot.begin(), hot.end(), [&](const auto &copy) {
-                                                  return IsSelectedCopy(copy, standby, false);
-                                              })))) {
+        if (healthy && (ready == EC_NOENT ||
+                        (ready == EC_OK && MatchesActivation(hot.front(), owner, epoch, payload) &&
+                         (std::all_of(hot.begin(), hot.end(), [&](const auto &copy) {
+                              return IsSelectedCopy(copy, standby, false);
+                          }) ||
+                          (config_.MetaReplicationMulti() && standby.empty() &&
+                           metadata_replication_->HasRecentReceiverContact()))))) {
             return;
         }
         if (ready == EC_OK) {
@@ -293,24 +310,48 @@ void Server::RefreshMetadataRecovery() {
                 info.meta_rpc_port() <= 0) {
                 return;
             }
-            metadata_local_recovered_.store(false);
             const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
             const auto source_endpoint = info.host() + ":" + std::to_string(info.meta_rpc_port());
             const auto receiver_endpoint = host + ":" + std::to_string(config_.GetServiceRpcPort());
+            // A restarted process can inherit its predecessor's endpoint while the old Ready lease is still valid.
+            if (source_endpoint == receiver_endpoint) {
+                return;
+            }
+            std::function<void()> before_begin;
             metadata_replication_->FreezeReceiver();
-            metadata_replica_store_->ResetForRecovery();
-            if (metadata_replication_->StartRecovery(source_endpoint, receiver_endpoint)) {
+            if (healthy && MatchesReplicaFallback(hot, roster)) {
+                // A dead or busy source must not erase the last eligible in-memory copies.
+                before_begin = [store = metadata_replica_store_] { store->ResetForRecovery(); };
+            } else {
+                metadata_replica_store_->ResetForRecovery();
+            }
+            metadata_local_recovered_.store(false);
+            metadata_recovery_source_epoch_.store(epoch);
+            if (metadata_replication_->StartRecovery(source_endpoint, receiver_endpoint, std::move(before_begin))) {
                 metadata_recovery_attempt_active_.store(true);
                 KVCM_LOG_INFO("metadata recovery started from %s", source_endpoint.c_str());
             }
-        } else if (ready == EC_NOENT && !metadata_local_recovered_.load() &&
-                   coordination_backend_->GetLastEpochReady(key, owner, epoch, payload, &standby) == EC_OK &&
-                   PauseMetadataCampaignForRecovery()) {
+        } else if (ready == EC_NOENT && !metadata_local_recovered_.load()) {
+            if (config_.MetaReplicationMulti()) {
+                // Give live hot copies a full lease to take over before considering older disk images.
+                const auto now = std::chrono::steady_clock::now();
+                if (metadata_no_ready_since_ == std::chrono::steady_clock::time_point{}) {
+                    metadata_no_ready_since_ = now;
+                }
+                if (now - metadata_no_ready_since_ < std::chrono::milliseconds(config_.GetLeaderElectorLeaseMs())) {
+                    return;
+                }
+            }
+            if (ReadMetadataReady(false, owner, epoch, payload, nullptr, &standby, nullptr, true) != EC_OK ||
+                (config_.MetaReplicationMulti() && standby.empty()) || !PauseMetadataCampaignForRecovery()) {
+                return;
+            }
             metadata_recovery_loading_.store(true);
             const auto recovered = metadata_replication_->RunLocalRecovery(
                 [&] { return RecoverLocalMetadata(owner, epoch, payload, standby); });
             metadata_recovery_loading_.store(false);
             if (recovered) {
+                metadata_no_ready_since_ = {};
                 metadata_ever_served_.store(false);
                 metadata_bound_source_.store(true);
                 metadata_local_recovered_.store(true);
@@ -413,7 +454,7 @@ MetadataRecoveryFailure Server::RecoverLocalMetadata(const std::string &owner,
             }
             image = &checkpoint;
         }
-        if (metadata_replica_store_->LoadRecoveryBaseline(origin.instance_id, token, image) != EC_OK) {
+        if (metadata_replica_store_->LoadRecoveryBaseline(origin.instance_id, token, image, &origin.local_copy_id) != EC_OK) {
             return failed(Failure::kLoad);
         }
         if (stop_.load() || metadata_replica_store_->CompleteRecovery(origin.instance_id, token, start) != EC_OK) {
@@ -424,13 +465,12 @@ MetadataRecoveryFailure Server::RecoverLocalMetadata(const std::string &owner,
             std::filesystem::remove_all(checkpoint.directory, ignored);
         }
     }
-    const auto &key = replication_lock_key_;
     std::string last_owner, last_payload, last_standby, ready_owner, ready_payload;
     uint64_t last_epoch = 0, ready_epoch = 0;
     if (stop_.load() ||
-        coordination_backend_->GetLastEpochReady(key, last_owner, last_epoch, last_payload, &last_standby) != EC_OK ||
+        ReadMetadataReady(false, last_owner, last_epoch, last_payload, nullptr, &last_standby, nullptr, true) != EC_OK ||
         last_owner != owner || last_epoch != epoch || last_payload != payload || last_standby != standby ||
-        coordination_backend_->GetEpochReady(key, ready_owner, ready_epoch, ready_payload) != EC_NOENT ||
+        ReadMetadataReady(true, ready_owner, ready_epoch, ready_payload) != EC_NOENT ||
         cache_manager_->ValidateHotReplica(origins, true) != EC_OK) {
         return failed(Failure::kSource);
     }

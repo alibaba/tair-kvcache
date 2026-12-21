@@ -292,7 +292,7 @@ void Server::OnNoLongerLeader() {
         cache_manager_->StopPrimaryCallbacks();
         std::atomic_load(&metadata_replication_buffer_)->Stop();
         if (!stop_.load() && !metadata_ever_served_.load() && metadata_retry_adopted_.load() &&
-            std::atomic_load(&metadata_adopted_origins_)) {
+            std::atomic_load(&metadata_adopted_replica_)) {
             metadata_role_.store(MetadataRole::kHotStandby);
         } else if (!stop_.load()) {
             metadata_cleanup_required_.store(true);
@@ -668,6 +668,9 @@ bool Server::CreateLeaderElector() {
     if (config_.MetaReplicationEnabled()) {
         leader_elector_->EnableBootTimeLeaseClock();
         leader_elector_->SetCampaignEnabled(false);
+        if (config_.MetaReplicationMulti()) {
+            leader_elector_->SetCampaignPreference([this] { return PreferMetadataCandidate(); });
+        }
         leader_elector_->SetCampaignEligibility([this] {
             const auto role = metadata_role_.load();
             const auto campaign_after = restart_campaign_after_us_.load();

@@ -1,6 +1,6 @@
 # 元数据异步复制
 
-同一组的两个 KVCM 实例分别运行主节点和热备节点。主节点处理读写，热备可选承接四类查询。两台机器各有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
+同一组由一个主节点和 1、3 或 5 个热备组成。主节点处理读写，热备可选承接四类查询。每台机器都有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
 
 主节点的普通写请求无需等待备机。**主机故障时，已经返回成功但尚未复制的修改可能丢失。** 备机内存与磁盘分别记录进度，磁盘落后不妨碍健康内存接管。关于启动、选主和恢复，见[元数据故障切换与恢复](metadata_failover_recovery.md)。
 
@@ -68,7 +68,7 @@ RocksDB 使用 Put 写完整字段、Merge 更新字段或删除指定位置、D
 - `ApplyBatch` 传输一个 Instance 的单个通道上的连续变更。接收端检查会话和来源授权，丢弃重复前缀，拒绝缺口和旧会话。
 - `GetProgress` 在没有新写入时也能查询内存进度、磁盘进度及备份质量。普通请求无需等待该 RPC。
 
-编码队列对构造中、排队中和编码中的快照统一计费。复制窗口按 Instance 与通道分散到 64 个锁分片，各分片共享全局记录数和字节预算。回收时在分片内按先进先出顺序移除记录，跨分片轮转，锁外释放对象。编码队列、窗口、在途 RPC、恢复收件箱及 RocksDB 各有独立预算，不能用单个预算估算进程内存上限。
+编码队列对构造中、排队中和编码中的快照统一计费。复制窗口按 Instance 与通道分散到 64 个锁分片，各分片共享全局记录数和字节预算。回收时在分片内按先进先出顺序移除记录，锁外释放对象。多备窗口耗尽时，先比较各分片队首所在通道的积压条数，从积压最多的分片开始回收，减少误删其他通道在途批次的机会。若所需空间超过可回收的旧记录，仍可能有多个备机需要重建。编码队列、窗口、在途 RPC、恢复收件箱及 RocksDB 各有独立预算，不能用单个预算估算进程内存上限。
 
 ## 4. 异常处理
 
@@ -88,7 +88,7 @@ NFS 和 HF3FS 每次分配都生成新文件路径，同一 Key 的迟到写入�
 
 ## 5. 配置
 
-两端使用相同的 `group_id`、`baseline_id` 和 Redis 协调服务，各自设置对端 Meta gRPC 地址及独立的本地目录。不同组使用不同的 `group_id`。需配置一致的 Registry 和 Instance，初始索引使用 [Local 与 RocksDB 组合后端](local_rocksdb_metadata.md)，启用 `memory_primary`。以下示例仅列复制配置。
+同组节点使用相同的 `group_id`、`baseline_id` 和 Redis 协调服务，各自设置独立的本地目录。不同组使用不同的 `group_id`。需配置一致的 Registry 和 Instance，初始索引使用 [Local 与 RocksDB 组合后端](local_rocksdb_metadata.md)，启用 `memory_primary`。以下示例为一主一备。
 
 ```properties
 kvcm.meta_replication.enabled=true
@@ -98,7 +98,18 @@ kvcm.meta_replication.peer_endpoint=127.0.0.1:6381
 kvcm.meta_replication.replica_storage_uri=rocksdb:///var/lib/kvcm/meta?persistent_type=rocksdb&cache_type=local&capacity=1024
 ```
 
-**首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，两个节点需通过 `kvcm.registry_storage.uri` 指向同一个 Redis 注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
+**一主多备**使用固定成员列表，删除上例的 `peer_endpoint`，保留其他设置，启用恢复并增加以下配置。所有节点的 `members` 顺序必须一致，`local_slot` 从 0 开始，对应本机公布的 Meta RPC 地址，与谁当主无关。六节点时列出 6 个地址，`worker_count` 至少为 5。请为新拓扑独立建组，不支持原地切换拓扑或动态增减成员。
+
+```properties
+kvcm.meta_replication.members=10.0.0.1:6380,10.0.0.2:6380,10.0.0.3:6380,10.0.0.4:6380
+kvcm.meta_replication.local_slot=0
+kvcm.meta_replication.worker_count=3
+kvcm.meta_recovery.enabled=true
+```
+
+每条修改只编码一次，所有目标共享有界窗口，各自确认内存进度。正常退窗取仍有效的消费者中最慢的进度。超过窗口容量的副本单独重建；主机一次准备一个恢复会话，其他健康备机继续接收变更。按 `peer_slot` 区分各备机的复制指标。
+
+**首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，各节点需通过 `kvcm.registry_storage.uri` 指向同一个 Redis 注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
 
 ```json
 {

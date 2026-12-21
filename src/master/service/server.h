@@ -10,6 +10,7 @@
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
+#include "src/master/config/coordination_backend.h"
 #include "src/master/service/restart_lease_file.h"
 #include "src/master/service/server_config.h"
 #include "src/master/service/service_request_executor.h"
@@ -93,7 +94,8 @@ private:
     bool StartMetadataRoleMonitor();
     uint64_t StandbyReadGeneration() const noexcept;
     void RefreshMetadataRole();
-    void CheckStalledPrimary(uint64_t epoch);
+    bool PreferMetadataCandidate() const;
+    void CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster);
     bool CheckMetadataBootstrap(StartupConfig &startup) const;
     bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
     bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
@@ -113,7 +115,26 @@ private:
                                                  uint64_t epoch,
                                                  const std::string &payload,
                                                  const std::string &standby);
-    static bool IsSelectedCopy(const MetadataReplicationOrigin &origin, const std::string &standby, bool local);
+    bool IsSelectedCopy(const MetadataReplicationOrigin &origin, const std::string &standby, bool local) const;
+    std::string ReplicaMemoryBarrier(const std::vector<MetadataReplicationOrigin> &origins) const;
+    // AdoptHotReplica transfers the store to the cache manager. Save its frozen
+    // positions with the identity so a failed publication can retry without rereading the store.
+    struct AdoptedReplica {
+        std::vector<MetadataReplicationOrigin> origins;
+        CoordinationBackend::ReplicaActivation activation;
+    };
+    bool MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin> &origins,
+                                const CoordinationBackend::ReplicaReady &ready,
+                                const AdoptedReplica *adopted = nullptr) const;
+    ErrorCode ReadMetadataReady(bool live,
+                                std::string &owner,
+                                uint64_t &epoch,
+                                std::string &payload,
+                                int64_t *ttl = nullptr,
+                                std::string *standby = nullptr,
+                                CoordinationBackend::ReplicaReady *replica = nullptr,
+                                bool local_recovery = false);
+    void RefreshReplicaRoster(uint64_t epoch, const CoordinationBackend::ReplicaReady &ready);
     ErrorCode AuthorizeReplicationBootstrap(const std::string &source_id, uint64_t epoch);
 
     void OnNoLongerLeader();
@@ -193,7 +214,7 @@ private:
     std::shared_ptr<const MetadataAuthority> metadata_read_authority_;
     std::atomic<bool> metadata_ever_served_{false};
     std::atomic<bool> metadata_retry_adopted_{false};
-    std::shared_ptr<const std::vector<MetadataReplicationOrigin>> metadata_adopted_origins_;
+    std::shared_ptr<const AdoptedReplica> metadata_adopted_replica_;
     std::shared_ptr<const MetadataAuthority> metadata_authority_;
     std::shared_ptr<LoopThread> metadata_role_thread_;
     std::shared_ptr<LoopThread> metadata_recovery_thread_;
@@ -201,8 +222,10 @@ private:
     std::atomic<bool> metadata_recovery_loading_{false};
     std::atomic<bool> metadata_local_recovered_{false};
     std::atomic<bool> metadata_recovery_attempt_active_{false};
+    std::atomic<uint64_t> metadata_recovery_source_epoch_{0};
     std::atomic<bool> metadata_cleanup_required_{false};
     std::chrono::steady_clock::time_point metadata_next_recovery_;
+    std::chrono::steady_clock::time_point metadata_no_ready_since_;
     std::mutex metadata_background_mutex_;
     uint64_t metadata_background_epoch_ = 0;
     std::mutex metadata_handoff_mutex_;

@@ -145,7 +145,10 @@ void Server::ReportMetadataMetrics() {
         }
     }
     for (const auto &stream : metadata_replication_->GetSnapshot()) {
-        const MetricsTags tags{{"replication_group", group}, {"instance_id", stream.instance_id}};
+        MetricsTags tags{{"replication_group", group}, {"instance_id", stream.instance_id}};
+        if (stream.peer_slot) {
+            tags.emplace("peer_slot", std::to_string(*stream.peer_slot));
+        }
         series.Gauge("meta_replication.state", tags) = static_cast<int>(stream.state);
         if (stream.state == MetadataReplicationState::kStopped) {
             continue;

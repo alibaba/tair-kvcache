@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -28,6 +29,10 @@ public:
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
     bool MetaReplicationEnabled() const { return meta_replication_enabled_; }
     const std::string &MetaReplicationPeerEndpoint() const { return meta_replication_peer_endpoint_; }
+    const std::vector<std::string> &MetaReplicationMembers() const { return meta_replication_members_; }
+    std::optional<uint32_t> MetaReplicationLocalSlot() const { return meta_replication_local_slot_; }
+    const std::string &MetaReplicationTopologyId() const { return meta_replication_topology_id_; }
+    bool MetaReplicationMulti() const { return !meta_replication_members_.empty(); }
     const std::string &MetaReplicationGroupId() const { return meta_replication_group_id_; }
     const std::string &MetaReplicationBaselineId() const { return meta_replication_baseline_id_; }
     const std::string &MetaReplicationStorageUri() const { return meta_replication_storage_uri_; }
@@ -167,6 +172,9 @@ private:
     EnvironMap worker_settings_;
     bool meta_replication_enabled_ = false;
     std::string meta_replication_peer_endpoint_;
+    std::vector<std::string> meta_replication_members_;
+    std::optional<uint32_t> meta_replication_local_slot_;
+    std::string meta_replication_topology_id_;
     std::string meta_replication_group_id_;
     std::string meta_replication_baseline_id_;
     std::string meta_replication_storage_uri_;

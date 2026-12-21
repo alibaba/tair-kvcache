@@ -1,9 +1,10 @@
-"""Two actual metadata processes replicate an HTTP write into separate local RocksDBs."""
+"""Exercise replication, handoff and restart with real metadata processes and Redis."""
 
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -22,6 +23,7 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
     lease_ms = 5000
     loop_interval_ms = 100
     bootstrap_from_startup = False
+    node_count = 2
     master_binary = None
     probe_binary = None
 
@@ -36,13 +38,14 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
         self.addCleanup(self._stop_all)
         self.listeners = []
         self.addCleanup(lambda: [listener.close() for listener in self.listeners])
-        for _ in range(6):
+        for _ in range(3 * self.node_count):
             listener = socket.socket()
             listener.bind(("127.0.0.1", 0))
             self.listeners.append(listener)
-        self.ports = [[listener.getsockname()[1] for listener in self.listeners[i:i + 3]] for i in (0, 3)]
+        self.ports = [[listener.getsockname()[1] for listener in self.listeners[i:i + 3]]
+                      for i in range(0, len(self.listeners), 3)]
         self.uri = self.redis.uri + "?cluster_name=replication-it&timeout_ms=500"
-        self.replica_uris = [self._rocks_uri(self.root / f"replica-{i}") for i in (0, 1)]
+        self.replica_uris = [self._rocks_uri(self.root / f"replica-{i}") for i in range(self.node_count)]
         self._seed_registry(from_startup=self.bootstrap_from_startup)
 
     @staticmethod
@@ -179,6 +182,27 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
                 values[match[1]] = float(match[2])
         return values
 
+    def _query(self, node, key):
+        return self._post(node, "getCacheLocation", {
+            "instance_id": self.INSTANCE, "block_keys": [key], "query_type": "QT_PREFIX_MATCH"
+        }, meta=True)
+
+    def _write(self, node, key):
+        start = self._post(node, "startWriteCache", {
+            "instance_id": self.INSTANCE, "block_keys": [key], "write_timeout_seconds": 30
+        }, meta=True)
+        self.assertEqual("OK", self._status(start), start)
+        finish = self._post(node, "finishWriteCache", {
+            "instance_id": self.INSTANCE,
+            "write_session_id": start["write_session_id"],
+            "success_blocks": {"bool_masks": {"values": [True]}}
+        }, meta=True)
+        self.assertEqual("OK", self._status(finish), finish)
+        found = self._query(node, key)
+        self.assertEqual("OK", self._status(found), found)
+        self.assertEqual(start["locations"], found["locations"])
+        return found["locations"]
+
     def _assert_write_rejected(self, node, key):
         result = self._post(node, "startWriteCache", {
             "instance_id": self.INSTANCE, "block_keys": [key], "write_timeout_seconds": 30
@@ -210,11 +234,13 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
                 self.assertEqual(0, values.get("serving_epoch"), values)
             time.sleep(0.1)
 
-    def _replication_values(self, node=1):
+    def _replication_values(self, node=1, peer_slot=None):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[node][2]}/metrics", timeout=3) as response:
             text = response.read().decode()
         values = {}
         for line in text.splitlines():
+            if peer_slot is not None and f'peer_slot="{peer_slot}"' not in line:
+                continue
             if f'instance_id="{self.INSTANCE}"' not in line:
                 continue
             match = re.match(r"\w*meta_replication_(\w+)\{[^}]*\}\s+(\S+)", line)
@@ -222,8 +248,8 @@ class ServerReplicationTestBase(TestBase, unittest.TestCase):
                 values[match[1]] = float(match[2])
         return values
 
-    def _progress(self):
-        values = self._replication_values()
+    def _progress(self, node=1, peer_slot=None):
+        values = self._replication_values(node, peer_slot)
         p = values.get("published_records", 0)
         return int(p) if p >= 2 and p == values.get(
             "replica_memory_records") == values.get("replica_durable_records") else 0
@@ -258,6 +284,179 @@ class ServerReplicationTest(ServerReplicationTestBase):
         verified = subprocess.run([self.probe_binary, self.replica_uris[0], self.INSTANCE, str(
             self.KEY), expected_uri, str(durable)], capture_output=True, text=True, timeout=15)
         self.assertEqual(0, verified.returncode, verified.stdout + verified.stderr)
+
+
+class MultiStandbyReplicationTestBase(ServerReplicationTestBase):
+    lease_ms = 2000
+    loop_interval_ms = 50
+
+    def _start_member(self, node, extra_settings=None):
+        self._start(node, {"kvcm.meta_replication.peer_endpoint": "",
+                           "kvcm.meta_replication.members": ",".join(f"127.0.0.1:{p[0]}" for p in self.ports),
+                           "kvcm.meta_replication.local_slot": node,
+                           "kvcm.meta_replication.worker_count": self.node_count - 1,
+                           **(extra_settings or {})})
+
+    def _boot_group(self):
+        self._start_member(0)
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
+        for node in range(1, self.node_count):
+            self._start_member(node)
+        for node in range(1, self.node_count):
+            self._wait_readable_standby(node)
+
+    def _wait_leader(self):
+        def elect():
+            leaders = [node for node in self.processes if self._post(node, "checkHealth")["is_leader"]]
+            self.assertLessEqual(len(leaders), 1, leaders)
+            return leaders
+
+        leader, = self._wait(elect)
+        return leader
+
+    def _write_replicated(self, leader, key):
+        expected = self._write(leader, key)
+        for node in self.processes:
+            if node != leader:
+                self._wait(lambda: self._query(node, key).get("locations") == expected)
+        return expected
+
+    def _verify_group(self, leader, key, expected):
+        self.assertEqual(expected, self._query(leader, key).get("locations"))
+        for node in self.processes:
+            if node != leader:
+                self._wait_readable_standby(node)
+                self._wait(lambda: self._query(node, key).get("locations") == expected)
+        self.assertEqual(leader, self._wait_leader())
+        return self._write_replicated(leader, key + 1)
+
+    def _exercise_switch(self, planned):
+        self._boot_group()
+        expected = self._write_replicated(0, self.KEY)
+        if planned:
+            result = self._post(0, "leaderDemote")
+            self.assertEqual("OK", self._status(result), result)
+            self._assert_write_rejected(0, self.KEY + 1)
+        else:
+            original = self.processes.pop(0)
+            original.kill()
+            original.wait(timeout=10)
+
+        leader = self._wait_leader()
+        self.assertNotEqual(0, leader)
+        if not planned:
+            self._start_member(0)
+        self._verify_group(leader, self.KEY, expected)
+        return leader
+
+
+class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
+    node_count = 4
+
+    def test_three_readable_standbys_and_full_process_failover(self):
+        self._exercise_switch(planned=False)
+
+    def test_planned_switch_preserves_the_replication_barrier(self):
+        self._exercise_switch(planned=True)
+
+    def test_more_advanced_hot_standby_has_priority_when_the_lease_expires(self):
+        self._boot_group()
+        self._write_replicated(0, self.KEY)
+        lagging = self.processes[1]
+        lagging.send_signal(signal.SIGSTOP)
+        try:
+            _, status = os.waitpid(lagging.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+            latest = self._write(0, self.KEY + 1)
+            for node in (2, 3):
+                self._wait(lambda: self._query(node, self.KEY + 1).get("locations") == latest)
+            original = self.processes.pop(0)
+            original.kill()
+            original.wait(timeout=5)
+        finally:
+            lagging.send_signal(signal.SIGCONT)
+        leader = self._wait_leader()
+        self.assertIn(leader, (2, 3))
+        self._verify_group(leader, self.KEY + 1, latest)
+
+    def test_second_failover_before_new_primary_registers_a_standby(self):
+        self._boot_group()
+        expected = self._write_replicated(0, self.KEY)
+        ready_key, = self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready")
+        initial = self.redis.hgetall(ready_key)
+        for node in (1, 2, 3):
+            self.assertTrue(initial[f"slot:{node}"])
+
+        def crash(node):
+            process = self.processes.pop(node)
+            process.kill()
+            self.assertEqual(-signal.SIGKILL, process.wait(timeout=5))
+
+        # Keep both surviving copies on the first history until the second primary exits.
+        survivors = [self.processes[node] for node in (2, 3)]
+        try:
+            for process in survivors:
+                process.send_signal(signal.SIGSTOP)
+                _, status = os.waitpid(process.pid, os.WUNTRACED)
+                self.assertTrue(os.WIFSTOPPED(status))
+            crash(0)
+            self._wait(lambda: self._status(self._post(1, "listStorage")) == "OK")
+            second = self.redis.hgetall(ready_key)
+            self.assertEqual("1", second["primary_slot"])
+            self.assertGreater(int(second["epoch"]), int(initial["epoch"]))
+            for node in range(self.node_count):
+                self.assertFalse(second.get(f"slot:{node}"))
+            crash(1)
+        finally:
+            for process in survivors:
+                process.send_signal(signal.SIGCONT)
+
+        leader = self._wait_leader()
+        third = self.redis.hgetall(ready_key)
+        self.assertEqual(str(leader), third["primary_slot"])
+        self.assertGreater(int(third["epoch"]), int(second["epoch"]))
+        self.assertEqual(expected, self._query(leader, self.KEY)["locations"])
+        fresh = self._write(leader, self.KEY + 1)
+        for node in (0, 1):
+            self._start_member(node)
+        self._verify_group(leader, self.KEY + 1, fresh)
+
+    def test_all_processes_restart_with_disks_after_handoff(self):
+        leader = self._exercise_switch(planned=True)
+        key = self.KEY + 1
+        expected = self._query(leader, key)["locations"]
+        for node in self.processes:
+            if node != leader:
+                self._wait(lambda: self._progress(leader, peer_slot=node))
+        epoch = self._wait(lambda: self._node_values(leader).get("serving_epoch"))
+
+        for process in self.processes.values():
+            process.kill()
+        for process in self.processes.values():
+            process.wait(timeout=5)
+        self.processes.clear()
+        for node in range(self.node_count):
+            self._start_member(node)
+
+        recovered = self._wait_leader()
+        self._wait(lambda: self._node_values(recovered).get("serving_epoch", 0) > epoch)
+        self._verify_group(recovered, key, expected)
+
+
+class FiveStandbyReplicationTest(MultiStandbyReplicationTestBase):
+    node_count = 6
+
+    def test_five_readable_standbys_and_repeated_handoffs(self):
+        self._boot_group()
+        leader = 0
+        expected = self._write_replicated(leader, self.KEY)
+        for offset in range(8):
+            previous = leader
+            result = self._post(previous, "leaderDemote")
+            self.assertEqual("OK", self._status(result), result)
+            leader = self._wait_leader()
+            self.assertNotEqual(previous, leader)
+            expected = self._verify_group(leader, self.KEY + offset, expected)
 
 
 if __name__ == "__main__":

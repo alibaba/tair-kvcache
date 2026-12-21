@@ -41,27 +41,6 @@ class ServerFailoverTest(ServerReplicationTestBase):
         self._wait(lambda: self._status(self._post(0, "listStorage")) == "SERVER_NOT_LEADER")
         self._wait(lambda: self._replication_values(1).get("state") == 2)
 
-    def _query(self, node, key):
-        return self._post(node, "getCacheLocation", {
-            "instance_id": self.INSTANCE, "block_keys": [key], "query_type": "QT_PREFIX_MATCH"
-        }, meta=True)
-
-    def _write(self, node, key):
-        start = self._post(node, "startWriteCache", {
-            "instance_id": self.INSTANCE, "block_keys": [key], "write_timeout_seconds": 30
-        }, meta=True)
-        self.assertEqual("OK", self._status(start), start)
-        finish = self._post(node, "finishWriteCache", {
-            "instance_id": self.INSTANCE,
-            "write_session_id": start["write_session_id"],
-            "success_blocks": {"bool_masks": {"values": [True]}}
-        }, meta=True)
-        self.assertEqual("OK", self._status(finish), finish)
-        found = self._query(node, key)
-        self.assertEqual("OK", self._status(found), found)
-        self.assertEqual(start["locations"], found["locations"])
-        return found["locations"]
-
     def _memory_caught_up(self):
         values = self._replication_values()
         published = values.get("published_records", 0)

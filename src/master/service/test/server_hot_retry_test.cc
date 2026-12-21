@@ -39,6 +39,23 @@ public:
     ErrorCode ValidateEpochLease(const std::string &, const std::string &owner, uint64_t epoch) override {
         return owner == last_owner && epoch == last_epoch ? EC_OK : EC_MISMATCH;
     }
+    ErrorCode GetReplicaReady(const std::string &, bool live_only, ReplicaReady &ready) override {
+        if (live_only && roster.remaining_ttl_ms == 0) {
+            return EC_NOENT;
+        }
+        ready = roster;
+        return EC_OK;
+    }
+    ErrorCode PublishReplicaReady(const std::string &key,
+                                  const std::string &owner,
+                                  uint64_t epoch,
+                                  const std::string &payload,
+                                  const std::string &,
+                                  const std::string &,
+                                  const ReplicaActivation &activation) override {
+        last_activation = activation;
+        return PublishEpochReady(key, owner, epoch, payload);
+    }
     ErrorCode GetLastEpochReady(const std::string &,
                                 std::string &owner,
                                 uint64_t &epoch,
@@ -86,6 +103,8 @@ public:
         return EC_TIMEOUT;
     }
     std::function<ErrorCode(std::string &, uint64_t &, std::string &)> ready_readback;
+    ReplicaReady roster;
+    ReplicaActivation last_activation;
     bool fail_publication = true;
     bool persist_failed_publication = false;
     int publications = 0;
@@ -98,20 +117,28 @@ public:
 class ServerHotRetryTest : public testing::Test {
 protected:
     void SetUp() override { SetUpHotCopy(true); }
-    void SetUpHotCopy(bool adopt) {
+    void SetUpHotCopy(bool adopt, bool multi = false) {
         static std::atomic<unsigned> next{0};
         const auto *tmp = std::getenv("TEST_TMPDIR");
         root_ =
             std::string(tmp ? tmp : "/tmp") + "/hot-retry-" + std::to_string(getpid()) + "-" + std::to_string(next++);
         std::ofstream(root_) << "no-disk";
         const std::string uri = "rocksdb://" + root_ + "?capacity=32&num_shard_bits=0&async_queue_count=1";
-        const std::unordered_map<std::string, std::string> settings{
+        std::unordered_map<std::string, std::string> settings{
             {"kvcm.meta_replication.enabled", "true"},
             {"kvcm.meta_replication.group_id", "column"},
             {"kvcm.meta_replication.baseline_id", "baseline"},
             {"kvcm.meta_replication.peer_endpoint", "127.0.0.1:1"},
             {"kvcm.meta_replication.replica_storage_uri", uri},
             {"kvcm.coordination.uri", "redis://127.0.0.1:6379"}};
+        if (multi) {
+            settings.erase("kvcm.meta_replication.peer_endpoint");
+            settings["kvcm.meta_replication.members"] = "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4";
+            settings["kvcm.meta_replication.local_slot"] = "1";
+            settings["kvcm.meta_replication.worker_count"] = "3";
+            settings["kvcm.service.advertised_host"] = "127.0.0.1";
+            settings["kvcm.service.rpc_port"] = "2";
+        }
         server_ = std::make_unique<Server>();
         ASSERT_TRUE(server_->config_.Parse("", settings));
         server_->metrics_registry_ = std::make_shared<MetricsRegistry>();
@@ -162,7 +189,7 @@ protected:
         server_->admin_impl_->DisableLeaderOnlyRequests();
         ASSERT_TRUE(server_->InitMetadataReplication());
         origin_ = {"column", "source-A", "history-A", "hot-instance", "generation", "baseline", 1, 1, 1};
-        origin_.local_copy_id = origin_.InitialStandbyId();
+        origin_.local_copy_id = multi ? origin_.InitialStandbyIdForSlot(1) : origin_.InitialStandbyId();
         origin_.registration_fingerprint = MetaIndexerManager::RegistrationFingerprint(*instance, *indexer_config);
         ASSERT_EQ(EC_OK, server_->metadata_replica_store_->OpenInstance(origin_));
         ASSERT_EQ(EC_OK,
@@ -172,8 +199,8 @@ protected:
             return;
         }
         ASSERT_EQ(EC_OK, server_->cache_manager_->AdoptHotReplica(*server_->metadata_replica_store_, {origin_}));
-        server_->metadata_adopted_origins_ = std::make_shared<const std::vector<MetadataReplicationOrigin>>(
-            std::vector<MetadataReplicationOrigin>{origin_});
+        server_->metadata_adopted_replica_ =
+            std::make_shared<const Server::AdoptedReplica>(Server::AdoptedReplica{{origin_}, {}});
         server_->metadata_retry_adopted_.store(true);
         server_->metadata_bound_source_.store(true);
         server_->metadata_role_.store(Server::MetadataRole::kHotStandby);
@@ -193,8 +220,8 @@ protected:
         elector.lease_expiration_time_us_.store(elector.GetLeaseClockTimeUs() + 10000000);
         elector.role_state_.store(RoleState::PROMOTING);
     }
-    void FailFirstActivation() {
-        SetPromotionLease(2);
+    void FailFirstActivation(uint64_t epoch = 2) {
+        SetPromotionLease(epoch);
         ASSERT_FALSE(server_->PromoteMetadataPrimary());
         EXPECT_EQ(Server::MetadataRole::kNeedsRecovery, server_->metadata_role_.load());
         EXPECT_FALSE(server_->metadata_ever_served_.load());
@@ -209,12 +236,25 @@ protected:
 
 class ServerHotStandbyTest : public ServerHotRetryTest {
 protected:
-    void SetUp() override {
-        SetUpHotCopy(false);
+    void SetUp() override { SetUpStandby(false); }
+    void SetUpStandby(bool multi) {
+        SetUpHotCopy(false, multi);
         ASSERT_FALSE(HasFatalFailure());
         backend_->ready_readback = [](auto &, auto &, auto &) { return EC_OK; };
         proto::replication::OpenSessionRequest request;
         metadata_replication_detail::EncodeOrigin(origin_, *request.mutable_origin());
+        if (multi) {
+            auto &roster = backend_->roster;
+            roster.owner = backend_->last_owner;
+            roster.epoch = backend_->last_epoch;
+            roster.payload = backend_->last_payload;
+            roster.topology = server_->config_.MetaReplicationTopologyId();
+            roster.remaining_ttl_ms = 10000;
+            roster.members[1] = {"candidate-B", origin_.local_copy_id, "revision-B"};
+            roster.members[2] = {"candidate-C", origin_.InitialStandbyIdForSlot(2), "revision-C"};
+            request.mutable_target()->set_slot(1);
+            request.mutable_target()->set_topology_id(roster.topology);
+        }
         proto::replication::OpenSessionResponse response;
         server_->metadata_replication_->OpenSession(request, response);
         ASSERT_EQ(proto::replication::OK, response.status().code());
@@ -237,6 +277,105 @@ protected:
         ASSERT_TRUE(server_->ReadReady());
     }
 };
+
+class MultiStandbyHotRetryTest : public ServerHotStandbyTest {
+protected:
+    void SetUp() override {
+        SetUpStandby(true);
+        ASSERT_FALSE(HasFatalFailure());
+        backend_->roster.remaining_ttl_ms = 0;
+        barrier_ = server_->ReplicaMemoryBarrier({origin_});
+        ASSERT_FALSE(barrier_.empty());
+    }
+
+    void PrepareFallback() {
+        auto &roster = backend_->roster;
+        auto &previous = roster.fallback.emplace();
+        previous.owner = roster.owner;
+        previous.epoch = roster.epoch;
+        previous.history = origin_.history_id;
+        previous.barrier = barrier_;
+        previous.members[1] = roster.members[1];
+        roster.members = {};
+        roster.owner = "candidate-C";
+        roster.primary_slot = 2;
+        roster.epoch = 2;
+        roster.payload = "history-C\nbaseline";
+    }
+
+    void FailPublication() {
+        FailFirstActivation(backend_->roster.epoch + 1);
+        ASSERT_EQ(1, backend_->publications);
+        ASSERT_EQ(barrier_, backend_->last_activation.barrier);
+        ASSERT_TRUE(server_->ReplicaMemoryBarrier({origin_}).empty());
+        server_->leader_elector_->lock_acquired_.store(false);
+        server_->leader_elector_->role_state_.store(RoleState::FOLLOWER);
+        server_->metadata_campaign_eligible_.store(false);
+        backend_->fail_publication = false;
+    }
+
+    void RetryPublication() {
+        server_->RefreshMetadataRecovery();
+        server_->RefreshMetadataRole();
+        ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
+        EXPECT_FALSE(server_->ReadReady());
+        SetPromotionLease(backend_->roster.epoch + 2);
+        ASSERT_TRUE(server_->PromoteMetadataPrimary());
+        EXPECT_EQ(2, backend_->publications);
+        EXPECT_EQ(barrier_, backend_->last_activation.barrier);
+        EXPECT_EQ(backend_->roster.epoch, backend_->last_activation.previous_epoch);
+        EXPECT_EQ(backend_->roster.fallback.has_value(), backend_->last_activation.use_fallback);
+        EXPECT_EQ(origin_.local_copy_id, backend_->last_activation.copy_id);
+        EXPECT_EQ("revision-B", backend_->last_activation.member_revision);
+    }
+
+    std::string barrier_;
+};
+
+TEST_F(MultiStandbyHotRetryTest, RetryPreservesFrozenPositionsForTheNextTakeover) {
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    RetryPublication();
+}
+
+TEST_F(MultiStandbyHotRetryTest, PinnedRetryMustStillMatchTheHandoffPositions) {
+    backend_->roster.handoff = CoordinationBackend::ReplicaHandoff{1, "pin", barrier_, 15000};
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    RetryPublication();
+    EXPECT_EQ("pin", backend_->last_activation.handoff_id);
+}
+
+TEST_F(MultiStandbyHotRetryTest, FallbackRetryRetainsTheUnpublishedHotCopy) {
+    PrepareFallback();
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    RetryPublication();
+}
+
+TEST_F(MultiStandbyHotRetryTest, ChangedFallbackRevisionRevokesRetryBeforePublication) {
+    PrepareFallback();
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->roster.fallback->members[1].revision = "replacement";
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    SetPromotionLease(4);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(1, backend_->publications);
+    EXPECT_FALSE(server_->metadata_retry_adopted_.load());
+}
+
+TEST_F(MultiStandbyHotRetryTest, ChangedHandoffPositionsCannotBeReusedByAnAdoptedCandidate) {
+    backend_->roster.handoff = CoordinationBackend::ReplicaHandoff{1, "pin", barrier_, 15000};
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->roster.handoff->barrier = "new-positions";
+    SetPromotionLease(3);
+    EXPECT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(1, backend_->publications);
+    EXPECT_FALSE(server_->ReadReady());
+}
 
 TEST_F(ServerHotStandbyTest, HealthChecksDoNotInterruptCampaignsOrHandoff) {
     server_->RefreshMetadataRecovery();
@@ -463,14 +602,14 @@ TEST_F(ServerHotRetryTest, LeaseExpiryDuringActivationReadbackKeepsRequestsClose
 }
 
 TEST_F(ServerHotRetryTest, InitialStandbyRequiresAnIdentifiedCopyEvenWhenNoReplacementIsRegistered) {
-    EXPECT_TRUE(Server::IsSelectedCopy(origin_, "", true));
-    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "replacement-C", true));
+    EXPECT_TRUE(server_->IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(server_->IsSelectedCopy(origin_, "replacement-C", true));
     origin_.local_copy_id.clear();
-    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", true));
-    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", false));
+    EXPECT_FALSE(server_->IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(server_->IsSelectedCopy(origin_, "", false));
     origin_.local_copy_id = origin_.source_id;
-    EXPECT_TRUE(Server::IsSelectedCopy(origin_, "", true));
-    EXPECT_FALSE(Server::IsSelectedCopy(origin_, "", false));
+    EXPECT_TRUE(server_->IsSelectedCopy(origin_, "", true));
+    EXPECT_FALSE(server_->IsSelectedCopy(origin_, "", false));
 }
 
 TEST_F(ServerHotRetryTest, ReplacementBeforeActivationDisqualifiesTheRetainedCandidate) {

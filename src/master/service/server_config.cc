@@ -9,6 +9,7 @@
 #include <limits>
 #include <sstream>
 #include <stdio.h>
+#include <unordered_set>
 #include <utility>
 
 #include "src/master/common/env_util.h"
@@ -50,6 +51,15 @@ bool ParseUint64Setting(const std::string &value, uint64_t &out) {
     } catch (...) {
         return false;
     }
+}
+
+bool ValidReplicationMemberEndpoint(const std::string &value) {
+    const auto delimiter = value.find(':');
+    uint32_t port = 0;
+    return value.size() <= 128 && delimiter != std::string::npos && delimiter > 0 &&
+           value.substr(0, delimiter).find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == std::string::npos &&
+           ParseBackoffMs(value.substr(delimiter + 1), port) && port <= 65535 &&
+           value.substr(delimiter + 1) == std::to_string(port);
 }
 
 } // namespace
@@ -137,6 +147,28 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.meta_replication.peer_endpoint", [](const std::string &value, ServerConfig *config) {
          config->meta_replication_peer_endpoint_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.members", [](const std::string &value, ServerConfig *config) {
+         std::vector<std::string> members;
+         std::unordered_set<std::string> endpoints;
+         for (size_t start = 0; start < value.size();) {
+             const auto end = value.find(',', start);
+             auto endpoint = value.substr(start, end == std::string::npos ? end : end - start);
+             if (members.size() == 6 || !ValidReplicationMemberEndpoint(endpoint) ||
+                 !endpoints.insert(endpoint).second || end == value.size() - 1) return false;
+             members.push_back(std::move(endpoint));
+             if (end == std::string::npos) break;
+             start = end + 1;
+         }
+         config->meta_replication_members_ = std::move(members);
+         config->meta_replication_topology_id_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.local_slot", [](const std::string &value, ServerConfig *config) {
+         uint64_t slot = 0;
+         if (!ParseUint64Setting(value, slot) || slot >= 6) return false;
+         config->meta_replication_local_slot_ = static_cast<uint32_t>(slot);
          return true;
      }},
     {"kvcm.meta_replication.group_id", [](const std::string &value, ServerConfig *config) {
@@ -720,6 +752,9 @@ void ServerConfig::UpdateDefaultConfig() {
         entry.second.clear();
     meta_replication_enabled_ = false;
     meta_replication_peer_endpoint_.clear();
+    meta_replication_members_.clear();
+    meta_replication_local_slot_.reset();
+    meta_replication_topology_id_.clear();
     meta_replication_group_id_.clear();
     meta_replication_baseline_id_.clear();
     meta_replication_storage_uri_.clear();
@@ -921,6 +956,18 @@ std::string ServerConfig::MetaReplicationStorageDirectory() const {
 }
 
 bool ServerConfig::Check() {
+    if (MetaReplicationMulti() || meta_replication_local_slot_) {
+        const auto count = meta_replication_members_.size();
+        if (!meta_replication_enabled_ || (count != 4 && count != 6) || !meta_replication_local_slot_ ||
+            *meta_replication_local_slot_ >= count || !meta_replication_peer_endpoint_.empty() ||
+            !meta_recovery_enabled_ || meta_replication_worker_count_ < count - 1 || advertised_host_.empty() ||
+            meta_replication_members_[*meta_replication_local_slot_] !=
+                advertised_host_ + ":" + std::to_string(GetServiceRpcPort())) {
+            fprintf(stderr, "Invalid metadata replication topology: expected 4 or 6 members, matching local slot, "
+                            "recovery enabled, one worker per peer, and no single-peer endpoint\n");
+            return false;
+        }
+    }
     if (meta_recovery_enabled_ && meta_replication_enabled_ &&
         (meta_recovery_inbox_bytes_ == 0 || meta_recovery_inbox_bytes_ > std::numeric_limits<size_t>::max() ||
          meta_recovery_timeout_ms_ == 0 || meta_recovery_retry_interval_ms_ == 0 ||
@@ -944,7 +991,7 @@ bool ServerConfig::Check() {
         }
         const StandardUri coordination_uri(coordination_uri_);
         const StandardUri replica_uri(meta_replication_storage_uri_);
-        if (coordination_uri.GetProtocol() != "redis" || meta_replication_peer_endpoint_.empty() ||
+        if (coordination_uri.GetProtocol() != "redis" || (!MetaReplicationMulti() && meta_replication_peer_endpoint_.empty()) ||
             meta_replication_group_id_.empty() || meta_replication_baseline_id_.empty() ||
             replica_uri.GetProtocol() != "rocksdb" || replica_uri.GetParam("persistent_type") != "rocksdb") {
             fprintf(stderr,

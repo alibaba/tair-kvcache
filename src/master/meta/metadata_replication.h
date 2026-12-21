@@ -54,6 +54,9 @@ struct MetadataReplicationOrigin {
     std::string local_copy_id;
 
     std::string InitialStandbyId() const { return "initial:" + history_id; }
+    std::string InitialStandbyIdForSlot(uint32_t slot) const {
+        return "initial-slot:" + std::to_string(slot) + ":" + history_id;
+    }
 };
 
 struct MetadataReplicationRecord {
@@ -112,11 +115,14 @@ struct MetadataReplicationWindowStats {
 class MetadataReplicationBuffer final : public MetadataMutationObserver {
 public:
     using WakeCallback = std::function<void(const MetadataReplicationOrigin &, uint32_t)>;
+    using ConsumerGeneration = uint64_t;
     struct Options {
         size_t max_records = 102400;
         size_t max_bytes = 64u << 20;
         size_t max_instances = 1024;
         size_t max_batch_bytes = 4u << 20;
+        // 0 保留单备行为；多备按每条 lane 的有界 slot 管理消费进度。
+        uint32_t consumer_slots = 0;
     };
 
     MetadataReplicationBuffer();
@@ -136,6 +142,31 @@ public:
                                             size_t max_records,
                                             size_t max_bytes) const;
     bool Acknowledge(const std::string &instance_id, uint32_t lane_id, uint64_t sequence) noexcept;
+
+    bool SupportsConsumerSlot(uint32_t slot) const noexcept;
+    // 起点由调用方核验为已应用或已接收的连续前缀。仅在代次匹配且窗口覆盖起点时安装游标；0 表示空 slot。
+    // 返回的代次仅在当前窗口内使用，注册失败返回 0，不改变原游标。
+    ConsumerGeneration RegisterConsumer(const std::string &instance_id,
+                                        uint32_t lane_id,
+                                        uint32_t slot,
+                                        uint64_t after_sequence,
+                                        ConsumerGeneration expected_generation = 0) noexcept;
+    MetadataReplicationReadResult ReadForConsumer(const std::string &instance_id,
+                                                  uint32_t lane_id,
+                                                  uint32_t slot,
+                                                  ConsumerGeneration generation,
+                                                  size_t max_records,
+                                                  size_t max_bytes);
+    // 调用方仍须核验实际发送范围；ReadForConsumer 得到的批次可能因传输限制而被截短。
+    bool AcknowledgeConsumer(const std::string &instance_id,
+                             uint32_t lane_id,
+                             uint32_t slot,
+                             ConsumerGeneration generation,
+                             uint64_t sequence) noexcept;
+    bool RemoveConsumer(const std::string &instance_id,
+                        uint32_t lane_id,
+                        uint32_t slot,
+                        ConsumerGeneration generation) noexcept;
     MetadataReplicationWindowStats Stats(const std::string &instance_id) const;
     MetadataReplicationWindowStats Stats() const;
     // Callbacks run outside the window lock. UINT32_MAX denotes capture failure.

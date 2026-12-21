@@ -258,6 +258,15 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     if (fenced_promote_) {
         if (!current_value.empty() && current_value != lock_value_)
             return;
+        if (current_value.empty() && campaign_preference_) {
+            try {
+                if (!campaign_preference_())
+                    return;
+            } catch (...) {
+                KVCM_LOG_WARN("failed to evaluate campaign preference");
+                return;
+            }
+        }
         uint64_t granted_epoch = 0;
         ec = coordination_backend_->UpdateEpochLease(
             lock_key_, lock_value_, CoordinationBackend::LeaseAction::Acquire, lease_timeout_us_ / 1000, granted_epoch);

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -6,6 +8,7 @@
 #include <future>
 #include <grpcpp/grpcpp.h>
 #include <memory>
+#include <optional>
 #include <rocksdb/env.h>
 #include <rocksdb/perf_context.h>
 #include <thread>
@@ -106,6 +109,86 @@ public:
     std::shared_future<void> replay_gate = replay_release.get_future().share();
 };
 
+class FanoutPeer final : public wire::MetadataReplicationService::Service {
+public:
+    explicit FanoutPeer(bool block) : block_(block) {}
+
+    grpc::Status OpenSession(grpc::ServerContext *,
+                             const wire::OpenSessionRequest *request,
+                             wire::OpenSessionResponse *response) override {
+        if (!available.load()) {
+            ++unavailable_calls;
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "test peer is disconnected");
+        }
+        response->mutable_status()->set_code(wire::OK);
+        if (request->has_target()) {
+            *response->mutable_target() = request->target();
+        }
+        if (request->recovery_required()) {
+            ++invalidations;
+            return grpc::Status::OK;
+        }
+        response->set_session_id("fanout-session");
+        response->set_replica_process_id("fanout-peer");
+        FillProgress(*response);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status ApplyBatch(grpc::ServerContext *,
+                            const wire::ApplyBatchRequest *request,
+                            wire::ApplyBatchResponse *response) override {
+        if (!available.load()) {
+            ++unavailable_calls;
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "test peer is disconnected");
+        }
+        ++applies;
+        if (block_) {
+            gate_.wait();
+        }
+        const auto lane = request->lane_id();
+        const auto last = request->first_sequence() + request->mutations_size() - 1;
+        memory[lane].store(last);
+        response->mutable_status()->set_code(wire::OK);
+        response->mutable_progress()->set_lane_id(lane);
+        response->mutable_progress()->set_memory_sequence(last);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status GetProgress(grpc::ServerContext *,
+                             const wire::GetProgressRequest *,
+                             wire::GetProgressResponse *response) override {
+        response->mutable_status()->set_code(wire::OK);
+        FillProgress(*response);
+        return grpc::Status::OK;
+    }
+
+    std::unique_ptr<grpc::Server> Listen(int &port) {
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(this);
+        return builder.BuildAndStart();
+    }
+
+    std::array<std::atomic<uint64_t>, 2> memory{};
+    std::atomic<unsigned> applies{0};
+    std::atomic<unsigned> invalidations{0};
+    std::atomic<bool> available{true};
+    std::atomic<unsigned> unavailable_calls{0};
+    std::promise<void> release;
+
+private:
+    template <typename Response> void FillProgress(Response &response) {
+        for (uint32_t i = 0; i < memory.size(); ++i) {
+            auto *progress = response.add_lanes();
+            progress->set_lane_id(i);
+            progress->set_memory_sequence(memory[i].load());
+        }
+    }
+
+    bool block_;
+    std::shared_future<void> gate_ = release.get_future().share();
+};
+
 class MetadataReplicationGRpcTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
@@ -137,7 +220,7 @@ protected:
         ASSERT_EQ(origin_.lane_count, lanes);
     }
 
-    void CreateReceiver() {
+    void CreateReceiver(std::optional<uint32_t> local_slot = std::nullopt) {
         MetadataReplicationController::Callbacks callbacks;
         callbacks.validate_source = [this](const auto &origin) {
             return origin.source_id == origin_.source_id && origin.leader_epoch == origin_.leader_epoch;
@@ -169,6 +252,10 @@ protected:
         MetadataReplicationController::Options options;
         options.group_id = origin_.group_id;
         options.baseline_id = origin_.baseline_id;
+        options.local_slot = local_slot;
+        if (local_slot) {
+            options.topology_id = "test-topology";
+        }
         receiver_ = std::make_unique<MetadataReplicationController>(options, std::move(callbacks));
     }
 
@@ -334,6 +421,153 @@ protected:
     std::unique_ptr<MetadataReplicationServiceGRpc> adapter_;
     std::unique_ptr<grpc::Server> server_;
 };
+
+TEST_F(MetadataReplicationGRpcTest, MultiPeerOpenRejectsMissingOrWrongTargetBeforeOpeningTheReplica) {
+    StopServer();
+    CreateReceiver(5);
+    StartServer();
+    auto stub = wire::MetadataReplicationService::NewStub(
+        grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    auto request = OpenRequest();
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    before_open_ = [opens] { ++*opens; };
+    const auto send = [&] {
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 1s);
+        wire::OpenSessionResponse response;
+        EXPECT_TRUE(stub->OpenSession(&context, request, &response).ok());
+        return response;
+    };
+    EXPECT_EQ(wire::NEEDS_BOOTSTRAP, send().status().code());
+    request.mutable_target()->set_topology_id("test-topology");
+    request.mutable_target()->set_slot(4);
+    EXPECT_EQ(wire::NEEDS_BOOTSTRAP, send().status().code());
+    request.mutable_target()->set_slot(5);
+    request.mutable_target()->set_topology_id("other-topology");
+    EXPECT_EQ(wire::NEEDS_BOOTSTRAP, send().status().code());
+    EXPECT_EQ(0, opens->load());
+    request.mutable_target()->set_topology_id("test-topology");
+    const auto valid = send();
+    ASSERT_EQ(wire::OK, valid.status().code());
+    ASSERT_TRUE(valid.has_target());
+    EXPECT_EQ(5, valid.target().slot());
+    EXPECT_EQ("test-topology", valid.target().topology_id());
+    ConfirmSession(valid.session_id());
+    std::vector<MetadataReplicationOrigin> origins;
+    ASSERT_EQ(EC_OK, store_->GetHotOrigins(origins));
+    ASSERT_EQ(1, origins.size());
+    EXPECT_EQ(origin_.InitialStandbyIdForSlot(5), origins.front().local_copy_id);
+    EXPECT_NE(origin_.InitialStandbyIdForSlot(4), origins.front().local_copy_id);
+    EXPECT_NE(origin_.InitialStandbyId(), origins.front().local_copy_id);
+    before_open_ = {};
+}
+
+TEST_F(MetadataReplicationGRpcTest, ThreeSourceTargetsContinueWhenOnePeerFallsBehindTheWindow) {
+    StopServer();
+    CreateReceiver(5);
+    StartServer();
+    FanoutPeer slow(true), fast(false);
+    int slow_port = 0, fast_port = 0;
+    const auto slow_server = slow.Listen(slow_port);
+    const auto fast_server = fast.Listen(fast_port);
+    PromiseRelease release{slow.release};
+    ASSERT_NE(nullptr, slow_server);
+    ASSERT_NE(nullptr, fast_server);
+    const auto slow_endpoint = "127.0.0.1:" + std::to_string(slow_port);
+    const auto fast_endpoint = "127.0.0.1:" + std::to_string(fast_port);
+
+    MetadataReplicationBuffer::Options window;
+    window.max_records = 2;
+    window.consumer_slots = 3;
+    buffer_ = std::make_shared<MetadataReplicationBuffer>(window);
+    ASSERT_EQ(EC_OK, buffer_->RegisterInstance(origin_.instance_id, origin_));
+    MetadataReplicationController::Options options;
+    options.group_id = origin_.group_id;
+    options.baseline_id = origin_.baseline_id;
+    options.source_peers = {{5, Endpoint()}, {2, slow_endpoint}, {3, fast_endpoint}};
+    options.local_slot = 4;
+    options.topology_id = "test-topology";
+    options.worker_count = 3;
+    options.rpc_timeout_ms = 10000;
+    options.retry_interval_ms = 10;
+    sender_ = std::make_unique<MetadataReplicationController>(options, MetadataReplicationController::Callbacks{});
+    ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+    ASSERT_EQ(EC_UNIMPLEMENTED, [&] {
+        MetadataReplicationController::HandoffTarget target;
+        return sender_->CaptureHandoffTarget(origin_.leader_epoch, target);
+    }());
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto streams = sender_->GetSnapshot();
+        return streams.size() == 3 && std::all_of(streams.begin(), streams.end(), [](const auto &stream) {
+            return stream.state == MetadataReplicationState::kStreaming;
+        });
+    }));
+
+    const KeyType key = 7;
+    const auto lane = HashKey(key) % origin_.lane_count;
+    const auto publish = [&](int value) {
+        buffer_->OnMutations(origin_.instance_id,
+                             {{MetadataMutationKind::kPut, key, {{"BP#value", std::to_string(value)}}}});
+    };
+    const auto healthy_caught_up = [&](uint64_t sequence) {
+        const auto streams = sender_->GetSnapshot();
+        return std::count_if(streams.begin(), streams.end(), [&](const auto &stream) {
+            return stream.peer_endpoint != slow_endpoint && stream.memory[lane] == sequence;
+        }) == 2;
+    };
+    publish(1);
+    ASSERT_TRUE(WaitUntil([&] { return slow.applies.load() == 1 && healthy_caught_up(1); }));
+    EXPECT_EQ(1, buffer_->Stats().buffered_records);
+    publish(2);
+    ASSERT_TRUE(WaitUntil([&] { return healthy_caught_up(2); }));
+    publish(3);
+    ASSERT_TRUE(WaitUntil([&] { return healthy_caught_up(3); }));
+    EXPECT_EQ(0, slow.memory[lane].load());
+    EXPECT_EQ(3, fast.memory[lane].load());
+    EXPECT_LE(buffer_->Stats().buffered_records, window.max_records);
+
+    slow.release.set_value();
+    ASSERT_TRUE(WaitUntil([&] { return slow.invalidations.load() > 0; }));
+    publish(4);
+    ASSERT_TRUE(WaitUntil([&] { return healthy_caught_up(4); }));
+    EXPECT_EQ(1, slow.applies.load());
+    const auto streams = sender_->GetSnapshot();
+    EXPECT_TRUE(std::any_of(streams.begin(), streams.end(), [&](const auto &stream) {
+        return stream.peer_endpoint == slow_endpoint && stream.state == MetadataReplicationState::kNeedsBootstrap;
+    }));
+
+    fast.available.store(false);
+    publish(5);
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto memory = store_->GetProgress(origin_.instance_id).first;
+        return memory.size() == origin_.lane_count && memory[lane] == 5 && fast.unavailable_calls.load() > 0;
+    }));
+    EXPECT_EQ(4, fast.memory[lane].load());
+    EXPECT_EQ(1, buffer_->Stats().buffered_records);
+    fast.available.store(true);
+    ASSERT_TRUE(WaitUntil([&] { return healthy_caught_up(5); }));
+    EXPECT_EQ(0, buffer_->Stats().buffered_records);
+    EXPECT_EQ(0, fast.invalidations.load());
+
+    MetadataReplicationController::HandoffTarget target;
+    EXPECT_EQ(EC_NOENT, sender_->CaptureHandoffTarget(origin_.leader_epoch, target, 2));
+    ASSERT_EQ(EC_OK, sender_->CaptureHandoffTarget(origin_.leader_epoch, target, 5));
+    EXPECT_EQ(5, target.PeerSlot());
+    EXPECT_FALSE(target.PeerProcessId().empty());
+    EXPECT_EQ(origin_.InitialStandbyIdForSlot(5), target.ReplicaCopyId());
+    const auto positions = target.PublishedPositions();
+    ASSERT_EQ(1, positions.size());
+    EXPECT_EQ(origin_.instance_id, positions.front().first);
+    ASSERT_EQ(origin_.lane_count, positions.front().second.size());
+    EXPECT_EQ(5, positions.front().second[lane]);
+    EXPECT_EQ(EC_NOENT, sender_->CheckHandoffTarget(target));
+    handoff_eligible_.store(true);
+    ASSERT_TRUE(WaitUntil([&] { return sender_->CheckHandoffTarget(target) == EC_OK; }));
+    publish(6);
+    EXPECT_EQ(EC_MISMATCH, sender_->CheckHandoffTarget(target));
+    sender_->CancelHandoffTarget(target);
+    sender_->Stop();
+}
 
 TEST_F(MetadataReplicationGRpcTest, CapturedChangesReachReplicaMemoryAndDurableStorage) {
     PrepareBuffer();
