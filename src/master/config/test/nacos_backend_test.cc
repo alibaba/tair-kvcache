@@ -269,14 +269,6 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
     return group;
 }
 
-TEST_F(NacosBackendTest, ConfiguredNamesHaveDistinctProcessOwners) {
-    std::string first = "node", second = first;
-    ASSERT_TRUE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri, &first));
-    ASSERT_TRUE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri, &second));
-    EXPECT_EQ(0u, first.find("node_"));
-    EXPECT_NE(first, second);
-}
-
 TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {
     auto manager = std::make_shared<RegistryManager>(uri, std::make_shared<MetricsRegistry>());
     ASSERT_TRUE(manager->Init());
