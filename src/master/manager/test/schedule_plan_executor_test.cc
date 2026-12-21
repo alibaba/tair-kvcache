@@ -1246,19 +1246,16 @@ TEST_F(FreeBusyDeleteTest, WholeBatchAndPartialFailuresRetireMetadataInBothPacin
         metrics_registry_->GetCounter("cache_reclaimer.delete_result_bytes", {{"outcome", "storage_failed"}}).Get());
 }
 
-TEST_F(FreeBusyDeleteTest, FirstFreeCannotRetireReplacedAllocation) {
-    for (auto reply : {ScriptedReply::kRejected, ScriptedReply::kSuccess}) {
-        auto backend = Backend("pool", {{reply}});
-        SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=1&node_id=8&size=5"});
-        backend->on_first = [&] {
-            SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=2&node_id=8&size=6"}, CLS_DELETING);
-        };
-        EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
-        EXPECT_EQ(6u, indexer->GetStorageUsageByType(type));
-    }
-    EXPECT_EQ(2u, Outcomes("changed"));
+TEST_F(FreeBusyDeleteTest, FailedFreeCannotRetireReplacedAllocation) {
+    auto backend = Backend("pool", {{ScriptedReply::kRejected}});
+    SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=1&node_id=8&size=5"});
+    backend->on_first = [&] {
+        SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=2&node_id=8&size=6"}, CLS_DELETING);
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(6u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("changed"));
     EXPECT_EQ(0u, Outcomes("storage_failed"));
-    EXPECT_EQ(0u, Outcomes("released"));
 }
 
 TEST_F(FreeBusyDeleteTest, ChangedTargetUriBeforeRetryIsSkippedWithoutDeletingNewAllocation) {

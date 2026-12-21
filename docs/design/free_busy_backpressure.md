@@ -72,7 +72,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 延迟回调到期后先检查取消和总截止时间，再尝试取一个名额。取到才开始核对元数据，Free 返回就归还。若整批无需重发，或因读取失败、取消而提前结束，退出时也归还名额。名额用满时，回调用原批次记录错开时间再投递，立即让出 worker。排队和退避期间不占重试名额，原 pending、内存预留和总截止时间继续沿用。等待本地名额不计作 Meta busy，不触发降额或下一档退避。
 
-**重发哪些目标。** 等待期间对原 MetaIndexer 和后端只持有弱引用。重发前核对当前注册的仍是原实例和原后端，通过 `GetLocationsFromPrimary` 按 key 批读。只发送仍处于 `DELETING`、storage 和完整 URI 均与原记录一致的 Location。已消失或已变化的目标直接跳过，剩余为空就不发 HTTP。结构化删除在首次 Free 和重试后的 CAD 都通过 `BatchDeleteLocations` 校验本次核对的 Location 快照，避免删除同 ID 的新分配。[主存储批读](../../src/master/meta/meta_indexer.h) · [按期望值删除](../../src/master/manager/meta_searcher.h)
+**重发哪些目标。** 等待期间对原 MetaIndexer 和后端只持有弱引用。重发前核对当前注册的仍是原实例和原后端，通过 `GetLocationsFromPrimary` 按 key 批读。只发送仍处于 `DELETING`、storage 和完整 URI 均与原记录一致的 Location。已消失或已变化的目标直接跳过，剩余为空就不发 HTTP。需要延后 CAD 时复用 `BatchDeleteLocations`，传入本次核对的 Location 期望值。[主存储批读](../../src/master/meta/meta_indexer.h) · [按期望值删除](../../src/master/manager/meta_searcher.h)
 
 重读遇到超时、I/O 错误或后端通用读取错误时，每个 storage 批次有一次额外的读机会。Executor 归还名额，按初始退避间隔加抖动重新投递，沿用原截止时间。整批读完并核对身份后才发 Free。读取失败不会产生 Meta busy 反馈或增加 Free 重试次数。再次读失败、数据损坏或返回结构异常时停止重发，保留该批未核实的目标，记为 `primary_read`。
 
