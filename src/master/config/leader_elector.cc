@@ -173,8 +173,11 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         return; // No new observation. Keep the last discovery result.
     }
     if (ec != EC_OK && ec != EC_NOENT) {
-        KVCM_INTERVAL_LOG_WARN(
-            30, "Leader discovery failed key=[%s] node=[%s] ec=%d", lock_key_.c_str(), lock_value_.c_str(), ec);
+        KVCM_INTERVAL_LOG_WARN(30,
+                               "check lock status failed, error_code=%d, key=[%s] node=[%s]",
+                               ec,
+                               lock_key_.c_str(),
+                               lock_value_.c_str());
         return;
     }
 
@@ -232,7 +235,7 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         KVCM_LOG_DEBUG("lock already held by other instance");
     } else {
         KVCM_INTERVAL_LOG_WARN(
-            30, "Acquire failed key=[%s] node=[%s] ec=%d", lock_key_.c_str(), lock_value_.c_str(), ec);
+            30, "try lock failed, error_code=%d, key=[%s] node=[%s]", ec, lock_key_.c_str(), lock_value_.c_str());
     }
 }
 
@@ -274,7 +277,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     }
 
     if (ec == EC_NOENT || ec == EC_MISMATCH) {
-        KVCM_LOG_WARN("renew lock failed, lost ownership key=[%s] node=[%s] epoch=%lu ec=%d",
+        KVCM_LOG_WARN("renew lock failed, lock not held by self, key=[%s] node=[%s] epoch=%lu error_code=%d",
                       lock_key_.c_str(),
                       lock_value_.c_str(),
                       granted_epoch,
@@ -285,7 +288,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
 
     if (ec != EC_PARTIAL_OK) {
         KVCM_INTERVAL_LOG_WARN(30,
-                               "renew lock failed key=[%s] node=[%s] epoch=%lu ec=%d",
+                               "renew lock failed, key=[%s] node=[%s] epoch=%lu error_code=%d",
                                lock_key_.c_str(),
                                lock_value_.c_str(),
                                granted_epoch,
@@ -565,7 +568,7 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
     if (ec == EC_OK) {
         KVCM_LOG_INFO("release lock success");
     } else if (ec != EC_NOENT && ec != EC_MISMATCH) {
-        KVCM_LOG_WARN("Release failed key=[%s] node=[%s] epoch=%lu ec=%d",
+        KVCM_LOG_WARN("release lock failed, key=[%s] node=[%s] epoch=%lu error_code=%d",
                       lock_key_.c_str(),
                       lock_value_.c_str(),
                       granted_epoch,

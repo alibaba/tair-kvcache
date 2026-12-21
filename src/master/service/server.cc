@@ -81,6 +81,7 @@ bool Server::Init(const ServerConfig &config) {
     auto registry_storage_uri = config_.GetRegistryStorageUri();
     registry_manager_.reset(new RegistryManager(registry_storage_uri, metrics_registry_));
     if (!registry_manager_->Init()) {
+        KVCM_LOG_ERROR("registry manager init failed");
         return false;
     }
 
@@ -597,6 +598,7 @@ bool Server::CreateLeaderElector() {
     node_id += "_" + StringUtil::GenerateRandomString(16);
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
+        KVCM_LOG_ERROR("coordination_backend[%s] init failed", config_.GetCoordinationUri().c_str());
         return false;
     }
 

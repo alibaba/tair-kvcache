@@ -84,13 +84,13 @@ bool StartupConfig::Load(const std::string &path) {
     }
     std::ifstream file(path, std::ios::in | std::ios::binary);
     if (!file) {
-        KVCM_LOG_ERROR("Cannot open startup config [%s], errno=%d", path.c_str(), errno);
+        KVCM_LOG_ERROR("Read startup config file [%s] failed, errno=%d", path.c_str(), errno);
         return false;
     }
     std::ostringstream contents;
     contents << file.rdbuf();
     if (!FromJsonString(contents.str())) {
-        KVCM_LOG_ERROR("Invalid startup config path=[%s]", path.c_str());
+        KVCM_LOG_ERROR("Parse startup config failed, path=[%s]", path.c_str());
         return false;
     }
     return true;
