@@ -78,6 +78,10 @@ bool RedisIdleReclaim::Execute(std::vector<std::string> args, std::string &resul
             if redis.call('HGET', activity, ARGV[6]) ~= ARGV[7] then return 'changed' end
             redis.call('HSET', activity, ARGV[6], 'closing')
             return 'ok'
+        elseif op == 'release' then
+            if redis.call('HGET', activity, ARGV[6]) ~= 'closing' then return 'changed' end
+            redis.call('HDEL', activity, ARGV[6])
+            return 'ok'
         end
         for n = 6, #ARGV, 2 do
             if ARGV[n] == '+' then redis.call('HSETNX', activity, ARGV[n+1], '0')
@@ -218,6 +222,16 @@ bool RedisIdleReclaim::Claim(const std::string &id) {
         session_.clear();
     }
     return ok;
+}
+
+void RedisIdleReclaim::ReleaseClaim(const std::string &id) {
+    std::string result;
+    if (!Execute({"release", session_, "i:" + id}, result) || result != "ok") {
+        session_.clear();
+        return;
+    }
+    // A rollback or fast re-registration must start a fresh window for this ID only.
+    observed_.erase(id);
 }
 
 } // namespace kv_cache_manager

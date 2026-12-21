@@ -306,8 +306,7 @@ FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
 }
 
 template <typename T>
-bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
+bool WaitForOtherOwnersUntil(const std::shared_ptr<T> &owner, std::chrono::steady_clock::time_point deadline) {
     while (owner.use_count() > 1) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return false;
@@ -315,6 +314,11 @@ bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+template <typename T>
+bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
+    return WaitForOtherOwnersUntil(owner, std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds));
 }
 
 bool CollectTrimResult(std::future<PlanExecuteResult> future,
@@ -6112,11 +6116,16 @@ ErrorCode CacheManager::DoCleanup() {
         }
     }
     bool drained = true;
+    // Pausing eviction stops new work. Already admitted workers can still
+    // hold an indexer. Share one wait budget across all detached instances.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     for (const auto &[id, indexer] : draining) {
-        if (indexer.use_count() != 1 || !indexer->SyncAll()) {
-            KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s]", id.c_str());
+        const bool exclusive = WaitForOtherOwnersUntil(indexer, deadline);
+        if (!exclusive || !indexer->SyncAll()) {
+            KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s] reason[%s]",
+                          id.c_str(),
+                          exclusive ? "sync_failed" : "owner_timeout");
             drained = false;
-            break;
         }
     }
     draining.clear();

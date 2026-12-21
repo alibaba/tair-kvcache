@@ -168,9 +168,7 @@ public:
         }
     }
     ~ScopedBatchLock() {
-        if (indexer_.idle_reclaim_revision_.load() != 0) {
-            indexer_.idle_reclaim_revision_.fetch_add(1);
-        }
+        indexer_.InvalidateIdleReclaimProbe();
         if (out_lock_hold_time_us_ != nullptr) {
             *out_lock_hold_time_us_ += std::max<int64_t>(0, TimestampUtil::GetCurrentTimeUs() - lock_acquired_time_us_);
         }
@@ -2472,11 +2470,6 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
-
-uint64_t MetaIndexer::BeginIdleReclaimProbe() noexcept {
-    uint64_t revision = 0;
-    return idle_reclaim_revision_.compare_exchange_strong(revision, 1) ? 1 : revision;
-}
 
 ErrorCode MetaIndexer::ProbeIdleReclaimKeys(RequestContext *request_context,
                                             const std::string &cursor,

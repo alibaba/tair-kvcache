@@ -355,9 +355,11 @@ private:
                 std::is_same_v<decltype(call->response.value.header().status().code()), proto::meta::ErrorCode>;
             std::shared_ptr<void> visit;
             if constexpr (cache_request) {
-                visit = owner_->service_->meta_service_impl_->TrackIdleInstanceRequest(
-                    call->request.instance_id(),
-                    std::is_same_v<Request, proto::meta::GetClusterInfoRequest> ? nullptr : &closing);
+                if (const auto &impl = owner_->service_->meta_service_impl_; !forward_ && impl) {
+                    visit = impl->TrackIdleInstanceRequest(
+                        call->request.instance_id(),
+                        std::is_same_v<Request, proto::meta::GetClusterInfoRequest> ? nullptr : &closing);
+                }
             }
             ServiceRequestExecutor::Request task;
             task.run = [this, call, visit = std::move(visit), closing](

@@ -189,6 +189,8 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self._wait(lambda: not info("active"))
         self.assertFalse(self.redis.command("EXISTS", "kvcache:instance_active:metadata"))
         self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
+        # A client can rediscover the leader before the next observation tick.
+        call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
         register(1, "active")
         self.assertNotEqual(old["registration_id"], info("active")["registration_id"])
 

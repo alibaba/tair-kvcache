@@ -209,8 +209,11 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> MetaServiceHttp::D
     auto context = std::make_shared<RequestContext>(request->trace_id());
     context->set_client_ip(GetHttpClientIp(http_conn));
     bool closing = false;
-    auto visit = meta_service_impl_->TrackIdleInstanceRequest(
-        request->instance_id(), std::is_same_v<Request, proto::meta::GetClusterInfoRequest> ? nullptr : &closing);
+    std::shared_ptr<void> visit;
+    if (meta_service_impl_) {
+        visit = meta_service_impl_->TrackIdleInstanceRequest(
+            request->instance_id(), std::is_same_v<Request, proto::meta::GetClusterInfoRequest> ? nullptr : &closing);
+    }
     return DispatchHttpRequest(
         *executor_,
         [context, run = std::move(prepare_and_run), visit = std::move(visit), closing, response] {

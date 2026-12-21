@@ -320,7 +320,7 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<CacheManager> cache_manager,
     , access_log_options_(access_log_options) {}
 
 std::shared_ptr<void> MetaServiceImpl::TrackIdleInstanceRequest(const std::string &instance_id, bool *closing) {
-    return cache_manager_->TrackIdleInstanceRequest(instance_id, closing);
+    return cache_manager_ ? cache_manager_->TrackIdleInstanceRequest(instance_id, closing) : nullptr;
 }
 
 void MetaServiceImpl::RegisterInstance(RequestContext *request_context,

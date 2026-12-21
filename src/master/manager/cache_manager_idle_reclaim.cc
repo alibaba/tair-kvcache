@@ -75,6 +75,12 @@ CacheManager::TrackIdleInstanceRequest(const std::string &instance_id, bool *clo
         return activity;
     }
     std::unique_lock lock(activity->mutex);
+    // A replaced group no longer needs activity updates. If still enabled,
+    // its next scan will start a new observation window.
+    if (!activity->closing && activity->group.expired()) {
+        activity->observing.store(false);
+        return activity;
+    }
     if (closing) {
         *closing = activity->closing;
         if (*closing) {
@@ -113,8 +119,17 @@ void CacheManager::JoinIdleInstanceReclaim() {
         idle_reclaim_worker_.reset();
     }
     idle_activities_.Clear();
-    idle_probe_.reset();
+    ResetIdleInstanceProbe();
     idle_scan_after_.clear();
+}
+
+void CacheManager::ResetIdleInstanceProbe() {
+    if (idle_probe_ && idle_probe_->started) {
+        if (auto indexer = idle_probe_->indexer.lock()) {
+            indexer->InvalidateIdleReclaimProbe();
+        }
+    }
+    idle_probe_.reset();
 }
 
 std::optional<CacheManager::IdleInstanceProbe>
@@ -131,9 +146,10 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
         }
         std::lock_guard lock(activity->mutex);
         const auto now = std::chrono::steady_clock::now();
-        if (activity->group != group) {
+        if (activity->group.lock() != group) {
             activity->group = group;
             activity->last_access = now;
+            activity->next_probe_after = {};
             activity->observing.store(true);
             return std::nullopt;
         }
@@ -141,7 +157,7 @@ CacheManager::StartIdleInstanceProbe(RequestContext *request_context,
         // The table and this check account for two references. Admitted requests retain
         // the activity until completion or discard. Keep it out of candidates and probes
         // so their lifetime does not delay removal.
-        if (activity->closing || activity.use_count() != 2 ||
+        if (activity->closing || activity.use_count() != 2 || now < activity->next_probe_after ||
             idle_seconds.count() < group->empty_instance_idle_timeout_seconds()) {
             return std::nullopt;
         }
@@ -184,8 +200,8 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
     if (!indexer || indexer->IsRecovering()) {
         return false;
     }
+    std::shared_ptr<IdleInstanceActivity> activity;
     if (probe.group) {
-        std::shared_ptr<IdleInstanceActivity> activity;
         if (!idle_activities_.Get(id, activity) || activity->instance != probe.instance) {
             return false;
         }
@@ -194,9 +210,19 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             return false;
         }
     }
-    if (probe.metadata_revision == 0) {
-        probe.metadata_revision = indexer->BeginIdleReclaimProbe();
+    // Back off ordinary candidates only. Pending removals keep their retry cadence.
+    const auto defer = [&] {
+        if (activity) {
+            const auto seconds = std::min<int64_t>(probe.group->empty_instance_idle_timeout_seconds(), 300);
+            std::lock_guard lock(activity->mutex);
+            activity->next_probe_after = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        }
+    };
+    if (!probe.started) {
+        indexer->BeginIdleReclaimProbe();
+        probe.started = true;
         if (!indexer->SyncAll()) {
+            defer();
             RecordIdleReclaimResult(metrics_registry_.get(), "sync_failed");
             KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
                                  "idle instance reclaim failed, instance[%s] stage[sync] ec[%d]",
@@ -208,12 +234,15 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
 
     constexpr int kPagesPerTick = 8;
     for (int i = 0; i < kPagesPerTick && idle_reclaim_running_.load(); ++i) {
-        if (indexer->IdleReclaimRevision() != probe.metadata_revision) {
+        if (!indexer->IsIdleReclaimProbeValid()) {
             return false;
         }
         bool has_keys = false;
         std::string next_cursor;
         const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
+        if (ec != EC_OK || has_keys || next_cursor.empty()) {
+            defer();
+        }
         if (ec == EC_UNIMPLEMENTED && probe.group) {
             // An unsupported backend is a skip. Pending removals still need a visible failure.
             return false;
@@ -236,6 +265,7 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             return false;
         }
         if (next_cursor == SCAN_BASE_CURSOR) {
+            activity.reset();
             CommitIdleInstanceRemoval(request_context, probe, std::move(indexer));
             return false;
         }
@@ -265,7 +295,7 @@ void CacheManager::RunIdleInstanceReclaim() {
                                  "idle reclaim observation incomplete or writer draining");
             candidates.clear();
             if (idle_probe_ && idle_probe_->group) {
-                idle_probe_.reset();
+                ResetIdleInstanceProbe();
             }
         }
         for (const auto &id : changed) {
@@ -298,7 +328,7 @@ void CacheManager::RunIdleInstanceReclaim() {
         }
     }
     if (idle_probe_ && !AdvanceIdleInstanceProbe(&request_context)) {
-        idle_probe_.reset();
+        ResetIdleInstanceProbe();
     }
 }
 
@@ -397,7 +427,7 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         expected_indexer.reset();
         // The detached searcher holds the only other legitimate indexer reference.
         if (!matches || (probe.group && !searcher) || (searcher && searcher.use_count() != 1) ||
-            indexer.use_count() != (searcher ? 2 : 1) || indexer->IdleReclaimRevision() != probe.metadata_revision ||
+            indexer.use_count() != (searcher ? 2 : 1) || !indexer->IsIdleReclaimProbeValid() ||
             !idle_reclaim_running_.load()) {
             restore(static_cast<bool>(probe.group));
             return;
@@ -416,6 +446,11 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
                                 : registry_manager_->BeginRemoveInstance(request_context, id);
     const bool pending = ec == EC_OK || registry_manager_->GetRemovingInstanceInfo(id);
     gate.reopen = probe.group && !pending;
+    if (probe.group && idle_redis_ && (ec == EC_OK || !pending)) {
+        // The registry now fences registration, or the claim was aborted.
+        // Keep an uncertain write fenced until the next reconciliation.
+        idle_redis_->ReleaseClaim(id);
+    }
     if (ec != EC_OK) {
         if (pending) {
             RecordIdleReclaimResult(metrics_registry_.get(), "mark_failed");

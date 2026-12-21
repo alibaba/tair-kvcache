@@ -30,6 +30,7 @@ public:
     bool End();
     bool Refresh(const std::unordered_set<std::string> &ids, std::vector<std::string> &changed);
     bool Claim(const std::string &id);
+    void ReleaseClaim(const std::string &id);
 
 private:
     using Writer = std::pair<std::string, std::string>;

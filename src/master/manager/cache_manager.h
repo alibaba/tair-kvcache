@@ -348,8 +348,9 @@ private:
     struct IdleInstanceActivity {
         std::mutex mutex;
         InstanceInfoConstPtr instance;
-        std::shared_ptr<const InstanceGroup> group;
+        std::weak_ptr<const InstanceGroup> group;
         std::chrono::steady_clock::time_point last_access;
+        std::chrono::steady_clock::time_point next_probe_after{};
         uint64_t revision = 0;
         std::atomic<bool> observing{false};
         bool closing = false;
@@ -360,7 +361,7 @@ private:
         std::shared_ptr<const InstanceGroup> group;
         std::weak_ptr<MetaIndexer> indexer;
         uint64_t activity_revision = 0;
-        uint64_t metadata_revision = 0;
+        bool started = false;
         std::string cursor = "0";
     };
 
@@ -369,6 +370,7 @@ private:
                                                             const InstanceInfoConstPtr &instance,
                                                             const std::shared_ptr<const InstanceGroup> &group);
     bool AdvanceIdleInstanceProbe(RequestContext *request_context);
+    void ResetIdleInstanceProbe();
     void RunIdleInstanceReclaim();
     void CommitIdleInstanceRemoval(RequestContext *request_context,
                                    const IdleInstanceProbe &probe,

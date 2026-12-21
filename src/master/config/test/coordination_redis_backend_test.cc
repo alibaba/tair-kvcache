@@ -113,6 +113,16 @@ TEST_F(CoordinationRedisClusterNameIsolationTest, IdleClaimOrdersDiscoveryAndWai
     std::vector<std::string> changed;
     ASSERT_TRUE(first.Refresh({"x"}, changed));
     EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+    ASSERT_TRUE(first.Refresh({"x", "other"}, changed));
+    const auto session = first.session_;
+    ASSERT_TRUE(first.Claim("x"));
+    EXPECT_EQ(EC_MISMATCH, second.RecordDiscovery("x"));
+    first.ReleaseClaim("x");
+    EXPECT_EQ(EC_OK, second.RecordDiscovery("x"));
+    ASSERT_TRUE(first.Refresh({"x", "other"}, changed));
+    EXPECT_EQ(session, first.session_);
+    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+    ASSERT_TRUE(first.Refresh({"x"}, changed));
     changed.clear();
     ASSERT_EQ(EC_OK, second.RecordDiscovery("unknown"));
     ASSERT_TRUE(first.Refresh({"x"}, changed));
@@ -137,6 +147,7 @@ TEST_F(CoordinationRedisClusterNameIsolationTest, IdleClaimOrdersDiscoveryAndWai
     ASSERT_TRUE(first.End());
     ASSERT_TRUE(second.Refresh({"x"}, changed));
     EXPECT_TRUE(second.Claim("x"));
+    first.ReleaseClaim("x"); // A late release must not undo the new leader's claim.
     EXPECT_EQ(EC_MISMATCH, first.RecordDiscovery("x"));
     ASSERT_TRUE(second.Refresh({}, changed));
     EXPECT_EQ(EC_OK, first.RecordDiscovery("x"));
