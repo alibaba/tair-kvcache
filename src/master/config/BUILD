@@ -101,7 +101,6 @@ cc_library(
         "coordination_file_backend.cc",
         "coordination_memory_backend.cc",
         "coordination_redis_backend.cc",
-        "redis_idle_reclaim.cc",
     ],
     hdrs = [
         "coordination_backend.h",
@@ -109,7 +108,6 @@ cc_library(
         "coordination_file_backend.h",
         "coordination_memory_backend.h",
         "coordination_redis_backend.h",
-        "redis_idle_reclaim.h",
     ],
     deps = [
         "//src/master/common",

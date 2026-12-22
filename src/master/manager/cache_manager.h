@@ -33,7 +33,6 @@
 namespace kv_cache_manager {
 
 class RegistryManager;
-class RedisIdleReclaim;
 class InstanceGroup;
 class LoopThread;
 class MetaSearcherManager;
@@ -296,8 +295,8 @@ public:
     void PauseReclaimer();
     void ResumeReclaimer();
     ErrorCode StartCacheGarbageCollector();
-    void EnableIdleInstanceReclaim(std::shared_ptr<RedisIdleReclaim> redis = {}) noexcept {
-        idle_redis_ = std::move(redis);
+    void EnableIdleInstanceReclaim(std::function<uint64_t()> ready_epoch = {}) noexcept {
+        idle_ready_epoch_ = std::move(ready_epoch);
         idle_reclaim_supported_ = true;
     }
     void StartIdleInstanceReclaim();
@@ -365,7 +364,6 @@ private:
     };
 
     void RememberIdleInstance(const InstanceInfoConstPtr &instance);
-    bool CheckIdleReclaimWriter() const;
     std::optional<IdleInstanceProbe> StartIdleInstanceProbe(RequestContext *request_context,
                                                             const InstanceInfoConstPtr &instance,
                                                             const std::shared_ptr<const InstanceGroup> &group);
@@ -375,7 +373,7 @@ private:
     void CommitIdleInstanceRemoval(RequestContext *request_context,
                                    const IdleInstanceProbe &probe,
                                    std::shared_ptr<MetaIndexer> expected_indexer);
-    std::shared_ptr<RedisIdleReclaim> idle_redis_;
+    std::function<uint64_t()> idle_ready_epoch_;
     bool idle_reclaim_supported_ = false;
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;

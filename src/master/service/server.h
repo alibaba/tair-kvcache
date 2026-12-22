@@ -22,7 +22,6 @@ class KvMetaServiceImpl;
 class AdminServiceImpl;
 class MetaServiceImpl;
 class CoordinationBackend;
-class RedisIdleReclaim;
 class LeaderElector;
 class RegistryManager;
 class CacheManager;
@@ -112,7 +111,7 @@ private:
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
 
-    std::shared_ptr<RedisIdleReclaim> idle_redis_;
+    bool use_idle_fence_ = false;
     std::atomic<uint64_t> idle_epoch_{0};
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<CacheManager> cache_manager_;

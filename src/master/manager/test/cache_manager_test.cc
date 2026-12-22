@@ -23,11 +23,9 @@
 #include "src/master/common/string_util.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
-#include "src/master/config/coordination_redis_backend.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/migration_strategy.h"
 #include "src/master/config/model_deployment.h"
-#include "src/master/config/redis_idle_reclaim.h"
 #include "src/master/config/registry_local_backend.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_backend.h"
@@ -1095,22 +1093,38 @@ TEST_F(CacheManagerTest, TestInitRejectsInvalidMigrationWorkerBudget) {
     }
 }
 
-TEST_F(CacheManagerTest, IdleWriterDrainWaitsForDetachedIndexerOwner) {
-    cache_manager_->EnableIdleInstanceReclaim(
-        std::make_shared<RedisIdleReclaim>(std::make_shared<CoordinationRedisBackend>(), "lock", "owner"));
-    auto indexers = cache_manager_->meta_indexer_manager_;
-    auto borrowed = indexers->GetMetaIndexer("test_instance");
-    ASSERT_NE(nullptr, borrowed);
-    cache_manager_->PauseReclaimer();
-    auto cleanup = std::async(std::launch::async, [&] { return cache_manager_->DoCleanup(); });
-    // Model a delete worker that acquired the indexer before PauseReclaimer.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline && indexers->GetMetaIndexer("test_instance") &&
-           cleanup.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {}
-    EXPECT_EQ(nullptr, indexers->GetMetaIndexer("test_instance"));
-    EXPECT_EQ(std::future_status::timeout, cleanup.wait_for(std::chrono::milliseconds(10)));
-    borrowed.reset();
-    EXPECT_EQ(EC_OK, cleanup.get());
+TEST_F(CacheManagerTest, IdleReclaimRequiresMatchingReadyEpochBeforeClosing) {
+    const std::string id = "test_instance";
+    const auto instance = registry_manager_->instance_infos_.at(id);
+    instance->BindRegistration(7, "generation");
+    registry_manager_->instance_group_configs_.at("default")->set_empty_instance_idle_timeout_seconds(1);
+
+    uint64_t ready_epoch = 0;
+    cache_manager_->EnableIdleInstanceReclaim([&] { return ready_epoch; });
+    cache_manager_->AllowIdleInstanceReclaim();
+    cache_manager_->RememberIdleInstance(instance);
+    cache_manager_->RunIdleInstanceReclaim();
+    {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        std::lock_guard lock(activity->mutex);
+        activity->last_access -= std::chrono::seconds(2);
+    }
+
+    // The lease may expire or change after an empty scan. Neither closes admission.
+    for (const auto epoch : {0u, 8u}) {
+        ready_epoch = epoch;
+        cache_manager_->RunIdleInstanceReclaim();
+        ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+        EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+        bool closing = false;
+        EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing, /*record_activity=*/false));
+        EXPECT_FALSE(closing);
+    }
+    ready_epoch = 7;
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
 }
 
 TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistrationAfterCompletion) {

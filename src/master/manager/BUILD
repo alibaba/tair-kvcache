@@ -34,7 +34,6 @@ cc_library(
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:loop_thread",
         "//src/master/config",
-        "//src/master/config:coordination_backend",
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/metrics:metrics_collector",

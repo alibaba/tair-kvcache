@@ -6,7 +6,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "src/master/common/logger.h"
 #include "src/master/common/loop_thread.h"
@@ -14,7 +13,6 @@
 #include "src/master/common/string_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
-#include "src/master/config/redis_idle_reclaim.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/meta_searcher_manager.h"
@@ -96,15 +94,6 @@ CacheManager::TrackIdleInstanceRequest(const std::string &instance_id, bool *clo
         ++activity->revision;
     }
     return activity;
-}
-
-bool CacheManager::CheckIdleReclaimWriter() const {
-    if (idle_redis_ && !idle_redis_->CanReclaim()) {
-        RecordIdleReclaimResult(metrics_registry_.get(), "observation_unavailable");
-        KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds, "idle reclaim cannot confirm leader or writer drain");
-        return false;
-    }
-    return idle_reclaim_running_.load();
 }
 
 void CacheManager::StartIdleInstanceReclaim() {
@@ -286,17 +275,8 @@ void CacheManager::RunIdleInstanceReclaim() {
         return;
     }
     RequestContext request_context("idle_instance_gc");
-    std::vector<RegistryManager::IdleReclaimCandidate> candidates;
     if (!idle_probe_) {
-        candidates = registry_manager_->ListIdleReclaimCandidates();
-    }
-    // Start the new leader's idle windows only after the previous writers drain.
-    // Pending removals already own their deletion IDs and can still resume.
-    if ((!candidates.empty() || (idle_probe_ && idle_probe_->group)) && !CheckIdleReclaimWriter()) {
-        candidates.clear();
-        ResetIdleInstanceProbe();
-    }
-    if (!idle_probe_) {
+        auto candidates = registry_manager_->ListIdleReclaimCandidates();
         for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
             if (!pending->idle_removal_id().empty()) {
                 candidates.emplace_back(pending, nullptr);
@@ -329,10 +309,13 @@ void CacheManager::RunIdleInstanceReclaim() {
 void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
                                              const IdleInstanceProbe &probe,
                                              std::shared_ptr<MetaIndexer> expected_indexer) {
-    // A scan can span many ticks. Recheck outside locks while local admission
-    // is still open. The checks below reject an intervening visit or demotion.
-    if (probe.group && !CheckIdleReclaimWriter()) {
-        return;
+    // Check the local lease before closing admission for a new removal.
+    // Pending removals resume under their persisted deletion ID.
+    if (probe.group && idle_ready_epoch_) {
+        const auto epoch = idle_ready_epoch_();
+        if (epoch == 0 || epoch != probe.instance->registration_epoch()) {
+            return;
+        }
     }
     const auto &id = probe.instance->instance_id();
     InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);

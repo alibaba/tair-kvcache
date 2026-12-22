@@ -185,20 +185,14 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
 
         self._wait(discover)
         self.assertEqual(old, info("active"))
-        self.assertFalse(self.redis.keys("*:idle_activity"))
-        # Hold the new leader behind an undrained writer for a full timeout.
-        writers, = self.redis.keys("*:idle_writers")
-        self.redis.command("HSET", writers, "0", "draining")
         call(0, "updateLeaderElectorConfig", {"campaign_delay_time_ms": 10000})
+        demoted = time.monotonic()
         call(0, "leaderDemote", {})
         self._wait_ready(1)
         adopted = info("active")
         self.assertEqual(old["registration_id"], adopted["registration_id"])
         self.assertGreater(adopted["registration_epoch"], old["registration_epoch"])
-        time.sleep(timeout + 1)
-        self.assertEqual(adopted, info("active"))
-        released = time.monotonic()
-        self.assertEqual(1, self.redis.command("HDEL", writers, "0"))
+        self._wait(lambda: call(0, "getClusterInfo", {}, meta=True).get("leader_node_id") == self._node(1))
 
         def discover_from_old_leader():
             result = call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
@@ -206,37 +200,21 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             return not info("active")
 
         self._wait(discover_from_old_leader)
-        self.assertGreaterEqual(time.monotonic() - released, timeout)
+        self.assertGreaterEqual(time.monotonic() - demoted, timeout)
         self.assertFalse(self.redis.command("EXISTS", "kvcache:instance_active:metadata"))
         self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
-        # Discovery stays available even after the instance has been removed.
         call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
         register(1, "active")
-        self.assertNotEqual(old["registration_id"], info("active")["registration_id"])
+        new = info("active")
+        self.assertNotEqual(old["registration_id"], new["registration_id"])
 
-    def test_idle_writer_retries_after_partition_without_follower_traffic(self):
-        registry = {"kvcm.registry_storage.uri": self.redis.uri + "?cluster_name=" + self.CLUSTER}
-        self._start(0, **registry)
+        # A crashed leader cannot run cleanup. Its successor still observes a full window.
+        self.worker_manager.stop_worker(1, force=True)
         self._wait_ready(0)
-        registered = self._post(0, "registerInstance", self._registration("known"), meta=True)
-        self.assertEqual("OK", self._status(registered), registered)
-        writers, = self.redis.keys("*:idle_writers")
-        old = self.redis.hgetall(writers)
-        self.assertEqual(1, len(old))
-        self._start(1, through_proxy=False, **registry)
-
-        # Only the old leader loses coordination. Its local drain succeeds,
-        # but it cannot release the writer until the network is restored.
-        self.proxy.disconnect()
-        self._wait_ready(1)
-        self._wait(lambda: "Server cleanup completed" in self._log(0))
-        current = self.redis.hgetall(writers)
-        self.assertEqual(2, len(current))
-        self.assertTrue(old.items() <= current.items())
-        self.proxy.restore()
-        expected = {k: v for k, v in current.items() if k not in old}
-        self._wait(lambda: self.redis.hgetall(writers) == expected)
-        self._assert_single_serving_node(1)
+        recovered = info("active")
+        self.assertEqual(new["registration_id"], recovered["registration_id"])
+        self.assertGreater(recovered["registration_epoch"], new["registration_epoch"])
+        self._wait(lambda: not info("active"))
 
     def test_unknown_registration_waits_for_ha_registry_recovery(self):
         directory = f"kvcache_registry:{self.CLUSTER}:instance"
@@ -248,21 +226,6 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             reply = self._post(0, "registerInstance", self._registration("new"), meta=meta)
             self.assertEqual("SERVICE_NOT_READY", self._status(reply), reply)
         self.assertFalse(self.redis.command("HEXISTS", directory, "new"))
-
-    def test_idle_writer_retry_preserves_new_term_on_same_node(self):
-        registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
-        self._start(0, **{"kvcm.registry_storage.uri": registry})
-        self._wait_ready(0)
-        writers, = self.redis.keys("*:idle_writers")
-        old = self.redis.hgetall(writers)
-        self.proxy.disconnect()
-        self._wait(lambda: "Server cleanup completed" in self._log())
-        self._wait(lambda: self.redis.command("GET", self._lock_key()) is None)
-        self.assertEqual(old, self.redis.hgetall(writers))
-        self.proxy.restore()
-        self._wait_ready(0)
-        self._wait(lambda: not old.keys() & self.redis.hgetall(writers).keys())
-        self.assertEqual(1, self.redis.command("HLEN", writers))
 
     def test_external_lock_deletion_during_recovery_waits_for_cleanup_before_reacquiring(self):
         # The driver blocks lifecycle callbacks while using real Redis Lua and

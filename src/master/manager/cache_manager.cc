@@ -306,7 +306,8 @@ FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
 }
 
 template <typename T>
-bool WaitForOtherOwnersUntil(const std::shared_ptr<T> &owner, std::chrono::steady_clock::time_point deadline) {
+bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
     while (owner.use_count() > 1) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return false;
@@ -314,11 +315,6 @@ bool WaitForOtherOwnersUntil(const std::shared_ptr<T> &owner, std::chrono::stead
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
-}
-
-template <typename T>
-bool WaitForOtherOwners(const std::shared_ptr<T> &owner, int64_t timeout_seconds = 5) {
-    return WaitForOtherOwnersUntil(owner, std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds));
 }
 
 bool CollectTrimResult(std::future<PlanExecuteResult> future,
@@ -6080,7 +6076,6 @@ ErrorCode CacheManager::DoCleanup() {
     if (write_location_manager_) {
         write_location_manager_->DoCleanup();
     }
-    std::map<std::string, std::shared_ptr<MetaIndexer>> draining;
     {
         std::unique_lock lifecycle_guard(metrics_lifecycle_->mut_);
         // New requests must bind fresh lifetime handles after recovery. Late
@@ -6092,12 +6087,6 @@ ErrorCode CacheManager::DoCleanup() {
         }
         if (meta_searcher_manager_) {
             meta_searcher_manager_->DoCleanup();
-        }
-        if (idle_redis_ && meta_indexer_manager_) {
-            // Exclude metrics snapshots while detaching. Retain all indexers
-            // here so that SyncAll and destruction run outside the write lock.
-            draining = meta_indexer_manager_->GetIndexers();
-            meta_indexer_manager_->DoCleanup();
         }
         if (metrics_registry_) {
             for (const auto &name : {SCOPED_METRICS_NAME_(CacheManagerInstanceMetricsCollector,
@@ -6115,21 +6104,7 @@ ErrorCode CacheManager::DoCleanup() {
             }
         }
     }
-    bool drained = true;
-    // Pausing eviction stops new work. Already admitted workers can still
-    // hold an indexer. Share one wait budget across all detached instances.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    for (const auto &[id, indexer] : draining) {
-        const bool exclusive = WaitForOtherOwnersUntil(indexer, deadline);
-        if (!exclusive || !indexer->SyncAll()) {
-            KVCM_LOG_WARN("cannot confirm Redis writer drain, instance[%s] reason[%s]",
-                          id.c_str(),
-                          exclusive ? "sync_failed" : "owner_timeout");
-            drained = false;
-        }
-    }
-    draining.clear();
-    if (!idle_redis_ && meta_indexer_manager_) {
+    if (meta_indexer_manager_) {
         meta_indexer_manager_->DoCleanup();
     }
     if (metrics_recorder_) {
@@ -6139,7 +6114,7 @@ ErrorCode CacheManager::DoCleanup() {
         data_storage_selector_->DoCleanup();
     }
 
-    return drained ? EC_OK : EC_ERROR;
+    return EC_OK;
 }
 
 std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(RequestContext *request_context,

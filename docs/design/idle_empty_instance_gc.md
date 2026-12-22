@@ -41,20 +41,18 @@ HTTP 和 gRPC 共享按实例的准入状态。业务请求入队前保留当前
 | 实际协调后端 | 注册表 | 自动回收 |
 | --- | --- | --- |
 | 默认内存协调或 `memory://` | Local 或 Redis | 单进程独占相应注册表和实例元数据时可用。 |
-| Redis | 共享 Redis | 仅在 Leader 运行。主备使用同一选主和写入者协调命名空间。 |
+| Redis | 共享 Redis | 仅在 Leader 运行。各节点共用选主命名空间和注册表。 |
 | 文件协调，或 Redis 协调搭配本地注册表 | 其他组合 | 仅保存组配置，保留实例。 |
 
 注册表、选主和 block 元数据是三种用途。单独把 block 元数据放在 Redis 上不会启用主备。使用内存协调时，蓝绿切换要等旧进程停止接入和后台写入。 [协调后端选择](../../src/master/config/coordination_backend_factory.cc) · [服务装配](../../src/master/service/server.cc)
 
 ### 3.2 Redis 主备的访问和切主
 
-1. **访问计时。** Leader 在本地按 ID 记录访问，切主后重新给予完整静默窗口。Follower 处理 `GetClusterInfo` 时沿用现有的 Leader 地址查询，不为静默回收额外读写 Redis。见 [已知限制](#62-known-issues)。
-2. **回收前检查。** 存在启用策略的普通候选或正在推进该类探测时，Leader 每轮调用 `CanReclaim()`，确认零 key 后在提交前再检查一次。Lua 原子校验选主锁持有者、任期和 `:idle_writers` 中唯一写入者的凭证。检查失败时放弃普通探测，已进入删除流程的实例仍可接续。没有普通候选和探测时跳过检查。最终删除仍受注册表条件写保护。
-3. **旧主排空。** 新主在开放业务前将本任期的写入者登记到 `:idle_writers` Hash，该键与选主锁同槽。降级时，旧主暂停驱逐，持生命周期写锁摘出 indexer，避免指标采集同时获取引用。在锁外等待已接纳的任务释放引用，各实例共用 2 秒等待预算。该预算仅限制等待引用的时间。所有 indexer 均无其他持有者、`SyncAll()` 成功且对象清理完成后，才撤销本任期的登记。异步 Redis 同步失败时，即使消费线程已退出也保留登记。新主确认只剩本任期的写入者后，才为已恢复的实例开始计算完整静默窗口。
-   若本地已排空但注销失败，进程保留原任期和写入者凭证，按需启动一个后台线程，2 秒后重试，连续失败时每 10 秒重试。注销脚本只删除凭证匹配的字段。重试无需 Follower 流量，重新升主也不会覆盖旧凭证，队列清空后线程退出。进程退出后内存中的重试记录会丢失。
-4. **异常退出。** 进程被强杀或无法确认排空时，写入者记录保留。新主继续服务，回收器以 `observation_unavailable` 和限频日志提示。先核对选主锁和当前任期，确认旧进程已终止，旧连接和异步写入已排空，再由运维移除已确认失效的旧任期字段。不要按 TTL 自动忽略旧主，也不要清空整个 Hash。
+1. **访问计时。** Leader 在本地按 ID 记录访问。Follower 处理 `GetClusterInfo` 时沿用现有的 Leader 地址查询，不为静默回收额外读写 Redis。
+2. **切主恢复。** 新主接管注册记录后，扫描器为正常服务的实例重新计时，等待完整静默窗口。旧主异常退出时，新主也能独立推进回收。已经持久化的自动删除按原删除 ID 接续，无需重新计时。旧主延迟写入的风险见[已知限制](#62-known-issues)。
+3. **提交前检查。** 确认零 key 后，回收器在关闭实例准入前调用 `LeaderElector::ReadyEpoch()`。只有本地仍处于 Leader 服务状态、租约有效且返回的非零任期与实例的 `registration_epoch` 一致时，才尝试发起新删除。该检查不访问 Redis。检查后若发生切主，Registry 仍会按原注册记录做条件写，已被新主接管的记录无法被旧主改写。
 
-[写入者登记与排空检查](../../src/master/config/redis_idle_reclaim.cc) · [选主生命周期](ha_leader_elector.md) · [集成测试](../../integration_test/redis_coordination/redis_leader_recovery_test.py)
+[本地任期检查](../../src/master/config/leader_elector.cc) · [选主生命周期](ha_leader_elector.md) · [集成测试](../../integration_test/redis_coordination/redis_leader_recovery_test.py)
 
 ## 4. 判空与删除提交
 
@@ -95,7 +93,7 @@ flowchart LR
 
 1. **取候选。** 捕获实例身份、组配置和活动序号。仍有业务请求、写会话或 EventReport 已调度的元数据收尾时，引用阻止提交。单个回收线程在写屏障前开启探测。写批次在释放分片锁前使当前探测失效，覆盖探测开始前已在途的写入。没有有效探测时，写批次只读取标志。
 2. **核实元数据。** 在后台完成写屏障和分页探测。请求可继续访问。任何活动或元数据变更使旧候选及其游标失效。这样可以把一次 Redis 前缀扫描摊开，同时缩短封住单个实例准入的时间。
-3. **提交条件删除。** Redis HA 在锁外复核选主任期和旧主排空状态，随后尝试取得生命周期写锁，锁忙就跳过本轮。拿到锁后在按实例的短临界区内复核访问序号和在途引用，再关闭准入，摘除对象并复核运行时代际和探测有效性。遇到仍在途的请求、写会话或后台任务就跳过本轮。释放内存锁后执行 Registry 条件提交。访问先获得准入时刷新窗口，删除先关闭准入时阻止该代际继续写入。
+3. **提交条件删除。** Redis 主备模式下先在实例锁外复核本地租约和任期，随后尝试取得生命周期写锁，锁忙就跳过本轮。拿到锁后在按实例的短临界区内复核访问序号和在途引用，再关闭准入，摘除对象并复核运行时代际和探测有效性。遇到仍在途的请求、写会话或后台任务就跳过本轮。释放内存锁后执行 Registry 条件提交。访问先获得准入时刷新窗口，删除先关闭准入时阻止该代际继续写入。
 4. **持久化并收尾。** 在 Registry 已有临界区内检查实例仍是同一条注册记录且组版本匹配，提交 `kDeleting` 并记录自动回收原因和删除 ID。复用该状态阻止同 ID 并发注册，再复用已有的 searcher/indexer detach、owner drain、元数据 `Retire`、注册表 `CompleteRemoveInstance` 和 metrics 清理。自动回收只退役确认空的实例元数据与运行时对象，物理缓存由现有缓存回收路径处理。 [现有实例删除](../../src/master/manager/cache_manager.cc) · [删除标记和终态](../../src/master/config/registry_manager.cc) · [写会话](../../src/master/manager/write_location_manager.h)
 
 从置为 `closing` 到 Registry 提交期间，需要实例准入的 Meta 请求（含 `RegisterInstance`）可能收到 `INSTANCE_NOT_EXIST`，包括最终放弃删除的情况。这个窗口包含等待 Registry 锁和持久化写入的时间。若本次提交未进入 `pending`，恢复运行时对象后重新开放准入。 [请求准入](../../src/master/service/grpc_service/meta_service_grpc.cc) · [回收提交](../../src/master/manager/cache_manager_idle_reclaim.cc)
@@ -132,12 +130,12 @@ Redis 主备复用选主任期。新注册生成随机 `registration_id`，接�
 
 现有访问日志可用于核对保活来源，按实例 ID 筛选时需要记录相应请求载荷。每次回收完成记录一条带实例 ID 的 INFO。回收器按日志点每 10 秒最多输出一条失败 WARN，indexer 打开失败沿用原有日志。有 key 的正常实例以指标计数，已进入删除阶段的实例发现残留 key 时额外记录限频 WARN。普通候选遇到不支持的后端或分片拓扑时跳过，pending 实例遇到同样情况仍计入 `scan_failed` 并输出限频 WARN。
 
-`idle_instance_reclaim.result_count` 通过现有 metrics registry 上报，`result` 是固定标签。结果包括 `removed`、`not_empty`、`pending_has_keys`，以及 `open_indexer_failed`、`sync_failed`、`scan_failed`、`mark_failed`、`retire_failed`、`complete_failed`。`closing_rejected` 统计实例准入被关闭的请求。无法确认当前选主任期或旧主排空时计入 `observation_unavailable`。每次重试独立计数。实例 ID 由日志提供。
+`idle_instance_reclaim.result_count` 通过现有 metrics registry 上报，`result` 是固定标签。结果包括 `removed`、`not_empty`、`pending_has_keys`，以及 `open_indexer_failed`、`sync_failed`、`scan_failed`、`mark_failed`、`retire_failed`、`complete_failed`。`closing_rejected` 统计实例准入被关闭的请求。每次重试独立计数。实例 ID 由日志提供。
 
 | 场景 | 验收条件 |
 | --- | --- |
 | 配置与启用条件 | 老配置和 `0` 关闭回收。启用和修改超时后至少等待完整的新窗口。文件协调或 Redis 协调搭配本地注册表时保留实例。 |
-| Redis 主备 | 同一窗口内，持续向 Leader 探测的 ID 保留，仅向 Follower 探测的空实例可回收。切主后旧主排空前不发起新回收，确认排空后重新等待完整窗口，旧主迟到的删除和统计保存不影响新代。 |
+| Redis 主备 | 同一窗口内，持续向 Leader 探测的 ID 保留，仅向 Follower 探测的空实例可回收。主动降级或强杀旧主后，新主为正常服务的实例重新等待完整窗口。租约无效或实例任期不匹配时不发起新删除。 |
 | 访问归属 | 零推理但同 ID 有心跳时保留。心跳业务返回失败仍刷新已注册实例。到达 Leader 的带实例 ID 的 `GetClusterInfo` 参与续期，空 ID 探测只用于集群发现。 |
 | 判空 | 纯 Local、Redis 和双层各验证零 key。内存空但 Redis 有 key、Redis 中间页为空但游标非零、异步写失败等情况不会提前提交。 |
 | 竞争与锁粒度 | 在排队、探测结束和提交前分别注入注册、写入或 `ReportEvent`，验证访问先获得准入时保留，提交先获得准入时旧代际无法再写入。阻塞 A 的扫描、写屏障及引用排空，同时执行 B 的读写，检查 B 能继续完成请求。 |
@@ -159,3 +157,4 @@ Redis 主备复用选主任期。新注册生成随机 `registration_id`，接�
 
 1. **仅向 Follower 探测无法保活。** Follower 收到带实例 ID 的 `GetClusterInfo` 时仍可返回 Leader 地址，但不会刷新静默时间。如果整个窗口内所有探测都落在 Follower，且 Leader 未收到该 ID 的其他访问，零 key、无在途操作的实例仍可能被回收。固定入口或负载均衡的会话保持可能让所有探测长期落到同一个 Follower。延长超时只能降低部分场景下的概率。需要保留在线空实例时，应确认心跳或其他实例请求能稳定到达 Leader。
 2. **Follower 独立提供读服务前需调整回收逻辑。** 当前实例读写由 Leader 处理。若以后允许 Follower 直接响应缓存查询等请求，Leader 将看不到这些访问和仍在执行的请求，可能回收仍在使用的实例。开放此类服务前，应让这些请求参与续期和删除前的在途检查，并验证读请求与回收、切主并发的场景。在此之前，应对提供此类服务的组关闭自动回收。
+3. **旧主延迟写入可能影响回收。** Redis 主备模式下，新主不等待旧主确认异步写入已排空。`SyncAll()` 只能同步本进程的写入。注册表和实例统计 Hash 有任期及代际保护，普通 block key 仍按实例 ID 复用。若超时过短，或旧主长时间暂停后恢复，旧主的写入可能在新主扫过对应位置后才到达 Redis，留下孤儿 key。若同 ID 已重新注册，迟到的写入或删除还可能影响新实例。生产环境建议采用天级静默窗口，并为切主恢复和异步写入留出余量。延长窗口能降低风险，无法保证跨进程写入隔离。

@@ -17,7 +17,6 @@
 #include "src/master/config/coordination_redis_backend.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
-#include "src/master/config/redis_idle_reclaim.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/event_publishers_config.h"
@@ -91,8 +90,8 @@ bool Server::Init(const ServerConfig &config) {
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
     ConfigurePromotion();
-    if (idle_redis_) {
-        cache_manager_->EnableIdleInstanceReclaim(idle_redis_);
+    if (use_idle_fence_) {
+        cache_manager_->EnableIdleInstanceReclaim([elector = leader_elector_] { return elector->ReadyEpoch(); });
     } else if (dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
         cache_manager_->EnableIdleInstanceReclaim();
     }
@@ -192,12 +191,8 @@ bool Server::Init(const ServerConfig &config) {
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    const auto epoch = idle_epoch_.load();
-    if (idle_redis_ && !idle_redis_->Begin(epoch)) {
-        KVCM_LOG_WARN("cannot establish idle reclaim writer for epoch[%lu]", epoch);
-        return false;
-    }
-    ErrorCode ec = idle_redis_ ? registry_manager_->RecoverWithIdleFence(epoch) : registry_manager_->DoRecover();
+    ErrorCode ec = use_idle_fence_ ? registry_manager_->RecoverWithIdleFence(idle_epoch_.load())
+                                   : registry_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
         return false;
@@ -287,9 +282,6 @@ void Server::OnNoLongerLeader() {
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager DoCleanup failed");
-    }
-    if (idle_redis_ && ec == EC_OK && !idle_redis_->End()) {
-        KVCM_LOG_WARN("idle reclaim writer drained locally, Redis release pending");
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {
@@ -674,9 +666,9 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    auto redis = std::dynamic_pointer_cast<CoordinationRedisBackend>(coordination_backend_);
-    if (redis && registry_manager_->HasRedisRegistry()) {
-        idle_redis_ = std::make_shared<RedisIdleReclaim>(redis, kLeaderLockKey, leader_elector_->GetSelfNodeID());
+    use_idle_fence_ = dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
+                      registry_manager_->HasRedisRegistry();
+    if (use_idle_fence_) {
         leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); },
                                                  [this](uint64_t epoch, bool) { idle_epoch_.store(epoch); });
         return;

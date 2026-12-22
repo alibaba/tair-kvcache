@@ -41,7 +41,6 @@ protected:
     virtual std::shared_ptr<RedisClientExt> CreateRedisClient(const StandardUri &storage_uri) const;
 
 private:
-    friend class RedisIdleReclaim;
     using RedisClientPool = DynamicClientPool<RedisClientExt>;
     using RedisClientHandle = RedisClientPool::ClientHandle;
 
