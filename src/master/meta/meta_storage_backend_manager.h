@@ -200,9 +200,6 @@ public:
     // Apply the maintenance yield only to a complete Local reclaim source.
     size_t TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept;
 
-    ErrorCode BindIdleMetadata(const std::string &registration, uint64_t epoch, bool pending) noexcept {
-        return persistent_backend_->BindIdleMetadata(registration, epoch, pending);
-    }
     ErrorCode PutMetaData(const FieldMap &field_maps) noexcept;
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept;
     ErrorCode DeleteMetaData() noexcept;

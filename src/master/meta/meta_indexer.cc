@@ -315,15 +315,6 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
         return ec;
     }
 
-    if (instance_info_ && !instance_info_->registration_id().empty()) {
-        ec = backend_manager_->BindIdleMetadata(instance_info_->registration_id(),
-                                                instance_info_->registration_epoch(),
-                                                instance_info_->state() == InstanceInfo::State::kDeleting);
-        if (ec != EC_OK) {
-            backend_manager_.reset();
-            return ec;
-        }
-    }
     storage_usage_data_.Reset();
     ec = RecoverMetaData();
     if (ec != EC_OK && ec != EC_NOENT) {

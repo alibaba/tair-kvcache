@@ -11,6 +11,7 @@
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
 #include "src/master/common/string_util.h"
+#include "src/master/common/timestamp_util.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
 #include "src/master/config/coordination_memory_backend.h"
@@ -89,9 +90,15 @@ bool Server::Init(const ServerConfig &config) {
     }
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
-    ConfigurePromotion();
-    if (use_idle_fence_) {
-        cache_manager_->EnableIdleInstanceReclaim([elector = leader_elector_] { return elector->ReadyEpoch(); });
+    if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
+        registry_manager_->HasRedisRegistry()) {
+        registry_manager_->EnableHaRegistrationGuard();
+        // Use the same local renewal margin as LeaderElector::CheckLeaseLocked.
+        const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
+        cache_manager_->EnableIdleInstanceReclaim([elector = leader_elector_, margin_us] {
+            return elector->IsLeader() && elector->GetRoleState() == RoleState::LEADER &&
+                   TimestampUtil::GetCurrentTimeUs() <= elector->GetLeaseExpirationTime() - margin_us;
+        });
     } else if (dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
         cache_manager_->EnableIdleInstanceReclaim();
     }
@@ -191,8 +198,7 @@ bool Server::Init(const ServerConfig &config) {
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    ErrorCode ec = use_idle_fence_ ? registry_manager_->RecoverWithIdleFence(idle_epoch_.load())
-                                   : registry_manager_->DoRecover();
+    ErrorCode ec = registry_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed");
         return false;
@@ -629,6 +635,7 @@ bool Server::CreateLeaderElector() {
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
+    ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
         cache_manager_->RequestStopIdleInstanceReclaim();
@@ -666,13 +673,6 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    use_idle_fence_ = dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
-                      registry_manager_->HasRedisRegistry();
-    if (use_idle_fence_) {
-        leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); },
-                                                 [this](uint64_t epoch, bool) { idle_epoch_.store(epoch); });
-        return;
-    }
     leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
 }
 

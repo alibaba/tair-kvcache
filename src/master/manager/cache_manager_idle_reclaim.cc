@@ -329,20 +329,20 @@ void CacheManager::RunIdleInstanceReclaim() {
 void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
                                              const IdleInstanceProbe &probe,
                                              std::shared_ptr<MetaIndexer> expected_indexer) {
-    // Check the local lease before closing admission for a new removal.
-    // Pending removals resume under their persisted deletion ID.
-    if (probe.group && idle_ready_epoch_) {
-        const auto epoch = idle_ready_epoch_();
-        if (epoch == 0 || epoch != probe.instance->registration_epoch()) {
-            return;
-        }
-    }
+    // Recheck local leadership between stages, including retries. This cannot
+    // cancel a Redis write already in flight when the lease expires.
+    const auto can_continue = [this] {
+        return idle_reclaim_running_.load() && (!idle_leader_ready_ || idle_leader_ready_());
+    };
     const auto &id = probe.instance->instance_id();
     InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);
-    if (!removal_guard.acquired() || !idle_reclaim_running_.load()) {
+    if (!removal_guard.acquired() || !can_continue()) {
         return;
     }
     const auto complete = [&] {
+        if (!can_continue()) {
+            return;
+        }
         // Registration stays fenced by the closed activity or the pending
         // registry entry. The registry I/O needs no metrics lifecycle lock.
         std::shared_ptr<IdleInstanceActivity> closing_activity;
@@ -429,8 +429,7 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         expected_indexer.reset();
         // The detached searcher holds the only other legitimate indexer reference.
         if (!matches || (probe.group && !searcher) || (searcher && searcher.use_count() != 1) ||
-            indexer.use_count() != (searcher ? 2 : 1) || !indexer->IsIdleReclaimProbeValid() ||
-            !idle_reclaim_running_.load()) {
+            indexer.use_count() != (searcher ? 2 : 1) || !indexer->IsIdleReclaimProbeValid() || !can_continue()) {
             restore(static_cast<bool>(probe.group));
             return;
         }
@@ -454,6 +453,10 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         return;
     }
     searcher.reset();
+    if (!can_continue()) {
+        restore(false);
+        return;
+    }
     const auto retire_ec = indexer->Retire();
     if (retire_ec != EC_OK) {
         const bool restored = meta_indexer_manager_->RestoreMetaIndexer(id, indexer);

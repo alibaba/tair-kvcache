@@ -577,28 +577,12 @@ ErrorCode MetaRedisBackend::SampleReclaimCandidates(RequestContext *request_cont
 // Metadata
 // ---------------------------------------------------------------------------
 
-ErrorCode MetaRedisBackend::BindIdleMetadata(const std::string &registration, uint64_t epoch, bool pending) noexcept {
-    auto handle = client_pool_->AcquireClient(timeout_ms_);
-    if (!handle) {
-        return EC_TIMEOUT;
-    }
-    metadata_fence_ = {registration, std::to_string(epoch)};
-    bool ok = false;
-    handle->BatchWrite({metadata_fence_.Command(metadata_key_, pending ? "resume" : "bind")}, ok);
-    return ok ? EC_OK : EC_ERROR;
-}
-
 ErrorCode MetaRedisBackend::PutMetaData(const FieldMap &field_map) noexcept {
     auto handle = client_pool_->AcquireClient(timeout_ms_);
     if (!handle) {
         KVCM_INTERVAL_LOG_WARN(
             10, "put metadata fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
         return EC_TIMEOUT;
-    }
-    if (!metadata_fence_.registration.empty()) {
-        bool ok = false;
-        handle->BatchWrite({metadata_fence_.Command(metadata_key_, "put", field_map)}, ok);
-        return ok ? EC_OK : EC_ERROR;
     }
     auto error_codes = handle->Set({metadata_key_}, {field_map});
     assert(error_codes.size() == 1);
@@ -625,11 +609,6 @@ ErrorCode MetaRedisBackend::DeleteMetaData() noexcept {
     auto handle = client_pool_->AcquireClient(timeout_ms_);
     if (!handle) {
         return EC_TIMEOUT;
-    }
-    if (!metadata_fence_.registration.empty()) {
-        bool ok = false;
-        handle->BatchWrite({metadata_fence_.Command(metadata_key_, "delete")}, ok);
-        return ok ? EC_OK : EC_ERROR;
     }
     const auto results = handle->Delete({metadata_key_});
     if (results.size() != 1) {

@@ -173,7 +173,10 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         register(0, "silent")
         register(0, "follower_only")
         register(0, "active")
+        directory = f"kvcache_registry:{self.CLUSTER}:instance"
         old = info("active")
+        self.assertEqual("serving", old["state"])
+        self.assertEqual("active", self.redis.command("HGET", directory, "active"))
 
         def discover():
             call(0, "getClusterInfo", {}, meta=True)
@@ -189,9 +192,8 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         demoted = time.monotonic()
         call(0, "leaderDemote", {})
         self._wait_ready(1)
-        adopted = info("active")
-        self.assertEqual(old["registration_id"], adopted["registration_id"])
-        self.assertGreater(adopted["registration_epoch"], old["registration_epoch"])
+        self.assertEqual(old, info("active"))
+        self.assertEqual("active", self.redis.command("HGET", directory, "active"))
         self._wait(lambda: call(0, "getClusterInfo", {}, meta=True).get("leader_node_id") == self._node(1))
 
         def discover_from_old_leader():
@@ -202,18 +204,20 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self._wait(discover_from_old_leader)
         self.assertGreaterEqual(time.monotonic() - demoted, timeout)
         self.assertFalse(self.redis.command("EXISTS", "kvcache:instance_active:metadata"))
-        self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
+        self._wait(lambda: not self.redis.command("HEXISTS", directory, "active"))
         call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
         register(1, "active")
-        new = info("active")
-        self.assertNotEqual(old["registration_id"], new["registration_id"])
+        self.assertEqual(old, info("active"))
 
-        # A crashed leader cannot run cleanup. Its successor still observes a full window.
+        # Model a second instance whose deletion was marked just before the crash.
+        register(1, "pending")
+        pending = dict(info("pending"), state="deleting", idle_removal_id="resume")
+        self.redis.command("HSET", f"kvcache_registry:{self.CLUSTER}:pending", "pending", json.dumps(pending))
         self.worker_manager.stop_worker(1, force=True)
         self._wait_ready(0)
-        recovered = info("active")
-        self.assertEqual(new["registration_id"], recovered["registration_id"])
-        self.assertGreater(recovered["registration_epoch"], new["registration_epoch"])
+        self.assertEqual(old, info("active"))
+        self._wait(lambda: not self.redis.command("HEXISTS", directory, "pending"))
+        self.assertFalse(info("pending"))
         self._wait(lambda: not info("active"))
 
     def test_unknown_registration_waits_for_ha_registry_recovery(self):

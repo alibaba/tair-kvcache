@@ -424,7 +424,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 `instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。缺省和 `0` 关闭静默空实例回收。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。支持单进程内存协调，以及使用 Redis 选主并共享 Redis 注册表的主备部署。
 
-Redis 选主并共享 Redis 注册表时，即使回收关闭，新版 Leader 接管普通 block 实例也会更新注册目录格式。部署前请查看[升级与回滚说明](BREAK_CHANGE.md#redis-主备的实例注册目录格式)。
+Redis 主备沿用原有注册表目录格式。注册表部分恢复时，未加载的 ID 暂时无法注册。请在所有节点升级后启用策略，回退前先确认自动删除已完成。详见[灰度注意事项](design/idle_empty_instance_gc.md#61-灰度注意事项)。
 
 主备模式下仅 Leader 收到的访问参与续期，发往 Follower 的 `GetClusterInfo` 无法保活。生产环境建议采用天级静默窗口，为旧主异步写入留出时间。启用前请查看[部署要求](design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)和[已知限制](design/idle_empty_instance_gc.md#62-known-issues)。
 

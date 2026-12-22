@@ -48,7 +48,7 @@ cc_library(
     deps = [
         "//src/master/common",
         "//src/master/common:concurrent_hash_map",
-        "//src/master/common:redis_client_ext",
+        "//src/master/common:redis_client",
     ],
 )
 

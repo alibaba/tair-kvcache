@@ -42,30 +42,6 @@ void MetaRedisBackendRealServiceTest::ConstructMetaStorageBackendConfig() {
         "test_redis_user:test_redis_password", redis_test::kMetaRedisBackendDb, "client_max_pool_size=4"));
 }
 
-TEST_F(MetaRedisBackendRealServiceTest, IdleRetirementProtectsAdoptionAndReregistration) {
-    MetaRedisBackend old, current, fresh;
-    for (auto *backend : {&old, &current, &fresh}) {
-        ASSERT_EQ(EC_OK, backend->Init("idle_fence", meta_storage_backend_config_));
-        ASSERT_EQ(EC_OK, backend->Open());
-    }
-    ASSERT_EQ(EC_OK, old.DeleteMetaData());
-    ASSERT_EQ(EC_OK, old.BindIdleMetadata("one", 1, false));
-    ASSERT_EQ(EC_OK, current.BindIdleMetadata("one", 2, false));
-    ASSERT_NE(EC_OK, old.DeleteMetaData());
-    ASSERT_NE(EC_OK, old.BindIdleMetadata("one", 1, false));
-    ASSERT_EQ(EC_OK, current.DeleteMetaData());
-    ASSERT_EQ(EC_OK, current.DeleteMetaData());
-    ASSERT_EQ(EC_OK, fresh.BindIdleMetadata("two", 2, false));
-    ASSERT_EQ(EC_OK, fresh.PutMetaData({}));
-    ASSERT_EQ(EC_OK, current.PutMetaData({{METADATA_PROPERTY_KEY_COUNT, "9"}}));
-    ASSERT_NE(EC_OK, current.DeleteMetaData());
-    FieldMap persisted;
-    ASSERT_EQ(EC_OK, fresh.GetMetaData(persisted));
-    EXPECT_EQ("two", persisted.at("registration_id"));
-    EXPECT_EQ("0", persisted.at(METADATA_PROPERTY_KEY_COUNT));
-    ASSERT_EQ(EC_OK, fresh.DeleteMetaData());
-}
-
 TEST_F(MetaRedisBackendRealServiceTest, TestOpenAndClose) {
     meta_storage_backend_config_->SetStorageUri(redis_test::Uri(
         "test_redis_user:test_redis_password", redis_test::kMetaRedisBackendDb, "client_max_pool_size=2"));

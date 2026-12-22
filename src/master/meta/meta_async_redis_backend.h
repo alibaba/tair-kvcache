@@ -12,7 +12,6 @@
 #include "src/master/common/redis_client.h"
 #include "src/master/meta/meta_storage_backend.h"
 #include "src/master/meta/mpsc_write_queue.h"
-#include "src/master/meta/redis_metadata_fence.h"
 #include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
@@ -122,7 +121,6 @@ public:
                                       bool require_read_success = false) noexcept override;
 
     // ----- MetaData (startup read; bounded async write in memory-primary mode) -----
-    ErrorCode BindIdleMetadata(const std::string &registration, uint64_t epoch, bool pending) noexcept override;
     ErrorCode PutMetaData(const FieldMap &field_maps) noexcept override;
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept override;
     ErrorCode DeleteMetaData() noexcept override;
@@ -172,7 +170,6 @@ private:
     std::string instance_id_;
     std::string cache_key_prefix_;
     std::string metadata_key_;
-    RedisMetadataFence metadata_fence_;
     int64_t timeout_ms_ = 1000;
     const RedisLocationCodec codec_{};
 

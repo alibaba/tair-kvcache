@@ -140,7 +140,6 @@ cc_library(
         "utils.cc",
     ],
     hdrs = [
-        "redis_metadata_fence.h",
         "utils.h",
     ],
     deps = [

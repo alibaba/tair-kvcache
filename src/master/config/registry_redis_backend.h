@@ -3,7 +3,7 @@
 #include <mutex>
 #include <string>
 
-#include "src/master/common/redis_client_ext.h"
+#include "src/master/common/redis_client.h"
 #include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
@@ -12,13 +12,6 @@ class RegistryRedisBackend : public RegistryStorageBackend {
 public:
     RegistryRedisBackend() = default;
     ~RegistryRedisBackend() override;
-
-    // The instance directory and detail may be in different Redis slots.
-    // An empty value denotes an absent field. Replaying a completed CAS is safe.
-    ErrorCode CompareInstanceField(const std::string &key,
-                                   const std::string &id,
-                                   const std::string &expected,
-                                   const std::string &desired);
 
 private:
     ErrorCode Init(const StandardUri &standard_uri) noexcept override;
@@ -30,7 +23,7 @@ private:
 
 private:
     std::mutex client_mutex_;
-    std::unique_ptr<RedisClientExt> client_;
+    std::unique_ptr<RedisClient> client_;
     std::string config_key_prefix_;
 };
 

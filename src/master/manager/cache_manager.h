@@ -295,8 +295,8 @@ public:
     void PauseReclaimer();
     void ResumeReclaimer();
     ErrorCode StartCacheGarbageCollector();
-    void EnableIdleInstanceReclaim(std::function<uint64_t()> ready_epoch = {}) noexcept {
-        idle_ready_epoch_ = std::move(ready_epoch);
+    void EnableIdleInstanceReclaim(std::function<bool()> leader_ready = {}) noexcept {
+        idle_leader_ready_ = std::move(leader_ready);
         idle_reclaim_supported_ = true;
     }
     void StartIdleInstanceReclaim();
@@ -373,7 +373,7 @@ private:
     void CommitIdleInstanceRemoval(RequestContext *request_context,
                                    const IdleInstanceProbe &probe,
                                    std::shared_ptr<MetaIndexer> expected_indexer);
-    std::function<uint64_t()> idle_ready_epoch_;
+    std::function<bool()> idle_leader_ready_;
     bool idle_reclaim_supported_ = false;
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;

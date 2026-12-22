@@ -580,7 +580,6 @@ public:
     // 写入/更新 MetaIndexer 元数据。
     // @param field_maps  要写入的元数据 field→value
     // @return EC_OK 成功；EC_ERROR 写入失败
-    virtual ErrorCode BindIdleMetadata(const std::string &, uint64_t, bool) noexcept { return EC_OK; }
     virtual ErrorCode PutMetaData(const FieldMap &field_maps) noexcept = 0;
 
     // 读取 MetaIndexer 元数据。

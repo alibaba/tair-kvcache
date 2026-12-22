@@ -1093,14 +1093,23 @@ TEST_F(CacheManagerTest, TestInitRejectsInvalidMigrationWorkerBudget) {
     }
 }
 
-TEST_F(CacheManagerTest, IdleReclaimRequiresMatchingReadyEpochBeforeClosing) {
+TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
     const std::string id = "test_instance";
     const auto instance = registry_manager_->instance_infos_.at(id);
-    instance->BindRegistration(7, "generation");
     registry_manager_->instance_group_configs_.at("default")->set_empty_instance_idle_timeout_seconds(1);
 
-    uint64_t ready_epoch = 0;
-    cache_manager_->EnableIdleInstanceReclaim([&] { return ready_epoch; });
+    std::weak_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    enum class LoseLeaseBefore { Mark, Retire, Complete, Never };
+    auto stop = LoseLeaseBefore::Mark;
+    cache_manager_->EnableIdleInstanceReclaim([&] {
+        if (stop == LoseLeaseBefore::Retire) {
+            return !registry_manager_->GetRemovingInstanceInfo(id);
+        }
+        if (stop == LoseLeaseBefore::Complete) {
+            return !indexer.expired();
+        }
+        return stop == LoseLeaseBefore::Never;
+    });
     cache_manager_->AllowIdleInstanceReclaim();
     cache_manager_->RememberIdleInstance(instance);
     cache_manager_->RunIdleInstanceReclaim();
@@ -1111,18 +1120,31 @@ TEST_F(CacheManagerTest, IdleReclaimRequiresMatchingReadyEpochBeforeClosing) {
         activity->last_access -= std::chrono::seconds(2);
     }
 
-    // The lease may expire or change after an empty scan. Neither closes admission.
-    for (const auto epoch : {0u, 8u}) {
-        ready_epoch = epoch;
-        cache_manager_->RunIdleInstanceReclaim();
-        ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
-        EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
-        bool closing = false;
-        EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing, /*record_activity=*/false));
-        EXPECT_FALSE(closing);
-    }
-    ready_epoch = 7;
     cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    bool closing = false;
+    EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing, /*record_activity=*/false));
+    EXPECT_FALSE(closing);
+
+    stop = LoseLeaseBefore::Retire;
+    cache_manager_->RunIdleInstanceReclaim();
+    const auto pending = registry_manager_->GetRemovingInstanceInfo(id);
+    ASSERT_NE(nullptr, pending);
+    EXPECT_FALSE(pending->idle_removal_id().empty());
+    EXPECT_EQ(indexer.lock(), cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_FALSE(indexer.expired());
+    EXPECT_EQ(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
+    EXPECT_TRUE(closing);
+
+    stop = LoseLeaseBefore::Complete;
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_TRUE(indexer.expired());
+    EXPECT_EQ(pending, registry_manager_->GetRemovingInstanceInfo(id));
+
+    stop = LoseLeaseBefore::Never;
+    cache_manager_->RunIdleInstanceReclaim(); // Reopen the pending indexer.
+    cache_manager_->RunIdleInstanceReclaim(); // Verify emptiness and complete.
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
 }

@@ -267,7 +267,7 @@ Registry 增量恢复保留已加载的 active/pending 对象身份，Cleanup �
 两个 Manager 的 Cleanup 在上层排空后调用；IndexerManager 另有内部生命周期栅栏。Indexer Init 完成后即可服务，Redis 全量回填仍异步执行。
 手工删除 Instance 时，Registry 先持久化删除意图并使该 ID 对普通请求不可见。CacheManager 排空 Searcher 持有者，沿 TrimCache/Executor 链路删除缓存数据。全量 Trim 后排空 Indexer 持有者并复扫残留，必要时继续 Trim。确认无残留后同步异步写入、删除独立的持久化 metadata 记录（计数、用量），随后释放后端资源并清除删除意图。失败时保留删除意图供重试，同 ID 注册被拒绝。主备切换或重启后的 Recover 恢复手工删除中状态，清理由后续 `RemoveInstance` 接续。
 
-组启用静默空实例回收时，CacheManager 在 Registry 恢复完成后检查访问、在途操作和完整 key 空间。只有 Leader 收到的请求参与续期。Redis 主备切换后，新主为正常服务的实例重新计时。提交新删除前，CacheManager 通过 Server 提供的 `LeaderElector::ReadyEpoch()` 回调核对本地任期，Registry 对注册记录执行条件写。新主不等待旧主的异步 block 写入排空。若 Follower 将来独立处理实例读写，应先将这些访问和在途请求纳入回收判断，或停用受影响组的自动回收。 [静默回收的已知限制](idle_empty_instance_gc.md#62-known-issues)
+组启用静默空实例回收时，CacheManager 在 Registry 恢复完成后检查访问、在途操作和完整 key 空间。只有 Leader 收到的请求参与续期。Redis 主备切换后，新主为正常服务的实例重新计时。提交删除标记、退役元数据和注册表收尾前，CacheManager 通过 Server 提供的回调检查本地 Leader 状态和租约。Registry 在进程内复核实例和组配置，沿用原有存储格式。新主不等待旧主写入排空，无法拦截旧主的迟到写入。若 Follower 将来独立处理实例读写，应先将这些访问和在途请求纳入回收判断，或停用受影响组的自动回收。 [静默回收的已知限制](idle_empty_instance_gc.md#62-known-issues)
 配置 `meta_storage_backend_config.memory_primary=true` 时仅支持 `cached + local + async_redis`：
 Recover 保持原有 Redis-first 条件双写和队列反压，Redis 写未接受时不更新 local；全量回填完成并进入 Running 后，
 普通写才切换为 local-first，Redis 通过 `WriteRoute::secondary` 条件写做有界非等待备份，满队列丢弃新备份。
