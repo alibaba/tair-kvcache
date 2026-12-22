@@ -11,6 +11,7 @@
 
 // The matching client library exports the cache-key metadata methods.
 #define KVCM_HAS_CACHE_KEY_META 1
+#define KVCM_HAS_SUB_BLOCK_KEY_META 1
 #define KVCM_HAS_SUB_BLOCKS 1
 #define KVCM_HAS_START_WRITE_EXISTING_KEY_META 1
 #define KVCM_HAS_START_WRITE_SKIPPED_KEY_META KVCM_HAS_START_WRITE_EXISTING_KEY_META

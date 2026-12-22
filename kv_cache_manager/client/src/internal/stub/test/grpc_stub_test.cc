@@ -435,6 +435,7 @@ TEST_F(GrpcStubTest, SubBlocksRoundTripWithMetadataAndFallbackOnlyReads) {
     EXPECT_EQ(10, subs.front().main_block_key);
     EXPECT_EQ(-11, subs.front().sub_block_key);
     EXPECT_EQ(600, subs.front().sub_block_len);
+    EXPECT_EQ("D", subs.front().cache_key_meta);
     ExpectLocationsEq({write.locations.at(1)}, {subs.front().location});
     EXPECT_EQ(ER_OK, stub_->GetCacheLocation(
         "fallback", instance, QueryType::QT_BATCH_GET, {}, {}, BlockMaskOffset{0}, 0, {}, &metas, 10, &subs).first);
@@ -453,6 +454,7 @@ TEST_F(GrpcStubTest, SubBlocksRoundTripWithMetadataAndFallbackOnlyReads) {
     EXPECT_EQ(10, backend_subs.front().main_block_key);
     ASSERT_EQ(1u, backend_subs.front().locations.size());
     EXPECT_EQ(StorageType::ST_NFS, backend_subs.front().locations.front().type);
+    EXPECT_THAT(backend_subs.front().cache_key_metas, ElementsAre("D"));
     ExpectLocationsEq({write.locations.at(1)}, {backend_subs.front().locations.front().location_specs});
 }
 
@@ -1195,6 +1197,20 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
             auto *spec = location->add_location_specs();
             spec->set_name("tp0");
             spec->set_uri("file://nfs/third?offset=0&size=64");
+            auto *sub = response->add_sub_blocks();
+            sub->set_main_block_index(2);
+            sub->set_main_block_key(20);
+            sub->set_sub_block_len(600);
+            sub->set_sub_block_key(21);
+            auto *sub_hit = sub->add_locations();
+            sub_hit->set_cache_key_meta("D");
+            sub_hit->set_type(proto::meta::ST_NFS);
+            sub_hit->set_spec_size(1);
+            sub_hit->add_location_specs()->set_uri("file://nfs/sub-hit");
+            auto *sub_legacy = sub->add_locations();
+            sub_legacy->set_type(proto::meta::ST_NFS);
+            sub_legacy->set_spec_size(1);
+            sub_legacy->add_location_specs()->set_uri("file://nfs/sub-legacy");
             return grpc::Status::OK;
         }
         grpc::Status GetCacheLocation(grpc::ServerContext *, const proto::meta::GetCacheLocationRequest *,
@@ -1204,6 +1220,20 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
             auto *hit = response->add_locations();
             hit->set_cache_key_meta("prefill");
             hit->add_location_specs()->set_uri("file://nfs/block");
+            auto *sub = response->add_sub_blocks();
+            sub->set_main_block_index(1);
+            sub->set_main_block_key(10);
+            sub->set_sub_block_len(600);
+            sub->set_sub_block_key(11);
+            auto *sub_hit = sub->add_locations();
+            sub_hit->set_cache_key_meta("P");
+            sub_hit->add_location_specs()->set_uri("file://nfs/sub-hit");
+            auto *legacy = response->add_sub_blocks();
+            legacy->set_main_block_index(-1);
+            legacy->set_main_block_key(10);
+            legacy->set_sub_block_len(700);
+            legacy->set_sub_block_key(12);
+            legacy->add_locations()->add_location_specs()->set_uri("file://nfs/sub-legacy");
             return grpc::Status::OK;
         }
         grpc::Status GetHostCacheState(grpc::ServerContext *, const proto::meta::GetHostCacheStateRequest *request,
@@ -1284,15 +1314,22 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     EXPECT_EQ(10, proto::meta::StartWriteCacheRequest::kRefreshExistingKeyMetaFieldNumber);
     EXPECT_EQ(11, proto::meta::StartWriteCacheRequest::kRefreshSkippedKeyMetaFieldNumber);
     std::vector<std::string> match_metas{"stale"};
+    std::vector<SubBlockLocation> sub_blocks;
     const auto [match_ec, match] = stub.GetCacheLocation(
-        "match", "instance", QueryType::QT_BATCH_GET, {1, 2}, {}, BlockMaskOffset{0}, 0, {}, &match_metas);
+        "match", "instance", QueryType::QT_BATCH_GET, {1, 2}, {}, BlockMaskOffset{0}, 0, {}, &match_metas,
+        std::nullopt, &sub_blocks);
     ASSERT_EQ(ER_OK, match_ec);
     ASSERT_EQ(2u, match.size());
     EXPECT_EQ((std::vector<std::string>{"", "prefill"}), match_metas);
+    ASSERT_EQ(2u, sub_blocks.size());
+    EXPECT_EQ("P", sub_blocks[0].cache_key_meta);
+    EXPECT_TRUE(sub_blocks[1].cache_key_meta.empty());
     std::vector<std::vector<std::string>> backend_metas{{"stale"}};
+    std::vector<BackendSubBlockLocation> backend_sub_blocks;
     const auto [location_ec, locations] = stub.GetCacheLocationsByBackend(
         "backend", "instance", keys, {}, BlockMaskOffset{1}, {},
-        StorageType::ST_NFS, BackendSelectStrategy::LSS_WEIGHTED_RANDOM, &backend_metas);
+        StorageType::ST_NFS, BackendSelectStrategy::LSS_WEIGHTED_RANDOM, &backend_metas, std::nullopt,
+        &backend_sub_blocks);
     ASSERT_EQ(ER_OK, location_ec);
     ASSERT_EQ(3u, locations.size());
     EXPECT_EQ((std::vector<std::vector<std::string>>{{}, {}, {std::string("d\0", 2)}}), backend_metas);
@@ -1302,6 +1339,9 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     EXPECT_EQ(locations[2][0].type, StorageType::ST_NFS);
     ASSERT_EQ(1u, locations[2][0].location_specs.size());
     EXPECT_EQ(locations[2][0].location_specs[0].uri, "file://nfs/third?offset=0&size=64");
+    ASSERT_EQ(1u, backend_sub_blocks.size());
+    ASSERT_EQ(2u, backend_sub_blocks.front().locations.size());
+    EXPECT_THAT(backend_sub_blocks.front().cache_key_metas, ElementsAre("D", ""));
     EXPECT_EQ(service.backend.instance_id(), "instance");
     EXPECT_EQ(service.backend.query_type(), proto::meta::QT_BATCH_GET);
     EXPECT_EQ(service.backend.block_mask().offset(), 1);

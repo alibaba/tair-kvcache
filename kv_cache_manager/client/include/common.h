@@ -138,6 +138,7 @@ struct SubBlockLocation {
     int32_t sub_block_len{0};
     int64_t sub_block_key{0};
     Location location;            // Best serving location specs for GetCacheLocation
+    std::string cache_key_meta{};
 };
 
 struct BackendSubBlockLocation {
@@ -146,6 +147,7 @@ struct BackendSubBlockLocation {
     int32_t sub_block_len{0};
     int64_t sub_block_key{0};
     std::vector<BackendLocation> locations; // Per-backend locations for GetCacheLocationsByBackend
+    std::vector<std::string> cache_key_metas{};
 };
 
 struct HostCacheMatch {

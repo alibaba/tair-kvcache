@@ -381,7 +381,8 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
         for (const auto &sub : response.sub_blocks()) {
             if (sub.locations_size() == 1) {
                 out_sub_blocks->push_back({sub.main_block_index(), sub.main_block_key(), sub.sub_block_len(),
-                                           sub.sub_block_key(), GenLocation(sub.locations(0))});
+                                           sub.sub_block_key(), GenLocation(sub.locations(0)),
+                                           sub.locations(0).cache_key_meta()});
             }
         }
     }
@@ -608,6 +609,7 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
                     return {ER_SERVICE_NO_STATUS, {}};
                 }
                 parsed.locations.push_back({backend_type, location.spec_size(), GenLocation(location)});
+                parsed.cache_key_metas.push_back(location.cache_key_meta());
             }
             if (!parsed.locations.empty()) {
                 out_sub_blocks->push_back(std::move(parsed));

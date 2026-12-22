@@ -325,6 +325,42 @@ TEST_F(SubBlockDefaultTest, KZeroPreservesShapeAndSkipsSubBlockWork) {
     EXPECT_EQ(0u, tracking->reads.load());
     EXPECT_EQ(0u, tracking->maintenance_reads.load());
 }
+TEST_F(SubBlockTest, ReadsPreserveCacheKeyMetaForMainAndSubBlocks) {
+    auto [ec, write] = manager_->StartWriteCache(&context_,
+                                                 instance_,
+                                                 {1, 11},
+                                                 {},
+                                                 {},
+                                                 60,
+                                                 0,
+                                                 std::nullopt,
+                                                 {"P", "D"},
+                                                 {},
+                                                 {{1, 40, 11}});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    EXPECT_EQ("P", write.locations().cache_locations_view()[0].cache_key_meta());
+    EXPECT_EQ("D", write.locations().cache_locations_view()[1].cache_key_meta());
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, write.write_session_id(), BlockMaskOffset{2}));
+
+    const Query query = Read({1});
+    ASSERT_EQ(1u, query.matches.size());
+    ASSERT_EQ(1u, query.matches.front().locations.size());
+    EXPECT_EQ("D", query.matches.front().locations.front()->cache_key_meta());
+
+    const std::vector<BackendSelector> selectors = {
+        {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+    Query backend_query;
+    auto [backend_ec, backend] = manager_->GetCacheLocationsByBackend(
+        &context_, instance_, QueryType::QT_BATCH_GET, {1}, {}, BlockMaskOffset{0}, 0, {}, selectors, &backend_query);
+    ASSERT_EQ(EC_OK, backend_ec);
+    ASSERT_EQ(1u, backend.size());
+    ASSERT_EQ(1u, backend[0].cache_locations_view().size());
+    EXPECT_EQ("P", backend[0].cache_locations_view()[0].cache_key_meta());
+    ASSERT_EQ(1u, backend_query.matches.size());
+    ASSERT_EQ(1u, backend_query.matches.front().locations.size());
+    EXPECT_EQ("D", backend_query.matches.front().locations.front()->cache_key_meta());
+}
 TEST_F(SubBlockTest, RuntimeDisableHidesBindingsAndStopsNewWork) {
     Write({1, 11}, {{1, 10, 11}});
     ASSERT_EQ(1u, Read({1}).matches.size());
