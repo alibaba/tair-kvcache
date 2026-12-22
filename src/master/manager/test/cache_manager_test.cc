@@ -1393,6 +1393,10 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     cache_manager_->RunIdleInstanceReclaim();
     ASSERT_TRUE(cache_manager_->idle_probe_);
     const auto before_disable = backend_ptr->pages_read;
+    // Keep request tracking active for another group while disabling this one.
+    auto other = enabled;
+    other.set_name("other_enabled_group");
+    ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(request_context_.get(), other));
     auto disabled = enabled;
     disabled.set_version(enabled.version() + 1);
     disabled.set_empty_instance_idle_timeout_seconds(0);
@@ -1401,7 +1405,7 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     EXPECT_FALSE(cache_manager_->idle_probe_);
     EXPECT_EQ(before_disable, backend_ptr->pages_read);
     EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
-    // The fixture's other group still has the default timeout.
+    ASSERT_TRUE(registry_manager_->HasIdleReclaimGroups());
     auto visit = cache_manager_->TrackIdleInstanceRequest(id, nullptr);
     ASSERT_NE(nullptr, visit);
     EXPECT_FALSE(std::static_pointer_cast<CacheManager::IdleInstanceActivity>(visit)->observing.load());
