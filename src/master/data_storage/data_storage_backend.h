@@ -193,6 +193,9 @@ public:
     }
     inline bool IsOpen() const { return is_open_.load(std::memory_order_relaxed); }
     inline void SetOpen(bool open) { is_open_.store(open, std::memory_order_relaxed); }
+    // A successful probe must never lift an administrative write ban.
+    virtual void SetEnabled(bool enabled) { enabled_.store(enabled, std::memory_order_release); }
+    bool Enabled() const { return enabled_.load(std::memory_order_acquire); }
     virtual void SetAvailable(bool available) { is_available_.store(available, std::memory_order_release); }
 
     // Returns true if this backend can accept write operations (Create/Delete).
@@ -312,6 +315,41 @@ public:
     virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
         return std::vector<bool>(storages.size(), true);
     }
+
+    // Whether any node of this storage is draining. Optional capability, default false: most
+    // backends have no draining concept. Same latency contract as GetDrainingDeadlineMs.
+    virtual bool HasDrainingNodes() const { return false; }
+
+    // Per-URI draining deadline of the node holding it, indexed like storage_uris:
+    //   0   the node is not draining, or the backend cannot tell;
+    //   >0  draining, absolute deadline in epoch ms;
+    //   -1  draining, but the backend does not report a deadline.
+    // Same latency contract as MightExist: return cached in-memory state only, never do network
+    // or disk I/O and never wait for a background refresh, because this runs on the read hot path.
+    // Views in storage_uris are only valid for this synchronous call and must not be retained
+    // after returning or captured by asynchronous callbacks.
+    // The conservative direction is the opposite of MightExist: answer all 0 when unsure.
+    // MightExist leans all-true when it cannot guarantee low latency; here a false positive
+    // triggers a real replica copy, while a false negative only drops one layer of protection.
+    virtual std::vector<int64_t> GetDrainingDeadlineMs(const std::vector<std::string_view> &storage_uris) {
+        return std::vector<int64_t>(storage_uris.size(), 0);
+    }
+
+    // Whether deadlines can be queried per spec directly. A supporting backend reads the node
+    // identity from the spec, so callers need not recompose a URI per spec (recomposition is pure
+    // overhead for compact storage).
+    virtual bool SupportsGetDrainingDeadlineMsSpecs() const noexcept { return false; }
+
+    // One deadline per spec, flattened in storages order (each storage's specs by index). Values
+    // and latency contract match GetDrainingDeadlineMs; pointers are borrowed only for this call.
+    // The default returns empty rather than one 0 per spec: this header only forward-declares
+    // LocationSpecStorage (as with MightExistSpecs, data_storage does not depend on meta), so
+    // SpecCount() is unavailable here. Empty means "cannot tell"; callers fall back to the URI
+    // path on a length mismatch, which keeps the conservative direction.
+    virtual std::vector<int64_t> GetDrainingDeadlineMsSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        (void)storages;
+        return {};
+    }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;
 
@@ -361,7 +399,7 @@ public:
     }
 
 protected:
-    inline bool IsAvailable() const { return is_available_.load(std::memory_order_acquire); }
+    inline bool IsAvailable() const { return Enabled() && is_available_.load(std::memory_order_acquire); }
 
 protected:
     StorageConfig config_;
@@ -370,6 +408,7 @@ protected:
 
 private:
     std::atomic_bool is_open_ = false;
+    std::atomic_bool enabled_ = true;
     std::atomic_bool is_available_ = false;
 };
 

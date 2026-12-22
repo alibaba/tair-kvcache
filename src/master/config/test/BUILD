@@ -1,5 +1,24 @@
 package(default_visibility = ["//visibility:private"])
 
+cc_test(
+    name = "nacos_backend_test",
+    srcs = ["nacos_backend_test.cc"],
+    linkstatic = True,
+    linkopts = ["-Wl,--wrap=clock_gettime"],
+    local_defines = ["CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=524288"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:nacos_config_client",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:coordination_backend",
+        "//src/master/config:leader_elector_base",
+        "//src/master/config:registry_backend",
+        "//src/master/data_storage/test:storage_recovery",
+        "@httplib",
+    ],
+)
+
 cc_binary(
     name = "coordination_redis_epoch_cluster_test",
     testonly = True,
@@ -9,6 +28,7 @@ cc_binary(
     deps = [
         "//src/master/common:redis_client_ext",
         "//src/master/common:unittest",
+        "//src/master/config:registry_backend",
         "//src/master/config:coordination_backend",
     ],
 )
@@ -77,6 +97,7 @@ cc_test(
         "//src/master/common/test:redis_test_environment",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/data_storage/test:storage_recovery",
     ],
 )
 
@@ -90,6 +111,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/data_storage/test:storage_recovery",
     ],
 )
 

@@ -5,6 +5,8 @@
 #include <memory>
 #include <shared_mutex>
 
+#include "src/master/config/lease.h"
+
 namespace kv_cache_manager {
 
 class ServiceImplBase {
@@ -18,15 +20,15 @@ public:
 
     // 优雅降级方法：停止接受新请求并等待当前请求完成
     void DisableLeaderOnlyRequests();
-    void EnableLeaderOnlyRequests();
+    void EnableLeaderOnlyRequests(LeaseTerm lease = {});
     void WaitForAllLeaderOnlyRequestsToComplete();
-    bool AcceptingLeaderRequests() const { return is_accepting_leader_only_requests_.load(); }
 
 protected:
     bool CheckAndIncrementRequestCount(bool is_leader_only);
     void DecrementRequestCount(bool is_leader_only);
 
 private:
+    LeaseTerm lease_;
     // 请求控制机制
     std::atomic<bool> is_accepting_leader_only_requests_{true};
     std::atomic<int> active_request_count_{0};

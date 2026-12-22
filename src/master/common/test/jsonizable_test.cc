@@ -9,6 +9,13 @@ class JsonizableTest : public TESTBASE {
 public:
 };
 
+TEST_F(JsonizableTest, MapKeysPreserveEmbeddedNulls) {
+    const std::map<std::string, int> keys{{"a", 1}, {std::string("a\0b", 3), 2}, {std::string("a\0c", 3), 3}};
+    std::map<std::string, int> decoded;
+    ASSERT_TRUE(Jsonizable::FromJsonString(Jsonizable::ToJsonString(keys), decoded));
+    EXPECT_EQ(keys, decoded);
+}
+
 enum class EnumClass {
     EC_1 = 1,
     EC_2 = 2,

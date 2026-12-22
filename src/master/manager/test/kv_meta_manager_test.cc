@@ -32,7 +32,6 @@
 #include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/kv_meta_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
@@ -408,17 +407,13 @@ protected:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry_);
         ASSERT_TRUE(registry_manager_->Init());
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
 
         cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
         ASSERT_TRUE(cache_manager_->Init(2, 100, 100, 100, 100, 16, DeleteConfig()));
         // These tests replace live backends with test doubles. Join the metrics
         // reader before any replacement can destroy a backend it is sampling.
         cache_manager_->metrics_recorder()->Stop();
-
-        StartupConfigLoader loader;
-        ASSERT_TRUE(loader.Init(registry_manager_));
-        ASSERT_TRUE(loader.Load(""));
 
         auto pace_spec = std::make_shared<TairMemPoolStorageSpec>();
         pace_spec->set_domain("test-pace");
@@ -1162,6 +1157,22 @@ TEST_F(KvMetaManagerTest, RegistrySeparatesBothRegistrationOrdersAndPendingRemov
     EXPECT_EQ(EC_CONFIG_ERROR, ordinary("default", "ordinary-during-removal"));
 }
 
+TEST_F(KvMetaManagerTest, RecoveryRejectsPreviouslyMixedGroup) {
+    // Emulate a legacy snapshot containing a registration hidden by a lost response.
+    auto ordinary = std::make_shared<InstanceInfo>("",
+                                                   "default",
+                                                   "ordinary",
+                                                   16,
+                                                   std::vector<LocationSpecInfo>{{"block", 16}},
+                                                   ModelDeployment{},
+                                                   std::vector<LocationSpecGroup>{},
+                                                   0);
+    registry_manager_->instance_infos_.emplace("ordinary", ordinary);
+    EXPECT_EQ(EC_CONFIG_ERROR, manager_->DoRecover());
+    registry_manager_->instance_infos_.erase("ordinary");
+    EXPECT_EQ(EC_OK, manager_->DoRecover());
+}
+
 TEST_F(KvMetaManagerTest, RegistryAtomicallyRejectsConcurrentMixedRegistration) {
     const auto [ec, group] = registry_manager_->GetInstanceGroup(&context_, "default");
     ASSERT_EQ(EC_OK, ec);
@@ -1257,7 +1268,10 @@ TEST_F(KvMetaManagerTest, RemoveRetainsAllocationAndReportsMissingGraceGroup) {
     Commit(kDefaultInstance, "group-race", 31);
     const auto before = pace_backend_->delete_count();
     policy_backend->after_sync = [&]() {
-        ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        ASSERT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        // Admin protects live references. Inject the missing group directly to exercise defensive cleanup.
+        std::unique_lock lock(registry_manager_->mutex_);
+        registry_manager_->instance_group_configs_.erase("default");
     };
 
     EXPECT_EQ(EC_ERROR, manager_->Remove(&context_, kDefaultInstance, {"group-race"}));

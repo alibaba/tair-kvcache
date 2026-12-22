@@ -29,7 +29,6 @@ enum [[nodiscard]] ErrorCode : int32_t{
     EC_SNAPSHOT_IN_PROGRESS = 20,
     EC_SNAPSHOT_RATE_LIMITED = 22,
     EC_SNAPSHOT_REQUIRED = 23,
-    EC_SERVICE_NOT_READY = 24,
     EC_UNKNOWN = 127,
     EC_KVCM_MAX,
 };

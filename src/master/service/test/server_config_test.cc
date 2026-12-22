@@ -15,6 +15,111 @@ public:
 public:
 };
 
+TEST_F(ServerConfigTest, NacosRequiresBothBackends) {
+    const std::string nacos = "nacos://localhost:8848?group=test&cluster_name=test";
+    const std::string redis = "redis://localhost:6379";
+    auto valid = [](const std::string &coordination, const std::string &registry) {
+        ServerConfig config;
+        std::unordered_map<std::string, std::string> options;
+        if (!coordination.empty()) {
+            options["kvcm.coordination.uri"] = coordination;
+        }
+        if (!registry.empty()) {
+            options["kvcm.registry_storage.uri"] = registry;
+        }
+        return config.Parse("", options) && config.Check();
+    };
+    EXPECT_FALSE(valid(nacos, redis));
+    EXPECT_FALSE(valid(redis, nacos));
+    EXPECT_FALSE(valid(nacos, ""));
+    EXPECT_FALSE(valid("", nacos));
+    EXPECT_FALSE(valid("file:///tmp/lock", nacos));
+    EXPECT_FALSE(valid("memory://", nacos));
+    EXPECT_FALSE(valid(nacos, "local://"));
+    EXPECT_FALSE(valid("nacos://localhost:8848?group=test", nacos));
+    EXPECT_FALSE(valid(nacos, "nacos://localhost:8848?cluster_name=test"));
+    EXPECT_FALSE(valid(nacos + "&password=secret", nacos));
+    EXPECT_FALSE(valid(nacos, nacos + "&accessKey=key"));
+    EXPECT_FALSE(valid("nacos://user@host:8848?group=g&cluster_name=c", nacos));
+    EXPECT_TRUE(valid(nacos, nacos + "-registry"));
+    EXPECT_TRUE(valid(redis, redis));
+    EXPECT_TRUE(valid("file:///tmp/lock", redis));
+    EXPECT_TRUE(valid("memory://", ""));
+}
+
+TEST_F(ServerConfigTest, ProcessIdentityAndLeaseDefaults) {
+    const std::string nacos = "nacos://localhost:8848?group=test&cluster_name=test";
+    const std::string redis = "redis://localhost:6379";
+    ServerConfig config;
+    auto parse = [&](const std::string &uri) {
+        return config.Parse("",
+                            {{"kvcm.coordination.uri", uri},
+                             {"kvcm.registry_storage.uri", uri},
+                             {"kvcm.leader_elector.node_id", "node"}}) &&
+               config.Check();
+    };
+    ASSERT_TRUE(parse(nacos));
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
+    ASSERT_TRUE(parse(redis));
+    EXPECT_EQ("node", config.GetLeaderElectorNodeId());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    EXPECT_EQ(100, config.GetLeaderElectorLoopIntervalMs());
+    ASSERT_TRUE(config.Parse("", {{"kvcm.coordination.uri", redis}, {"kvcm.leader_elector.lease_ms", "10000"}}));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
+    for (auto uri : {"file:///tmp/lock", "memory://"}) {
+        ASSERT_TRUE(config.Parse("", {{"kvcm.coordination.uri", uri}}));
+        ASSERT_TRUE(config.Check());
+        EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+        EXPECT_TRUE(config.GetLeaderElectorNodeId().empty());
+    }
+}
+
+TEST_F(ServerConfigTest, NacosLease) {
+    ServerConfig config;
+    std::unordered_map<std::string, std::string> options{
+        {"kvcm.coordination.uri", "nacos://localhost:8848?group=test&cluster_name=test"},
+        {"kvcm.registry_storage.uri", "nacos://localhost:8848?group=registry&cluster_name=test"}};
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    const std::string key = "kvcm.leader_elector.lease_ms";
+    for (int ttl : {-1, 0, 10000, 20000, 29999, 30000, 40000, 86400000, 86400001}) {
+        options[key] = std::to_string(ttl);
+        ASSERT_TRUE(config.Parse("", options));
+        EXPECT_EQ(ttl, config.GetLeaderElectorLeaseMs());
+        EXPECT_EQ(ttl >= 30000 && ttl <= 86400000, config.Check()) << ttl;
+    }
+    options.erase(key);
+    options["kvcm.leader_elector.loop_interval_ms"] = "3001";
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_FALSE(config.Check());
+    options.erase("kvcm.leader_elector.loop_interval_ms");
+    const auto file = GetTestTempRootPath() + "/lease.conf";
+    std::ofstream(file) << key << "=10000\nkvcm.coordination.uri=" << options.at("kvcm.coordination.uri")
+                        << "\nkvcm.registry_storage.uri=" << options.at("kvcm.registry_storage.uri") << "\n";
+    ASSERT_TRUE(config.Parse(file, {}));
+    EXPECT_FALSE(config.Check());
+    ASSERT_TRUE(config.Parse(file, {{key, "40000"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(40000, config.GetLeaderElectorLeaseMs());
+    {
+        ScopedEnv env("kvcm_leader_elector_lease_ms", "0");
+        ASSERT_TRUE(config.Parse(file, {{key, "40000"}}));
+        EXPECT_FALSE(config.Check());
+        EXPECT_EQ(0, config.GetLeaderElectorLeaseMs());
+    }
+    std::remove(file.c_str());
+    ASSERT_TRUE(config.Parse("", options));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+}
+
 TEST_F(ServerConfigTest, TestSimple) {
     // empty config is valid (registry_storage_uri is optional, falls back to local backend)
     {
@@ -25,7 +130,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(64, config.GetSchedulePlanExecutorThreadCount());
         ASSERT_EQ(0, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(0u, config.GetServiceGrpcMemoryQuotaBytes());
-        ASSERT_EQ(1u, config.GetSchedulePlanMigrationWorkerBudget());
+        ASSERT_EQ(16u, config.GetSchedulePlanMigrationWorkerBudget());
         ASSERT_EQ(4u, config.GetMetaQueryWorkerCount());
         ASSERT_EQ(256u, config.GetMetaQueryParallelThreshold());
         ASSERT_EQ(128u, config.GetMetaQueryChunkSize());

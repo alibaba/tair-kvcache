@@ -706,7 +706,7 @@ void AdminServiceImpl::RegisterInstance(RequestContext *request_context,
                                          location_spec_groups,
                                          static_cast<CacheManager::QueryType>(request->default_query_type()));
     if (ec_info != EC_OK) {
-        status->set_code(ec_info == EC_SERVICE_NOT_READY ? proto::admin::SERVICE_NOT_READY : ToAdminPbError(ec_info));
+        status->set_code(ToAdminPbError(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to register instance, instance_group: " + request->instance_group() +
                             ", instance_id: " + request->instance_id() +

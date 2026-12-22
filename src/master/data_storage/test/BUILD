@@ -1,5 +1,13 @@
 package(default_visibility = ["//visibility:private"])
 
+cc_library(
+    name = "storage_recovery",
+    testonly = True,
+    hdrs = ["storage_recovery.h"],
+    visibility = ["//src/master/config/test:__pkg__"],
+    deps = ["//src/master/data_storage"],
+)
+
 cc_test(
     name = "DataStorageManagerTest",
     srcs = [
@@ -7,8 +15,12 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    linkstatic = True,
     deps = [
+        ":storage_recovery",
+        "//src/master/data_storage:backend_factory_api",
         "//src/master/common:unittest",
+        "@cpp_stub",
         "//src/master/data_storage",
         "//src/master/data_storage:common_define",
     ],

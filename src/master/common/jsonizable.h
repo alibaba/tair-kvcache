@@ -223,10 +223,11 @@ bool Jsonizable::FromRapidValue(const rapidjson::Value &rapid_value, std::map<st
         if (!FromRapidValue(member.value, dst_value)) {
             return false;
         }
+        auto &value = values[std::string(member.name.GetString(), member.name.GetStringLength())];
         if constexpr (std::is_move_assignable_v<T>) {
-            values[member.name.GetString()] = std::move(dst_value);
+            value = std::move(dst_value);
         } else {
-            values[member.name.GetString()] = dst_value;
+            value = dst_value;
         }
     }
     return true;

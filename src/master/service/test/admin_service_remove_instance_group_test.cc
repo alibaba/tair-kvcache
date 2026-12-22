@@ -39,6 +39,7 @@ public:
         RequestContext rc("seed-" + group_name);
         InstanceGroup ig;
         ig.set_name(group_name);
+        ig.set_cache_config(std::make_shared<CacheConfig>());
         auto ec = registry_manager_->CreateInstanceGroup(&rc, ig);
         ASSERT_EQ(EC_OK, ec);
     }
@@ -99,9 +100,7 @@ TEST_F(AdminServiceRemoveInstanceGroupTest, EmptyGroupStillSucceeds) {
     ASSERT_EQ("other", tags.at("instance_id"));
 }
 
-// documents the contract-violation behavior: caller is responsible
-// for draining instances before removing the group
-TEST_F(AdminServiceRemoveInstanceGroupTest, RemoveInstanceGroupWithRegisteredInstancesLeavesInstancesIntact) {
+TEST_F(AdminServiceRemoveInstanceGroupTest, RejectsRemovalOfReferencedGroupWithoutPurgingMetrics) {
     SeedInstanceGroup("grp1");
 
     // seed an instance directly into the registry (bypasses full
@@ -122,20 +121,9 @@ TEST_F(AdminServiceRemoveInstanceGroupTest, RemoveInstanceGroupWithRegisteredIns
     proto::admin::CommonResponse response;
     admin_service_->RemoveInstanceGroup(&rc, &request, &response);
 
-    ASSERT_EQ(proto::admin::OK, response.header().status().code());
-
-    // group config is gone
-    RequestContext rc2("verify");
-    auto [ec, _ig] = registry_manager_->GetInstanceGroup(&rc2, "grp1");
-    ASSERT_NE(EC_OK, ec);
-
-    // group-tagged metrics are purged, but instance-tagged metrics remain
-    ASSERT_EQ(1, metrics_registry_->GetSize());
-    std::vector<MetricsRegistry::metrics_tuple_t> all;
-    metrics_registry_->GetAllMetrics(all);
-    ASSERT_EQ(1, all.size());
-    auto &[name, tags, metric] = all[0];
-    ASSERT_EQ("inst1", tags.at("instance_id"));
+    ASSERT_NE(proto::admin::OK, response.header().status().code());
+    EXPECT_TRUE(registry_manager_->GetInstanceGroupConfig("grp1"));
+    EXPECT_EQ(2, metrics_registry_->GetSize());
 
     // instance record still present in registry
     ASSERT_NE(registry_manager_->instance_infos_.end(), registry_manager_->instance_infos_.find("inst1"));

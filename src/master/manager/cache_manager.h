@@ -42,12 +42,12 @@ class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
 class ReclaimerTaskSupervisor;
-class StartupConfigLoader;
 class EventManager;
 class CacheManagerMetricsRecorder;
 class EventReportBackend;
 struct MetricsLifecycle;
 class MigrationManager;
+class ReplicationTrigger;
 constexpr unsigned int DEFAULT_SCHEDULE_PLAN_EXECUTOR_THREAD_COUNT = 64;
 constexpr unsigned int DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET = 1;
 constexpr unsigned int DEFAULT_META_QUERY_WORKER_COUNT = 4;
@@ -312,6 +312,11 @@ public:
     void StartMigrationManager();
     void StopMigrationManager();
 
+    // 副本复制触发器随 leader 生命周期启停。复制通过 MigrationManager 提交，
+    // 因此启动必须晚于 StartMigrationManager、停止必须早于 StopMigrationManager。
+    void StartReplicationTrigger();
+    void StopReplicationTrigger();
+
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager() { return meta_indexer_manager_; }
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor() { return schedule_plan_executor_; }
     std::shared_ptr<CacheReclaimer> cache_reclaimer() { return cache_reclaimer_; }
@@ -321,6 +326,7 @@ public:
 
     std::shared_ptr<CacheManagerMetricsRecorder> metrics_recorder() { return metrics_recorder_; }
     std::shared_ptr<MigrationManager> migration_manager() { return migration_manager_; }
+    std::shared_ptr<ReplicationTrigger> replication_trigger() { return replication_trigger_; }
 
     // Set revisit interval histogram configuration for per-instance tracking.
     // Must be called before any MetaIndexer is created.
@@ -518,7 +524,8 @@ private:
                                           const BlockMask &block_mask,
                                           int32_t sw_size,
                                           CacheLocationVector &cache_locations,
-                                          const std::vector<std::string> &requested_specs = {}) const;
+                                          const std::vector<std::string> &requested_specs = {},
+                                          LocationsPerKey *out_source_candidates = nullptr) const;
     ErrorCode PerformCacheLocationQuery(RequestContext *request_context,
                                         ServiceMetricsCollector *service_metrics_collector,
                                         MetaSearcher *meta_searcher,
@@ -530,10 +537,12 @@ private:
                                         int32_t sw_size,
                                         KeyVector &query_keys,
                                         CacheLocationVector &cache_locations,
-                                        const std::vector<std::string> &requested_specs = {}) const;
+                                        const std::vector<std::string> &requested_specs = {},
+                                        LocationsPerKey *out_source_candidates = nullptr) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
-                                                                  bool allow_unavailable_storages = false) const;
+                                                                  bool allow_unavailable_storages = false,
+                                                                  bool for_read = true) const;
     CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id) const;
     CheckLocDataExistFunc GetRequestCheckLocDataExistFunc(const std::string &instance_id) const;
     MetaSearcher::CheckStorageLocationsExistFunc GetCheckStorageLocationsExistFunc() const;
@@ -552,7 +561,7 @@ private:
      * === 成员变量清理说明 ===
      * 所有成员变量必须添加注释说明在主备切换时是否需要清理，并按需要在DoCleanup中添加清理实现。
      * 1. 需要清理的成员：包含DoRecover加载的信息、运行时状态等，必须在 DoCleanup() 中正确处理。
-     * 2. 无需清理的成员：只读配置、共享引用、主备切换时无需释放的长期对象（StartupConfigLoader）等。
+     * 2. 无需清理的成员：只读配置、共享引用、主备切换时无需释放的长期对象等。
      * ============================================
      */
 
@@ -576,6 +585,9 @@ private:
     std::shared_ptr<CacheReclaimer> cache_reclaimer_;
     // 无需清理 - 随 leader 生命周期 Start/Stop；活跃任务在切主时由 Reclaimer 孤儿检测兜底
     std::shared_ptr<MigrationManager> migration_manager_;
+    // 需要清理 - 声明在 migration_manager_ 之后，反向析构时先于其依赖销毁；
+    // 析构函数里也在 schedule_plan_executor_.reset() 之前显式 Stop + reset。
+    std::shared_ptr<ReplicationTrigger> replication_trigger_;
     // 无需清理 - SchedulePlanExecutor遗留的Plan会继续跑完
     std::unique_ptr<ReclaimerTaskSupervisor> reclaimer_task_supervisor_;
     // 无需清理 - 不包含运行时状态

@@ -1,4 +1,4 @@
-#include "src/master/meta/spec_storage/event_report_spec_storage.h"
+#include "src/master/data_storage/event_report_spec_storage.h"
 
 #include <array>
 #include <cstdint>

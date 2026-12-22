@@ -213,6 +213,7 @@ cc_test(
     copts = ["-fno-access-control"],
     deps = [
         "//src/master/common:unittest",
+        "//src/master/config:leader_elector_base",
         "//src/master/metrics:metrics_registry",
         "//src/master/metrics:metrics_reporter",
         "//src/master/metrics:prometheus_exporter",
@@ -389,7 +390,6 @@ cc_test(
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
         "//src/master/metrics:metrics_registry",
         "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/protocol/protobuf:service_cc_proto",

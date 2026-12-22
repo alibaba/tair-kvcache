@@ -70,7 +70,7 @@ HTTP 和 gRPC 共享按实例的准入状态。存在启用组时，业务请求
 
 ## 4. 判空与删除提交
 
-Leader 在恢复后启动低频实例扫描，按启用组枚举候选。`DoRecover()` 可能把部分恢复交给后台重试，候选须同时具备完整注册信息和已就绪的 indexer。以实例为单位推进各阶段，按轮限制并发、Redis 页数和 I/O，未完成的探测保留游标供后续推进。达到静默超时即有资格进入扫描，实际回收还受扫描预算和后端可用性影响。普通 key/Location GC 开关由原路径管理，实例回收由组策略控制。 [恢复与实例管理](../../src/master/manager/cache_manager.cc) · [普通 GC 启动](../../src/master/manager/cache_garbage_collector.cc)
+Leader 完整恢复注册表后启动低频实例扫描，按启用组枚举候选。`CacheManager::DoRecover()` 可能在后台重试部分实例的恢复，扫描器只处理 indexer 已就绪的候选。以实例为单位推进各阶段，按轮限制并发、Redis 页数和 I/O，未完成的探测保留游标供后续推进。达到静默超时即有资格进入扫描，实际回收还受扫描预算和后端可用性影响。普通 key/Location GC 开关由原路径管理，实例回收由组策略控制。 [恢复与实例管理](../../src/master/manager/cache_manager.cc) · [普通 GC 启动](../../src/master/manager/cache_garbage_collector.cc)
 
 普通候选发现残留 key、写屏障失败、扫描失败或后端不支持判空时，等待 `min(empty_instance_idle_timeout_seconds, 300)` 秒再探测。退避不刷新访问时间。期间即使最后一个 key 被清理，也要等退避结束后才重新判空。组配置换版会清除旧退避。
 
@@ -120,7 +120,7 @@ flowchart LR
 
 本地检查失败且未进入 pending 时，恢复运行时对象并重新开放准入。写入结果不明时，在本进程内保留门禁并沿用原删除 ID 重试。重启或切主后以注册表为准。正常实例重新计时，带 `idle_removal_id` 的 `kDeleting` 实例重新判空，有残留则保留数据和删除意图并记录异常。若目录已标为 `<id>:retired`，仅完成注册表收尾。 [现有恢复入口](../../src/master/manager/cache_manager.cc) · [注册表恢复](../../src/master/config/registry_manager.cc)
 
-Redis HA 的 Registry 部分恢复期间，已加载实例可幂等注册，pending 实例沿用删除门禁。对尚未加载的 ID，Meta 和 Admin 注册接口返回 `SERVICE_NOT_READY`，防止覆盖尚未加载的删除意图。该保护在组策略关闭时也生效。单进程维持原有注册行为。
+升主时，Registry 先校验并恢复完整快照，再由服务端开放请求和回收。快照不完整时升主失败，Meta 和 Admin 的注册入口保持关闭，回收器也不会启动。
 
 同一进程内用运行时对象区分实例代际，重复注册沿用当前代际。删除期间同 ID 注册沿用 pending 门禁，收尾成功后同 ID 注册创建新代际并重新计时。开启期间已跟踪的请求绑定原运行时对象，写会话和后台任务通过在途检查与已有引用排空收敛。组里有 pending 实例时，Admin 暂时拒绝组更新和删除，包括把超时改为 `0`。手工 `RemoveInstance` 沿用原有 Trim 语义。 [组更新门禁](../../src/master/config/registry_manager.cc) · [手工删除](../../src/master/manager/cache_manager.cc)
 

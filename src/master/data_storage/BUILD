@@ -15,6 +15,30 @@ label_flag(
     build_setting_default = "//open_source/src/master/data_storage:backend_factory",
 )
 
+label_flag(
+    name = "spec_storage_extension",
+    build_setting_default = "//open_source/src/master/data_storage:spec_storage_extension",
+)
+
+cc_library(
+    name = "location_spec_storage_api",
+    hdrs = ["location_spec_storage.h"],
+)
+
+cc_library(
+    name = "location_spec_storage",
+    srcs = [
+        "event_report_spec_storage.cc",
+        "event_report_spec_storage.h",
+        "location_spec_storage.cc",
+    ],
+    deps = [
+        ":location_spec_storage_api",
+        ":spec_storage_extension",
+        "//src/master/common:standard_uri",
+    ],
+)
+
 cc_library(
     name = "data_storage",
     srcs = [
@@ -46,6 +70,8 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
+        "//src/master/common:lite_thread_pool",
+        "//src/master/common:loop_thread",
         # 不一定用
         # "//3rdparty/3fs:hf3fs",
         "//src/master/common/hash",  # for xxph3

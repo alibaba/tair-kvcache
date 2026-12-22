@@ -1659,33 +1659,31 @@ TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
     const MetaSearcher::KeyVector keys = {120400};
     const std::string host_a = "10.0.0.1:8080"; // Lexicographically precedes host_b.
     const std::string host_b = "10.0.0.2:8080";
-    const auto make_loc = [](const std::string &id,
-                             DataStorageType type,
-                             const std::string &uri,
-                             const std::vector<std::string> &names) {
-        std::vector<LocationSpec> specs;
-        for (const auto &name : names) {
-            specs.emplace_back(name, uri);
-        }
-        return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
-    };
+    const auto make_loc =
+        [](const std::string &id, DataStorageType type, const std::string &uri, const std::vector<std::string> &names) {
+            std::vector<LocationSpec> specs;
+            for (const auto &name : names) {
+                specs.emplace_back(name, uri);
+            }
+            return std::make_shared<CacheLocation>(id, CLS_SERVING, type, specs.size(), specs);
+        };
 
     // SWA: A holds only auxiliary Draft, B holds Full, Tair holds Window.
     // With top_k_host_count=1, A must not crowd out B.
     {
         CacheLocationMapVector locations(1);
-        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_a,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_a + "/mem",
-            {"draft"});
-        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_b,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_b + "/mem",
-            {"full"});
-        locations[0]["tair#swa"] = make_loc(
-            "tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_a,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_a + "/mem",
+                     {"draft"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_b,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_b + "/mem",
+                     {"full"});
+        locations[0]["tair#swa"] =
+            make_loc("tair#swa", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/swa", {"swa"});
         PropertyMapVector properties;
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, locations, properties).ec);
 
@@ -1717,18 +1715,18 @@ TEST_F(MetaSearcherTest, TestAuxiliaryOnlyHostDoesNotConsumeTopKSlot) {
     {
         const MetaSearcher::KeyVector mamba_keys = {120401};
         CacheLocationMapVector locations(1);
-        locations[0]["kvs#event_report_l1p5#mem#" + host_a] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_a,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_a + "/mem",
-            {"swa"});
-        locations[0]["kvs#event_report_l1p5#mem#" + host_b] = make_loc(
-            "kvs#event_report_l1p5#mem#" + host_b,
-            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
-            "event_report://" + host_b + "/mem",
-            {"full"});
-        locations[0]["tair#linear"] = make_loc(
-            "tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_a] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_a,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_a + "/mem",
+                     {"swa"});
+        locations[0]["kvs#event_report_l1p5#mem#" + host_b] =
+            make_loc("kvs#event_report_l1p5#mem#" + host_b,
+                     DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                     "event_report://" + host_b + "/mem",
+                     {"full"});
+        locations[0]["tair#linear"] =
+            make_loc("tair#linear", DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, "pace://pool/linear", {"linear"});
         PropertyMapVector properties;
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), mamba_keys, locations, properties).ec);
 
@@ -6106,6 +6104,117 @@ TEST_F(MetaSearcherTest, TestPrefixMatchMergesSpecsByStorageType) {
     }
 }
 
+// 副本复制旁路：合并结果的 id 带 "_merged" 后缀、并非持久化 location，不能作复制源
+// （BatchAddLocation 按 id 回查会 EC_NOENT）。out_source_candidates 必须给出合并前的
+// 真实候选（真实 id），供 ReplicationTrigger 使用。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesAreRealNotMerged) {
+    MetaSearcher::KeyVector keys = {51000, 51001};
+    std::vector<LocationSpec> specs_a = {MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///a/tp0")};
+    CacheLocationConstPtr loc_a =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs_a);
+    std::vector<LocationSpec> specs_b = {MetaSearcherTestHelper::CreateLocationSpec("tp1", "nfs:///b/tp1")};
+    CacheLocationConstPtr loc_b =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs_b);
+
+    std::vector<std::string> out_ids_a;
+    ASSERT_EQ(EC_OK,
+              BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_a, loc_a}, out_ids_a));
+    std::vector<std::string> out_ids_b;
+    ASSERT_EQ(EC_OK,
+              BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_b, loc_b}, out_ids_b));
+    std::vector<std::vector<MetaSearcher::LocationUpdateTask>> batch_tasks;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        batch_tasks.push_back({{out_ids_a[i], CLS_SERVING}, {out_ids_b[i], CLS_SERVING}});
+    }
+    std::vector<std::vector<ErrorCode>> update_results;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, batch_tasks, update_results));
+
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+
+    ASSERT_EQ(out_locations.size(), keys.size());
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // 返回值是合并结果（合成 id）；旁路给的是两个真实候选。
+        EXPECT_NE(out_locations[i]->id().find("_merged"), std::string::npos) << "key index " << i;
+        ASSERT_EQ(source_candidates[i].size(), 2u) << "key index " << i;
+        for (const auto &candidate : source_candidates[i]) {
+            ASSERT_TRUE(candidate != nullptr) << "key index " << i;
+            EXPECT_FALSE(candidate->id().empty()) << "key index " << i;
+            EXPECT_EQ(candidate->id().find("_merged"), std::string::npos) << "source must be a real location";
+        }
+    }
+}
+
+// 副本复制旁路：prefix-match 会丢弃被 mask 的 key、且只返回命中前缀，返回序列与原始 keys
+// 并不逐项对齐。out_source_candidates 必须按原始 keys 对齐：被 mask/未命中的 key 为空，
+// 命中的 key 落在其原始下标上（否则触发器会把副本建到错误的 block 上）。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesAlignToOriginalKeysWithMask) {
+    MetaSearcher::KeyVector keys = {52000, 52001, 52002};
+    std::vector<std::string> out_ids;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::vector<LocationSpec> specs = {
+            MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///loc" + std::to_string(i) + "/tp0")};
+        CacheLocationConstPtr loc =
+            MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+        std::vector<std::string> ids;
+        ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), {keys[i]}, {loc}, ids));
+        out_ids.push_back(ids[0]);
+        std::vector<std::vector<MetaSearcher::LocationUpdateTask>> tasks = {{{ids[0], CLS_SERVING}}};
+        std::vector<std::vector<ErrorCode>> res;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), {keys[i]}, tasks, res));
+    }
+
+    // 掩掉下标 0：查询从 52001 开始，命中前缀 {52001, 52002}，返回 2 项。
+    BlockMask mask = static_cast<size_t>(1);
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+    ASSERT_EQ(out_locations.size(), 2u);
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    EXPECT_TRUE(source_candidates[0].empty()) << "masked key must have no candidates";
+    ASSERT_EQ(source_candidates[1].size(), 1u);
+    ASSERT_EQ(source_candidates[2].size(), 1u);
+    EXPECT_EQ(source_candidates[1][0]->id(), out_ids[1]) << "candidates must align to original key 52001";
+    EXPECT_EQ(source_candidates[2][0]->id(), out_ids[2]) << "candidates must align to original key 52002";
+}
+
+// 同 storage 两个 location 持完全相同的 spec：合并后仅 winner 贡献 spec，另一个健康全副本
+// 不得进入复制源（否则会触发冗余的第 3 副本拷贝）。
+TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesExcludeNonContributors) {
+    MetaSearcher::KeyVector keys = {53000};
+    std::vector<LocationSpec> specs = {MetaSearcherTestHelper::CreateLocationSpec("tp0", "nfs:///full/tp0"),
+                                       MetaSearcherTestHelper::CreateLocationSpec("tp1", "nfs:///full/tp1")};
+    CacheLocationConstPtr loc_full =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    CacheLocationConstPtr loc_dup =
+        MetaSearcherTestHelper::CreateCacheLocation(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    std::vector<std::string> ids_full;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_full}, ids_full));
+    std::vector<std::string> ids_dup;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(meta_searcher_.get(), request_context_.get(), keys, {loc_dup}, ids_dup));
+    std::vector<std::vector<MetaSearcher::LocationUpdateTask>> tasks = {
+        {{ids_full[0], CLS_SERVING}, {ids_dup[0], CLS_SERVING}}};
+    std::vector<std::vector<ErrorCode>> res;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchUpdateLocationStatus(request_context_.get(), keys, tasks, res));
+
+    CacheLocationVector out_locations;
+    LocationsPerKey source_candidates;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->PrefixMatch(
+                  request_context_.get(), keys, mask, out_locations, &policy_, {}, {}, {}, &source_candidates));
+    ASSERT_EQ(source_candidates.size(), keys.size());
+    EXPECT_EQ(source_candidates[0].size(), 1u) << "identical-spec replica must not become a replication source";
+}
+
 TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
     const KeyVector keys{71, 72, 73};
     const auto serving = [](const std::string &id) {
@@ -6287,6 +6396,104 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
     ASSERT_THAT(out_locations, ElementsAre(Pointee(Property(&CacheLocation::SpecCount, sorted->spec_size()))));
     EXPECT_TRUE(out_locations.front()->cache_key_meta().empty());
     EXPECT_EQ("producer", sorted->cache_key_meta());
+}
+
+TEST_F(MetaSearcherTest, PrefixPreclassifiesOnlyServingLocationsInTheMetadataPrefix) {
+    const auto make_location = [](const char *id, CacheLocationStatus status) {
+        return std::make_shared<CacheLocation>(id,
+                                               status,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               1,
+                                               std::vector<LocationSpec>{{"tp0", "pace://storage/location"}});
+    };
+    const KeyVector keys{62890, 62891, 62892};
+    const auto serving = make_location("serving", CLS_SERVING);
+    const auto writing = make_location("writing", CLS_WRITING);
+    const auto tail = make_location("tail", CLS_SERVING);
+    CacheLocationMapVector maps{{{"serving", serving}, {"writing", writing}}, {{"tail", tail}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {keys.front(), keys.back()}, maps, properties).ec);
+
+    StaticWeightSLPolicy policy;
+    std::vector<std::string> classified;
+    policy.SetClassifyDrainingBatchFunc([&classified](const auto &locations, auto &flags) {
+        for (const auto *location : locations) {
+            classified.push_back(location->id());
+            flags.emplace_back(location->SpecCount(), false);
+        }
+    });
+    CacheLocationVector matches;
+    ASSERT_EQ(EC_OK, meta_searcher_->PrefixMatch(request_context_.get(), keys, BlockMask{}, matches, &policy));
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ("serving", matches.front()->id());
+    EXPECT_THAT(classified, ElementsAre("serving"));
+}
+
+TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
+    StaticWeightSLPolicy policy;
+    policy.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
+        bool any = false;
+        if (flags != nullptr) {
+            flags->assign(location.SpecCount(), false);
+        }
+        std::string scratch;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            const bool draining = location.SpecUriView(i, scratch).find("old") != std::string_view::npos;
+            if (flags != nullptr) {
+                (*flags)[i] = draining;
+            }
+            any = any || draining;
+        }
+        return any;
+    });
+    const auto replica = [](const std::string &id, const std::vector<LocationSpec> &specs) {
+        return std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
+    };
+    // Neither location is wholly normal. The merge must prefer a normal URI
+    // independently for tp0/tp1, but retain tp2 which only exists on the old node.
+    auto a = replica("a",
+                     {LocationSpec("tp0", "pace://storage/old0"),
+                      LocationSpec("tp1", "pace://storage/new1"),
+                      LocationSpec("tp2", "pace://storage/old2")});
+    auto b = replica("b", {LocationSpec("tp0", "pace://storage/new0"), LocationSpec("tp1", "pace://storage/old1")});
+    a->set_cache_key_meta("same-meta");
+    b->set_cache_key_meta("same-meta");
+    const KeyVector keys{62900, 62901};
+    CacheLocationMapVector maps{{{"a", a}, {"b", b}}, {{"a", a}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+    const auto check = [&](const CacheLocationConstPtr &location, bool fallback) {
+        ASSERT_TRUE(location);
+        std::vector<LocationSpec> specs;
+        for (size_t i = 0; i < location->SpecCount(); ++i)
+            specs.push_back(location->CopyLocationSpec(i));
+        ASSERT_EQ(3u, specs.size());
+        EXPECT_EQ(fallback ? "pace://storage/old0" : "pace://storage/new0", specs[0].uri());
+        EXPECT_EQ("pace://storage/new1", specs[1].uri());
+        EXPECT_EQ("pace://storage/old2", specs[2].uri());
+        EXPECT_EQ("same-meta", location->cache_key_meta());
+    };
+    for (int i = 0; i < 20; ++i) {
+        CacheLocationVector ordinary;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, ordinary, &policy));
+        ASSERT_EQ(2u, ordinary.size());
+        check(ordinary[0], false);
+        check(ordinary[1], true);
+        LocationsPerKey by_backend;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(),
+                                                                keys,
+                                                                by_backend,
+                                                                &policy,
+                                                                {{DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                                  LocationSelectStrategy::LSS_WEIGHTED_RANDOM}}));
+        ASSERT_EQ(2u, by_backend.size());
+        ASSERT_EQ(1u, by_backend[0].size());
+        ASSERT_EQ(1u, by_backend[1].size());
+        check(by_backend[0][0], false);
+        check(by_backend[1][0], true);
+    }
 }
 
 TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {

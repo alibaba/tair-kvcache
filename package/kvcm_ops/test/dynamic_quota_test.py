@@ -59,8 +59,9 @@ class DynamicQuotaTest(unittest.TestCase):
         }
         config = parse_environment(environment)
         group = _build_new_instance_group(config)
-        self.assertEqual(1000000000, group["quota"]["capacity"])
-        self.assertEqual("fixed", group["quota"]["quota_config"][0].get("mode", "fixed"))
+        self.assertEqual(-1, group["quota"]["capacity"])
+        self.assertEqual([{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.9}],
+                         group["quota"]["quota_config"])
         group["quota"] = {"capacity": 123, "quota_config": [{"storage_type": "ST_TAIRMEMPOOL", "capacity": 100}]}
         self.assertEqual(group["quota"], _apply_managed_group_fields(group, config)["quota"])
         environment["KVCM_INSTANCE_GROUP"] = (

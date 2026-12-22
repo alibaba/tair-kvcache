@@ -1,4 +1,5 @@
 load("@pybind11_bazel//:build_defs.bzl", "pybind_extension", "pybind_library")
+load(":bindings.bzl", "kvcm_client_bindings")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
@@ -22,22 +23,32 @@ cc_library(
     deps = [
         "//kv_cache_manager/client:common",
     ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "client_binding_srcs",
+    srcs = ["py_client_binding.cc"],
+    visibility = ["//visibility:public"],
 )
 
 pybind_library(
-    name = "client_bindings",
-    hdrs = ["py_client_binding.h"],
-    visibility = ["//visibility:public"],
-    srcs = [
+    name = "client_binding_hdrs",
+    hdrs = [
         "kv_meta_object_native_api.h",
-        "py_client_binding.cc",
+        "py_client_binding.h",
         "python_client_owner.h",
     ],
     deps = [
         ":py_host_registration",
         "//kv_cache_manager/client:client_api",
-        "//src/master/common:logger",
     ],
+    visibility = ["//visibility:public"],
+)
+
+kvcm_client_bindings(
+    name = "client_bindings",
+    visibility = ["//visibility:public"],
 )
 
 pybind_extension(

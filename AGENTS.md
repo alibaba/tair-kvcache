@@ -18,11 +18,11 @@ flowchart TD
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     service -->|"请求分发和静默回收启用时的队列检查回调"| manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
-    meta --> config["config（注册表/选主）"]
+    meta --> config["config（注册表/启动配置/选主任期）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
     manager -->|"实例注册与静默回收的条件删除"| config
-    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
+    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果；ReplicationTrigger 读取节点排空截止时间"| data_storage
 
     manager --> event["event"]
     event --> protocol["protocol（proto/grpc）"]

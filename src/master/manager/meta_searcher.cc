@@ -24,6 +24,7 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/data_storage/storage_config.h"
+#include "src/master/manager/replication_audit.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/metrics/metrics_collector.h"
 
@@ -354,7 +355,12 @@ template <typename IncludesSpec>
 CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidates,
                                                  const CacheLocationConstPtr &winner,
                                                  const SelectLocationPolicy &policy,
-                                                 IncludesSpec includes_spec) {
+                                                 IncludesSpec includes_spec,
+                                                 CacheLocationVector *out_merge_sources = nullptr) {
+    // 收集器只装真正参与合并的候选；任何提前返回（miss）都保持空槽。
+    if (out_merge_sources != nullptr) {
+        out_merge_sources->clear();
+    }
     if (!winner || !winner->HasSpecs()) {
         return nullptr;
     }
@@ -362,9 +368,15 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     // Defer collecting the last match so a sole winner needs no spec vector.
     const CacheLocation *pending_location = nullptr;
     std::vector<LocationSpecRef> unique_specs;
+    // 旁路候选池：先收 winner + 同 storage 候选，最终只保留实际贡献了 spec 的 location；
+    // 未参与合并的健康全副本不能混入，否则会触发冗余复制。
+    CacheLocationVector merge_candidate_pool;
     for (const CacheLocationConstPtr &candidate : candidates) {
         if (!candidate || (candidate != winner && !policy.IsSameDataStorage(*candidate, *winner))) {
             continue;
+        }
+        if (out_merge_sources != nullptr) {
+            merge_candidate_pool.push_back(candidate);
         }
         if (pending_location) {
             AppendLocationSpecs(*pending_location, unique_specs);
@@ -376,25 +388,61 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     }
     if (unique_specs.empty() && pending_location == winner.get() && CanReuseWinner(*winner) &&
         WinnerPreservesCacheKeyMeta(*winner, includes_spec)) {
+        if (out_merge_sources != nullptr) {
+            out_merge_sources->push_back(winner);
+        }
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Prefer the selected replica for each spec. Break ties for missing specs by location ID.
-    std::stable_sort(
-        unique_specs.begin(), unique_specs.end(), [&winner](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
-            if (lhs.Name() != rhs.Name()) {
-                return lhs.Name() < rhs.Name();
+    // Freeze per-spec draining state before sorting.
+    std::unordered_map<const CacheLocation *, std::vector<bool>> draining;
+    if (policy.HasDrainingReadPreference()) {
+        for (const auto &ref : unique_specs) {
+            if (draining.count(ref.location) == 0) {
+                policy.DrainingSpecFlags(*ref.location, draining[ref.location]);
             }
-            if (lhs.location == winner.get() || rhs.location == winner.get()) {
-                return lhs.location == winner.get() && rhs.location != winner.get();
-            }
-            return lhs.location->id() < rhs.location->id();
-        });
+        }
+    }
+    // Prefer a non-draining provider for a duplicate spec name, then the selected replica.
+    // Break ties for missing specs by location ID.
+    std::stable_sort(unique_specs.begin(),
+                     unique_specs.end(),
+                     [&winner, &draining](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
+                         if (lhs.Name() != rhs.Name()) {
+                             return lhs.Name() < rhs.Name();
+                         }
+                         if (!draining.empty()) {
+                             const bool lhs_draining = draining.at(lhs.location)[lhs.index];
+                             const bool rhs_draining = draining.at(rhs.location)[rhs.index];
+                             if (lhs_draining != rhs_draining) {
+                                 return !lhs_draining;
+                             }
+                         }
+                         if (lhs.location == winner.get() || rhs.location == winner.get()) {
+                             return lhs.location == winner.get() && rhs.location != winner.get();
+                         }
+                         return lhs.location->id() < rhs.location->id();
+                     });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),
                     [](const LocationSpecRef &lhs, const LocationSpecRef &rhs) { return lhs.Name() == rhs.Name(); }),
         unique_specs.end());
+
+    // 旁路只保留实际贡献了最终 spec 的 location：按去重后 spec 的来源过滤候选池，
+    // 未贡献 spec 的同 storage 健康副本不进入复制源。
+    if (out_merge_sources != nullptr) {
+        std::unordered_set<const CacheLocation *> contributors;
+        contributors.reserve(unique_specs.size());
+        for (const LocationSpecRef &spec : unique_specs) {
+            contributors.insert(spec.location);
+        }
+        for (const CacheLocationConstPtr &candidate : merge_candidate_pool) {
+            if (contributors.count(candidate.get()) > 0) {
+                out_merge_sources->push_back(candidate);
+            }
+        }
+    }
 
     std::optional<std::string_view> contributor_meta;
     std::vector<LocationSpec> specs;
@@ -421,15 +469,38 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     return result;
 }
 
+void PreclassifyDrainingCandidates(SelectLocationPolicy &policy,
+                                   const CompactLocationsPerKey &locations,
+                                   std::size_t key_limit) {
+    if (key_limit == 0 || !policy.WantsDrainingPreclassify()) {
+        return;
+    }
+    std::vector<const CacheLocation *> candidates;
+    for (std::size_t i = 0; i < key_limit; ++i) {
+        for (const CacheLocationConstPtr &location : locations[i]) {
+            if (location && location->status() == CLS_SERVING && location->HasSpecs()) {
+                candidates.push_back(location.get());
+            }
+        }
+    }
+    policy.PreclassifyDraining(candidates);
+}
+
 CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy,
                                                    CacheLocationValueView locations,
-                                                   const std::vector<std::string> &requested_specs) {
+                                                   const std::vector<std::string> &requested_specs,
+                                                   CacheLocationVector *out_merge_sources = nullptr) {
     std::vector<std::string> unused_prune_ids;
     const CacheLocationConstPtr winner = policy->SelectForMatch(locations, nullptr, unused_prune_ids);
-    CacheLocationConstPtr merged = MergeSelectedLocationSpecs(locations, winner, *policy, [&](const std::string &name) {
-        return requested_specs.empty() ||
-               std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
-    });
+    CacheLocationConstPtr merged = MergeSelectedLocationSpecs(
+        locations,
+        winner,
+        *policy,
+        [&](const std::string &name) {
+            return requested_specs.empty() ||
+                   std::find(requested_specs.begin(), requested_specs.end(), name) != requested_specs.end();
+        },
+        out_merge_sources);
     if (!merged) {
         return std::make_shared<CacheLocation>();
     }
@@ -479,7 +550,12 @@ CacheLocationConstPtr SelectBackendLocation(CacheLocationValueView locations,
                                             DataStorageType target_type,
                                             std::string_view requested_spec_name,
                                             SelectLocationPolicy *policy,
-                                            CacheLocationVector &scratch) {
+                                            CacheLocationVector &scratch,
+                                            CacheLocationVector *out_merge_sources = nullptr) {
+    // 早退（无候选 / 无 winner）即 miss，收集器必须保持空槽。
+    if (out_merge_sources != nullptr) {
+        out_merge_sources->clear();
+    }
     const CacheLocationValueView candidates = FilterLocations(
         locations,
         [target_type, requested_spec_name](const CacheLocationConstPtr &location) {
@@ -495,9 +571,12 @@ CacheLocationConstPtr SelectBackendLocation(CacheLocationValueView locations,
     if (!winner || winner->id().empty()) {
         return nullptr;
     }
-    return MergeSelectedLocationSpecs(candidates, winner, *policy, [&](const std::string &name) {
-        return requested_spec_name.empty() || requested_spec_name == name;
-    });
+    return MergeSelectedLocationSpecs(
+        candidates,
+        winner,
+        *policy,
+        [&](const std::string &name) { return requested_spec_name.empty() || requested_spec_name == name; },
+        out_merge_sources);
 }
 
 std::string ExtractPeerAddrFromLocation(const CacheLocation &loc, std::string_view requested_spec_name) {
@@ -697,19 +776,26 @@ CacheLocationValueView FilterValidLocations(CacheLocationValueView locations,
         scratch);
 }
 
+// out_source_candidates 非空时抄出「真正参与合并」的真实候选（winner + 同 storage 候选）。
+// 合并会生成 id 带 "_merged" 后缀的合成 location，元数据索引里并不存在，副本复制必须拿
+// 真实候选回查源；未命中 / 被选点策略拒绝的 key 保持空槽。
 CacheLocationConstPtr SelectAndMergeForMatch(SelectLocationPolicy *policy,
                                              CacheLocationValueView locations,
                                              const CheckLocDataExistFunc &check_loc_data_exist,
                                              std::vector<std::string> &out_prune_loc_ids,
                                              const std::vector<std::string> &requested_specs,
                                              CacheLocationVector &scratch,
-                                             const MetaSearcher::StorageLocationExistResult *storage_exist_result) {
+                                             const MetaSearcher::StorageLocationExistResult *storage_exist_result,
+                                             CacheLocationVector *out_source_candidates = nullptr) {
     const CacheLocationValueView valid =
         FilterValidLocations(locations, check_loc_data_exist, out_prune_loc_ids, scratch, storage_exist_result);
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+    }
     if (valid.empty()) {
         return std::make_shared<CacheLocation>();
     }
-    return SelectAndMergeValidLocations(policy, valid, requested_specs);
+    return SelectAndMergeValidLocations(policy, valid, requested_specs, out_source_candidates);
 }
 
 bool HasAnyServingLocation(CacheLocationValueView locations) {
@@ -2034,15 +2120,19 @@ std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<Erro
     return result_stream.str();
 }
 
-ErrorCode
-MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
-                                          const KeyVector &keys,
-                                          CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy,
-                                          const std::vector<std::string> &requested_specs,
-                                          const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
+                                                    const KeyVector &keys,
+                                                    CacheLocationVector &out_locations,
+                                                    SelectLocationPolicy *policy,
+                                                    const std::vector<std::string> &requested_specs,
+                                                    const CheckLocDataExistFunc &check_loc_data_exist,
+                                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                                    LocationsPerKey *out_source_candidates) const {
     out_locations.clear();
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
@@ -2055,6 +2145,7 @@ MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
            HasAnyServingLocation(locations[prefix_limit])) {
         ++prefix_limit;
     }
+    PreclassifyDrainingCandidates(*policy, locations, prefix_limit);
 
     StorageLocationExistResult storage_exist_result;
     if (check_storage_locations_exist && prefix_limit > 0) {
@@ -2092,12 +2183,17 @@ MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_context,
                                    prune_loc_ids,
                                    requested_specs,
                                    scratch,
-                                   check_storage_locations_exist ? &storage_exist_result : nullptr);
+                                   check_storage_locations_exist ? &storage_exist_result : nullptr,
+                                   out_source_candidates != nullptr ? &(*out_source_candidates)[i] : nullptr);
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
         }
         if (!merged->HasSpecs()) {
+            // miss 即中断前缀：该 key 没有 served 结果，收集槽必须留空。
+            if (out_source_candidates != nullptr) {
+                (*out_source_candidates)[i].clear();
+            }
             KVCM_LOG_DEBUG("prefix match end because keys[%lu] no serving location", i);
             break;
         }
@@ -2161,14 +2257,25 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     SelectLocationPolicy *policy,
                                     const std::vector<std::string> &requested_specs,
                                     const CheckLocDataExistFunc &check_loc_data_exist,
-                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                    LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     KeyVector query_keys;
+    // 被 mask 的 key 不进查询，impl 的下标因此与原始 keys 错位；旁路出参必须按
+    // 原始 keys 对齐，这里同步记下「查询下标 -> 原始下标」的映射。
+    std::vector<size_t> query_to_original_index;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!IsIndexInMaskRange(input_mask, i)) {
             query_keys.push_back(keys[i]);
+            if (out_source_candidates != nullptr) {
+                query_to_original_index.push_back(i);
+            }
         }
+    }
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
     }
 
     if (query_keys.empty()) {
@@ -2177,39 +2284,52 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
+    LocationsPerKey query_source_candidates;
     ErrorCode ec = PrefixMatchBestLocationImpl(request_context,
                                                query_keys,
                                                out_locations,
                                                policy,
                                                requested_specs,
                                                check_loc_data_exist,
-                                               check_storage_locations_exist);
+                                               check_storage_locations_exist,
+                                               out_source_candidates != nullptr ? &query_source_candidates : nullptr);
+    if (out_source_candidates != nullptr) {
+        // impl 只填命中的未 mask 前缀；散射回原始下标，其余 key 保持空 vector。
+        for (size_t i = 0; i < query_source_candidates.size() && i < query_to_original_index.size(); ++i) {
+            (*out_source_candidates)[query_to_original_index[i]] = std::move(query_source_candidates[i]);
+        }
+    }
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
     }
     return EC_OK;
 }
 
-ErrorCode
-MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
-                                   const KeyVector &keys,
-                                   CacheLocationVector &out_locations,
-                                   SelectLocationPolicy *policy,
-                                   const std::vector<std::string> &requested_specs,
-                                   const CheckLocDataExistFunc &check_loc_data_exist,
-                                   const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
+                                             const KeyVector &keys,
+                                             CacheLocationVector &out_locations,
+                                             SelectLocationPolicy *policy,
+                                             const std::vector<std::string> &requested_specs,
+                                             const CheckLocDataExistFunc &check_loc_data_exist,
+                                             const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                             LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
     out_locations.reserve(keys.size());
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
     ServiceMetricsCollector *service_metrics_collector =
         dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     std::int64_t candidate_check_us = 0;
     std::int64_t select_merge_us = 0;
-    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
     if (check_storage_locations_exist) {
@@ -2266,7 +2386,13 @@ MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         }
         CacheLocationConstPtr merged;
         if (!valid.empty()) {
-            merged = SelectAndMergeValidLocations(policy, valid, requested_specs);
+            // 收集器在合并处按「真正参与合并的候选」填充；valid 可能借 scratch，
+            // 但收集发生在 SelectAndMergeValidLocations 内部、scratch 复用之前。
+            merged =
+                SelectAndMergeValidLocations(policy,
+                                             valid,
+                                             requested_specs,
+                                             out_source_candidates != nullptr ? &(*out_source_candidates)[i] : nullptr);
             if (service_metrics_collector) {
                 select_merge_us += TimestampUtil::GetSteadyTimeUs() - select_begin_us;
             }
@@ -2276,6 +2402,10 @@ MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
         }
         if (!merged || !merged->HasSpecs()) {
+            // miss：该 key 没有 served 结果，收集槽留空。
+            if (out_source_candidates != nullptr) {
+                (*out_source_candidates)[i].clear();
+            }
             out_locations.push_back(std::make_shared<CacheLocation>());
             continue;
         }
@@ -2304,11 +2434,17 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
                                             const std::vector<std::string> &requested_spec_names,
                                             const BlockMask &input_mask,
                                             const CheckLocDataExistFunc &check_loc_data_exist,
-                                            const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+                                            const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                            const std::string &audit_instance_id,
+                                            LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     out_locations.clear();
     out_locations.resize(keys.size());
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
     if (!requested_spec_names.empty() &&
         (requested_spec_names.size() != keys.size() ||
          std::any_of(requested_spec_names.begin(), requested_spec_names.end(), [](const std::string &name) {
@@ -2346,6 +2482,13 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     CompactLocationsPerKey locations;
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, query_keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+
+    // Retain the pre-prune locations only during a diagnostic experiment.
+    // Once missing metadata is pruned, subsequent misses have a key but no address.
+    CompactLocationsPerKey audit_locations;
+    if (ReplicationAuditWanted(audit_instance_id)) {
+        audit_locations = locations;
+    }
 
     StorageLocationExistResult storage_exist_result;
     if (check_storage_locations_exist) {
@@ -2402,6 +2545,8 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
             prune_loc_ids_vec.emplace_back(std::move(prune_loc_ids));
         }
     }
+
+    PreclassifyDrainingCandidates(*policy, locations, valid_key_count);
 
     auto needs_base_hits = [](const BackendSelector &selector) {
         return selector.backend_type == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 &&
@@ -2476,6 +2621,10 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
                         continue;
                     }
                     out_locations[query_to_output_index[idx]].push_back(loc_it->second);
+                    if (out_source_candidates != nullptr) {
+                        // 事件上报分支直接服务真实 location（不合并），同样计入收集器。
+                        (*out_source_candidates)[query_to_output_index[idx]].push_back(loc_it->second);
+                    }
                 }
             }
 
@@ -2484,14 +2633,94 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
             for (size_t i = 0; i < valid_key_count; ++i) {
                 const std::string_view requested_spec_name =
                     requested_spec_names.empty() ? std::string_view{} : requested_spec_names[query_to_output_index[i]];
+                // 收集器只装本 selector 真正合并的候选；miss 时 merge_sources 为空。
+                CacheLocationVector merge_sources;
                 CacheLocationConstPtr merged =
-                    SelectBackendLocation(locations[i], target_type, requested_spec_name, policy, scratch);
+                    SelectBackendLocation(locations[i],
+                                          target_type,
+                                          requested_spec_name,
+                                          policy,
+                                          scratch,
+                                          out_source_candidates != nullptr ? &merge_sources : nullptr);
                 if (!merged) {
                     continue;
                 }
                 out_locations[query_to_output_index[i]].push_back(std::move(merged));
+                if (out_source_candidates != nullptr) {
+                    // 多个 selector 可为同一 key 各贡献一份合并结果，收集器按贡献累加。
+                    CacheLocationVector &dst = (*out_source_candidates)[query_to_output_index[i]];
+                    dst.insert(dst.end(), merge_sources.begin(), merge_sources.end());
+                }
                 base_hits[i] = true;
             }
+        }
+    }
+
+    if (ReplicationAuditWanted(audit_instance_id)) {
+        for (size_t i = 0; i < valid_key_count; ++i) {
+            const auto &selected = out_locations[query_to_output_index[i]];
+            bool has_unavailable = false;
+            for (const auto &loc : audit_locations[i]) {
+                has_unavailable |=
+                    loc && (storage_exist_result.IsMissing(loc.get()) || storage_exist_result.IsUnknown(loc.get()));
+            }
+            if (!selected.empty() && !has_unavailable) {
+                continue; // Ordinary successful reads do not need verbose logs.
+            }
+            LogReplicationAudit(
+                "lookup_result",
+                audit_instance_id,
+                query_keys[i],
+                request_context->trace_id(),
+                [&](ReplicationAuditWriter &writer) {
+                    AuditString(writer, "result", selected.empty() ? "miss" : "hit_with_unavailable_location");
+                    AuditString(writer, "metadata_result", result.error_codes[i] == EC_NOENT ? "no_entry" : "ok");
+                    AuditString(writer,
+                                "requested_spec",
+                                requested_spec_names.empty() ? "" : requested_spec_names[query_to_output_index[i]]);
+                    writer.Key("candidates");
+                    writer.StartArray();
+                    for (const auto &loc : audit_locations[i]) {
+                        if (!loc) {
+                            continue;
+                        }
+                        writer.StartObject();
+                        AuditString(writer, "location_id", loc->id());
+                        writer.Key("location_status");
+                        writer.Int(static_cast<int>(loc->status()));
+                        const bool ordinary_serving =
+                            loc->status() == CLS_SERVING && !IsEventReportStorageType(loc->type());
+                        AuditString(writer,
+                                    "storage_probe",
+                                    !ordinary_serving || !check_storage_locations_exist ? "not_probed"
+                                    : storage_exist_result.IsMissing(loc.get())         ? "missing"
+                                    : storage_exist_result.IsUnknown(loc.get())         ? "unknown"
+                                                                                        : "might_exist");
+                        AuditSpecs(writer, "specs", *loc);
+                        writer.Key("confirmed_missing_uris");
+                        writer.StartArray();
+                        const auto missing = storage_exist_result.audit_missing_uris.find(loc.get());
+                        if (missing != storage_exist_result.audit_missing_uris.end()) {
+                            for (const auto &uri : missing->second) {
+                                writer.StartObject();
+                                AuditUri(writer, StandardUri(uri));
+                                writer.EndObject();
+                            }
+                        }
+                        writer.EndArray();
+                        writer.EndObject();
+                    }
+                    writer.EndArray();
+                    writer.Key("selected");
+                    writer.StartArray();
+                    for (const auto &loc : selected) {
+                        writer.StartObject();
+                        AuditString(writer, "location_id", loc->id());
+                        AuditSpecs(writer, "specs", *loc);
+                        writer.EndObject();
+                    }
+                    writer.EndArray();
+                });
         }
     }
 
@@ -2502,15 +2731,15 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     return valid_key_count == query_keys.size() ? EC_OK : EC_ERROR;
 }
 
-ErrorCode
-MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
-                                          const KeyVector &keys,
-                                          int32_t sw_size,
-                                          CacheLocationVector &out_locations,
-                                          SelectLocationPolicy *policy,
-                                          const std::vector<std::string> &requested_specs,
-                                          const CheckLocDataExistFunc &check_loc_data_exist,
-                                          const CheckStorageLocationsExistFunc &check_storage_locations_exist) const {
+ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
+                                                    const KeyVector &keys,
+                                                    int32_t sw_size,
+                                                    CacheLocationVector &out_locations,
+                                                    SelectLocationPolicy *policy,
+                                                    const std::vector<std::string> &requested_specs,
+                                                    const CheckLocDataExistFunc &check_loc_data_exist,
+                                                    const CheckStorageLocationsExistFunc &check_storage_locations_exist,
+                                                    LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
     assert(keys.size() >= sw_size);
@@ -2521,11 +2750,16 @@ MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
     for (size_t idx = 0; idx < keys.size(); ++idx) {
         out_locations.push_back(std::make_shared<CacheLocation>());
     }
+    if (out_source_candidates != nullptr) {
+        out_source_candidates->clear();
+        out_source_candidates->resize(keys.size());
+    }
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
     std::vector<bool> key_storage_checked;
@@ -2538,6 +2772,12 @@ MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
     bool is_match = false;
     CacheLocationVector temp_sw_locations;
     temp_sw_locations.reserve(sw_size);
+    // 与 temp_sw_locations 同步攒当前窗口的真实候选；窗口失败即整体作废，
+    // 只有命中窗口才落到出参，因此未命中的 key 保持空 vector。
+    LocationsPerKey temp_sw_candidates;
+    if (out_source_candidates != nullptr) {
+        temp_sw_candidates.resize(sw_size);
+    }
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     CacheLocationVector scratch;
@@ -2586,7 +2826,8 @@ MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
                                        prune_loc_ids,
                                        requested_specs,
                                        scratch,
-                                       check_storage_locations_exist ? &storage_exist_result : nullptr);
+                                       check_storage_locations_exist ? &storage_exist_result : nullptr,
+                                       out_source_candidates != nullptr ? &temp_sw_candidates[offset] : nullptr);
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[base + offset]);
                 prune_loc_ids_vec.emplace_back(prune_loc_ids);
@@ -2601,6 +2842,12 @@ MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_context,
         }
         if (is_match) {
             std::move(temp_sw_locations.begin(), temp_sw_locations.end(), out_locations.begin() + base);
+            if (out_source_candidates != nullptr) {
+                // 命中窗口的每个 offset 本轮都已重新赋值，直接覆盖到对齐 keys 的下标。
+                for (size_t offset = 0; offset < static_cast<size_t>(sw_size); ++offset) {
+                    (*out_source_candidates)[base + offset] = std::move(temp_sw_candidates[offset]);
+                }
+            }
             break;
         }
     }

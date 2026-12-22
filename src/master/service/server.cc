@@ -26,7 +26,6 @@
 #include "src/master/event/optimizer_stream/subscription_event_sink.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/kv_meta_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/metrics/metrics_reporter.h"
@@ -92,7 +91,6 @@ bool Server::Init(const ServerConfig &config) {
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
     if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
         registry_manager_->HasRedisRegistry()) {
-        registry_manager_->EnableHaRegistrationGuard();
         // Use the same local renewal margin as LeaderElector::CheckLeaseLocked.
         const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
         cache_manager_->EnableIdleInstanceReclaim([elector = leader_elector_, margin_us] {
@@ -198,24 +196,16 @@ bool Server::Init(const ServerConfig &config) {
 
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    ErrorCode ec = registry_manager_->DoRecover();
+    const auto term = leader_elector_->CurrentTerm();
+    ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager recover failed");
+        KVCM_LOG_ERROR("registry_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
-    }
-
-    if (!is_startup_loaded_) {
-        is_startup_loaded_ = true;
-        StartupConfigLoader loader;
-        loader.Init(registry_manager_);
-        if (!loader.Load(config_.startup_config())) {
-            KVCM_LOG_ERROR("Startup loader failed");
-        }
     }
 
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager recover failed");
+        KVCM_LOG_ERROR("cache_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
@@ -225,6 +215,8 @@ bool Server::OnBecomeLeader() {
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
+    // 副本复制通过 MigrationManager 提交，必须在它之后启动。
+    cache_manager_->StartReplicationTrigger();
     cache_manager_->StartIdleInstanceReclaim(
         [executor = request_executor_](auto cutoff) { return executor && executor->HasRequestsThrough(cutoff); });
 
@@ -234,13 +226,13 @@ bool Server::OnBecomeLeader() {
     if (!kv_meta_ready) {
         KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
     }
-    if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready]() {
+    if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
             cache_manager_->AllowIdleInstanceReclaim();
-            meta_impl_->EnableLeaderOnlyRequests();
+            meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
-                kv_meta_impl_->EnableLeaderOnlyRequests();
+                kv_meta_impl_->EnableLeaderOnlyRequests(term);
             }
-            admin_impl_->EnableLeaderOnlyRequests();
+            admin_impl_->EnableLeaderOnlyRequests(term);
             if (optimizer_event_service_) {
                 optimizer_event_service_->EnableSubscriptions();
             }
@@ -276,6 +268,8 @@ void Server::OnNoLongerLeader() {
     admin_impl_->WaitForAllLeaderOnlyRequestsToComplete();
 
     cache_manager_->JoinCacheGarbageCollector();
+    // 先停打标（不再产生新的复制提交），再停它依赖的 MigrationManager。
+    cache_manager_->StopReplicationTrigger();
     cache_manager_->JoinIdleInstanceReclaim();
     // Stop migration after leader-only requests drain and after GC has stopped consulting
     // active Copy reservations.
@@ -288,11 +282,11 @@ void Server::OnNoLongerLeader() {
 
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager DoCleanup failed");
+        KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d", ec);
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager DoCleanup failed");
+        KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d", ec);
     }
     KVCM_LOG_INFO("Server cleanup completed");
 }
@@ -618,16 +612,16 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
     KVCM_LOG_INFO("create and register optimizer gRPC event publisher OK, rpc_port=%d", config_.GetServiceRpcPort());
 }
 bool Server::CreateLeaderElector() {
-    auto coordination_uri = config_.GetCoordinationUri();
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
-        node_id =
-            host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
+        node_id = host + ":" + std::to_string(config_.GetServiceAdminHttpPort());
     }
+    // A configured prefix may be shared across replicas and restarts, a lease owner must not be.
+    node_id += "_" + StringUtil::GenerateRandomString(16);
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
-        KVCM_LOG_ERROR("coordination_backend[%s] init failed", coordination_uri.c_str());
+        KVCM_LOG_ERROR("coordination_backend[%s] init failed", config_.GetCoordinationUri().c_str());
         return false;
     }
 
@@ -674,7 +668,7 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
+    leader_elector_->ConfigurePromotion([this] { return OnBecomeLeader(); });
 }
 
 bool Server::StartElection() { return leader_elector_->Start(); }

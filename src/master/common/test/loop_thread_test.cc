@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <memory>
@@ -123,4 +124,62 @@ TEST_F(LoopThreadTest, TestRepeatedStop) {
     loop_thread->Stop();
     loop_thread->Stop();
     loop_thread->Stop();
+}
+
+TEST_F(LoopThreadTest, CreateWhileExitsBeforeOwnerStopsIt) {
+    using namespace std::chrono_literals;
+    EXPECT_EQ(nullptr, LoopThread::CreateWhile([] { return true; }, -1));
+    for (int limit : {1, 3}) {
+        std::promise<void> exited;
+        int calls = 0;
+        auto loop = LoopThread::CreateWhile(
+            [&] {
+                if (++calls < limit) {
+                    return true;
+                }
+                exited.set_value_at_thread_exit();
+                return false;
+            },
+            1000);
+        ASSERT_EQ(std::future_status::ready, exited.get_future().wait_for(2s));
+        loop->RunOnce();
+        loop->Stop();
+        loop->Stop();
+        EXPECT_EQ(limit, calls);
+    }
+}
+
+TEST_F(LoopThreadTest, OriginalFactoryIgnoresFalseResult) {
+    using namespace std::chrono_literals;
+    std::promise<void> called_twice;
+    int calls = 0;
+    auto loop = LoopThread::CreateLoopThread(
+        [&] {
+            if (++calls == 2) {
+                called_twice.set_value();
+            }
+            return false;
+        },
+        1000);
+    EXPECT_EQ(std::future_status::ready, called_twice.get_future().wait_for(2s));
+}
+
+TEST_F(LoopThreadTest, StopJoinsFinishingCallback) {
+    using namespace std::chrono_literals;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto ready = release.get_future();
+    auto loop = LoopThread::CreateWhile(
+        [&] {
+            entered.set_value();
+            ready.wait();
+            return false;
+        },
+        0);
+    auto started = entered.get_future().wait_for(2s);
+    auto stop = std::async(std::launch::async, [&] { loop->Stop(); });
+    EXPECT_EQ(std::future_status::ready, started);
+    EXPECT_EQ(std::future_status::timeout, stop.wait_for(20ms));
+    release.set_value();
+    stop.get();
 }

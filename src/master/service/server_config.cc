@@ -12,6 +12,7 @@
 
 #include "src/master/common/env_util.h"
 #include "src/master/common/string_util.h"
+#include "src/master/config/nacos_config.h"
 #include "src/master/manager/cache_garbage_collector.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/metrics/metrics_reporter_factory.h"
@@ -139,8 +140,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.leader_elector.lease_ms",
      [](const std::string &value, ServerConfig *config) {
-         config->leader_elector_lease_ms_ = std::stol(value);
-         return true;
+         size_t end = 0;
+         config->leader_elector_lease_ms_ = std::stol(value, &end);
+         return end == value.size();
      }},
     {"kvcm.leader_elector.loop_interval_ms",
      [](const std::string &value, ServerConfig *config) {
@@ -641,10 +643,16 @@ void ServerConfig::UpdateDefaultConfig() {
     prometheus_prefix_ = "kvcm";
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
-    leader_elector_lease_ms_ = 10000;
+    coordination_uri_.clear();
+    registry_storage_uri_.clear();
+    startup_config_.clear();
+    leader_elector_node_id_.clear();
+    leader_elector_lease_ms_ = 30000;
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
-    schedule_plan_migration_worker_budget_ = 1;
+    // 高吞吐默认：排空副本复制与常规迁移共享该预算，取 16 以支撑大节点排空窗口内的热块复制，
+    // 同时远小于线程池 64，留足水位回收/系统任务 worker。需与 kvcm.replication.max_concurrency 联动。
+    schedule_plan_migration_worker_budget_ = 16;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
@@ -792,6 +800,16 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
 }
 
 bool ServerConfig::Check() {
+    const bool nacos = coordination_uri_.rfind("nacos://", 0) == 0;
+    if (nacos != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
+        fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
+        return false;
+    }
+    if (nacos &&
+        !CheckMasterNacosConfig(
+            coordination_uri_, registry_storage_uri_, GetLeaderElectorLeaseMs(), leader_elector_loop_interval_ms_)) {
+        return false;
+    }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory
     // falls back to local backend. No validation needed for empty value.
 

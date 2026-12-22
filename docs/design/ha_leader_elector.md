@@ -118,7 +118,7 @@ Optimizer 的配置与订阅接口同时检查 `LEADER` 和 `IsStableState()`。
 
 协调请求在发送前记录轮次，返回后重新校验。响应提交时必须在取得状态互斥锁之后读取当前时间，避免等待互斥锁期间租约已经过期，却按等待前的时间提交成功。迟到的抢锁结果或续约成功不能恢复已撤销的轮次，必要时按持有者校验释放锁。协调 I/O 不持有状态互斥锁，避免阻塞租约检查；主动释放锁期间也禁止新竞选。停止时先撤销业务资格，再停止选主/租约线程，处理线程完成已开始的恢复及必要清理后退出。
 
-恢复或清理回调提前返回或发生异常时，选主器不进行自动重试，也不因此阻断角色转换。业务入口仅在恢复成功路径通过本轮租约校验后开放。
+晋升返回失败或抛出异常时，选主器撤销本轮资格，释放仍持有的锁并串行清理。清理完成且退避结束后可重新竞选。业务入口仅在恢复成功且本轮租约仍有效时开放。
 
 #### 3.2.4 节点端点信息
 
@@ -143,19 +143,27 @@ Server::Init()
   └─ CreateLeaderElector()
        ├─ 1. 解析 coordination_uri
        ├─ 2. 确定 host（advertised_host > NetUtil::GetLocalIp()）
-       ├─ 3. 确定 node_id（配置指定 > 自动生成）
+       ├─ 3. 生成 node_id（配置前缀或 host:admin_http_port，追加一次随机后缀）
        ├─ 4. 创建 CoordinationBackend 并 Init
        ├─ 5. 创建 LeaderElector
        ├─ 6. 注册回调: OnBecomeLeader / OnNoLongerLeader / 快速关闭业务门禁
        └─ 7. WriteNodeInfo 将本节点端点信息写入 CoordinationBackend
 ```
 
+所有后端共用同一条身份生成路径。一个选主器在续约、退主和再次竞选时沿用同一 ID，重启后生成新 ID。锁持有者、节点注册与发现响应都使用完整 ID。需要稳定标签时可配置 `kvcm.service.custom_info`。
+
+**Redis 升级注意事项**
+
+- 旧版显式指定的 `node_id` 是固定值。依赖精确匹配该值的监控、脚本和客户端应改用发现接口返回的完整 ID。Redis 锁键、续约比较和端点 JSON 格式不变，新旧节点可以按锁值互相发现。旧版节点之间仍须使用不同的固定 ID。
+- Redis 中的 `_TAIR_KVCM_NODE_INFO_<完整 ID>` 记录没有 TTL。显式指定前缀后每次重启也会留下记录，旧记录不会参与竞选。按当前锁值查找地址，不要用记录数推算存活数。清理前确认对应进程已经永久退出，保留所有运行中副本（包括备节点）的记录。
+- 身份兼容不代表旧版能识别 Registry 初始化标记。升级前备份 Registry，避免旧版继续写入或重新补齐已删除的配置。
+
 ### 4.2 角色变更回调
 
 **OnBecomeLeader（晋升为 Leader）：**
 
-1. Registry 数据恢复（从持久化存储加载配置）
-2. 启动配置加载（首次启动时加载 startup_config）
+1. 一次读取完整 Registry，校验存储、账号、实例组、实例索引和详情。损坏、必要引用缺失或写入隔离失败时拒绝晋升。
+2. 根据 Registry 状态执行[首次初始化或中断续做](../configuration.md#registry-首次初始化与升级)。已完成的 Registry 不再读取启动文件。
 3. CacheManager 数据恢复（重建缓存索引）
 4. 恢复 CacheReclaimer（缓存回收线程）
 5. 通过 RunIfCurrentPromotionValid 校验持锁轮次与租约后，启用业务请求
@@ -193,7 +201,7 @@ Server::Init()
    慢 `Init/Open` 在全局 map 锁外执行，成功后才发布，不同 Instance 可并行初始化。
    Searcher 构造抛异常时保留已初始化的 Indexer；重试遇到 `EC_EXIST` 后，仅在 Registry 注册对象及所有权、
    配置、有效 histogram boundaries 均一致且后端仍可用时复用，补建 Searcher，不重复初始化或建连。
-   Registry 增量恢复保留已有 active/pending 注册对象，完整 Cleanup 后恢复及删除后重新注册才创建新身份。
+   Registry 晋升时一次恢复所有注册对象。仅运行时资源初始化可单独重试，清理后恢复或重新注册会创建新对象。
 3. backend 内部各任务创建独立 RedisClient，预先分配结果槽位。有界执行器捕获任务和线程准备阶段异常，
    始终 join 已启动 worker；`Open` 本地异常边界还覆盖读池、队列和 consumer 创建。
    任一建连任务返回失败或抛异常，其他 worker 观察到
@@ -286,8 +294,8 @@ message NodeEndpoint {
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
 | `kvcm.coordination.uri` | 空（单节点模式） | 协调后端 URI。为空时使用内存后端（单节点）。旧配置名 `kvcm.distributed_lock.uri` 向后兼容。 |
-| `kvcm.leader_elector.node_id` | 自动生成 | 节点标识。不指定则自动生成（格式：`{host}:{admin_http_port}_{随机串}`）。 |
-| `kvcm.leader_elector.lease_ms` | 10000 | 租约时间（毫秒）。 |
+| `kvcm.leader_elector.node_id` | 自动生成 | 节点名前缀，默认取 host:admin_http_port。每次启动都追加下划线和 16 位随机串。 |
+| `kvcm.leader_elector.lease_ms` | 30000 | 租约时间（毫秒）。Redis 可配置更短，Nacos 最小 30000。 |
 | `kvcm.leader_elector.loop_interval_ms` | 100 | 选主循环间隔。建议 < lease_ms / 10。 |
 | `kvcm.service.advertised_host` | 空（自动检测） | 对外广告的主机地址。为空时使用 NetUtil::GetLocalIp()。 |
 
@@ -327,7 +335,7 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 1. Leader 停止续约，租约在 `lease_ms` 后过期。
 2. Follower 的 LeaderLock 线程检测到锁未被持有，`TryLock` 成功。
 3. 新 Leader 执行 OnBecomeLeader 回调，恢复数据后开始服务。
-4. **故障转移时间** ≈ `lease_ms`（最差情况）。
+4. Redis 的剩余锁过期时间取决于上次续约。Nacos 备节点需连续观察同一版本至少 1.1 倍租期。重新竞选、恢复与重试也会影响切换耗时。
 
 ### 7.2 Leader 主动降级（Demote）
 
@@ -366,7 +374,7 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 | 恢复开始前、发布门禁前、恢复返回时租约到期 | 尚未开始恢复时无需清理；已开始恢复时必须清理 | 同上 |
 | 主动释放锁阻塞或失败、冷却期先于清理结束 | 释放期间不竞选；清理完后可重新恢复自持锁 | 同上 |
 | 抢锁、恢复或清理期间停止 | 迟到结果不生效；已开始的生命周期回调完成后停止返回 | 同上 |
-| 恢复/清理异常、租约内普通续约错误 | 保留既有回调失败策略及续约容错行为 | 同上 |
+| 恢复/清理异常、租约内普通续约错误 | 晋升异常时释放并清理，保留租约内普通续约容错行为 | 同上 |
 | 最后一个请求完成与排空等待并发 | 不丢完成通知；两类服务请求排空前不重新竞选 | `service/test/service_impl_base_test.cc` |
 | 本地失锁、角色仍为 LEADER 且尚未关闭订阅 | Optimizer 配置与订阅 gRPC 接口拒绝新请求 | `service/test/optimizer_event_service_grpc_test.cc` |
 | 优雅退出与进程崩溃后的未完成写入 | SIGTERM 等待写会话清理；SIGKILL 后孤立 WRITING 可由 GC/Reclaimer 回收 | `integration_test/cache_garbage_collector/cache_garbage_collector_test.py`、`integration_test/reclaimer/reclaiming_test.py` |
@@ -377,7 +385,7 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 | Redis 已续约成功但响应丢失或迟到 | 客户端重连并重试同一命令；过期轮次不复活，补偿释放不删除新主的锁 | 同上 |
 | Redis 停止后以空状态重启 | 本地租约到期关闭门禁；Lua 缓存丢失后自动重载，重新恢复两类业务入口 | 同上 |
 
-单元测试使用受控后端精确安排状态转换的并发时序；Redis 集成测试复用 `RedisServer` 启动独立 Valkey/Redis，通过 TCP 代理关闭连接、丢弃或暂缓真实续约响应，并实际停止和重新启动 Redis 进程。注册表使用本地后端，保证测试聚焦选主失锁后的收敛行为。每个测试实例独立分配 Redis 端口及工作目录，CI 显式选择带 `manual` / `redis` 标签的 C++ 和集成测试。回调永久不返回仍遵循现有等待策略。
+单元测试使用受控后端精确安排状态转换的并发时序；Redis 集成测试复用 `RedisServer` 启动独立 Valkey/Redis，通过 TCP 代理关闭连接、丢弃或暂缓真实续约响应，并实际停止和重新启动 Redis 进程。选主故障测试使用本地注册表。额外的 Redis 注册表测试验证详情缺失、账号损坏、释放重选、修复后恢复及单存储不可用时的管理与接管。每个测试实例独立分配 Redis 端口及工作目录，CI 显式选择带 `manual` / `redis` 标签的 C++ 和集成测试。回调永久不返回仍遵循现有等待策略。
 
 外部删锁用例使用独立 Redis 连接执行 `DEL`，验证锁 key 消失后的选主行为，不依赖容量驱逐的随机性。恢复窗口用例由 Python 启动同一私有 Redis 和 C++ 测试驱动，以条件变量控制恢复、清理回调；选主器仍使用真实 `CoordinationRedisBackend` 和 Lua 脚本，并额外验证后端在此时可以立即被其他持有者取得。进程级反复删锁用例不阻塞恢复，而是在停止注入后检查真实服务入口。两者均不增加生产代码测试钩子，不覆盖 Redis 内存策略或 OOM 行为。
 
