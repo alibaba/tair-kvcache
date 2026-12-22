@@ -325,6 +325,12 @@ function launch_server() {
 }
 
 function main() {
+    local hook_script
+    hook_script="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pre_start_hook.sh"
+    if [ -r "$hook_script" ]; then
+        # shellcheck source=/dev/null
+        source "$hook_script" "$DEFAULT_SERVER_CONFIG" "$@" || return $?
+    fi
     install_kvcm_ops
     use_home_admin_logger_config_if_writable || true
     ADMIN_URL=$(resolve_admin_url "$@") || return 1
