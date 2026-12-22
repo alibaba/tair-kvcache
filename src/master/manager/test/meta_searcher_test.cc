@@ -3727,6 +3727,367 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
     EXPECT_FALSE(location_maps[0].empty());
 }
 
+namespace {
+
+// 排空副本用例的公共形状：同一 storage 上的一个 location，spec 名与 URI 显式给出，
+// 便于构造「同名但 URI 已变」和「部分 spec 被搬走」两种情形。
+CacheLocationConstPtr MakeDrainLocation(const std::string &id,
+                                        CacheLocationStatus status,
+                                        const std::vector<std::pair<std::string, std::string>> &specs,
+                                        int64_t create_time) {
+    std::vector<LocationSpec> location_specs;
+    location_specs.reserve(specs.size());
+    for (const auto &[name, uri] : specs) {
+        location_specs.emplace_back(name, uri);
+    }
+    auto location = std::make_shared<CacheLocation>(
+        id, status, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, location_specs.size(), location_specs);
+    location->set_create_time(create_time);
+    location->set_validated_total_size(1024 * location_specs.size());
+    return location;
+}
+
+std::string DrainUri(int64_t block_key, uint16_t node_id) {
+    return "tair_mempool://pace_01/" + std::to_string(block_key) + "?size=1024&node_id=" + std::to_string(node_id);
+}
+
+std::set<std::string> SpecNameSet(const CacheLocation &location) {
+    std::set<std::string> names;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        names.insert(location.SpecName(i));
+    }
+    return names;
+}
+
+} // namespace
+
+// 部分搬迁：提升副本与收窄源在同一次 RMW 内完成。读侧无论看到写前还是写后的状态，
+// 源与副本的 spec 并集都覆盖整个 block——这是原子性要保护的唯一不变量。
+TEST_F(MetaSearcherTest, TestPromoteReplicaTrimsSourceInOneWrite) {
+    const KeyType key = 10031;
+    const int64_t create_time = 4321;
+    const auto source =
+        MakeDrainLocation("src_31",
+                          CLS_SERVING,
+                          {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}, {"TP2", DrainUri(key, 3)}},
+                          create_time);
+    const auto replica = MakeDrainLocation("dst_31", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_31", source);
+    initial.front().emplace("dst_31", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+    meta_indexer_->AddStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 4096);
+
+    // 写前快照：COW 替换不得改动已交出的对象。
+    std::vector<CacheLocationMap> before;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, before));
+    const CacheLocationConstPtr held_source = before[0].at("src_31");
+    ASSERT_EQ(3u, held_source->SpecCount());
+
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_31";
+    task.src_location_id = "src_31";
+    task.src_create_time = create_time;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_OK, results[0].ec);
+    EXPECT_FALSE(results[0].source_superseded);
+    EXPECT_EQ(2u, results[0].source_spec_count);
+
+    std::vector<CacheLocationMap> after;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    const CacheLocation &trimmed = *after[0].at("src_31");
+    const CacheLocation &promoted = *after[0].at("dst_31");
+    EXPECT_EQ(CLS_SERVING, promoted.status());
+    EXPECT_EQ((std::set<std::string>{"TP1"}), SpecNameSet(promoted));
+    EXPECT_EQ(DrainUri(key, 9), promoted.SpecUriString(0));
+    // 源保留 id 与 create_time：完成校验与后续去重都依赖它们。
+    EXPECT_EQ("src_31", trimmed.id());
+    EXPECT_EQ(create_time, trimmed.create_time());
+    EXPECT_EQ(CLS_SERVING, trimmed.status());
+    EXPECT_EQ((std::set<std::string>{"TP0", "TP2"}), SpecNameSet(trimmed));
+    EXPECT_EQ(2u, trimmed.spec_size());
+    ASSERT_TRUE(trimmed.HasValidatedLocationSpecs());
+    std::uint64_t validated = 0;
+    ASSERT_TRUE(trimmed.GetValidatedTotalSize(validated));
+    EXPECT_EQ(2048u, validated);
+    // 并集完整：读路径合并这两个 location 后仍覆盖 TP0/TP1/TP2。
+    std::set<std::string> union_names = SpecNameSet(trimmed);
+    const auto replica_names = SpecNameSet(promoted);
+    union_names.insert(replica_names.begin(), replica_names.end());
+    EXPECT_EQ((std::set<std::string>{"TP0", "TP1", "TP2"}), union_names);
+    // 只扣减实际摘掉的 1024 字节；副本新增的字节已在 BatchAddLocation 结算。
+    EXPECT_EQ(3072u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    // 已交出的快照不受影响。
+    EXPECT_EQ(3u, held_source->SpecCount());
+    EXPECT_EQ((std::set<std::string>{"TP0", "TP1", "TP2"}), SpecNameSet(*held_source));
+}
+
+// 全部 spec 都被搬走：副本覆盖整个 block，源保持原样，随后由 prune/reclaim 收敛。
+// 此处不能删源——all-locations RMW 的 MA_DELETE 会连副本一起删掉整个 key。
+TEST_F(MetaSearcherTest, TestPromoteReplicaReportsSupersededSourceWithoutDeletingIt) {
+    const KeyType key = 10032;
+    const auto source = MakeDrainLocation("src_32",
+                                          CLS_SERVING,
+                                          {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}},
+                                          /*create_time=*/4321);
+    const auto replica = MakeDrainLocation("dst_32",
+                                           CLS_WRITING,
+                                           {{"TP0", DrainUri(key, 8)}, {"TP1", DrainUri(key, 9)}},
+                                           /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_32", source);
+    initial.front().emplace("dst_32", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+    meta_indexer_->AddStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 2048);
+
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_32";
+    task.src_location_id = "src_32";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP0", DrainUri(key, 1)), LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_OK, results[0].ec);
+    EXPECT_TRUE(results[0].source_superseded);
+    EXPECT_EQ(2u, results[0].source_spec_count);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    EXPECT_EQ(CLS_SERVING, after[0].at("dst_32")->status());
+    EXPECT_EQ(CLS_SERVING, after[0].at("src_32")->status());
+    EXPECT_EQ(2u, after[0].at("src_32")->SpecCount());
+    // 源仍在元数据里，usage 由后续 prune/reclaim 结算，此处不扣减。
+    EXPECT_EQ(2048u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+}
+
+// 源已被并发改写（create_time 变化）：整个 task 失败，副本不提升，源不动。
+// 否则会把一份不再对应本次拷贝的源收窄掉。
+TEST_F(MetaSearcherTest, TestPromoteReplicaRejectsStaleSourceAndNonWritingTarget) {
+    const KeyType key = 10033;
+    const auto source =
+        MakeDrainLocation("src_33", CLS_SERVING, {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}}, 4321);
+    const auto replica = MakeDrainLocation("dst_33", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_33", source);
+    initial.front().emplace("dst_33", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_33";
+    task.src_location_id = "src_33";
+    task.src_create_time = 1; // 与源的 4321 不符
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_NOENT, results[0].ec);
+    EXPECT_FALSE(results[0].source_superseded);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    EXPECT_EQ(CLS_WRITING, after[0].at("dst_33")->status());
+    EXPECT_EQ(2u, after[0].at("src_33")->SpecCount());
+
+    // 副本已不是 WRITING（重复完成）：同样失败且不写。Put 是整 key 覆盖，源须一并带上。
+    task.src_create_time = 4321;
+    auto serving_replica = std::make_shared<CacheLocation>(*replica);
+    serving_replica->set_status(CLS_SERVING);
+    CacheLocationMapVector replacement(1);
+    replacement.front().emplace("src_33", source);
+    replacement.front().emplace("dst_33", serving_replica);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, replacement, properties).ec);
+    meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_NOENT, results[0].ec);
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    EXPECT_EQ(2u, after[0].at("src_33")->SpecCount());
+}
+
+// 身份是 (name_id, uri) 而非仅名称：源上同名但 URI 已变的 spec 不是本次搬走的那一份，
+// 不能摘掉。此时只提升副本，源与 usage 均不动。
+TEST_F(MetaSearcherTest, TestPromoteReplicaMatchesSpecIdentityNotNameOnly) {
+    const KeyType key = 10034;
+    const auto source = MakeDrainLocation("src_34",
+                                          CLS_SERVING,
+                                          {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 7)}},
+                                          /*create_time=*/4321);
+    const auto replica = MakeDrainLocation("dst_34", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_34", source);
+    initial.front().emplace("dst_34", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+    meta_indexer_->AddStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, 2048);
+
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_34";
+    task.src_location_id = "src_34";
+    task.src_create_time = 4321;
+    // 名称相同，URI 指向另一个节点：不是本次搬走的那一份。
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_OK, results[0].ec);
+    EXPECT_FALSE(results[0].source_superseded);
+    EXPECT_EQ(2u, results[0].source_spec_count);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    EXPECT_EQ(CLS_SERVING, after[0].at("dst_34")->status());
+    EXPECT_EQ(2u, after[0].at("src_34")->SpecCount());
+    EXPECT_EQ(DrainUri(key, 7), after[0].at("src_34")->SpecUriString(1));
+    EXPECT_EQ(2048u, meta_indexer_->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+}
+
+// 形状校验：keys 与 tasks 数量不符时逐项 BADARGS，且不触碰元数据。
+TEST_F(MetaSearcherTest, TestPromoteReplicaRejectsShapeMismatch) {
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    EXPECT_EQ(EC_BADARGS,
+              meta_searcher_->BatchPromoteReplicaAndTrimSource(
+                  request_context_.get(), {10035, 10036}, {MetaSearcher::PromoteReplicaTask{}}, results));
+    ASSERT_EQ(2u, results.size());
+    EXPECT_EQ(EC_BADARGS, results[0].ec);
+    EXPECT_EQ(EC_BADARGS, results[1].ec);
+}
+
+// 原子性要保护的不变量：转换前后读路径返回的 spec 名集合完全一致。
+// 写前是「完整源 + WRITING 副本」，写后是「收窄源 + SERVING 副本」，两者并集都覆盖整个 block。
+// 若分两次写，中间态会返回缺一个 spec 的 location，而读路径不校验覆盖度。
+TEST_F(MetaSearcherTest, TestPromoteReplicaKeepsReadCoverageAcrossTransition) {
+    const KeyType key = 10037;
+    const auto source =
+        MakeDrainLocation("src_37",
+                          CLS_SERVING,
+                          {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}, {"TP2", DrainUri(key, 3)}},
+                          /*create_time=*/4321);
+    const auto replica = MakeDrainLocation("dst_37", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_37", source);
+    initial.front().emplace("dst_37", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    CacheLocationVector before;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), {key}, before, &policy_));
+    ASSERT_EQ(1u, before.size());
+    const std::set<std::string> names_before = SpecNameSet(*before[0]);
+    ASSERT_EQ((std::set<std::string>{"TP0", "TP1", "TP2"}), names_before);
+
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_37";
+    task.src_location_id = "src_37";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(EC_OK, results[0].ec);
+
+    CacheLocationVector after;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), {key}, after, &policy_));
+    ASSERT_EQ(1u, after.size());
+    EXPECT_EQ(names_before, SpecNameSet(*after[0]));
+    EXPECT_EQ(3u, after[0]->SpecCount());
+    EXPECT_EQ(after[0]->spec_size(), after[0]->SpecCount());
+    // 搬走的 spec 由副本提供，URI 指向新节点；健康 spec 仍来自源。
+    for (size_t i = 0; i < after[0]->SpecCount(); ++i) {
+        if (after[0]->SpecName(i) == "TP1") {
+            EXPECT_EQ(DrainUri(key, 9), after[0]->SpecUriString(i));
+        } else {
+            EXPECT_NE(DrainUri(key, 9), after[0]->SpecUriString(i));
+        }
+    }
+}
+
+// 收窄要防住的正是这一条：存在性判定是对 location 内全部 spec 的合取，判定失败即整行
+// prune（数据与元数据一起删）。若只收窄复制范围而不收窄源，排空节点退出后源仍引用该
+// 节点上的 spec，prune 会连从未被复制的健康分片一起删掉。收窄之后源只引用健康节点，
+// 判定通过，健康分片得以保留。
+TEST_F(MetaSearcherTest, TestTrimmedSourceSurvivesPruneAfterDrainingNodeExits) {
+    const KeyType key = 10038;
+    const std::string exited_uri = DrainUri(key, 2);
+    const auto source = MakeDrainLocation("src_38",
+                                          CLS_SERVING,
+                                          {{"TP0", DrainUri(key, 1)}, {"TP1", exited_uri}, {"TP2", DrainUri(key, 3)}},
+                                          /*create_time=*/4321);
+    const auto replica = MakeDrainLocation("dst_38", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, /*create_time=*/9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_38", source);
+    initial.front().emplace("dst_38", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    std::vector<std::vector<std::string>> pruned_loc_ids;
+    auto searcher = std::make_shared<MetaSearcher>(
+        meta_indexer_,
+        [](const CacheLocation &) { return true; },
+        [&](const std::vector<int64_t> &,
+            const std::vector<std::vector<std::string>> &loc_ids,
+            const std::vector<std::vector<std::string>> &,
+            bool) { pruned_loc_ids.insert(pruned_loc_ids.end(), loc_ids.begin(), loc_ids.end()); });
+
+    // 节点 2 已退出：任何仍引用其地址的 location 判为确认缺失。
+    auto probe_exited_node = [&exited_uri](const std::vector<const CacheLocation *> &locs) {
+        MetaSearcher::StorageLocationExistResult res;
+        for (const auto *loc : locs) {
+            for (size_t i = 0; i < loc->SpecCount(); ++i) {
+                if (loc->SpecUriString(i) == exited_uri) {
+                    res.missing.insert(loc);
+                    break;
+                }
+            }
+        }
+        return res;
+    };
+
+    // 收窄之前：源引用已退出节点，整行被 prune；副本尚未 SERVING，该 block 读不到任何 spec。
+    {
+        CacheLocationVector out;
+        ASSERT_EQ(
+            EC_OK,
+            searcher->BatchGetBestLocation(request_context_.get(), {key}, out, &policy_, {}, {}, probe_exited_node));
+        ASSERT_EQ(1u, out.size());
+        EXPECT_FALSE(out[0]->HasSpecs());
+        ASSERT_EQ(1u, pruned_loc_ids.size());
+        EXPECT_EQ((std::vector<std::string>{"src_38"}), pruned_loc_ids[0]);
+    }
+
+    // 重新种入源（上一步的 prune 只记录意图，不改元数据），执行原子提升 + 收窄。
+    pruned_loc_ids.clear();
+    MetaSearcher::PromoteReplicaTask task;
+    task.dst_location_id = "dst_38";
+    task.src_location_id = "src_38";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", exited_uri)};
+    std::vector<MetaSearcher::PromoteReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchPromoteReplicaAndTrimSource(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(EC_OK, results[0].ec);
+    ASSERT_FALSE(results[0].source_superseded);
+
+    // 收窄之后：源只引用健康节点，判定通过、不被 prune；副本补上搬走的 spec，并集完整。
+    CacheLocationVector out;
+    ASSERT_EQ(EC_OK,
+              searcher->BatchGetBestLocation(request_context_.get(), {key}, out, &policy_, {}, {}, probe_exited_node));
+    ASSERT_EQ(1u, out.size());
+    EXPECT_EQ((std::set<std::string>{"TP0", "TP1", "TP2"}), SpecNameSet(*out[0]));
+    EXPECT_TRUE(pruned_loc_ids.empty());
+}
+
 TEST_F(MetaSearcherTest, TestBatchDeleteFinalLocationsReclaimsDuplicateKeyOnce) {
     constexpr KeyType reclaimed_key = 10014;
     constexpr KeyType retained_key = 10015;

@@ -14,12 +14,13 @@
 
 | 事件 | 含义 |
 | --- | --- |
-| `replica_candidate` | 观察到一个正在排空的源；包含源 location/specs、截止时间与入队结果。 |
+| `replica_candidate` | 观察到一个正在排空的源；包含完整的源 location（`source_specs`）、实际复制的子集（`moved_specs`）、截止时间与入队结果。 |
 | `replica_skipped` | 包含因并发额度或剩余窗口检查而被拒绝的 block 与源地址。 |
 | `replica_submit_rejected` | 其他副本提交错误；按 instance 与 block 同 candidate 记录关联。 |
-| `copy_mapping` | 已分配的源到目标地址对（`address_pairs`）以及两端的 location ID。该记录**不**表明复制已被受理或已完成。 |
+| `copy_mapping` | 已分配的源到目标地址对（`address_pairs`）以及两端的 location ID。`spec_index` 是本次复制集合内的位置，不是源 location 的 spec 下标；`spec` 给出名称。该记录**不**表明复制已被受理或已完成。 |
 | `copy_submitted` | 复制已被 executor 受理；目标尚未被证明可用。 |
 | `copy_completed` | 复制成功，目标已转为 SERVING，且元数据同步成功。 |
+| `replica_source_trimmed` | 副本已转为 SERVING，且被搬迁的 spec 已在同一次元数据写中从源上摘除。包含 `moved_specs`、`source_spec_count`（本次写入之后源持有的 spec 数）与 `source_superseded`。 |
 | `copy_failed` / `copy_rejected` | 终态失败或受理前拒绝，附带原因与 location ID。失败原因可能描述的是结果不确定的情形，并非物理数据缺失的证明。 |
 | `lookup_result` | 来自 `GetCacheLocationsByBackend` 的诊断结果，取自异步清理之前：最终选中的 location、原始候选，以及 MightExist 返回 false 的确切 URI。 |
 
@@ -44,10 +45,20 @@ jq -c 'select(.block_key == "BLOCK_KEY")' replication-audit.jsonl
 
 这些诊断不改变查询选点、清理、复制并发、重试行为或排空截止时间，也不会追溯重建开关启用之前所执行替换的地址历史。
 
+## 复制范围与源改写
+
+复制仅搬迁位于排空 Provider 上的 spec，其余 spec 留在源 location 上。按定义，同一 location 的各分片共享同一个 storage，但不共享 Provider；因此按整个 location 复制，会把分片分布在排空节点与健康节点上的 block 的全部分片一并搬迁。`replica_candidate` 中 `source_specs` 与 `moved_specs` 的数量之比即该放大倍数。
+
+副本转为 SERVING 与被搬迁 spec 从源上摘除，在同一次元数据读改写中、同一分片锁内完成。因此读取方观察到的状态只有两种：完整的源加上 WRITING 副本，或者收窄后的源加上 SERVING 副本。两种状态下，该 block 全部 SERVING location 的 spec 并集覆盖相同的名称集合。若分两次写入，中间态即会返回缺少一个 spec 的 location，而读路径不校验 spec 覆盖度：服务端按命中返回，仅解析本 rank spec 名称的 connector 会加载长度不足的缓冲列表。
+
+源保留其 location ID 与 create time。被搬迁 spec 的源地址不执行删除，由排空 Provider 的退出予以回收。storage usage 在收窄落地时即行扣减，因此在 Provider 退出之前，usage 会少计被搬迁的字节数。一旦排空被取消，这些地址即不再被任何 location 引用。
+
+如果源的全部分片均被搬迁，则源保持原样不动，且 `source_superseded` 为真。副本已覆盖整个 block，因此普通的 prune 与 reclaim 路径即可收敛该源，不会造成数据丢失。
+
 ## 受理重试与窗口
 
-block 忙（`EC_EXIST`）与并发额度受限（`EC_OUT_OF_LIMIT`）导致的拒绝会保留源任务并重试，无需再发生一次业务读取，退避时间为 100 毫秒。队列容量把正在提交中的任务一并计入，因此新的读取不会挤占重试。清空排空队列时按 generation 使尚未完成的批次失效。已受理的副本保留其源标记；异步终态失败仍会释放该标记。
+block 忙（`EC_EXIST`）与并发额度受限（`EC_OUT_OF_LIMIT`）导致的拒绝会保留源任务并重试，无需再发生一次业务读取，退避时间为 100 毫秒。队列容量把正在提交中的任务一并计入，因此新的读取不会挤占重试。清空排空队列时按 generation 使尚未完成的批次失效。已受理的副本保留其源标记；异步终态失败与取消会释放该标记，收窄了源的完成终态同样释放该标记。
 
-`kvcm.replication.min_remaining_ms` 默认值为 10000（10 秒），在构造时读取一次，不支持动态重载。副本并发上限为 64，实际并发还取决于共享的迁移 worker 预算。已有的环境变量覆盖优先于默认值。去重键仍为 instance、block 与真实源 location ID 的组合；源 create time 仍只用于复制完成的有效性校验，不作为触发器额外的去重维度。
+`kvcm.replication.min_remaining_ms` 默认值为 10000（10 秒），在构造时读取一次，不支持动态重载。副本并发上限为 64，实际并发还取决于共享的迁移 worker 预算。已有的环境变量覆盖优先于默认值。去重键仍为 instance、block 与真实源 location ID 的组合。一旦完成的副本收窄了其源，该标记即被释放：源已不再引用被搬迁的 spec，因此同一窗口内第二个 Provider 进入排空时，必须能够产生新的任务。被完全取代的源保留其标记，原因是该源在 prune 将其移除之前仍引用排空 spec。源 create time 仍只用于复制完成的有效性校验，不作为触发器额外的去重维度。
 
 `replica_deferred` 记录首次重试，包含源 specs 与原因 `block_busy` 或 `concurrency_limit`。

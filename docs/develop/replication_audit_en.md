@@ -33,12 +33,13 @@ an address can be reused, so do not correlate on address alone.
 
 | Event | Meaning |
 | --- | --- |
-| `replica_candidate` | A draining source was observed; includes source location/specs, deadline and enqueue result. |
+| `replica_candidate` | A draining source was observed; includes the whole source location (`source_specs`), the subset actually copied (`moved_specs`), deadline and enqueue result. |
 | `replica_skipped` | Includes the block and source addresses rejected by the concurrency limit or remaining-window guard. |
 | `replica_submit_rejected` | Other replica submission errors; join with the candidate by instance and block. |
-| `copy_mapping` | Allocated source-to-destination address pairs (`address_pairs`) and both location IDs. This does **not** establish copy acceptance or completion. |
+| `copy_mapping` | Allocated source-to-destination address pairs (`address_pairs`) and both location IDs. `spec_index` is a position within the copied set, not a source location spec index; `spec` carries the name. This does **not** establish copy acceptance or completion. |
 | `copy_submitted` | Copy accepted by the executor; destination is not yet proven usable. |
 | `copy_completed` | Copy succeeded, destination became SERVING, and metadata synchronization succeeded. |
+| `replica_source_trimmed` | The replica became SERVING and the moved specs were removed from the source in the same metadata write. Carries `moved_specs`, `source_spec_count` (the source's spec count after the write) and `source_superseded`. |
 | `copy_failed` / `copy_rejected` | Terminal failure or pre-acceptance rejection, with reason and location IDs. A failure reason may describe an uncertain outcome; it is not proof that physical data is absent. |
 | `lookup_result` | Diagnostic result from `GetCacheLocationsByBackend`, before asynchronous pruning: final selected locations, original candidates and exact URIs for which MightExist returned false. |
 
@@ -77,20 +78,50 @@ These diagnostics do not change lookup selection, pruning, copy concurrency,
 retry behavior or draining deadlines. They do not retroactively reconstruct
 the address history of replacements performed before the switch was enabled.
 
+## Copy scope and source rewrite
+
+Replication copies only the specs whose provider is draining. The remaining specs stay on
+the source location. A location's specs share a storage but not a provider, so copying the
+whole location moves every shard of a block whose specs are spread across draining and
+healthy providers. The ratio of `source_specs` to `moved_specs` in `replica_candidate`
+is that amplification factor.
+
+The replica is promoted to SERVING and the moved specs are removed from the source in one
+metadata read-modify-write, under one shard lock. A reader observes either the full source
+with a WRITING replica, or the trimmed source with a SERVING replica. The union of the
+block's SERVING locations covers the same spec names in both states. Two separate writes
+would expose a location missing one spec, and no layer validates spec coverage on the read
+path: the service returns it as a hit, and a connector that resolves only its own rank's
+spec name loads a short buffer list.
+
+The source keeps its location ID and create time. The moved specs' source addresses are not
+deleted; the draining provider's exit reclaims them. Storage usage is deducted when the trim
+lands, so usage under-reports by the moved bytes until the provider exits. A cancelled drain
+leaves those addresses unreferenced.
+
+When every spec of the source was moved, the source is left unchanged and
+`source_superseded` is true. The replica covers the whole block, so the ordinary prune and
+reclaim paths converge the source without losing data.
+
 ## Admission retries and window
 
 Busy-block (`EC_EXIST`) and concurrency-limit (`EC_OUT_OF_LIMIT`) rejections retain
 source tasks and retry without another business read, with a 100 ms backoff. Queue
 capacity includes submitting tasks so new reads cannot displace retries. Clearing
 the drain queue invalidates outstanding batches by generation. Accepted replicas
-keep their source mark; asynchronous terminal failures still release it.
+keep their source mark; asynchronous terminal failures and cancellation release it, and
+so does a completion that trimmed the source.
 
 `kvcm.replication.min_remaining_ms` defaults to 10000 (10 seconds). It is read at
 construction, not dynamically reloaded. The replica concurrency upper bound is 64;
 actual concurrency also depends on the shared migration worker budget. Existing
 environment overrides take precedence over defaults. Dedup remains keyed by
-instance, block and real source location ID; source create time remains a copy
-completion validity check, not an extra trigger dedup dimension.
+instance, block and real source location ID. The mark is released when a completed replica
+trimmed its source: the source no longer names the moved specs, so a second provider
+entering drain within the same window must be able to produce a new task. A superseded
+source keeps its mark, because it still names the draining specs until prune removes it.
+Source create time remains a copy completion validity check, not an extra trigger dedup
+dimension.
 
 `replica_deferred` records the first retry with source specs and the reason
 `block_busy` or `concurrency_limit`.

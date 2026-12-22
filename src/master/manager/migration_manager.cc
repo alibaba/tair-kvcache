@@ -679,6 +679,9 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     out_ctx.total_bytes = total_bytes;
     out_ctx.is_replica_request = request.is_replica_request;
     out_ctx.replica_generation = request.replica_generation;
+    if (request.is_replica_request) {
+        out_ctx.moved_specs = request.src_specs;
+    }
     return EC_OK;
 }
 
@@ -800,7 +803,7 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
     }
 
     LogReplicationAudit("copy_mapping", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
-        AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, src_uris, dst_uris);
+        AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, src_uris, dst_uris, request.src_specs);
     });
     // 提交 copy 任务。
     CacheLocationCopyRequest copy_req;
@@ -1393,6 +1396,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             ctx.total_bytes = item.total_bytes;
             ctx.is_replica_request = req.is_replica_request;
             ctx.replica_generation = req.replica_generation;
+            if (req.is_replica_request) {
+                ctx.moved_specs = req.src_specs;
+            }
             bind_items.push_back(&item);
         }
         if (!rollback_items.empty()) {
@@ -1470,7 +1476,12 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
 
             LogReplicationAudit(
                 "copy_mapping", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
-                    AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, item->src_uris, item->dst_uris);
+                    AuditCopyMapping(writer,
+                                     ctx.src_location_id,
+                                     ctx.dst_location_id,
+                                     item->src_uris,
+                                     item->dst_uris,
+                                     item->request.src_specs);
                 });
             CacheLocationCopyRequest copy_req;
             copy_req.instance_id = ctx.instance_id;
@@ -1607,16 +1618,16 @@ void MigrationManager::CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
     FinishCopyTaskAsFailed(ctx, fail_reason, record_completion, notify_replica_failure);
 }
 
-void MigrationManager::SetReplicaTerminalFailureCallback(ReplicaTerminalFailureCallback callback) {
-    std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
-    replica_terminal_failure_cb_ = std::move(callback);
+void MigrationManager::SetReplicaMarkReleaseCallback(ReplicaMarkReleaseCallback callback) {
+    std::lock_guard<std::mutex> lock(replica_mark_cb_mutex_);
+    replica_mark_release_cb_ = std::move(callback);
 }
 
-void MigrationManager::NotifyReplicaTerminalFailure(const CopyTaskContext &ctx) {
-    ReplicaTerminalFailureCallback callback;
+void MigrationManager::NotifyReplicaMarkRelease(const CopyTaskContext &ctx) {
+    ReplicaMarkReleaseCallback callback;
     {
-        std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
-        callback = replica_terminal_failure_cb_;
+        std::lock_guard<std::mutex> lock(replica_mark_cb_mutex_);
+        callback = replica_mark_release_cb_;
     }
     if (callback) {
         callback(ctx.instance_id, ctx.block_key, ctx.src_location_id, ctx.replica_generation);
@@ -1664,7 +1675,7 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
     if (ctx.is_replica_request && notify_replica_failure) {
         // 受理后失败：通知触发器释放去重键，让后续读能重新触发复制（受理≠复制成功）。
         // notify_replica_failure=false 的路径（promotion_sync_unconfirmed）副本已存在，不通知。
-        NotifyReplicaTerminalFailure(ctx);
+        NotifyReplicaMarkRelease(ctx);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -1687,23 +1698,71 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
 
 void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     bool promoted = false;
+    bool publication_unconfirmed = false;
+    bool source_trimmed = false;
+    bool source_superseded = false;
     auto indexer = GetIndexer(ctx.instance_id);
     if (indexer) {
         MetaSearcher meta_searcher(indexer);
         auto rc = std::make_shared<RequestContext>("migration_on_success");
-        MetaSearcher::LocationCASTask task;
-        task.location_id = ctx.dst_location_id;
-        task.old_status = CLS_WRITING;
-        task.new_status = CLS_SERVING;
-        std::vector<std::vector<ErrorCode>> results;
-        const auto ec = meta_searcher.BatchCASLocationStatus(rc.get(), {ctx.block_key}, {{task}}, results);
-        promoted = ec == EC_OK && results.size() == 1 && results[0].size() == 1 && results[0][0] == EC_OK;
+        if (ctx.is_replica_request && !ctx.moved_specs.empty()) {
+            // 副本只搬走源的一部分 spec。提升副本与收窄源必须在同一次元数据写里完成：
+            // 分两次写会让读侧看到分片不全的 block（源已摘掉、副本尚未 SERVING），
+            // 而读路径不校验覆盖度，trtllm/vLLM 会据此静默部分加载。
+            MetaSearcher::PromoteReplicaTask promote_task;
+            promote_task.dst_location_id = ctx.dst_location_id;
+            promote_task.src_location_id = ctx.src_location_id;
+            promote_task.src_create_time = ctx.src_create_time;
+            promote_task.moved_specs = ctx.moved_specs;
+            std::vector<MetaSearcher::PromoteReplicaResult> results;
+            meta_searcher.BatchPromoteReplicaAndTrimSource(rc.get(), {ctx.block_key}, {promote_task}, results);
+            if (results.size() == 1) {
+                promoted = results[0].ec == EC_OK;
+                // EC_TIMEOUT 表示 modifier 已接受但发布未确认：写入可能已落地，不能删副本。
+                publication_unconfirmed = results[0].ec == EC_TIMEOUT;
+                source_superseded = results[0].source_superseded;
+                // 源被完全取代时不动源，KEEP_BOTH 契约保持不变：副本已覆盖每个 spec，
+                // 源随后由 prune/reclaim 收敛，不会让读侧缺分片。此时源仍指向排空节点，
+                // 去重键必须粘性保留，否则收敛落地前的每次读都会重复入队。
+                source_trimmed = (promoted || publication_unconfirmed) && !source_superseded;
+                if (promoted) {
+                    LogReplicationAudit("replica_source_trimmed",
+                                        ctx.instance_id,
+                                        ctx.block_key,
+                                        "",
+                                        [&](ReplicationAuditWriter &writer) {
+                                            AuditString(writer, "src_location_id", ctx.src_location_id);
+                                            AuditString(writer, "dst_location_id", ctx.dst_location_id);
+                                            writer.Key("source_superseded");
+                                            writer.Bool(source_superseded);
+                                            writer.Key("source_spec_count");
+                                            writer.Uint64(results[0].source_spec_count);
+                                            AuditSpecs(writer, "moved_specs", ctx.moved_specs);
+                                        });
+                }
+            }
+        } else {
+            MetaSearcher::LocationCASTask task;
+            task.location_id = ctx.dst_location_id;
+            task.old_status = CLS_WRITING;
+            task.new_status = CLS_SERVING;
+            std::vector<std::vector<ErrorCode>> results;
+            const auto ec = meta_searcher.BatchCASLocationStatus(rc.get(), {ctx.block_key}, {{task}}, results);
+            promoted = ec == EC_OK && results.size() == 1 && results[0].size() == 1 && results[0][0] == EC_OK;
+        }
     }
-    if (promoted && !indexer->Sync({ctx.block_key})) {
-        // CAS is already visible. Keep both copies and the mark, release the
-        // operation, and report an unconfirmed publication once. Never clean
-        // the SERVING target or treat this metadata failure as backend UNKNOWN.
-        // 副本已 SERVING、两份都保留：不通知触发器释放去重键，否则会反复重复复制。
+    if (source_trimmed) {
+        // 源已不再持有本次搬走的 spec：后续读要么判定无需搬迁，要么识别出新的排空 spec。
+        // 粘性保留会抑制同一排空窗口内第二个 provider 的搬迁，故在此释放去重键。
+        // 放在 Sync 之前：热视图已在分片栅栏内更新，发布确认与否都不影响这一结论。
+        NotifyReplicaMarkRelease(ctx);
+    }
+    if ((promoted || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
+        publication_unconfirmed = true;
+    }
+    if (publication_unconfirmed) {
+        // 写入已可见或可能已可见。保留两份副本，释放操作，只报一次发布未确认。
+        // 绝不清理可能已 SERVING 的目标，也不把这种元数据失败当作后端 UNKNOWN。
         return FinishCopyTaskAsFailed(ctx,
                                       "promotion_sync_unconfirmed",
                                       /*record_completion=*/true,
@@ -2291,7 +2350,7 @@ void MigrationManager::CompleteCancelledTask(const CopyTaskContext &ctx, bool re
     }
     if (ctx.is_replica_request) {
         // 受理后被取消：同样释放去重键，允许后续读重新触发复制。
-        NotifyReplicaTerminalFailure(ctx);
+        NotifyReplicaMarkRelease(ctx);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
