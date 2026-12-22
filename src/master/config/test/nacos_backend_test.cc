@@ -15,6 +15,7 @@
 #include "src/master/config/coordination_nacos_backend.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/nacos_config_client.h"
 #include "src/master/config/registry_manager.h"
@@ -56,7 +57,7 @@ public:
             EXPECT_EQ("ns", req.get_param_value("tenant"));
             auto id = req.get_param_value("dataId");
             std::lock_guard guard(mutex);
-            if (unavailable && lose_readback) {
+            if (fail_read.exchange(false) || (unavailable && lose_readback)) {
                 res.status = 503;
                 return;
             }
@@ -64,17 +65,22 @@ public:
             res.set_content(it == rows.end() ? "" : Jsonizable::ToJsonString(it->second), "application/json");
         });
         server.Post("/nacos/v2/cs/config", [this](const httplib::Request &req, httplib::Response &res) {
+            ++posts;
             EXPECT_EQ("ns", req.get_param_value("namespaceId"));
             EXPECT_EQ("test", req.get_param_value("group"));
             auto id = req.get_param_value("dataId");
             auto expected = req.get_header_value("casMd5");
             EXPECT_EQ(32u, expected.size());
-            if (hold_request.exchange(false)) {
+            const bool delayed = hold_request.exchange(false);
+            if (delayed) {
                 pending.set_value();
-                resume.get_future().wait_for(std::chrono::seconds(2));
+                resume.get_future().wait_for(std::chrono::seconds(8));
             }
             std::lock_guard guard(mutex);
             if (reject_write || (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected)) {
+                if (delayed) {
+                    rejected.set_value();
+                }
                 res.status = 500;
                 res.set_content(R"({"code":20005})", "application/json");
                 return;
@@ -132,7 +138,7 @@ public:
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
     std::atomic<bool> hold_request{false};
-    std::promise<void> pending;
+    std::promise<void> pending, rejected;
     std::atomic<bool> hold_response{false};
     std::promise<void> committed;
     std::promise<void> resume;
@@ -144,6 +150,8 @@ public:
     std::atomic<bool> reject_write{false};
     std::atomic<int> revision{0};
     std::atomic<int> reads{0};
+    std::atomic<int> posts{0};
+    std::atomic<bool> fail_read{false};
     bool enforce_cas = true;
     std::map<std::string, Fields> rows;
 };
@@ -267,6 +275,181 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
     group.set_cache_config(cache);
     group.set_max_instance_count(100);
     return group;
+}
+
+TEST_F(NacosBackendTest, FailedPreflightReadsDoNotBlockOtherWrites) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("preflight");
+    auto other = Group(1);
+    other.set_name("other");
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, other));
+    int before = posts;
+    fail_read = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.CreateInstanceGroup(&ctx, Group(1)));
+    EXPECT_EQ(before, posts);
+    EXPECT_EQ(EC_OK, manager.RegisterInstance(&ctx, "other", "live", 16, {}, {}, {}, 0));
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+    before = posts;
+    fail_read = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.RegisterInstance(&ctx, "other", "absent", 16, {}, {}, {}, 0));
+    EXPECT_EQ(before, posts);
+    EXPECT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+}
+
+TEST_F(NacosBackendTest, LateRegistrationCannotFollowGroupRemoval) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("delayed");
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+    hold_request = true;
+    ASSERT_EQ(EC_IO_ERROR, manager.RegisterInstance(&ctx, "group", "late", 16, {}, {}, {}, 0));
+    ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(0)));
+    fail_read = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.RemoveInstanceGroup(&ctx, "group"));
+    EXPECT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+    resume.set_value();
+    ASSERT_EQ(std::future_status::ready, rejected.get_future().wait_for(std::chrono::seconds(2)));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    EXPECT_FALSE(manager.GetInstanceGroupConfig("group"));
+    EXPECT_FALSE(manager.GetInstanceInfo(&ctx, "late"));
+}
+
+TEST_F(NacosBackendTest, UnconfirmedGroupDeleteOnlyFencesItsOwnRegistrations) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("delete");
+    auto other = Group(1);
+    other.set_name("other");
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, Group(1)));
+    ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, other));
+    lose_response = lose_readback = true;
+    ASSERT_EQ(EC_IO_ERROR, manager.RemoveInstanceGroup(&ctx, "group"));
+    unavailable = lose_readback = false;
+    fail_read = true;
+    EXPECT_EQ(EC_IO_ERROR, manager.RemoveInstanceGroup(&ctx, "group"));
+    // An unrelated ambiguous POST that never committed can be fenced and retried.
+    fail_at = 1;
+    ASSERT_EQ(EC_IO_ERROR, manager.RemoveInstanceGroup(&ctx, "other"));
+    EXPECT_EQ(EC_OK, manager.RegisterInstance(&ctx, "other", "live", 16, {}, {}, {}, 0));
+    EXPECT_EQ(EC_MISMATCH, manager.RegisterInstance(&ctx, "group", "missing", 16, {}, {}, {}, 0));
+    EXPECT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    EXPECT_FALSE(manager.GetInstanceGroupConfig("group"));
+    EXPECT_TRUE(manager.GetInstanceInfo(&ctx, "live"));
+}
+
+TEST_F(NacosBackendTest, UnconfirmedRegistrationPreservesGroupKind) {
+    for (bool meta_first : {false, true}) {
+        SCOPED_TRACE(meta_first);
+        RegistryManager manager(uri + (meta_first ? "meta" : "ordinary"), std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(manager.Init());
+        ASSERT_EQ(EC_OK, manager.DoRecover());
+        RequestContext ctx("kind");
+        auto group = Group(1);
+        group.set_quota(InstanceGroupQuota(1000, {QuotaConfig(1000, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL)}));
+        group.set_storage_candidates({"pool"});
+        ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, group));
+        group.set_name("other");
+        ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, group));
+        auto add = [&](bool meta, const std::string &name, const std::string &suffix) {
+            ModelDeployment model;
+            model.set_model_name(meta ? std::string(kKvMetaModelName) : "model");
+            model.set_dtype(meta ? std::string(kKvMetaDtype) : "fp16");
+            model.set_tp_size(1);
+            model.set_dp_size(1);
+            model.set_pp_size(1);
+            if (meta) {
+                model.set_extra(std::string(kKvMetaDeploymentExtra));
+            }
+            const auto id = meta ? std::string(kKvMetaInternalInstancePrefix) + suffix : suffix;
+            const LocationSpecInfo spec(meta ? std::string(kKvMetaValueSpecName) : "block", meta ? 1 : 16);
+            return manager.RegisterInstance(&ctx, name, id, meta ? 1 : 16, {spec}, model, {}, meta ? 1 : 0);
+        };
+        lose_response = lose_readback = true;
+        ASSERT_EQ(EC_IO_ERROR, add(meta_first, "group", "61"));
+        unavailable = lose_readback = false;
+        fail_read = true;
+        EXPECT_EQ(EC_IO_ERROR, add(meta_first, "group", "61"));
+        EXPECT_EQ(EC_DUPLICATE_ENTITY, add(meta_first, "other", "61"));
+        EXPECT_EQ(EC_OK, add(!meta_first, "other", "62"));
+        EXPECT_EQ(EC_CONFIG_ERROR, add(!meta_first, "group", "63"));
+        EXPECT_NE(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
+        EXPECT_EQ(EC_OK, add(meta_first, "group", "64"));
+        int before = posts;
+        EXPECT_EQ(EC_OK, add(meta_first, "group", "61"));
+        EXPECT_EQ(before, posts);
+        ASSERT_EQ(EC_OK, manager.DoCleanup());
+        ASSERT_EQ(EC_OK, manager.DoRecover());
+        const auto [ec, instances] = manager.ListInstanceInfo(&ctx, "group");
+        ASSERT_EQ(EC_OK, ec);
+        EXPECT_EQ(2u, instances.size());
+        for (const auto &info : instances) {
+            EXPECT_EQ(meta_first, IsKvMetaInstance(*info));
+        }
+        EXPECT_EQ(EC_CONFIG_ERROR, add(!meta_first, "group", "65"));
+    }
+}
+
+TEST_F(NacosBackendTest, RejectedSeedCanBeCorrectedBeforeColdStart) {
+    const auto path = GetTestTempRootPath() + "/large-seed.json";
+    StartupConfig seed;
+    seed.set_storage_config(FileConfig("original"));
+    auto group = Group(1);
+    group.set_name(std::string(55 * 1024, 'g'));
+    seed.set_instance_group(group);
+    std::ofstream(path) << seed.ToJsonString();
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    EXPECT_EQ(EC_BADARGS, manager.DoRecover({}, path));
+    Fields fields;
+    EXPECT_EQ(EC_NOENT, manager.storage_->Load("", fields));
+    EXPECT_EQ(EC_NOENT, manager.storage_->Load("storage", fields));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    seed.set_instance_group(Group(1));
+    std::ofstream(path) << seed.ToJsonString();
+    RegistryManager next(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(next.Init());
+    EXPECT_EQ(EC_OK, next.DoRecover({}, path));
+    EXPECT_TRUE(next.GetInstanceGroupConfig("group"));
+}
+
+TEST_F(NacosBackendTest, SeedChecksFinalSerializedGroupAtExactLimit) {
+    auto registry = MakeRegistry();
+    ASSERT_EQ(EC_OK, registry->LoadAll({}, snapshot));
+    StartupConfig seed;
+    seed.set_storage_config(FileConfig("original"));
+    auto group = Group(1, "");
+    ASSERT_EQ(EC_OK, registry->UpsertField("instance_group", group.name(), group.ToJsonString()));
+    auto bytes = [&] {
+        std::lock_guard guard(mutex);
+        for (const auto &[id, row] : rows) {
+            const auto &content = row.at("content");
+            if (content.find("\"instance_group\"") != std::string::npos) {
+                return content.size();
+            }
+        }
+        return size_t{0};
+    };
+    const size_t room = 102400 - bytes();
+    ASSERT_LT(room, 102400u);
+    ASSERT_EQ(EC_OK, registry->DeleteField("instance_group", group.name()));
+    group.set_name(group.name() + std::string(room / 2, 'g'));
+    group.set_user_data(std::string(room % 2 + 1, 'x'));
+    seed.set_instance_group(group);
+    const int before = posts;
+    EXPECT_EQ(EC_BADARGS, registry->SaveStartup({RegistryStorageBackend::Startup::Pending, seed.ToJsonString()}));
+    EXPECT_EQ(before, posts);
+    group.set_user_data(std::string(room % 2, 'x'));
+    seed.set_instance_group(group);
+    ASSERT_EQ(EC_OK, registry->SaveStartup({RegistryStorageBackend::Startup::Pending, seed.ToJsonString()}));
+    ASSERT_EQ(EC_OK, registry->UpsertField("instance_group", group.name(), group.ToJsonString()));
+    EXPECT_EQ(102400u, bytes());
 }
 
 TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {

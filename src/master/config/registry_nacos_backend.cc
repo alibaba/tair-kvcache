@@ -3,6 +3,7 @@
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
+#include "src/master/config/kv_meta_instance.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -32,8 +33,8 @@ bool Deleting(const std::string &detail) {
     return doc.IsObject() && doc.HasMember("state") && doc["state"] == "deleting";
 }
 
-ErrorCode TrackWrite(std::set<std::string> &uncertain, const std::string &id, ErrorCode ec) {
-    if (ec == EC_IO_ERROR) {
+ErrorCode TrackWrite(std::set<std::string> &uncertain, const std::string &id, ErrorCode ec, bool unconfirmed) {
+    if (unconfirmed) {
         uncertain.insert(id);
     } else if (ec == EC_OK) {
         uncertain.erase(id);
@@ -164,7 +165,10 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     return EC_OK;
 }
 
-ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCode(Table &)> &change, Table *claim) {
+ErrorCode RegistryNacosBackend::Update(size_t slot,
+                                       const std::function<ErrorCode(Table &)> &change,
+                                       Table *claim,
+                                       bool *unconfirmed) {
     if (writer_.empty()) {
         return EC_MISMATCH;
     }
@@ -199,6 +203,8 @@ ErrorCode RegistryNacosBackend::Update(size_t slot, const std::function<ErrorCod
             NacosConfigClient::Record committed;
             if (client_.Read(BucketKey(slot), committed) == EC_OK && committed.content == content && lease_.IsValid()) {
                 ec = EC_OK;
+            } else if (unconfirmed) {
+                *unconfirmed = true;
             }
         }
         if (!lease_.IsValid()) {
@@ -242,8 +248,47 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
     return found ? EC_OK : EC_NOENT;
 }
 
+// A fresh v1 registry has separate empty buckets for the seed, storage and group.
+// The final records repeat the name as a key and escape the JSON one more time.
+ErrorCode RegistryNacosBackend::CheckSeed(const std::string &seed) const {
+    rapidjson::Document doc;
+    doc.Parse(seed.data(), seed.size());
+    auto check = [&](const char *section, const char *key, const char *field) {
+        if (!doc.IsObject() || !doc.HasMember(section) || !doc[section].IsObject() || !doc[section].HasMember(field) ||
+            !doc[section][field].IsString()) {
+            return EC_CONFIG_ERROR;
+        }
+        const auto &name = doc[section][field];
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        doc[section].Accept(writer);
+        Bucket bucket;
+        bucket.writer = writer_;
+        bucket.revision = writer_; // Same fixed width as a fresh revision.
+        bucket.table[key][std::string(name.GetString(), name.GetStringLength())] = buffer.GetString();
+        auto size = bucket.ToJsonString().size();
+        if (size > NacosConfigClient::kMaxContentBytes) {
+            KVCM_LOG_ERROR("Nacos startup %s exceeds capacity bucket=%zu bytes=%zu limit=%zu",
+                           key,
+                           Slot(key),
+                           size,
+                           NacosConfigClient::kMaxContentBytes);
+            return EC_BADARGS;
+        }
+        return EC_OK;
+    };
+    auto ec = check("storage_config", "storage", "global_unique_name");
+    return ec == EC_OK ? check("instance_group", "instance_group", "name") : ec;
+}
+
 ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value) noexcept {
     std::lock_guard guard(mutex_);
+    if (key == kStartup && value.count("pending")) {
+        auto ec = CheckSeed(value.at("pending"));
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
     if (key != kIndex) {
         return Update(Slot(key), [&](Table &table) {
             table[key] = value;
@@ -284,6 +329,36 @@ ErrorCode RegistryNacosBackend::Delete(const std::string &key) noexcept {
     return EC_OK;
 }
 
+// When an unacknowledged registration conflicts with a new registration or
+// group removal, absence on GET is insufficient. Advance the bucket revision
+// by CAS before allowing the operation, so a delayed POST cannot commit later.
+ErrorCode RegistryNacosBackend::CheckRegistrations(const std::string &group, const InstanceInfo *incoming) {
+    for (auto it = uncertain_instances_.begin(); it != uncertain_instances_.end();) {
+        const auto &[id, registration] = *it;
+        const bool conflict =
+            registration.group == group && (!incoming || registration.meta != IsKvMetaInstance(*incoming));
+        const bool moved = incoming && id == incoming->instance_id() && registration.group != group;
+        if (!conflict && !moved) {
+            ++it;
+            continue;
+        }
+        auto ec = Update(Slot(id), [&](Table &table) {
+            if (table.count(id) || (table.count(kIndex) && table.at(kIndex).count(id))) {
+                if (!incoming) {
+                    return EC_MISMATCH;
+                }
+                return id == incoming->instance_id() ? EC_DUPLICATE_ENTITY : EC_CONFIG_ERROR;
+            }
+            return EC_OK;
+        });
+        if (ec != EC_OK) {
+            return ec;
+        }
+        it = uncertain_instances_.erase(it);
+    }
+    return EC_OK;
+}
+
 ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
                                                  const std::string &id,
                                                  const std::string &detail) noexcept {
@@ -291,12 +366,33 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         return EC_BADARGS;
     }
     std::lock_guard guard(mutex_);
-    if (!uncertain_groups_.empty()) {
-        return EC_MISMATCH;
+    if (!uncertain_groups_.empty() || !uncertain_instances_.empty()) {
+        InstanceInfo incoming;
+        if (!incoming.FromJsonString(detail)) {
+            return EC_CONFIG_ERROR;
+        }
+        const auto &group = incoming.instance_group_name();
+        if (uncertain_groups_.count(group)) {
+            // Fence a delayed group change only if the acknowledged parent is still intact.
+            auto ec = Update(Slot("instance_group"), [&](Table &table) {
+                const auto &known = confirmed_.at("instance_group");
+                const auto &groups = table["instance_group"];
+                return known.count(group) && groups.count(group) && known.at(group) == groups.at(group) ? EC_OK
+                                                                                                        : EC_MISMATCH;
+            });
+            if (ec != EC_OK) {
+                return ec;
+            }
+            uncertain_groups_.erase(group);
+        }
+        auto ec = CheckRegistrations(group, &incoming);
+        if (ec != EC_OK) {
+            return ec;
+        }
     }
     // The manager's in-memory index may be missing a committed registration
     // after a lost response. Check the durable pair on every CAS attempt.
-    auto ec = Update(Slot(id), [&](Table &table) {
+    auto change = [&](Table &table) {
         auto &entries = table[index];
         auto it = entries.find(id);
         auto record = table.find(id);
@@ -309,8 +405,18 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         table[id][id] = detail;
         entries[id] = id;
         return EC_OK;
-    });
-    return TrackWrite(uncertain_instances_, id, ec == EC_EXIST ? EC_OK : ec);
+    };
+    bool unconfirmed = false;
+    auto ec = Update(Slot(id), change, nullptr, &unconfirmed);
+    if (unconfirmed) {
+        InstanceInfo info;
+        if (info.FromJsonString(detail)) {
+            uncertain_instances_[id] = {info.instance_group_name(), IsKvMetaInstance(info)};
+        }
+    } else if (ec == EC_OK || ec == EC_EXIST) {
+        uncertain_instances_.erase(id);
+    }
+    return ec == EC_EXIST ? EC_OK : ec;
 }
 
 ErrorCode
@@ -320,7 +426,7 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
         return EC_BADARGS;
     }
     const bool metadata = Metadata(key);
-    auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
+    auto change = [&](Table &table) {
         auto &fields = table[key];
         auto it = fields.find(field);
         if (metadata) {
@@ -347,22 +453,27 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
         }
         fields[field] = value;
         return EC_OK;
-    });
+    };
+    bool unconfirmed = false;
+    auto ec = Update(Slot(key == kIndex ? field : key), change, nullptr, &unconfirmed);
     if (ec == EC_EXIST) {
         ec = EC_OK;
     }
     if (ec == EC_OK && metadata) {
         confirmed_[key][field] = value;
     }
-    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec) : ec;
+    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec, unconfirmed) : ec;
 }
 
 ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
     std::lock_guard guard(mutex_);
-    if (key == "instance_group" && !uncertain_instances_.empty()) {
-        return EC_MISMATCH;
+    if (key == "instance_group") {
+        auto ec = CheckRegistrations(field, nullptr);
+        if (ec != EC_OK) {
+            return ec;
+        }
     }
-    auto ec = Update(Slot(key == kIndex ? field : key), [&](Table &table) {
+    auto change = [&](Table &table) {
         auto it = table.find(key);
         if (it == table.end() || !it->second.count(field)) {
             return EC_EXIST; // Already absent, including a lost delete acknowledgement.
@@ -382,14 +493,16 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
             table.erase(it);
         }
         return EC_OK;
-    });
+    };
+    bool unconfirmed = false;
+    auto ec = Update(Slot(key == kIndex ? field : key), change, nullptr, &unconfirmed);
     if (ec == EC_EXIST) {
         ec = EC_OK;
     }
     if (ec == EC_OK && confirmed_.count(key)) {
         confirmed_.at(key).erase(field);
     }
-    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec) : ec;
+    return key == "instance_group" ? TrackWrite(uncertain_groups_, field, ec, unconfirmed) : ec;
 }
 
 } // namespace kv_cache_manager

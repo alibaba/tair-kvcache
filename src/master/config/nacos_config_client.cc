@@ -183,14 +183,13 @@ ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
                                              const std::string &expected,
                                              const std::string &value) const {
     const auto id = prefix_ + Encode(key);
-    constexpr size_t limit = 100 * 1024;
-    if (value.size() > limit) {
+    if (value.size() > kMaxContentBytes) {
         KVCM_INTERVAL_LOG_WARN(30,
                                "Nacos config exceeds capacity %s dataId=%s bytes=%zu limit=%zu",
                                context_.c_str(),
                                id.c_str(),
                                value.size(),
-                               limit);
+                               kMaxContentBytes);
         return EC_BADARGS;
     }
     if (key.empty() || id.size() > 255 || value.empty() || (!expected.empty() && !ValidVersion(expected))) {
