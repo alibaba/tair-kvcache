@@ -283,31 +283,106 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     EXPECT_FALSE(client.suppress_scan_logs_);
 }
 
+std::string Bulk(const std::string &s) { return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n"; }
+
+const std::string kSingle = Bulk("cluster_enabled:0\r\n");
+const std::string kProxy = Bulk("cluster_enabled:1\r\nnodecount:2\r\n");
+
+std::string Server(const std::string &id) { return Bulk("# Server\r\nrun_id:" + id + "\r\n"); }
+
+std::string Page(const std::string &cursor, bool hit = false) {
+    return "*2\r\n" + Bulk(cursor) + (hit ? "*1\r\n" + Bulk("instance:1") : "*0\r\n");
+}
+
 TEST_F(RedisConnectionConcurrencyTest, IdleReclaimSkipsUnsupportedTopology) {
-    for (const std::string cluster : {"cluster_enabled:1\r\n", "cluster_enabled:0\r\nnodecount:1\r\n"}) {
-        const std::string info = "# Server\r\nrun_id:test\r\n";
-        PingServer server(true,
-                          "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n$" + std::to_string(cluster.size()) +
-                              "\r\n" + cluster + "\r\n*2\r\n$1\r\n0\r\n*0\r\n");
+    PingServer server(true, Bulk("cluster_enabled:1\r\n"));
+    ASSERT_TRUE(server.Start());
+    RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
+    ASSERT_TRUE(client.Open());
+    std::string cursor;
+    std::vector<std::string> keys;
+    EXPECT_EQ(EC_UNIMPLEMENTED, client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
+    EXPECT_TRUE(cursor.empty());
+}
+
+TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScansEveryShardAndRechecksEarlierShard) {
+    class Client : public RedisClient {
+    public:
+        using RedisClient::RedisClient;
+        std::vector<CmdArgs> scans;
+        std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds) override {
+            for (const auto &cmd : cmds) {
+                if (cmd[0] == "ISCAN" || cmd[0] == "SCAN") {
+                    scans.push_back(cmd);
+                }
+            }
+            return RedisClient::TryExecPipeline(cmds);
+        }
+    };
+    const auto a = Server("a");
+    const auto b = Server("b");
+    PingServer server(true,
+                      kProxy + a + Page("42") + a + kProxy + a + Page("0") + a + kProxy + b + Page("0") + b + kProxy +
+                          a + kProxy);
+    ASSERT_TRUE(server.Start());
+    Client client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
+    ASSERT_TRUE(client.Open());
+    std::string cursor = "0";
+    std::vector<std::string> keys;
+    for (int i = 0; i < 4; ++i) {
+        std::string next;
+        ASSERT_EQ(EC_OK, client.Scan("instance:", cursor, 256, next, keys, 500));
+        EXPECT_TRUE(keys.empty());
+        EXPECT_EQ(i == 3, next == "0");
+        cursor = next;
+    }
+    const std::vector<RedisClient::CmdArgs> expected{{"ISCAN", "0", "0", "MATCH", "instance:*", "COUNT", "256"},
+                                                     {"ISCAN", "0", "42", "MATCH", "instance:*", "COUNT", "256"},
+                                                     {"ISCAN", "1", "0", "MATCH", "instance:*", "COUNT", "256"}};
+    EXPECT_EQ(expected, client.scans);
+}
+
+TEST_F(RedisConnectionConcurrencyTest, IdleReclaimRejectsUnstableOrNonemptyShards) {
+    const auto a = Server("a");
+    const auto b = Server("b");
+    const auto empty = a + Page("0") + a + kProxy;
+    const auto run = [&](const std::string &replies, int pages, ErrorCode expected, bool hit = false) {
+        PingServer server(true, replies);
         ASSERT_TRUE(server.Start());
         RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
         ASSERT_TRUE(client.Open());
-        std::string cursor;
+        std::string cursor = "0";
         std::vector<std::string> keys;
-        EXPECT_EQ(EC_UNIMPLEMENTED, client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-        EXPECT_TRUE(cursor.empty());
-    }
+        for (int i = 1; i <= pages; ++i) {
+            std::string next;
+            const auto ec = client.Scan("instance:", cursor, 256, next, keys, 500);
+            ASSERT_EQ(i == pages ? expected : EC_OK, ec);
+            if (ec != EC_OK) {
+                EXPECT_TRUE(next.empty());
+            } else if (i < pages) {
+                ASSERT_NE("0", next);
+                ASSERT_TRUE(keys.empty());
+            }
+            cursor = next;
+        }
+        EXPECT_EQ(hit, !keys.empty());
+    };
+    run(kProxy + empty + b + Page("0", true) + b + kProxy, 2, EC_OK, true);
+    run(kProxy + empty + empty, 2, EC_MISMATCH);
+    run(kProxy + empty + b + Page("0") + b + kProxy + Server("replacement") + kProxy, 3, EC_MISMATCH);
+    run(kProxy + a + Page("42") + a + kProxy + b + Page("0") + b + kProxy, 2, EC_MISMATCH);
+    run(kProxy + a + Page("0") + b + kProxy, 1, EC_MISMATCH);
+    run(kProxy + a + Page("0") + a + Bulk("nodecount:3\r\n"), 1, EC_MISMATCH);
+    run(kProxy + a + "-ERR unknown command ISCAN\r\n" + a + kProxy, 1, EC_ERROR);
+    run(kProxy + Server("") + Page("0") + Server("") + kProxy, 1, EC_MISMATCH);
+    const auto one = Bulk("cluster_enabled:0\r\nnodecount:1\r\n");
+    run(one + a + Page("0") + a + one, 1, EC_OK);
 }
 
 TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScanRejectsCursorFromDifferentServer) {
-    const auto reply = [](const std::string &run_id, const std::string &cursor) {
-        const std::string info = "# Server\r\nrun_id:" + run_id + "\r\n";
-        return "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n$19\r\ncluster_enabled:0\r\n\r\n*2\r\n$" +
-               std::to_string(cursor.size()) + "\r\n" + cursor + "\r\n*0\r\n";
-    };
-    const auto terminal_page = reply("second", "0");
-    PingServer before(true, reply("first", "42") + reply("first", "84"));
-    PingServer after(true, terminal_page + terminal_page);
+    const auto terminal_page = Server("second") + Page("0") + kSingle;
+    PingServer before(true, kSingle + Server("first") + Page("42") + kSingle + Server("first") + Page("84") + kSingle);
+    PingServer after(true, terminal_page + kSingle + terminal_page);
     ASSERT_TRUE(before.Start());
     ASSERT_TRUE(after.Start());
     RedisClient first(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(before.Port())));

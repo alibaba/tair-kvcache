@@ -1,5 +1,6 @@
 #include "src/master/common/redis_client.h"
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -1177,6 +1178,100 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                        idle_reclaim_timeout_ms);
 }
 
+namespace {
+
+// The cursor travels with the probe, not the pooled connection. Tair cursors
+// carry the shard count, the current offset and one run ID per visited shard.
+// After the last ISCAN, recheck prior shards in reverse order, one per page.
+struct IdleScanCursor {
+    int32_t shards = 0;
+    std::string offset = "0";
+    std::string ids;
+
+    bool Parse(const std::string &cursor) {
+        if (cursor == "0") {
+            return true;
+        }
+        if (cursor.empty()) {
+            return false;
+        }
+        if (cursor.front() != '@') {
+            const auto split = cursor.find(':');
+            if (split == std::string::npos || !split) {
+                return false;
+            }
+            ids = cursor.substr(0, split);
+            offset = cursor.substr(split + 1);
+        } else {
+            const char *end = cursor.data() + cursor.size();
+            const auto [p, ec] = std::from_chars(cursor.data() + 1, end, shards);
+            if (ec != std::errc{} || p == end || *p != ':' || shards <= 0) {
+                return false;
+            }
+            const auto split = cursor.find(':', p + 1 - cursor.data());
+            if (split == std::string::npos) {
+                return false;
+            }
+            offset.assign(p + 1, cursor.data() + split);
+            ids = cursor.substr(split + 1);
+            if (ids.empty() || ids.back() != ':' || Shard() < 0 || Shard() >= shards) {
+                return false;
+            }
+        }
+        return (shards && offset == "check") ||
+               (!offset.empty() && offset.find_first_not_of("0123456789") == std::string::npos);
+    }
+
+    // At offset zero all saved IDs belong to completed shards. Otherwise
+    // the first ID identifies the shard being scanned or checked.
+    int32_t Shard() const { return std::count(ids.begin(), ids.end(), ':') - (offset == "0" ? 0 : 1); }
+
+    std::string Next(const std::string &next) {
+        if (!shards) {
+            return next == "0" ? next : ids + ":" + next;
+        }
+        if (offset == "check" || (next == "0" && std::count(ids.begin(), ids.end(), ':') == shards)) {
+            ids.erase(0, ids.find(':') + 1);
+            return ids.empty() ? "0" : "@" + std::to_string(shards) + ":check:" + ids;
+        }
+        return "@" + std::to_string(shards) + ":" + next + ":" + ids;
+    }
+};
+
+ErrorCode IdleShardCount(const redisReply &reply, int32_t &count) {
+    if (reply.type != REDIS_REPLY_STRING) {
+        return EC_IO_ERROR;
+    }
+    const std::string_view topology(reply.str, reply.len);
+    if (ParseClusterNodeCountField(topology, count) != EC_OK) {
+        return EC_MISMATCH;
+    }
+    if (count > 0) {
+        return EC_OK;
+    }
+    if (topology.find("cluster_enabled:1") != std::string_view::npos) {
+        return EC_UNIMPLEMENTED;
+    }
+    return topology.find("cluster_enabled:0") != std::string_view::npos ? EC_OK : EC_MISMATCH;
+}
+
+std::string_view IdleRunId(const redisReply &reply) {
+    if (reply.type != REDIS_REPLY_STRING) {
+        return {};
+    }
+    const std::string_view info(reply.str, reply.len);
+    constexpr std::string_view field = "\nrun_id:";
+    const auto start = info.find(field);
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    const auto value = info.substr(start + field.size());
+    const auto id = value.substr(0, value.find_first_of("\r\n"));
+    return id.find_first_of(":@") == std::string_view::npos ? id : std::string_view{};
+}
+
+} // namespace
+
 ErrorCode RedisClient::ExecuteScan(CmdArgs cmd,
                                    std::string &out_next_cursor,
                                    std::vector<std::string> &out_keys,
@@ -1191,19 +1286,12 @@ ErrorCode RedisClient::ExecuteScan(CmdArgs cmd,
 
     out_next_cursor.clear();
     out_keys.clear();
-    std::string_view redis_cursor = cmd[1];
-    std::string expected_run_id;
-    if (idle_reclaim_timeout_ms > 0 && redis_cursor != "0") {
-        const auto separator = redis_cursor.find(':');
-        if (separator == std::string_view::npos || separator == 0 || separator + 1 == redis_cursor.size()) {
+    IdleScanCursor page;
+    std::vector<ReplyUPtr> scan_replies;
+    if (idle_reclaim_timeout_ms > 0) {
+        if (!page.Parse(cmd[1])) {
             return EC_BADARGS;
         }
-        expected_run_id.assign(redis_cursor.substr(0, separator));
-        cmd[1].erase(0, separator + 1);
-    }
-    std::vector<ReplyUPtr> scan_replies;
-    std::string_view run_id;
-    if (idle_reclaim_timeout_ms > 0) {
         timeval timeout{};
         timeout.tv_sec = idle_reclaim_timeout_ms / 1000;
         timeout.tv_usec = (idle_reclaim_timeout_ms % 1000) * 1000;
@@ -1211,36 +1299,77 @@ ErrorCode RedisClient::ExecuteScan(CmdArgs cmd,
             Disconnect();
             return EC_IO_ERROR;
         }
-        // Identify the server that supplied this page on the same connection.
-        scan_replies = TryExecPipeline({{"INFO", "server"}, {"INFO", "cluster"}, cmd});
-        // Discard a failed connection so a late reply cannot reach the next borrower.
-        if (scan_replies.empty() || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
-            Disconnect();
+        const auto pipeline = [&](const std::vector<CmdArgs> &commands) {
+            auto replies = TryExecPipeline(commands);
+            // Never let a late reply or the scan timeout escape to the pool.
+            if (replies.empty() || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
+                Disconnect();
+            }
+            return replies;
+        };
+        // Discover the topology before issuing a SCAN. Never use a proxy's
+        // ordinary SCAN, even when it reports just one shard.
+        if (cmd[1] == "0") {
+            auto info = pipeline({{"INFO", "cluster"}});
+            if (info.size() != 1) {
+                return EC_IO_ERROR;
+            }
+            const auto ec = IdleShardCount(*info.front(), page.shards);
+            if (ec != EC_OK) {
+                return ec;
+            }
+            if (!IsContextOk() || redisSetTimeout(context_, timeout) != REDIS_OK) {
+                Disconnect();
+                return EC_IO_ERROR;
+            }
         }
-        if (scan_replies.size() != 3 || scan_replies[1]->type != REDIS_REPLY_STRING ||
-            scan_replies.front()->type != REDIS_REPLY_STRING) {
+        cmd[1] = page.offset;
+        const bool verify = page.offset == "check";
+        const auto shard = page.shards ? std::to_string(page.Shard()) : "";
+        const CmdArgs identity = page.shards ? CmdArgs{"IINFO", shard, "server"} : CmdArgs{"INFO", "server"};
+        std::vector<CmdArgs> batch{identity};
+        if (!verify) {
+            if (page.shards) {
+                cmd[0] = "ISCAN";
+                cmd.insert(cmd.begin() + 1, shard);
+            }
+            batch.push_back(std::move(cmd));
+            if (page.shards) {
+                batch.push_back(identity);
+            }
+        }
+        batch.push_back({"INFO", "cluster"});
+        scan_replies = pipeline(batch);
+        if (scan_replies.size() != batch.size()) {
             return EC_IO_ERROR;
         }
-        // SCAN on one shard cannot establish emptiness of a distributed key space.
-        const std::string_view topology(scan_replies[1]->str, scan_replies[1]->len);
-        if (topology.find("cluster_enabled:1") != std::string_view::npos ||
-            topology.find("nodecount:") != std::string_view::npos) {
-            return EC_UNIMPLEMENTED;
-        }
-        if (topology.find("cluster_enabled:0") == std::string_view::npos) {
+        int32_t count = 0;
+        if (IdleShardCount(*scan_replies.back(), count) != EC_OK || count != page.shards) {
             return EC_MISMATCH;
         }
-        const auto &reply = scan_replies.front();
-        const std::string_view info(reply->str, reply->len);
-        constexpr std::string_view run_id_field = "\nrun_id:";
-        const auto field_start = info.find(run_id_field);
-        if (field_start == std::string_view::npos) {
-            return EC_IO_ERROR;
-        }
-        run_id = info.substr(field_start + run_id_field.size());
-        run_id = run_id.substr(0, run_id.find_first_of("\r\n"));
-        if (run_id.empty() || (!expected_run_id.empty() && run_id != expected_run_id)) {
+        scan_replies.pop_back();
+        const auto id = IdleRunId(*scan_replies.front());
+        if (id.empty() || (page.offset != "0" && id != std::string_view(page.ids).substr(0, page.ids.find(':')))) {
             return EC_MISMATCH;
+        }
+        if (verify) {
+            out_next_cursor = page.Next("0");
+            return EC_OK;
+        }
+        if (page.shards) {
+            if (id != IdleRunId(*scan_replies.back())) {
+                return EC_MISMATCH;
+            }
+            scan_replies.pop_back();
+            if (page.offset == "0") {
+                const auto token = std::string(id) + ":";
+                if (page.ids.find(token) == 0 || page.ids.find(":" + token) != std::string::npos) {
+                    return EC_MISMATCH; // Two shard indexes resolved to the same server.
+                }
+                page.ids.insert(0, token);
+            }
+        } else {
+            page.ids = id;
         }
     } else if (CommandPipeline({cmd}, scan_replies) != EC_OK || scan_replies.size() != 1) {
         return EC_ERROR;
@@ -1279,8 +1408,12 @@ ErrorCode RedisClient::ExecuteScan(CmdArgs cmd,
         }
         out_keys.emplace_back(std::move(key));
     }
-    if (!run_id.empty() && !out_next_cursor.empty() && out_next_cursor != "0") {
-        out_next_cursor.insert(0, std::string(run_id) + ':');
+    if (idle_reclaim_timeout_ms > 0) {
+        if (out_next_cursor.find_first_not_of("0123456789") != std::string::npos) {
+            out_next_cursor.clear();
+            return EC_ERROR;
+        }
+        out_next_cursor = page.Next(out_next_cursor);
     }
     return EC_OK;
 }

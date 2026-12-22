@@ -70,13 +70,15 @@ Leader 在恢复后启动低频实例扫描，按启用组枚举候选。`DoReco
 | 元数据模式 | 判空依据 |
 | --- | --- |
 | Local | 对该实例实际的本地 key 空间做存在性探测。 |
-| Redis 或 Async Redis | `SyncAll` 成功后，用 Redis `SCAN MATCH` 探测持久层，对实例的字面 key 前缀做 glob 转义。出现任意 key 即结束。只有同一个 Redis 进程的游标走回 `0` 且全程零 key 才确认空。 |
+| Redis 或 Async Redis | `SyncAll` 成功后按实例前缀探测持久层。单节点用 `SCAN`，Tair 代理按分片用 `ISCAN`。对前缀做 glob 转义。发现任意 key 即保留，所有分片都扫完且身份复核通过后才能确认空。 |
 | 内存与 Redis 双层 | 同时检查本地和持久层。内存主存储模式先完成异步写屏障，再读取 Redis。 |
 | 其他持久层 | RocksDB 等后端尚未接入完整判空和代际保护，保留实例。 |
 
 读取错误、屏障失败、恢复未完成和游标未结束都保留实例。`MetaStorageBackendManager::ListPersistentKeys` 能直接读取持久层。普通 `Scan` 在双层 Running 时通常读取内存，普通 GC 的 maintenance view 也可能省略 Redis 冷 key。 [元数据后端的扫描入口](../../src/master/meta/meta_storage_backend_manager.cc) · [Redis 前缀扫描](../../src/master/common/redis_client.cc)
 
-Redis 每页在同一连接上发送 `INFO server`、`INFO cluster` 和 `SCAN`，并把返回的 `run_id` 绑定到游标。身份变化、缺失或查询失败时丢弃游标，下次从头扫描。账户需要允许两项 INFO 查询，代理必须保证命令到达同一个 Redis 进程。单节点 SCAN 无法证明分片库全局为空，检测到 Cluster、多分片标识或未知拓扑时跳过回收。每轮最多推进 8 页，`SCAN MATCH` 的完整扫描会遍历所在 DB，多个实例共用大 DB 时，回收延迟可能显著大于静默超时。 [Redis 扫描实现](../../src/master/common/redis_client.cc)
+Redis 判空先通过 `INFO cluster` 识别拓扑。单节点沿用 `INFO server` 的 `run_id` 校验。Tair 代理返回正数 `nodecount` 时，从分片 0 开始，每页在 `ISCAN` 前后用 `IINFO <分片号> server` 校验该分片的 `run_id`。游标归零后继续下一分片。最后一页完成后，按相反顺序复核之前的分片身份。每页及每次复核都检查分片数，共用每轮 8 页预算。完整扫描会遍历所在 DB，回收延迟可能显著大于静默超时。 [Redis 扫描实现](../../src/master/common/redis_client.cc)
+
+代理需要支持上述命令并返回可区分各分片的进程标识。分片数变化、身份变化或重复、命令失败时保留实例，丢弃本轮进度，不回退到普通 `SCAN`。原生 Redis Cluster 直连、未知拓扑仍跳过。分片数和进程标识无法识别同一批节点间的在线槽迁移，迁移前应暂停该组回收，待路由稳定后再启用。
 
 ### 4.2 并发提交顺序
 
@@ -116,7 +118,7 @@ Redis 主备复用选主任期。新注册生成随机 `registration_id`，接�
 - **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。HTTP 和 gRPC 在既有请求入口挂接实例状态，沿用现有执行器。请求入口保留运行时实例引用，以覆盖策略启用前就已入队的请求。已观测的实例才更新活跃时间。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../src/master/manager/cache_manager_idle_reclaim.cc)
 - **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。写会话、迁移和 EventReport 优先用现有状态或引用确认在途，自动候选遇忙跳过。
 - **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。分页扫描、`SyncAll`、退役和重试在这些锁之外执行。注册表的删除标记和收尾复用已有 Registry 写锁。 [手工删除](../../src/master/manager/cache_manager.cc) · [注册表写入](../../src/master/config/registry_manager.cc) · [现有生命周期锁](../../src/master/metrics/metrics_lifecycle.h)
-- **Redis 判空超时。** 静默回收的两项 `INFO` 与 `SCAN` 共用 2 秒 socket 读写超时。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../src/master/common/redis_client.cc)
+- **Redis 判空超时。** 拓扑查询、分片扫描和身份复核沿用 2 秒 socket 读写超时。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../src/master/common/redis_client.cc)
 
 策略关闭时仍需查表和持有请求引用，以保护动态启用前已排队的请求。为估算这部分开销，在单进程、本地元数据、2 个服务端工作线程下，用 8 条 HTTP 长连接访问同一实例。基线为 `f08bd3bf`，开启时超时设为 3600 秒。三种配置交错运行各 9 轮，每个接口预热 0.7 秒、采样 2.5 秒。下表为各轮吞吐和客户端 P99 的中位数，单元格单位为请求数/秒和微秒。
 
