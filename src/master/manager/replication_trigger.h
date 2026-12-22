@@ -129,11 +129,6 @@ private:
     };
     static DedupKey MakeDedupKey(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
 
-    // 去重表按哈希分片，每片独立互斥量：读路径的查重/登记只锁键所属的一片，
-    // 最长连续持锁与候选总数解耦。对外保持与 std::unordered_set 相同的调用形状
-    // （size/empty/count/insert/erase/clear），因此调用方与测试无需感知分片。
-    // mark_dedup_ 与 pending_tasks_ **共用同一组片锁**，因此「复核两个集合 + 同时登记」
-    // 可以在一次片锁内原子完成，不需要回滚路径。
     static constexpr std::size_t kDedupShardCount = 16; // 2 的幂，用位与取模
     using DedupShardMutexes = std::array<std::mutex, kDedupShardCount>;
 
@@ -146,16 +141,13 @@ private:
         std::size_t count(const DedupKey &key) const;
         bool insert(const DedupKey &key);
         std::size_t erase(const DedupKey &key);
-        void clear();
-
-        // 批级容量预留：一次原子操作为整批申请 want 个槽位，返回实际获批数（<= want）。
-        // 先占再退，因此并发批次也不会越过全局上限；未用完的槽位由 Release 归还。
         std::size_t Reserve(std::size_t want, std::size_t capacity);
         void Release(std::size_t count);
 
-        // 以下 *_Locked 要求调用方已持有该键所属片锁；total_ 由预留/归还负责，这里不动。
+        // The shard lock covers both sets; insertion consumes a reserved slot.
         std::size_t CountLocked(const DedupKey &key) const { return sets_[ShardIndex(key)].count(key); }
         void InsertLocked(const DedupKey &key) { sets_[ShardIndex(key)].insert(key); }
+        std::size_t EraseLocked(const DedupKey &key);
 
         static std::size_t ShardIndex(const DedupKey &key) { return DedupKeyHash{}(key) & (kDedupShardCount - 1); }
 
@@ -165,10 +157,21 @@ private:
         std::atomic<std::size_t> total_{0};
     };
 
+    // Outstanding reservations must settle against the sets they charged.
+    struct AdmissionGeneration {
+        uint64_t id = 0;
+        DedupShardMutexes mutexes;
+        ShardedKeySet marks{mutexes};
+        ShardedKeySet pending{mutexes};
+    };
+
     // storage unique_name -> 本地墙钟 ms，表示该 storage 首次被「连续观察到」排空的时刻。
     // 仅用于后端报 -1（排空但无法给出截止时间）时推算兜底截止时间。
     struct DrainingSnapshot {
+        explicit DrainingSnapshot(std::shared_ptr<AdmissionGeneration> generation) : admission(std::move(generation)) {}
+
         std::unordered_map<std::string, int64_t> first_seen_ms;
+        const std::shared_ptr<AdmissionGeneration> admission;
     };
 
     [[nodiscard]] std::shared_ptr<const DrainingSnapshot> GetSnapshot() const;
@@ -196,11 +199,14 @@ private:
     };
     // 终态失败/提交被拒清掉去重键让后续读重新触发；成功态与窗口过期保留（粘性），
     // 否则热块每次被读都会重新入队白白消耗提交准入。按源 location 精确清除。
-    void EraseDedup(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
+    void EraseDedup(const std::string &instance_id,
+                    int64_t block_key,
+                    const std::string &src_location_id,
+                    uint64_t generation);
     static DedupKey TaskKey(const ReplicationTask &task);
-    void FinishTask(const ReplicationTask &task, bool keep_mark);
-    bool RetryTask(ReplicationTask task, const char *reason);
-    void ClearMarksAndQueue();
+    static void FinishTask(AdmissionGeneration &admission, const ReplicationTask &task, bool keep_mark);
+    bool RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason);
+    void ResetDrainingState();
 
     // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。
     // 捕获 weak_ptr，避免 trigger↔manager 循环引用，也避免收尾线程回调已析构的 trigger。
@@ -220,20 +226,14 @@ private:
     const int64_t mark_dedup_capacity_;
     const int32_t queue_capacity_;
 
-    // 只保护指针本身；已发布的快照不可变。
+    // Lock order on rotation: queue_mutex_ before snapshot_mutex_.
     mutable std::shared_mutex snapshot_mutex_;
     std::shared_ptr<const DrainingSnapshot> snapshot_;
+    // Retain old tables so refresh, not the last reader, frees them.
+    std::vector<std::shared_ptr<AdmissionGeneration>> retired_admissions_;
 
-    // 去重表与 pending 表各自分片加锁；队列仍是单一 FIFO，由 queue_mutex_ 保护。
-    // 「认领」（复核去重 + 容量预留 + pending 登记）在键所属分片内原子完成；入队是独立的
-    // 短临界区。安全性由「认领已独占该键」保证：并发批次看到 pending 里已有该键即跳过，
-    // 不会重复入队。
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
-    DedupShardMutexes dedup_mutexes_;
-    ShardedKeySet mark_dedup_{dedup_mutexes_};
-    // Reserve queue capacity while tasks are being submitted, so retries cannot be displaced.
-    ShardedKeySet pending_tasks_{dedup_mutexes_};
     std::deque<ReplicationTask> queue_;
     std::atomic<uint64_t> generation_{0};
 

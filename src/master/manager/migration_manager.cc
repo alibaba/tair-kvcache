@@ -678,6 +678,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     out_ctx.async_operation_id = request.async_operation_id;
     out_ctx.total_bytes = total_bytes;
     out_ctx.is_replica_request = request.is_replica_request;
+    out_ctx.replica_generation = request.replica_generation;
     return EC_OK;
 }
 
@@ -1391,6 +1392,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             ctx.async_credit_active = item.async_credit_active;
             ctx.total_bytes = item.total_bytes;
             ctx.is_replica_request = req.is_replica_request;
+            ctx.replica_generation = req.replica_generation;
             bind_items.push_back(&item);
         }
         if (!rollback_items.empty()) {
@@ -1605,22 +1607,19 @@ void MigrationManager::CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
     FinishCopyTaskAsFailed(ctx, fail_reason, record_completion, notify_replica_failure);
 }
 
-void MigrationManager::SetReplicaTerminalFailureCallback(
-    std::function<void(const std::string &, int64_t, const std::string &)> callback) {
+void MigrationManager::SetReplicaTerminalFailureCallback(ReplicaTerminalFailureCallback callback) {
     std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
     replica_terminal_failure_cb_ = std::move(callback);
 }
 
-void MigrationManager::NotifyReplicaTerminalFailure(const std::string &instance_id,
-                                                    int64_t block_key,
-                                                    const std::string &src_location_id) {
-    std::function<void(const std::string &, int64_t, const std::string &)> callback;
+void MigrationManager::NotifyReplicaTerminalFailure(const CopyTaskContext &ctx) {
+    ReplicaTerminalFailureCallback callback;
     {
         std::lock_guard<std::mutex> lock(replica_terminal_cb_mutex_);
         callback = replica_terminal_failure_cb_;
     }
     if (callback) {
-        callback(instance_id, block_key, src_location_id);
+        callback(ctx.instance_id, ctx.block_key, ctx.src_location_id, ctx.replica_generation);
     }
 }
 
@@ -1665,7 +1664,7 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
     if (ctx.is_replica_request && notify_replica_failure) {
         // 受理后失败：通知触发器释放去重键，让后续读能重新触发复制（受理≠复制成功）。
         // notify_replica_failure=false 的路径（promotion_sync_unconfirmed）副本已存在，不通知。
-        NotifyReplicaTerminalFailure(ctx.instance_id, ctx.block_key, ctx.src_location_id);
+        NotifyReplicaTerminalFailure(ctx);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -2292,7 +2291,7 @@ void MigrationManager::CompleteCancelledTask(const CopyTaskContext &ctx, bool re
     }
     if (ctx.is_replica_request) {
         // 受理后被取消：同样释放去重键，允许后续读重新触发复制。
-        NotifyReplicaTerminalFailure(ctx.instance_id, ctx.block_key, ctx.src_location_id);
+        NotifyReplicaTerminalFailure(ctx);
     }
     if (event_manager_ != nullptr) {
         auto ev = std::make_shared<MigrationCompletedEvent>(ctx.instance_id);
@@ -2406,6 +2405,7 @@ bool MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &reques
     ctx.copy_execution_mode = request.copy_execution_mode;
     ctx.async_operation_id = request.async_operation_id;
     ctx.is_replica_request = request.is_replica_request;
+    ctx.replica_generation = request.replica_generation;
     ctx.state = CopyTaskState::kPreparing;
     // InsertActiveTaskLocked 在同一个 task_mutex_ 临界区内完成存在性检查与插入，避免 check-then-insert 窗口。
     return InsertActiveTaskLocked(std::move(ctx));

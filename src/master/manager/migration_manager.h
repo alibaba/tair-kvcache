@@ -78,6 +78,7 @@ public:
         // 副本复制（后端节点排空窗口内为热 block 加一份副本）：源与目标是同一个 storage，
         // 保留源端、绝不打标。与热层→冷层迁移共用同一套 Copy 流水线，只靠本标记区分额度与指标。
         bool is_replica_request = false;
+        uint64_t replica_generation = 0;
     };
 
     // Copy 提交的 group 级硬上限。BatchSubmit 在短准入锁 + task_mutex_ 内统计 active 并 reserve，
@@ -140,11 +141,10 @@ public:
                                               std::vector<MigrationRequest> requests,
                                               const CopyConcurrencyLimit &copy_limit);
 
-    // 副本复制任务「受理后」到达终态失败/取消时回调 (instance_id, block_key, src_location_id)，
-    // 供 ReplicationTrigger 按源 location 精确释放去重键、让后续读能重新触发；成功不回调
-    // （去重键粘性保留）。回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
-    void
-    SetReplicaTerminalFailureCallback(std::function<void(const std::string &, int64_t, const std::string &)> callback);
+    using ReplicaTerminalFailureCallback =
+        std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
+    // Terminal failure or cancellation carries the original admission generation.
+    void SetReplicaTerminalFailureCallback(ReplicaTerminalFailureCallback callback);
 
     // ---- copy 任务完成回调（监控线程驱动，亦可供测试直接调用） ----
     void OnTaskSuccess(const std::string &instance_id, int64_t block_key);
@@ -381,6 +381,7 @@ private:
         std::string mark_target;         // 提交时 mark 的 target（空=无 mark，用于 match-clear）
         int64_t mark_deadline_ms = 0;    // 提交时 mark 的 deadline（用于 match-clear）
         bool is_replica_request = false; // 副本复制任务：独立并发额度 + 独立指标维度
+        uint64_t replica_generation = 0;
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
     };
 
@@ -512,10 +513,7 @@ private:
     // + cancelled 终态 metric/event/log。仅由 OnTaskSuccess/OnTaskFailed 在认领到 kWasCancelling 时调用。
     void CompleteCancelledTask(const CopyTaskContext &ctx, bool record_completion = true);
 
-    // 受理后终态失败/取消时通知 ReplicationTrigger（若已注册回调）。锁内拷贝、锁外调用，
-    // 避免回调反向拿锁造成死锁。按源 location 精确释放去重键。
-    void
-    NotifyReplicaTerminalFailure(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
+    void NotifyReplicaTerminalFailure(const CopyTaskContext &ctx);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -631,7 +629,7 @@ private:
 
     // 副本受理后终态失败/取消回调（ReplicationTrigger 注册，用于释放去重键）。
     std::mutex replica_terminal_cb_mutex_;
-    std::function<void(const std::string &, int64_t, const std::string &)> replica_terminal_failure_cb_;
+    ReplicaTerminalFailureCallback replica_terminal_failure_cb_;
 
     void UpdateActiveTasksGauge(); // 调用方持有 task_mutex_
     void UpdateMarksActiveGauge(); // best-effort：基于 added-cleared 原子计数
