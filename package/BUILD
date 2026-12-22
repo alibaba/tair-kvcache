@@ -29,12 +29,24 @@ bundle_files(
     prefix = "etc",
 )
 
+filegroup(
+    name = "empty_pre_start_hook",
+    srcs = [],
+)
+
+label_flag(
+    name = "pre_start_hook",
+    build_setting_default = ":empty_pre_start_hook",
+    visibility = ["//visibility:public"],
+)
+
 bundle_files(
     name = "pkg_script",
     srcs = [
         "//package/script:decode_stack_trace_script",
         "//package/script:start_server_script",
         "//package/script:start_server_spectrum_script",
+        ":pre_start_hook",
     ],
     prefix = "bin",
 )
