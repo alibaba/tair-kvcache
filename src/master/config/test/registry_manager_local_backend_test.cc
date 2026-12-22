@@ -12,6 +12,7 @@
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
+#include "src/master/data_storage/test/storage_recovery.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -605,6 +606,7 @@ TEST_F(RegistryManagerLocalBackendTest, TestRecover) {
         ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
 
         // Verify storage recovery
+        ASSERT_TRUE(WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage1", "storage2"}));
         auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
         ASSERT_TRUE(storage1);
         ASSERT_TRUE(storage1->Available());
@@ -674,6 +676,7 @@ TEST_F(RegistryManagerLocalBackendTest, TestRecover) {
         ASSERT_EQ(2, accounts_recover_again.size()) << "Should recover 2 accounts again";
 
         // Verify storage recovery again
+        ASSERT_TRUE(WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage1", "storage2"}));
         auto storage1_again = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
         ASSERT_TRUE(storage1_again);
         ASSERT_TRUE(storage1_again->Available());
@@ -933,6 +936,7 @@ TEST_F(RegistryManagerLocalBackendTest, UnavailableStorageDoesNotBlockRecoveryOr
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     auto manager = registry_manager_->data_storage_manager();
     ASSERT_TRUE(registry_manager_->IsRecoverComplete());
+    ASSERT_TRUE(WaitForStorageOpens(*manager, {"healthy", "offline"}));
     ASSERT_TRUE(manager->GetDataStorageBackend("healthy"));
     EXPECT_FALSE(manager->GetDataStorageBackend("offline"));
     EXPECT_FALSE(manager->ShouldSkipConfirmedMissingDelete("offline"));

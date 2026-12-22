@@ -15,6 +15,7 @@
 #include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
+#include "src/master/data_storage/test/storage_recovery.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -358,6 +359,8 @@ TEST_F(RegistryManagerRedisBackendTest, TestRecover) {
     ASSERT_TRUE(InitRegistryManager());
     {
         ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+        ASSERT_TRUE(
+            WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage1", "storage2", "storage3"}));
         auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
         ASSERT_TRUE(storage1);
         ASSERT_TRUE(storage1->Available());
@@ -424,6 +427,7 @@ TEST_F(RegistryManagerRedisBackendTest, TestRecover) {
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     {
+        ASSERT_TRUE(WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage1", "storage2"}));
         auto storage1 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage1");
         ASSERT_TRUE(storage1);
         ASSERT_FALSE(storage1->Available());
@@ -438,8 +442,7 @@ TEST_F(RegistryManagerRedisBackendTest, TestRecover) {
         ASSERT_EQ("storage2", storage_config2.global_unique_name());
         ASSERT_TRUE(storage_config2.is_available());
         ASSERT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, storage_config2.type());
-        auto storage3 = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage3");
-        ASSERT_FALSE(storage3);
+        ASSERT_FALSE(registry_manager_->data_storage_manager()->GetStorageConfig("storage3"));
 
         auto [ec1, instance_group1] = registry_manager_->GetInstanceGroup(request_context_.get(), "group1");
         ASSERT_EQ(EC_OK, ec1);
@@ -517,6 +520,7 @@ TEST_F(RegistryManagerRedisBackendTest, TestUpdate) {
     ASSERT_TRUE(InitRegistryManager());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     {
+        ASSERT_TRUE(WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage"}));
         auto storage = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage");
         ASSERT_TRUE(storage);
         ASSERT_TRUE(storage->Available());
@@ -558,6 +562,7 @@ TEST_F(RegistryManagerRedisBackendTest, TestUpdate) {
     ASSERT_TRUE(InitRegistryManager());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     {
+        ASSERT_TRUE(WaitForStorageOpens(*registry_manager_->data_storage_manager(), {"storage"}));
         auto storage = registry_manager_->data_storage_manager()->GetDataStorageBackend("storage");
         ASSERT_TRUE(storage);
         ASSERT_TRUE(storage->Available());

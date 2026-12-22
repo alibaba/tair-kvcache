@@ -14,6 +14,7 @@ cc_test(
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
         "//src/master/config:registry_backend",
+        "//src/master/data_storage/test:storage_recovery",
         "@httplib",
     ],
 )
@@ -96,6 +97,7 @@ cc_test(
         "//src/master/common/test:redis_test_environment",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/data_storage/test:storage_recovery",
     ],
 )
 
@@ -109,6 +111,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/data_storage/test:storage_recovery",
     ],
 )
 

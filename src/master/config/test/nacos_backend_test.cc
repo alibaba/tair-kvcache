@@ -24,6 +24,7 @@
 #include "src/master/config/registry_storage_backend_factory.h"
 #include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/test/storage_recovery.h"
 #include "src/master/metrics/metrics_registry.h"
 
 // Simulate Linux suspend without pausing the machine or advancing the
@@ -276,6 +277,7 @@ TEST_F(NacosBackendTest, FailedStorageChangesDoNotPoisonRecovery) {
     EXPECT_EQ(original.ToJsonString(), fields.at("files"));
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     ASSERT_EQ(EC_OK, manager.DoRecover());
+    ASSERT_TRUE(WaitForStorageOpens(*manager.data_storage_manager(), {"files"}));
     auto recovered = manager.data_storage_manager()->GetDataStorageBackend("files");
     ASSERT_TRUE(recovered);
     EXPECT_EQ(original.ToJsonString(), recovered->GetStorageConfig().ToJsonString());
@@ -313,6 +315,7 @@ TEST_F(NacosBackendTest, ConcurrentAddAndUnconfirmedReplacement) {
     EXPECT_FALSE(old->IsOpen());
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     ASSERT_EQ(EC_OK, manager.DoRecover());
+    ASSERT_TRUE(WaitForStorageOpens(*manager.data_storage_manager(), {"files"}));
     auto recovered = manager.data_storage_manager()->GetDataStorageBackend("files");
     ASSERT_TRUE(recovered);
     EXPECT_EQ(next.ToJsonString(), recovered->GetStorageConfig().ToJsonString());
@@ -673,6 +676,7 @@ TEST_F(NacosBackendTest, UnconfirmedStorageDoesNotBlockGroupWrites) {
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     ASSERT_EQ(EC_OK, manager.DoRecover());
     EXPECT_TRUE(manager.GetInstanceGroupConfig("group"));
+    ASSERT_TRUE(WaitForStorageOpens(*manager.data_storage_manager(), {"files"}));
     EXPECT_TRUE(manager.data_storage_manager()->GetDataStorageBackend("files"));
 }
 

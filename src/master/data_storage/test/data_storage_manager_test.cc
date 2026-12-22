@@ -1,7 +1,10 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
@@ -10,6 +13,7 @@
 #include "src/master/data_storage/common_define.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/dummy_backend.h"
+#include "src/master/data_storage/test/storage_recovery.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
 
@@ -146,6 +150,23 @@ public:
 
 namespace {
 struct OpenGate {
+    bool Block() {
+        {
+            std::lock_guard lock(mutex);
+            ++waiting;
+        }
+        entered.notify_one();
+        return released.wait_for(std::chrono::seconds(8)) == std::future_status::ready;
+    }
+
+    // RestoreStorages can return before all of the Open workers have started.
+    bool WaitForBlocked(int count) {
+        std::unique_lock lock(mutex);
+        return entered.wait_for(lock, std::chrono::seconds(2), [&] { return waiting == count; });
+    }
+
+    std::mutex mutex;
+    std::condition_variable entered;
     std::promise<void> resume;
     std::promise<void> retry_exited;
     std::shared_future<void> released = resume.get_future();
@@ -164,8 +185,7 @@ public:
         }
         if (name != "healthy" && name != "retry" && trace == "registry_restore") {
             blocked = gate;
-            ++blocked->waiting;
-            if (blocked->released.wait_for(std::chrono::seconds(8)) != std::future_status::ready) {
+            if (!blocked->Block()) {
                 return EC_TIMEOUT;
             }
         }
@@ -204,6 +224,7 @@ TEST_F(DataStorageManagerTest, RetryLoopExitsAfterRecoveryAndRestartsNextTerm) {
         gate = std::make_shared<OpenGate>();
         manager.RestoreStorages({config});
         ASSERT_TRUE(manager.retry_loop_);
+        ASSERT_TRUE(WaitForStorageOpens(manager, {"retry"}));
         {
             std::unique_lock lock(manager.rw_lock_);
             manager.pending_.at("retry").retry_at = {};
@@ -233,8 +254,9 @@ TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutat
     manager.RestoreStorages(
         {config("delete"), config("update"), config("disable"), config("healthy"), config("retry")});
     EXPECT_LT(Clock::now() - begin, 2s);
+    ASSERT_TRUE(WaitForStorageOpens(manager, {"healthy", "retry"}));
     EXPECT_TRUE(manager.GetDataStorageBackend("healthy"));
-    EXPECT_EQ(3, gate->waiting);
+    ASSERT_TRUE(gate->WaitForBlocked(3)) << gate->waiting;
     EXPECT_EQ(EC_OK, manager.DisableStorage("disable"));
     EXPECT_EQ(EC_OK, manager.UnRegisterStorage("delete"));
     RequestContext ctx("replace");
@@ -264,7 +286,7 @@ TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutat
 
     gate = std::make_shared<OpenGate>();
     manager.RestoreStorages({config("old")});
-    EXPECT_EQ(1, gate->waiting);
+    ASSERT_TRUE(gate->WaitForBlocked(1)) << gate->waiting;
     const auto demote = Clock::now();
     EXPECT_EQ(EC_OK, manager.DoCleanup());
     EXPECT_LT(Clock::now() - demote, 1s);
@@ -280,6 +302,7 @@ TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutat
 TEST_F(DataStorageManagerTest, SaturationIsBoundedAcrossElectionsAndQueuedStaleOpensNeverRun) {
     using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
+    constexpr int kWorkerCount = 16;
     Stub stub;
     stub.set(CreateStorageBackendExtension, NewDelayedBackend);
     gate = std::make_shared<OpenGate>();
@@ -290,11 +313,11 @@ TEST_F(DataStorageManagerTest, SaturationIsBoundedAcrossElectionsAndQueuedStaleO
     };
     DataStorageManager manager(metrics_registry_);
     std::vector<StorageConfig> configs;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < kWorkerCount; ++i) {
         configs.push_back(config("old-" + std::to_string(i)));
     }
     manager.RestoreStorages(configs);
-    EXPECT_EQ(16, gate->waiting);
+    ASSERT_TRUE(gate->WaitForBlocked(kWorkerCount)) << gate->waiting;
     auto begin = Clock::now();
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     // All workers are still in the SDK. The next term fills the bounded queue.
@@ -309,7 +332,7 @@ TEST_F(DataStorageManagerTest, SaturationIsBoundedAcrossElectionsAndQueuedStaleO
     EXPECT_LT(Clock::now() - begin, 2s);
     gate->resume.set_value();
     const auto deadline = Clock::now() + 3s;
-    while (gate->closed < 16 && Clock::now() < deadline) {
+    while (gate->closed < kWorkerCount && Clock::now() < deadline) {
         std::this_thread::sleep_for(5ms);
     }
     {
@@ -322,8 +345,8 @@ TEST_F(DataStorageManagerTest, SaturationIsBoundedAcrossElectionsAndQueuedStaleO
     EXPECT_TRUE(manager.GetDataStorageBackend("healthy"));
     EXPECT_EQ(EC_OK, manager.DoCleanup());
     manager.open_pool_.Stop();
-    EXPECT_EQ(16, gate->waiting);
-    EXPECT_EQ(16, gate->closed);
+    EXPECT_EQ(kWorkerCount, gate->waiting);
+    EXPECT_EQ(kWorkerCount, gate->closed);
     gate.reset();
 }
 
@@ -336,7 +359,7 @@ TEST_F(DataStorageManagerTest, DemotionReturnsButDestructionJoinsRunningOpens) {
     auto spec = std::make_shared<DummyStorageSpec>();
     spec->set_root_path("memory://");
     manager->RestoreStorages({StorageConfig(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, "old", spec)});
-    ASSERT_EQ(1, gate->waiting);
+    ASSERT_TRUE(gate->WaitForBlocked(1)) << gate->waiting;
     ASSERT_EQ(EC_OK, manager->DoCleanup());
     std::promise<void> destroying;
     auto exit = std::async(std::launch::async, [&] {
