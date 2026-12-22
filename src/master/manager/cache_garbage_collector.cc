@@ -349,10 +349,20 @@ void CacheGarbageCollector::ResetWorkerState() noexcept {
     METRICS_(cache_gc, round_duration_ms) = 0;
 }
 
+bool CacheGarbageCollector::CanSelectReplay(const std::string &instance,
+                                            KeyType key,
+                                            const CacheLocation &location,
+                                            SchedulePlanExecutor::DeleteBackendCache &backends) const {
+    return !pending_locations_.count({instance, key, location.id()}) &&
+           !schedule_plan_executor_->IsLocationDeleteActive(instance, key, location.id()) &&
+           schedule_plan_executor_->CanReplayDelete(location, backends);
+}
+
 ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
                                                          InstanceScanEntry &entry,
                                                          MaintenanceScanBatch &out,
-                                                         size_t max_actions) {
+                                                         size_t max_actions,
+                                                         const InstanceGroup *group) {
     out.Clear();
     auto &buffer = entry.buffered_scan;
     if (buffer.keys.empty()) {
@@ -380,6 +390,7 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
     std::set<KeyType> event_report_keys;
     // Do not consume the first target of a new action without a free request slot.
     constexpr unsigned kOrdinary = 1u, kReplay = 2u, kEventReport = 4u;
+    SchedulePlanExecutor::DeleteBackendCache replay_backends;
     unsigned actions = 0;
     size_t action_count = 0;
     while (entry.buffered_key_index < buffer.keys.size() && out.keys.size() < config_.scan_batch_size &&
@@ -403,6 +414,13 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
                                     : location && location->status() == CLS_DELETING ? kReplay
                                                                                      : kOrdinary;
             if (!(actions & action)) {
+                // An ineligible DELETING replica must not split a scan when slots are scarce.
+                if (action == kReplay && max_actions < 3 &&
+                    (!group || !CanSelectReplay(entry.instance_id, key, *location, replay_backends))) {
+                    locations.erase(locations.begin());
+                    ++location_count;
+                    continue;
+                }
                 if (action_count == max_actions) {
                     break;
                 }
@@ -487,7 +505,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
 
         MaintenanceScanBatch batch;
         const std::string scan_cursor = entry.cursor;
-        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch, std::min<size_t>(remaining, 3));
+        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch, std::min<size_t>(remaining, 3), group.get());
         if (ec != EC_OK) {
             RecordOperationError("scan");
             ++entry.scan_failure_count;
@@ -990,9 +1008,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
             const CandidateKey candidate_key{batch.keys[i], location_id};
             if (location->status() == CLS_DELETING) {
-                if (group && !pending_locations_.count({instance_id, batch.keys[i], location_id}) &&
-                    !schedule_plan_executor_->IsLocationDeleteActive(instance_id, batch.keys[i], location_id) &&
-                    schedule_plan_executor_->CanReplayDelete(*location, replay_backends)) {
+                if (group && CanSelectReplay(instance_id, batch.keys[i], *location, replay_backends)) {
                     candidates.emplace(candidate_key,
                                        DeleteCandidate{.location = location,
                                                        .expected_location_value = location->ToJsonString(),
@@ -1345,6 +1361,10 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     });
 
     size_t selected = 0;
+    // All requests in this slice share the same admission window.
+    DeleteDemand combined;
+    combined.adaptive = demand.adaptive;
+    combined.scale = demand.scale;
     std::set<KeyType> event_report_selected_keys;
     for (const auto &[candidate_key, candidate_ptr] : ordered_candidates) {
         const auto &candidate = *candidate_ptr;
@@ -1360,10 +1380,11 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
         auto &admission = schedule_plan_executor_->Deletes();
         auto add_candidate = [&](DeleteDemand &demand) {
             const auto cost = admission.Describe(*candidate.location, instance_id.size(), DeleteSource::GC, {}, demand);
-            if (!admission.TryAppend(DeleteSource::GC, demand, cost)) {
+            if (!admission.TryAppend(DeleteSource::GC, combined, cost)) {
                 RecordCandidateDropped(CandidateReasonName(candidate.reason), "inflight_limit", 1);
                 return false;
             }
+            demand.Add(cost);
             return true;
         };
         if (IsEventReportReason(candidate.reason)) {

@@ -977,6 +977,55 @@ public:
     const DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
 };
 
+TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayUsesTheConditionalOverload) {
+    struct ConditionalOnly : FakeAdaptiveBackend {
+        using FakeAdaptiveBackend::FakeAdaptiveBackend;
+        bool SupportsAdaptiveReclaim() const override { return false; }
+    };
+    auto backend = std::make_shared<ConditionalOnly>("pool");
+    backend->allow_ordinary_delete = false;
+    backend->replies = {{ScriptedReply::kSuccess}};
+    data_storage_manager_->storage_map_["pool"] = backend;
+    const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
+    SetLocation(1, "old", type, {uri}, CLS_DELETING);
+    auto request = Request(1, {"old"}, {});
+    request.replay_deleting = true;
+    auto &admission = executor->Deletes();
+    request.demand.Add(
+        admission.Describe(*Locations(1).at("old"), kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+    request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+    ASSERT_TRUE(request.reservation);
+    ASSERT_FALSE(request.reservation->protocol);
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}}), backend->calls);
+    EXPECT_EQ(0u, backend->ordinary_calls);
+    EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, PartialReplayReturnsUnconfirmedCapacityBeforeTheDelay) {
+    auto backend = Backend("pool", {});
+    SetLocation(1, "first", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"}, CLS_DELETING);
+    SetLocation(1, "second", type, {"pace://pool/2?alloc_generation=1&node_id=1&size=16"}, CLS_DELETING);
+    auto locations = Locations(1);
+    auto &admission = executor->Deletes();
+    DeleteDemand demand;
+    for (const auto &[id, location] : locations) {
+        demand.Add(admission.Describe(*location, kTestInstanceName.size(), DeleteSource::GC, {}, demand));
+    }
+    auto reservation = admission.TryReserve(DeleteSource::GC, demand);
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(2u, admission.used_[1].size.locations);
+    const auto &first = locations.at("first");
+    reservation->RetainReplayTargets({first.get()}, kTestInstanceName.size());
+    EXPECT_EQ(1u, admission.used_[1].size.locations);
+    EXPECT_EQ(8u, admission.used_[1].size.bytes);
+    EXPECT_EQ(1u, admission.buckets_.at("storage/pool").used.locations);
+    EXPECT_EQ(FreeBusyTask::RecordBytes(*first, kTestInstanceName.size()), admission.resources->reserved.load());
+    reservation->Finish();
+    EXPECT_EQ(0u, admission.used_[1].size.locations);
+    EXPECT_EQ(0u, admission.resources->reserved.load());
+}
+
 TEST_F(FreeBusyDeleteTest, ReplayRechecksSnapshotsAndReadOnlyStateBeforeWaitingForReaders) {
     auto backend = Backend("pool", {{ScriptedReply::kSuccess}});
     const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";

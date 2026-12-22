@@ -139,7 +139,7 @@ public:
 `RemoveCache`、写失败回滚与 `RemoveInstance` 经由 `DoLocationDelTask` 的非 `is_reclaim_task` 分支执行物理删除。为防止普通 `Delete` 丢失分配身份误删复用同一地址的新对象，在 `DoLocationDelTask` 非自适应分支内对每个 `storage_unique_name` 按 `backend->SupportsOrdinaryDelete(raw_uri)` 将待删 URI 拆分为两类子批并按原始下标归并结果：
 
 1. **普通子批（`SupportsOrdinaryDelete(raw_uri) == true`）**：调用原有 `backend->Delete(ordinary_uris, trace_id, nullptr)`，返回 `std::vector<ErrorCode>`，既有语义与统计不变。
-2. **带身份子批（`SupportsOrdinaryDelete(raw_uri) == false`）**检查 `Writable()`，调用 `backend->Delete(conditional, trace_id, DataStorageDeleteOptions{can_send})`，保留原分配身份。每个存储批次通过 `GetDataStorageBackend` 持有后端的共享引用，释放注册表锁后发起 I/O，派发前与 `can_send` 中复核任务归属和后端注册身份。`MooncakeBackend` 在删除批次中额外保留客户端引用，避免注销时 `Close()` 提前销毁正在使用的客户端。
+2. **带身份子批（`SupportsOrdinaryDelete(raw_uri) == false`）**检查 `Writable()`，调用 `backend->Delete(conditional, trace_id, DataStorageDeleteOptions{can_send})`，保留原分配身份。每个存储批次通过 `GetDataStorageBackend` 持有后端的共享引用，释放注册表锁后发起 I/O，派发前与 `can_send` 中复核任务归属和后端注册身份。仅支持条件删除的非自适应后端也按此规则执行 GC 重放。`MooncakeBackend` 在删除批次中保留客户端引用，`Close()` 后停止派发剩余的按 key 删除。
 3. **结构化 `DataStorageDeleteResult` 映射与统计规则**：
    - **返回形状不匹配**（`reply.items.size() != conditional.size()`）或后端不可写/缺失：该子批全部视为物理释放失败，任务整体置 `result.status = EC_PARTIAL_OK`，**零项**计入物理删除成功统计，输出单条按存储批次聚合的 `WARN` 日志；
    - **逐项结果判定**：
@@ -178,11 +178,11 @@ public:
 
 `CacheGarbageCollector` 将三类动作解耦为独立的请求槽位管理：
 
-1. **`GetNextMaintenanceBatch` 按剩余请求槽位切片**：将原本的 `bool single_action` 泛化为 `size_t max_actions`（取 `RemainingRequests(DeleteSource::GC, adaptive)` 与 `3` 的较小值）。切片遍历 `buffered_scan` 时统计当前切片已覆盖的动作类别掩码（普通 `delay=0` 物理删除、`CLS_DELETING` 延迟物理删除、`EventReport` 元数据清理）；若纳入下一个 Location 会使动作类别数超过 `max_actions`，则停止本 tick 切片，剩余快照保留在 `buffered_scan` 中由后续 tick 继续消费，不丢失候选、不推进后端游标。
+1. **`GetNextMaintenanceBatch` 按剩余请求槽位切片**：将原本的 `bool single_action` 泛化为 `size_t max_actions`（取 `RemainingRequests(DeleteSource::GC, adaptive)` 与 `3` 的较小值）。请求槽位不足三类时，先排除在途或不支持重放的 `CLS_DELETING`，避免它们切碎扫描批次。切片遍历 `buffered_scan` 时统计当前切片已覆盖的动作类别掩码（普通 `delay=0` 物理删除、`CLS_DELETING` 延迟物理删除、`EventReport` 元数据清理）；若纳入下一个 Location 会使动作类别数超过 `max_actions`，则停止本 tick 切片，剩余快照保留在 `buffered_scan` 中由后续 tick 继续消费，不丢失候选、不推进后端游标。
 2. **`BuildDeleteActions` 候选筛选与优先级**：
    - 新增 `CandidateReason::kStaleDeleting`（指标标签 `"stale_deleting"`）；
    - 对 `location->status() == CLS_DELETING` 的条目依次检查：`group != nullptr` → 不在 GC 本地 `pending_locations_` → `!schedule_plan_executor_->IsLocationDeleteActive(instance_id, block_key, location_id)` → 满足 3.1 的同 host、幂等 URI 与非只读条件；
-   - 同小批内按既有优先级预算选取（最多 `scan_batch_size` 个目标）：
+   - 同一切片的三类请求共同累计需求量，按优先级使用剩余额度，再分别预留和派发（最多 `scan_batch_size` 个目标）：
      `orphan_writing (0) > storage_missing (1) > stale_deleting (2) > event_report_down_host (3) > event_report_recovery_absent_host (4) > event_report_stale_snapshot (5)`；
    - 选中的 `stale_deleting` 目标写入独立的 `actions.deleting_request`，设置 `replay_deleting = true`、`authoritative_read = true` 与完整宽限时间，`expected_location_values` 保存完整 `location->ToJsonString()`，`confirmed_missing_uris` 为空。
 3. **`RunOneTick` 按序提交**：依次尝试提交非空的 `executor_request`（`delay=0`）、`deleting_request`（`delay=delay_ms`）和 `event_report_request`；后序动作提交前再次核对 `RemainingRequests(DeleteSource::GC, adaptive)`，槽位耗尽时记录 `cache_gc.candidate_dropped_count{reason, cause="inflight_limit"}`。
@@ -210,7 +210,7 @@ public:
 1. 先执行 `Sync(keys)` 排空对应队列屏障前的异步写；
 2. 再通过 `persistent_backend_->GetLocationsForMaintenance` 批量读取本次 `stale_deleting` 目标在 Redis 持久层中的实际值；
 3. 持久层返回 `EC_OK` 且完整 `CLS_DELETING` 快照一致，或者返回 `EC_NOENT` 且对象为空时，才允许该目标进入延迟释放。
-4. 若持久层仍为 `CLS_SERVING`、快照不一致或读取失败，则将该目标从 `actual_task` 中剔除并释放其 `ActiveDeleteTracker` 占坑，跳过本次物理释放，留待后续轮次重试。该复核不改动全局异步备份协议，也不影响 `CacheReclaimer` 常态驱逐热路径。
+4. 若持久层仍为 `CLS_SERVING`、快照不一致或读取失败，则将该目标从 `actual_task` 中剔除并释放其 `ActiveDeleteTracker` 占坑，跳过本次物理释放，留待后续轮次重试。有部分目标通过时，在进入延迟队列前按保留项缩减 Location、字节和重试内存预留。该复核不改动全局异步备份协议，也不影响 `CacheReclaimer` 常态驱逐热路径。
 
 #### 3.4.2 严格分离准入快照与最终 `CAD` 快照
 

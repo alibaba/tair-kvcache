@@ -117,6 +117,12 @@ std::vector<ErrorCode> MooncakeBackend::Delete(const std::vector<DataStorageUri>
         result.assign(storage_uris.size(), EC_ERROR);
     } else {
         for (const auto &uri : storage_uris) {
+            // Close unpublishes this client. Finish any RPC already sent, but
+            // do not issue more key-based deletes against the retired storage.
+            if (!IsOpen()) {
+                result.resize(storage_uris.size(), EC_ERROR);
+                break;
+            }
             MooncakeDataStorageItem item = MooncakeDataStorageItem::FromUri(uri);
             ErrorCode_t err = mooncake_client_remove(client.get(), item.key.c_str());
             result.push_back(err == MOONCAKE_ERROR_OK ? EC_OK : EC_ERROR);

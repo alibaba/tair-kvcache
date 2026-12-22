@@ -487,7 +487,10 @@ DeleteReservation::DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
     , owner_(std::move(owner))
     , demand_(std::move(demand))
     , submitted_at_(Clock::now()) {
-    demand_.describe_cache.clear();
+    // A partially confirmed GC replay must reuse the storage identities at admission.
+    if (source != DeleteSource::GC) {
+        demand_.describe_cache.clear();
+    }
     for (const auto &[name, part] : demand_.storages) {
         if (part.adaptive_backend) {
             adaptive_storages_.emplace(name, part.capacity_source);
@@ -681,6 +684,22 @@ void DeleteAdmission::ReleaseLocked(DeleteReservation &lease, const DeleteSize &
     SubSize(used_[Index(lease.source)].size, size);
 }
 
+void DeleteReservation::RetainReplayTargets(const std::vector<const CacheLocation *> &targets, size_t instance_length) {
+    // Only the admission worker owns the reservation until it submits the delayed task.
+    DeleteDemand remaining;
+    remaining.adaptive = adaptive;
+    remaining.scale = demand_.scale;
+    for (const auto *loc : targets) {
+        remaining.Add(owner_->Describe(*loc, instance_length, source, {}, demand_));
+    }
+    std::lock_guard<std::mutex> lock(owner_->mutex_);
+    if (protocol) {
+        protocol->resources->reserved.fetch_sub(protocol->unassigned - remaining.retry_bytes);
+        protocol->unassigned = remaining.retry_bytes;
+    }
+    RetainLocked(std::move(remaining));
+}
+
 // Ordinary targets have already finished physical deletion and CAD. Keep only
 // the adaptive storage batches that can still be outstanding after this worker exits.
 void DeleteReservation::RetainStorageBatches(const std::set<std::string> &names) {
@@ -698,6 +717,10 @@ void DeleteReservation::RetainStorageBatches(const std::set<std::string> &names)
                 {name, it->second.bucket, it->second.size, 0, it->second.capacity_source, it->second.adaptive_backend});
         }
     }
+    RetainLocked(std::move(remaining));
+}
+
+void DeleteReservation::RetainLocked(DeleteDemand remaining) {
     DeleteSize released = demand_.size;
     SubSize(released, remaining.size);
     for (const auto &[key, total] : demand_.buckets) {

@@ -172,7 +172,12 @@ private:
     ErrorCode GetNextMaintenanceBatch(MetaIndexer &indexer,
                                       InstanceScanEntry &entry,
                                       MaintenanceScanBatch &out,
-                                      size_t max_actions);
+                                      size_t max_actions,
+                                      const InstanceGroup *group);
+    bool CanSelectReplay(const std::string &instance,
+                         KeyType key,
+                         const CacheLocation &location,
+                         SchedulePlanExecutor::DeleteBackendCache &backends) const;
     EventReportBackendRoute LookupEventReportBackend(const std::string &instance_id,
                                                       DataStorageType storage_type) const;
     void PollInflightDeletes() noexcept;

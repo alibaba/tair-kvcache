@@ -862,26 +862,70 @@ TEST_F(CacheGarbageCollectorTest, ReplayRequiresOptInForEverySpecAndUsesItsOwnFu
     EXPECT_TRUE(scan().deleting_request.block_keys.empty());
 }
 
+TEST_F(CacheGarbageCollectorTest, OrdinaryAndReplayActionsShareTheLocationBudget) {
+    auto config = DefaultConfig();
+    config.scan_batch_size = 4;
+    DeleteLimits limits;
+    limits.sources[1] = {config.max_inflight_delete_requests, {2, 0}};
+    limits.compatibility_sources[1] = limits.sources[1];
+    executor_ = std::make_shared<SchedulePlanExecutor>(
+        1, meta_indexer_manager_, data_storage_manager_, metrics_registry_, 1, limits);
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
+    auto backend = std::make_shared<DummyBackend>(metrics_registry_);
+    backend->SetSupportsIdempotentDelete(true);
+    storage_backends["files"] = backend;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    CacheLocationMap locations{{"first", MakeStoredLocation("first", CLS_DELETING, type, {"dummy://files/a?size=8"})},
+                               {"second", MakeStoredLocation("second", CLS_DELETING, type, {"dummy://files/b?size=8"})},
+                               {"orphan", MakeLocation("orphan", CLS_WRITING, OldCreateTimeUs(config, 1))}};
+    auto actions = gc->BuildDeleteActions("instance_a",
+                                          MakeBatch("cursor", {7}, {locations}),
+                                          TimestampUtil::GetCurrentTimeUs(),
+                                          group_configs.at("group_a").get());
+    EXPECT_EQ(LocationIdsPerKey{{"orphan"}}, actions.executor_request.location_ids);
+    EXPECT_EQ(LocationIdsPerKey{{"first"}}, actions.deleting_request.location_ids);
+    auto first = executor_->Deletes().TryReserve(DeleteSource::GC, actions.executor_request.demand);
+    ASSERT_TRUE(first);
+    EXPECT_TRUE(executor_->Deletes().TryReserve(DeleteSource::GC, actions.deleting_request.demand));
+}
+
 TEST_F(CacheGarbageCollectorTest, ActionLimitLeavesTheNextClassInTheScanBuffer) {
     auto config = DefaultConfig();
     config.event_report_cleanup_enabled = true;
     config.scan_batch_size = 10;
     auto gc = MakeGc(config);
     PrepareForSingleStep(*gc);
+    const auto group = group_configs.at("group_a");
+    auto backend = std::make_shared<DummyBackend>(metrics_registry_);
+    storage_backends["files"] = backend;
+    const auto target = MakeStoredLocation(
+        "deleting", CLS_DELETING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {"dummy://files/a?size=8"});
+    CacheGarbageCollector::InstanceScanEntry mixed;
+    mixed.buffered_scan = MakeBatch("cursor",
+                                    {1, 2, 3},
+                                    {{{"writing", MakeLocation("writing", CLS_WRITING, 1)}},
+                                     {{"deleting", target}},
+                                     {{"next", MakeLocation("next", CLS_WRITING, 1)}}});
+    MaintenanceScanBatch slice;
+    ASSERT_EQ(EC_OK, gc->GetNextMaintenanceBatch(*dummy_indexer, mixed, slice, 1, group.get()));
+    EXPECT_EQ((KeyVector{1, 2, 3}), slice.keys);
+    EXPECT_TRUE(mixed.buffered_scan.keys.empty());
+    backend->SetSupportsIdempotentDelete(true);
     for (size_t limit : {1u, 2u}) {
         CacheGarbageCollector::InstanceScanEntry entry;
         entry.buffered_scan = MakeBatch(
             "cursor",
             {1, 2, 3},
             {{{"writing", MakeLocation("writing", CLS_WRITING, 1)}},
-             {{"deleting", MakeLocation("deleting", CLS_DELETING, 1)}},
+             {{"deleting", target}},
              {{"event",
                MakeStoredLocation("event", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, {})}}});
         MaintenanceScanBatch out;
-        ASSERT_EQ(EC_OK, gc->GetNextMaintenanceBatch(*dummy_indexer, entry, out, limit));
+        ASSERT_EQ(EC_OK, gc->GetNextMaintenanceBatch(*dummy_indexer, entry, out, limit, group.get()));
         EXPECT_EQ(limit, out.keys.size());
         EXPECT_EQ("cursor", out.next_cursor);
-        ASSERT_EQ(EC_OK, gc->GetNextMaintenanceBatch(*dummy_indexer, entry, out, 2));
+        ASSERT_EQ(EC_OK, gc->GetNextMaintenanceBatch(*dummy_indexer, entry, out, 2, group.get()));
         EXPECT_EQ(3 - limit, out.keys.size());
         EXPECT_TRUE(entry.buffered_scan.keys.empty());
     }
