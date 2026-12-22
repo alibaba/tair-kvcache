@@ -35,6 +35,70 @@ std::pair<std::string_view, int64_t> GetSpecHostPort(const CacheLocation &locati
 }
 } // namespace
 
+void SelectLocationPolicy::PreclassifyDraining(const std::vector<const CacheLocation *> &locations) {
+    if (!classify_draining_batch_ || locations.empty()) {
+        return;
+    }
+    std::vector<std::vector<bool>> flags;
+    classify_draining_batch_(locations, flags);
+    if (flags.size() != locations.size()) {
+        return; // 形状不符：不缓存，访问器退回逐个判定
+    }
+    for (std::size_t i = 0; i < locations.size(); ++i) {
+        if (locations[i] == nullptr) {
+            continue;
+        }
+        if (flags[i].size() != locations[i]->SpecCount()) {
+            flags[i].assign(locations[i]->SpecCount(), false);
+        }
+        draining_cache_[locations[i]->id()] = std::move(flags[i]);
+    }
+}
+
+const std::vector<bool> *SelectLocationPolicy::EnsureDrainingFlags(const CacheLocation &location) const {
+    const auto cached = draining_cache_.find(location.id());
+    if (cached != draining_cache_.end() && cached->second.size() == location.SpecCount()) {
+        return &cached->second;
+    }
+    std::vector<bool> flags;
+    if (classify_draining_batch_) {
+        // 未预分类的入口（如 host cache 路径）退回单元素批量调用，语义一致。
+        const std::vector<const CacheLocation *> one{&location};
+        std::vector<std::vector<bool>> out;
+        classify_draining_batch_(one, out);
+        if (out.size() == 1) {
+            flags = std::move(out[0]);
+        }
+    } else if (is_draining_location_) {
+        is_draining_location_(location, &flags);
+    }
+    if (flags.size() != location.SpecCount()) {
+        flags.assign(location.SpecCount(), false); // 判定不了：保守方向是不动手
+    }
+    // unordered_map 插入不会失效已有元素的引用，故返回指针在后续插入后仍有效。
+    std::vector<bool> &slot = draining_cache_[location.id()];
+    slot = std::move(flags);
+    return &slot;
+}
+
+bool SelectLocationPolicy::IsDrainingForRead(const CacheLocation &location) const {
+    if (!classify_draining_batch_ && !is_draining_location_) {
+        return false;
+    }
+    const std::vector<bool> *flags = EnsureDrainingFlags(location);
+    return std::any_of(flags->begin(), flags->end(), [](bool draining) { return draining; });
+}
+
+bool SelectLocationPolicy::DrainingSpecFlags(const CacheLocation &location, std::vector<bool> &out_flags) const {
+    if (!classify_draining_batch_ && !is_draining_location_) {
+        out_flags.assign(location.SpecCount(), false);
+        return false;
+    }
+    const std::vector<bool> *flags = EnsureDrainingFlags(location);
+    out_flags = *flags;
+    return std::any_of(out_flags.begin(), out_flags.end(), [](bool draining) { return draining; });
+}
+
 CacheLocationConstPtr WeightSLPolicy::SelectForMatch(CacheLocationValueView locations,
                                                      CheckLocDataExistFunc check_loc_data_exist,
                                                      std::vector<std::string> &out_prune_loc_ids) const {

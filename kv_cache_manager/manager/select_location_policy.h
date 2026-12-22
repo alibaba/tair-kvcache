@@ -5,7 +5,9 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "kv_cache_manager/meta/cache_location.h"
 
@@ -23,17 +25,22 @@ public:
         std::function<bool(const CacheLocation &location, std::vector<bool> *out_spec_flags)>;
     // Read preference only: draining replicas remain valid for fallback and are not pruned.
     void SetIsDrainingLocationFunc(IsDrainingLocationFunc check) { is_draining_location_ = std::move(check); }
-    bool IsDrainingForRead(const CacheLocation &location) const {
-        return is_draining_location_ && is_draining_location_(location, nullptr);
+
+    // 可选批量分类器：一次判定一批 location，out_flags 逐项对齐、每项长度为该 location 的
+    // SpecCount()。实现可据此按 storage 归并后端查询——后端可能用锁保护自己的缓存节点态、
+    // 并以共享快照返回，逐 location 调用会把「取快照」的固定开销放大到候选数量级。
+    using ClassifyDrainingBatchFunc = std::function<void(const std::vector<const CacheLocation *> &locations,
+                                                         std::vector<std::vector<bool>> &out_flags)>;
+    void SetClassifyDrainingBatchFunc(ClassifyDrainingBatchFunc classify) {
+        classify_draining_batch_ = std::move(classify);
     }
+    bool WantsDrainingPreclassify() const { return static_cast<bool>(classify_draining_batch_); }
+    // 在候选全集已知处调用一次，把判定缓存到本 policy；之后两个访问器只读缓存。
+    void PreclassifyDraining(const std::vector<const CacheLocation *> &locations);
+
+    bool IsDrainingForRead(const CacheLocation &location) const;
     // 合并用：一次取回该 location 每个 spec 的判定，避免逐 spec 调用。
-    bool DrainingSpecFlags(const CacheLocation &location, std::vector<bool> &out_flags) const {
-        if (!is_draining_location_) {
-            out_flags.assign(location.SpecCount(), false);
-            return false;
-        }
-        return is_draining_location_(location, &out_flags);
-    }
+    bool DrainingSpecFlags(const CacheLocation &location, std::vector<bool> &out_flags) const;
 
     // for match : select best location
     virtual CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
@@ -57,7 +64,15 @@ public:
     virtual ~SelectLocationPolicy() = default;
 
 private:
+    // 未预分类的 location 走这里补算并缓存。policy 每请求新建、只在顺序循环中使用，
+    // 故缓存无需加锁（与 backend 记忆化同一理由）。
+    const std::vector<bool> *EnsureDrainingFlags(const CacheLocation &location) const;
+
     IsDrainingLocationFunc is_draining_location_;
+    ClassifyDrainingBatchFunc classify_draining_batch_;
+    // 按 location id 而非对象地址缓存：候选可能是临时对象，地址会被后续对象复用，
+    // 用指针作键会让新 location 命中上一个对象的判定。
+    mutable std::unordered_map<std::string, std::vector<bool>> draining_cache_;
 };
 
 class WeightSLPolicy : public SelectLocationPolicy {
