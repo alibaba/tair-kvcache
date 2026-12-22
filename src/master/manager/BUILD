@@ -1,6 +1,18 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "replication_audit",
+    hdrs = ["replication_audit.h"],
+    deps = [
+        "//src/master/common:env_util",
+        "//src/master/common:jsonizable",
+        "//src/master/common:logger",
+        "//src/master/common:standard_uri",
+        "//src/master/meta:cache_location",
+    ],
+)
+
+cc_library(
     name = "hash_util",
     hdrs = [
         "hash_util.h",
@@ -16,6 +28,7 @@ cc_library(
         "cache_manager.h",
     ],
     deps = [
+        ":replication_audit",
         "//src/master/meta:meta_indexer",
         ":cache_garbage_collector",
         ":cache_location_view",
@@ -27,6 +40,7 @@ cc_library(
         ":migration_manager",
         ":reclaimer_task_supervisor",
         ":startup_config_loader",
+        ":replication_trigger",
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
@@ -159,6 +173,7 @@ cc_library(
         "meta_searcher_manager.h",
     ],
     deps = [
+        ":replication_audit",
         "//src/master/meta:meta_indexer",
         ":select_location_policy",
         "//src/master/common",
@@ -187,6 +202,7 @@ cc_library(
     srcs = ["migration_manager.cc"],
     hdrs = ["migration_manager.h"],
     deps = [
+        ":replication_audit",
         "//src/master/meta:meta_indexer",
         ":data_storage_selector",
         ":meta_searcher",
@@ -198,6 +214,26 @@ cc_library(
         "//src/master/event/spec_events",
         "//src/master/meta",
         "//src/master/meta:cache_location",
+        "//src/master/metrics:metrics_registry",
+    ],
+)
+
+cc_library(
+    name = "replication_trigger",
+    srcs = ["replication_trigger.cc"],
+    hdrs = ["replication_trigger.h"],
+    deps = [
+        ":replication_audit",
+        ":migration_manager",
+        "//src/master/common",
+        "//src/master/common:env_util",
+        "//src/master/common:loop_thread",
+        "//src/master/common:standard_uri",
+        "//src/master/common:timestamp_util",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:types",
         "//src/master/metrics:metrics_registry",
     ],
 )

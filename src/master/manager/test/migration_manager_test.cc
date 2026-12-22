@@ -635,6 +635,45 @@ public:
             kInstance, block_key, hot_storage, write_file, content, create_time, checksum);
     }
 
+    // 副本复制用例专用：源与目标是同一个 storage，而 BatchSubmit 按 instance/spec/block 生成
+    // dst key。若源 location 也用这个 key，DummyBackend::Create 会返回与源完全相同的 URI，
+    // 失败回滚就会连带删掉源端（Create 忽略 key、每次分配全新目标空间的后端不存在该问题）。
+    // 因此这里给源 location 换一个独立 key，让 src/dst URI 天然不同。
+    std::string CreateReplicationSourceLocation(int64_t block_key,
+                                                const std::string &storage,
+                                                const std::string &tag,
+                                                bool write_file) {
+        auto rc = std::make_shared<RequestContext>("create_replication_source");
+        const std::string key = "replication_src/" + tag + "/" + StringUtil::Uint64ToHex(block_key);
+        auto results = data_storage_manager_->Create(rc.get(), storage, {key}, 4, nullptr);
+        EXPECT_EQ(1u, results.size());
+        EXPECT_EQ(ErrorCode::EC_OK, results[0].first);
+        const DataStorageUri src_uri = results[0].second;
+        if (write_file) {
+            const std::filesystem::path path = src_uri.GetPath();
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::ofstream ofs(path);
+            ofs << "data";
+        }
+        MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kInstance));
+        auto loc =
+            std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                            1,
+                                            std::vector<LocationSpec>{LocationSpec("TP0", src_uri.ToUriString())});
+        std::vector<std::string> ids;
+        EXPECT_EQ(ErrorCode::EC_OK, BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids));
+        EXPECT_EQ(1u, ids.size());
+        std::vector<std::vector<ErrorCode>> cas_results;
+        EXPECT_EQ(
+            ErrorCode::EC_OK,
+            meta_searcher.BatchCASLocationStatus(rc.get(),
+                                                 {block_key},
+                                                 {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}},
+                                                 cas_results));
+        return ids.empty() ? std::string() : ids[0];
+    }
+
     // 查询某 block_key 下某 location_id 的状态，不存在返回 CLS_NOT_FOUND。
     CacheLocationStatus GetLocationStatus(int64_t block_key, const std::string &location_id) {
         auto rc = std::make_shared<RequestContext>("get_status");
@@ -1866,6 +1905,230 @@ TEST_F(MigrationManagerTest, TestSubmitThenSuccessKeepBoth) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
     ASSERT_EQ(2u, LocationCount(block_key));
+}
+
+// 副本复制入口：源与目标是同一个 storage（副本落在其中的不同后端节点）。
+// 入口必须强制 KEEP_BOTH —— 即使调用方传了 DELETE_SOURCE，源端也不能被删。
+TEST_F(MigrationManagerTest, TestSubmitReplicaBatchKeepsSourceOnSameStorage) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_same/"));
+
+    const int64_t block_key = 900;
+    const std::string src_loc = CreateReplicationSourceLocation(block_key, "pace_01", "keep", true);
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";                                      // 同 storage：加副本，不是迁移
+    request.retention = MigrationRetention::MIGRATION_RETENTION_DELETE_SOURCE; // 故意传错，入口必须改写
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = CopySourceSpecs(*src_location);
+    request.src_create_time = src_location->create_time();
+
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    ASSERT_NE(src_loc, dst_loc);
+    ASSERT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+    // 复制流量进独立指标维度，不污染无 tag 的迁移序列。
+    ASSERT_EQ(1u, metrics_registry_->GetCounter("migration.tasks_submitted_total", {{"kind", "replication"}}).Get());
+    ASSERT_EQ(0u, metrics_registry_->GetCounter("migration.tasks_submitted_total").Get());
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
+    // KEEP_BOTH：源端不删，双副本保留。
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+    ASSERT_EQ(2u, LocationCount(block_key));
+    ASSERT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    ASSERT_EQ(1u,
+              metrics_registry_
+                  ->GetCounter("migration.tasks_completed_total", {{"status", "success"}, {"kind", "replication"}})
+                  .Get());
+    ASSERT_EQ(0u, metrics_registry_->GetCounter("migration.tasks_completed_total", {{"status", "success"}}).Get());
+}
+
+// 副本复制跨 storage 的请求必须逐项拒绝：本入口只服务同一 storage 内的副本复制，
+// config/migration_strategy.cc 对 source==target 的校验保持不变。
+TEST_F(MigrationManagerTest, TestSubmitReplicaBatchRejectsCrossStorage) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_cross_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "replication_cross_cold/"));
+
+    const int64_t block_key = 905;
+    const std::string src_loc = CreateReplicationSourceLocation(block_key, "pace_01", "cross", true);
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    auto make_request = [&](const std::string &dst_storage) {
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_location_id = src_loc;
+        request.src_storage_name = "pace_01";
+        request.dst_storage_name = dst_storage;
+        request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        request.src_specs = CopySourceSpecs(*src_location);
+        request.src_create_time = src_location->create_time();
+        return request;
+    };
+
+    const auto results = mgr.SubmitReplicaBatch(
+        "replication", {make_request("cold_01"), make_request("")}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(2u, results.size());
+    ASSERT_EQ(ErrorCode::EC_BADARGS, results[0]);
+    ASSERT_EQ(ErrorCode::EC_BADARGS, results[1]);
+    ASSERT_EQ(0u, mgr.ActiveTaskCount());
+    ASSERT_EQ(1u, LocationCount(block_key)); // 源端未被触碰，也没有目标半成品
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+}
+
+// 副本复制的并发额度独立于真实迁移：迁移任务不占用复制额度，复制任务也不占用迁移 group 额度。
+TEST_F(MigrationManagerTest, TestReplicaConcurrencyIsIndependentFromMigration) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_limit/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "replication_limit_cold/"));
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    auto make_replication_request = [&](int64_t block_key) {
+        const std::string src_loc = CreateReplicationSourceLocation(block_key, "pace_01", "limit", true);
+        const auto src_location = GetLocation(block_key, src_loc);
+        EXPECT_NE(nullptr, src_location);
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_location_id = src_loc;
+        request.src_storage_name = "pace_01";
+        request.dst_storage_name = "pace_01";
+        request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        if (src_location != nullptr) {
+            request.src_specs = CopySourceSpecs(*src_location);
+            request.src_create_time = src_location->create_time();
+        }
+        return request;
+    };
+
+    // 复制额度 2：第三个 block 按背压拒绝。
+    const auto results = mgr.SubmitReplicaBatch(
+        "replication",
+        {make_replication_request(910), make_replication_request(911), make_replication_request(912)},
+        MigrationManager::CopyConcurrencyLimit("", 2));
+    ASSERT_EQ(3u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    ASSERT_EQ(ErrorCode::EC_OK, results[1]);
+    ASSERT_EQ(ErrorCode::EC_OUT_OF_LIMIT, results[2]);
+    ASSERT_EQ(2u, mgr.ActiveReplicaCount());
+
+    // 真实迁移的 group 预算看不到复制任务（复制请求的 group 名恒为空）。
+    ASSERT_EQ(0u, mgr.ActiveTaskCountForGroup("replication_limit_group"));
+    ASSERT_EQ(2u, mgr.ActiveTaskCount());
+
+    // 迁移任务提交后，复制额度也不受它影响。
+    const int64_t migration_block_key = 920;
+    const std::string migration_src = CreateSourceLocation(migration_block_key, "pace_01", true, "data");
+    const auto migration_src_location = GetLocation(migration_block_key, migration_src);
+    ASSERT_NE(nullptr, migration_src_location);
+    MigrationManager::MigrationRequest migration_request;
+    migration_request.instance_group_name = "replication_limit_group";
+    migration_request.instance_id = kInstance;
+    migration_request.block_key = migration_block_key;
+    migration_request.src_location_id = migration_src;
+    migration_request.src_storage_name = "pace_01";
+    migration_request.dst_storage_name = "cold_01";
+    migration_request.src_specs = CopySourceSpecs(*migration_src_location);
+    migration_request.src_create_time = migration_src_location->create_time();
+    const auto migration_results = mgr.BatchSubmit(
+        "migration", {migration_request}, MigrationManager::CopyConcurrencyLimit("replication_limit_group", 1));
+    ASSERT_EQ(1u, migration_results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, migration_results[0]);
+    ASSERT_EQ(1u, mgr.ActiveTaskCountForGroup("replication_limit_group"));
+    ASSERT_EQ(2u, mgr.ActiveReplicaCount());
+
+    // 复制额度仍是 2 已满：再来一个复制请求依旧被拒，迁移不占它的 slot。
+    const auto rejected = mgr.SubmitReplicaBatch(
+        "replication", {make_replication_request(913)}, MigrationManager::CopyConcurrencyLimit("", 2));
+    ASSERT_EQ(1u, rejected.size());
+    ASSERT_EQ(ErrorCode::EC_OUT_OF_LIMIT, rejected[0]);
+}
+
+// 副本复制绝不打 tiered-write 标：目标与源同 storage 时，打标会让写路径
+// HasServingOrWritingLocOnStorage 判成「目标副本已存在」而静默压掉真实写入。
+// 成功与失败两条收尾路径都必须保持无标。
+TEST_F(MigrationManagerTest, TestSubmitReplicaBatchNeverMarksTieredWrite) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_nomark/"));
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    auto submit_replication = [&](int64_t block_key, const std::string &tag, bool write_file) {
+        const std::string src_loc = CreateReplicationSourceLocation(block_key, "pace_01", tag, write_file);
+        EXPECT_FALSE(src_loc.empty());
+        const auto src_location = GetLocation(block_key, src_loc);
+        EXPECT_NE(nullptr, src_location);
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_location_id = src_loc;
+        request.src_storage_name = "pace_01";
+        request.dst_storage_name = "pace_01";
+        request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        if (src_location != nullptr) {
+            request.src_specs = CopySourceSpecs(*src_location);
+            request.src_create_time = src_location->create_time();
+        }
+        const auto results = mgr.SubmitReplicaBatch("replication", {request}, {});
+        EXPECT_EQ(1u, results.size());
+        return std::make_pair(results.empty() ? ErrorCode::EC_ERROR : results[0], src_loc);
+    };
+
+    // 成功收尾：目标提升为 SERVING，源端保留，全程无标。
+    const int64_t ok_block_key = 930;
+    ASSERT_EQ(ErrorCode::EC_OK, submit_replication(ok_block_key, "ok", true).first);
+    const std::string ok_dst_loc = mgr.GetActiveTaskDstLocation(kInstance, ok_block_key);
+    ASSERT_FALSE(ok_dst_loc.empty());
+    mgr.OnTaskSuccess(kInstance, ok_block_key);
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(ok_block_key, ok_dst_loc));
+    ASSERT_TRUE(GetRawTieredWriteTarget(ok_block_key).empty());
+    ASSERT_FALSE(mgr.IsMarkedForTieredWrite(kInstance, ok_block_key));
+
+    // 失败收尾：DispatchMigrationBatch 的「copy 失败回落 mark」不适用于本入口，
+    // 目标半成品被清掉，源端保留，同样无标。
+    const int64_t failed_block_key = 931;
+    const auto failed = submit_replication(failed_block_key, "failed", true);
+    ASSERT_EQ(ErrorCode::EC_OK, failed.first);
+    const std::string failed_dst_loc = mgr.GetActiveTaskDstLocation(kInstance, failed_block_key);
+    ASSERT_FALSE(failed_dst_loc.empty());
+    mgr.OnTaskFailed(kInstance, failed_block_key, ErrorCode::EC_IO_ERROR);
+    ASSERT_TRUE(WaitFor([&]() { return GetLocationStatus(failed_block_key, failed_dst_loc) == CLS_NOT_FOUND; }));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(failed_block_key, failed.second));
+    ASSERT_TRUE(GetRawTieredWriteTarget(failed_block_key).empty());
+    ASSERT_FALSE(mgr.IsMarkedForTieredWrite(kInstance, failed_block_key));
+
+    const auto stats = mgr.GetStats();
+    ASSERT_EQ(0u, stats.marks_added);
+    ASSERT_EQ(0u, stats.marks_cleared);
+    ASSERT_EQ(1u, stats.copy_completed);
+    ASSERT_EQ(1u, stats.copy_failed);
 }
 
 TEST_F(MigrationManagerTest, TestSubmitThenSuccessSourceLost) {

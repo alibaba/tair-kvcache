@@ -5,6 +5,8 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
 #include "src/master/meta/cache_location.h"
 
@@ -14,6 +16,44 @@ using CheckLocDataExistFunc = std::function<bool(const CacheLocation &loc)>;
 
 class SelectLocationPolicy {
 public:
+    using IsDrainingSpecFunc = std::function<bool(DataStorageType, const LocationSpec &)>;
+    // Read preference only: draining replicas remain valid for fallback and are not pruned.
+    void SetIsDrainingSpecFunc(IsDrainingSpecFunc check) { is_draining_spec_ = std::move(check); }
+    bool IsDrainingForRead(DataStorageType type, const LocationSpec &spec) const {
+        return is_draining_spec_ && is_draining_spec_(type, spec);
+    }
+    using DrainingSpecsFunc = std::function<std::vector<int64_t>(const CacheLocation &)>;
+    void SetDrainingSpecsFunc(DrainingSpecsFunc fn) {
+        draining_specs_ = std::move(fn);
+        draining_cache_.clear();
+    }
+    bool HasDrainingReadPreference() const { return bool(draining_specs_) || bool(is_draining_spec_); }
+    bool IsDrainingForRead(const CacheLocation &location, size_t index) const {
+        if (!HasDrainingReadPreference())
+            return false;
+        auto it = draining_cache_.find(&location);
+        if (it == draining_cache_.end()) {
+            std::vector<int64_t> deadlines;
+            if (draining_specs_)
+                deadlines = draining_specs_(location);
+            else {
+                for (size_t i = 0; i < location.SpecCount(); ++i)
+                    deadlines.push_back(IsDrainingForRead(location.type(), location.CopyLocationSpec(i)) ? -1 : 0);
+            }
+            it = draining_cache_.emplace(&location, std::move(deadlines)).first;
+        }
+        return index < it->second.size() && it->second[index] != 0;
+    }
+    bool IsDrainingForRead(const CacheLocation &location) const {
+        if (!HasDrainingReadPreference())
+            return false;
+        for (size_t i = 0; i < location.SpecCount(); ++i)
+            if (IsDrainingForRead(location, i))
+                return true;
+        return false;
+    }
+    void ClearDrainingReadCache() const { draining_cache_.clear(); }
+
     // for match : select best location
     virtual CacheLocationConstPtr SelectForMatch(CacheLocationValueView locations,
                                                  CheckLocDataExistFunc check_loc_data_exist,
@@ -34,6 +74,11 @@ public:
     bool IsSameDataStorage(const CacheLocation &candidate, const CacheLocation &reference) const;
 
     virtual ~SelectLocationPolicy() = default;
+
+private:
+    IsDrainingSpecFunc is_draining_spec_;
+    DrainingSpecsFunc draining_specs_;
+    mutable std::unordered_map<const CacheLocation *, std::vector<int64_t>> draining_cache_;
 };
 
 class WeightSLPolicy : public SelectLocationPolicy {

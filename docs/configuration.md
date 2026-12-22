@@ -159,7 +159,7 @@ kvcm.schedule_plan_executor_thread_count=64
 
 # 分层迁移 Prepare/Copy/cleanup 最多同时占用的共享线程池 worker 数；必须满足
 # 0 < migration_worker_budget < executor_thread_count
-kvcm.schedule_plan_migration_worker_budget=3
+kvcm.schedule_plan_migration_worker_budget=16
 
 # GetHostCacheState 大请求使用的独立有界 metadata query executor。
 # worker_count 包含当前 RPC caller；默认 4 表示 caller + 3 个后台线程，设为 1 可禁用并行。
@@ -337,7 +337,9 @@ KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim
 `kvcm.schedule_plan_executor_thread_count` 是删除、系统任务和分层迁移共同使用的进程级线程池总大小；
 `kvcm.schedule_plan_migration_worker_budget` 是该线程池内同时运行的 Migration Prepare、Copy 和 cleanup
 任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。随包提供的 `default_server_config.conf`
-将迁移预算设为 `3`，代码级迁移预算默认为 `1`。
+与代码级迁移预算均默认为 `16`。排空副本复制也共享这份预算；
+`kvcm.replication.max_concurrency` 应与之配套设置。复制功能默认关闭，详见
+[排空副本复制与审计](develop/replication_audit.md)。
 
 两个参数必须满足：
 

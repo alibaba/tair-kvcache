@@ -46,6 +46,8 @@
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/migration_manager.h"
 #include "src/master/manager/reclaimer_task_supervisor.h"
+#include "src/master/manager/replication_audit.h"
+#include "src/master/manager/replication_trigger.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/startup_config_loader.h"
@@ -213,9 +215,29 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                 probe_result.unknown.insert(batch.storage_locations.begin(), batch.storage_locations.end());
                 return;
             }
+            const bool audit = ReplicationAuditEnabled();
             for (size_t k = 0; k < result.size(); ++k) {
                 if (!result[k]) {
                     probe_result.missing.insert(batch.storage_locations[k]);
+                    // 快路径只给 location 级 miss；审计开启时对该 miss location 的 spec URIs
+                    // 补一次 URI 级 MightExist 填 confirmed_missing_uris（未开审计零开销）。
+                    if (audit && batch.storages[k] != nullptr) {
+                        const LocationSpecStorage *storage = batch.storages[k];
+                        const size_t spec_count = storage->SpecCount();
+                        std::vector<std::string> uri_scratch(spec_count);
+                        std::vector<std::string_view> uris;
+                        uris.reserve(spec_count);
+                        for (size_t i = 0; i < spec_count; ++i) {
+                            uris.push_back(storage->SpecUriView(i, uri_scratch[i]));
+                        }
+                        const std::vector<bool> uri_result = storage_manager.MightExist(name, uris);
+                        auto &missing_uris = probe_result.audit_missing_uris[batch.storage_locations[k]];
+                        for (size_t i = 0; i < uris.size() && i < uri_result.size(); ++i) {
+                            if (!uri_result[i]) {
+                                missing_uris.emplace_back(uris[i]);
+                            }
+                        }
+                    }
                 }
             }
             return;
@@ -232,6 +254,15 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
                 probe_result.unknown.insert(range.first);
             } else if (std::find(result.begin() + begin, result.begin() + end, false) != result.begin() + end) {
                 probe_result.missing.insert(range.first);
+                // 这里拿不到 instance_id，只能用全局开关；实例过滤在记录处生效。
+                if (ReplicationAuditEnabled()) {
+                    auto &missing_uris = probe_result.audit_missing_uris[range.first];
+                    for (size_t i = begin; i < end; ++i) {
+                        if (!result[i]) {
+                            missing_uris.emplace_back(batch.uris[i]);
+                        }
+                    }
+                }
             }
             begin = end;
         }
@@ -757,6 +788,12 @@ CacheManager::~CacheManager() {
         cache_reclaimer_->Stop();
         cache_reclaimer_.reset();
     }
+    if (replication_trigger_) {
+        // 先停打标与复制提交，再让 migration_manager_ / schedule_plan_executor_ 收口：
+        // ReplicationTrigger 持有 MigrationManager 的 shared_ptr，晚于它销毁会把依赖一起拖住。
+        replication_trigger_->Stop();
+        replication_trigger_.reset();
+    }
     reclaimer_task_supervisor_.reset();
     // Background plans capture this CacheManager.  Stop and join their worker
     // threads before member destruction begins.
@@ -836,6 +873,11 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // Invariant: migration_manager_ is always constructed here. Feature enablement is a per
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
+
+    // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
+    // 读热路径钩子只付一次 relaxed load）。它依赖 migration_manager_ 提交，构造顺序不可颠倒。
+    replication_trigger_ = std::make_shared<ReplicationTrigger>(
+        migration_manager_, registry_manager_->data_storage_manager(), metrics_registry_);
 
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
@@ -1387,7 +1429,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   int32_t sw_size,
                                                   KeyVector &query_keys,
                                                   CacheLocationVector &cache_locations,
-                                                  const std::vector<std::string> &requested_specs) const {
+                                                  const std::vector<std::string> &requested_specs,
+                                                  LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     ErrorCode ec = EC_ERROR;
@@ -1401,7 +1444,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                          block_mask,
                                          sw_size,
                                          cache_locations,
-                                         requested_specs);
+                                         requested_specs,
+                                         out_source_candidates);
     } else {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
@@ -1416,7 +1460,8 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                          block_mask,
                                          sw_size,
                                          cache_locations,
-                                         requested_specs);
+                                         requested_specs,
+                                         out_source_candidates);
     }
     return ec;
 }
@@ -1443,18 +1488,23 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                            : KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerPrefixMatch);
     CacheLocationVector cache_locations;
     KeyVector query_keys = keys;
-    ec = PerformCacheLocationQuery(request_context,
-                                   service_metrics_collector,
-                                   meta_searcher.get(),
-                                   instance_id,
-                                   query_type,
-                                   keys,
-                                   tokens,
-                                   block_mask,
-                                   sw_size,
-                                   query_keys,
-                                   cache_locations,
-                                   location_spec_names);
+    // 副本复制旁路：收集真正参与合并的真实候选，按原始 query_keys 逐项对齐。仅当触发器
+    // 运行中且确有 storage 排空时才收集，否则传 nullptr，查询链路完全跳过（零开销）。
+    LocationsPerKey source_candidates;
+    ec = PerformCacheLocationQuery(
+        request_context,
+        service_metrics_collector,
+        meta_searcher.get(),
+        instance_id,
+        query_type,
+        keys,
+        tokens,
+        block_mask,
+        sw_size,
+        query_keys,
+        cache_locations,
+        location_spec_names,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count actual hits (non-empty id), not total returned entries.
     // BatchGet/ReverseRollSW pad misses with empty CacheLocation objects.
@@ -1488,6 +1538,13 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         COPY_METRICS_(service_metrics_collector, manager, get_cache_location_hit_block_counter, hit_counter);
         query_counter += query_count;
         hit_counter += hit_count;
+    }
+    // 副本复制打标：必须在 FilterLocationSpecByName 之前，排空判定要看到完整的 spec 集合；
+    // 也必须在下面 std::move(cache_locations) 交出所有权之前。钩子自身完全非阻塞。
+    // 用真实候选而非 cache_locations：合并结果的 "_merged" id 在元数据里不存在，
+    // 且 QT_PREFIX_MATCH 只返回命中前缀，与 query_keys 并不逐项对齐。
+    if (replication_trigger_) {
+        replication_trigger_->OnCacheLocationBatchServed(instance_id, query_keys, source_candidates, trace_id);
     }
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
@@ -1688,15 +1745,21 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     }
 
     LocationsPerKey locations_per_key;
-    ec = meta_searcher->BatchGetBestLocationByBackend(request_context,
-                                                      query_keys,
-                                                      locations_per_key,
-                                                      policy.get(),
-                                                      backend_selectors,
-                                                      location_spec_names,
-                                                      block_mask,
-                                                      GetRequestCheckLocDataExistFunc(instance_id),
-                                                      GetCheckStorageLocationsExistFunc());
+    // 副本复制旁路：合并结果的 "_merged" id 在元数据里不存在，触发器要用真实候选。
+    // 仅当触发器运行中且确有 storage 排空时才收集，否则传 nullptr，查询函数完全跳过。
+    LocationsPerKey source_candidates;
+    ec = meta_searcher->BatchGetBestLocationByBackend(
+        request_context,
+        query_keys,
+        locations_per_key,
+        policy.get(),
+        backend_selectors,
+        location_spec_names,
+        block_mask,
+        GetRequestCheckLocDataExistFunc(instance_id),
+        GetCheckStorageLocationsExistFunc(),
+        instance_id,
+        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -1722,6 +1785,13 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     std::vector<uint32_t> spec_name_ids;
     for (CacheLocationVector &key_locs : locations_per_key) {
         FillEmptyLocationSpecs(instance_info, spec_name_ids, key_locs);
+    }
+    // 副本复制打标：本入口不经过 GetCacheLocation，需要自己的钩子。同 GetCacheLocation
+    // 一样，必须在逐 key 的 FilterLocationSpecByName 之前（排空判定要看到完整的 spec
+    // 集合），也必须在下面 std::move(key_locs) 交出所有权之前。钩子自身完全非阻塞。
+    // 打标用合并前的真实候选：locations_per_key 里的 "_merged" id 无法回查源 location。
+    if (replication_trigger_) {
+        replication_trigger_->OnCacheLocationBatchServed(instance_id, query_keys, source_candidates, trace_id);
     }
     if (!location_spec_names.empty()) {
         for (size_t i = 0; i < locations_per_key.size(); ++i) {
@@ -2554,6 +2624,17 @@ void CacheManager::JoinCacheGarbageCollector() {
 
 void CacheManager::StartMigrationManager() { migration_manager_->Start(); }
 void CacheManager::StopMigrationManager() { migration_manager_->Stop(); }
+// 两个 facade 都做空指针保护：Init 失败时 leader 回调仍可能被触发。
+void CacheManager::StartReplicationTrigger() {
+    if (replication_trigger_) {
+        replication_trigger_->Start();
+    }
+}
+void CacheManager::StopReplicationTrigger() {
+    if (replication_trigger_) {
+        replication_trigger_->Stop();
+    }
+}
 
 CacheManager::MigrateCacheResult CacheManager::MigrateCache(RequestContext *request_context,
                                                             const std::string &trace_id,
@@ -5808,7 +5889,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                     const BlockMask &block_mask,
                                                     int32_t sw_size,
                                                     CacheLocationVector &cache_locations,
-                                                    const std::vector<std::string> &requested_specs) const {
+                                                    const std::vector<std::string> &requested_specs,
+                                                    LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto policy = genSelectLocationPolicy(request_context, instance_id);
@@ -5817,6 +5899,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
     }
     const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
     const auto check_storage_locations_exist = GetCheckStorageLocationsExistFunc();
+    LocationsPerKey *source_candidates = out_source_candidates;
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
@@ -5826,7 +5909,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                  policy.get(),
                                                  requested_specs,
                                                  check_loc_data_exist,
-                                                 check_storage_locations_exist);
+                                                 check_storage_locations_exist,
+                                                 source_candidates);
         break;
     }
     case QueryType::QT_PREFIX_MATCH: {
@@ -5837,7 +5921,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                         policy.get(),
                                         requested_specs,
                                         check_loc_data_exist,
-                                        check_storage_locations_exist);
+                                        check_storage_locations_exist,
+                                        source_candidates);
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
@@ -5852,7 +5937,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                         policy.get(),
                                                         requested_specs,
                                                         check_loc_data_exist,
-                                                        check_storage_locations_exist);
+                                                        check_storage_locations_exist,
+                                                        source_candidates);
         break;
     }
     default:
@@ -6099,10 +6185,50 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
                                                                             const std::string &instance_id,
                                                                             bool allow_unavailable_storages) const {
     const auto &trace_id = request_context->trace_id();
+    const auto configure_read_preference =
+        [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
+            std::unordered_map<std::string, std::shared_ptr<DataStorageBackend>> draining_backends;
+            for (const auto &name : storage_manager->GetAllStorageNames()) {
+                auto backend = storage_manager->GetDataStorageBackend(name);
+                if (backend && backend->HasDrainingNodes())
+                    draining_backends.emplace(name, std::move(backend));
+            }
+            if (draining_backends.empty())
+                return policy;
+            policy->SetDrainingSpecsFunc([backends = std::move(draining_backends)](const CacheLocation &location) {
+                if (location.type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL &&
+                    location.type() != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD)
+                    return std::vector<int64_t>{};
+                std::string_view name;
+                if (!location.HasSpecs())
+                    return std::vector<int64_t>{};
+                std::string scratch;
+                if (!location.TryGetSpecHostName(0, name) &&
+                    !StandardUri::ExtractHostName(location.SpecUriView(0, scratch), name))
+                    return std::vector<int64_t>{};
+                auto it = backends.find(std::string(name));
+                if (it == backends.end())
+                    return std::vector<int64_t>{};
+                const auto *storage = location.spec_storage();
+                auto deadlines = it->second->GetDrainingDeadlineMsSpecs({storage});
+                if (deadlines.size() == location.SpecCount())
+                    return deadlines;
+                std::vector<std::string> owned;
+                std::vector<std::string_view> uris;
+                owned.reserve(location.SpecCount());
+                uris.reserve(location.SpecCount());
+                for (size_t i = 0; i < location.SpecCount(); ++i)
+                    owned.push_back(location.SpecUriString(i));
+                for (const auto &uri : owned)
+                    uris.push_back(uri);
+                return it->second->GetDrainingDeadlineMs(uris);
+            });
+            return policy;
+        };
     auto all_storages = registry_manager_->data_storage_manager()->GetAllStorageNames();
     auto all_available_storages = registry_manager_->data_storage_manager()->GetAvailableStorages();
     if (all_available_storages.size() >= all_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info == nullptr) {
@@ -6141,13 +6267,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
         }
     }
     if (group_available_storages.size() >= group_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     if (group_available_storages.empty()) {
         if (allow_unavailable_storages) {
             // Host cache queries can still use local and V6D data. An empty
             // named policy excludes every base storage without changing shared weights.
-            return std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{});
+            return configure_read_preference(
+                std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{}));
         }
         request_context->error_tracer()->AddErrorMsg("all storages are unavailable");
         KVCM_INTERVAL_LOG_WARN(10, "all storages are unavailable!");
@@ -6168,14 +6295,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
             size_t idx = static_cast<size_t>(storage->GetType());
             weight_array[idx] = 1;
         }
-        return std::make_unique<DynamicWeightSLPoliy>(weight_array);
+        return configure_read_preference(std::make_unique<DynamicWeightSLPoliy>(weight_array));
     }
 
     NamedStorageWeightedSLPolicy::WeightMap weight_map;
     for (const auto &storage : group_available_storages) {
         weight_map[storage->GetStorageConfig().global_unique_name()] = 1;
     }
-    return std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map));
+    return configure_read_preference(std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map)));
 }
 
 namespace {

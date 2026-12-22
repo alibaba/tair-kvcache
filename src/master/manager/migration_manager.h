@@ -75,6 +75,9 @@ public:
         // Admission snapshot only. Destination admission rereads metadata
         // under the shard lock; this value must never overwrite that result.
         std::string src_cache_key_meta;
+        // 副本复制（后端节点排空窗口内为热 block 加一份副本）：源与目标是同一个 storage，
+        // 保留源端、绝不打标。与热层→冷层迁移共用同一套 Copy 流水线，只靠本标记区分额度与指标。
+        bool is_replica_request = false;
     };
 
     // Copy 提交的 group 级硬上限。BatchSubmit 在短准入锁 + task_mutex_ 内统计 active 并 reserve，
@@ -124,6 +127,24 @@ public:
     // 低层单条接口，当前仅单元测试直接调用；它不接受 group CopyConcurrencyLimit。生产 Admin/Reclaimer
     // 必须通过 DispatchMigrationBatch -> BatchSubmit 进入统一的 group 级原子限流，勿新增生产直调。
     ErrorCode Submit(const std::string &trace_id, MigrationRequest request);
+
+    // 副本复制入口：源与目标是同一个 storage（副本落在其中的不同后端节点），
+    // 保留源端、绝不打标。与热层→冷层迁移共用 BatchSubmit 的原子准入、去重、批量
+    // Create/AddLocation 与回滚，但走独立的并发额度，避免与真实迁移互相蚕食。
+    // 强制 retention=KEEP_BOTH、is_replica_request=true、copy_execution_mode=SYNC；
+    // src_storage_name != dst_storage_name 的项按 EC_BADARGS 逐项拒绝。
+    // copy_limit 只用 max_concurrency：复制任务的 instance_group_name 恒为空，
+    // 额度按「全部复制任务」统计（见 ActiveReplicaCountForGroupUnsafe）。
+    // 返回值与 requests 逐项对齐。
+    std::vector<ErrorCode> SubmitReplicaBatch(const std::string &trace_id,
+                                              std::vector<MigrationRequest> requests,
+                                              const CopyConcurrencyLimit &copy_limit);
+
+    // 副本复制任务「受理后」到达终态失败/取消时回调 (instance_id, block_key, src_location_id)，
+    // 供 ReplicationTrigger 按源 location 精确释放去重键、让后续读能重新触发；成功不回调
+    // （去重键粘性保留）。回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
+    void
+    SetReplicaTerminalFailureCallback(std::function<void(const std::string &, int64_t, const std::string &)> callback);
 
     // ---- copy 任务完成回调（监控线程驱动，亦可供测试直接调用） ----
     void OnTaskSuccess(const std::string &instance_id, int64_t block_key);
@@ -193,6 +214,8 @@ public:
     size_t ActiveTaskCount() const;
     // 按任务提交时记录的 instance group 统计活跃 Copy，用于统一的 group 级硬限流。
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
+    // 副本复制的独立计数：只统计 is_replica_request 的活跃任务，不参与上面的 group 预算。
+    size_t ActiveReplicaCount() const;
     // 仅供诊断/测试；生产 group 并发预算统一使用 ActiveTaskCountForGroup。
     size_t ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const;
     // 取指定 instance 的活跃 copy task block_key 列表（用于 drain 前 BatchCancel）。
@@ -223,11 +246,15 @@ public:
     // - instance_id/block_key：候选 block 的实例作用域与 block id；
     // - loc_map：该 block 当前所有 CacheLocation（来自 MetaSearcher::BatchGetLocation）；
     // - src_storage_name / dst_storage_name：迁移源/目标 storage 的 unique name；
+    // - relax_target_coverage：true 时跳过目标覆盖计算，源 SERVING 存在即 kAccept。
+    //   副本复制的源与目标是同一个 storage，覆盖判断必然命中 kTargetServingExists，
+    //   因此该路径不能复用默认准入。（BatchSubmit 不做准入，本参数只服务 Dispatch 路径。）
     CopyAdmission CheckCopyAdmission(const std::string &instance_id,
                                      int64_t block_key,
                                      const CacheLocationMap &loc_map,
                                      const std::string &src_storage_name,
-                                     const std::string &dst_storage_name) const;
+                                     const std::string &dst_storage_name,
+                                     bool relax_target_coverage = false) const;
 
     // ---- 编排入口（API 触发，供 CacheManager::MigrateCache 薄 facade 调用）----
     // 承载迁移编排本身：候选选择 + location 批查(MetaSearcher) + 逐 block 准入(CheckCopyAdmission)
@@ -272,6 +299,7 @@ public:
         AsyncCopyOptions async_copy_options;
         int64_t mark_timeout_ms = MigrationMarkMethod::kDefaultTimeoutMs;
         bool dedup_marks = false; // true=跳过已打标的 block（reclaimer 用；Admin 显式指定 block 不需要）
+        bool relax_target_coverage = false; // 透传给 CheckCopyAdmission；副本复制用（同 storage 源=目标）
     };
     struct DispatchBatchResult {
         int64_t copy_submitted = 0;
@@ -352,6 +380,7 @@ private:
         uint64_t total_bytes = 0;     // 源端各 spec 字节数之和（取自 uri size 参数）
         std::string mark_target;      // 提交时 mark 的 target（空=无 mark，用于 match-clear）
         int64_t mark_deadline_ms = 0; // 提交时 mark 的 deadline（用于 match-clear）
+        bool is_replica_request = false;               // 副本复制任务：独立并发额度 + 独立指标维度
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
     };
 
@@ -393,8 +422,12 @@ private:
     bool IsSourceLocationServing(const CopyTaskContext &ctx) const;
     void RecordCopySubmission(const CopyTaskContext &ctx, const std::string &trace_id);
     // Pre-submit rollback owns the same cleanup, but is not a submitted task's terminal event.
-    void
-    CompleteCopyTaskAsFailed(const CopyTaskContext &ctx, const std::string &fail_reason, bool record_completion = true);
+    // notify_replica_failure=false 用于「副本已存在」的收尾（如 promotion_sync_unconfirmed）：
+    // 目标已 SERVING、两份副本都保留，不应释放触发器去重键，否则会反复重复复制。
+    void CompleteCopyTaskAsFailed(const CopyTaskContext &ctx,
+                                  const std::string &fail_reason,
+                                  bool record_completion = true,
+                                  bool notify_replica_failure = true);
     void OnTaskFailedInternal(const std::string &instance_id,
                               int64_t block_key,
                               const std::string &fail_reason,
@@ -404,8 +437,10 @@ private:
                                    const std::string &fail_reason,
                                    bool record_completion = true);
     // Release task ownership and record failure without touching either Location.
-    void
-    FinishCopyTaskAsFailed(const CopyTaskContext &ctx, const std::string &fail_reason, bool record_completion = true);
+    void FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
+                                const std::string &fail_reason,
+                                bool record_completion = true,
+                                bool notify_replica_failure = true);
     bool ReserveAsyncCopyCredit(const MigrationRequest &request, uint64_t total_bytes);
     void ReleaseAsyncCopyCredit(const CopyTaskContext &ctx);
 
@@ -432,6 +467,10 @@ private:
     void ProcessExpiredMarks();
     size_t ActiveTaskCountUnsafe() const; // 调用方持有 task_mutex_
     size_t ActiveTaskCountForGroupUnsafe(const std::string &instance_group_name) const; // 调用方持有 task_mutex_
+    // 副本复制专用计数：只统计 is_replica_request 的活跃任务，且要求 group 名相等。
+    // 复制请求的 instance_group_name 恒为空，因此与真实迁移（group 名非空）天然不重叠，
+    // 两条路径各自独立核算额度，互不蚕食。调用方持有 task_mutex_。
+    size_t ActiveReplicaCountForGroupUnsafe(const std::string &instance_group_name) const;
 
     // ---- 活跃任务表操作收口（均要求调用方持有 task_mutex_）----
     // 统一处理"内层 map 空则 erase 外层 + 更新 active gauge"，避免各业务路径重复手写、遗漏。
@@ -472,6 +511,11 @@ private:
     // 取消任务的延迟收尾（monitor 线程，入口不持锁）：删 WRITING 目标（源不动）+ 移除活跃任务
     // + cancelled 终态 metric/event/log。仅由 OnTaskSuccess/OnTaskFailed 在认领到 kWasCancelling 时调用。
     void CompleteCancelledTask(const CopyTaskContext &ctx, bool record_completion = true);
+
+    // 受理后终态失败/取消时通知 ReplicationTrigger（若已注册回调）。锁内拷贝、锁外调用，
+    // 避免回调反向拿锁造成死锁。按源 location 精确释放去重键。
+    void
+    NotifyReplicaTerminalFailure(const std::string &instance_id, int64_t block_key, const std::string &src_location_id);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -576,6 +620,18 @@ private:
     Counter m_marks_consumed_total_;
     Counter m_marks_expired_total_; // 超时过期清除的 mark（与 consumed 区分：浪费 vs 有效消费）
     Counter m_mark_query_errors_total_;
+
+    // 副本复制（kind="replication"）维度：与上面无 tag 的迁移序列互斥累加，
+    // 因此按 name 求和仍是总量，不会重复计数。复制绝不打标，故没有 marks_* 序列。
+    Counter m_replication_tasks_submitted_total_;
+    Counter m_replication_tasks_completed_success_;
+    Counter m_replication_tasks_completed_failed_;
+    Counter m_replication_tasks_completed_cancelled_;
+    Counter m_replication_copy_bytes_total_;
+
+    // 副本受理后终态失败/取消回调（ReplicationTrigger 注册，用于释放去重键）。
+    std::mutex replica_terminal_cb_mutex_;
+    std::function<void(const std::string &, int64_t, const std::string &)> replica_terminal_failure_cb_;
 
     void UpdateActiveTasksGauge(); // 调用方持有 task_mutex_
     void UpdateMarksActiveGauge(); // best-effort：基于 added-cleared 原子计数

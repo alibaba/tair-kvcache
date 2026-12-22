@@ -644,7 +644,7 @@ void ServerConfig::UpdateDefaultConfig() {
     leader_elector_lease_ms_ = 10000;
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
-    schedule_plan_migration_worker_budget_ = 1;
+    schedule_plan_migration_worker_budget_ = 16;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;

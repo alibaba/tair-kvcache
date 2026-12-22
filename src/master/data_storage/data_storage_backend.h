@@ -312,6 +312,40 @@ public:
     virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
         return std::vector<bool>(storages.size(), true);
     }
+
+    // 是否存在正在排空（draining）的节点。可选能力，默认 false：绝大多数后端没有排空概念。
+    // 同 GetDrainingDeadlineMs，只能读缓存态，禁止网络 / 磁盘 I/O。
+    virtual bool HasDrainingNodes() const { return false; }
+
+    // 逐 URI 给出其所在节点的排空截止时间，下标与 storage_uris 一一对应：
+    //   0   该 URI 的节点未在排空，或者后端无法给出判定；
+    //   >0  正在排空，值为绝对截止时间（epoch ms）；
+    //   -1  正在排空，但后端无法给出截止时间（未上报该字段）。
+    // 与 MightExist 相同的延迟约束：实现只能返回内存中的缓存态，禁止网络 / 磁盘 I/O，
+    // 禁止等待后台刷新，因为本函数在读热路径上被调用。storage_uris 中的 view 仅在本次
+    // 同步调用期间有效，返回后不得保留，也不得被异步回调捕获。
+    // 保守方向与 MightExist 相反：答不上来时必须返回全 0（含义是「不要动手」）。
+    // MightExist 无法保证低延迟时倾向全 true，而这里误报会触发真实的副本拷贝，
+    // 漏报只是少一层保护，代价不对称。
+    virtual std::vector<int64_t> GetDrainingDeadlineMs(const std::vector<std::string_view> &storage_uris) {
+        return std::vector<int64_t>(storage_uris.size(), 0);
+    }
+
+    // 是否支持直接按 spec 查排空截止时间。支持的后端自己读 spec 里的节点标识，
+    // 调用方因此不必为每个 spec 重组 URI（紧凑存储的重组是纯开销）。
+    virtual bool SupportsGetDrainingDeadlineMsSpecs() const noexcept { return false; }
+
+    // 返回每个 spec 一个截止时间，按 storages 顺序展平（每个 storage 的 spec 按下标序）。
+    // 取值与延迟约束同 GetDrainingDeadlineMs：0=未排空 / 判定不了；>0=绝对 epoch-ms 截止；
+    // -1=排空但截止时间未知；只读内存缓存态，禁止网络 / 磁盘 I/O。指针仅在本次同步调用
+    // 期间有效，返回后不得保留。误报会触发真实拷贝，答不上来时必须保守（不动手）。
+    // 默认返回空而非按 spec 数填 0：本头文件只前向声明 LocationSpecStorage（同
+    // MightExistSpecs，data_storage 层不依赖 meta 层），此处取不到 SpecCount()。
+    // 空结果即「判定不了」，调用方按长度不符回退到 URI 路径，保守方向不变。
+    virtual std::vector<int64_t> GetDrainingDeadlineMsSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        (void)storages;
+        return {};
+    }
     virtual std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &storage_uris) = 0;
     virtual std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) = 0;
 
