@@ -147,6 +147,7 @@ public:
 namespace {
 struct OpenGate {
     std::promise<void> resume;
+    std::promise<void> retry_exited;
     std::shared_future<void> released = resume.get_future();
     std::atomic<int> waiting{0};
     std::atomic<int> closed{0};
@@ -184,6 +185,37 @@ std::shared_ptr<DataStorageBackend> NewDelayedBackend(const DataStorageType &,
     return std::make_shared<DelayedBackend>(metrics);
 }
 } // namespace
+
+TEST_F(DataStorageManagerTest, RetryLoopExitsAfterRecoveryAndRestartsNextTerm) {
+    using namespace std::chrono_literals;
+    Stub stub;
+    stub.set(CreateStorageBackendExtension, +[](const DataStorageType &type, std::shared_ptr<MetricsRegistry> metrics) {
+        // The first attempt is created on the caller, the second on the retry loop.
+        if (++gate->waiting == 2) {
+            gate->retry_exited.set_value_at_thread_exit();
+        }
+        return NewDelayedBackend(type, std::move(metrics));
+    });
+    DataStorageManager manager(metrics_registry_);
+    auto spec = std::make_shared<DummyStorageSpec>();
+    spec->set_root_path("memory://");
+    StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, "retry", spec);
+    for (int term = 0; term < 2; ++term) {
+        gate = std::make_shared<OpenGate>();
+        manager.RestoreStorages({config});
+        ASSERT_TRUE(manager.retry_loop_);
+        {
+            std::unique_lock lock(manager.rw_lock_);
+            manager.pending_.at("retry").retry_at = {};
+        }
+        ASSERT_EQ(std::future_status::ready, gate->retry_exited.get_future().wait_for(2s));
+        EXPECT_TRUE(manager.GetDataStorageBackend("retry"));
+        EXPECT_EQ(2, gate->waiting);
+        EXPECT_EQ(EC_OK, manager.DoCleanup());
+        EXPECT_FALSE(manager.retry_loop_);
+    }
+    gate.reset();
+}
 
 TEST_F(DataStorageManagerTest, BlockedOpenCannotHoldPromotionOrPublishAfterMutation) {
     using namespace std::chrono_literals;

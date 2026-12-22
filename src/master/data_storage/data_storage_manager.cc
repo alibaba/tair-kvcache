@@ -237,8 +237,6 @@ void DataStorageManager::InstallStorage(PreparedStorage &&prepared) {
     storage_map_[config.global_unique_name()].swap(prepared.backend);
 }
 
-DataStorageManager::~DataStorageManager() { StopRetries(); }
-
 void DataStorageManager::RestoreStorages(const std::vector<StorageConfig> &configs) {
     std::unique_lock lock(rw_lock_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
@@ -247,13 +245,15 @@ void DataStorageManager::RestoreStorages(const std::vector<StorageConfig> &confi
     }
     RetryPending(deadline);
     if (!pending_.empty()) {
-        retry_thread_ = std::thread([this] {
-            std::unique_lock guard(rw_lock_);
-            while (!pending_.empty() &&
-                   !retry_cv_.wait_for(guard, std::chrono::milliseconds(100), [this] { return stopping_; })) {
+        retry_loop_ = LoopThread::CreateWhile(
+            [this] {
+                std::unique_lock guard(rw_lock_);
                 RetryPending(std::chrono::steady_clock::now());
-            }
-        });
+                return !pending_.empty();
+            },
+            100'000,
+            "StorageRetry",
+            true);
     }
 }
 
@@ -294,20 +294,6 @@ void DataStorageManager::RetryPending(std::chrono::steady_clock::time_point dead
     }
 }
 
-void DataStorageManager::StopRetries() {
-    {
-        std::unique_lock guard(rw_lock_);
-        stopping_ = true;
-        pending_.clear();
-    }
-    retry_cv_.notify_all();
-    if (retry_thread_.joinable()) {
-        retry_thread_.join();
-    }
-    std::unique_lock guard(rw_lock_);
-    stopping_ = false;
-}
-
 ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
     if (pending_.erase(name)) {
@@ -334,8 +320,9 @@ ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
 }
 
 ErrorCode DataStorageManager::DoCleanup() {
-    StopRetries();
+    retry_loop_.reset(); // Join before taking the lock used by the callback.
     std::unique_lock<std::shared_mutex> lock(rw_lock_);
+    pending_.clear();
     KVCM_LOG_INFO("data storage manager start cleanup");
     ErrorCode result = EC_OK;
 
