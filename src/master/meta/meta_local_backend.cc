@@ -14,6 +14,7 @@
 #include "src/master/common/logger.h"
 #include "src/master/common/memory_util.h"
 #include "src/master/common/standard_uri.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/data_storage/storage_config.h"
 
@@ -575,36 +576,32 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
         return EC_BADARGS;
     }
 
-    // Parse capacity, num_shard_bits, and sample_times from storage_uri.
-    // Fall back to defaults if the URI is empty, invalid, or missing parameters.
-    size_t capacity = META_LOCAL_BACKEND_DEFAULT_CAPACITY;
-    int32_t num_shard_bits = META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS;
+    StandardUri uri;
+    const auto &storage_uri = config->GetStorageUri();
+    if (!storage_uri.empty() && (!uri.Parse(storage_uri) || !uri.Valid())) {
+        KVCM_LOG_ERROR("invalid storage URI for local index, instance[%s]", instance_id.c_str());
+        return EC_BADARGS;
+    }
+    const auto &budget = config->GetCacheBudget();
+    const auto sizing = budget ? std::optional<MetaCacheSizing>{budget->sizing()} : ResolveMetaCacheSizing(uri);
+    if (!sizing) {
+        return EC_BADARGS;
+    }
+    const auto capacity = sizing->capacity_mib;
+    const auto num_shard_bits = sizing->shard_bits;
     int32_t num_item_mutex_shard_bits = META_LOCAL_BACKEND_DEFAULT_NUM_ITEM_MUTEX_SHARD_BITS;
     sample_times_ = META_LOCAL_BACKEND_DEFAULT_SAMPLE_TIMES;
-
-    const std::string &storage_uri = config->GetStorageUri();
-    if (!storage_uri.empty()) {
-        StandardUri uri = StandardUri::FromUri(storage_uri);
-        if (uri.Valid()) {
-            // capacity mb
-            uri.GetParamAs("capacity", capacity);
-            uri.GetParamAs("num_shard_bits", num_shard_bits);
-            uri.GetParamAs("num_item_mutex_shard_bits", num_item_mutex_shard_bits);
-            uri.GetParamAs("sample_times", sample_times_);
-        } else {
-            KVCM_LOG_ERROR("invalid storage uri[%s]", storage_uri.c_str());
-            return EC_BADARGS;
-        }
-    }
-    if (capacity <= 0 || capacity > std::numeric_limits<size_t>::max() / kBytesPerMiB || num_shard_bits < 0 ||
-        num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 || sample_times_ <= 0) {
+    uri.GetParamAs("num_item_mutex_shard_bits", num_item_mutex_shard_bits);
+    uri.GetParamAs("sample_times", sample_times_);
+    if (capacity == 0 || capacity > std::numeric_limits<size_t>::max() / kBytesPerMiB || num_shard_bits < 0 ||
+        num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 || sample_times_ == 0) {
         KVCM_LOG_ERROR("invalid local backend parameters, capacity[%lu] num_shard_bits[%d] "
-                       "num_item_mutex_shard_bits[%d] sample_times[%zu], storage uri[%s]",
+                       "num_item_mutex_shard_bits[%d] sample_times[%zu], instance[%s]",
                        capacity,
                        num_shard_bits,
                        num_item_mutex_shard_bits,
                        sample_times_,
-                       storage_uri.c_str());
+                       instance_id.c_str());
         return EC_BADARGS;
     }
 
@@ -676,6 +673,9 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                   num_shard_bits,
                   num_item_mutex_shard_bits,
                   sample_times_);
+    if (budget) {
+        budget->Bind(cache_);
+    }
     return EC_OK;
 }
 

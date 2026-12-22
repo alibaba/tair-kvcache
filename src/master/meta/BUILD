@@ -180,6 +180,7 @@ cc_library(
         "common.h",
     ],
     deps = [
+        "//src/master/config:meta_cache_sizing",
     ],
 )
 
@@ -242,6 +243,7 @@ cc_library(
         "//src/master/common:memory_util",
         "//src/master/common:standard_uri",
         "//src/master/common:string_util",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )

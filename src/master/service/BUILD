@@ -37,6 +37,7 @@ cc_library(
     hdrs = ["server_config.h"],
     deps = [
         "//src/master/common",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/manager:cache_garbage_collector",
         "//src/master/metrics:metrics_reporter_factory",
         "//src/master/metrics:prometheus_exporter",

@@ -1,8 +1,13 @@
 #include "src/master/config/registry_manager.h"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <utility>
 
+#include "src/master/common/cgroup_memory.h"
+#include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/string_util.h"
@@ -11,10 +16,12 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
+#include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/config/registry_storage_backend_factory.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
-#include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
 
@@ -153,7 +160,150 @@ bool RegistryManager::ValidateAutomaticQuota(const InstanceGroup &group, std::st
     return true;
 }
 
+namespace {
+std::shared_ptr<MetaIndexerConfig> LocalIndexConfig(const InstanceGroup &group) {
+    const auto cache = group.cache_config();
+    const auto index = cache ? cache->meta_indexer_config() : nullptr;
+    const auto backend = index ? index->GetMetaStorageBackendConfig() : nullptr;
+    if (!backend || (backend->GetStorageType() != "local" && backend->GetStorageType() != "cached")) {
+        return nullptr;
+    }
+    return index;
+}
+
+std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std::string &error, bool stored) {
+    const auto &raw = config.GetMetaStorageBackendConfig()->GetStorageUri();
+    StandardUri uri;
+    if (!raw.empty() && (!uri.Parse(raw) || !uri.Valid())) {
+        error = "invalid local index storage URI";
+        return std::nullopt;
+    }
+    if (!ValidateCapacityQuery(raw, error, stored)) {
+        return std::nullopt;
+    }
+    return stored ? ParseStoredSizingPolicy(uri, error) : ParseSizingPolicy(uri, error);
+}
+
+std::optional<MetaCacheSizing> GroupSizing(const MetaIndexerConfig &config,
+                                           std::optional<uint64_t> limit,
+                                           std::string &error,
+                                           bool stored) {
+    const auto policy = GroupPolicy(config, error, stored);
+    return policy ? CalculateSizing(*policy, limit, error) : std::nullopt;
+}
+
+const MetaCacheBudget *InstanceBudget(const InstanceInfo &instance) {
+    const auto &index = instance.runtime_index_config();
+    const auto backend = index ? index->GetMetaStorageBackendConfig() : nullptr;
+    return backend ? backend->GetCacheBudget().get() : nullptr;
+}
+
+uint64_t AddBytes(uint64_t current, uint64_t bytes) {
+    return current + std::min(bytes, std::numeric_limits<uint64_t>::max() - current);
+}
+} // namespace
+
+std::optional<MetaCacheSizing> RegistryManager::GetGroupCacheSizing(const InstanceGroup &group) const {
+    const auto config = LocalIndexConfig(group);
+    std::string error;
+    return config ? GroupPolicy(*config, error, /*stored=*/true) : std::nullopt;
+}
+
+std::optional<MetaCacheSizing> RegistryManager::GetInstanceCacheSizing(const InstanceInfo &instance) const {
+    const auto *budget = InstanceBudget(instance);
+    return budget ? budget->LiveSizing() : std::nullopt;
+}
+
+bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group, std::string &error) const {
+    const auto config = LocalIndexConfig(group);
+    if (!config) {
+        return true;
+    }
+    const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
+    return GroupSizing(*config, limit, error, /*stored=*/false).has_value();
+}
+
+// Called under mutex_ before writing either registry record. Publish the reservation
+// with the instance, then use the exact same sizing when the LRU is built outside the lock.
+bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
+                                               InstanceInfo &instance,
+                                               std::string &error) const {
+    const auto config = LocalIndexConfig(group);
+    if (!config) {
+        // Pin remote-only backends too. A concurrent group update must not substitute an
+        // unbudgeted local backend between admission and index creation.
+        const auto cache = group.cache_config();
+        instance.set_runtime_index_config(cache ? cache->meta_indexer_config() : nullptr);
+        return true;
+    }
+    const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
+    const auto sizing = GroupSizing(*config, limit, error, /*stored=*/true);
+    if (!sizing) {
+        return false;
+    }
+    bool any_auto = sizing->capacity_auto;
+    uint64_t serving = 0;
+    uint64_t reserved = 0;
+    const auto count_budget = [&](const InstanceInfo &info, bool retired) {
+        const auto *budget = InstanceBudget(info);
+        if (!budget) {
+            return;
+        }
+        if (const auto capacity = budget->LiveCapacityBytes()) {
+            serving = AddBytes(serving, *capacity);
+        } else if (!retired) {
+            reserved = AddBytes(reserved, budget->sizing().capacity_mib * kCacheMiB);
+        } else {
+            // Retrying registry cleanup cannot recreate a retired index.
+            return;
+        }
+        any_auto |= budget->sizing().capacity_auto;
+    };
+    for (const auto &[_, active] : instance_infos_) {
+        count_budget(*active, /*retired=*/false);
+    }
+    for (const auto &[_, pending] : removing_instance_infos_) {
+        count_budget(*pending.info, pending.retired);
+    }
+    const uint64_t requested = sizing->capacity_mib * kCacheMiB;
+    const auto existing = AddBytes(serving, reserved);
+    const auto total = AddBytes(existing, requested);
+    if (!limit && any_auto) {
+        error = "cannot verify automatic cache budgets without a finite cgroup limit, "
+                "set a limit or use fixed capacities";
+        return false;
+    }
+    if (limit && total > CapacityBytes(*limit, max_total_capacity_ratio_)) {
+        std::ostringstream message;
+        message << "LRU capacity budget exceeded (OOM risk): existing=" << existing / kCacheMiB
+                << " MiB (serving=" << serving / kCacheMiB << ", reserved=" << reserved / kCacheMiB
+                << "), requested=" << sizing->capacity_mib << " MiB, total=" << total / kCacheMiB
+                << " MiB, allowed=" << CapacityBytes(*limit, max_total_capacity_ratio_) / kCacheMiB
+                << " MiB, container=" << *limit / kCacheMiB
+                << " MiB, max_total_capacity_ratio=" << max_total_capacity_ratio_
+                << ". Reduce capacity_ratio or fixed capacity and rebuild existing indexes to apply changes.";
+        if (any_auto) {
+            error = message.str();
+            return false;
+        }
+        KVCM_LOG_WARN(
+            "allowing fixed capacity for instance[%s]: %s", instance.instance_id().c_str(), message.str().c_str());
+    }
+    auto prepared = std::make_shared<MetaIndexerConfig>(*config);
+    auto backend = std::make_shared<MetaStorageBackendConfig>(*config->GetMetaStorageBackendConfig());
+    backend->SetCacheBudget(std::make_shared<MetaCacheBudget>(*sizing));
+    prepared->SetMetaStorageBackendConfig(backend);
+    instance.set_runtime_index_config(std::move(prepared));
+    return true;
+}
+
 bool RegistryManager::Init() {
+    if (metrics_registry_) {
+        additional_instance_registration_attempts_ =
+            metrics_registry_->GetCounter("registry.additional_instance_registration_attempts_total");
+        // Export zero before the first conflict so monitoring can observe the first increment.
+        additional_instance_registration_attempts_ += 0;
+    }
     data_storage_manager_.reset(new DataStorageManager(metrics_registry_));
     storage_ = RegistryStorageBackendFactory::CreateAndInitStorageBackend(registry_storage_uri_);
     if (!storage_) {
@@ -270,6 +420,13 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     if (instance_group_configs_.find(instance_group_name) != instance_group_configs_.end()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_EXIST, "create instance group failed: instance group already existed");
     }
+    if (!ValidateCacheSizingUnsafe(instance_group, invalid_fields)) {
+        if (validation_error) {
+            *validation_error += invalid_fields;
+        }
+        PREFIX_LOG_G(WARN, "%s", invalid_fields.c_str());
+        return EC_BADARGS;
+    }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
@@ -309,6 +466,13 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
                                        current_version,
                                        instance_group.version(),
                                        iter->second->version());
+    }
+    if (!ValidateCacheSizingUnsafe(instance_group, invalid_fields)) {
+        if (validation_error) {
+            *validation_error += invalid_fields;
+        }
+        PREFIX_LOG_G(WARN, "%s", invalid_fields.c_str());
+        return EC_BADARGS;
     }
     // save to storage backend
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
@@ -388,6 +552,22 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         }
         return EC_OK;
     }
+    if (instance_list_unavailable_ || pending_recovery_ids_.count(instance_id) != 0) {
+        request_context->error_tracer()->AddErrorMsg("cannot register instance while its recovery is pending");
+        return EC_ERROR;
+    }
+    // Repeated registrations of the same ID returned above. Count attempts before admission,
+    // including those rejected by the process-wide capacity check.
+    if (!instance_infos_.empty() || !removing_instance_infos_.empty()) {
+        const bool pending = instance_infos_.empty();
+        const auto &existing_id = pending ? removing_instance_infos_.begin()->first : instance_infos_.begin()->first;
+        ++additional_instance_registration_attempts_;
+        PREFIX_LOG_I(INFO,
+                     "additional_instance_registration group[%s] existing_instance[%s] existing_state[%s]",
+                     instance_group.c_str(),
+                     existing_id.c_str(),
+                     pending ? "removing" : "active");
+    }
     auto instance_info = std::make_shared<InstanceInfo>(instance_group_iter->second->global_quota_group_name(),
                                                         instance_group,
                                                         instance_id,
@@ -416,6 +596,12 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
             request_context->error_tracer()->AddErrorMsg("instance group has incompatible removal pending");
             return EC_CONFIG_ERROR;
         }
+    }
+    std::string sizing_error;
+    if (!PrepareIndexConfigUnsafe(*instance_group_iter->second, *instance_info, sizing_error)) {
+        PREFIX_LOG_I(ERROR, "registration rejected: %s", sizing_error.c_str());
+        request_context->error_tracer()->AddErrorMsg(sizing_error);
+        return EC_BADARGS;
     }
     // Keep the full info out of the shared instance index.
     auto ec = UpsertRegistryField(instance_id, instance_id, instance_info.get());
@@ -543,6 +729,62 @@ RegistryManager::GetInstanceGroup(RequestContext *request_context, const std::st
     }
     std::shared_ptr<const InstanceGroup> instance_group = iter->second;
     return {EC_OK, instance_group};
+}
+
+ErrorCode RegistryManager::PrepareIndexCreation(RequestContext *request_context,
+                                                const std::string &instance_id,
+                                                InstanceInfoConstPtr &instance,
+                                                std::shared_ptr<const InstanceGroup> &group,
+                                                bool removing) {
+    std::unique_lock lock(mutex_);
+    const auto active = instance_infos_.find(instance_id);
+    const auto pending = removing_instance_infos_.find(instance_id);
+    if (removing ? pending == removing_instance_infos_.end() || pending->second.retired
+                 : active == instance_infos_.end()) {
+        request_context->error_tracer()->AddErrorMsg("instance not registered for index creation");
+        return EC_ERROR;
+    }
+    auto &current = removing ? pending->second.info : active->second;
+    const auto it = instance_group_configs_.find(current->instance_group_name());
+    if (it == instance_group_configs_.end() || !it->second->cache_config()) {
+        request_context->error_tracer()->AddErrorMsg("instance group cache config unavailable");
+        return EC_ERROR;
+    }
+    group = it->second;
+    if (!current->runtime_index_config()) {
+        // Retry against the current group, under the same budget lock as a new registration.
+        auto retry = std::make_shared<InstanceInfo>(*current);
+        std::string error;
+        if (!PrepareIndexConfigUnsafe(*group, *retry, error)) {
+            request_context->error_tracer()->AddErrorMsg(error);
+            return EC_BADARGS;
+        }
+        if (!retry->runtime_index_config()) {
+            request_context->error_tracer()->AddErrorMsg("missing index config");
+            return EC_ERROR;
+        }
+        current = std::move(retry);
+    }
+    instance = current;
+    return EC_OK;
+}
+
+void RegistryManager::ReleaseFailedIndex(const InstanceInfoConstPtr &instance) {
+    std::unique_lock lock(mutex_);
+    const auto &id = instance->instance_id();
+    const auto active = instance_infos_.find(id);
+    const auto pending = removing_instance_infos_.find(id);
+    if (active == instance_infos_.end() && pending == removing_instance_infos_.end()) {
+        return;
+    }
+    auto &current = active != instance_infos_.end() ? active->second : pending->second.info;
+    if (current != instance) {
+        return;
+    }
+    // Readers may still hold the old snapshot. Never mutate it in place.
+    auto failed = std::make_shared<InstanceInfo>(*current);
+    failed->set_runtime_index_config(nullptr);
+    current = std::move(failed);
 }
 
 InstanceInfoConstPtr RegistryManager::GetInstanceInfo(RequestContext *request_context, const std::string &instance_id) {
@@ -766,9 +1008,12 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
     std::map<std::string, std::string> value_map;
     auto ec = storage_->Load(kRegistryInstanceKey, value_map);
     if (ec != EC_OK && ec != EC_NOENT) {
+        instance_list_unavailable_ = true;
         KVCM_LOG_WARN("load registry instance info failed, will retry later");
         return 1;
     }
+    instance_list_unavailable_ = false;
+    pending_recovery_ids_.clear();
     for (const auto &[id, val] : value_map) {
         // Recovery is incremental: runtime registration/removal owns any already-loaded id.
         // Preserve its object identity and pending-removal phase across partial-recovery retries.
@@ -776,6 +1021,7 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
         if (instance_infos_.count(id) != 0 || removing_instance_infos_.count(id) != 0) {
             continue;
         }
+        pending_recovery_ids_.insert(id);
         if (val == id + kRegistryRetiredSuffix) {
             ec = DeleteRegistryField(id, id);
             if (ec == EC_OK) {
@@ -783,6 +1029,8 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             }
             if (ec != EC_OK) {
                 ++error_count;
+            } else {
+                pending_recovery_ids_.erase(id);
             }
             continue;
         }
@@ -804,6 +1052,20 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
             ++error_count;
             continue;
         }
+        const auto group = instance_group_configs_.find(instance_info->instance_group_name());
+        // Defer until the group is available. Publishing an unbudgeted instance
+        // would make the next incremental recovery skip its admission check.
+        if (group == instance_group_configs_.end()) {
+            KVCM_LOG_WARN("cannot restore instance[%s] before its group is available", id.c_str());
+            ++error_count;
+            continue;
+        }
+        std::string error;
+        if (!PrepareIndexConfigUnsafe(*group->second, *instance_info, error)) {
+            KVCM_LOG_ERROR("cannot restore cache budget for instance[%s]: %s", id.c_str(), error.c_str());
+            ++error_count;
+            continue;
+        }
         if (instance_info->state() == InstanceInfo::State::kDeleting) {
             auto &pending = removing_instance_infos_[id];
             if (!pending.info) {
@@ -813,6 +1075,7 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
         } else if (removing_instance_infos_.count(id) == 0) {
             instance_infos_[id] = std::move(instance_info);
         }
+        pending_recovery_ids_.erase(id);
     }
     return error_count;
 }
@@ -895,6 +1158,8 @@ ErrorCode RegistryManager::DoCleanup() {
     instance_group_configs_.clear();
     instance_infos_.clear();
     removing_instance_infos_.clear();
+    pending_recovery_ids_.clear();
+    instance_list_unavailable_ = false;
     accounts_.clear();
 
     KVCM_LOG_INFO("registry manager cleanup completed");

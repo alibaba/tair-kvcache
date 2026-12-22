@@ -416,9 +416,21 @@ message GetInstanceGroupRequest {
     string name = 2; // instance group name
 }
 
+// Read-only local index sizing. Group queries omit automatic values. Instance
+// queries include the active LRU limit (not usage) and the initialized shard bits.
+message CacheSizing {
+    bool capacity_auto = 1;
+    bool num_shard_bits_auto = 2;
+    oneof capacity_mib_presence { uint64 capacity_mib = 3; }
+    oneof num_shard_bits_presence { int32 num_shard_bits = 4; }
+    oneof capacity_ratio_presence { double capacity_ratio = 5; } // Only for automatic capacity.
+    double max_total_capacity_ratio = 6;
+}
+
 message GetInstanceGroupResponse {
     CommonResponseHeader header = 1;
     InstanceGroup instance_group = 2;
+    CacheSizing cache_sizing = 3;
 }
 
 message ListInstanceGroupRequest { string trace_id = 1; }
@@ -572,6 +584,7 @@ message GetInstanceInfoRequest {
 message GetInstanceInfoResponse {
     CommonResponseHeader header = 1;
     InstanceInfo instance_info = 2;
+    CacheSizing cache_sizing = 3;
 }
 
 message ListInstanceInfoRequest {

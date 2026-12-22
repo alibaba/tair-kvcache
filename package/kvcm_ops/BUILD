@@ -90,6 +90,12 @@ py_test(
 )
 
 py_test(
+    name = "cache_sizing_test",
+    srcs = ["test/cache_sizing_test.py"],
+    deps = [":kvcm_ops_lib"],
+)
+
+py_test(
     name = "ListInstanceTest",
     srcs = ["test/list_instance_test.py"],
     main = "test/list_instance_test.py",
