@@ -199,17 +199,45 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
 
 
 class UpdateInstanceGroupTest(unittest.TestCase):
-    def test_update_preserves_memory_primary(self):
-        response = _get_response()
-        storage = response["instance_group"]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
-        storage.update(storage_type="cached", storage_uri="redis://backup:6379/?persistent_type=async_redis",
-                       memory_primary=True, force_deleting_async_enqueue=False)
+    def _update_user_data(self, response):
         with patch("sys.argv", ["prog", "--name", "g1", "--user_data", "changed"]), \
              patch.object(update_instance_group, "http_post") as post:
             post.side_effect = [response, {"header": {"status": {"code": "OK"}}}]
             update_instance_group.main()
             updated = post.call_args_list[1].args[2]["instance_group"]
-            self.assertEqual(storage, updated["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"])
+            self.assertEqual("changed", updated["user_data"])
+            return updated
+
+    def test_update_preserves_migration_config(self):
+        migration = {
+            "copy_max_concurrency": 4,
+            "copy_max_inflight_bytes": "12884901888",
+            "strategies": [{
+                "source_storage_name": "nfs_01",
+                "target_storage_name": "cold_ssd",
+                "trigger_threshold": 0.7,
+                "method_configs": {"copy": {"enabled": True}, "mark": {"enabled": False}},
+                "retention": "MIGRATION_RETENTION_KEEP_BOTH",
+            }],
+        }
+        for config in (migration, {}):
+            with self.subTest(config=config):
+                response = _get_response()
+                response["instance_group"]["cache_config"]["migration_config"] = config
+                updated = self._update_user_data(response)
+                self.assertEqual(config, updated["cache_config"]["migration_config"])
+
+    def test_update_omits_missing_migration_config(self):
+        updated = self._update_user_data(_get_response())
+        self.assertNotIn("migration_config", updated["cache_config"])
+
+    def test_update_preserves_memory_primary(self):
+        response = _get_response()
+        storage = response["instance_group"]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        storage.update(storage_type="cached", storage_uri="redis://backup:6379/?persistent_type=async_redis",
+                       memory_primary=True, force_deleting_async_enqueue=False)
+        updated = self._update_user_data(response)
+        self.assertEqual(storage, updated["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"])
 
     def _run_update(self, server_buckets, *extra_args):
         with patch("sys.argv", ["prog", "--name", "g1", *extra_args]), \
