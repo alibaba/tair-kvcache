@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/string_util.h"
@@ -1448,6 +1449,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             release_preparing(*item);
         }
 
+        std::vector<CacheLocationCopyRequest> sync_requests;
+        std::vector<BatchCopyItem *> sync_items;
         // ---- phase 3b: 逐项补齐提交快照、转 kRunning、提交 executor ----
         for (auto *item : bind_items) {
             if (!item->eligible || !item->target_bound) {
@@ -1506,60 +1509,72 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             copy_req.src_uris = std::move(item->src_uris);
             copy_req.dst_uris = std::move(item->dst_uris);
 
-            std::future<PlanExecuteResult> future;
-            bool native_async = false;
-            if (ctx.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
-                auto async_submit =
-                    schedule_plan_executor_->SubmitAsyncCopy(copy_req, ctx.async_operation_id, req.async_copy_options);
-                future = std::move(async_submit.future);
-                if (!async_submit.submit_result.accepted) {
-                    if (async_submit.submit_result.acceptance_unknown) {
-                        OnTaskUnknown(ctx.instance_id,
-                                      ctx.block_key,
-                                      async_submit.submit_result.detail.empty() ? "copy_submit_acceptance_unknown"
-                                                                                : async_submit.submit_result.detail,
-                                      false);
-                    } else {
-                        OnTaskFailedInternal(ctx.instance_id,
-                                             ctx.block_key,
-                                             async_submit.submit_result.detail.empty()
-                                                 ? "copy_submit_rejected"
-                                                 : async_submit.submit_result.detail,
-                                             false);
-                    }
-                    item->MarkFailed(async_submit.submit_result.status);
-                    continue;
-                }
-                native_async = true;
-                RecordCopySubmission(ctx, trace_id);
-            } else {
-                future = schedule_plan_executor_->Submit(copy_req);
+            if (ctx.copy_execution_mode != MigrationCopyExecutionMode::ASYNC_REQUIRED) {
+                copy_req.total_bytes = ctx.total_bytes;
+                sync_requests.push_back(std::move(copy_req));
+                sync_items.push_back(item);
+                continue;
             }
-            if (!future.valid()) {
-                if (native_async) {
-                    // accepted=true means the remote operation may already be
-                    // running.  Losing the completion channel is not a safe
-                    // failure; ordinary Delete must enforce safe allocation lifetime.
-                    OnTaskUnknown(ctx.instance_id, ctx.block_key, "copy_submit_invalid_future_after_acceptance");
+            auto async_submit =
+                schedule_plan_executor_->SubmitAsyncCopy(copy_req, ctx.async_operation_id, req.async_copy_options);
+            auto future = std::move(async_submit.future);
+            if (!async_submit.submit_result.accepted) {
+                if (async_submit.submit_result.acceptance_unknown) {
+                    OnTaskUnknown(ctx.instance_id,
+                                  ctx.block_key,
+                                  async_submit.submit_result.detail.empty() ? "copy_submit_acceptance_unknown"
+                                                                            : async_submit.submit_result.detail,
+                                  false);
                 } else {
-                    CompleteCopyTaskAsFailed(ctx, "copy_submit_invalid_future", false);
+                    OnTaskFailedInternal(ctx.instance_id,
+                                         ctx.block_key,
+                                         async_submit.submit_result.detail.empty() ? "copy_submit_rejected"
+                                                                                   : async_submit.submit_result.detail,
+                                         false);
                 }
+                item->MarkFailed(async_submit.submit_result.status);
+                continue;
+            }
+            RecordCopySubmission(ctx, trace_id);
+            if (!future.valid()) {
+                // Acceptance does not prove that the remote writer drained.
+                OnTaskUnknown(ctx.instance_id, ctx.block_key, "copy_submit_invalid_future_after_acceptance");
                 item->MarkFailed(EC_ERROR);
                 continue;
             }
-
-            if (!native_async) {
-                RecordCopySubmission(ctx, trace_id);
-            }
             {
                 std::lock_guard<std::mutex> lock(pending_mutex_);
-                PendingCopy pending{
-                    ctx.instance_id, ctx.block_key, copy_req.src_uris.size(), std::move(future), native_async};
-                pending_copies_.push_back(std::move(pending));
+                pending_copies_.push_back(
+                    {ctx.instance_id, ctx.block_key, copy_req.src_uris.size(), std::move(future), true});
             }
             pending_cv_.notify_one();
 
             item->result = EC_OK;
+        }
+        const auto batch_gas =
+            std::clamp<int32_t>(EnvUtil::GetEnv<int32_t>("KVCM_MIGRATION_COPY_BATCH_MAX_GAS", 32), 1, 32);
+        const auto batch_bytes =
+            std::max<int64_t>(1, EnvUtil::GetEnv<int64_t>("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", 8LL * 1024 * 1024));
+        auto sync_futures = schedule_plan_executor_->SubmitCopyBatch(sync_requests, batch_gas, batch_bytes);
+        for (size_t i = 0; i < sync_items.size(); ++i) {
+            auto &item = *sync_items[i];
+            auto &ctx = item.context;
+            if (!sync_futures[i].valid()) {
+                CompleteCopyTaskAsFailed(ctx, "copy_batch_invalid_future", false);
+                item.MarkFailed(EC_ERROR);
+                continue;
+            }
+            RecordCopySubmission(ctx, trace_id);
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                pending_copies_.push_back({ctx.instance_id,
+                                           ctx.block_key,
+                                           sync_requests[i].src_uris.size(),
+                                           std::move(sync_futures[i]),
+                                           false});
+            }
+            pending_cv_.notify_one();
+            item.result = EC_OK;
         }
     } // if (!add_block_keys.empty())
 
@@ -1618,7 +1633,9 @@ void MigrationManager::RecordCopySubmission(const CopyTaskContext &ctx, const st
 void MigrationManager::CompleteCopyTaskAsUnknown(const CopyTaskContext &ctx,
                                                  const std::string &fail_reason,
                                                  bool record_completion) {
-    stat_async_copy_unknown_.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
+        stat_async_copy_unknown_.fetch_add(1, std::memory_order_relaxed);
+    }
     // UNKNOWN is not proof of drain. Submit one ordinary deletion attempt;
     // PACE must protect any allocation still used by I/O. Released Copy credit
     // does not imply that the target allocation has been freed.
@@ -2221,9 +2238,9 @@ void MigrationManager::MonitorLoop() {
                                        .terminal = false,
                                        .safe_to_reuse_dst = false};
         }
-        if (result.status == EC_OK && (!cell.native_async || (result.terminal && result.safe_to_reuse_dst))) {
+        if (result.status == EC_OK && result.terminal && result.safe_to_reuse_dst) {
             OnTaskSuccess(cell.instance_id, cell.block_key);
-        } else if (cell.native_async && (!result.terminal || !result.safe_to_reuse_dst)) {
+        } else if (!result.terminal || !result.safe_to_reuse_dst) {
             OnTaskUnknown(cell.instance_id, cell.block_key, result.error_message);
         } else {
             OnTaskFailed(cell.instance_id, cell.block_key, result.status);
