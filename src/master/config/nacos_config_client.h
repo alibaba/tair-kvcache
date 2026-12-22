@@ -11,6 +11,7 @@ namespace kv_cache_manager {
 // version denotes create-only, never an unconditional publish.
 class NacosConfigClient {
 public:
+    static constexpr size_t kMaxContentBytes = 100 * 1024;
     struct Record {
         std::string content;
         std::string version;

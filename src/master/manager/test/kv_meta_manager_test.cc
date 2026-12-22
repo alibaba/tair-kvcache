@@ -1157,6 +1157,22 @@ TEST_F(KvMetaManagerTest, RegistrySeparatesBothRegistrationOrdersAndPendingRemov
     EXPECT_EQ(EC_CONFIG_ERROR, ordinary("default", "ordinary-during-removal"));
 }
 
+TEST_F(KvMetaManagerTest, RecoveryRejectsPreviouslyMixedGroup) {
+    // Emulate a legacy snapshot containing a registration hidden by a lost response.
+    auto ordinary = std::make_shared<InstanceInfo>("",
+                                                   "default",
+                                                   "ordinary",
+                                                   16,
+                                                   std::vector<LocationSpecInfo>{{"block", 16}},
+                                                   ModelDeployment{},
+                                                   std::vector<LocationSpecGroup>{},
+                                                   0);
+    registry_manager_->instance_infos_.emplace("ordinary", ordinary);
+    EXPECT_EQ(EC_CONFIG_ERROR, manager_->DoRecover());
+    registry_manager_->instance_infos_.erase("ordinary");
+    EXPECT_EQ(EC_OK, manager_->DoRecover());
+}
+
 TEST_F(KvMetaManagerTest, RegistryAtomicallyRejectsConcurrentMixedRegistration) {
     const auto [ec, group] = registry_manager_->GetInstanceGroup(&context_, "default");
     ASSERT_EQ(EC_OK, ec);

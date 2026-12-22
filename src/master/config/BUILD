@@ -66,6 +66,7 @@ cc_library(
         "registry_storage_backend_factory.h",
     ],
     deps = [
+        ":instance_info",
         ":lease",
         ":nacos_config_client",
         "//src/master/common",
