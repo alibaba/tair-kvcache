@@ -60,6 +60,30 @@ TEST_F(ServiceImplBaseTest, FailedLocalLeaseCheckRejectsOnlyLeaderRequests) {
     service.WaitForAllLeaderOnlyRequestsToComplete();
 }
 
+TEST_F(ServiceImplBaseTest, RequestGateChecksTheAdmittedTermBeforeAnElectionTick) {
+    RequestGateForTest service;
+    int64_t now = 1;
+    auto lease = std::make_shared<Lease>([&] { return now; });
+    lease->Grant(1, 10);
+    service.EnableLeaderOnlyRequests(LeaseTerm(lease));
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
+    now = 10;
+    EXPECT_FALSE(service.AcceptingLeaderRequests());
+    EXPECT_FALSE(service.Begin());
+    lease->Grant(2, 20);
+    EXPECT_FALSE(service.AcceptingLeaderRequests());
+    EXPECT_FALSE(service.Begin()); // The previous promotion is still installed.
+    service.EnableLeaderOnlyRequests(LeaseTerm(lease));
+    EXPECT_TRUE(service.AcceptingLeaderRequests());
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
+    lease->Revoke();
+    EXPECT_FALSE(service.Begin());
+    ASSERT_TRUE(service.Begin(false));
+    service.Finish(false);
+}
+
 TEST_F(ServiceImplBaseTest, ClosingGateRejectsNewRequestsAndDrainsAcceptedRequests) {
     RequestGateForTest service;
     ASSERT_TRUE(service.Begin());

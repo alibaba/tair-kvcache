@@ -43,6 +43,7 @@ cc_library(
     srcs = ["server_config.cc"],
     hdrs = ["server_config.h"],
     deps = [
+        "//src/master/config:nacos_config",
         "//src/master/common",
         "//src/master/manager:cache_garbage_collector",
         "//src/master/metrics:metrics_reporter_factory",
@@ -77,6 +78,7 @@ cc_library(
         "//src/master/common",
         "//src/master/common:build_version",
         "//src/master/common:loop_thread",
+        "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
         "//src/master/event:event_publisher",
@@ -160,6 +162,7 @@ cc_library(
     deps = [
         ":grpc_wrapper",
         "//src/master/common",
+        "//src/master/config:lease",
     ],
 )
 

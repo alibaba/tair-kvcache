@@ -73,9 +73,8 @@ ErrorCode MooncakeBackend::DoOpen(const StorageConfig &storage_config, const std
         return EC_ERROR;
     }
 
-    static std::random_device rd;
-    static std::mt19937_64 rng(rd());
-    static std::uniform_int_distribution<std::uint64_t> dis;
+    std::mt19937_64 rng(std::random_device{}());
+    std::uniform_int_distribution<std::uint64_t> dis;
     const std::uint64_t rand_val = dis(rng);
 
     std::stringstream regenerate_local_hostname;
@@ -118,6 +117,7 @@ ErrorCode MooncakeBackend::Close() {
         available_thread_.join();
     }
     SetAvailable(false);
+    KVCM_LOG_INFO("close mooncake backend");
     return EC_OK;
 }
 

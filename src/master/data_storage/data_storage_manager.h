@@ -1,16 +1,20 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
+#include "src/master/common/lite_thread_pool.h"
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/data_storage/data_storage_backend.h"
 
@@ -23,7 +27,6 @@ class DataStorageManager {
 public:
     DataStorageManager() = delete;
     explicit DataStorageManager(std::shared_ptr<MetricsRegistry> metrics_registry);
-    ~DataStorageManager() = default;
 
     DataStorageManager(const DataStorageManager &) = delete;
     DataStorageManager &operator=(const DataStorageManager &) = delete;
@@ -48,6 +51,21 @@ public:
     ErrorCode DisableStorage(const std::string &name);
     ErrorCode
     RegisterStorage(RequestContext *request_context, const std::string &name, const StorageConfig &storage_config);
+    // A prepared backend is never visible before installation. Dropping it
+    // closes the candidate, swapping it closes the previous backend instead.
+    struct PreparedStorage {
+        PreparedStorage() = default;
+        PreparedStorage(const PreparedStorage &) = delete;
+        PreparedStorage &operator=(const PreparedStorage &) = delete;
+        ~PreparedStorage();
+        std::shared_ptr<DataStorageBackend> backend;
+    };
+    ErrorCode PrepareStorage(RequestContext *ctx, const StorageConfig &config, PreparedStorage &prepared);
+    void InstallStorage(PreparedStorage &&prepared);
+    // A valid persisted configuration remains manageable while Open is retried.
+    void RestoreStorages(const std::vector<StorageConfig> &configs);
+    std::optional<StorageConfig> GetStorageConfig(const std::string &name) const;
+
     ErrorCode UnRegisterStorage(const std::string &name);
     ErrorCode DoCleanup();
 
@@ -109,12 +127,29 @@ public:
 private:
     std::shared_ptr<DataStorageBackend> CreateStorageBackend(const DataStorageType &type);
     std::string ToString(DataStorageType type);
+    struct Opening {
+        PreparedStorage candidate;
+        std::future<ErrorCode> result;
+    };
+    std::shared_ptr<Opening> StartOpen(const StorageConfig &config, const std::string &trace);
+    void RetryPending(std::chrono::steady_clock::time_point deadline);
+    ErrorCode SetEnabled(const std::string &name, bool enabled);
 
 private:
     mutable std::shared_mutex rw_lock_;
     // stroage unique name -> storage_backend
     std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // Each attempt belongs to one entry. Erasing it cancels queued work and discards late results.
+    struct Pending {
+        StorageConfig config;
+        std::shared_ptr<Opening> opening;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    // Destruction stops retries, drops pending attempts, then joins the Open workers.
+    LiteThreadPool open_pool_{16, 16};
+    std::map<std::string, Pending> pending_;
+    std::shared_ptr<LoopThread> retry_loop_;
 };
 
 } // namespace kv_cache_manager

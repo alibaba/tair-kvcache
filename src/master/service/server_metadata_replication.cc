@@ -17,8 +17,8 @@
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/manager/cache_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/meta/meta_rocks_backend.h"
@@ -475,7 +475,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
     std::error_code error;
     if (!storages.empty() || StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() != "redis" ||
         !std::filesystem::is_regular_file(config_.startup_config(), error) ||
-        !StartupConfigLoader::Read(config_.startup_config(), startup)) {
+        !startup.Load(config_.startup_config())) {
         KVCM_INTERVAL_LOG_WARN(100, "empty metadata registry requires shared Redis and explicit startup config");
         return false;
     }
@@ -844,7 +844,7 @@ void Server::RefreshMetadataRole() {
             return;
         }
         if (!registry_manager_->IsRecoverComplete() &&
-            (registry_manager_->DoRecoverOnce() != EC_OK || !registry_manager_->IsRecoverComplete())) {
+            (registry_manager_->LoadStandbyRegistry() != EC_OK || !registry_manager_->IsRecoverComplete())) {
             metadata_campaign_eligible_.store(false);
             leader_elector_->SetCampaignEnabled(false);
             return;
@@ -867,7 +867,7 @@ void Server::RefreshMetadataRole() {
                 // Both processes may have read the empty registry before the winner registered the first instance.
                 RequestContext context("metadata-bootstrap-standby");
                 if (!registry_manager_->GetInstanceInfo(&context, origins.front().instance_id)) {
-                    hot = registry_manager_->DoRecoverOnce() == EC_OK;
+                    hot = registry_manager_->LoadStandbyRegistry() == EC_OK;
                 }
             }
             hot = hot && cache_manager_->ValidateHotReplica(origins) == EC_OK;
@@ -994,6 +994,7 @@ ErrorCode Server::GetReadyMetadataNode(NodeEndpointInfo &node_info) {
 }
 
 bool Server::PromoteMetadataPrimary() {
+    const auto term = leader_elector_->CurrentTerm();
     const auto epoch = leader_elector_->CurrentLeaseEpoch();
     const auto previous_role = metadata_role_.exchange(MetadataRole::kPromoting);
     metadata_recovery_attempt_active_.store(false);
@@ -1077,6 +1078,9 @@ bool Server::PromoteMetadataPrimary() {
                 activation.handoff_id = roster.handoff->id;
             }
         }
+        if (registry_manager_->ActivateReplica(term) != EC_OK) {
+            return fail();
+        }
         if (adopted) {
             const auto validation = cache_manager_->ValidateHotReplica(origins, true);
             if (validation != EC_OK) {
@@ -1104,15 +1108,15 @@ bool Server::PromoteMetadataPrimary() {
             AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK) {
             return fail();
         }
-        if (registry_manager_->DoRecoverOnce() != EC_OK || leader_elector_->CurrentLeaseEpoch() != epoch) {
+        const auto *instance = startup.bootstrap_instance();
+        if (leader_elector_->CurrentLeaseEpoch() != epoch ||
+            registry_manager_->ActivateReplica(term, instance ? &startup : nullptr) != EC_OK ||
+            leader_elector_->CurrentLeaseEpoch() != epoch) {
             return fail();
         }
-        if (const auto *instance = startup.bootstrap_instance()) {
-            StartupConfigLoader loader;
-            loader.Init(registry_manager_);
+        if (instance) {
             RequestContext context("metadata-bootstrap");
-            if (!loader.Load(startup) || leader_elector_->CurrentLeaseEpoch() != epoch ||
-                registry_manager_->RegisterInstance(&context,
+            if (registry_manager_->RegisterInstance(&context,
                                                     instance->instance_group_name(),
                                                     instance->instance_id(),
                                                     instance->block_size(),
@@ -1153,12 +1157,12 @@ bool Server::PromoteMetadataPrimary() {
     if (published == EC_OK) {
         cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
     }
-    if (published != EC_OK || !leader_elector_->RunIfCurrentPromotionValid([this] {
+    if (published != EC_OK || !leader_elector_->RunIfCurrentPromotionValid([this, &term] {
             metadata_background_paused_->store(false, std::memory_order_release);
             meta_impl_->PauseLeaderOnlyAdmission(false);
             admin_impl_->PauseLeaderOnlyAdmission(false);
-            meta_impl_->EnableLeaderOnlyRequests();
-            admin_impl_->EnableLeaderOnlyRequests();
+            meta_impl_->EnableLeaderOnlyRequests(term);
+            admin_impl_->EnableLeaderOnlyRequests(term);
             if (optimizer_event_service_) {
                 optimizer_event_service_->EnableSubscriptions();
             }

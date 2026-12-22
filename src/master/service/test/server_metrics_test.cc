@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "src/master/common/unittest.h"
+#include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
 #include "src/master/metrics/metrics_reporter.h"
 #include "src/master/metrics/prometheus_exporter.h"
 #include "src/master/service/server.h"
@@ -282,6 +284,30 @@ TEST(ServerMetricsPartialStartupTest, StopWithoutReporterOrExecutorIsSafe) {
     reporter_only_server.Stop();
     reporter_only_server.Stop();
     EXPECT_EQ(1u, reporter->Reports().size());
+}
+
+TEST(ServerLeaderElectorTest, ProcessOwnerIsUniqueAndMatchesDiscovery) {
+    std::string previous;
+    for (const std::string prefix : {"shared", "shared", ""}) {
+        Server server;
+        ASSERT_TRUE(server.config_.Parse("", {{"kvcm.coordination.uri", "memory://"},
+                                              {"kvcm.service.advertised_host", "127.0.0.1"},
+                                              {"kvcm.leader_elector.node_id", prefix}}));
+        ASSERT_TRUE(server.config_.Check());
+        ASSERT_TRUE(server.CreateLeaderElector());
+        EXPECT_EQ(prefix, server.config_.GetLeaderElectorNodeId());
+        const auto id = server.leader_elector_->GetSelfNodeID();
+        const auto base = prefix.empty() ? "127.0.0.1:" + std::to_string(server.config_.GetServiceAdminHttpPort()) : prefix;
+        EXPECT_EQ(0u, id.find(base + "_"));
+        EXPECT_EQ(base.size() + 17, id.size());
+        EXPECT_NE(previous, id);
+        previous = id;
+        NodeEndpointInfo info;
+        ASSERT_EQ(EC_OK, server.leader_elector_->GetNodeInfo(id, info));
+        EXPECT_EQ(id, info.node_id());
+        EXPECT_EQ("127.0.0.1", info.host());
+        EXPECT_EQ(server.config_.GetServiceAdminHttpPort(), info.admin_http_port());
+    }
 }
 
 TEST(ServerMetricsPartialStartupTest, CreateMetricsReporterPropagatesUnifiedPrefix) {

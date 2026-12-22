@@ -15,6 +15,7 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
+#include "src/master/config/nacos_config.h"
 #include "src/master/manager/cache_garbage_collector.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/metrics/metrics_reporter_factory.h"
@@ -274,8 +275,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.leader_elector.lease_ms",
      [](const std::string &value, ServerConfig *config) {
-         config->leader_elector_lease_ms_ = std::stol(value);
-         return true;
+         size_t end = 0;
+         config->leader_elector_lease_ms_ = std::stol(value, &end);
+         return end == value.size();
      }},
     {"kvcm.leader_elector.loop_interval_ms",
      [](const std::string &value, ServerConfig *config) {
@@ -802,7 +804,11 @@ void ServerConfig::UpdateDefaultConfig() {
     prometheus_prefix_ = "kvcm";
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
-    leader_elector_lease_ms_ = 10000;
+    coordination_uri_.clear();
+    registry_storage_uri_.clear();
+    startup_config_.clear();
+    leader_elector_node_id_.clear();
+    leader_elector_lease_ms_ = 30000;
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
     schedule_plan_migration_worker_budget_ = 1;
@@ -980,6 +986,16 @@ bool ServerConfig::Check() {
          meta_recovery_chunk_bytes_ > (4u << 20) || meta_recovery_bytes_per_second_ == 0 ||
          meta_recovery_scan_batch_size_ == 0 || meta_recovery_scan_batch_size_ > 65536)) {
         fprintf(stderr, "Invalid metadata recovery resource limits\n");
+        return false;
+    }
+    const bool nacos = coordination_uri_.rfind("nacos://", 0) == 0;
+    if (nacos != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
+        fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
+        return false;
+    }
+    if (nacos &&
+        !CheckMasterNacosConfig(
+            coordination_uri_, registry_storage_uri_, GetLeaderElectorLeaseMs(), leader_elector_loop_interval_ms_)) {
         return false;
     }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory

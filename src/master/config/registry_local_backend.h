@@ -20,7 +20,7 @@ public:
     ErrorCode DeleteField(const std::string &key, const std::string &field) noexcept override;
 
 private:
-    ErrorCode PersistToPath();
+    ErrorCode Commit(const std::string &key, const Fields *value);
     ErrorCode Recover();
 
 private:

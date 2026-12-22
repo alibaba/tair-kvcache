@@ -21,6 +21,18 @@ uint64_t ServiceImplBase::CurrentLeaderRequestEpoch() const noexcept {
     }
 }
 
+bool ServiceImplBase::AcceptingLeaderRequests() const {
+    if (leader_admission_paused_.load()) {
+        return false;
+    }
+    // Replication checks the serving epoch on the request path. Other backends may bind a local lease.
+    if (leader_request_epoch_provider_) {
+        return CurrentLeaderRequestEpoch() != 0;
+    }
+    std::shared_lock lock(state_mutex_);
+    return is_accepting_leader_only_requests_.load(std::memory_order_acquire) && lease_.IsValid();
+}
+
 bool ServiceImplBase::IsLeaderRequestEpochCurrent(uint64_t epoch) const noexcept {
     // Without epoch fencing, demotion closes admission but lets accepted calls finish normally.
     return epoch != 0 && (!leader_request_epoch_provider_ || CurrentLeaderRequestEpoch() == epoch);
@@ -31,7 +43,9 @@ void ServiceImplBase::DisableLeaderOnlyRequests() {
     KVCM_LOG_INFO("Service stopped accepting new leader-only requests");
 }
 
-void ServiceImplBase::EnableLeaderOnlyRequests() {
+void ServiceImplBase::EnableLeaderOnlyRequests(LeaseTerm lease) {
+    std::unique_lock lock(state_mutex_);
+    lease_ = std::move(lease);
     is_accepting_leader_only_requests_.store(true, std::memory_order_release);
     KVCM_LOG_INFO("Service started accepting new leader-only requests");
 }
@@ -56,7 +70,7 @@ bool ServiceImplBase::CheckAndIncrementRequestCount(bool is_leader_only, uint64_
     }
     if (is_leader_only) {
         const auto epoch = CurrentLeaderRequestEpoch();
-        if (epoch == 0 || leader_admission_paused_.load()) {
+        if (epoch == 0 || leader_admission_paused_.load() || !lease_.IsValid()) {
             return false;
         }
         if (out_epoch) {

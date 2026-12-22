@@ -179,7 +179,7 @@ bool Server::RefreshRecoveryRegistry() {
         metadata_replica_store_->ResetForRecovery();
         metadata_local_recovered_.store(false);
         registry_manager_->DoCleanup();
-        return registry_manager_->DoRecoverOnce() == EC_OK && registry_manager_->IsRecoverComplete();
+        return registry_manager_->LoadStandbyRegistry() == EC_OK && registry_manager_->IsRecoverComplete();
     }
     return true;
 }

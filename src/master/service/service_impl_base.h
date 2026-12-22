@@ -8,6 +8,8 @@
 #include <memory>
 #include <shared_mutex>
 
+#include "src/master/config/lease.h"
+
 namespace kv_cache_manager {
 
 class ServiceImplBase {
@@ -21,7 +23,7 @@ public:
 
     // 优雅降级方法：停止接受新请求并等待当前请求完成
     void DisableLeaderOnlyRequests();
-    void EnableLeaderOnlyRequests();
+    void EnableLeaderOnlyRequests(LeaseTerm lease = {});
     void WaitForAllLeaderOnlyRequestsToComplete();
     // Planned handoff pauses admission while existing requests retain their epoch.
     void PauseLeaderOnlyAdmission(bool paused) { leader_admission_paused_.store(paused); }
@@ -30,9 +32,7 @@ public:
     void SetLeaderRequestEpochProvider(std::function<uint64_t()> provider);
     uint64_t CurrentLeaderRequestEpoch() const noexcept;
     bool IsLeaderRequestEpochCurrent(uint64_t epoch) const noexcept;
-    bool AcceptingLeaderRequests() const {
-        return !leader_admission_paused_.load() && CurrentLeaderRequestEpoch() != 0;
-    }
+    bool AcceptingLeaderRequests() const;
 
     // Auxiliary RPCs share Meta's admission and drain when replication is enabled.
     class LeaderRequest {
@@ -61,13 +61,14 @@ protected:
     void DecrementRequestCount(bool is_leader_only);
 
 private:
+    LeaseTerm lease_;
     // 请求控制机制
     std::atomic<bool> is_accepting_leader_only_requests_{true};
     std::atomic<bool> leader_admission_paused_{false};
     std::atomic<int> active_request_count_{0};
     std::atomic<int> active_leader_only_request_count_{0};
     std::condition_variable_any leader_only_request_done_cv_;
-    std::shared_mutex state_mutex_;
+    mutable std::shared_mutex state_mutex_;
     std::function<uint64_t()> leader_request_epoch_provider_;
 };
 

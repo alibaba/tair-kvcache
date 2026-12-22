@@ -14,16 +14,6 @@
 namespace kv_cache_manager {
 
 namespace {
-uint16_t RedisSlot(std::string_view value) {
-    uint16_t crc = 0;
-    for (unsigned char byte : value) {
-        crc ^= static_cast<uint16_t>(byte) << 8;
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
-        }
-    }
-    return crc % 16384;
-}
 ErrorCode DecodeEpochRecord(const std::string &record, std::string &owner, uint64_t &epoch, std::string &payload) {
     owner.clear();
     epoch = 0;
@@ -514,20 +504,7 @@ ErrorCode CoordinationRedisBackend::Unlock(const std::string &lock_key, const st
 
 std::string CoordinationRedisBackend::GetRedisEpochKey(const std::string &key) const {
     const auto lock_key = GetRedisLockKey(key);
-    const auto open = lock_key.find('{');
-    const auto close = open == std::string::npos ? std::string::npos : lock_key.find('}', open + 1);
-    std::string tag = lock_key;
-    if (close != std::string::npos && close > open + 1) {
-        tag = lock_key.substr(open + 1, close - open - 1);
-    } else if (lock_key.find('}') != std::string::npos) {
-        // Empty or unmatched braces make Redis hash the entire lock key.
-        // Find a printable tag for that slot instead of embedding those braces.
-        const auto slot = RedisSlot(lock_key);
-        uint32_t candidate = 0;
-        do {
-            tag = std::to_string(candidate++);
-        } while (RedisSlot(tag) != slot);
-    }
+    const auto tag = RedisClientExt::SlotTag(lock_key);
     return "kvcm_epoch:{" + tag + "}:" + lock_key;
 }
 

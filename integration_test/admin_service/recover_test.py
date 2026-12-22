@@ -1,16 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""Integration test for server recover fault tolerance.
-
-Scenario:
-1. Start server with local registry persistence enabled.
-2. Add storage, instance group, and register instance_01; write+read a block.
-3. Stop server, corrupt the persisted registry file (only instance_01).
-4. Restart server — it should start successfully despite the corrupted data.
-5. Register a new instance_02; write+read a block on instance_02 (proves service is usable).
-6. Stop server, fix instance_01 in the persisted registry file (preserve instance_02).
-7. Restart server — all data is correct, both instances should work immediately.
-"""
+"""Corrupt a persisted instance, verify startup refusal, then repair and restart."""
 
 import json
 import logging
@@ -70,7 +60,7 @@ class RecoverFaultToleranceTest(TestBase, unittest.TestCase):
         return AdminServiceHttpClient(admin_url), MetaServiceHttpClient(meta_url)
 
     def test_recover_with_corrupted_registry(self):
-        """Server tolerates corrupted registry data and recovers when fixed."""
+        """Reject incomplete recovery and resume serving after repair."""
 
         # --- Step 1: Normal setup ---
         self._add_storage()
@@ -87,6 +77,7 @@ class RecoverFaultToleranceTest(TestBase, unittest.TestCase):
         logging.info(f"Good registry content length: {len(good_content)}")
 
         # --- Step 2: Corrupt the registry file (only instance_01) ---
+        self.worker_manager.stop_worker(0)
         corrupted = json.loads(good_content)
         for key in list(corrupted.keys()):
             if "instance_01" in key:
@@ -95,38 +86,22 @@ class RecoverFaultToleranceTest(TestBase, unittest.TestCase):
             json.dump(corrupted, f)
         logging.info("Step 2: Registry file corrupted (instance_01 broken)")
 
-        # --- Step 3: Restart server — should start despite corruption ---
-        self._restart_server()
-        logging.info("Step 3 OK: Server restarted with corrupted registry")
+        # Partial service must never publish an incomplete registry or rewrite the bad record.
+        self.assertNotEqual(corrupted, json.loads(good_content))
+        self.assertFalse(self.worker_manager.start_worker(
+            0, **{"kvcm.registry_storage.uri": f"local://{self._registry_path}"}))
+        with open(self._registry_path) as f:
+            self.assertEqual(corrupted, json.load(f))
 
-        # --- Step 4: New instance_02 should work fine (registry persists storage/group) ---
-        self._register_instance("instance_02")
-        self._write_and_read_block("instance_02", block_key=100)
-        logging.info("Step 4 OK: instance_02 write+read succeeded on corrupted server")
-
-        # --- Step 5: Fix the registry file (read current file to preserve instance_02) ---
-        self.worker_manager.stop_worker(0)
-        with open(self._registry_path, "r") as f:
-            current_content = json.loads(f.read())
-        # Restore only instance_01 entries from the good content
-        good_data = json.loads(good_content)
-        for key in list(good_data.keys()):
-            if "instance_01" in key:
-                current_content[key] = good_data[key]
         with open(self._registry_path, "w") as f:
-            json.dump(current_content, f)
-        logging.info("Step 5: Registry file fixed (instance_01 restored, instance_02 preserved)")
-
-        # --- Step 6: Restart — all data is correct, both instances should work immediately ---
+            f.write(good_content)
         self._restart_server()
-        logging.info("Step 6: Server restarted with fully correct registry")
-
-        # Both instances should be usable right away
         self._write_and_read_block("instance_01", block_key=200)
-        logging.info("Step 6 OK: instance_01 write+read succeeded after fix")
-
+        self._register_instance("instance_02")
         self._write_and_read_block("instance_02", block_key=201)
-        logging.info("Step 6 OK: instance_02 write+read also succeeded")
+        self._restart_server()
+        self._write_and_read_block("instance_01", block_key=300)
+        self._write_and_read_block("instance_02", block_key=301)
 
     # --- Helpers ---
 

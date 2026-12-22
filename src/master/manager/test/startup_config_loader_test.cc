@@ -5,9 +5,9 @@
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/common.h"
 #include "src/master/metrics/metrics_registry.h"
 
@@ -122,39 +122,33 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
 
 TEST_F(StartupConfigLoaderTest, TestLoad) {
     {
-        StartupConfigLoader loader;
         std::shared_ptr<RegistryManager> registry_manager(
             new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));
-        auto request_context1 = std::make_shared<RequestContext>("traceid_123").get();
-        auto request_context2 = std::make_shared<RequestContext>("traceid_456").get();
-        registry_manager->Init();
-        loader.Init(registry_manager);
-        loader.Load("");
-        auto [ec, ig] = registry_manager->GetInstanceGroup(request_context1, "default");
+        RequestContext ctx("startup");
+        ASSERT_TRUE(registry_manager->Init());
+        ASSERT_EQ(EC_OK, registry_manager->DoRecover({}, ""));
+        auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
         ASSERT_EQ(ErrorCode::EC_OK, ec);
         ASSERT_TRUE(ig);
         ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
                   ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
-        auto [ec2, config_vec] = registry_manager->ListStorage(request_context2);
+        auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);
         ASSERT_EQ(ErrorCode::EC_OK, ec2);
         ASSERT_EQ(1, config_vec.size());
     }
 
     {
-        StartupConfigLoader loader;
         std::shared_ptr<RegistryManager> registry_manager(
             new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));
-        auto request_context1 = std::make_shared<RequestContext>("traceid_123").get();
-        auto request_context2 = std::make_shared<RequestContext>("traceid_456").get();
-        registry_manager->Init();
-        loader.Init(registry_manager);
-        loader.Load(GetPrivateTestDataPath() + "test_startup_config_load.json");
-        auto [ec, ig] = registry_manager->GetInstanceGroup(request_context1, "default");
+        RequestContext ctx("startup");
+        ASSERT_TRUE(registry_manager->Init());
+        ASSERT_EQ(EC_OK, registry_manager->DoRecover({}, GetPrivateTestDataPath() + "test_startup_config_load.json"));
+        auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
         ASSERT_EQ(ErrorCode::EC_OK, ec);
         ASSERT_TRUE(ig);
         ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
                   ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
-        auto [ec2, config_vec] = registry_manager->ListStorage(request_context2);
+        auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);
         ASSERT_EQ(ErrorCode::EC_OK, ec2);
         ASSERT_EQ(1, config_vec.size());
     }

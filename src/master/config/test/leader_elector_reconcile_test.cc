@@ -204,7 +204,7 @@ TEST_F(LeaderReconcileTest, DisablingCampaignKeepsCurrentLeaseButPreventsReacqui
 }
 
 TEST_F(LeaderReconcileTest, CurrentLeaseEpochIsAvailableBeforeReady) {
-    elector->ConfigureFencedElection(
+    elector->ConfigurePromotion(
         [this] {
             EXPECT_EQ(73u, elector->CurrentLeaseEpoch());
             EXPECT_EQ(0u, elector->ReadyEpoch());
@@ -441,8 +441,8 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
 
 TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     std::vector<std::pair<uint64_t, bool>> reports;
-    elector->ConfigureFencedElection([]() -> bool { throw std::runtime_error("recover failed"); },
-                                        [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
+    elector->ConfigurePromotion([]() -> bool { throw std::runtime_error("recover failed"); },
+                                [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
     Acquire();
     Reconcile();
     ASSERT_EQ(2u, reports.size());
@@ -461,21 +461,29 @@ TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     EXPECT_GT(next, reports.front().first);
 }
 
-TEST_F(LeaderReconcileTest, CallbackExceptionsKeepExistingBehavior) {
+TEST_F(LeaderReconcileTest, FailedOrdinaryPromotionReleasesLockAndRecampaignsAfterCleanup) {
+    elector->ConfigurePromotion([&] { return ++recoveries == 2; });
+    Acquire();
+    Reconcile();
+    ExpectBackendUnlocked();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    elector->next_can_campaign_time_us_.store(0);
+    Acquire();
+    Reconcile();
+    EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
+}
+
+TEST_F(LeaderReconcileTest, CallbackExceptionsStillReleaseLockAndFinishCleanup) {
     elector->SetBecomeLeaderHandler([] { throw std::runtime_error("recover failed"); });
     elector->SetNoLongerLeaderHandler([] { throw std::runtime_error("cleanup failed"); });
     Acquire();
     Reconcile();
-    // Callback failures still only log; readiness remains closed and the role
-    // reaches LEADER while the lease is valid, just as before this change.
-    EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
-    EXPECT_TRUE(elector->IsLeader());
+    ExpectBackendUnlocked();
     EXPECT_FALSE(ready);
-    LoseLock();
-    Reconcile();
     EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
-    Acquire();
-    EXPECT_TRUE(elector->IsLeader());
 }
 
 TEST_F(LeaderReconcileTest, TransientRenewErrorWithinLeaseDoesNotInvalidateRecovery) {
@@ -799,7 +807,7 @@ TEST_F(LeaderReconcileTest, StopDuringCleanupWaitsForAlreadyRunningCleanup) {
 
 TEST_F(LeaderReconcileTest, BootTimeLeaseReportsWallClockTimestampsToAdmin) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     EXPECT_EQ(-1, elector->GetLastLoopTimeUs());
     EXPECT_EQ(-1, elector->GetLeaseExpirationTime());
     const auto before = TimestampUtil::GetCurrentTimeUs();
@@ -812,7 +820,7 @@ TEST_F(LeaderReconcileTest, BootTimeLeaseReportsWallClockTimestampsToAdmin) {
 
 TEST_F(LeaderReconcileTest, ServingEpochRequiresReadyAndChecksBootTimeDeadlineWithoutWorker) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     const auto now = elector->LeaseNowUs();
     ASSERT_GT(now, 0);
     ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 101));
@@ -837,7 +845,7 @@ TEST_F(LeaderReconcileTest, ServingEpochRequiresReadyAndChecksBootTimeDeadlineWi
 }
 
 TEST_F(LeaderReconcileTest, HandoffOnlyReleasesCurrentServingEpoch) {
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     const auto epoch = elector->CurrentLeaseEpoch();
     ASSERT_NE(0u, epoch);
@@ -863,7 +871,7 @@ TEST_F(LeaderReconcileTest, HandoffOnlyReleasesCurrentServingEpoch) {
 }
 
 TEST_F(LeaderReconcileTest, HandoffReleaseFailureDoesNotReopenAdmissionOrCampaign) {
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     Reconcile();
     const auto epoch = elector->ServingEpoch();
@@ -890,7 +898,7 @@ TEST_F(LeaderReconcileTest, HandoffReleaseFailureDoesNotReopenAdmissionOrCampaig
 
 TEST_F(LeaderReconcileTest, CampaignNeverRenewsARevokedEpochAfterFailedRelease) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     Reconcile();
     const auto epoch = elector->ServingEpoch();
@@ -908,7 +916,7 @@ TEST_F(LeaderReconcileTest, CampaignNeverRenewsARevokedEpochAfterFailedRelease) 
 }
 
 TEST_F(LeaderReconcileTest, HandoffDoesNotReleaseReplacementAuthority) {
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     Reconcile();
     const auto epoch = elector->ServingEpoch();
@@ -926,7 +934,7 @@ TEST_F(LeaderReconcileTest, HandoffDoesNotReleaseReplacementAuthority) {
 }
 
 TEST_F(LeaderReconcileTest, LateRenewalCannotCompeteWithHandoffRelease) {
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     Reconcile();
     const auto epoch = elector->ServingEpoch();
@@ -955,7 +963,7 @@ TEST_F(LeaderReconcileTest, LateRenewalCannotCompeteWithHandoffRelease) {
 
 TEST_F(LeaderReconcileTest, FailedPromotionNeverPublishesServingEpoch) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection(
+    elector->ConfigurePromotion(
         [&] {
             EXPECT_EQ(0u, elector->ServingEpoch());
             elector->DoCheckLeaseTimeout(elector->lease_expiration_time_us_.load() + 1);
@@ -998,7 +1006,7 @@ TEST_F(LeaderReconcileTest, CampaignEligibilityIsRecheckedBeforeCommittingAnAcqu
 
 TEST_F(LeaderReconcileTest, RenewalExtendsDeadlineWithoutInvalidatingServingSnapshot) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     Acquire();
     Reconcile();
     const auto epoch = elector->ServingEpoch();
@@ -1015,7 +1023,7 @@ TEST_F(LeaderReconcileTest, RenewalExtendsDeadlineWithoutInvalidatingServingSnap
 
 TEST_F(LeaderReconcileTest, ServingSnapshotRejectsMixedEpochsAndInProgressUpdates) {
     elector->EnableBootTimeLeaseClock();
-    elector->ConfigureFencedElection([] { return true; }, [](uint64_t, bool) {});
+    elector->ConfigurePromotion([] { return true; }, [](uint64_t, bool) {});
     const auto now = elector->GetLeaseClockTimeUs();
     ASSERT_TRUE(elector->AcceptLease(now, now + 60000000, 0, 103));
     Reconcile();

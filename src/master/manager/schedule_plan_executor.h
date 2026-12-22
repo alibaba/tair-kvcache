@@ -276,15 +276,11 @@ private:
                                std::string &error_message,
                                const std::vector<const CacheLocationMap *> &batch_snapshots = {},
                                bool carry_expected_locations = false);
-    // True when at least one spec of \p location lives on a backend that is in
-    // read-only degradation. Such a location must keep its current status: the
-    // physical object cannot be reclaimed, so admitting the delete would hide
-    // still-readable data and leak storage space once the metadata is dropped.
-    // \p read_only_by_storage memoizes the verdict per storage unique name for
-    // the duration of one admission, so a large batch does not re-take the
-    // DataStorageManager lock for every spec of every location.
-    bool IsLocationBlockedByReadOnlyStorage(const CacheLocation &location,
-                                            std::unordered_map<std::string, bool> &read_only_by_storage) const;
+    // Decide before marking a location deleting. Memoize one verdict per storage and batch.
+    bool ShouldDeferDelete(const CacheLocation &location,
+                           std::unordered_map<std::string, bool> &deferred_by_storage,
+                           bool trim,
+                           const DeleteReservation *reservation = nullptr) const;
     // Trim already read these Locations to size the batch. Use the same values
     // for exact CAS after waiting for capacity on the caller thread.
     struct TrimBatch {

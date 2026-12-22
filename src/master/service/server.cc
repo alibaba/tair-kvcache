@@ -23,7 +23,6 @@
 #include "src/master/event/optimizer_stream/subscription_event_sink.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/kv_meta_manager.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
@@ -196,24 +195,16 @@ bool Server::OnBecomeLeader() {
         return PromoteMetadataPrimary();
     }
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
-    ErrorCode ec = registry_manager_->DoRecover();
+    const auto term = leader_elector_->CurrentTerm();
+    ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager recover failed");
+        KVCM_LOG_ERROR("registry_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
-    }
-
-    if (!is_startup_loaded_) {
-        is_startup_loaded_ = true;
-        StartupConfigLoader loader;
-        loader.Init(registry_manager_);
-        if (!loader.Load(config_.startup_config())) {
-            KVCM_LOG_ERROR("Startup loader failed");
-        }
     }
 
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager recover failed");
+        KVCM_LOG_ERROR("cache_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
@@ -230,19 +221,16 @@ bool Server::OnBecomeLeader() {
     if (!kv_meta_ready) {
         KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
     }
-    bool activated = false;
-    if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &activated]() {
-            meta_impl_->EnableLeaderOnlyRequests();
+    if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
+            meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
-                kv_meta_impl_->EnableLeaderOnlyRequests();
+                kv_meta_impl_->EnableLeaderOnlyRequests(term);
             }
-            admin_impl_->EnableLeaderOnlyRequests();
+            admin_impl_->EnableLeaderOnlyRequests(term);
             if (optimizer_event_service_) {
                 optimizer_event_service_->EnableSubscriptions();
             }
-            activated = true;
-        }) &&
-        activated) {
+        })) {
         KVCM_LOG_INFO("recover end");
         return true;
     } else {
@@ -303,11 +291,11 @@ void Server::OnNoLongerLeader() {
 
     ErrorCode ec = cache_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager DoCleanup failed");
+        KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d", ec);
     }
     ec = registry_manager_->DoCleanup();
     if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager DoCleanup failed");
+        KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d", ec);
     }
     KVCM_LOG_INFO("Server cleanup completed");
 }
@@ -646,22 +634,19 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
 }
 
 bool Server::CreateLeaderElector() {
-    auto coordination_uri = config_.GetCoordinationUri();
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
-        node_id =
-            host + ":" + std::to_string(config_.GetServiceAdminHttpPort()) + "_" + StringUtil::GenerateRandomString(16);
+        node_id = host + ":" + std::to_string(config_.GetServiceAdminHttpPort());
     }
+    // A configured prefix may be shared across replicas and restarts, a lease owner must not be.
+    node_id += "_" + StringUtil::GenerateRandomString(16);
     coordination_backend_ = CreateCoordination(config_, host, node_id);
     if (!coordination_backend_) {
-        KVCM_LOG_ERROR("coordination_backend[%s] init failed", coordination_uri.c_str());
+        KVCM_LOG_ERROR("coordination_backend[%s] init failed", config_.GetCoordinationUri().c_str());
         return false;
     }
 
-    if (config_.MetaReplicationEnabled()) {
-        node_id += "/" + StringUtil::GenerateRandomString(32);
-    }
     replication_lock_key_ =
         config_.MetaReplicationEnabled() ? kLeaderLockKey + "/" + config_.MetaReplicationGroupId() : kLeaderLockKey;
     leader_elector_ = std::make_shared<LeaderElector>(coordination_backend_,
@@ -735,17 +720,17 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    if (config_.MetaReplicationEnabled()) {
-        leader_elector_->ConfigureFencedElection([this] { return OnBecomeLeader(); },
-                                                 [this](uint64_t epoch, bool ready) {
-                                                     if (ready) {
-                                                         metadata_ever_served_.store(true);
-                                                     }
-                                                     ObserveMetadataEpoch(epoch, ready);
-                                                 });
+    auto promote = [this] { return OnBecomeLeader(); };
+    if (!config_.MetaReplicationEnabled()) {
+        leader_elector_->ConfigurePromotion(promote);
         return;
     }
-    leader_elector_->SetBecomeLeaderHandler([this] { OnBecomeLeader(); });
+    leader_elector_->ConfigurePromotion(promote, [this](uint64_t epoch, bool ready) {
+        if (ready) {
+            metadata_ever_served_.store(true);
+        }
+        ObserveMetadataEpoch(epoch, ready);
+    });
 }
 
 bool Server::StartElection() { return leader_elector_->Start(); }

@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/lease.h"
 
 namespace kv_cache_manager {
 
@@ -38,8 +39,9 @@ public:
     LeaderElector(const LeaderElector &) = delete;
     LeaderElector &operator=(const LeaderElector &) = delete;
 
-    // Fenced elections attach a durable epoch to each new lease.
-    void ConfigureFencedElection(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish);
+    // All promotions must succeed before serving. Only partition publishers
+    // and backends with a local lease require durable epochs on the wire.
+    void ConfigurePromotion(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish = {});
     uint64_t ReadyEpoch() const;
     // Configure before Start. Replication leases must survive wall-clock jumps
     // and count system suspension toward their local expiry.
@@ -62,6 +64,7 @@ public:
 
     // 角色状态查询
     bool IsLeader() const;
+    LeaseTerm CurrentTerm() const { return LeaseTerm(lease_); }
     RoleState GetRoleState() const;
     bool IsStableState() const;
 
@@ -138,6 +141,7 @@ private:
 private:
     // === 分布式锁相关 ===
     std::shared_ptr<CoordinationBackend> coordination_backend_;
+    std::shared_ptr<Lease> lease_;
     std::string lock_key_;
     std::string lock_value_;
     int64_t lease_timeout_us_;
@@ -172,10 +176,10 @@ private:
     std::atomic<int64_t> last_loop_time_{-1};
 
     // === 回调函数 ===
-    std::function<bool()> fenced_promote_;
+    std::function<bool()> promote_;
+    bool Fenced() const { return lease_ || publish_epoch_; }
     std::function<void(uint64_t, bool)> publish_epoch_;
     uint64_t granted_epoch_ = 0; // last accepted fenced lease; guarded by transition_mutex_
-    HandlerFuncType become_leader_handler_;
     HandlerFuncType no_longer_leader_handler_;
     HandlerFuncType leadership_lost_handler_;
 

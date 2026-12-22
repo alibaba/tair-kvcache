@@ -7,6 +7,7 @@
 #include <string>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/lease.h"
 
 namespace kv_cache_manager {
 class StandardUri;
@@ -22,6 +23,9 @@ class StandardUri;
 class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
+
+    // Bind once, before campaigning. Traditional locks rely on the elector alone.
+    virtual std::shared_ptr<Lease> BindLease(const std::string &) { return {}; }
 
     /**
      * @brief Initialize the distributed lock backend
@@ -105,6 +109,7 @@ public:
      *        milliseconds (milliseconds since 1970-01-01 00:00:00 UTC).
      * @return ErrorCode error code
      *         - EC_OK: Query successful, lock exists and is not expired
+     *         - EC_PARTIAL_OK: No new observation, preserve the last discovery result
      *         - EC_NOENT: Lock does not exist or has expired
      *         - EC_BADARGS: Invalid arguments
      *         - EC_ERROR: Other errors
@@ -119,6 +124,7 @@ public:
     };
     // For fenced elections. Acquire returns the durable epoch of this lease;
     // Renew and Release require both the same process incarnation and epoch.
+    // Renew may return EC_PARTIAL_OK when no publication was due. Only EC_OK extends the lease.
     virtual ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
         return EC_UNIMPLEMENTED;

@@ -282,6 +282,49 @@ TEST_F(OptimizerEventServiceGRpcTest, TestLeaseLossRejectsNewRequestsBeforeClean
     EXPECT_EQ(0u, sink_->SubscriberCount());
 }
 
+TEST_F(OptimizerEventServiceGRpcTest, ExpiredLeaseRejectsCallsAndClosesStreamsBeforeElectionTick) {
+    auto now = std::make_shared<std::atomic<int64_t>>(1);
+    auto lease = std::make_shared<Lease>([now] { return now->load(); });
+    leader_elector_->lease_ = lease;
+    proto::optimizer::OptimizerEventSubscriptionRequest request;
+    request.set_consumer_id("lease-test");
+    for (int epoch = 1; epoch <= 3; ++epoch) {
+        SCOPED_TRACE(epoch);
+        lease->Grant(epoch, 10 * epoch);
+        grpc::ClientContext stream;
+        stream.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
+        auto reader = stub_->SubscribeEvents(&stream, request);
+        ASSERT_TRUE(WaitUntil([this] { return sink_->SubscriberCount() == 1; }));
+        *now = 10 * epoch;
+        ASSERT_EQ(RoleState::LEADER, leader_elector_->GetRoleState());
+        ASSERT_TRUE(leader_elector_->lock_acquired_);
+        ASSERT_TRUE(leader_elector_->IsStableState());
+        if (epoch == 3) {
+            lease->Grant(4, 40); // A new grant must not revive the old stream.
+        }
+        if (epoch != 2) {
+            auto source = MakeGetEvent();
+            source->set_capture_epoch(sink_->CaptureEpoch());
+            ASSERT_TRUE(publisher_->Publish(source));
+        }
+        proto::optimizer::TraceQueryRequest event;
+        EXPECT_FALSE(reader->Read(&event));
+        EXPECT_EQ(grpc::StatusCode::UNAVAILABLE, reader->Finish().error_code());
+        EXPECT_EQ(0u, sink_->SubscriberCount());
+    }
+    *now = 40;
+    grpc::ClientContext config_context, report_context, subscribe_context;
+    proto::optimizer::KvcmConfigurationResponse configuration;
+    ASSERT_TRUE(stub_->GetConfiguration(&config_context, {}, &configuration).ok());
+    EXPECT_EQ(proto::optimizer::SERVICE_NOT_READY, configuration.header().status().code());
+    proto::optimizer::CommonResponse report;
+    ASSERT_TRUE(stub_->ReportOptimizerEvent(&report_context, {}, &report).ok());
+    EXPECT_EQ(proto::optimizer::SERVICE_NOT_READY, report.header().status().code());
+    subscribe_context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
+    auto reader = stub_->SubscribeEvents(&subscribe_context, request);
+    EXPECT_EQ(grpc::StatusCode::UNAVAILABLE, reader->Finish().error_code());
+}
+
 TEST_F(OptimizerEventServiceGRpcTest, TestDemotionClosesStreamAndReenableAcceptsSubscription) {
     grpc::ClientContext first_context;
     proto::optimizer::OptimizerEventSubscriptionRequest request;
@@ -343,6 +386,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReportsOptimizerEventWithoutCacheLocat
     RequestContext request_context("seed-report-instance");
     InstanceGroup instance_group;
     instance_group.set_name("report-group");
+    instance_group.set_cache_config(std::make_shared<CacheConfig>());
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&request_context, instance_group));
     ASSERT_EQ(EC_OK,
               registry_manager_->RegisterInstance(&request_context,
@@ -459,6 +503,7 @@ TEST_F(OptimizerEventServiceGRpcTest, TestReturnsInstanceConfigurationSnapshot) 
     InstanceGroupQuota quota;
     quota.set_capacity(3LL * 1024 * 1024 * 1024);
     instance_group.set_quota(quota);
+    instance_group.set_cache_config(std::make_shared<CacheConfig>());
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&request_context, instance_group));
 
     ASSERT_EQ(EC_OK,

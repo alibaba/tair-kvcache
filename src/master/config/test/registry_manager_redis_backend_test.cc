@@ -1,4 +1,6 @@
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 #include "src/master/common/request_context.h"
@@ -10,6 +12,7 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/config/registry_storage_backend_factory.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -80,6 +83,179 @@ void RegistryManagerRedisBackendTest::RegisterInstance(const std::string &instan
     auto ec = registry_manager_->RegisterInstance(
         request_context_.get(), instance_group, instance_id, 1024, {info}, model_deployment, {}, 0);
     ASSERT_EQ(EC_OK, ec);
+}
+
+static std::string NewRegistryUri() {
+    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+    return redis_test::Uri("test_redis_user:test_redis_password",
+                           redis_test::kRegistryManagerDb,
+                           "cluster_name=seed_" + std::to_string(id));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, BootstrapSurvivesRemovalAndMissingFile) {
+    const auto uri = NewRegistryUri();
+    {
+        RegistryManager manager(uri, metrics_registry_);
+        ASSERT_TRUE(manager.Init());
+        ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+        ASSERT_TRUE(manager.GetInstanceGroupConfig("default"));
+        ASSERT_EQ(EC_OK, manager.RemoveInstanceGroup(request_context_.get(), "default"));
+        ASSERT_EQ(EC_OK, manager.RemoveStorage(request_context_.get(), "nfs_01"));
+    }
+    for (const auto *file : {"missing-on-standby.json", ""}) {
+        RegistryManager manager(uri, metrics_registry_);
+        ASSERT_TRUE(manager.Init());
+        EXPECT_EQ(EC_OK, manager.DoRecover({}, file));
+        EXPECT_FALSE(manager.GetInstanceGroupConfig("default"));
+        EXPECT_TRUE(manager.ListStorage(request_context_.get()).second.empty());
+    }
+}
+
+TEST_F(RegistryManagerRedisBackendTest, StorageCandidatesCanBeProvisionedAfterRecovery) {
+    ASSERT_TRUE(InitRegistryManager());
+    auto *ctx = request_context_.get();
+    CreateInstanceGroup("legacy");
+    auto group = *registry_manager_->GetInstanceGroupConfig("legacy");
+    group.set_storage_candidates({"later"});
+    group.set_version(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    RegisterInstance("legacy", "live");
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_TRUE(registry_manager_->GetInstanceInfo(ctx, "live"));
+    EXPECT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "legacy"));
+    AddStorage("later");
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveStorage(ctx, "later"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstance(ctx, "legacy", "live"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "legacy"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, RejectsIncompleteRegistryAndRetriesStartupAfterRepair) {
+    const auto uri = NewRegistryUri();
+    RegistryManager manager(uri, metrics_registry_);
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.storage_->UpsertField("storage", "broken", "{"));
+    EXPECT_NE(EC_OK, manager.DoRecover({}, ""));
+    EXPECT_FALSE(manager.IsRecoverComplete());
+    EXPECT_FALSE(manager.GetInstanceGroupConfig("default"));
+    ASSERT_EQ(EC_OK, manager.storage_->DeleteField("storage", "broken"));
+    EXPECT_NE(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
+    EXPECT_FALSE(manager.IsRecoverComplete());
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+    EXPECT_TRUE(manager.IsRecoverComplete());
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, LegacyDataIsAuthoritativeEvenIfOnlyOneRecordRemains) {
+    for (bool partial : {false, true}) {
+        const auto uri = NewRegistryUri();
+        registry_manager_ = std::make_shared<RegistryManager>(uri, metrics_registry_);
+        ASSERT_TRUE(registry_manager_->Init());
+        AddStorage("nfs_01");
+        if (!partial) {
+            CreateInstanceGroup("default");
+        }
+        registry_manager_.reset();
+        RegistryManager next(uri, metrics_registry_);
+        ASSERT_TRUE(next.Init());
+        ASSERT_EQ(EC_OK, next.DoRecover({}, "no-local-seed.json"));
+        const auto config = next.data_storage_manager()->GetStorageConfig("nfs_01");
+        ASSERT_TRUE(config);
+        EXPECT_EQ("/data/", std::static_pointer_cast<NfsStorageSpec>(config->storage_spec())->root_path());
+        auto group = next.GetInstanceGroupConfig("default");
+        ASSERT_EQ(!partial, bool(group));
+        if (group) {
+            EXPECT_EQ("test", group->user_data());
+            ASSERT_EQ(EC_OK, next.RemoveInstanceGroup(request_context_.get(), "default"));
+        }
+        ASSERT_EQ(EC_OK, next.RemoveStorage(request_context_.get(), "nfs_01"));
+        ASSERT_EQ(EC_OK, next.DoCleanup());
+        ASSERT_EQ(EC_OK, next.DoRecover({}, ""));
+        EXPECT_TRUE(next.ListStorage(request_context_.get()).second.empty());
+        EXPECT_FALSE(next.GetInstanceGroupConfig("default"));
+    }
+}
+
+TEST_F(RegistryManagerRedisBackendTest, InvalidSeedThenCustomBootstrapAndChangedFile) {
+    const auto uri = NewRegistryUri();
+    RegistryManager manager(uri, metrics_registry_);
+    ASSERT_TRUE(manager.Init());
+    const auto path = GetTestTempRootPath() + "/redis-seed.json";
+    std::ofstream(path) << "{";
+    EXPECT_EQ(EC_CONFIG_ERROR, manager.DoRecover({}, path));
+    RegistryStorageBackend::Snapshot snapshot;
+    ASSERT_EQ(EC_OK, manager.storage_->LoadAll({}, snapshot));
+    EXPECT_EQ(RegistryStorageBackend::Startup::Empty, snapshot.startup.state);
+    EXPECT_TRUE(snapshot.storages.empty());
+    StartupConfig seed;
+    ASSERT_TRUE(seed.Load(""));
+    auto group = seed.instance_group();
+    group.set_name("custom");
+    seed.set_instance_group(group);
+    std::ofstream(path) << seed.ToJsonString();
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, path));
+    ASSERT_TRUE(manager.GetInstanceGroupConfig("custom"));
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_TRUE(seed.Load(""));
+    std::ofstream(path) << seed.ToJsonString();
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, path));
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("custom"));
+    EXPECT_FALSE(manager.GetInstanceGroupConfig("default"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, PendingSeedRejectsConflictBeforeFillingAbsentRecords) {
+    using Startup = RegistryStorageBackend::Startup;
+    const auto uri = NewRegistryUri();
+    registry_manager_ = std::make_shared<RegistryManager>(uri, metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
+    CreateInstanceGroup("default");
+    StartupConfig seed;
+    ASSERT_TRUE(seed.Load(""));
+    auto &manager = *registry_manager_;
+    ASSERT_EQ(EC_OK, manager.storage_->SaveStartup({Startup::Pending, seed.ToJsonString()}));
+    EXPECT_EQ(EC_MISMATCH, manager.DoRecover({}, ""));
+    RegistryStorageBackend::Snapshot snapshot;
+    ASSERT_EQ(EC_OK, manager.storage_->LoadAll({}, snapshot));
+    EXPECT_TRUE(snapshot.storages.empty());
+    EXPECT_EQ(Startup::Pending, snapshot.startup.state);
+    EXPECT_EQ(seed.ToJsonString(), snapshot.startup.seed);
+    ASSERT_EQ(EC_OK, manager.storage_->DeleteField("instance_group", "default"));
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, "missing.json"));
+    EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, ConcurrentSeedsAndDelayedWritesCannotRecreateDeletedRecords) {
+    const auto uri = NewRegistryUri();
+    auto a = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    auto b = RegistryStorageBackendFactory::CreateAndInitStorageBackend(uri);
+    using Startup = RegistryStorageBackend::Startup;
+    RegistryStorageBackend::Snapshot snapshot;
+    ASSERT_EQ(EC_OK, a->LoadAll({}, snapshot));
+    ASSERT_EQ(EC_OK, b->LoadAll({}, snapshot));
+    ASSERT_EQ(EC_OK, a->SaveStartup({Startup::Pending, "original"}));
+    EXPECT_EQ(EC_MISMATCH, b->SaveStartup({Startup::Pending, "different"}));
+    EXPECT_EQ(EC_MISMATCH, b->SaveStartup({Startup::Complete, {}}));
+    ASSERT_EQ(EC_OK, b->LoadAll({}, snapshot));
+    ASSERT_EQ("original", snapshot.startup.seed);
+    EXPECT_EQ(EC_MISMATCH, b->SaveStartup({Startup::Pending, "replacement"}));
+    for (const auto *key : {"storage", "instance_group"}) {
+        ASSERT_EQ(EC_OK, b->UpsertField(key, "entry", "seed"));
+    }
+    ASSERT_EQ(EC_OK, b->SaveStartup({Startup::Complete, {}}));
+    for (const auto *key : {"storage", "instance_group"}) {
+        ASSERT_EQ(EC_OK, b->UpsertField(key, "entry", "admin"));
+        EXPECT_EQ(EC_MISMATCH, a->UpsertField(key, "entry", "seed"));
+        RegistryStorageBackend::Fields fields;
+        ASSERT_EQ(EC_OK, b->Load(key, fields));
+        EXPECT_EQ("admin", fields.at("entry"));
+        ASSERT_EQ(EC_OK, b->DeleteField(key, "entry"));
+        EXPECT_EQ(EC_MISMATCH, a->UpsertField(key, "entry", "seed"));
+        EXPECT_EQ(EC_NOENT, b->Load(key, fields));
+    }
+    EXPECT_EQ(EC_MISMATCH, a->SaveStartup({Startup::Complete, {}}));
 }
 
 TEST_F(RegistryManagerRedisBackendTest, TestInit) {

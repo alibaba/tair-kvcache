@@ -42,7 +42,6 @@ class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
 class ReclaimerTaskSupervisor;
-class StartupConfigLoader;
 class EventManager;
 class CacheManagerMetricsRecorder;
 class EventReportBackend;
@@ -507,7 +506,7 @@ private:
      * === 成员变量清理说明 ===
      * 所有成员变量必须添加注释说明在主备切换时是否需要清理，并按需要在DoCleanup中添加清理实现。
      * 1. 需要清理的成员：包含DoRecover加载的信息、运行时状态等，必须在 DoCleanup() 中正确处理。
-     * 2. 无需清理的成员：只读配置、共享引用、主备切换时无需释放的长期对象（StartupConfigLoader）等。
+     * 2. 无需清理的成员：只读配置、共享引用、主备切换时无需释放的长期对象等。
      * ============================================
      */
 

@@ -4,10 +4,10 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -30,16 +30,19 @@ class StorageConfig;
 class RequestContext;
 class Jsonizable;
 
+class DataStorageBackend;
+class StartupConfig;
+
 class RegistryManager {
 public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
     bool Init();
-    ErrorCode DoRecover();
-    ErrorCode DoRecoverOnce();
-    void StartRecoverRetryLoop();
-    void StopRecoverRetryLoop();
+    ErrorCode DoRecover(LeaseTerm lease = {}, const std::optional<std::string> &startup_file = std::nullopt);
     bool IsRecoverComplete() const;
+    // Standby observation must not complete a pending seed or a retired deletion.
+    ErrorCode LoadStandbyRegistry();
+    ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
@@ -112,15 +115,18 @@ public:
     std::string GetInstanceGroupName(const std::string &instance_id) const;
 
 private:
-    bool ValidateAutomaticQuota(const InstanceGroup &group, std::string &invalid_fields) const;
+    using Startup = RegistryStorageBackend::Startup;
+    ErrorCode ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const;
+    ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
+    ErrorCode InstallSeed(const StartupConfig &config, bool resume);
+    ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
+    bool ValidateGroupStorages(const InstanceGroup &group,
+                               std::string &invalid_fields,
+                               const std::shared_ptr<DataStorageBackend> &staged = {}) const;
     ErrorCode UpsertRegistryField(const std::string &key, const std::string &id, const Jsonizable *jsonizable);
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
-    // return error count (0 means success)
-    size_t RecoverStorageUnsafe();
-    size_t RecoverAccountUnsafe();
-    size_t RecoverInstanceGroupUnsafe();
-    size_t RecoverInstanceInfoUnsafe();
+    ErrorCode Restore(const RegistryStorageBackend::Snapshot &snapshot);
     bool HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const;
 
 private:
@@ -146,7 +152,7 @@ private:
         std::shared_ptr<InstanceInfo> info;
         bool retired = false;
     };
-    // 需要清理 - DoRecoverOnce 从持久化删除意图中恢复。
+    // 需要清理 - DoRecover 从持久化删除意图中恢复。
     std::unordered_map<std::string, RemovingInstanceEntry> removing_instance_infos_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
@@ -155,9 +161,7 @@ private:
     // 无需清理 - 不包含数据
     mutable std::shared_mutex mutex_;
 
-    // 需要清理 - recover 重试线程相关，在DoCleanup()中StopRecoverRetryLoop()
-    std::thread recover_retry_thread_;
-    std::atomic<bool> recover_retry_stop_{false};
+    // Reset at demotion, published only after startup completes.
     std::atomic<bool> recover_complete_{false};
 };
 

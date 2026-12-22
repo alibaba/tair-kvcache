@@ -64,8 +64,8 @@ std::size_t OptimizerEventServiceGRpc::MaxSubscribers() const { return sink_ ? s
 
 bool OptimizerEventServiceGRpc::IsAvailable() const {
     return leader_elector_ && leader_elector_->GetRoleState() == RoleState::LEADER &&
-           leader_elector_->IsStableState() && registry_manager_ && registry_manager_->IsRecoverComplete() && sink_ &&
-           sink_->accepting_subscriptions() && !sink_->stopped();
+           leader_elector_->IsStableState() && leader_elector_->IsLeader() && registry_manager_ &&
+           registry_manager_->IsRecoverComplete() && sink_ && sink_->accepting_subscriptions() && !sink_->stopped();
 }
 
 grpc::Status OptimizerEventServiceGRpc::GetConfiguration(grpc::ServerContext *,
@@ -79,6 +79,7 @@ grpc::Status OptimizerEventServiceGRpc::GetConfiguration(grpc::ServerContext *,
         return grpc::Status::OK;
     }
 
+    const auto term = leader_elector_->CurrentTerm();
     RequestContext request_context(request->trace_id());
     const auto [group_ec, instance_groups] = registry_manager_->ListInstanceGroup(&request_context);
     if (group_ec != EC_OK) {
@@ -121,7 +122,7 @@ grpc::Status OptimizerEventServiceGRpc::GetConfiguration(grpc::ServerContext *,
         }
     }
 
-    if (!admission.Current() || !IsAvailable()) {
+    if (!admission.Current() || !term.IsValid() || !IsAvailable()) {
         response->clear_instance_groups();
         response->clear_instances();
         status->set_code(proto::optimizer::SERVICE_NOT_READY);
@@ -178,6 +179,7 @@ OptimizerEventServiceGRpc::SubscribeEvents(grpc::ServerContext *context,
     if (revoked() || !IsAvailable()) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "KVCM is unavailable");
     }
+    const auto term = leader_elector_->CurrentTerm();
     auto subscription = sink_->Subscribe(request->consumer_id());
     if (!subscription) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "KVCM is unavailable");
@@ -190,16 +192,12 @@ OptimizerEventServiceGRpc::SubscribeEvents(grpc::ServerContext *context,
     while (!context->IsCancelled()) {
         proto::optimizer::TraceQueryRequest event;
         const auto result = subscription->WaitNext(&event, std::chrono::milliseconds(100));
-        if (revoked()) {
+        if (result == SubscriptionEventSink::Subscription::WaitResult::kClosed || !term.IsValid() || revoked()) {
             subscription_closed = true;
             break;
         }
         if (result == SubscriptionEventSink::Subscription::WaitResult::kTimeout) {
             continue;
-        }
-        if (result == SubscriptionEventSink::Subscription::WaitResult::kClosed) {
-            subscription_closed = true;
-            break;
         }
         if (!writer->Write(event)) {
             break;

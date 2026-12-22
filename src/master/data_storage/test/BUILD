@@ -7,8 +7,11 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    linkstatic = True,
     deps = [
+        "//src/master/data_storage:backend_factory_api",
         "//src/master/common:unittest",
+        "@cpp_stub",
         "//src/master/data_storage",
         "//src/master/data_storage:common_define",
     ],

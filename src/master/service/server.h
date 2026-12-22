@@ -157,7 +157,6 @@ protected:
 
 private:
     std::atomic<bool> stop_{false};
-    bool is_startup_loaded_ = false;
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;

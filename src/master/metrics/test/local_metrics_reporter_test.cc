@@ -805,6 +805,7 @@ TEST_F(LocalMetricsReporterTest, TestReportIntervalCacheManagerMetrics) {
     RequestContext request_context("test_trace");
     InstanceGroup instance_group;
     instance_group.name_ = "test_group";
+    instance_group.set_cache_config(std::make_shared<CacheConfig>());
     instance_group.quota_.capacity_ = 10240;
 
     registry_manager_->storage_ = std::make_unique<RegistryLocalBackend>();
@@ -896,17 +897,18 @@ TEST_F(LocalMetricsReporterTest, UnlimitedQuotaMetricsUseReferenceAndExposeUnkno
     RequestContext context("quota_metrics");
     InstanceGroup group;
     group.set_name("quota_group");
+    group.set_cache_config(std::make_shared<CacheConfig>());
     const auto dram = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     const auto ssd = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
     group.set_quota(InstanceGroupQuota(-1, {QuotaConfig(50, dram), QuotaConfig(160, ssd)}));
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context, group));
     ASSERT_EQ(EC_OK,
               registry_manager_->RegisterInstance(
-                  &context, group.name(), "instance", 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
+                  &context, group.name(), "quota_instance", 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
     ASSERT_EQ(EC_OK,
               cache_manager_->meta_indexer_manager_->CreateMetaIndexer(
-                  "instance", std::make_shared<MetaIndexerConfig>(), {}, nullptr));
-    const auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("instance");
+                  "quota_instance", std::make_shared<MetaIndexerConfig>(), {}, nullptr));
+    const auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("quota_instance");
     indexer->SetStorageUsageByType(dram, 20);
     indexer->SetStorageUsageByType(ssd, 80);
     const auto sample = [&]() {
@@ -978,6 +980,7 @@ TEST_F(LocalMetricsReporterTest, InstanceLocalMetadataMetricsTrackEntriesAndLife
     for (const auto *group_name : {"group_a", "group_b"}) {
         InstanceGroup group;
         group.name_ = group_name;
+        group.set_cache_config(std::make_shared<CacheConfig>());
         ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context, group));
     }
     const std::map<std::string, std::string> instance_groups{

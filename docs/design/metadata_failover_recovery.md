@@ -6,7 +6,7 @@
 
 ## 1. 选主与请求准入
 
-`Server` 通过 `ConfigureFencedElection` 启用带代次的选主。同组节点竞争 Redis 中的 `_TAIR_KVCM_LEADER_KEY/<group_id>`。每个进程有独立的持锁身份，每轮新租约都有新的代次（epoch）。**只有持有有效租约、激活 Ready 且已打开本地请求入口的主节点才能接收写入。** 热备通过独立的 [只读资格](metadata_replication.md#热备只读与-proxy-接入) 承接部分查询。
+`Server` 通过 `ConfigurePromotion(promote, publish)` 启用带代次的选主。同组节点竞争 Redis 中的 `_TAIR_KVCM_LEADER_KEY/<group_id>`。每个进程有独立的持锁身份，每轮新租约都有新的代次（epoch）。**只有持有有效租约、激活 Ready 且已打开本地请求入口的主节点才能接收写入。** 热备通过独立的 [只读资格](metadata_replication.md#热备只读与-proxy-接入) 承接部分查询。
 
 - **首次启动**。候选节点核对 Registry、Instance 和存储目录。空目录初始化需要明确的 `baseline_id`。`ClaimEpochBootstrap` 在当前租约下原子绑定复制组、基线和首次来源。这个标记不会随租约过期。首次激活前崩溃、更换基线名称或换用空盘都不能重新初始化同一个组。
 - **激活**。`PublishEpochReady` 校验持锁进程和 epoch，记录复制历史与基线。响应超时后按同一身份、代次和内容读回确认。`GetEpochReady` 只返回当前有效租约对应的记录。`GetLastEpochReady` 保留最后激活的历史，供恢复时排除过期副本，不能用来路由请求。
