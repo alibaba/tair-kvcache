@@ -670,6 +670,48 @@ public:
         return ids.empty() ? std::string() : ids[0];
     }
 
+    // 多 spec 的排空源：TP0..TP{spec_count-1}，每个 spec 一份真实 dummy 数据。
+    // 用于「只搬走其中一部分 spec」的收窄用例。
+    std::string CreateMultiSpecReplicationSource(int64_t block_key,
+                                                 const std::string &storage,
+                                                 size_t spec_count,
+                                                 const std::string &tag) {
+        auto rc = std::make_shared<RequestContext>("create_multi_spec_replication_source");
+        std::vector<std::string> keys;
+        keys.reserve(spec_count);
+        for (size_t i = 0; i < spec_count; ++i) {
+            keys.push_back("replication_src/" + tag + "/" + StringUtil::Uint64ToHex(block_key) + "/" +
+                           std::to_string(i));
+        }
+        auto results = data_storage_manager_->Create(rc.get(), storage, keys, 4, nullptr);
+        EXPECT_EQ(spec_count, results.size());
+        std::vector<LocationSpec> specs;
+        specs.reserve(spec_count);
+        for (size_t i = 0; i < spec_count; ++i) {
+            EXPECT_EQ(ErrorCode::EC_OK, results[i].first);
+            const DataStorageUri uri = results[i].second;
+            const std::filesystem::path path = uri.GetPath();
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::ofstream ofs(path);
+            ofs << "data";
+            specs.emplace_back("TP" + std::to_string(i), uri.ToUriString());
+        }
+        MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kInstance));
+        auto loc = std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_DUMMY, spec_count, specs);
+        std::vector<std::string> ids;
+        EXPECT_EQ(ErrorCode::EC_OK, BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids));
+        EXPECT_EQ(1u, ids.size());
+        std::vector<std::vector<ErrorCode>> cas_results;
+        EXPECT_EQ(
+            ErrorCode::EC_OK,
+            meta_searcher.BatchCASLocationStatus(rc.get(),
+                                                 {block_key},
+                                                 {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}},
+                                                 cas_results));
+        return ids.empty() ? std::string() : ids[0];
+    }
+
     // 查询某 block_key 下某 location_id 的状态，不存在返回 CLS_NOT_FOUND。
     CacheLocationStatus GetLocationStatus(int64_t block_key, const std::string &location_id) {
         auto rc = std::make_shared<RequestContext>("get_status");
@@ -1957,6 +1999,127 @@ TEST_F(MigrationManagerTest, TestSubmitReplicaBatchKeepsSourceOnSameStorage) {
         metrics_registry_->GetCounter("migration.tasks_completed_total", {{"status", "success"}, {"kind", "replication"}})
             .Get());
     ASSERT_EQ(0u, metrics_registry_->GetCounter("migration.tasks_completed_total", {{"status", "success"}}).Get());
+}
+
+// 部分搬迁的完成路径：提升副本与收窄源在同一次元数据写里落地。源保留健康 spec、
+// id 与 create_time 不变，副本只持有被搬走的那一个 spec，两者并集仍覆盖整个 block。
+// 源已不再持有搬走的 spec，去重键必须释放，否则同一窗口内第二个 provider 的搬迁被抑制。
+TEST_F(MigrationManagerTest, TestPartialReplicaCompletionTrimsSourceAndReleasesMark) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_partial/"));
+
+    const int64_t block_key = 910;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 3, "partial");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    ASSERT_EQ(3u, src_location->SpecCount());
+    const int64_t src_create_time = src_location->create_time();
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    std::vector<std::tuple<std::string, int64_t, std::string>> released;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&released](const std::string &instance, int64_t key, const std::string &loc, uint64_t) {
+            released.emplace_back(instance, key, loc);
+        });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    // 只搬 TP1：TP0、TP2 所在节点未排空。
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_create_time;
+
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    ASSERT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+    ASSERT_EQ(2u, LocationCount(block_key));
+    const auto trimmed = GetLocation(block_key, src_loc);
+    const auto replica = GetLocation(block_key, dst_loc);
+    ASSERT_NE(nullptr, trimmed);
+    ASSERT_NE(nullptr, replica);
+    EXPECT_EQ(src_create_time, trimmed->create_time());
+    EXPECT_EQ(src_loc, trimmed->id());
+    ASSERT_EQ(2u, trimmed->SpecCount());
+    EXPECT_EQ("TP0", trimmed->SpecName(0));
+    EXPECT_EQ("TP2", trimmed->SpecName(1));
+    EXPECT_EQ(2u, trimmed->spec_size());
+    ASSERT_EQ(1u, replica->SpecCount());
+    EXPECT_EQ("TP1", replica->SpecName(0));
+    // 并集完整：读路径合并这两个 location 后仍覆盖 TP0/TP1/TP2。
+    std::set<std::string> names;
+    for (size_t i = 0; i < trimmed->SpecCount(); ++i) {
+        names.insert(trimmed->SpecName(i));
+    }
+    for (size_t i = 0; i < replica->SpecCount(); ++i) {
+        names.insert(replica->SpecName(i));
+    }
+    EXPECT_EQ((std::set<std::string>{"TP0", "TP1", "TP2"}), names);
+    // 去重键释放一次，且只针对本源 location。
+    ASSERT_EQ(1u, released.size());
+    EXPECT_EQ(std::make_tuple(std::string(kInstance), block_key, src_loc), released[0]);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+}
+
+// 全部 spec 都被搬走：副本覆盖整个 block，源保持原样（KEEP_BOTH 契约不变），
+// 随后由 prune/reclaim 收敛。源仍指向排空节点，去重键必须粘性保留，否则重复入队。
+TEST_F(MigrationManagerTest, TestFullReplicaCompletionKeepsSourceAndMark) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_full/"));
+
+    const int64_t block_key = 911;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "full");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = CopySourceSpecs(*src_location);
+    request.src_create_time = src_location->create_time();
+
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+    ASSERT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(2u, GetLocation(block_key, src_loc)->SpecCount());
+    EXPECT_EQ(2u, GetLocation(block_key, dst_loc)->SpecCount());
+    EXPECT_EQ(0u, release_calls);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
 }
 
 // 副本复制跨 storage 的请求必须逐项拒绝：本入口只服务同一 storage 内的副本复制，
