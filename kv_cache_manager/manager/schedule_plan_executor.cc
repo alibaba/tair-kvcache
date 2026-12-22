@@ -1703,19 +1703,19 @@ void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExe
     // 后端必须为每个输入 URI 返回一个结果（接口 postcondition）。短返回意味着部分 spec 的
     // 复制状态不可知——整体判为失败,防止 MigrationManager promote 不完整的目标 location。
     if (copy_results.size() != task.src_uris.size()) {
-        HandleErrorPromise(promise,
-                           ErrorCode::EC_ERROR,
-                           "Copy returned %zu results, expected %zu (storage: %s, block_key: %ld)",
-                           copy_results.size(),
-                           task.src_uris.size(),
-                           task.exec_storage_name.c_str(),
-                           task.block_key);
+        promise->set_value(PlanExecuteResult{.status = EC_ERROR,
+                                             .error_message = "Copy returned an invalid result count",
+                                             .terminal = false,
+                                             .safe_to_reuse_dst = false});
         return;
     }
 
     for (size_t i = 0; i < copy_results.size(); ++i) {
         if (copy_results[i] != ErrorCode::EC_OK) {
             result.status = ErrorCode::EC_PARTIAL_OK;
+            // ErrorCode alone is not a proof that a remote writer drained.
+            result.terminal = false;
+            result.safe_to_reuse_dst = false;
             KVCM_LOG_WARN("Failed to copy kvcache via storage %s, block_key: %ld, src: %s, dst: %s, ec: %d",
                           task.exec_storage_name.c_str(),
                           task.block_key,
@@ -1757,6 +1757,102 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationC
         return future;
     }
     return future;
+}
+
+std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatch(
+    const std::vector<CacheLocationCopyRequest> &tasks, size_t max_gas, uint64_t max_bytes) {
+    std::vector<std::future<PlanExecuteResult>> futures(tasks.size());
+    if (tasks.size() <= 1 || max_gas == 0 || max_bytes == 0) {
+        for (size_t i = 0; i < tasks.size(); ++i)
+            futures[i] = Submit(tasks[i]);
+        return futures;
+    }
+    struct Member {
+        size_t begin;
+        size_t count;
+        std::shared_ptr<std::promise<PlanExecuteResult>> promise;
+    };
+    for (size_t i = 0; i < tasks.size();) {
+        const auto &first = tasks[i];
+        if (first.src_uris.empty() || first.src_uris.size() != first.dst_uris.size() ||
+            first.src_uris.size() > max_gas || first.total_bytes == 0 || first.total_bytes > max_bytes) {
+            futures[i] = Submit(first);
+            ++i;
+            continue;
+        }
+        CacheLocationCopyRequest batch = first;
+        std::vector<Member> members;
+        uint64_t bytes = 0;
+        batch.src_uris.clear();
+        batch.dst_uris.clear();
+        for (; i < tasks.size(); ++i) {
+            const auto &task = tasks[i];
+            if (task.instance_id != first.instance_id || task.exec_storage_name != first.exec_storage_name ||
+                task.delay != first.delay || task.src_uris.empty() || task.total_bytes == 0 ||
+                task.src_uris.size() != task.dst_uris.size() ||
+                task.src_uris.size() > max_gas - batch.src_uris.size() || task.total_bytes > max_bytes - bytes)
+                break;
+            auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
+            futures[i] = promise->get_future();
+            members.push_back({batch.src_uris.size(), task.src_uris.size(), promise});
+            batch.src_uris.insert(batch.src_uris.end(), task.src_uris.begin(), task.src_uris.end());
+            batch.dst_uris.insert(batch.dst_uris.end(), task.dst_uris.begin(), task.dst_uris.end());
+            bytes += task.total_bytes;
+        }
+        auto cancel = [members]() {
+            for (const auto &member : members) {
+                HandleErrorPromise(member.promise, EC_ERROR, "Copy batch stopped before execution");
+            }
+        };
+        auto execute = [this, batch, members, bytes]() {
+            // Preserve unconfirmed outcomes rather than manufacturing drain
+            // evidence. Cleanup still uses the backend allocation-lifetime guard.
+            // A failed neighbour must not erase a successful member's result.
+            std::vector<ErrorCode> results;
+            try {
+                RequestContext context("location_copy_batch");
+                results =
+                    data_storage_manager_->Copy(&context, batch.exec_storage_name, batch.src_uris, batch.dst_uris);
+            } catch (...) {
+                results.clear();
+            }
+            const bool cardinality_ok = results.size() == batch.src_uris.size();
+            for (const auto &member : members) {
+                PlanExecuteResult result{EC_OK, ""};
+                if (!cardinality_ok) {
+                    result.status = EC_ERROR;
+                    result.error_message = "Copy batch result cardinality mismatch";
+                } else {
+                    for (size_t j = member.begin; j < member.begin + member.count; ++j) {
+                        if (results[j] != EC_OK) {
+                            result.status = EC_PARTIAL_OK;
+                            KVCM_LOG_WARN(
+                                "Copy batch item failed: instance %s storage %s URI index %zu src %s dst %s ec %d",
+                                batch.instance_id.c_str(),
+                                batch.exec_storage_name.c_str(),
+                                j,
+                                batch.src_uris[j].ToUriString().c_str(),
+                                batch.dst_uris[j].ToUriString().c_str(),
+                                results[j]);
+                        }
+                    }
+                }
+                if (result.status != EC_OK) {
+                    result.terminal = false;
+                    result.safe_to_reuse_dst = false;
+                    if (result.error_message.empty())
+                        result.error_message = "Copy batch member outcome unconfirmed";
+                }
+                member.promise->set_value(std::move(result));
+            }
+            KVCM_LOG_DEBUG(
+                "Copy batch completed: locations %zu, GA %zu, bytes %lu", members.size(), batch.src_uris.size(), bytes);
+        };
+        if (stop_ || !SubmitRaw(std::move(execute), first.delay, cancel, ScheduleTaskClass::kMigrationContinuation)) {
+            cancel();
+        }
+    }
+    return futures;
 }
 
 AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLocationCopyRequest &task,
