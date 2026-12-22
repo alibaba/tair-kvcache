@@ -51,14 +51,18 @@ enum class DataStorageDeleteOutcome : uint8_t {
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
-    // Physical release unconfirmed or rejected; caller must retain DELETING metadata.
+    // Physical release stopped. Only an active reclaim task may conditionally clean up admitted metadata.
     kRetained = 2,
+    // Terminal storage failure. Report it, then conditionally retire the original metadata.
+    kFailed = 3,
+    // Transient route failure, explicitly not dispatched. Retry without capacity feedback.
+    kRouteUnavailable = 4,
 };
 
 struct DataStorageDeleteItemResult {
     DataStorageDeleteOutcome outcome = DataStorageDeleteOutcome::kDeleted;
     ErrorCode error = EC_OK;
-    const char *retain_reason = nullptr; // Stable diagnostic label when outcome == kRetained.
+    const char *retain_reason = nullptr; // Stable diagnostic label for retained and failed targets.
 };
 
 struct DataStorageDeleteResult {
@@ -74,6 +78,8 @@ struct DataStorageDeleteResult {
 struct DataStorageDeleteOptions {
     explicit DataStorageDeleteOptions(std::function<bool()> can_send_cb) : can_send(std::move(can_send_cb)) {}
     std::function<bool()> can_send;
+    // A backend that checks the dispatch gate per request can report an expired retry explicitly.
+    std::chrono::steady_clock::time_point retry_deadline = std::chrono::steady_clock::time_point::max();
 };
 
 struct DataStorageCreateRequest {
@@ -197,10 +203,9 @@ public:
 
     // True while the backend still serves reads but can no longer reclaim
     // physical objects because its write path is down (read-only degradation).
-    // Existence verdicts are untrustworthy in this state and a delete cannot
-    // free space, so callers must defer metadata cleanup instead of dropping
-    // metadata and leaking storage. Backends without a read-only degraded mode
-    // keep the default false, which preserves their existing cleanup behaviour.
+    // Defer new eviction and GC candidates while existence verdicts are
+    // untrustworthy. Degradation after admission stops further Free requests
+    // but does not prevent conditional cleanup of the original metadata.
     virtual bool InReadOnlyMode() { return false; }
 
     std::shared_ptr<DataStorageMetricsCollector> GetMetricsCollector() { return metrics_collector_; }
@@ -250,9 +255,8 @@ public:
     }
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
-    // Structured Delete overload supporting backpressure feedback (kBusy / retry_after_ms)
-    // and unconfirmed-release retention (kRetained). Default implementation delegates to
-    // ordinary Delete() when `options.can_send` permits dispatch.
+    // Structured Delete overload supporting backpressure feedback and per-item outcomes.
+    // The default implementation delegates to ordinary Delete() when `options.can_send` permits dispatch.
     virtual DataStorageDeleteResult Delete(const std::vector<DataStorageUri> &storage_uris,
                                            const std::string &trace_id,
                                            const DataStorageDeleteOptions &options) {

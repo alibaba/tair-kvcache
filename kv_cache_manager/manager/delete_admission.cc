@@ -210,19 +210,17 @@ DeleteTargetCost DeleteAdmission::Describe(const CacheLocation &loc,
         if (cached->second.adaptive_backend) {
             cost.storage = cached->first;
             cost.adaptive_backend = true;
+            // Protocol identity and retry memory are independent of the pacing window.
+            cost.capacity_source = cached->second.capacity_source;
             if (adaptive) {
                 cost.bucket = cached->second.bucket;
-                cost.capacity_source = cached->second.capacity_source;
-            } else {
-                cost.bucket.clear();
-                cost.capacity_source.reset();
             }
         }
     }
     if ((!adaptive || !cost.adaptive_backend) && source == DeleteSource::Reclaimer) {
         cost.bucket = "group/" + std::to_string(static_cast<int>(type)) + "/" + group;
     }
-    if (cost.adaptive_backend && adaptive) {
+    if (cost.adaptive_backend) {
         cost.retry_bytes = FreeBusyTask::RecordBytes(loc, instance_length);
     }
     return cost;
@@ -548,12 +546,14 @@ DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &deman
                     : nullptr;
     auto lease = std::shared_ptr<DeleteReservation>(new DeleteReservation(shared_from_this(), source, demand, task));
     if (task) {
-        task->on_feedback = [weak = std::weak_ptr<DeleteReservation>(lease)](const std::string &name,
-                                                                             uint64_t busy_ms) {
-            if (auto reservation = weak.lock()) {
-                reservation->Feedback(name, busy_ms);
-            }
-        };
+        if (demand.adaptive) {
+            task->on_feedback = [weak = std::weak_ptr<DeleteReservation>(lease)](const std::string &name,
+                                                                                 uint64_t busy_ms) {
+                if (auto reservation = weak.lock()) {
+                    reservation->Feedback(name, busy_ms);
+                }
+            };
+        }
         if (!resources->Reserve(demand.retry_bytes)) {
             if (reason) {
                 *reason = DeleteBlockReason::Memory;
@@ -585,17 +585,22 @@ DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<Delet
                                                          uint64_t generation,
                                                          size_t &end,
                                                          std::shared_ptr<DeleteReservation> &lease,
-                                                         ReclaimScale scale) {
+                                                         ReclaimScale scale,
+                                                         bool adaptive) {
     std::unique_lock<std::mutex> lock(mutex_);
     bool waited = false;
     while (!paused_ && Generation() == generation) {
         const auto now = Clock::now();
         DeleteDemand prefix;
         prefix.scale = scale;
-        prefix.adaptive = true; // Only adaptive Trim uses this path.
+        prefix.adaptive = adaptive;
+        // Fixed Trim can make progress while another source holds part of the retry budget.
+        // Always try the first target so temporary pressure waits instead of returning TooLarge.
+        const auto retry_budget = adaptive ? 0 : resources->memory_limit - resources->reserved.load();
         end = begin;
         for (; end < targets.size(); ++end) {
-            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr)) {
+            if (!FitsNextLocked(DeleteSource::Trim, prefix, targets[end], true, now, nullptr) ||
+                (!adaptive && end != begin && Sum(prefix.retry_bytes, targets[end].retry_bytes) > retry_budget)) {
                 break;
             }
             prefix.Add(targets[end]);
@@ -718,10 +723,11 @@ void DeleteReservation::ReleaseStorage(const std::string &name) {
     auto &part = it->second;
     owner_->ReleaseLocked(*this, part.size, part.bucket);
     SubSize(demand_.size, part.size);
-    auto bucket = demand_.buckets.find(part.bucket);
-    SubSize(bucket->second, part.size);
-    if (!bucket->second.locations) {
-        demand_.buckets.erase(bucket);
+    if (auto bucket = demand_.buckets.find(part.bucket); bucket != demand_.buckets.end()) {
+        SubSize(bucket->second, part.size);
+        if (!bucket->second.locations) {
+            demand_.buckets.erase(bucket);
+        }
     }
     demand_.storages.erase(it);
     owner_->changed_.notify_all();
@@ -749,7 +755,7 @@ void DeleteReservation::Finish() {
 void DeleteReservation::Feedback(const std::string &storage, uint64_t busy_ms) {
     std::lock_guard<std::mutex> lock(owner_->mutex_);
     auto part = demand_.storages.find(storage);
-    if (!charged_ || !Active() || part == demand_.storages.end()) {
+    if (!adaptive || !charged_ || !Active() || part == demand_.storages.end()) {
         return;
     }
     const auto &key = part->second.bucket;

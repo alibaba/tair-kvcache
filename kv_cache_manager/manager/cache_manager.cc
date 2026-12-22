@@ -2524,16 +2524,23 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
         }
 
         if (!request.block_keys.empty()) {
-            if (!adaptive) {
-                // RemoveInstance owns the detached indexer. Ordinary Trim resolves the live indexer per page.
-                inflight.push_back(detached_indexer ? schedule_plan_executor_->Submit(request, meta_indexer)
-                                                    : schedule_plan_executor_->Submit(request));
-                if (inflight.size() >= 2 * schedule_plan_executor_->GetWorkerCount()) {
-                    stop_submit = CollectTrimResult(std::move(inflight.front()), trace_id, instance_id, has_error);
-                    inflight.pop_front();
+            auto collect_fixed = [&](std::future<PlanExecuteResult> future) {
+                inflight.push_back(std::move(future));
+                if (inflight.size() < 2 * schedule_plan_executor_->GetWorkerCount()) {
+                    return true;
                 }
+                const bool stop = CollectTrimResult(std::move(inflight.front()), trace_id, instance_id, has_error);
+                inflight.pop_front();
+                return !stop;
+            };
+            if (detached_indexer) {
+                // RemoveInstance owns the detached indexer and cannot revalidate it through the registry.
+                stop_submit = !collect_fixed(schedule_plan_executor_->Submit(request, meta_indexer));
             } else {
                 auto collect = [&](std::future<PlanExecuteResult> future) {
+                    if (!adaptive) {
+                        return collect_fixed(std::move(future));
+                    }
                     inflight.push_back(std::move(future));
                     bool keep_going = true;
                     for (auto it = inflight.begin(); it != inflight.end();) {
@@ -2549,7 +2556,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
                     return keep_going;
                 };
                 if (schedule_plan_executor_->SubmitTrimPage(
-                        request_context, request, meta_indexer, generation, collect, scale) != EC_OK) {
+                        request_context, request, meta_indexer, generation, collect, scale, adaptive) != EC_OK) {
                     has_error = true;
                     stop_submit = true;
                 }

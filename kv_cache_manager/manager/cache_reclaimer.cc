@@ -1838,8 +1838,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
             for (auto &cand : described_candidates) {
                 bool fits_alone = false;
                 const bool check_empty_window = (maintenance_read || out_quota_deferred_keys) &&
-                                                !block_deferred_by_quota[cand.block_idx] &&
-                                                cand.cost.adaptive_backend && selected.adaptive;
+                                                !block_deferred_by_quota[cand.block_idx] && cand.cost.adaptive_backend;
                 cand.admitted =
                     appender.TryAppend(cand.cost, &cand.reject_reason, check_empty_window ? &fits_alone : nullptr);
                 if (!cand.admitted && fits_alone) {

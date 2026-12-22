@@ -11,6 +11,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -86,7 +87,8 @@ std::atomic<std::size_t> sync_thread_hash{0};
 // Only the deletion worker writes these entries; tests read them after its Future completes.
 std::vector<std::string> physical_delete_warnings;
 void CapturePhysicalDeleteWarnings(int level, const char *, int, const char *func, const char *format, ...) {
-    if (level != Logger::LEVEL_WARN || std::string(func) != "DoLocationDelTask") {
+    if (level != Logger::LEVEL_WARN ||
+        (std::string_view(func) != "DoLocationDelTask" && std::string_view(func) != "CompleteTargets")) {
         return;
     }
     char message[4096];
@@ -442,6 +444,9 @@ public:
         return metrics_registry_->GetCounter("cache_reclaimer.free_busy_retained_location_count", {{"reason", reason}})
             .Get();
     }
+    uint64_t Outcomes(const char *outcome) const {
+        return metrics_registry_->GetCounter("cache_reclaimer.delete_result_locations", {{"outcome", outcome}}).Get();
+    }
 
     struct ScriptedReply {
         enum Kind {
@@ -483,12 +488,7 @@ public:
         mutable size_t capacity_queries = 0;
         StorageReclaimCapacity capacity{true, 1800, 50ULL << 30, std::chrono::steady_clock::now()};
         bool SupportsAdaptiveReclaim() const override { return true; }
-        bool SupportsOrdinaryDelete(const std::string &) const override {
-            if (auto hook = std::exchange(on_ordinary_check, nullptr)) {
-                hook();
-            }
-            return allow_ordinary_delete;
-        }
+        bool SupportsOrdinaryDelete(const std::string &) const override { return allow_ordinary_delete; }
         StorageReclaimCapacity GetReclaimCapacity() const override {
             ++capacity_queries;
             return capacity;
@@ -496,7 +496,6 @@ public:
         bool ShouldSkipConfirmedMissingBackendDelete() const override { return skip_missing; }
         std::function<void()> on_first;
         std::function<void()> on_retry;
-        mutable std::function<void()> on_ordinary_check;
 
         using RecordingDeleteBackend::Delete;
         DataStorageDeleteResult Delete(const std::vector<DataStorageUri> &uris,
@@ -558,10 +557,10 @@ public:
                     item = {DataStorageDeleteOutcome::kRetained, EC_ERROR, "batch_too_large"};
                     break;
                 case ScriptedReply::kRejected:
-                    item = {DataStorageDeleteOutcome::kRetained, EC_ERROR, "protocol_rejected"};
+                    item = {DataStorageDeleteOutcome::kFailed, EC_ERROR, "protocol_rejected"};
                     break;
                 case ScriptedReply::kReleaseUnconfirmed:
-                    item = {DataStorageDeleteOutcome::kRetained, EC_ERROR, "release_unconfirmed"};
+                    item = {DataStorageDeleteOutcome::kFailed, EC_ERROR, "release_unconfirmed"};
                     break;
                 case ScriptedReply::kNotSent:
                 case ScriptedReply::kCustomItems:
@@ -611,8 +610,8 @@ public:
 TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFirstSendAndRetry) {
     SetLocation(1, "missing", type, {"pace://store/1"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"missing"})).status);
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("missing")->status());
-    EXPECT_EQ(1u, Retained("backend_unavailable"));
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, Retained("backend_unavailable"));
 
     auto backend =
         Backend("store", {{ScriptedReply::kBusy, 1}, {ScriptedReply::kBusy, 1}, {ScriptedReply::kSuccess, 0, true}});
@@ -648,8 +647,8 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFi
     if (replace_task.valid()) {
         replace_task.get();
     }
-    EXPECT_EQ(CLS_DELETING, Locations(3).at("replaced")->status());
-    EXPECT_EQ(1u, Retained("backend_changed"));
+    EXPECT_TRUE(Locations(3).empty());
+    EXPECT_EQ(0u, Retained("backend_changed"));
     ASSERT_NE(nullptr, replacement);
     EXPECT_TRUE(replacement->calls.empty());
 
@@ -665,13 +664,13 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFi
     SetLocation(4, "identified", type, {"pace://store/4?node_id=7&alloc_generation=5"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(4, {"file", "identified"})).status);
     EXPECT_EQ(0u, Locations(4).count("file"));
-    EXPECT_EQ(CLS_DELETING, Locations(4).at("identified")->status());
-    EXPECT_EQ(2u, Retained("backend_changed"));
+    EXPECT_TRUE(Locations(4).empty());
+    EXPECT_EQ(0u, Retained("backend_changed"));
     ASSERT_NE(nullptr, legacy_replacement);
     EXPECT_TRUE(legacy_replacement->delete_batches.empty());
 
     // Replacing an admitted adaptive backend with a new adaptive backend instance before first Send
-    // must also retain the Location rather than sending old allocations to the new incarnation.
+    // must skip physical release without leaving the original metadata behind.
     backend = Backend("store", {{ScriptedReply::kSuccess}});
     SetLocation(5, "file", DataStorageType::DATA_STORAGE_TYPE_NFS, {"nfs://files/5"});
     SetLocation(5, "admitted", type, {"pace://store/5?node_id=7&alloc_generation=5"});
@@ -693,12 +692,12 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFi
     EXPECT_EQ(EC_PARTIAL_OK, Run(admitted_req).status);
     files->on_delete = nullptr;
     EXPECT_EQ(0u, Locations(5).count("file"));
-    EXPECT_EQ(CLS_DELETING, Locations(5).at("admitted")->status());
-    EXPECT_EQ(3u, Retained("backend_changed"));
+    EXPECT_TRUE(Locations(5).empty());
+    EXPECT_EQ(0u, Retained("backend_changed"));
     ASSERT_NE(nullptr, adaptive_replacement);
     EXPECT_TRUE(adaptive_replacement->calls.empty());
 
-    // Missing backend through Describe -> TryReserve -> SubmitAsync must retain metadata without CAD.
+    // Admission may see a missing backend and select the ordinary reclaim fallback.
     SetLocation(6, "unregistered", type, {"pace://unregistered_store/6?size=4"});
     auto missing_req = Request(6, {"unregistered"}, {});
     missing_req.demand.Add(admission.Describe(
@@ -707,8 +706,8 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFi
     ASSERT_TRUE(missing_req.reservation);
     missing_req.free_busy = missing_req.reservation->protocol;
     EXPECT_EQ(EC_PARTIAL_OK, Run(missing_req).status);
-    EXPECT_EQ(CLS_DELETING, Locations(6).at("unregistered")->status());
-    EXPECT_EQ(2u, Retained("backend_unavailable"));
+    EXPECT_TRUE(Locations(6).empty());
+    EXPECT_EQ(0u, Retained("backend_unavailable"));
 }
 
 TEST_F(FreeBusyDeleteTest, GcRetriesOnlyPresentSpecsAndSharesTheStorageWithTrim) {
@@ -809,7 +808,7 @@ TEST_F(FreeBusyDeleteTest, NonAdaptiveBackendUsesStaticSourceLimitsWithoutReserv
     EXPECT_EQ(0u, admission.resources->reserved.load());
 }
 
-TEST_F(FreeBusyDeleteTest, LegacyGuardedBackendDeletesBareLocationsAndRetainsIdentityDuringRollback) {
+TEST_F(FreeBusyDeleteTest, LegacyGuardedBackendSkipsUnsafeFreeAndCleansAdmittedMetadata) {
     auto old = AddLegacyGuardedBackend("old");
     auto current = Backend("current", {{ScriptedReply::kBusy, 1}, {ScriptedReply::kSuccess}});
     auto &admission = executor->Deletes();
@@ -834,10 +833,7 @@ TEST_F(FreeBusyDeleteTest, LegacyGuardedBackendDeletesBareLocationsAndRetainsIde
         req.free_busy = req.reservation->protocol;
         EXPECT_EQ(mixed, req.free_busy != nullptr);
         EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
-        const auto remaining = Locations(key);
-        ASSERT_EQ(2u, remaining.size());
-        EXPECT_EQ(CLS_DELETING, remaining.at("identified")->status());
-        EXPECT_EQ(CLS_DELETING, remaining.at("malformed")->status());
+        EXPECT_TRUE(Locations(key).empty());
         EXPECT_EQ(0u, admission.resources->reserved.load());
     }
     EXPECT_EQ((std::vector<std::string>{"pace://old/1", "pace://old/2"}), DeletedUris(*old));
@@ -869,16 +865,17 @@ TEST_F(FreeBusyDeleteTest, AdaptiveAndCompatibilityModesShareOutstandingSourceUs
     EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "other", true));
     auto first = reserve(DeleteSource::Reclaimer, "g", false);
     auto second = reserve(DeleteSource::Reclaimer, "g", false);
-    ASSERT_TRUE(first && second && !first->protocol && !second->protocol);
+    ASSERT_TRUE(first && second && first->protocol && second->protocol);
+    EXPECT_FALSE(first->protocol->on_feedback);
     EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "g", false));
     EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "other", false));
     auto gc = reserve(DeleteSource::GC, "g", false);
     auto gc2 = reserve(DeleteSource::GC, "other", false);
     EXPECT_TRUE(gc && gc2);
     EXPECT_FALSE(reserve(DeleteSource::GC, "g", false));
-    EXPECT_EQ(bytes, admission->resources->reserved.load());
+    EXPECT_EQ(5 * bytes, admission->resources->reserved.load());
     pending->Finish();
-    EXPECT_EQ(0u, admission->resources->reserved.load());
+    EXPECT_EQ(4 * bytes, admission->resources->reserved.load());
     EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "g", true));
     EXPECT_FALSE(reserve(DeleteSource::GC, "g", true));
     EXPECT_FALSE(reserve(DeleteSource::Reclaimer, "g", false));
@@ -886,80 +883,60 @@ TEST_F(FreeBusyDeleteTest, AdaptiveAndCompatibilityModesShareOutstandingSourceUs
     EXPECT_TRUE(reserve(DeleteSource::Reclaimer, "g", false));
 }
 
-TEST_F(FreeBusyDeleteTest, DisablingTheProtocolKeepsOrdinaryDeleteOnTheCapableBackend) {
-    DeleteLimits limits;
-    executor =
-        std::make_unique<SchedulePlanExecutor>(1, meta_manager_, data_storage_manager_, metrics_registry_, 1, limits);
-    auto current = Backend("current", {});
-    auto old = AddLegacyGuardedBackend("old");
-    SetLocation(1, "current", type, {"pace://current/1?node_id=7&alloc_generation=5"});
-    SetLocation(1, "old", type, {"pace://old/2?node_id=8&alloc_generation=6"});
-    auto req = Request(1, {"current", "old"}, {});
+TEST_F(FreeBusyDeleteTest, FixedPacingKeepsConditionalFreeAndDoesNotFeedTheDynamicWindow) {
+    auto backend = Backend("current", {{ScriptedReply::kBusy, 1}, {ScriptedReply::kSuccess}});
+    backend->allow_ordinary_delete = false;
+    const std::string uri = "pace://current/1?alloc_generation=5&node_id=7";
+    SetLocation(1, "current", type, {uri});
+    auto req = Request(1, {"current"}, {});
     req.demand.adaptive = false;
     auto &admission = executor->Deletes();
-    for (const auto &[id, loc] : Locations(1)) {
-        req.demand.Add(admission.Describe(*loc, 1, DeleteSource::GC, {}, req.demand));
-    }
+    req.demand.Add(admission.Describe(*Locations(1).at("current"), 1, DeleteSource::GC, {}, req.demand));
+    ASSERT_TRUE(admission.resources->Reserve(admission.resources->memory_limit));
+    DeleteBlockReason blocked;
+    EXPECT_FALSE(admission.TryReserve(DeleteSource::GC, req.demand, &blocked));
+    EXPECT_EQ(DeleteBlockReason::Memory, blocked);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("current")->status());
+    admission.resources->reserved.fetch_sub(admission.resources->memory_limit);
     req.reservation = admission.TryReserve(DeleteSource::GC, req.demand);
     ASSERT_TRUE(req.reservation);
-    EXPECT_FALSE(req.reservation->protocol);
-    EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
-    EXPECT_EQ(1u, current->ordinary_calls);
-    EXPECT_TRUE(current->calls.empty());
-    EXPECT_TRUE(old->delete_batches.empty());
-    EXPECT_EQ(0u, Locations(1).count("current"));
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
+    req.free_busy = req.reservation->protocol;
+    ASSERT_TRUE(req.free_busy);
+    EXPECT_FALSE(req.free_busy->on_feedback);
+    EXPECT_EQ(backend, req.reservation->ExpectedBackend("current").lock());
+    EXPECT_EQ(EC_OK, Run(req).status);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}, {uri}}), backend->calls);
+    EXPECT_EQ(0u, backend->ordinary_calls);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, admission.resources->reserved.load());
+    EXPECT_EQ(0u, admission.buckets_.count("storage/current"));
+}
 
-    // Even when adaptive reclaim is disabled, SupportsOrdinaryDelete() == false is still honored.
-    current->allow_ordinary_delete = false;
-    SetLocation(2, "guarded", type, {"pace://current/3?node_id=7&alloc_generation=9"});
-    auto guarded_req = Request(2, {"guarded"}, {});
-    guarded_req.demand.adaptive = false;
-    guarded_req.demand.Add(
-        admission.Describe(*Locations(2).at("guarded"), 1, DeleteSource::GC, {}, guarded_req.demand));
-    guarded_req.reservation = admission.TryReserve(DeleteSource::GC, guarded_req.demand);
-    ASSERT_TRUE(guarded_req.reservation);
-    EXPECT_EQ(EC_PARTIAL_OK, Run(guarded_req).status);
-    EXPECT_EQ(1u, current->ordinary_calls);
-    EXPECT_EQ(CLS_DELETING, Locations(2).at("guarded")->status());
-
-    // TOCTOU 1: Backend unregistered after pre-check and before physical Delete must not wipe metadata.
-    current->allow_ordinary_delete = true;
-    current->on_ordinary_check = [&] { data_storage_manager_->UnRegisterStorage("current"); };
-    SetLocation(3, "unregistered_midflight", type, {"pace://current/4?node_id=7&alloc_generation=10"});
-    auto unreg_req = Request(3, {"unregistered_midflight"}, {});
-    unreg_req.demand.adaptive = false;
-    unreg_req.demand.Add(
-        admission.Describe(*Locations(3).at("unregistered_midflight"), 1, DeleteSource::GC, {}, unreg_req.demand));
-    unreg_req.reservation = admission.TryReserve(DeleteSource::GC, unreg_req.demand);
-    ASSERT_TRUE(unreg_req.reservation);
-    EXPECT_EQ(EC_PARTIAL_OK, Run(unreg_req).status);
-    EXPECT_EQ(1u, current->ordinary_calls);
-    EXPECT_EQ(CLS_DELETING, Locations(3).at("unregistered_midflight")->status());
-
-    // TOCTOU 2: Backend replaced with an identity-rejecting backend after pre-check must not receive ordinary Delete.
-    {
-        std::unique_lock lock(data_storage_manager_->rw_lock_);
-        data_storage_manager_->storage_map_["current"] = current;
-    }
-    std::shared_ptr<LegacyIdentityGuardedBackend> swapped_legacy;
-    current->on_ordinary_check = [&] {
-        std::unique_lock lock(data_storage_manager_->rw_lock_);
-        swapped_legacy = std::make_shared<LegacyIdentityGuardedBackend>("current", type);
-        data_storage_manager_->storage_map_["current"] = swapped_legacy;
-    };
-    SetLocation(4, "replaced_midflight", type, {"pace://current/5?node_id=7&alloc_generation=11"});
-    auto swap_req = Request(4, {"replaced_midflight"}, {});
-    swap_req.demand.adaptive = false;
-    swap_req.demand.Add(
-        admission.Describe(*Locations(4).at("replaced_midflight"), 1, DeleteSource::GC, {}, swap_req.demand));
-    swap_req.reservation = admission.TryReserve(DeleteSource::GC, swap_req.demand);
-    ASSERT_TRUE(swap_req.reservation);
-    EXPECT_EQ(EC_PARTIAL_OK, Run(swap_req).status);
-    ASSERT_NE(nullptr, swapped_legacy);
-    EXPECT_TRUE(swapped_legacy->delete_batches.empty());
-    EXPECT_EQ(1u, current->ordinary_calls);
-    EXPECT_EQ(CLS_DELETING, Locations(4).at("replaced_midflight")->status());
+TEST_F(FreeBusyDeleteTest, FixedPacingTrimKeepsAllocationIdentity) {
+    auto backend = Backend("pool", {{ScriptedReply::kSuccess}});
+    backend->allow_ordinary_delete = false;
+    const std::string uri = "pace://pool/42?alloc_generation=41&node_id=7";
+    SetLocation(1, "target", type, {uri});
+    CacheMetaDelRequest page{kTestInstanceName, {1}};
+    std::future<PlanExecuteResult> result;
+    ASSERT_EQ(EC_OK,
+              executor->SubmitTrimPage(
+                  &context,
+                  page,
+                  indexer,
+                  executor->Deletes().Generation(),
+                  [&](std::future<PlanExecuteResult> value) {
+                      result = std::move(value);
+                      return true;
+                  },
+                  {},
+                  false));
+    ASSERT_TRUE(result.valid());
+    EXPECT_EQ(EC_OK, result.get().status);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}}), backend->calls);
+    EXPECT_EQ(0u, backend->ordinary_calls);
+    EXPECT_EQ(0u, executor->Deletes().resources->reserved.load());
 }
 
 TEST_F(FreeBusyDeleteTest, MalformedLeadingSpecAndEventReportDoNotBypassOrConsumeAdaptiveStorage) {
@@ -979,7 +956,7 @@ TEST_F(FreeBusyDeleteTest, MalformedLeadingSpecAndEventReportDoNotBypassOrConsum
     EXPECT_TRUE(event_cost.bucket.empty());
     EXPECT_EQ(0u, event_cost.retry_bytes);
 
-    // Malformed first spec followed by an identified adaptive spec must be retained as a whole
+    // Malformed first spec followed by an identified adaptive spec must skip physical release as a whole
     // without falling back to ordinary Delete.
     SetLocation(1, "malformed_first", type, {"pace:///2", "pace://pool/1?node_id=7&alloc_generation=23"});
     auto req = Request(1, {"malformed_first"}, {});
@@ -991,8 +968,8 @@ TEST_F(FreeBusyDeleteTest, MalformedLeadingSpecAndEventReportDoNotBypassOrConsum
     EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
     EXPECT_EQ(0u, pool->ordinary_calls);
     EXPECT_TRUE(pool->calls.empty());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("malformed_first")->status());
-    EXPECT_EQ(1u, Retained("invalid_uri"));
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
 
     // Item-level kBusy without batch-level busy_count still backs off and reports feedback.
     pool->omit_busy_count = true;
@@ -1022,12 +999,11 @@ TEST_F(FreeBusyDeleteTest, InvalidLocationRollsBackOnlyItsOwnStagedSpecs) {
     SetLocation(1, "after", type, {"pace://pool/4"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"before", "invalid", "after"})).status);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://pool/1", "pace://pool/4"}}), pool->calls);
-    const auto remaining = Locations(1);
-    ASSERT_EQ(1u, remaining.size());
-    EXPECT_EQ(CLS_DELETING, remaining.at("invalid")->status());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
 }
 
-TEST_F(FreeBusyDeleteTest, MixedSpecOutcomesRetryOnlyBusySpecsAndPreserveRetainedLocations) {
+TEST_F(FreeBusyDeleteTest, MixedSpecOutcomesRetryOnlyBusySpecsBeforeCleanup) {
     const std::string first_uri = "pace://pool/11";
     const std::string second_uri = "pace://pool/42?alloc_generation=18446744073709551615&node_id=70000";
     const std::string third_uri = "pace://pool/21";
@@ -1053,24 +1029,48 @@ TEST_F(FreeBusyDeleteTest, MixedSpecOutcomesRetryOnlyBusySpecsAndPreserveRetaine
     EXPECT_EQ(0u, resources->reserved.load());
 }
 
-TEST_F(FreeBusyDeleteTest, RetainsMixedLocationWhenOneSpecIsRejectedAndAnotherLaterSucceeds) {
+TEST_F(FreeBusyDeleteTest, CleansMixedLocationWhenOneSpecIsRejectedAndAnotherLaterSucceeds) {
     auto backend = Backend("pool",
                            {{ScriptedReply::kCustomItems,
                              1,
                              false,
                              {{DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr},
-                              {DataStorageDeleteOutcome::kRetained, EC_ERROR, "protocol_rejected"}}},
+                              {DataStorageDeleteOutcome::kFailed, EC_ERROR, "protocol_rejected"}}},
                             {ScriptedReply::kSuccess}});
     SetLocation(1, "mixed", type, {"pace://pool/1", "pace://pool/2"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"mixed"})).status);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://pool/1", "pace://pool/2"}, {"pace://pool/1"}}),
               backend->calls);
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("mixed")->status());
-    EXPECT_EQ(1u, Retained("protocol_rejected"));
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(
+        1u,
+        metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "protocol_rejected"}}).Get());
     EXPECT_EQ(0u, resources->reserved.load());
 }
 
-TEST_F(FreeBusyDeleteTest, UnconfirmedReleaseRetainsOnlyAffectedLocations) {
+TEST_F(FreeBusyDeleteTest, MixedFailureSurvivesTargetReplacementDuringBusyBackoff) {
+    using Outcome = DataStorageDeleteOutcome;
+    auto backend =
+        Backend("pool",
+                {{ScriptedReply::kCustomItems,
+                  1,
+                  false,
+                  {{Outcome::kFailed, EC_ERROR, "protocol_rejected"}, {Outcome::kBusy, EC_ERROR, nullptr}}}});
+    SetLocation(1, "loc", type, {"pace://pool/1", "pace://pool/2"});
+    backend->on_first = [&] { SetLocation(1, "loc", type, {"pace://pool/3?size=6"}, CLS_DELETING); };
+
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ("pace://pool/3?size=6", Locations(1).at("loc")->SpecUriString(0));
+    EXPECT_EQ(
+        1u,
+        metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "protocol_rejected"}}).Get());
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+    EXPECT_EQ(0u, resources->reserved.load());
+}
+
+TEST_F(FreeBusyDeleteTest, UnconfirmedReleaseIsCountedSeparatelyFromSuccessfulCleanup) {
     auto backend = Backend("pool",
                            {{ScriptedReply::kCustomItems,
                              1,
@@ -1083,15 +1083,160 @@ TEST_F(FreeBusyDeleteTest, UnconfirmedReleaseRetainsOnlyAffectedLocations) {
     SetLocation(1, "ok", type, {"pace://pool/3"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"mixed", "ok"})).status);
     auto remaining = Locations(1);
-    ASSERT_EQ(1u, remaining.size());
-    EXPECT_EQ(CLS_DELETING, remaining.at("mixed")->status());
+    ASSERT_TRUE(remaining.empty());
+    EXPECT_EQ(1u, Outcomes("released"));
     ASSERT_EQ(2u, backend->calls.size());
     EXPECT_EQ((std::vector<std::string>{"pace://pool/2"}), backend->calls.back());
     EXPECT_EQ(1u, resources->busy_replies.load());
     EXPECT_EQ(1u, resources->retry_attempts.load());
     EXPECT_FALSE(feedback.at("pool").second);
-    EXPECT_EQ(1u, Retained("release_unconfirmed"));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
     EXPECT_EQ(0u, resources->reserved.load());
+}
+
+TEST_F(FreeBusyDeleteTest, RouteRetriesOnlyUndispatchedItemsWithoutBusyFeedback) {
+    using Outcome = DataStorageDeleteOutcome;
+    const DataStorageDeleteItemResult route{Outcome::kRouteUnavailable, EC_ERROR, "route_unknown"};
+    auto backend = Backend("pool",
+                           {{ScriptedReply::kCustomItems, 0, false, {route, {Outcome::kDeleted, EC_OK}}},
+                            {ScriptedReply::kCustomItems, 0, false, {route}},
+                            {ScriptedReply::kCustomItems, 0, false, {route}}});
+    const std::string uri = "pace://pool/1?alloc_generation=5&node_id=11&size=8";
+    SetLocation(1, "bad", type, {uri});
+    SetLocation(1, "ok", type, {"pace://pool/2?size=4"});
+    backend->on_retry = [&] { EXPECT_EQ(0u, Locations(1).count("ok")); };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"bad", "ok"})).status);
+    ASSERT_EQ(3u, backend->calls.size());
+    EXPECT_EQ((std::vector<std::string>{uri}), backend->calls[1]);
+    EXPECT_EQ(backend->calls[1], backend->calls[2]);
+    EXPECT_TRUE(feedback.empty());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Outcomes("released"));
+}
+
+TEST_F(FreeBusyDeleteTest, RouteRecoveryRetriesWithOriginalIdentity) {
+    const DataStorageDeleteItemResult route{DataStorageDeleteOutcome::kRouteUnavailable, EC_ERROR, "route_unknown"};
+    auto backend = Backend("pool", {{ScriptedReply::kCustomItems, 0, false, {route}}, {ScriptedReply::kSuccess}});
+    const std::string uri = "pace://pool/7?alloc_generation=9&node_id=11&size=8";
+    SetLocation(1, "loc", type, {uri});
+    EXPECT_EQ(EC_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}, {uri}}), backend->calls);
+    EXPECT_TRUE(feedback.empty());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Outcomes("released"));
+}
+
+TEST_F(FreeBusyDeleteTest, DemotionDuringRejectedFreePreventsMetadataDeletion) {
+    auto backend = Backend("pool", {{ScriptedReply::kRejected}});
+    SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=9&node_id=11&size=8"});
+    backend->on_first = [&] { ++resources->generation; };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("loc")->status());
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Retained("cancelled"));
+}
+
+TEST_F(FreeBusyDeleteTest, CancelledRetryCannotRetireANewAllocationOrDetachedInstance) {
+    auto backend = Backend("pool", {{ScriptedReply::kBusy, 1}});
+    const std::string uri = "pace://pool/1?alloc_generation=1&node_id=7&size=8";
+    SetLocation(1, "loc", type, {uri});
+    backend->on_first = [&] {
+        SetLocation(1, "loc", type, {"pace://pool/1?alloc_generation=2&node_id=7&size=6"}, CLS_DELETING);
+        ++resources->generation;
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ(6u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(0u, Outcomes("changed"));
+    EXPECT_EQ(1u, Retained("cancelled"));
+
+    backend = Backend("pool", {{ScriptedReply::kBusy, 1}});
+    SetLocation(2, "loc", type, {uri});
+    backend->on_first = [&] {
+        EXPECT_EQ(indexer, meta_manager_->ExtractMetaIndexer(kTestInstanceName));
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(2, {"loc"})).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ(1u, Retained("instance_changed"));
+    ASSERT_TRUE(meta_manager_->RestoreMetaIndexer(kTestInstanceName, indexer));
+    EXPECT_EQ(CLS_DELETING, Locations(2).at("loc")->status());
+    EXPECT_EQ(0u, resources->reserved.load());
+}
+
+TEST_F(FreeBusyDeleteTest, WholeBatchAndPartialFailuresRetireMetadataInBothPacingModes) {
+    using Outcome = DataStorageDeleteOutcome;
+    Stub log_stub;
+    log_stub.set(ADDR(LoggerBroker, Log), CapturePhysicalDeleteWarnings);
+    auto &admission = executor->Deletes();
+    for (bool adaptive : {false, true}) {
+        for (const auto &failure :
+             std::vector<DataStorageDeleteItemResult>{{Outcome::kRouteUnavailable, EC_ERROR, "route_unknown"},
+                                                      {Outcome::kFailed, EC_ERROR, "protocol_rejected"},
+                                                      {Outcome::kFailed, EC_ERROR, "release_unconfirmed"},
+                                                      {Outcome::kBusy, EC_ERROR, nullptr}}) {
+            std::vector<DataStorageDeleteItemResult> items(1000, {Outcome::kDeleted, EC_OK, nullptr});
+            const bool route = failure.outcome == Outcome::kRouteUnavailable;
+            const size_t failed_count = route ? items.size() : 10;
+            std::fill_n(items.begin(), failed_count, failure);
+            const ScriptedReply reply{ScriptedReply::kCustomItems, route ? 0u : UINT64_MAX, false, std::move(items)};
+            auto backend = Backend("pool", std::vector<ScriptedReply>(route ? 3 : 1, reply));
+            const auto failed_before = Outcomes("storage_failed");
+            const auto released_before = Outcomes("released");
+            CacheLocationDelRequest req{kTestInstanceName, {}, {}};
+            req.demand.adaptive = adaptive;
+            for (int64_t key = 1; key <= 1000; ++key) {
+                auto uri = "pace://pool/" + std::to_string(key) +
+                           "?alloc_generation=9&node_id=" + (key <= 10 ? "7" : "8") + "&size=8";
+                SetLocation(key, "loc", type, {uri});
+                req.block_keys.push_back(key);
+                req.location_ids.push_back({"loc"});
+                req.demand.Add(admission.Describe(
+                    *Locations(key).at("loc"), kTestInstanceName.size(), DeleteSource::GC, {}, req.demand));
+            }
+            req.reservation = admission.TryReserve(DeleteSource::GC, req.demand);
+            ASSERT_TRUE(req.reservation);
+            req.free_busy = req.reservation->protocol;
+            ASSERT_TRUE(req.free_busy);
+            physical_delete_warnings.clear();
+            EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+            ASSERT_EQ(1u, physical_delete_warnings.size());
+            EXPECT_THAT(physical_delete_warnings.front(),
+                        testing::HasSubstr("failed_specs[" + std::to_string(failed_count) + "]"));
+            ASSERT_EQ(route ? 3u : 1u, backend->calls.size());
+            ASSERT_EQ(1000u, backend->calls.front().size());
+            if (route) {
+                EXPECT_EQ(backend->calls.front(), backend->calls[1]);
+                EXPECT_EQ(backend->calls.front(), backend->calls[2]);
+            }
+            EXPECT_EQ(failed_before + failed_count, Outcomes("storage_failed"));
+            EXPECT_EQ(released_before + 1000 - failed_count, Outcomes("released"));
+            EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+            EXPECT_EQ(0u, admission.resources->reserved.load());
+            CacheLocationMapVector maps;
+            ASSERT_EQ(EC_OK, searcher->BatchGetLocation(&context, req.block_keys, {}, maps));
+            ASSERT_EQ(1000u, maps.size());
+            EXPECT_TRUE(std::all_of(maps.begin(), maps.end(), [](const auto &m) { return m.empty(); }));
+        }
+    }
+    EXPECT_EQ(
+        Outcomes("storage_failed") * 8,
+        metrics_registry_->GetCounter("cache_reclaimer.delete_result_bytes", {{"outcome", "storage_failed"}}).Get());
+}
+
+TEST_F(FreeBusyDeleteTest, FailedFreeCannotRetireReplacedAllocation) {
+    auto backend = Backend("pool", {{ScriptedReply::kRejected}});
+    SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=1&node_id=8&size=5"});
+    backend->on_first = [&] {
+        SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=2&node_id=8&size=6"}, CLS_DELETING);
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(6u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("changed"));
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
 }
 
 TEST_F(FreeBusyDeleteTest, ChangedTargetUriBeforeRetryIsSkippedWithoutDeletingNewAllocation) {
@@ -1166,7 +1311,8 @@ TEST_F(FreeBusyDeleteTest, CapacityWindowTracksBackendLoadAndKeepsConfiguredCeil
     disabled.Add(cost);
     auto ordinary = admission.TryReserve(DeleteSource::GC, disabled);
     ASSERT_TRUE(ordinary);
-    EXPECT_FALSE(ordinary->protocol);
+    EXPECT_TRUE(ordinary->protocol);
+    EXPECT_FALSE(ordinary->protocol->on_feedback);
 }
 
 TEST_F(FreeBusyDeleteTest, PerGroupScalesShareStorageUsageAndBusyRecovery) {
@@ -1587,6 +1733,39 @@ TEST_F(FreeBusyDeleteTest, BothTrimModesCanCleanUpAnAlreadyDeletingLocation) {
     EXPECT_TRUE(Locations(2).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, TrimSkipsSameIdReplacementBetweenAdmissionAndFree) {
+    auto backend = Backend("pool", {{ScriptedReply::kSuccess}, {ScriptedReply::kSuccess}});
+    for (bool adaptive : {false, true}) {
+        const std::string original = "pace://pool/7?alloc_generation=1&node_id=8";
+        const std::string replacement = "pace://pool/7?alloc_generation=2&node_id=8";
+        SetLocation(1, "loc", type, {original});
+        SetLocation(2, "loc", type, {"pace://pool/8"});
+        // Hold the only worker until the calling thread has replaced the admitted Location.
+        std::promise<void> started, release;
+        ASSERT_TRUE(executor->SubmitTask([&started, wait = release.get_future().share()] {
+            started.set_value();
+            wait.wait();
+        }));
+        started.get_future().wait();
+        std::future<PlanExecuteResult> done;
+        auto submit = [&](std::future<PlanExecuteResult> future) {
+            done = std::move(future);
+            return true;
+        };
+        CacheMetaDelRequest page{kTestInstanceName, {1, 2}};
+        EXPECT_EQ(
+            EC_OK,
+            executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), submit, {}, adaptive));
+        SetLocation(1, "loc", type, {replacement}, CLS_DELETING);
+        release.set_value();
+        ASSERT_TRUE(done.valid());
+        EXPECT_EQ(EC_OK, done.get().status);
+        EXPECT_EQ(replacement, Locations(1).at("loc")->SpecUriString(0));
+        EXPECT_TRUE(Locations(2).empty());
+    }
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://pool/8"}, {"pace://pool/8"}}), backend->calls);
+}
+
 TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) {
     DeleteLimits limits;
     limits.reclaimer_per_group_type.locations = 2;
@@ -1635,6 +1814,45 @@ TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
     EXPECT_EQ(1u, backend->ordinary_calls);
     EXPECT_TRUE(backend->calls.empty());
     EXPECT_TRUE(Locations(1).empty());
+}
+
+TEST_F(FreeBusyDeleteTest, FixedTrimTakesAvailablePrefixUnderRetryMemoryPressure) {
+    DeleteLimits limits;
+    limits.retry_memory_bytes = 30;
+    auto admission = std::make_shared<DeleteAdmission>(limits, data_storage_manager_, metrics_registry_);
+    DeleteTargetCost target{"t", "", {1, 10}, 10};
+    DeleteDemand occupied;
+    occupied.Add(target);
+    auto gc = admission->TryReserve(DeleteSource::GC, occupied);
+    ASSERT_TRUE(gc);
+    const std::vector<DeleteTargetCost> page(3, target);
+    size_t end = 0;
+    std::shared_ptr<DeleteReservation> trim;
+    auto reserve = [&](size_t start) {
+        return admission->ReserveTrim(page, start, admission->Generation(), end, trim, {}, false);
+    };
+    auto first = std::async(std::launch::async, reserve, 0);
+    if (first.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        admission->SetPaused(true);
+        FAIL() << "Fixed Trim waited for the whole page";
+    }
+    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, first.get());
+    ASSERT_EQ(2u, end);
+
+    // GC and the admitted prefix hold the entire budget. The last item waits for GC to finish.
+    auto prefix = std::move(trim);
+    auto wait_count = metrics_registry_->GetCounter("delete_admission.trim_wait_count");
+    auto last = std::async(std::launch::async, reserve, end);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!wait_count.Get() && std::chrono::steady_clock::now() < deadline &&
+           last.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {}
+    EXPECT_EQ(1u, wait_count.Get());
+    gc->Finish();
+    ASSERT_EQ(DeleteAdmission::TrimResult::Accepted, last.get());
+    EXPECT_EQ(3u, end);
+    prefix->Finish();
+    trim->Finish();
+    EXPECT_EQ(0u, admission->resources->reserved.load());
 }
 
 TEST_F(FreeBusyDeleteTest, TrimWaitsForAnIntactPageAndWakesOnDemotion) {
@@ -1738,6 +1956,104 @@ TEST_F(FreeBusyDeleteTest, RepeatedBusyRetriesAtTheConfiguredCapAndHonorsLongerB
     EXPECT_TRUE(Locations(1).empty());
 }
 
+TEST_F(FreeBusyDeleteTest, ReadOnlyBeforeAdmissionDefersButAfterAdmissionOnlyStopsFree) {
+    auto backend = Backend("pool", {});
+    SetLocation(1, "loc", type, {"pace://pool/7?node_id=1&alloc_generation=1&size=8"});
+    backend->read_only = true;
+    EXPECT_EQ(EC_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("loc")->status());
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+
+    backend->read_only = false;
+    auto files = AddBackend("files", DataStorageType::DATA_STORAGE_TYPE_NFS);
+    SetLocation(1, "file", DataStorageType::DATA_STORAGE_TYPE_NFS, {"nfs://files/1"});
+    files->on_delete = [&] { backend->read_only = true; };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"file", "loc"})).status);
+    EXPECT_TRUE(backend->calls.empty());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+}
+
+TEST_F(FreeBusyDeleteTest, ReadOnlyAfterBusyStopsFreeAndCleansTargetsBeforeAndAtExpiry) {
+    for (const bool expire : {false, true}) {
+        const int64_t key = expire ? 2 : 1;
+        auto backend = Backend("t", {{ScriptedReply::kBusy, expire ? UINT64_MAX : 1}, {ScriptedReply::kSuccess}});
+        SetLocation(key, "target", type, {"pace://t/" + std::to_string(key) + "?size=8"});
+        ASSERT_EQ(8u, indexer->GetStorageUsageByType(type));
+        auto req = Evict(key, {"target"});
+        // Switch to read-only after Busy. An oversized retry hint takes the expiry path immediately.
+        req.free_busy->on_feedback = [backend](const std::string &, uint64_t) { backend->read_only = true; };
+        EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+        EXPECT_EQ(1u, backend->calls.size());
+        EXPECT_TRUE(Locations(key).empty());
+        EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+        EXPECT_EQ(0u, resources->reserved.load());
+    }
+    EXPECT_EQ(0u, Retained("backend_unavailable"));
+    EXPECT_EQ(2u, Outcomes("storage_failed"));
+}
+
+TEST_F(FreeBusyDeleteTest, ExpiredBusyRetryCleansMetadataAfterBackendRemovalOrReplacement) {
+    for (const bool replace : {false, true}) {
+        auto original = Backend("t", {{ScriptedReply::kBusy, UINT64_MAX}});
+        const int64_t key = replace ? 2 : 1;
+        SetLocation(key, "target", type, {"pace://t/101"});
+        auto req = Evict(key, {"target"});
+        // Feedback runs after the registry read lock is released and before the retry hint expires the batch.
+        req.free_busy->on_feedback = [&](const std::string &name, uint64_t) {
+            std::unique_lock<std::shared_mutex> lock(data_storage_manager_->rw_lock_);
+            if (replace) {
+                data_storage_manager_->storage_map_[name] = std::make_shared<FakeAdaptiveBackend>(name);
+            } else {
+                data_storage_manager_->storage_map_.erase(name);
+            }
+        };
+        EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
+        EXPECT_EQ(1u, original->calls.size());
+        EXPECT_TRUE(Locations(key).empty());
+        EXPECT_EQ(0u, Retained(replace ? "backend_changed" : "backend_unavailable"));
+        EXPECT_EQ(replace ? 2u : 1u, Outcomes("storage_failed"));
+        EXPECT_EQ(0u, resources->reserved.load());
+    }
+}
+
+TEST_F(FreeBusyDeleteTest, RetryCleansBothUnsentAndExpiredTargets) {
+    using Outcome = DataStorageDeleteOutcome;
+    auto backend =
+        Backend("t",
+                {{ScriptedReply::kBusy, 1},
+                 {ScriptedReply::kCustomItems,
+                  0,
+                  false,
+                  {{Outcome::kRetained, EC_ERROR, nullptr}, {Outcome::kFailed, EC_TIMEOUT, "dispatch_deadline"}}}});
+    SetLocation(1, "a", type, {"pace://t/101"});
+    SetLocation(1, "b", type, {"pace://t/102"});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"a", "b"})).status);
+    ASSERT_EQ(2u, backend->calls.size());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(2u, Outcomes("storage_failed"));
+    EXPECT_EQ(0u, Retained("backend_unavailable"));
+}
+
+TEST_F(FreeBusyDeleteTest, ExpiryCountsAndRetiresOnlyMatchingTargets) {
+    auto backend = Backend("pool", {{ScriptedReply::kBusy, UINT64_MAX}});
+    SetLocation(1, "same", type, {"pace://pool/1?size=8"});
+    SetLocation(1, "changed", type, {"pace://pool/2?size=8&alloc_generation=1"});
+    backend->on_first = [&] {
+        SetLocation(1, "changed", type, {"pace://pool/2?size=8&alloc_generation=2"}, CLS_DELETING);
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"same", "changed"})).status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ(1u, Locations(1).size());
+    EXPECT_EQ("pace://pool/2?size=8&alloc_generation=2", Locations(1).at("changed")->SpecUriString(0));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(0u, Outcomes("changed"));
+    EXPECT_EQ(
+        1u, metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "busy_deadline"}}).Get());
+    EXPECT_EQ(0u, resources->reserved.load());
+}
+
 TEST_F(FreeBusyDeleteTest, OversizedRetryHintExpiresBatchButBoundsStorageCooldown) {
     auto backend = Backend("pool", {{ScriptedReply::kBusy, UINT64_MAX}});
     SetLocation(1, "loc", type, {"pace://pool/17"});
@@ -1749,7 +2065,8 @@ TEST_F(FreeBusyDeleteTest, OversizedRetryHintExpiresBatchButBoundsStorageCooldow
     req.free_busy = req.reservation->protocol;
     ASSERT_EQ(EC_PARTIAL_OK, Run(req).status);
     EXPECT_EQ(1u, backend->calls.size());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("loc")->status());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
     const auto &bucket = admission.buckets_.at("storage/pool");
     EXPECT_EQ(std::chrono::seconds(30), bucket.cooldown - bucket.changed);
     EXPECT_EQ(std::chrono::seconds(30), bucket.observe - bucket.cooldown);
@@ -1773,7 +2090,7 @@ TEST_F(FreeBusyDeleteTest, SuccessWithoutRecoveryConfirmationCompletesCadWithout
               backend->calls);
 }
 
-TEST_F(FreeBusyDeleteTest, RetainsInvalidTooLargeAndExpiredTargetsAndUsesOrdinaryCadForUnknown) {
+TEST_F(FreeBusyDeleteTest, CleansInvalidAndTooLargeTargetsAsWellAsExpiredBusyAndStorageErrors) {
     auto backend = Backend("t",
                            {{ScriptedReply::kTooLarge},
                             {ScriptedReply::kBusy, UINT64_MAX},
@@ -1782,11 +2099,11 @@ TEST_F(FreeBusyDeleteTest, RetainsInvalidTooLargeAndExpiredTargetsAndUsesOrdinar
     SetLocation(1, "invalid", type, {"pace://t/1", "pace:///2"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"invalid"})).status);
     EXPECT_TRUE(backend->calls.empty());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("invalid")->status());
+    EXPECT_TRUE(Locations(1).empty());
     for (int key : {2, 3, 4}) {
         SetLocation(key, "target", type, {"pace://t/11", "pace://t/12"});
         EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(key, {"target"})).status);
-        EXPECT_EQ(key != 4, Locations(key).count("target") != 0);
+        EXPECT_TRUE(Locations(key).empty());
         EXPECT_EQ(0, resources->reserved);
     }
     EXPECT_EQ(4, backend->calls.size());
@@ -1801,10 +2118,65 @@ TEST_F(FreeBusyDeleteTest, RetainsInvalidTooLargeAndExpiredTargetsAndUsesOrdinar
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(6, {"bad", "good"})).status);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"pace://t/62"}}), backend->calls);
     EXPECT_EQ(0, Locations(6).count("good"));
-    EXPECT_EQ(CLS_DELETING, Locations(6).at("bad")->status());
-    EXPECT_EQ(2u, Retained("invalid_uri"));
-    EXPECT_EQ(1u, Retained("batch_too_large"));
-    EXPECT_EQ(1u, Retained("busy_deadline"));
+    EXPECT_TRUE(Locations(6).empty());
+    EXPECT_EQ(0u, Retained("invalid_uri"));
+    EXPECT_EQ(0u, Retained("batch_too_large"));
+    EXPECT_EQ(0u, Retained("busy_deadline"));
+    EXPECT_EQ(5u, Outcomes("storage_failed"));
+}
+
+TEST_F(FreeBusyDeleteTest, TransientMetadataFailureRetriesOnlyCadRegardlessOfFreeResult) {
+    struct FaultyCadBackend : MetaLocalBackend {
+        using MetaLocalBackend::DeleteLocations;
+        std::vector<ErrorCode>
+        DeleteLocations(RequestContext *ctx, const KeyTypeVec &keys, const LocationIdsPerKey &ids) noexcept override {
+            if (++attempts <= failures) {
+                return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
+            }
+            return MetaLocalBackend::DeleteLocations(ctx, keys, ids);
+        }
+        size_t attempts = 0;
+        size_t failures = 1;
+    };
+    auto writer = std::make_unique<FaultyCadBackend>();
+    auto *fault = writer.get();
+    ASSERT_EQ(EC_OK, writer->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, writer->Open());
+    indexer->backend_manager_->persistent_backend_ = std::move(writer);
+    auto backend =
+        Backend("pool", {{ScriptedReply::kRejected}, {ScriptedReply::kReleaseUnconfirmed}, {ScriptedReply::kSuccess}});
+
+    SetLocation(1, "a", type, {"pace://pool/1?alloc_generation=5&node_id=7&size=8"});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"a"})).status);
+    EXPECT_EQ(2u, fault->attempts);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(0u, Outcomes("cad_failed"));
+
+    fault->attempts = 0;
+    fault->failures = 2;
+    SetLocation(2, "b", type, {"pace://pool/2?alloc_generation=6&node_id=7&size=8"});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(2, {"b"})).status);
+    EXPECT_EQ(2u, fault->attempts);
+    EXPECT_EQ(2u, backend->calls.size());
+    EXPECT_EQ(CLS_DELETING, Locations(2).at("b")->status());
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Outcomes("cad_failed"));
+
+    // A temporary metadata error after a successful Free must not cause a second Free.
+    fault->attempts = 0;
+    fault->failures = 1;
+    SetLocation(3, "c", type, {"pace://pool/3?alloc_generation=7&node_id=7&size=8"});
+    EXPECT_EQ(EC_OK, Run(Evict(3, {"c"})).status);
+    EXPECT_EQ(2u, fault->attempts);
+    EXPECT_EQ(3u, backend->calls.size());
+    EXPECT_TRUE(Locations(3).empty());
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(1u, Outcomes("released"));
+    EXPECT_EQ(1u, Outcomes("cad_failed"));
 }
 
 TEST_F(FreeBusyDeleteTest, RetriesPrimaryReadOnceBeforeSendingTheOriginalTargets) {
@@ -1854,6 +2226,8 @@ TEST_F(FreeBusyDeleteTest, RetriesPrimaryReadOnceBeforeSendingTheOriginalTargets
     SetLocation(3, "d", type, {"pace://t/6"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(3, {"d"})).status);
     EXPECT_EQ(1u, fault->reads);
+    EXPECT_EQ(CLS_DELETING, Locations(3).at("d")->status());
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
     EXPECT_EQ(3u, Retained("primary_read"));
     EXPECT_EQ(4u, backend->calls.size());
     EXPECT_EQ(1u, resources->retry_attempts);
@@ -1872,7 +2246,7 @@ TEST_F(FreeBusyDeleteTest, GrownLocationStopsBeforeFreeWhenItsUrisCannotBeReserv
     auto submitted = executor->SubmitAsync(req);
     ASSERT_TRUE(submitted.accepted);
     EXPECT_EQ(std::future_status::ready, submitted.future.wait_for(std::chrono::seconds(2)));
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("big")->status());
+    EXPECT_TRUE(Locations(1).empty());
     SetLocation(1, "big", type, {"pace://t/502"}, CLS_DELETING);
     resources->reserved.fetch_sub(held_by_other_tasks);
     EXPECT_EQ(EC_PARTIAL_OK, submitted.future.get().status);
@@ -1904,15 +2278,15 @@ TEST_F(FreeBusyDeleteTest, QueuedEvictionCancelledBeforeAdmissionKeepsLocationSe
     EXPECT_EQ(0u, Retained("cancelled"));
 }
 
-TEST_F(FreeBusyDeleteTest, UnsentRetryKeepsLocationMetadata) {
+TEST_F(FreeBusyDeleteTest, UnsentRetryCleansLocationMetadata) {
     auto backend = Backend("t", {{ScriptedReply::kBusy, 1}, {ScriptedReply::kNotSent}});
     SetLocation(1, "target", type, {"pace://t/101"});
     auto request = Evict(1, {"target"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(request).status);
     EXPECT_EQ(2u, backend->calls.size());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("target")->status());
+    EXPECT_TRUE(Locations(1).empty());
     EXPECT_FALSE(feedback.at("t").second);
-    EXPECT_EQ(1u, Retained("backend_unavailable"));
+    EXPECT_EQ(1u, Outcomes("storage_failed"));
     EXPECT_EQ(0, resources->reserved);
 }
 
@@ -1952,7 +2326,7 @@ TEST_F(FreeBusyDeleteTest, WaitsForLocalRetrySlotAndRechecksBackendIncarnation) 
     EXPECT_EQ(EC_PARTIAL_OK, Run(req).status);
     EXPECT_EQ(1, backend->calls.size());
     EXPECT_TRUE(replacement->delete_batches.empty());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("target")->status());
+    EXPECT_TRUE(Locations(1).empty());
     EXPECT_EQ(1, resources->busy_replies);
     EXPECT_EQ(0, resources->reserved);
     EXPECT_EQ(0, resources->executing_retries);
@@ -1970,6 +2344,7 @@ TEST_F(FreeBusyDeleteTest, DropsChangedTargetAndCancelsWaitingRetry) {
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"target"})).status);
     EXPECT_EQ(1, backend->calls.size());
     EXPECT_EQ(CLS_DELETING, Locations(1).at("target")->status());
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
     EXPECT_EQ(1u, Retained("cancelled"));
     EXPECT_EQ(0, resources->reserved);
 }

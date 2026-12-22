@@ -356,7 +356,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         size_t block_index{0};
         int64_t block_key{0};
         std::string location_id;
-        bool retained{false};
+        bool skip_physical{false};
     };
     struct PendingStorageUri {
         size_t candidate_index{0};
@@ -481,33 +481,22 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     }
                     parsed_reclaim_specs.emplace_back(std::move(raw_uri), std::move(parsed));
                 }
-                if (invalid_spec || (any_adaptive_backend && multiple_hosts)) {
-                    delete_admission_->resources->RecordRetained("invalid_uri", 1);
-                    result = {EC_PARTIAL_OK, "invalid reclaim Location", true};
-                    KVCM_LOG_WARN("Invalid reclaim target instance[%s] key[%ld] location[%s]",
-                                  task.instance_id.c_str(),
-                                  block_key,
-                                  location_id.c_str());
-                    continue;
-                }
-                if (missing_backend) {
-                    delete_admission_->resources->RecordRetained("backend_unavailable", 1);
-                    result = {EC_PARTIAL_OK, "storage backend unavailable", true};
-                    KVCM_LOG_WARN("Storage backend unavailable for reclaim delete, instance[%s] key[%ld] location[%s]",
-                                  task.instance_id.c_str(),
-                                  block_key,
-                                  location_id.c_str());
-                    continue;
-                }
-                if (unsupported_ordinary_delete) {
-                    // Ordinary Delete drops allocation identity on backends that reject it. Keep the whole Location.
-                    result.status = EC_PARTIAL_OK;
-                    result.error_message = "Reclaim delete requires allocation identity support";
+                if (invalid_spec || (any_adaptive_backend && multiple_hosts) || missing_backend ||
+                    unsupported_ordinary_delete) {
+                    // Never fall back to an unsafe Free. The already admitted Location still needs CAD.
+                    const char *reason = "invalid reclaim Location";
+                    if (missing_backend) {
+                        reason = "storage backend unavailable";
+                    } else if (unsupported_ordinary_delete) {
+                        reason = "Reclaim delete requires allocation identity support";
+                    }
+                    result = {EC_PARTIAL_OK, reason, true};
                     KVCM_LOG_WARN("%s, instance[%s] key[%ld] location[%s]",
-                                  result.error_message.c_str(),
+                                  reason,
                                   task.instance_id.c_str(),
                                   block_key,
                                   location_id.c_str());
+                    cad_candidates.push_back({i, block_key, iter->first});
                     continue;
                 }
             }
@@ -558,8 +547,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 storage_unique_name, [&](const std::shared_ptr<DataStorageBackend> &backend) {
                     if (!backend) {
                         for (const auto &entry : entries) {
-                            if (!cad_candidates[entry.candidate_index].retained) {
-                                cad_candidates[entry.candidate_index].retained = true;
+                            if (!cad_candidates[entry.candidate_index].skip_physical) {
+                                cad_candidates[entry.candidate_index].skip_physical = true;
                                 missing_candidates.push_back(entry.candidate_index);
                             }
                         }
@@ -567,8 +556,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     }
                     for (const auto &entry : entries) {
                         if (!backend->SupportsOrdinaryDelete(entry.raw_uri) &&
-                            !cad_candidates[entry.candidate_index].retained) {
-                            cad_candidates[entry.candidate_index].retained = true;
+                            !cad_candidates[entry.candidate_index].skip_physical) {
+                            cad_candidates[entry.candidate_index].skip_physical = true;
                             unsupported_candidates.push_back(entry.candidate_index);
                         }
                     }
@@ -576,7 +565,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                         !task.confirmed_missing_uris.empty() && backend->ShouldSkipConfirmedMissingBackendDelete();
                     storage_uris.reserve(entries.size());
                     for (const auto &entry : entries) {
-                        if (cad_candidates[entry.candidate_index].retained) {
+                        if (cad_candidates[entry.candidate_index].skip_physical) {
                             continue;
                         }
                         if (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()) != 0) {
@@ -591,7 +580,6 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     }
                 });
             for (const size_t cand_idx : missing_candidates) {
-                delete_admission_->resources->RecordRetained("backend_unavailable", 1);
                 result.status = EC_PARTIAL_OK;
                 result.error_message = "storage backend unavailable";
                 KVCM_LOG_WARN("Storage backend unavailable for reclaim delete, instance[%s] key[%ld] location[%s]",
@@ -677,9 +665,6 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         const size_t block_idx = cad_candidates[idx].block_index;
         std::vector<MetaSearcher::LocationCADTask> cad_tasks;
         for (; idx < cad_candidates.size() && cad_candidates[idx].block_index == block_idx; ++idx) {
-            if (cad_candidates[idx].retained) {
-                continue;
-            }
             cad_tasks.push_back({cad_candidates[idx].location_id, CacheLocationStatus::CLS_DELETING});
         }
         if (!cad_tasks.empty()) {
@@ -1233,7 +1218,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                         admission_result.actual_task,
                         error_message,
                         batch_snapshots,
-                        expected_locations != nullptr)) {
+                        trim_batch != nullptr || expected_locations != nullptr)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_ERROR, StringUtil::FormatString("FillActualTask error: %s", error_message.c_str()));
         return admission_result;
@@ -1333,7 +1318,8 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
                                                const std::shared_ptr<MetaIndexer> &indexer,
                                                uint64_t generation,
                                                const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
-                                               ReclaimScale scale) {
+                                               ReclaimScale scale,
+                                               bool adaptive) {
     MetaSearcher searcher(indexer);
     CacheLocationMapVector maps;
     auto ec = searcher.BatchGetLocation(ctx, page.block_keys, {}, maps);
@@ -1344,7 +1330,7 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
     ReclaimDeleteLocations targets;
     std::vector<DeleteTargetCost> costs;
     DeleteDemand page_cost;
-    page_cost.adaptive = true;
+    page_cost.adaptive = adaptive;
     for (size_t i = 0; i < maps.size(); ++i) {
         for (const auto &[id, loc] : maps[i]) {
             if (loc) {
@@ -1360,7 +1346,7 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
     for (size_t begin = 0; begin < targets.size();) {
         CacheLocationDelRequest batch{page.instance_id, {}, {}, page.delay};
         size_t end = begin;
-        auto status = Deletes().ReserveTrim(costs, begin, generation, end, batch.reservation, scale);
+        auto status = Deletes().ReserveTrim(costs, begin, generation, end, batch.reservation, scale, adaptive);
         if (status != DeleteAdmission::TrimResult::Accepted) {
             KVCM_LOG_WARN("Trim admission stopped instance[%s] key[%ld] location[%s] reason[%s]",
                           page.instance_id.c_str(),
