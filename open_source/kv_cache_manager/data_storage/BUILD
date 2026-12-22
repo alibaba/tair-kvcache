@@ -31,3 +31,9 @@ cc_library(
         "//kv_cache_manager/data_storage:common_define",
     ],
 )
+
+cc_library(
+    name = "spec_storage_extension",
+    srcs = ["spec_storage_extension.cc"],
+    deps = ["//kv_cache_manager/data_storage:location_spec_storage_api"],
+)

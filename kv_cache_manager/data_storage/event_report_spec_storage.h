@@ -3,7 +3,7 @@
 #include <memory>
 #include <vector>
 
-#include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
+#include "kv_cache_manager/data_storage/location_spec_storage.h"
 
 namespace kv_cache_manager {
 

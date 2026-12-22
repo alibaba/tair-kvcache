@@ -19,7 +19,7 @@
 
 #include "kv_cache_manager/common/error_code.h"
 #include "kv_cache_manager/data_storage/common_define.h"
-#include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
+#include "kv_cache_manager/data_storage/location_spec_storage.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"

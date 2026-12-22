@@ -16,10 +16,10 @@
 #include "kv_cache_manager/config/migration_strategy.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "kv_cache_manager/data_storage/location_spec_storage.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/replication_trigger.h"
 #include "kv_cache_manager/meta/cache_location.h"
-#include "kv_cache_manager/meta/spec_storage/location_spec_storage.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 #include "stub.h"
 
@@ -141,9 +141,9 @@ void Reset() {
 }
 
 std::vector<ErrorCode> SubmitReplicaBatch_stub(void * /*obj*/,
-                                                    const std::string & /*trace_id*/,
-                                                    std::vector<MigrationManager::MigrationRequest> requests,
-                                                    const MigrationManager::CopyConcurrencyLimit &limit) {
+                                               const std::string & /*trace_id*/,
+                                               std::vector<MigrationManager::MigrationRequest> requests,
+                                               const MigrationManager::CopyConcurrencyLimit &limit) {
     ++g_calls;
     g_limit = limit;
     if (!g_results.empty()) {
@@ -369,8 +369,8 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
     draining_backend_->SetDeadlinePattern({now_ms + 9000, now_ms + 5000, now_ms + 7000});
 
-    const auto location = MakeMultiSpecLocation("loc_12",
-                                                {MakeBackendUri(12, 1), MakeBackendUri(12, 2), MakeBackendUri(12, 3)});
+    const auto location =
+        MakeMultiSpecLocation("loc_12", {MakeBackendUri(12, 1), MakeBackendUri(12, 2), MakeBackendUri(12, 3)});
     Serve({12}, {location});
     ASSERT_EQ(1u, trigger_->queue_.size());
     ASSERT_EQ(now_ms + 5000, trigger_->queue_.front().deadline_ms);
@@ -384,7 +384,8 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
 
     // 混合：0 哨兵（未排空）须被跳过，取非零最小值而非最大值。
     draining_backend_->SetDeadlinePattern({0, now_ms + 7000, now_ms + 9000});
-    Serve({14}, {MakeMultiSpecLocation("loc_14", {MakeBackendUri(14, 1), MakeBackendUri(14, 2), MakeBackendUri(14, 3)})});
+    Serve({14},
+          {MakeMultiSpecLocation("loc_14", {MakeBackendUri(14, 1), MakeBackendUri(14, 2), MakeBackendUri(14, 3)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
     ASSERT_EQ(now_ms + 7000, trigger_->queue_.back().deadline_ms);
 
@@ -404,11 +405,9 @@ TEST_F(ReplicationTriggerTest, TestSpecsFastPathAvoidsUriRecomposition) {
     draining_backend_->SetDeadlinePattern({now_ms + 700000, 0, now_ms + 800000, now_ms + 900000});
 
     LocationsPerKey locations_per_key;
-    locations_per_key.push_back({MakeLocation("loc_91_a", MakeBackendUri(91, 1)),
-                                 MakeMultiSpecLocation("loc_91_b",
-                                                       {MakeBackendUri(91, 2),
-                                                        MakeBackendUri(91, 3),
-                                                        MakeBackendUri(91, 4)})});
+    locations_per_key.push_back(
+        {MakeLocation("loc_91_a", MakeBackendUri(91, 1)),
+         MakeMultiSpecLocation("loc_91_b", {MakeBackendUri(91, 2), MakeBackendUri(91, 3), MakeBackendUri(91, 4)})});
     ServeBatch({91}, locations_per_key);
 
     ASSERT_EQ(2u, trigger_->queue_.size());
