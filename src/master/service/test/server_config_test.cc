@@ -763,6 +763,34 @@ TEST_F(ServerConfigTest, TestSchedulePlanMigrationWorkerBudget) {
     }
 }
 
+TEST_F(ServerConfigTest, MaxTotalCapacityRatio) {
+    const std::string key = "kvcm.max_total_capacity_ratio";
+    const std::string config_file = GetPrivateTestRuntimeDataPath() + "/max_total_capacity_ratio.conf";
+    {
+        std::ofstream out(config_file);
+        ASSERT_TRUE(out.is_open());
+        out << key << "=0.70\n";
+    }
+
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse(config_file, {}));
+    EXPECT_DOUBLE_EQ(0.70, config.GetMaxTotalCapacityRatio());
+    ASSERT_TRUE(config.Parse(config_file, {{key, "1"}}));
+    EXPECT_DOUBLE_EQ(1.0, config.GetMaxTotalCapacityRatio());
+    {
+        ScopedEnv env("kvcm_max_total_capacity_ratio", "0.65");
+        ASSERT_TRUE(config.Parse(config_file, {{key, "0.75"}}));
+        EXPECT_DOUBLE_EQ(0.65, config.GetMaxTotalCapacityRatio());
+    }
+    ASSERT_TRUE(config.Parse("", {}));
+    EXPECT_DOUBLE_EQ(0.80, config.GetMaxTotalCapacityRatio());
+
+    for (const auto *value : {"", "0", "-0.1", "1.01", "NaN", "inf", "0.8x", "80%"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(config.Parse("", {{key, value}}));
+    }
+}
+
 TEST_F(ServerConfigTest, TestMetaQueryExecutorConfig) {
     {
         ServerConfig config;

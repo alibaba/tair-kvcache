@@ -283,10 +283,9 @@ class EnvironmentParsingTest(unittest.TestCase):
         query = parse_qs(urlsplit(config.meta_storage_uri).query)
 
         self.assertEqual({
+            "cluster_name": ["test"],
             "timeout_ms": ["1000"],
             "retry_count": ["3"],
-            "capacity": ["65536"],
-            "num_shard_bits": ["15"],
             "sample_times": ["1024"],
             "persistent_type": ["async_redis"],
             "cache_type": ["local"],
@@ -295,10 +294,7 @@ class EnvironmentParsingTest(unittest.TestCase):
             "async_max_size": ["204800"],
             "async_enqueue_timeout_ms": ["10"],
             "async_wait_us": ["1000000"],
-        }, {key: query[key] for key in (
-            "timeout_ms", "retry_count", "capacity", "num_shard_bits", "sample_times",
-            "persistent_type", "cache_type", "async_queue_count", "async_max_batch",
-            "async_max_size", "async_enqueue_timeout_ms", "async_wait_us")})
+        }, query)
         self.assertEqual(
             config.meta_storage_uri,
             group["cache_config"]["meta_indexer_config"]
@@ -364,6 +360,68 @@ class EnvironmentParsingTest(unittest.TestCase):
 
         self.assertEqual("local", config.meta_storage_type)
         self.assertEqual("", config.meta_storage_uri)
+
+    def test_only_explicit_cache_sizing_reaches_master(self):
+        for prefix in ("local,local://?", "cached,redis://localhost:6379?cluster_name=example&"):
+            for options in ("capacity=auto&num_shard_bits=auto", "capacity=auto&num_shard_bits=8",
+                            "capacity=4096&num_shard_bits=auto", "capacity=4096", "num_shard_bits=0",
+                            "capacity_ratio=0.40"):
+                with self.subTest(prefix=prefix, options=options):
+                    environ = dict(BASE_ENV)
+                    environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=prefix + options)
+                    group = _build_new_instance_group(parse_environment(environ))
+                    backend = group["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+                    query = parse_qs(urlsplit(backend["storage_uri"]).query, keep_blank_values=True)
+                    keys = ("capacity", "num_shard_bits", "capacity_ratio")
+                    sizing = {key: query[key] for key in keys if key in query}
+                    self.assertEqual(parse_qs(options), sizing)
+
+    def test_capacity_ratio_is_passed_through_with_auto_or_fixed_capacity(self):
+        for prefix in ("local,local://?", "cached,redis://redis.example:6379?cluster_name=test&"):
+            for capacity, ratio in (("auto", "0.75"), ("auto", "0.000001"), ("auto", "1"),
+                                    ("auto", "1.000000"), ("4096", "0.40")):
+                with self.subTest(prefix=prefix, capacity=capacity, ratio=ratio):
+                    environ = dict(BASE_ENV)
+                    options = "capacity={}&capacity_ratio={}&num_shard_bits=auto".format(capacity, ratio)
+                    environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=prefix + options)
+                    config = parse_environment(environ)
+                    group = _build_new_instance_group(config)
+                    backend = group["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+                    self.assertIn(options, backend["storage_uri"])
+                    self.assertEqual(config.meta_storage_uri, backend["storage_uri"])
+
+    def test_invalid_capacity_ratio_is_rejected_without_exposing_credentials(self):
+        invalid = (
+            "", "0", "0.0", "0.000000", "-0.1", "1.01", "+1", ".5", "1.", "00.5",
+            "0.5000000", "1e-2", "inf", "NaN", "%30.5", "0.5&capacity_ratio=0.5",
+        )
+        options = ["capacity_ratio=" + value for value in invalid]
+        options.extend(("capacity%5Fratio=0.5", "max_total_capacity_ratio=0.8",
+                        "max_total_capacity%5Fratio=0.8"))
+        for prefix in ("local,local://?", "cached," + META_STORAGE_URI + "&"):
+            for option in options:
+                with self.subTest(backend=prefix.partition(",")[0], option=option):
+                    environ = dict(BASE_ENV)
+                    environ["KVCM_INSTANCE_GROUP"] = group_env(
+                        meta_storage_backend_config=prefix + "capacity=auto&" + option)
+                    with self.assertRaisesRegex(BootstrapError, "capacity_ratio") as context:
+                        parse_environment(environ)
+                    self.assertNotIn("p%40ss", str(context.exception))
+
+    def test_raw_cache_sizing_is_validated_for_both_backends(self):
+        options = (
+            "capacity", "capacity=", "capacity=&capacity=128", "capacity=auto&capacity=128",
+            "num_shard_bits=", "num_shard_bits=1&num_shard_bits=auto", "capacity=%31",
+            "num_shard_bits=%31", "%63apacity=auto", "num%5Fshard_bits=0",
+        )
+        for prefix in ("local,local://?", "cached," + META_STORAGE_URI + "&"):
+            for option in options:
+                with self.subTest(backend=prefix.partition(",")[0], option=option):
+                    environ = dict(BASE_ENV)
+                    environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=prefix + option)
+                    with self.assertRaisesRegex(BootstrapError, "capacity|num_shard_bits") as context:
+                        parse_environment(environ)
+                    self.assertNotIn("p%40ss", str(context.exception))
 
     def test_local_uri_rejects_invalid_parameters(self):
         invalid = (

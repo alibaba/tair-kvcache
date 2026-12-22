@@ -1016,6 +1016,13 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
 
+    // A failed registration can leave a durable record without an indexer. Verify that
+    // cleanup can open its backend before a deletion marker would block group repairs.
+    if (!meta_indexer_manager_->GetMetaIndexer(instance_id) &&
+        registry_manager_->GetInstanceInfo(request_context, instance_id)) {
+        const auto prepare = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, false);
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, prepare, "remove instance failed: prepare index for cleanup");
+    }
     auto ec = registry_manager_->BeginRemoveInstance(request_context, instance_id);
     if (ec != EC_OK) {
         // A failed registry write may already have persisted the deletion
@@ -1048,14 +1055,7 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     if (!meta_indexer) {
-        const auto pending = registry_manager_->GetRemovingInstanceInfo(instance_id);
-        const auto group = registry_manager_->GetInstanceGroupConfig(pending->instance_group_name());
-        const auto cache_config = group ? group->cache_config() : nullptr;
-        if (!cache_config) {
-            RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: cache config unavailable");
-        }
-        ec = meta_indexer_manager_->CreateMetaIndexer(
-            instance_id, cache_config->meta_indexer_config(), group->revisit_interval_buckets(), pending);
+        ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
         meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     }
@@ -5692,10 +5692,11 @@ ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, c
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
+    ErrorCode failure = EC_ERROR;
     auto meta_searcher = meta_searcher_manager_->TryCreateMetaSearcher(
-        request_context, instance_id, check_loc_data_exist, submit_del_req);
+        request_context, instance_id, check_loc_data_exist, submit_del_req, &failure);
     if (!meta_searcher) {
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "create meta searcher failed");
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, failure, "create meta searcher failed");
     }
     PREFIX_LOG(INFO, "create meta searcher success");
     return EC_OK;
@@ -5880,6 +5881,9 @@ ErrorCode CacheManager::DoRecoverOnce() {
     }
     std::atomic<size_t> error_count{0};
     std::vector<std::string> instance_ids;
+    // A concurrent registry retry can publish the last missing ID after enumeration.
+    // In that case another pass must still build its index.
+    const bool registry_ready = registry_manager_->IsRecoverComplete();
     auto request_context = std::make_shared<RequestContext>("cache_manager_recover_trace");
     auto [ec1, instance_groups] = registry_manager_->ListInstanceGroup(request_context.get());
     if (ec1 != EC_OK) {
@@ -5963,8 +5967,7 @@ ErrorCode CacheManager::DoRecoverOnce() {
                       pending->instance_group_name().c_str());
     }
 
-    // CacheManager recover is only complete when RegistryManager recover is also complete
-    if (!registry_manager_->IsRecoverComplete()) {
+    if (!registry_ready) {
         KVCM_LOG_WARN("CacheManager recover waiting for RegistryManager recover to complete");
         ++error_count;
     }

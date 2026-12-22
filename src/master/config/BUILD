@@ -53,6 +53,19 @@ cc_library(
 )
 
 cc_library(
+    name = "meta_cache_sizing",
+    srcs = ["meta_cache_sizing.cc"],
+    hdrs = ["meta_cache_sizing.h"],
+    deps = [
+        "//src/master/common/cache",
+        "//src/master/common:cgroup_memory",
+        "//src/master/common:logger",
+        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
+    ],
+)
+
+cc_library(
     name = "config",
     srcs = [
         "cache_config.cc",
@@ -85,11 +98,15 @@ cc_library(
     ],
     deps = [
         ":instance_info",
+        ":meta_cache_sizing",
         ":registry_backend",
         "//src/master/common",
+        "//src/master/common:cgroup_memory",
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:redis_client",
+        "//src/master/common:standard_uri",
         "//src/master/data_storage",
+        "//src/master/metrics:metrics_registry",
         "//src/master/protocol/protobuf:service_cc_proto",
     ],
 )

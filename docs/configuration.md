@@ -507,6 +507,33 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 `cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
 
+#### 本地索引自动配置
+
+`local` 和 `cached` 的本地索引支持按实例自动计算容量和分片数。`capacity` 和 `num_shard_bits` 独立配置，省略哪一项就自动计算哪一项。只设置 `capacity_ratio` 时，容量按该比例计算，分片数也自动计算。更新已有组时保留 URI 中其余连接参数和后端选项。
+
+| 配置位置 | 参数 | 作用 |
+| --- | --- | --- |
+| 实例组存储 URI | `capacity=auto` | 按下述内存基数乘以 `capacity_ratio`，向下取整到 MiB。计算结果不足 1 MiB 时拒绝。 |
+| 实例组存储 URI | `capacity_ratio=0.75` | 每个实例单独使用该比例，默认 0.75。固定容量时忽略此比例。 |
+| 实例组存储 URI | `num_shard_bits=auto` | 按每片至少 2 MiB 选择最大的分片位数，范围 0～19。容量不足 2 MiB 时使用一片。 |
+| Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 该 Master 所有实例组共用的本地索引总预算比例，默认 0.80。 |
+
+自动容量和 Master 总预算都以 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值为基数。只读到其中一项时使用该值，包括未设容器限额时使用 `MemTotal`。两者都不可用时，Master 无法核对预算，拒绝注册或恢复本地索引。例如 cgroup 限额为 64 GiB、`MemTotal` 为 20 GiB 时，默认单实例自动容量为 15 GiB，总预算为 16 GiB。
+
+两个比例均取大于 0 且不超过 1 的十进制数，最多六位小数。例如在 512 GiB 内存基数下，默认自动容量为 393216 MiB，自动分片为 17 位（131072 片）。若要在同一 Master 上运行两个等容量实例，每个实例所在组只需设置 `capacity_ratio=0.40`，两个实例的容量之和正好等于默认总预算。
+
+cgroup v1 还会读取当前组 `memory.stat` 中的 `hierarchical_memory_limit`，以识别挂载点外的父级限制。固定容量按指定的 MiB 数计入预算，不做裁剪。手动指定的分片位数保持不变。
+
+新建实例组或修改存储类型、URI 时，`capacity`、`num_shard_bits` 和 `capacity_ratio` 各自最多出现一次，使用未转义的参数名。恢复旧组或原样保留存储类型和 URI 时，忽略转义参数名，重复参数取最后一个值。旧记录中显式填写但解析失败的数值（包括整数溢出）沿用旧的固定值并告警，容量为 65536 MiB、分片位数为 15。能解析但不合法的值（如容量为 0、分片位数为 20）及非法的自动容量比例仍会阻止恢复。
+
+创建组不预留预算。注册新实例时，Master 合计所有组已生效的 LRU 容量上限、初始化期间预留的容量和本次申请量。同一实例重复注册不会重复计费。固定、自动和混合配置都允许恰好用完预算，超限时注册返回 `INVALID_ARGUMENT`。总预算只约束 LRU 容量，线程、队列等开销需要另外预留内存。
+
+索引初始化失败后，Master 保留注册记录并释放这次预留的容量。修正组配置后，使用原实例 ID 和相同的注册参数重试，Master 会重新核算预算。重启时若实例暂时无法恢复，后台会继续重试，期间禁止同 ID 的新注册覆盖原记录。
+
+重启时，待删除的实例保留 ID，不预留索引容量。重试删除需要重新打开索引时才检查预算。若预算不足且尚未绑定索引，可以仅调小原组的 `capacity` 或 `capacity_ratio`，再重试删除。此时容量参数仍须通过校验，原样保留的旧分片参数按旧规则解析。原组暂时不可用时，Master 等待恢复，禁止同名重建、删除该组或切换存储位置。
+
+`update_instance_group` 保存原始配置，已有索引保持原容量和分片数。在线调整容器限额不会触发重算。启动恢复时按当时的组配置和限额重新计算。升级前请检查以前省略容量的多实例组和超预算的固定配置。默认比例下，第二个实例若也申请 75%，会超过 80% 的总预算，导致注册被拒或恢复等待重试。已有组 URI 中显式保存的数值（包括旧启动脚本补入的数值）继续生效。用 [get_instance_group](api/admin_service.md#get-instance-group) 查看当前策略，用 [get_instance](api/admin_service.md#get-instance-info) 核对已有索引的实际容量和分片位数。滚动升级时先升级所有 Master 再启用自动配置。
+
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
 `local` 元数据后端可在 `storage_uri` 中单独设置 `num_item_mutex_shard_bits`（默认 16，最大 24）；

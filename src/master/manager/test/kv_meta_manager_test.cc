@@ -432,6 +432,9 @@ protected:
         ASSERT_EQ(EC_OK, group_ec);
         ASSERT_TRUE(group);
         InstanceGroup updated(*group);
+        // Concurrent registration tests keep the default index and ten additional groups live.
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageUri("local://?capacity=8");
         updated.set_storage_candidates({kStorageName});
         updated.set_version(group->version() + 1);
         ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));

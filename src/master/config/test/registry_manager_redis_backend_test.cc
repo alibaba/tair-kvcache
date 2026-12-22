@@ -60,6 +60,7 @@ void RegistryManagerRedisBackendTest::AddStorage(const std::string &global_uniqu
 void RegistryManagerRedisBackendTest::CreateInstanceGroup(const std::string &name) {
     std::shared_ptr<InstanceGroup> instance_group = std::make_shared<InstanceGroup>();
     auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
+    meta_indexer_config->GetMetaStorageBackendConfig()->SetStorageUri("local://?capacity=64");
     auto cache_config = std::make_shared<CacheConfig>();
     cache_config->meta_indexer_config_ = meta_indexer_config;
     cache_config->cache_prefer_strategy_ = CachePreferStrategy::CPS_PREFER_3FS;

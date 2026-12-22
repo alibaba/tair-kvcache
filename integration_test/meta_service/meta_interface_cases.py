@@ -19,7 +19,9 @@ Reference files:
 - Test base class: integration_test/testlib/test_base.py
 """
 import abc
+from contextlib import closing
 from typing import Dict
+from integration_test.admin_service.http_interface_test import AdminServiceHttpClient
 from testlib.test_base import TestBase
 import unittest
 import json
@@ -96,6 +98,20 @@ class MetaServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
     def tearDown(self):
         self._client.close()
         self.cleanup()
+
+    def _configure_multi_instance_group(self):
+        # The two indexes share a single Master's memory budget.
+        port = self.worker_manager.get_worker(0).env.admin_http_port
+        with closing(AdminServiceHttpClient(f"http://localhost:{port}")) as admin:
+            group = admin.get_instance_group({"trace_id": self._trace_id, "name": "default"})["instance_group"]
+            cache = group["cache_config"]
+            cache["reclaim_strategy"]["storage_unique_name"] = group["storage_candidates"][0]
+            cache["meta_indexer_config"]["meta_storage_backend_config"]["storage_uri"] = "local://?capacity=64"
+            version = int(group["version"])
+            group["version"] = version + 1
+            admin.update_instance_group({
+                "trace_id": self._trace_id, "instance_group": group, "current_version": version,
+            })
 
     def _get_test_model_deployment(self):
         """Helper method to create a test model deployment"""
@@ -188,6 +204,7 @@ class MetaServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
                              f"Location {i} from startWriteCache and getCacheLocation should match")
 
     def test_caller_checksum_retry_and_query_opt_in(self):
+        self._configure_multi_instance_group()
         block_keys = [91001, 91002, 91003]
         tp0_checksums = ["", "crc64:00000000000000ff", "sha256:" + "ab" * 32]
         tp1_checksums = ["0", "18446744073709551616000000000000000000", "校验:\"\\\n\u0000"]
@@ -821,6 +838,7 @@ class MetaServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
 
     def test_register_instance_error_details(self):
         """Verify error details for various register instance error scenarios."""
+        self._configure_multi_instance_group()
         # --- Part 1: invalid block_size (zero) ---
         register_data = {
             "trace_id": self._trace_id,

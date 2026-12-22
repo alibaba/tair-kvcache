@@ -205,6 +205,100 @@ public:
     const std::string kInstance = "test_instance";
 };
 
+TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
+    registry_manager_->SetMaxTotalCapacityRatio(0.90);
+    auto get_group = [&]() {
+        proto::admin::GetInstanceGroupRequest request;
+        request.set_name("default");
+        proto::admin::GetInstanceGroupResponse response;
+        RequestContext context("group-sizing");
+        admin_->GetInstanceGroup(&context, &request, &response);
+        EXPECT_EQ(proto::admin::OK, response.header().status().code());
+        EXPECT_EQ("default", response.instance_group().name());
+        return response;
+    };
+    const auto backend =
+        registry_manager_->GetCacheConfig("default")->meta_indexer_config()->GetMetaStorageBackendConfig();
+    backend->SetStorageUri("");
+    const auto defaults = get_group();
+    ASSERT_TRUE(defaults.has_cache_sizing());
+    EXPECT_TRUE(defaults.cache_sizing().capacity_auto());
+    EXPECT_TRUE(defaults.cache_sizing().num_shard_bits_auto());
+    EXPECT_FALSE(defaults.cache_sizing().has_capacity_mib());
+    EXPECT_FALSE(defaults.cache_sizing().has_num_shard_bits());
+    EXPECT_DOUBLE_EQ(0.75, defaults.cache_sizing().capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.90, defaults.cache_sizing().max_total_capacity_ratio());
+
+    backend->SetStorageUri("local://?capacity=24&num_shard_bits=0");
+    const auto fixed = get_group();
+    ASSERT_TRUE(fixed.has_cache_sizing());
+    EXPECT_FALSE(fixed.cache_sizing().capacity_auto());
+    EXPECT_FALSE(fixed.cache_sizing().num_shard_bits_auto());
+    EXPECT_EQ(24u, fixed.cache_sizing().capacity_mib());
+    EXPECT_TRUE(fixed.cache_sizing().has_num_shard_bits());
+    EXPECT_EQ(0, fixed.cache_sizing().num_shard_bits());
+    EXPECT_FALSE(fixed.cache_sizing().has_capacity_ratio());
+
+    backend->SetStorageType("cached");
+    backend->SetStorageUri("redis://host:6379?cache_type=local&capacity=auto&num_shard_bits=auto");
+    const auto automatic = get_group();
+    ASSERT_TRUE(automatic.has_cache_sizing());
+    EXPECT_TRUE(automatic.cache_sizing().capacity_auto());
+    EXPECT_TRUE(automatic.cache_sizing().num_shard_bits_auto());
+    EXPECT_FALSE(automatic.cache_sizing().has_capacity_mib());
+    EXPECT_FALSE(automatic.cache_sizing().has_num_shard_bits());
+    EXPECT_DOUBLE_EQ(0.75, automatic.cache_sizing().capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.90, automatic.cache_sizing().max_total_capacity_ratio());
+
+    backend->SetStorageType("redis");
+    backend->SetStorageUri("redis://host:6379");
+    EXPECT_FALSE(get_group().has_cache_sizing());
+}
+
+TEST_F(AdminServiceImplTest, InstanceCacheSizingRequiresLiveIndexAndKeepsAdmittedPolicy) {
+    // The fixture has already recovered a full-size index. Remove it before imposing a smaller test limit.
+    RequestContext cleanup("remove-fixture");
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&cleanup, "default", kInstance));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 256 * kCacheMiB; };
+    const auto backend =
+        registry_manager_->GetCacheConfig("default")->meta_indexer_config()->GetMetaStorageBackendConfig();
+    backend->SetStorageUri("local://?capacity=auto&capacity_ratio=0.5&num_shard_bits=auto");
+    const std::string id = "sizing";
+    auto get_info = [&]() {
+        proto::admin::GetInstanceInfoRequest request;
+        request.set_instance_id(id);
+        proto::admin::GetInstanceInfoResponse response;
+        RequestContext context("instance-sizing");
+        admin_->GetInstanceInfo(&context, &request, &response);
+        return response;
+    };
+    const auto missing = get_info();
+    EXPECT_NE(proto::admin::OK, missing.header().status().code());
+    EXPECT_FALSE(missing.has_cache_sizing());
+
+    RequestContext context("register-sizing");
+    ASSERT_EQ(EC_OK,
+              registry_manager_->RegisterInstance(
+                  &context, "default", id, 64, {LocationSpecInfo("tp0", 512)}, {}, {}, 0));
+    const auto pending = get_info();
+    ASSERT_EQ(proto::admin::OK, pending.header().status().code());
+    EXPECT_EQ(id, pending.instance_info().instance_id());
+    EXPECT_FALSE(pending.has_cache_sizing());
+
+    ASSERT_EQ(EC_OK, cache_manager_->TryCreateMetaSearcher(&context, id));
+    // Changing the group must not change the sizing reported for an existing LRU.
+    backend->SetStorageUri("local://?capacity=24&num_shard_bits=0");
+    const auto live = get_info();
+    ASSERT_EQ(proto::admin::OK, live.header().status().code());
+    ASSERT_TRUE(live.has_cache_sizing());
+    EXPECT_TRUE(live.cache_sizing().capacity_auto());
+    EXPECT_TRUE(live.cache_sizing().num_shard_bits_auto());
+    EXPECT_EQ(128u, live.cache_sizing().capacity_mib());
+    EXPECT_EQ(6, live.cache_sizing().num_shard_bits());
+    EXPECT_DOUBLE_EQ(0.50, live.cache_sizing().capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.80, live.cache_sizing().max_total_capacity_ratio());
+}
+
 TEST_F(AdminServiceImplTest, TestGetCacheMetaChecksumIsOptIn) {
     constexpr int64_t kBlockKey = 901;
     SeedServingSource(kBlockKey, "0");

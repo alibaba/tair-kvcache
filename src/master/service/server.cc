@@ -81,6 +81,7 @@ bool Server::Init(const ServerConfig &config) {
 
     auto registry_storage_uri = config_.GetRegistryStorageUri();
     registry_manager_.reset(new RegistryManager(registry_storage_uri, metrics_registry_));
+    registry_manager_->SetMaxTotalCapacityRatio(config_.GetMaxTotalCapacityRatio());
     if (!registry_manager_->Init()) {
         KVCM_LOG_ERROR("registry manager init failed");
         return false;

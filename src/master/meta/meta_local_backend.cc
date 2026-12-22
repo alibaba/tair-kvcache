@@ -1,7 +1,6 @@
 #include "src/master/meta/meta_local_backend.h"
 
 #include <algorithm>
-#include <cinttypes>
 #include <climits>
 #include <limits>
 #include <new>
@@ -12,8 +11,8 @@
 
 #include "src/master/common/cache/lru_cache.h"
 #include "src/master/common/logger.h"
-#include "src/master/common/memory_util.h"
 #include "src/master/common/standard_uri.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/data_storage/storage_config.h"
 
@@ -22,8 +21,6 @@ namespace kv_cache_manager {
 namespace {
 
 constexpr size_t kMaxRetainedCompactReadKeys = 16384;
-constexpr size_t kBytesPerMiB = 1024ULL * 1024ULL;
-constexpr uint64_t kMaxMemoryCapacityPercent = 85;
 
 ssize_t UsageDelta(const size_t before, const size_t after) {
     return after >= before ? static_cast<ssize_t>(after - before) : -static_cast<ssize_t>(before - after);
@@ -552,18 +549,6 @@ void SingleLocationRmwScratch::ReleaseRetainedHandles() noexcept {
 
 std::string MetaLocalBackend::GetStorageType() noexcept { return "local"; }
 
-size_t MetaLocalBackend::ClampCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept {
-    if (total_memory_bytes == 0) {
-        return configured_bytes;
-    }
-    const uint64_t max_bytes_u64 = (total_memory_bytes / 100) * kMaxMemoryCapacityPercent +
-                                   ((total_memory_bytes % 100) * kMaxMemoryCapacityPercent) / 100;
-    const size_t max_bytes = max_bytes_u64 >= std::numeric_limits<size_t>::max()
-                                 ? std::numeric_limits<size_t>::max()
-                                 : std::max<size_t>(1, static_cast<size_t>(max_bytes_u64));
-    return std::min(configured_bytes, max_bytes);
-}
-
 ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                                  const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
     if (instance_id.empty()) {
@@ -575,60 +560,37 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
         return EC_BADARGS;
     }
 
-    // Parse capacity, num_shard_bits, and sample_times from storage_uri.
-    // Fall back to defaults if the URI is empty, invalid, or missing parameters.
-    size_t capacity = META_LOCAL_BACKEND_DEFAULT_CAPACITY;
-    int32_t num_shard_bits = META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS;
+    StandardUri uri;
+    const auto &storage_uri = config->GetStorageUri();
+    if (!storage_uri.empty() && (!uri.Parse(storage_uri) || !uri.Valid())) {
+        KVCM_LOG_ERROR("invalid storage URI for local index, instance[%s]", instance_id.c_str());
+        return EC_BADARGS;
+    }
+    const auto &budget = config->GetCacheBudget();
+    const auto sizing = budget ? std::optional<MetaCacheSizing>{budget->sizing()}
+                               : ResolveMetaCacheSizing(uri, nullptr, ReadHostMemoryBytes());
+    if (!sizing) {
+        return EC_BADARGS;
+    }
+    const auto capacity = sizing->capacity_mib;
+    const auto num_shard_bits = sizing->shard_bits;
     int32_t num_item_mutex_shard_bits = META_LOCAL_BACKEND_DEFAULT_NUM_ITEM_MUTEX_SHARD_BITS;
     sample_times_ = META_LOCAL_BACKEND_DEFAULT_SAMPLE_TIMES;
-
-    const std::string &storage_uri = config->GetStorageUri();
-    if (!storage_uri.empty()) {
-        StandardUri uri = StandardUri::FromUri(storage_uri);
-        if (uri.Valid()) {
-            // capacity mb
-            uri.GetParamAs("capacity", capacity);
-            uri.GetParamAs("num_shard_bits", num_shard_bits);
-            uri.GetParamAs("num_item_mutex_shard_bits", num_item_mutex_shard_bits);
-            uri.GetParamAs("sample_times", sample_times_);
-        } else {
-            KVCM_LOG_ERROR("invalid storage uri[%s]", storage_uri.c_str());
-            return EC_BADARGS;
-        }
-    }
-    if (capacity <= 0 || capacity > std::numeric_limits<size_t>::max() / kBytesPerMiB || num_shard_bits < 0 ||
-        num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 || sample_times_ <= 0) {
+    uri.GetParamAs("num_item_mutex_shard_bits", num_item_mutex_shard_bits);
+    uri.GetParamAs("sample_times", sample_times_);
+    if (capacity == 0 || capacity > std::numeric_limits<size_t>::max() / kCacheMiB || num_shard_bits < 0 ||
+        num_item_mutex_shard_bits < 0 || num_item_mutex_shard_bits > 24 || sample_times_ == 0) {
         KVCM_LOG_ERROR("invalid local backend parameters, capacity[%lu] num_shard_bits[%d] "
-                       "num_item_mutex_shard_bits[%d] sample_times[%zu], storage uri[%s]",
+                       "num_item_mutex_shard_bits[%d] sample_times[%zu], instance[%s]",
                        capacity,
                        num_shard_bits,
                        num_item_mutex_shard_bits,
                        sample_times_,
-                       storage_uri.c_str());
+                       instance_id.c_str());
         return EC_BADARGS;
     }
 
-    size_t capacity_bytes = capacity * kBytesPerMiB;
-    uint64_t total_memory_bytes = 0;
-    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
-        const size_t clamped_bytes = ClampCapacityBytes(capacity_bytes, total_memory_bytes);
-        if (clamped_bytes < capacity_bytes) {
-            KVCM_LOG_WARN("instance[%s] clamp local backend capacity from %zu bytes to %zu bytes "
-                          "(system MemTotal %" PRIu64 " bytes, limit %" PRIu64 "%%)",
-                          instance_id.c_str(),
-                          capacity_bytes,
-                          clamped_bytes,
-                          total_memory_bytes,
-                          kMaxMemoryCapacityPercent);
-            capacity_bytes = clamped_bytes;
-        }
-    } else {
-        KVCM_LOG_WARN("instance[%s] failed to read system MemTotal from %s, keeping configured capacity %zu bytes",
-                      instance_id.c_str(),
-                      kProcMemInfoPath,
-                      capacity_bytes);
-    }
-
+    const size_t capacity_bytes = sizing->EffectiveCapacityBytes();
     shard_mask_ = (1 << num_shard_bits) - 1;
     item_mutex_shard_mask_ = (uint32_t{1} << num_item_mutex_shard_bits) - 1;
     item_mutexes_.reset(new (std::nothrow) std::shared_mutex[item_mutex_shard_mask_ + 1]);
@@ -676,6 +638,9 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                   num_shard_bits,
                   num_item_mutex_shard_bits,
                   sample_times_);
+    if (budget) {
+        budget->Bind(cache_);
+    }
     return EC_OK;
 }
 

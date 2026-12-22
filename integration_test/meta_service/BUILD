@@ -2,6 +2,7 @@ package(default_visibility = ["//integration_test:__subpackages__"])
 
 py_library(
     name = "meta_interface_cases",
+    testonly = True,
     srcs = [
         "meta_interface_cases.py",
     ],
@@ -10,6 +11,7 @@ py_library(
     ],
     imports = ["../testlib"],
     deps = [
+        "//integration_test/admin_service:http_interface_test",
         "//integration_test/testlib:test_base",
     ],
 )

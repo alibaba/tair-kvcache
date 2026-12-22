@@ -133,7 +133,7 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
         }
 
     @staticmethod
-    def _event_report_instance_group(group_name, storage_name):
+    def _event_report_instance_group(group_name, storage_name, storage_uri=""):
         return {
             "name": group_name,
             "storage_candidates": ["nfs_01"],
@@ -157,7 +157,7 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
                     "max_key_count": 10000,
                     "mutex_shard_num": 16,
                     "batch_key_size": 16,
-                    "meta_storage_backend_config": {"storage_type": "local", "storage_uri": ""},
+                    "meta_storage_backend_config": {"storage_type": "local", "storage_uri": storage_uri},
                 },
             },
             "event_report_storage_candidates": [storage_name],
@@ -393,7 +393,7 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
             ("replica_type_quota", 1024, 0, "INSTANCE_NOT_EXIST"),
         ):
             with self.subTest(name=name):
-                group = self._event_report_instance_group(name, "")
+                group = self._event_report_instance_group(name, "", storage_uri="local://?capacity=64")
                 group.pop("event_report_storage_candidates")
                 group["quota"]["capacity"] = total_quota
                 group["quota"]["quota_config"][0]["capacity"] = type_quota
