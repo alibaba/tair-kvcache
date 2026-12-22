@@ -47,6 +47,7 @@ cc_library(
     }),
     deps = [
         "//src/master/common:lite_thread_pool",
+        "//src/master/common:loop_thread",
         # 不一定用
         # "//3rdparty/3fs:hf3fs",
         "//src/master/common/hash",  # for xxph3

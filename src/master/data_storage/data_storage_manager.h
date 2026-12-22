@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -12,10 +11,10 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include "src/master/common/lite_thread_pool.h"
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/data_storage/data_storage_backend.h"
 
@@ -28,7 +27,6 @@ class DataStorageManager {
 public:
     DataStorageManager() = delete;
     explicit DataStorageManager(std::shared_ptr<MetricsRegistry> metrics_registry);
-    ~DataStorageManager();
 
     DataStorageManager(const DataStorageManager &) = delete;
     DataStorageManager &operator=(const DataStorageManager &) = delete;
@@ -135,7 +133,6 @@ private:
     };
     std::shared_ptr<Opening> StartOpen(const StorageConfig &config, const std::string &trace);
     void RetryPending(std::chrono::steady_clock::time_point deadline);
-    void StopRetries();
     ErrorCode SetEnabled(const std::string &name, bool enabled);
 
 private:
@@ -149,11 +146,10 @@ private:
         std::shared_ptr<Opening> opening;
         std::chrono::steady_clock::time_point retry_at{};
     };
-    std::map<std::string, Pending> pending_;
+    // Destruction stops retries, drops pending attempts, then joins the Open workers.
     LiteThreadPool open_pool_{16, 16};
-    std::condition_variable_any retry_cv_;
-    std::thread retry_thread_;
-    bool stopping_ = false;
+    std::map<std::string, Pending> pending_;
+    std::shared_ptr<LoopThread> retry_loop_;
 };
 
 } // namespace kv_cache_manager
