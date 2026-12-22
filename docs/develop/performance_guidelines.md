@@ -13,7 +13,7 @@
 | 接入与调度 | `service/grpc_service/meta_service_grpc.*`、`service/http_service/meta_service_http.*`、`service/meta_service_impl.*`、`service/service_request_executor.*` |
 | 主读写编排 | `manager/cache_manager.*`、`manager/meta_searcher.*`、`manager/write_location_manager.*`、`manager/cache_location_view.*` |
 | 异步回收与驱逐 | `manager/cache_reclaimer.*`、`manager/cache_reclaimer_group_lru.cc`、`manager/delete_admission.*`、`manager/reclaim_delete_task.cc`、`manager/schedule_plan_executor.*` |
-| 元数据索引与存储 | `meta/meta_indexer.*`、`meta/meta_local_backend.*`、`meta/cache_location.*`、`meta/spec_storage/location_spec_storage.*` |
+| 元数据索引与存储 | `meta/meta_indexer.*`、`meta/meta_local_backend.*`、`meta/cache_location.*`、`data_storage/location_spec_storage.*` |
 | 存储调度与公共热点 | `data_storage/data_storage_manager.*`、`common/standard_uri.*`、`common/client_pool.h`、`common/logger.*`、`metrics/metrics_collector.*` |
 
 > 本指南主要面向上述热路径；`AdminService`、`DebugService`、启动初始化、配置解析、离线工具及测试代码等非热路径不适用。
