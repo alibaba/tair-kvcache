@@ -36,6 +36,8 @@ TEST_F(ServerConfigTest, NacosRequiresBothBackends) {
     EXPECT_FALSE(valid("file:///tmp/lock", nacos));
     EXPECT_FALSE(valid("memory://", nacos));
     EXPECT_FALSE(valid(nacos, "local://"));
+    EXPECT_FALSE(valid("nacos://localhost:8848?group=test", nacos));
+    EXPECT_FALSE(valid(nacos, "nacos://localhost:8848?cluster_name=test"));
     EXPECT_FALSE(valid(nacos + "&password=secret", nacos));
     EXPECT_FALSE(valid(nacos, nacos + "&accessKey=key"));
     EXPECT_FALSE(valid("nacos://user@host:8848?group=g&cluster_name=c", nacos));

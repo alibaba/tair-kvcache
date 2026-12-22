@@ -8,11 +8,11 @@ cc_test(
     local_defines = ["CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=524288"],
     copts = ["-fno-access-control"],
     deps = [
+        "//src/master/common:nacos_config_client",
         "//src/master/common:unittest",
         "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
-        "//src/master/config:nacos_config_client",
         "//src/master/config:registry_backend",
         "@httplib",
     ],

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/master/common/jsonizable.h"
+#include "src/master/common/nacos_config_client.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/coordination_backend.h"
@@ -17,7 +18,6 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/leader_elector.h"
-#include "src/master/config/nacos_config_client.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/config/registry_nacos_backend.h"
 #include "src/master/config/registry_storage_backend.h"
@@ -776,26 +776,53 @@ TEST_F(NacosBackendTest, RejectsUnconditionalServer) {
         enforce_cas = false;
     }
     EXPECT_FALSE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri));
+    NacosConfigClient client;
+    EXPECT_EQ(EC_CONFIG_ERROR, client.Init(StandardUri(uri.substr(0, uri.find("&cluster_name="))), "other"));
 }
 
 TEST_F(NacosBackendTest, VersionsAndIsolation) {
     NacosConfigClient client;
-    EXPECT_EQ(EC_BADARGS, client.Init(StandardUri("nacos://localhost:8848")));
-    ASSERT_EQ(EC_OK, client.Init(StandardUri(uri)));
+    const StandardUri endpoint(uri.substr(0, uri.find("&cluster_name=")));
+    EXPECT_EQ(EC_BADARGS, client.Init(StandardUri("nacos://localhost:8848"), "first"));
+    EXPECT_EQ(EC_BADARGS, client.Init(endpoint, ""));
+    ASSERT_EQ(EC_OK, client.Init(endpoint, "first"));
     NacosConfigClient::Record row;
     ASSERT_EQ(EC_NOENT, client.Read("id/x", row));
     ASSERT_EQ(EC_OK, client.CompareExchange("id/x", "", "a + b & %"));
     ASSERT_EQ(EC_OK, client.Read("id/x", row));
     EXPECT_EQ("a + b & %", row.content);
     EXPECT_EQ(EC_MISMATCH, client.CompareExchange("id/x", "", "duplicate"));
+    const auto first_version = row.version;
+    ASSERT_FALSE(first_version.empty());
     EXPECT_EQ(EC_OK, client.CompareExchange("id/x", row.version, "second"));
     EXPECT_EQ(EC_MISMATCH, client.CompareExchange("id/x", row.version, "stale"));
     ASSERT_EQ(EC_OK, client.Read("id/x", row));
     EXPECT_EQ("second", row.content);
+    EXPECT_NE(first_version, row.version);
     EXPECT_EQ(EC_NOENT, client.Read("id.2fx", row));
     EXPECT_EQ(EC_BADARGS, client.CompareExchange("id", "", std::string(102401, 'x')));
-    ASSERT_EQ(EC_OK, client.Init(StandardUri(uri + "2")));
+    EXPECT_TRUE(row.version.empty());
+    {
+        std::lock_guard guard(mutex);
+        EXPECT_EQ(1u, rows.count("first-id.2fx"));
+        EXPECT_EQ(1u, rows.count("first-cas-probe"));
+    }
+    ASSERT_EQ(EC_OK, client.Init(endpoint, "second"));
     EXPECT_EQ(EC_NOENT, client.Read("id/x", row));
+}
+
+TEST_F(NacosBackendTest, MasterPreservesEncodedDataIds) {
+    EXPECT_FALSE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri + "&unsupported=1"));
+    auto backend = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri + "./");
+    ASSERT_TRUE(backend);
+    ASSERT_EQ(EC_OK, backend->CreateValue("id/x", "value"));
+    auto other = CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri + ".2e.2f");
+    ASSERT_TRUE(other);
+    std::string value;
+    EXPECT_EQ(EC_NOENT, other->GetValue("id/x", value));
+    std::lock_guard guard(mutex);
+    EXPECT_EQ(1u, rows.count("kvcm-4-ha.2e.2f-cas-probe"));
+    EXPECT_EQ(1u, rows.count("kvcm-4-ha.2e.2f-kv-id.2fx"));
 }
 
 TEST_F(NacosBackendTest, SkippedPollAndFailedPublishCannotExtendLease) {

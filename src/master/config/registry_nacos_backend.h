@@ -4,7 +4,7 @@
 #include <mutex>
 #include <set>
 
-#include "src/master/config/nacos_config_client.h"
+#include "src/master/config/nacos_config.h"
 #include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
@@ -13,7 +13,7 @@ class InstanceInfo;
 
 class RegistryNacosBackend final : public RegistryStorageBackend {
 public:
-    ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
+    ErrorCode Init(const StandardUri &uri) noexcept override { return InitMasterNacosClient(client_, uri); }
     ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;

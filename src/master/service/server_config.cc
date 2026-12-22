@@ -12,7 +12,7 @@
 
 #include "src/master/common/env_util.h"
 #include "src/master/common/string_util.h"
-#include "src/master/config/nacos_config_client.h"
+#include "src/master/config/nacos_config.h"
 #include "src/master/manager/cache_garbage_collector.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/metrics/metrics_reporter_factory.h"
@@ -804,7 +804,7 @@ bool ServerConfig::Check() {
         return false;
     }
     if (nacos &&
-        !NacosConfigClient::CheckConfig(
+        !CheckMasterNacosConfig(
             coordination_uri_, registry_storage_uri_, GetLeaderElectorLeaseMs(), leader_elector_loop_interval_ms_)) {
         return false;
     }

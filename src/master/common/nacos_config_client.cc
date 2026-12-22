@@ -1,8 +1,7 @@
-#include "src/master/config/nacos_config_client.h"
+#include "src/master/common/nacos_config_client.h"
 
 #include <httplib.h>
 #include <rapidjson/document.h>
-#include <sstream>
 
 #include "src/master/common/logger.h"
 
@@ -36,60 +35,16 @@ bool ValidVersion(const std::string &version) {
     return version.size() == 32 && version.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 
-bool ValidUri(const std::string &uri) {
-    const auto query = uri.find('?');
-    if (query == std::string::npos || uri.find('@') != std::string::npos) {
-        return false;
-    }
-    std::istringstream params(uri.substr(query + 1));
-    std::string param;
-    while (std::getline(params, param, '&')) {
-        const auto key = param.substr(0, param.find('='));
-        if (key != "group" && key != "cluster_name" && key != "namespace_id") {
-            return false;
-        }
-    }
-    const StandardUri parsed(uri);
-    return parsed.GetProtocol() == "nacos" && !parsed.GetHostName().empty() && parsed.GetPort() > 0 &&
-           parsed.GetPort() <= 65535 && parsed.GetUserInfo().empty() && !parsed.GetParam("cluster_name").empty() &&
-           !parsed.GetParam("group").empty() && (parsed.GetPath().empty() || parsed.GetPath() == "/");
-}
-
 } // namespace
 
-bool NacosConfigClient::CheckConfig(const std::string &coordination,
-                                    const std::string &registry,
-                                    int64_t ttl_ms,
-                                    int64_t loop_ms) {
-    const auto check = [](const std::string &uri, const char *key) {
-        if (ValidUri(uri)) {
-            return true;
-        }
-        fprintf(stderr,
-                "Invalid Nacos URI for %s, expected nacos://host:port?group=...&cluster_name=... "
-                "with optional namespace_id\n",
-                key);
-        return false;
-    };
-    if (!check(coordination, "kvcm.coordination.uri") || !check(registry, "kvcm.registry_storage.uri")) {
-        return false;
-    }
-    constexpr int64_t min_lease_ms = 30000;
-    if (ttl_ms < min_lease_ms || ttl_ms > 86400000 || loop_ms <= 0 || loop_ms > ttl_ms / 10) {
-        fprintf(stderr,
-                "Invalid Nacos lease_ms=%ld loop_interval_ms=%ld, require %ld <= lease_ms <= 86400000 "
-                "and 0 < loop_interval_ms <= lease_ms/10\n",
-                ttl_ms,
-                loop_ms,
-                min_lease_ms);
-        return false;
-    }
-    return true;
+bool NacosConfigClient::ValidEndpoint(const StandardUri &uri) {
+    return uri.GetProtocol() == "nacos" && !uri.GetHostName().empty() && uri.GetPort() > 0 && uri.GetPort() <= 65535 &&
+           uri.GetUserInfo().empty() && !uri.GetParam("group").empty() &&
+           (uri.GetPath().empty() || uri.GetPath() == "/");
 }
 
-ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
-    const auto uri_str = uri.ToUriString();
-    if (!ValidUri(uri_str)) {
+ErrorCode NacosConfigClient::Init(const StandardUri &uri, const std::string &prefix) {
+    if (!ValidEndpoint(uri) || prefix.empty()) {
         return EC_BADARGS;
     }
     host_ = uri.GetHostName();
@@ -98,12 +53,11 @@ ErrorCode NacosConfigClient::Init(const StandardUri &uri) {
     if (namespace_id_ == "public") {
         namespace_id_.clear();
     }
-    const auto cluster = uri.GetParam("cluster_name");
     port_ = static_cast<int>(uri.GetPort());
-    prefix_ = "kvcm-" + std::to_string(cluster.size()) + "-" + Encode(cluster) + "-";
-    context_ = "uri[" + uri_str + "]";
+    prefix_ = Encode(prefix) + "-";
+    context_ = "uri[" + uri.ToUriString() + "]";
     // Some gateways silently strip casMd5. Test a deliberately wrong token
-    // on a dedicated record before allowing writes to a lease or registry.
+    // on a dedicated record before allowing writes.
     constexpr char probe[] = "cas-probe";
     Record row;
     auto ec = Read(probe, row);

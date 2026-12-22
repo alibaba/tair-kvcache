@@ -293,6 +293,17 @@ cc_library(
 )
 
 cc_library(
+    name = "nacos_config_client",
+    srcs = ["nacos_config_client.cc"],
+    hdrs = ["nacos_config_client.h"],
+    deps = [
+        ":common",
+        ":standard_uri",
+        "@httplib",
+    ],
+)
+
+cc_library(
     name = "redis_client",
     srcs = [
         "redis_client.cc",
