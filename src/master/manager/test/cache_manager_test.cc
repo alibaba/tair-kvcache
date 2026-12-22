@@ -1305,6 +1305,67 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     EXPECT_FALSE(std::static_pointer_cast<CacheManager::IdleInstanceActivity>(visit)->observing.load());
 }
 
+TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffOnlyAfterFailedProbes) {
+    class PendingBackend : public MetaLocalBackend {
+    public:
+        int syncs = 0;
+        bool sync_ok = false;
+        ErrorCode scan_result = EC_TIMEOUT;
+        bool nonempty = true;
+
+        bool SyncAll() noexcept override {
+            ++syncs;
+            return sync_ok;
+        }
+        ErrorCode ProbeIdleReclaimKeys(RequestContext *,
+                                       const std::string &,
+                                       std::string &next_cursor,
+                                       bool &has_keys) noexcept override {
+            next_cursor = SCAN_BASE_CURSOR;
+            has_keys = nonempty;
+            return scan_result;
+        }
+    };
+
+    const std::string id = "test_instance";
+    auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    auto group = registry_manager_->instance_group_configs_.at("default");
+    group->set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->BeginIdleInstanceRemoval(instance, group, "remove-1"));
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    auto backend = std::make_unique<PendingBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(id, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto *probe = backend.get();
+    ASSERT_EQ(EC_OK, indexer->backend_manager_->persistent_backend_->Close());
+    indexer->backend_manager_->persistent_backend_ = std::move(backend);
+    indexer.reset();
+
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    const auto expect_backoff = [&] {
+        const auto before = std::chrono::steady_clock::now();
+        const int syncs = probe->syncs;
+        cache_manager_->RunIdleInstanceReclaim();
+        auto &retry = cache_manager_->idle_pending_retry_after_.at("remove-1");
+        EXPECT_GE(retry, before + std::chrono::seconds(30));
+        EXPECT_LE(retry, std::chrono::steady_clock::now() + std::chrono::seconds(30));
+        cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_EQ(syncs + 1, probe->syncs);
+        retry = {};
+    };
+    expect_backoff(); // SyncAll failed.
+    probe->sync_ok = true;
+    expect_backoff(); // Scan timed out.
+    probe->scan_result = EC_OK;
+    expect_backoff(); // Residual key.
+    probe->nonempty = false;
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    EXPECT_TRUE(cache_manager_->idle_pending_retry_after_.empty());
+}
+
 TEST_F(CacheManagerTest, TestRegisterInstance) {
     // register same instance in each round
     {

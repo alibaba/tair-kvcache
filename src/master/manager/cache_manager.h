@@ -378,6 +378,8 @@ private:
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;
     ConcurrentHashMap<std::string, std::shared_ptr<IdleInstanceActivity>> idle_activities_;
+    // Worker-only. A new registration of the same instance never inherits an old removal's delay.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> idle_pending_retry_after_;
     std::optional<IdleInstanceProbe> idle_probe_;
     std::string idle_scan_after_;
     class ReportEventProcessor;

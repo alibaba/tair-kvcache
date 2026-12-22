@@ -27,6 +27,7 @@ namespace kv_cache_manager {
 
 namespace {
 constexpr int kIdleReclaimLogPeriodSeconds = 10;
+constexpr auto kPendingProbeBackoff = std::chrono::seconds(30);
 
 void RecordIdleReclaimResult(MetricsRegistry *registry, const char *result) noexcept {
     try {
@@ -115,6 +116,7 @@ void CacheManager::JoinIdleInstanceReclaim() {
         idle_reclaim_worker_.reset();
     }
     idle_activities_.Clear();
+    idle_pending_retry_after_.clear();
     ResetIdleInstanceProbe();
     idle_scan_after_.clear();
 }
@@ -206,12 +208,14 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             return false;
         }
     }
-    // Back off ordinary candidates only. Pending removals keep their retry cadence.
     const auto defer = [&] {
         if (activity) {
             const auto seconds = std::min<int64_t>(probe.group->empty_instance_idle_timeout_seconds(), 300);
             std::lock_guard lock(activity->mutex);
             activity->next_probe_after = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        } else {
+            idle_pending_retry_after_[probe.instance->idle_removal_id()] =
+                std::chrono::steady_clock::now() + kPendingProbeBackoff;
         }
     };
     if (!probe.started) {
@@ -277,10 +281,26 @@ void CacheManager::RunIdleInstanceReclaim() {
     RequestContext request_context("idle_instance_gc");
     if (!idle_probe_) {
         auto candidates = registry_manager_->ListIdleReclaimCandidates();
-        for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
-            if (!pending->idle_removal_id().empty()) {
-                candidates.emplace_back(pending, nullptr);
+        // A manual removal can finish during backoff. Expire its entry even if it is no longer listed.
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = idle_pending_retry_after_.begin(); it != idle_pending_retry_after_.end();) {
+            if (it->second <= now) {
+                it = idle_pending_retry_after_.erase(it);
+            } else {
+                ++it;
             }
+        }
+        for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
+            const auto &removal_id = pending->idle_removal_id();
+            if (removal_id.empty()) {
+                continue;
+            }
+            // Retired instances only need registry cleanup, which does not probe metadata.
+            if (idle_pending_retry_after_.count(removal_id) &&
+                !registry_manager_->IsInstanceRemovalRetired(pending->instance_id())) {
+                continue;
+            }
+            candidates.emplace_back(pending, nullptr);
         }
         const auto id = [](const auto &candidate) -> const std::string & { return candidate.first->instance_id(); };
         std::sort(

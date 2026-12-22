@@ -621,7 +621,8 @@ ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id
         // Confirm both records are absent before releasing local admission.
         if (ec == EC_NOENT) {
             std::map<std::string, std::string> fields;
-            if (storage_->Load(instance_id, fields) == EC_NOENT) {
+            const auto read = storage_->Load(instance_id, fields);
+            if (read == EC_NOENT || (read == EC_OK && !fields.count(instance_id))) {
                 removing_instance_infos_.erase(pending);
                 return EC_OK;
             }

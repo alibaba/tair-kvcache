@@ -206,6 +206,30 @@ TEST_F(RegistryManagerRedisBackendTest, IdleRemovalFencesOldLeaderAndResumesPend
     ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "idle"));
 }
 
+TEST_F(RegistryManagerRedisBackendTest, MissingDirectoryRequiresOnlyTheMatchingDetailToBeGone) {
+    ASSERT_TRUE(InitRegistryManager());
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, registry_manager_->RecoverWithIdleFence(1));
+    CreateInstanceGroup("retry");
+    const std::string id = "lost_reply";
+    RegisterInstance("retry", id);
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, id));
+    auto &storage = registry_manager_->storage_;
+    ASSERT_EQ(EC_OK, storage->DeleteField("instance", id));
+    ASSERT_EQ(EC_OK, storage->UpsertField(id, "other", "keep"));
+    EXPECT_EQ(EC_NOENT, registry_manager_->CompleteRemoveInstance(id));
+    EXPECT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+
+    ASSERT_EQ(EC_OK, storage->DeleteField(id, id));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    std::map<std::string, std::string> fields;
+    ASSERT_EQ(EC_OK, storage->Load(id, fields));
+    EXPECT_EQ("keep", fields.at("other"));
+    ASSERT_EQ(EC_OK, storage->DeleteField(id, "other"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "retry"));
+}
+
 TEST_F(RegistryManagerRedisBackendTest, PartialHaRecoveryAllowsOnlyLoadedRegistrations) {
     ASSERT_TRUE(InitRegistryManager());
     auto *ctx = request_context_.get();
