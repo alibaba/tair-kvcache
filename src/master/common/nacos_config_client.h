@@ -16,9 +16,10 @@ public:
         std::string content;
         std::string version;
     };
-    static bool
-    CheckConfig(const std::string &coordination, const std::string &registry, int64_t ttl_ms, int64_t loop_ms);
-    ErrorCode Init(const StandardUri &uri);
+    static bool ValidEndpoint(const StandardUri &uri);
+    // Use disjoint prefixes in a shared group. The client escapes the prefix
+    // and key independently and reserves the key "cas-probe" for initialization.
+    ErrorCode Init(const StandardUri &uri, const std::string &prefix);
     ErrorCode Read(const std::string &key, Record &out) const;
     ErrorCode CompareExchange(const std::string &key, const std::string &expected, const std::string &value) const;
 

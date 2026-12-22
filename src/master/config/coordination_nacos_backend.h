@@ -8,14 +8,14 @@
 
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/coordination_backend.h"
-#include "src/master/config/nacos_config_client.h"
+#include "src/master/config/nacos_config.h"
 
 namespace kv_cache_manager {
 
 class CoordinationNacosBackend final : public CoordinationBackend {
 public:
     explicit CoordinationNacosBackend(std::function<int64_t()> clock = LeaseTimeMs) : now_ms_(std::move(clock)) {}
-    ErrorCode Init(const StandardUri &uri) noexcept override { return client_.Init(uri); }
+    ErrorCode Init(const StandardUri &uri) noexcept override { return InitMasterNacosClient(client_, uri); }
     std::shared_ptr<Lease> BindLease(const std::string &key) override;
     ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;

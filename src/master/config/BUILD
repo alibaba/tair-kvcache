@@ -6,14 +6,10 @@ cc_library(
 )
 
 cc_library(
-    name = "nacos_config_client",
-    srcs = ["nacos_config_client.cc"],
-    hdrs = ["nacos_config_client.h"],
-    deps = [
-        "//src/master/common",
-        "//src/master/common:standard_uri",
-        "@httplib",
-    ],
+    name = "nacos_config",
+    srcs = ["nacos_config.cc"],
+    hdrs = ["nacos_config.h"],
+    deps = ["//src/master/common:nacos_config_client"],
 )
 
 cc_library(
@@ -68,7 +64,7 @@ cc_library(
     deps = [
         ":instance_info",
         ":lease",
-        ":nacos_config_client",
+        ":nacos_config",
         "//src/master/common",
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:redis_client_ext",
@@ -138,7 +134,7 @@ cc_library(
     ],
     deps = [
         ":lease",
-        ":nacos_config_client",
+        ":nacos_config",
         "//src/master/common",
         "//src/master/common:client_pool",
         "//src/master/common:redis_client_ext",
