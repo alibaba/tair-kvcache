@@ -6190,72 +6190,106 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
     const auto &trace_id = request_context->trace_id();
     const auto configure_read_preference =
         [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
-            // 按 location 判定，且每个 storage 只解析一次 backend：GetDataStorageBackend 取的是
-            // 进程级 DataStorageManager 锁，而本判定位于选点与合并的逐 key / 逐 location 循环内。
-            // policy 每请求新建、只在顺序循环中使用，故 memo 无需加锁；用 std::less<> 作键比较，
-            // 查找接受 string_view 而不分配。截止时间走 specs 批量接口：一次拿回该 location 全部
-            // spec 的判定，既不深拷贝 LocationSpec，也不为每个 spec 单发一次 URI 查询。
-            policy->SetIsDrainingLocationFunc(
+            // 按 storage 归并：一次请求内，同一 storage 的全部候选只问后端一次。
+            // 后端可能用锁保护自己的缓存节点态并以共享快照返回，逐 location 调用会把
+            // 「取快照」的固定开销（加锁、共享所有权计数、结果分配）放大到候选数量级；
+            // 而 specs 接口本就接受多个 storage 并逐 spec 展平，正是为批量设计的。
+            // policy 每请求新建、只在顺序循环中使用，故 backend 记忆化无需加锁。
+            policy->SetClassifyDrainingBatchFunc(
                 [storage_manager, backends = std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>>{}](
-                    const CacheLocation &location, std::vector<bool> *out_spec_flags) mutable {
-                    const std::size_t spec_count = location.SpecCount();
-                    if (out_spec_flags != nullptr) {
-                        out_spec_flags->assign(spec_count, false);
+                    const std::vector<const CacheLocation *> &locations,
+                    std::vector<std::vector<bool>> &out_flags) mutable {
+                    out_flags.assign(locations.size(), std::vector<bool>{});
+                    for (std::size_t i = 0; i < locations.size(); ++i) {
+                        if (locations[i] != nullptr) {
+                            out_flags[i].assign(locations[i]->SpecCount(), false);
+                        }
                     }
-                    if (spec_count == 0 || !IsTairMempoolStorageType(location.type())) {
-                        return false;
-                    }
-                    // 一个 location 的所有 spec 必然同 host，取第 0 个即可；优先零拷贝访问器。
-                    std::string uri_scratch;
-                    std::string_view host;
-                    if (!location.TryGetSpecHostName(0, host) &&
-                        !StandardUri::ExtractHostName(location.SpecUriView(0, uri_scratch), host)) {
-                        return false;
-                    }
-                    auto cached = backends.find(host);
-                    if (cached == backends.end()) {
-                        std::string name(host);
-                        auto backend = storage_manager->GetDataStorageBackend(name);
-                        cached = backends.emplace(std::move(name), std::move(backend)).first;
-                    }
-                    const auto &backend = cached->second;
-                    if (!backend || !backend->HasDrainingNodes()) {
-                        return false;
-                    }
-                    const auto apply = [spec_count, out_spec_flags](const std::vector<int64_t> &deadlines) {
-                        bool any = false;
-                        for (std::size_t i = 0; i < spec_count; ++i) {
-                            // 非零即排空，-1 表示排空但截止时间未知。
-                            const bool draining = deadlines[i] != 0;
-                            if (out_spec_flags != nullptr) {
-                                (*out_spec_flags)[i] = draining;
+                    // host 可能借 scratch，scratch 必须活到分组用完：deque 保证已有元素引用不失效。
+                    std::deque<std::string> host_scratch;
+                    std::map<std::string_view, std::vector<std::size_t>, std::less<>> by_storage;
+                    for (std::size_t i = 0; i < locations.size(); ++i) {
+                        const CacheLocation *location = locations[i];
+                        if (location == nullptr || location->SpecCount() == 0 ||
+                            !IsTairMempoolStorageType(location->type())) {
+                            continue;
+                        }
+                        std::string_view host;
+                        if (!location->TryGetSpecHostName(0, host)) {
+                            host_scratch.emplace_back();
+                            if (!StandardUri::ExtractHostName(location->SpecUriView(0, host_scratch.back()), host)) {
+                                continue;
                             }
-                            any = any || draining;
                         }
-                        return any;
-                    };
-                    const LocationSpecStorage *spec_storage = location.spec_storage();
-                    if (spec_storage != nullptr && backend->SupportsGetDrainingDeadlineMsSpecs()) {
-                        const auto deadlines = backend->GetDrainingDeadlineMsSpecs({spec_storage});
-                        if (deadlines.size() == spec_count) {
-                            return apply(deadlines);
+                        by_storage[host].push_back(i);
+                    }
+                    for (const auto &[host, indexes] : by_storage) {
+                        auto cached = backends.find(host);
+                        if (cached == backends.end()) {
+                            std::string name(host);
+                            auto backend = storage_manager->GetDataStorageBackend(name);
+                            cached = backends.emplace(std::move(name), std::move(backend)).first;
+                        }
+                        const auto &backend = cached->second;
+                        // 每个 storage 只问一次「有没有节点在排空」；没有就整组保持全 false。
+                        if (!backend || !backend->HasDrainingNodes()) {
+                            continue;
+                        }
+                        const auto apply = [&indexes, &locations, &out_flags](const std::vector<int64_t> &deadlines,
+                                                                              const std::vector<std::size_t> &begins,
+                                                                              std::size_t total) {
+                            if (deadlines.size() != total) {
+                                return; // 形状不符：判定不了，保持全 false
+                            }
+                            for (std::size_t r = 0; r < indexes.size(); ++r) {
+                                auto &flags = out_flags[indexes[r]];
+                                for (std::size_t i = 0; i < flags.size(); ++i) {
+                                    // 非零即排空，-1 表示排空但截止时间未知。
+                                    flags[i] = deadlines[begins[r] + i] != 0;
+                                }
+                            }
+                        };
+                        // 全组都能借出 spec storage 且后端支持时，一次 specs 调用覆盖整组。
+                        std::vector<const LocationSpecStorage *> storages;
+                        std::vector<std::size_t> begins;
+                        std::size_t total = 0;
+                        bool all_borrowed = backend->SupportsGetDrainingDeadlineMsSpecs();
+                        for (const std::size_t index : indexes) {
+                            const LocationSpecStorage *spec_storage = locations[index]->spec_storage();
+                            if (spec_storage == nullptr) {
+                                all_borrowed = false;
+                                break;
+                            }
+                            storages.push_back(spec_storage);
+                            begins.push_back(total);
+                            total += locations[index]->SpecCount();
+                        }
+                        if (all_borrowed) {
+                            apply(backend->GetDrainingDeadlineMsSpecs(storages), begins, total);
+                            continue;
+                        }
+                        // 回退：后端不支持 specs，或组内有 location 借不出 spec storage。
+                        // 仍按 location 批量查一次 URI，不逐 spec 深拷贝。
+                        for (const std::size_t index : indexes) {
+                            const CacheLocation *location = locations[index];
+                            const std::size_t spec_count = location->SpecCount();
+                            std::deque<std::string> uri_scratch;
+                            std::vector<std::string_view> uris;
+                            uris.reserve(spec_count);
+                            for (std::size_t i = 0; i < spec_count; ++i) {
+                                uri_scratch.emplace_back();
+                                uris.push_back(location->SpecUriView(i, uri_scratch.back()));
+                            }
+                            const auto deadlines = backend->GetDrainingDeadlineMs(uris);
+                            if (deadlines.size() != spec_count) {
+                                continue;
+                            }
+                            auto &flags = out_flags[index];
+                            for (std::size_t i = 0; i < spec_count; ++i) {
+                                flags[i] = deadlines[i] != 0;
+                            }
                         }
                     }
-                    // 回退：后端不支持 specs 或结果长度不符。仍按 location 批量查一次，
-                    // 且用 SpecUriView 而非 CopyLocationSpec，不构造 LocationSpec。
-                    // scratch 用 deque：push_back 不会让已有元素的引用失效，view 要活到查询返回。
-                    std::deque<std::string> scratch;
-                    std::vector<std::string_view> uris;
-                    uris.reserve(spec_count);
-                    for (std::size_t i = 0; i < spec_count; ++i) {
-                        scratch.emplace_back();
-                        uris.push_back(location.SpecUriView(i, scratch.back()));
-                    }
-                    const auto deadlines = backend->GetDrainingDeadlineMs(uris);
-                    if (deadlines.size() != spec_count) {
-                        return false; // 判定不了：保守方向是不动手，标记保持全 false
-                    }
-                    return apply(deadlines);
                 });
             return policy;
         };
