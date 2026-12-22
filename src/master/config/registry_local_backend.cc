@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
 
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
@@ -14,15 +15,12 @@ ErrorCode RegistryLocalBackend::Init(const StandardUri &standard_uri) noexcept {
     table_.Clear();
     path_ = standard_uri.GetPath();
 
-    if (!path_.empty()) {
-        enable_persistence_ = true;
-        ErrorCode ec = Recover();
-        if (ec != EC_OK) {
-            KVCM_LOG_ERROR("fail to recover table, file path: %s", path_.c_str());
-            return ec;
-        }
+    enable_persistence_ = !path_.empty();
+    auto ec = Recover();
+    if (ec != EC_OK) {
+        KVCM_LOG_ERROR("fail to recover table, file path: %s", path_.c_str());
     }
-    return EC_OK;
+    return ec;
 }
 
 ErrorCode RegistryLocalBackend::Recover() {
@@ -42,44 +40,65 @@ ErrorCode RegistryLocalBackend::Recover() {
 
     std::ifstream ifs(path_);
     if (!ifs.is_open()) {
-        KVCM_LOG_ERROR("fail to open file[%s]", path_.c_str());
+        KVCM_LOG_ERROR("fail to open file[%s], errno=%d", path_.c_str(), errno);
         return EC_IO_ERROR;
     }
 
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     std::map<std::string, std::string> tmp_table;
     if (!Jsonizable::FromJsonString(content, tmp_table)) {
-        KVCM_LOG_ERROR("fail to parse full json from file[%s], content[%s]", path_.c_str(), content.c_str());
+        KVCM_LOG_ERROR("fail to parse full json from file[%s]", path_.c_str());
         return EC_ERROR;
     }
     for (auto &pair : tmp_table) {
         std::map<std::string, std::string> tmp_field_table;
         if (!Jsonizable::FromJsonString(pair.second, tmp_field_table)) {
-            KVCM_LOG_WARN(
-                "skip unparseable field map json during recover, file[%s] key[%s]", path_.c_str(), pair.first.c_str());
-            continue;
+            KVCM_LOG_ERROR("Invalid registry record key=[%s] path=[%s]", pair.first.c_str(), path_.c_str());
+            return EC_CONFIG_ERROR;
         }
         table_.Emplace(pair.first, std::move(tmp_field_table));
     }
     return EC_OK;
 }
 
-ErrorCode RegistryLocalBackend::PersistToPath() {
-    if (!enable_persistence_) {
-        return EC_OK;
+// Publish the candidate before exposing it to readers. A failed write must
+// leave the previous snapshot (including its bootstrap marker) intact.
+ErrorCode RegistryLocalBackend::Commit(const std::string &key, const Fields *value) {
+    if (enable_persistence_) {
+        Fields snapshot;
+        table_.ForEachKV([&](const std::string &name, const Fields &fields) {
+            if (name != key) {
+                snapshot[name] = Jsonizable::ToJsonString(fields);
+            }
+            return true;
+        });
+        if (value) {
+            snapshot[key] = Jsonizable::ToJsonString(*value);
+        }
+        const auto data = Jsonizable::ToJsonString(snapshot);
+        auto tmp = path_ + ".tmp.XXXXXX";
+        const int fd = mkstemp(tmp.data());
+        if (fd < 0) {
+            KVCM_LOG_ERROR("Cannot create registry temporary file path=[%s] errno=%d", path_.c_str(), errno);
+            return EC_IO_ERROR;
+        }
+        const auto written = write(fd, data.data(), data.size());
+        const bool synced = written == static_cast<ssize_t>(data.size()) && fsync(fd) == 0;
+        if (close(fd) != 0 || !synced || rename(tmp.c_str(), path_.c_str()) != 0) {
+            KVCM_LOG_ERROR("Cannot publish registry path=[%s] written=%zd bytes=%zu errno=%d",
+                           path_.c_str(),
+                           written,
+                           data.size(),
+                           errno);
+            unlink(tmp.c_str());
+            return EC_IO_ERROR;
+        }
     }
-    std::map<std::string, std::string> tmp_table;
-    table_.ForEachKV([&](const std::string &key, const std::map<std::string, std::string> &field_map) {
-        tmp_table[key] = Jsonizable::ToJsonString(field_map);
-        return true;
-    });
-    std::string json_content = Jsonizable::ToJsonString(tmp_table);
-    std::ofstream ofs(path_);
-    if (!ofs.is_open()) {
-        KVCM_LOG_ERROR("Cannot open file for write: %s", path_.c_str());
-        return EC_IO_ERROR;
+    if (value) {
+        table_.Upsert(key, *value);
+    } else {
+        table_.Erase(key);
     }
-    ofs << json_content;
     return EC_OK;
 }
 
@@ -92,16 +111,13 @@ ErrorCode RegistryLocalBackend::Load(const std::string &key, std::map<std::strin
 
 ErrorCode RegistryLocalBackend::Save(const std::string &key, const std::map<std::string, std::string> &value) noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
-    table_.Upsert(key, value);
-    return PersistToPath();
+    return Commit(key, &value);
 }
 
 ErrorCode RegistryLocalBackend::Delete(const std::string &key) noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (table_.Erase(key) == 0) {
-        return EC_NOENT;
-    }
-    return PersistToPath();
+    Fields existing;
+    return table_.Get(key, existing) ? Commit(key, nullptr) : EC_NOENT;
 }
 
 ErrorCode
@@ -110,22 +126,16 @@ RegistryLocalBackend::UpsertField(const std::string &key, const std::string &fie
     std::map<std::string, std::string> fields;
     table_.Get(key, fields);
     fields[field] = value;
-    table_.Upsert(key, std::move(fields));
-    return PersistToPath();
+    return Commit(key, &fields);
 }
 
 ErrorCode RegistryLocalBackend::DeleteField(const std::string &key, const std::string &field) noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
     std::map<std::string, std::string> fields;
     if (!table_.Get(key, fields) || fields.erase(field) == 0) {
-        return PersistToPath();
+        return EC_OK;
     }
-    if (fields.empty()) {
-        table_.Erase(key);
-    } else {
-        table_.Upsert(key, std::move(fields));
-    }
-    return PersistToPath();
+    return Commit(key, fields.empty() ? nullptr : &fields);
 }
 
 } // namespace kv_cache_manager

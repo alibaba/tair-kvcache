@@ -366,8 +366,8 @@ TEST_F(LeaderReconcileTest, StopRejectsAcquisitionStillInFlight) {
 
 TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     std::vector<std::pair<uint64_t, bool>> reports;
-    elector->ConfigureFencedElection([]() -> bool { throw std::runtime_error("recover failed"); },
-                                        [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
+    elector->ConfigurePromotion([]() -> bool { throw std::runtime_error("recover failed"); },
+                                [&](uint64_t epoch, bool serving) { reports.emplace_back(epoch, serving); });
     Acquire();
     Reconcile();
     ASSERT_EQ(2u, reports.size());
@@ -386,21 +386,29 @@ TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     EXPECT_GT(next, reports.front().first);
 }
 
-TEST_F(LeaderReconcileTest, CallbackExceptionsKeepExistingBehavior) {
+TEST_F(LeaderReconcileTest, FailedOrdinaryPromotionReleasesLockAndRecampaignsAfterCleanup) {
+    elector->ConfigurePromotion([&] { return ++recoveries == 2; });
+    Acquire();
+    Reconcile();
+    ExpectBackendUnlocked();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    elector->next_can_campaign_time_us_.store(0);
+    Acquire();
+    Reconcile();
+    EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
+}
+
+TEST_F(LeaderReconcileTest, CallbackExceptionsStillReleaseLockAndFinishCleanup) {
     elector->SetBecomeLeaderHandler([] { throw std::runtime_error("recover failed"); });
     elector->SetNoLongerLeaderHandler([] { throw std::runtime_error("cleanup failed"); });
     Acquire();
     Reconcile();
-    // Callback failures still only log; readiness remains closed and the role
-    // reaches LEADER while the lease is valid, just as before this change.
-    EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
-    EXPECT_TRUE(elector->IsLeader());
+    ExpectBackendUnlocked();
     EXPECT_FALSE(ready);
-    LoseLock();
-    Reconcile();
     EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
-    Acquire();
-    EXPECT_TRUE(elector->IsLeader());
 }
 
 TEST_F(LeaderReconcileTest, TransientRenewErrorWithinLeaseDoesNotInvalidateRecovery) {

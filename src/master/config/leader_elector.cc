@@ -17,6 +17,7 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
                              int64_t lease_ms,
                              int64_t loop_interval_ms)
     : coordination_backend_(coordination_backend)
+    , lease_(coordination_backend ? coordination_backend->BindLease(lock_key) : nullptr)
     , lock_key_(lock_key)
     , lock_value_(lock_value)
     , lease_timeout_us_(lease_ms * 1000)
@@ -28,15 +29,14 @@ LeaderElector::LeaderElector(const std::shared_ptr<CoordinationBackend> &coordin
 
 LeaderElector::~LeaderElector() { Stop(); }
 
-void LeaderElector::ConfigureFencedElection(std::function<bool()> promote,
-                                            std::function<void(uint64_t, bool)> publish) {
-    fenced_promote_ = std::move(promote);
+void LeaderElector::ConfigurePromotion(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish) {
+    promote_ = std::move(promote);
     publish_epoch_ = std::move(publish);
 }
 
 uint64_t LeaderElector::ReadyEpoch() const {
     std::lock_guard lock(transition_mutex_);
-    return lock_acquired_.load() && role_state_.load() == RoleState::LEADER &&
+    return IsLeader() && role_state_.load() == RoleState::LEADER &&
                    TimestampUtil::GetCurrentTimeUs() <= lease_expiration_time_us_.load() - loop_interval_us_
                ? granted_epoch_
                : 0;
@@ -44,6 +44,7 @@ uint64_t LeaderElector::ReadyEpoch() const {
 
 bool LeaderElector::Start(const std::string &assigned_lock_key) {
     lock_key_ = assigned_lock_key;
+    lease_ = coordination_backend_->BindLease(lock_key_);
     return Start();
 }
 
@@ -53,7 +54,7 @@ bool LeaderElector::Start() {
                   lease_timeout_us_ / 1000,
                   loop_interval_us_ / 1000);
 
-    if ((!become_leader_handler_ && !fenced_promote_) || !no_longer_leader_handler_) {
+    if (!promote_ || !no_longer_leader_handler_) {
         KVCM_LOG_ERROR("you should set become_leader_handler and no_longer_leader_handler.");
         return false;
     }
@@ -168,8 +169,15 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     std::string current_value;
     int64_t expire_time_ms = -1;
     ErrorCode ec = coordination_backend_->GetLockHolder(lock_key_, current_value, expire_time_ms);
+    if (ec == EC_PARTIAL_OK) {
+        return; // No new observation. Keep the last discovery result.
+    }
     if (ec != EC_OK && ec != EC_NOENT) {
-        KVCM_LOG_WARN("check lock status failed, error_code=%d", static_cast<int>(ec));
+        KVCM_INTERVAL_LOG_WARN(30,
+                               "check lock status failed, error_code=%d, key=[%s] node=[%s]",
+                               ec,
+                               lock_key_.c_str(),
+                               lock_value_.c_str());
         return;
     }
 
@@ -193,7 +201,7 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         }
     }
 
-    if (fenced_promote_) {
+    if (Fenced()) {
         if (!current_value.empty() && current_value != lock_value_)
             return;
         uint64_t granted_epoch = 0;
@@ -226,7 +234,8 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     } else if (ec == EC_EXIST) {
         KVCM_LOG_DEBUG("lock already held by other instance");
     } else {
-        KVCM_LOG_WARN("try lock failed, error_code=%d", static_cast<int>(ec));
+        KVCM_INTERVAL_LOG_WARN(
+            30, "try lock failed, error_code=%d, key=[%s] node=[%s]", ec, lock_key_.c_str(), lock_value_.c_str());
     }
 }
 
@@ -241,12 +250,12 @@ void LeaderElector::HoldLeader(int64_t current_time) {
         granted_epoch = granted_epoch_;
     }
 
-    ErrorCode ec = fenced_promote_ ? coordination_backend_->UpdateEpochLease(lock_key_,
-                                                                             lock_value_,
-                                                                             CoordinationBackend::LeaseAction::Renew,
-                                                                             lease_timeout_us_ / 1000,
-                                                                             granted_epoch)
-                                   : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
+    ErrorCode ec = Fenced() ? coordination_backend_->UpdateEpochLease(lock_key_,
+                                                                      lock_value_,
+                                                                      CoordinationBackend::LeaseAction::Renew,
+                                                                      lease_timeout_us_ / 1000,
+                                                                      granted_epoch)
+                            : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
     std::unique_lock<std::mutex> lock(transition_mutex_);
     int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
@@ -268,12 +277,23 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     }
 
     if (ec == EC_NOENT || ec == EC_MISMATCH) {
-        KVCM_LOG_WARN("renew lock failed, lock not held by self, error_code=%d", static_cast<int>(ec));
+        KVCM_LOG_WARN("renew lock failed, lock not held by self, key=[%s] node=[%s] epoch=%lu error_code=%d",
+                      lock_key_.c_str(),
+                      lock_value_.c_str(),
+                      granted_epoch,
+                      ec);
         LoseLeaseLocked(now);
         return;
     }
 
-    KVCM_LOG_WARN("renew lock failed, unknown error_code=%d", static_cast<int>(ec));
+    if (ec != EC_PARTIAL_OK) {
+        KVCM_INTERVAL_LOG_WARN(30,
+                               "renew lock failed, key=[%s] node=[%s] epoch=%lu error_code=%d",
+                               lock_key_.c_str(),
+                               lock_value_.c_str(),
+                               granted_epoch,
+                               ec);
+    }
 }
 
 void LeaderElector::CheckLeaseTimeout() {
@@ -292,7 +312,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
     }
 
     int64_t lease_expiration_time_us = GetLeaseExpirationTime();
-    if (current_time > lease_expiration_time_us - loop_interval_us_) {
+    if (current_time > lease_expiration_time_us - loop_interval_us_ || !IsLeader()) {
         KVCM_LOG_WARN("lease timeout, current[%ld] expiration[%ld]", current_time, lease_expiration_time_us);
         LoseLeaseLocked(current_time);
         return false;
@@ -409,19 +429,13 @@ bool LeaderElector::ReconcileState() {
     }
     if (recover) {
         KVCM_LOG_INFO("begin recover, epoch=%lu", epoch);
-        bool promoted = true;
-        if (fenced_promote_) {
-            try {
-                promoted = fenced_promote_();
-            } catch (const std::exception &e) {
-                KVCM_LOG_ERROR("fenced promotion failed: %s", e.what());
-                promoted = false;
-            } catch (...) {
-                KVCM_LOG_ERROR("unknown fenced promotion failure");
-                promoted = false;
-            }
-        } else {
-            InvokeHandler(become_leader_handler_);
+        bool promoted = false;
+        try {
+            promoted = promote_();
+        } catch (const std::exception &e) {
+            KVCM_LOG_ERROR("promotion failed: %s", e.what());
+        } catch (...) {
+            KVCM_LOG_ERROR("unknown promotion failure");
         }
         std::unique_lock guard(transition_mutex_);
         if (!promoted && epoch == lock_epoch_ && lock_acquired_) {
@@ -490,8 +504,8 @@ bool LeaderElector::AcceptLease(int64_t current_time,
     {
         std::lock_guard guard(transition_mutex_);
         int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
-        if (request_epoch == lock_epoch_ && CanCampaignLocked(now) &&
-            (!fenced_promote_ || granted_epoch > granted_epoch_) && now <= expiration - loop_interval_us_) {
+        if (request_epoch == lock_epoch_ && CanCampaignLocked(now) && (!Fenced() || granted_epoch > granted_epoch_) &&
+            now <= expiration - loop_interval_us_) {
             ++lock_epoch_;
             granted_epoch_ = granted_epoch;
             if (publish_epoch_) {
@@ -519,6 +533,9 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
     bool was_acquired = lock_acquired_.exchange(false);
     lease_expiration_time_us_.store(-1);
     if (was_acquired) {
+        if (lease_) {
+            lease_->Revoke();
+        }
         int64_t forbid_time = forbid_campaign_time_ms_.load();
         if (forbid_time > 0) {
             int64_t next_campaign_time = current_time + forbid_time * 1000;
@@ -543,16 +560,19 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
 }
 
 void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
-    if (fenced_promote_ && !granted_epoch)
+    if (Fenced() && !granted_epoch)
         return;
-    ErrorCode ec = fenced_promote_
-                       ? coordination_backend_->UpdateEpochLease(
-                             lock_key_, lock_value_, CoordinationBackend::LeaseAction::Release, 0, granted_epoch)
-                       : coordination_backend_->Unlock(lock_key_, lock_value_);
+    ErrorCode ec = Fenced() ? coordination_backend_->UpdateEpochLease(
+                                  lock_key_, lock_value_, CoordinationBackend::LeaseAction::Release, 0, granted_epoch)
+                            : coordination_backend_->Unlock(lock_key_, lock_value_);
     if (ec == EC_OK) {
         KVCM_LOG_INFO("release lock success");
     } else if (ec != EC_NOENT && ec != EC_MISMATCH) {
-        KVCM_LOG_WARN("release lock failed, error_code=%d", static_cast<int>(ec));
+        KVCM_LOG_WARN("release lock failed, key=[%s] node=[%s] epoch=%lu error_code=%d",
+                      lock_key_.c_str(),
+                      lock_value_.c_str(),
+                      granted_epoch,
+                      ec);
     }
 
     // Serialize release completion with discovery publication. A query which
@@ -569,7 +589,7 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 
 // ==================== 查询接口 ====================
 
-bool LeaderElector::IsLeader() const { return lock_acquired_.load(); }
+bool LeaderElector::IsLeader() const { return lock_acquired_.load() && (!lease_ || lease_->IsValid()); }
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }
 
@@ -621,7 +641,16 @@ int64_t LeaderElector::GetLeaseExpirationTime() const { return lease_expiration_
 
 void LeaderElector::SetNoLongerLeaderHandler(const HandlerFuncType &handler) { no_longer_leader_handler_ = handler; }
 
-void LeaderElector::SetBecomeLeaderHandler(const HandlerFuncType &handler) { become_leader_handler_ = handler; }
+void LeaderElector::SetBecomeLeaderHandler(const HandlerFuncType &handler) {
+    if (!handler) {
+        promote_ = {};
+        return;
+    }
+    promote_ = [handler] {
+        handler();
+        return true;
+    };
+}
 
 void LeaderElector::SetLeadershipLostHandler(const HandlerFuncType &handler) { leadership_lost_handler_ = handler; }
 

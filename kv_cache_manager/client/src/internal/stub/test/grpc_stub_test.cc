@@ -22,7 +22,6 @@
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/reclaimer_task_supervisor.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/metrics/dummy_metrics_reporter.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/grpc_service/meta_service_grpc.h"
@@ -169,12 +168,10 @@ void GrpcStubTest::StartService(int port) {
     std::string registry_storage_uri = ""; // TODO
     metrics_registry_ = std::make_shared<MetricsRegistry>();
     registry_manager_ = std::make_shared<RegistryManager>(registry_storage_uri, metrics_registry_);
-    registry_manager_->Init();
+    ASSERT_TRUE(registry_manager_->Init());
     cache_manager_ = std::make_shared<CacheManager>(metrics_registry_, registry_manager_);
-    cache_manager_->Init();
-    StartupConfigLoader loader;
-    loader.Init(registry_manager_);
-    loader.Load("");
+    ASSERT_TRUE(cache_manager_->Init());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
     metrics_reporter_ = std::make_shared<DummyMetricsReporter>();
     metrics_reporter_->Init(cache_manager_, metrics_registry_, "");
     meta_service_impl_ = std::make_shared<MetaServiceImpl>(

@@ -27,9 +27,10 @@ class RestartReadinessTest(unittest.TestCase):
         def request(path, payload):
             if path == "/api/checkHealth":
                 return dict(response("OK"), is_health=True, is_leader=True)
-            self.assertEqual("/api/getCacheLocation", path)
-            self.assertTrue(payload["block_keys"])
-            self.assertEqual("QT_PREFIX_MATCH", payload["query_type"])
+            if path == "/api/getCacheLocation":
+                # A missing collector returns this even while admission is closed.
+                return response("INSTANCE_NOT_EXIST")
+            self.assertEqual("/api/getInstanceInfo", path)
             queried_instances.add(payload["instance_id"])
             return response(current_code[0])
 
@@ -47,8 +48,12 @@ class RestartReadinessTest(unittest.TestCase):
         calls = {"restart-instance-a": 0, "restart-instance-b": 0}
 
         def request(path, payload):
-            self.assertEqual("/api/getCacheLocation", path)
             instance = payload["instance_id"]
+            if path == "/api/getInstanceInfo":
+                return response("OK")
+            self.assertEqual("/api/getCacheLocation", path)
+            self.assertTrue(payload["block_keys"])
+            self.assertEqual("QT_PREFIX_MATCH", payload["query_type"])
             calls[instance] += 1
             if instance == "restart-instance-b" and calls[instance] < 3:
                 return response("SERVICE_NOT_READY")

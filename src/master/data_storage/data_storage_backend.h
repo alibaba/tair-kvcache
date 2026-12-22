@@ -193,6 +193,9 @@ public:
     }
     inline bool IsOpen() const { return is_open_.load(std::memory_order_relaxed); }
     inline void SetOpen(bool open) { is_open_.store(open, std::memory_order_relaxed); }
+    // A successful probe must never lift an administrative write ban.
+    virtual void SetEnabled(bool enabled) { enabled_.store(enabled, std::memory_order_release); }
+    bool Enabled() const { return enabled_.load(std::memory_order_acquire); }
     virtual void SetAvailable(bool available) { is_available_.store(available, std::memory_order_release); }
 
     // Returns true if this backend can accept write operations (Create/Delete).
@@ -396,7 +399,7 @@ public:
     }
 
 protected:
-    inline bool IsAvailable() const { return is_available_.load(std::memory_order_acquire); }
+    inline bool IsAvailable() const { return Enabled() && is_available_.load(std::memory_order_acquire); }
 
 protected:
     StorageConfig config_;
@@ -405,6 +408,7 @@ protected:
 
 private:
     std::atomic_bool is_open_ = false;
+    std::atomic_bool enabled_ = true;
     std::atomic_bool is_available_ = false;
 };
 

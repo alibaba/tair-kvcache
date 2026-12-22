@@ -106,6 +106,7 @@ cc_test(
     linkstatic = True,
     deps = [
         "//src/master/common:unittest",
+        "//src/master/data_storage:location_spec_storage_api",
         "//src/master/event:event_publisher",
         "//src/master/manager:migration_manager",
         "//src/master/manager:replication_trigger",
@@ -205,7 +206,6 @@ cc_test(
         "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/config:instance_info",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
     ],
 )
 
@@ -225,7 +225,6 @@ cc_test(
         "//src/master/manager:cache_manager_metrics_recorder",
         "//src/master/config:instance_info",
         "//src/master/manager:kv_meta_manager",
-        "//src/master/manager:startup_config_loader",
     ],
 )
 

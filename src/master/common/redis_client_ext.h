@@ -14,6 +14,9 @@ class RedisClientExt : public RedisClient {
 public:
     using RedisClient::RedisClient;
 
+    // Use this tag for a companion key in the same Redis Cluster slot.
+    static std::string SlotTag(const std::string &key);
+
     // 执行Lua脚本
     // script: Lua脚本内容
     // keys: KEYS数组

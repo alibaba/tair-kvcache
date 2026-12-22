@@ -3,7 +3,7 @@
 #include <mutex>
 #include <string>
 
-#include "src/master/common/redis_client.h"
+#include "src/master/common/redis_client_ext.h"
 #include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
@@ -23,7 +23,9 @@ private:
 
 private:
     std::mutex client_mutex_;
-    std::unique_ptr<RedisClient> client_;
+    std::unique_ptr<RedisClientExt> client_;
+    std::string startup_key_;
+    std::string pending_;
     std::string config_key_prefix_;
 };
 

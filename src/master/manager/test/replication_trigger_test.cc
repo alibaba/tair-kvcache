@@ -16,10 +16,10 @@
 #include "src/master/config/migration_strategy.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
+#include "src/master/data_storage/location_spec_storage.h"
 #include "src/master/manager/migration_manager.h"
 #include "src/master/manager/replication_trigger.h"
 #include "src/master/meta/cache_location.h"
-#include "src/master/meta/spec_storage/location_spec_storage.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
 

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -19,6 +18,12 @@ public:
                                                         const std::string &name = "",
                                                         bool strict_mode = false);
 
+    // Return false to finish the loop. The owner joins it on Stop or destruction.
+    static std::shared_ptr<LoopThread> CreateWhile(std::function<bool()> task,
+                                                   int64_t loop_interval_us,
+                                                   const std::string &name = "",
+                                                   bool strict_mode = false);
+
     ~LoopThread();
 
     void Stop();
@@ -31,11 +36,11 @@ private:
     static int64_t GetMonotonicTimeUs();
 
     bool strict_mode_ = false;
-    std::atomic<bool> is_running_{false};
+    bool stop_requested_ = false;
     int64_t loop_interval_us_ = 0;
     int64_t next_run_time_us_ = 0;
     std::string name_;
-    LoopFunction loop_function_;
+    std::function<bool()> loop_function_;
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable condition_variable_;

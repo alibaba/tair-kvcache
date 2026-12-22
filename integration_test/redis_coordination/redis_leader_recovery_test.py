@@ -11,6 +11,25 @@ from integration_test.testlib.redis_server import RedisServer
 from integration_test.testlib.test_base import TestBase
 
 
+class SeedReplyProxy(RedisFaultProxy):
+    """Disconnect after Redis confirms the selected conditional write."""
+
+    def __init__(self, port, stage):
+        super().__init__(port)
+        self.stage = stage
+
+    def _observe_reply(self, connection, args, reply, value):
+        if args[0].upper() == b"EVAL" and reply == b":1\r\n":
+            # Marker EVALs carry the new state as their penultimate argument.
+            stage = args[-2] if args[2] == b"1" else args[3].split(b":")[-1]
+            if stage == self.stage:
+                self.fault_request = tuple(args)
+                self.fault_entered.set()
+                self.disconnect()
+                return "drop"
+        return None
+
+
 class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
     CLUSTER = "redis_leader_recovery"
     LEASE_MS = 2500
@@ -18,6 +37,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
     def setUp(self):
         logging.basicConfig(level=logging.INFO)
         self.clean_workdir()
+        self.owners = {}
         self.redis = RedisServer(self.get_workdir())
         self.addCleanup(self.redis.stop)
         self.redis.start()
@@ -30,16 +50,23 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self.addCleanup(self.stop_worker)
         self.addCleanup(self.proxy.restore)
 
-    def _start(self, worker_id, through_proxy=True):
+    def _start(self, worker_id, through_proxy=True, registry=False, registry_proxy=None, seed=None):
         uri = self.proxy.uri if through_proxy else self.redis.uri
         uri += f"?cluster_name={self.CLUSTER}&timeout_ms=100&retry_count=3&client_max_pool_size=2"
+        backend = registry_proxy or self.redis
         self.assertTrue(self.worker_manager.start_worker(worker_id, **{
+            **({"kvcm.registry_storage.uri": f"'{backend.uri}?cluster_name={self.CLUSTER}'"} if registry else {}),
+            **({"kvcm.startup_config": seed} if seed else {}),
             "kvcm.coordination.uri": "'" + uri + "'",
-            "kvcm.leader_elector.node_id": self._node(worker_id),
-            "kvcm.leader_elector.lease_ms": self.LEASE_MS,
+            "kvcm.leader_elector.node_id": self.CLUSTER,
+            **({"kvcm.leader_elector.lease_ms": self.LEASE_MS} if self.LEASE_MS is not None else {}),
             "kvcm.leader_elector.loop_interval_ms": 100,
         }))
         self._wait(lambda: self._status(self._post(worker_id, "checkHealth")) == "OK")
+        owner = self._post(worker_id, "getManagerClusterInfo")["self_node_id"]
+        self.assertRegex(owner, rf"^{self.CLUSTER}_[a-z0-9]{{16}}$")
+        self.assertNotIn(owner, self.owners.values())
+        self.owners[worker_id] = owner
         if through_proxy:
             # CoordinationRedisBackend.Init loads all scripts before serving.
             missing = {"renew", "unlock"} - self.proxy.loaded_script_kinds
@@ -118,10 +145,147 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         return self._log(worker_id).count("Server promoted to leader, starting recover")
 
     def _node(self, worker_id):
-        return f"{self.CLUSTER}_node_{worker_id}"
+        return self.owners[worker_id]
 
     def _lock_key(self):
         return f"kvcm_{self.CLUSTER}_lock:_TAIR_KVCM_LEADER_KEY"
+
+    def test_legacy_owner_and_restart_with_the_same_prefix(self):
+        prefix = f"kvcm_{self.CLUSTER}_kv:_TAIR_KVCM_NODE_INFO_"
+        old = json.dumps({"node_id": self.CLUSTER, "host": "127.0.0.1", "admin_http_port": 43210})
+        self.redis.command("SET", prefix + self.CLUSTER, old)
+        self.redis.command("SET", self._lock_key(), self.CLUSTER, "PX", 30000)
+        self._start(0, through_proxy=False, registry=True)
+        self._wait_closed(0)
+        self._wait(lambda: self._post(0, "getManagerClusterInfo").get("leader_node_id") == self.CLUSTER)
+        endpoint = self._post(0, "getManagerClusterInfo")["leader_endpoint"]
+        self.assertEqual(self.CLUSTER, endpoint["node_id"])
+        self.assertEqual(43210, endpoint["admin_http_port"])
+        self.redis.command("PEXPIRE", self._lock_key(), 1)
+        self._wait_ready(0)
+        first = self._node(0)
+        self.worker_manager.stop_worker(0)
+        self._start(0, through_proxy=False, registry=True)
+        self._wait_ready(0)
+        self.assertNotEqual(first, self._node(0))
+        self.assertEqual(old, self.redis.command("GET", prefix + self.CLUSTER))
+        self.assertEqual(-1, self.redis.command("PTTL", prefix + first))
+        self._start(1, through_proxy=False, registry=True)
+        self._wait(lambda: self._post(1, "getManagerClusterInfo").get("leader_node_id") == self._node(0))
+        current = self._post(1, "getManagerClusterInfo")["leader_endpoint"]
+        self.assertEqual(self._node(0), current["node_id"])
+        self.assertEqual(self.worker_manager.get_worker(0).env.admin_http_port, current["admin_http_port"])
+        self._assert_single_serving_node(0)
+
+    def test_default_lease_and_explicit_short_lease(self):
+        self.LEASE_MS = None
+        self._start(0, through_proxy=False, registry=True)
+        self._wait_ready(0)
+        self.assertGreater(self.redis.command("PTTL", self._lock_key()), 20000)
+        self.assertIn("lease_ms=[30000]", self._log())
+        self.LEASE_MS = 10000
+        self._start(1, through_proxy=False, registry=True)
+        self.assertIn("lease_ms=[10000]", self._log(1))
+        self._assert_single_serving_node(0)
+
+    def test_invalid_registry_releases_lock_and_recovers_after_repair(self):
+        prefix = f"kvcache_registry:{self.CLUSTER}:"
+        self.redis.command("HSET", prefix + "instance", "missing", "missing")
+        self._start(0, registry=True)
+        self._wait(lambda: "registry_manager recover failed" in self._log())
+        self._wait_closed(0)
+        self.assertEqual(self._log().count("registry manager init success, storage uri["), 1)
+        self.assertNotIn("registry manager do recover once done", self._log())
+        self._wait(lambda: not self.redis.command("GET", self._lock_key()))
+        self.redis.command("HSET", prefix + "account", "broken", "invalid")
+        self.redis.command("HDEL", prefix + "instance", "missing")
+        self._start(1, through_proxy=False, registry=True)
+        self._wait(lambda: "registry_manager recover failed" in self._log(1))
+        self._wait_closed(1)
+        self._wait(lambda: not self.redis.command("GET", self._lock_key()))
+        self.assertFalse(self.redis.hgetall(prefix + "storage"))
+        self.redis.command("HDEL", prefix + "account", "broken")
+        owner = self._wait(lambda: self.redis.command("GET", self._lock_key()))
+        leader = [self._node(i) for i in (0, 1)].index(owner)
+        self._wait_ready(leader)
+        self._assert_single_serving_node(leader)
+        self.assertIn("registry manager do recover once done", self._log(leader))
+        self.assertTrue(self.redis.hgetall(prefix + "storage"))
+
+    def test_corrupt_marker_blocks_until_repaired_even_on_empty_registry(self):
+        marker = "kvcm_bootstrap:" + self.CLUSTER
+        self.redis.command("HSET", marker, "complete", "bad")
+        self._start(0, registry=True, seed="/missing/legacy.json")
+        self._wait(lambda: "Invalid registry startup marker" in self._log())
+        self._wait_closed(0)
+        self._wait(lambda: not self.redis.command("GET", self._lock_key()))
+        self.redis.command("HSET", marker, "complete", "1")
+        self._wait_ready(0)
+        prefix = f"kvcache_registry:{self.CLUSTER}:"
+        self.assertFalse(self.redis.hgetall(prefix + "storage"))
+        self.assertFalse(self.redis.hgetall(prefix + "instance_group"))
+
+    def _check_seed_takeover(self, stage):
+        relay = SeedReplyProxy(self.redis.port, stage)
+        relay.start()
+        self.addCleanup(relay.stop)
+        self._start(0, registry=True, registry_proxy=relay)
+        self.assertTrue(relay.fault_entered.wait(5), stage)
+        self._wait_closed(0)
+        self._wait(lambda: "registry_manager recover failed" in self._log())
+        self.assertRegex(self._log(), r"registry_manager recover failed node=\[.*\] ec=\d+")
+        marker = "kvcm_bootstrap:" + self.CLUSTER
+        self.assertEqual({"complete" if stage == b"complete" else "pending"}, set(self.redis.hgetall(marker)))
+        self._start(1, through_proxy=False, registry=True, seed="/missing/standby.json")
+        self._wait_ready(1)
+        self._assert_single_serving_node(1)
+        self.assertEqual({"complete": "1"}, self.redis.hgetall(marker))
+        prefix = f"kvcache_registry:{self.CLUSTER}:"
+        self.assertEqual({"nfs_01"}, set(self.redis.hgetall(prefix + "storage")))
+        self.assertEqual({"default"}, set(self.redis.hgetall(prefix + "instance_group")))
+
+    def test_lost_pending_reply(self):
+        self._check_seed_takeover(b"pending")
+
+    def test_lost_storage_reply(self):
+        self._check_seed_takeover(b"storage")
+
+    def test_lost_group_reply(self):
+        self._check_seed_takeover(b"instance_group")
+
+    def test_lost_complete_reply(self):
+        self._check_seed_takeover(b"complete")
+
+    def test_unavailable_storage_keeps_admin_and_healthy_storage_online(self):
+        key = f"kvcache_registry:{self.CLUSTER}:storage"
+        path = os.path.abspath(os.path.join(self.get_workdir(), "blocked-root"))
+        with open(path, "w"):
+            pass
+        config = json.dumps({"type": "dummy", "global_unique_name": "offline", "is_available": True,
+                             "storage_spec": {"root_path": path, "key_count_per_file": 1}})
+        healthy = json.loads(config)
+        healthy["global_unique_name"] = "healthy"
+        healthy["storage_spec"]["root_path"] = path + "-healthy"
+        self.redis.command("HSET", key, "healthy", json.dumps(healthy))
+        self.redis.command("HSET", key, "offline", config)
+        self._start(0, registry=True)
+        self._wait_ready(0)
+        rows = self._post(0, "listStorage")["storage"]
+        self.assertEqual({"offline", "healthy"}, {s["global_unique_name"] for s in rows})
+        self.assertTrue(os.path.isdir(path + "-healthy"))
+        self.assertEqual(config, self.redis.hgetall(key)["offline"])
+        self.assertEqual("OK", self._status(self._post(0, "disableStorage", {"storage_unique_name": "offline"})))
+        os.unlink(path)
+        self._wait(lambda: os.path.isdir(path))
+        self.assertFalse(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
+        self._wait_ready(0)
+        self._start(1, through_proxy=False, registry=True)
+        self.proxy.disconnect()
+        self._wait_ready(1)
+        self._assert_single_serving_node(1)
+        self.assertFalse(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
+        self.assertEqual("OK", self._status(self._post(1, "enableStorage", {"storage_unique_name": "offline"})))
+        self.assertTrue(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
 
     def test_external_lock_deletion_during_recovery_waits_for_cleanup_before_reacquiring(self):
         # The driver blocks lifecycle callbacks while using real Redis Lua and

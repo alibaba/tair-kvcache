@@ -3,6 +3,12 @@ load("//bazel:version.bzl", "version_info_cc")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "lite_thread_pool",
+    srcs = ["lite_thread_pool.cc"],
+    hdrs = ["lite_thread_pool.h"],
+)
+
+cc_library(
     name = "bounded_parallel",
     hdrs = ["bounded_parallel.h"],
     deps = [
@@ -283,6 +289,17 @@ cc_library(
     ],
     deps = [
         ":string_util",
+    ],
+)
+
+cc_library(
+    name = "nacos_config_client",
+    srcs = ["nacos_config_client.cc"],
+    hdrs = ["nacos_config_client.h"],
+    deps = [
+        ":common",
+        ":standard_uri",
+        "@httplib",
     ],
 )
 

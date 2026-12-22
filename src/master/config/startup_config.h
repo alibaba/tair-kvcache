@@ -12,6 +12,7 @@ namespace kv_cache_manager {
 class StartupConfig : public Jsonizable {
 
 public:
+    bool Load(const std::string &path);
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
     void ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept override;
 
@@ -26,17 +27,6 @@ public:
 private:
     StorageConfig storage_config_;
     InstanceGroup instance_group_;
-};
-
-class RegistryManager;
-
-class StartupConfigLoader {
-public:
-    bool Init(std::shared_ptr<RegistryManager> registry_manager);
-    bool Load(const std::string &startup_config_file);
-
-private:
-    std::shared_ptr<RegistryManager> registry_manager_;
 };
 
 } // namespace kv_cache_manager

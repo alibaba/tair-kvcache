@@ -42,7 +42,6 @@
 #include "src/master/manager/reclaimer_task_supervisor.h"
 #include "src/master/manager/replication_trigger.h"
 #include "src/master/manager/schedule_plan_executor.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
@@ -776,22 +775,16 @@ public:
 
         std::shared_ptr<InstanceInfo> instance_info = std::make_shared<InstanceInfo>(
             "test_quota_group", "default", "test_instance", 64, createLocationSpecInfos(), createModelDeployment());
+        EXPECT_TRUE(registry_manager_->Init());
+        EXPECT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_["test_instance"] = instance_info;
-        registry_manager_->Init();
-        // Mark registry as recovered since data was injected directly (not via backend)
-        registry_manager_->recover_complete_.store(true);
         std::unique_ptr<CacheManager> cache_manager =
             std::make_unique<CacheManager>(metrics_registry, registry_manager_);
 
         // Two workers let the trim tests fill both the executor and its queue with eight pages.
         EXPECT_TRUE(cache_manager->Init(/*schedule_plan_executor_thread_count=*/2));
 
-        // load first because we need default group
-        // in real usage, we load startup config after recover
-        StartupConfigLoader loader;
-        loader.Init(registry_manager_);
-        loader.Load("");
 
         EXPECT_EQ(EC_OK, cache_manager->DoRecover());
 
@@ -9275,7 +9268,7 @@ TEST_F(CacheManagerTest, TestParallelRecoverAttemptsOtherInstancesAfterException
     EXPECT_EQ(2, state.calls);
 }
 
-TEST_F(CacheManagerTest, TestRecoveryRetriesSearcherConstructionAcrossRegistryRecovery) {
+TEST_F(CacheManagerTest, TestRecoveryRetriesSearcherConstructionAfterRegistryRecovery) {
     ScopedEnv concurrency("kvcm.cache_manager.recover_instance_concurrency", "1");
     auto indexers = std::make_shared<parallel_recover_stub::BlockingIndexerManager>();
     indexers->gate.released = true;
@@ -9285,21 +9278,11 @@ TEST_F(CacheManagerTest, TestRecoveryRetriesSearcherConstructionAcrossRegistryRe
         std::make_shared<parallel_recover_stub::FailingSearcherManager>(registry_manager_, indexers);
     const auto registration = registry_manager_->GetInstanceInfo(request_context_.get(), "test_instance");
     ASSERT_NE(nullptr, registration);
-    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("instance", "test_instance", "test_instance"));
-    ASSERT_EQ(EC_OK,
-              registry_manager_->storage_->UpsertField("test_instance", "test_instance", registration->ToJsonString()));
-    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("account", "broken", "invalid_json"));
-    registry_manager_->recover_complete_.store(false);
     EXPECT_EQ(EC_ERROR, manager.DoRecoverOnce());
     auto indexer = indexers->GetMetaIndexer("test_instance");
     ASSERT_NE(nullptr, indexer);
     EXPECT_EQ(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("test_instance"));
-    // Registry has its own partial-recovery retry loop. It must preserve the
-    // registration identity while filling missing records, or reuse would fail forever.
-    EXPECT_EQ(EC_ERROR, registry_manager_->DoRecoverOnce());
     EXPECT_EQ(registration, registry_manager_->GetInstanceInfo(request_context_.get(), "test_instance"));
-    ASSERT_EQ(EC_OK, registry_manager_->storage_->DeleteField("account", "broken"));
-    EXPECT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
     EXPECT_EQ(EC_OK, manager.DoRecoverOnce());
     auto searcher = manager.meta_searcher_manager_->GetMetaSearcher("test_instance");
     ASSERT_NE(nullptr, searcher);
@@ -9451,55 +9434,6 @@ TEST_F(CacheManagerTest, TestDoRecoverPreservesRegisteredDefaultQueryType) {
         request_context_.get(), "test_instance", CacheManager::QueryType::QT_UNSPECIFIED, keys);
     EXPECT_EQ(EC_OK, ec);
     EXPECT_TRUE(hosts.empty());
-}
-
-TEST_F(CacheManagerTest, TestDoRecoverOnceWithRegistryPartialFailureThenFix) {
-    // Scenario:
-    // 1. RegistryManager has instance_group + test_instance recovered, but a second instance
-    //    "missing_instance" is expected but not in instance_infos_ (simulates partial recover failure)
-    // 2. RegistryManager::IsRecoverComplete() returns false
-    // 3. CacheManager::DoRecoverOnce() succeeds for test_instance but overall returns ERROR
-    // 4. "Fix" RegistryManager by adding missing_instance and marking recover complete
-    // 5. CacheManager::DoRecoverOnce() now succeeds and missing_instance gets its MetaSearcher
-
-    // Cleanup to start fresh
-    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
-
-    // Simulate RegistryManager partial failure: recover_complete_ is false
-    // test_instance is already in instance_infos_ (from SetUp), but mark as incomplete
-    registry_manager_->recover_complete_.store(false);
-
-    // CacheManager DoRecoverOnce - should return ERROR because RegistryManager is incomplete
-    auto ec = cache_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_ERROR, ec);
-
-    // test_instance MetaSearcher should still have been created (partial progress is retained)
-    auto meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
-    ASSERT_TRUE(meta_searcher);
-    ASSERT_EQ("test_instance", meta_searcher->meta_indexer_->instance_id_);
-
-    // "missing_instance" doesn't exist yet - no MetaSearcher
-    meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("missing_instance");
-    ASSERT_FALSE(meta_searcher);
-
-    // Now "fix" RegistryManager: add missing_instance to instance_infos_ and mark complete
-    auto missing_instance_info = std::make_shared<InstanceInfo>(
-        "test_quota_group", "default", "missing_instance", 64, createLocationSpecInfos(), createModelDeployment());
-    registry_manager_->instance_infos_["missing_instance"] = missing_instance_info;
-    registry_manager_->recover_complete_.store(true);
-
-    // CacheManager DoRecoverOnce - should now succeed
-    ec = cache_manager_->DoRecoverOnce();
-    ASSERT_EQ(EC_OK, ec);
-
-    // Both instances should have MetaSearcher
-    meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
-    ASSERT_TRUE(meta_searcher);
-    ASSERT_EQ("test_instance", meta_searcher->meta_indexer_->instance_id_);
-
-    meta_searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("missing_instance");
-    ASSERT_TRUE(meta_searcher);
-    ASSERT_EQ("missing_instance", meta_searcher->meta_indexer_->instance_id_);
 }
 
 TEST_F(CacheManagerTest, TestRecoverRetryLoopLifecycle) {

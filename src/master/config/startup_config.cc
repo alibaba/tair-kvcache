@@ -1,12 +1,10 @@
-#include "src/master/manager/startup_config_loader.h"
+#include "src/master/config/startup_config.h"
 
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 
 #include "src/master/common/logger.h"
-#include "src/master/common/request_context.h"
-#include "src/master/config/registry_manager.h"
-#include "src/master/data_storage/data_storage_manager.h"
 
 namespace kv_cache_manager {
 
@@ -80,46 +78,19 @@ void StartupConfig::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     Put(writer, "instance_group", instance_group_);
 }
 
-bool StartupConfigLoader::Init(std::shared_ptr<RegistryManager> registry_manager) {
-    registry_manager_ = registry_manager;
-    return true;
-}
-
-bool StartupConfigLoader::Load(const std::string &startup_config_file) {
-    std::string config_str;
-    if (!startup_config_file.empty()) {
-        std::ifstream ifs(startup_config_file, std::ios::in | std::ios::binary);
-        if (!ifs) {
-            KVCM_LOG_ERROR("Read startup config file [%s] failed.", startup_config_file.c_str());
-            return false;
-        }
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        config_str = oss.str();
-    } else {
-        config_str = DEFAULT_STARTUP_CONFIG;
+bool StartupConfig::Load(const std::string &path) {
+    if (path.empty()) {
+        return FromJsonString(DEFAULT_STARTUP_CONFIG);
     }
-    StartupConfig startup_config;
-    bool ret = startup_config.FromJsonString(config_str);
-    if (!ret) {
-        KVCM_LOG_ERROR("Parse startup config failed, content=[%s]", config_str.c_str());
+    std::ifstream file(path, std::ios::in | std::ios::binary);
+    if (!file) {
+        KVCM_LOG_ERROR("Read startup config file [%s] failed, errno=%d", path.c_str(), errno);
         return false;
     }
-    RequestContext empty_context("system_startup");
-    auto storage_config = startup_config.storage_config();
-    auto ec = registry_manager_->AddStorage(&empty_context, storage_config);
-    if (ec != ErrorCode::EC_OK && ec != ErrorCode::EC_EXIST) {
-        KVCM_LOG_ERROR("Register storage failed, storage_uniq_name=[%s], error_code=[%d]",
-                       storage_config.global_unique_name().c_str(),
-                       ec);
-        return false;
-    }
-    auto instance_group = startup_config.instance_group();
-    ec = registry_manager_->CreateInstanceGroup(&empty_context, instance_group);
-    if (ec != ErrorCode::EC_OK && ec != ErrorCode::EC_EXIST) {
-        KVCM_LOG_ERROR("Create instance group failed, instance_group_name=[%s], error_code=[%d]",
-                       instance_group.name().c_str(),
-                       ec);
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    if (!FromJsonString(contents.str())) {
+        KVCM_LOG_ERROR("Parse startup config failed, path=[%s]", path.c_str());
         return false;
     }
     return true;

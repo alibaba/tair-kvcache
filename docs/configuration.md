@@ -36,6 +36,21 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ## KVCacheManager Server Config
 
+### Registry 首次初始化与升级
+
+`kvcm.startup_config` 只用于首次创建 Registry。未指定文件时使用内置示例。新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。
+
+Redis、[Nacos](design/nacos.md) 与本地文件后端使用同一流程。无路径的 local 仅在当前进程的后端生命周期内保留数据。持久化 local 适用于单写者，需对 Registry 所在目录有写权限。恢复时无法读取完整配置或缺失必要引用会阻止晋升。已保存的合法存储暂时打不开时单独重试，其余存储与 Admin 可用。
+
+**租期变更**  所有后端的默认租期统一为 30000 毫秒。原先未指定租期的 Redis 集群从 10 秒变为 30 秒，主节点异常退出且锁未主动释放时，等待过期的时间可能增加约 20 秒。如需保留原切换节奏，请在所有副本显式设置 `kvcm.leader_elector.lease_ms=10000`。Nacos 低于 30000 毫秒会拒绝启动。
+
+**升级 Redis 时**，先停止旧写入者并备份同一 DB 的完整 Registry，再启动新版本。旧版本不识别初始化标记，不支持与新版本交替初始化。
+
+- 旧库无标记且至少有一条有效配置时，完整校验通过后按现状接管。不需要原文件，不覆盖 Admin 的更改。无法判别旧版中断和有意删除，合法的部分配置也按现状接管，缺项由 Admin 补充。缺少实例详情或所属组等损坏情况需从备份修复后再试。
+- 无标记且为空的历史库与新库无法区分。若需保留有意清空的旧库，停写并确认库为空、标记不存在后，在对应 DB 执行 `HSET kvcm_bootstrap:<cluster_name> complete 1`。不要覆盖已有标记。
+- 原有 `kvcache_registry:<cluster_name>:` 哈希格式与 Redis 选主键保持不变。增加独立的 `kvcm_bootstrap:<cluster_name>` 哈希。首次创建时，存储和组各有一条与对应哈希同槽的 `kvcm_seed:{...}:...` 写入记录，防止迟到的初始化请求在 Admin 删除后重建配置。备份和恢复时一起保留这些键，禁用过期和淘汰。Redis 权限需允许执行 Lua 脚本及脚本中的哈希和字符串操作。
+
+
 ### 通用服务配置
 
 KVCM server可识别的配置参数列表如下。可通过配置文件、启动参数--env、系统环境变量进行配置。
@@ -56,12 +71,12 @@ CacheReclaimer 异步删除相关参数的生命周期语义见
 # kvcm.coordination.uri=redis://your_auth_token@127.0.0.1:6379/?db=2&cluster_name=kvcm_app_0
 # 旧配置 kvcm.distributed_lock.uri 仍可使用（向后兼容），但新配置优先
 
-# 指定选主时当前节点使用的node_id（如果不指定会自动生成）
+# 选主节点名前缀，留空使用 host:admin_http_port。所有后端都会追加下划线和 16 位随机串。
 # kvcm.leader_elector.node_id=node_0
 
-# 指定主节点租约时间。仅单节点的部署模式下建议配置一个很大的值。
+# 所有选主后端默认 30000 ms。Nacos 最小 30000 ms，文件和环境变量合并后按最终值校验。
 # kvcm.leader_elector.lease_ms=600000
-# 多节点的部署模式下建议配置一个较低的值
+# Redis 可显式沿用旧的 10 秒租约
 # kvcm.leader_elector.lease_ms=10000
 
 # 指定选主逻辑后台循环间隔时间。仅单节点的部署模式下建议配置一个较大的值。
@@ -151,7 +166,7 @@ kvcm.service.worker_shutdown_mode=discard_pending
 # 是否开启DebugService服务，可以通过DebugService直接操作集群内部状态
 kvcm.service.enable_debug_service=false
 
-# 指定KVCache Manager初始配置JSON文件路径
+# 首次初始化 Registry 时使用的 JSON 文件。完成后以 Registry 为准。
 kvcm.startup_config=package/etc/default_startup_config.json
 
 # 删除、系统任务与分层迁移共享的后台线程池总大小，必须大于 1

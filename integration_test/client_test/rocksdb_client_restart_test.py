@@ -172,12 +172,14 @@ class RestartCase:
             require(self.process.poll() is None, f"Master exited: see master-{self.term}.log")
             for instance in sorted(pending):
                 try:
-                    response = self.request("/api/getCacheLocation", {
-                        "trace_id": "client-restart-ready",
-                        "instance_id": f"restart-instance-{instance}",
-                        "query_type": "QT_PREFIX_MATCH",
-                        "block_keys": [100000],
-                    })
+                    # GetCacheLocation can return INSTANCE_NOT_EXIST before admission
+                    # when its per-instance metrics collector is missing.
+                    probe = {"trace_id": "client-restart-ready", "instance_id": f"restart-instance-{instance}"}
+                    response = self.request("/api/getInstanceInfo", probe)
+                    if not allow_missing and response.get("header", {}).get("status", {}).get("code") == "OK":
+                        response = self.request("/api/getCacheLocation", {
+                            **probe, "query_type": "QT_PREFIX_MATCH", "block_keys": [100000],
+                        })
                 except (OSError, http.client.HTTPException) as error:
                     last_responses[instance] = str(error)
                     continue

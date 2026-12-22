@@ -51,7 +51,6 @@
 #include "src/master/manager/replication_trigger.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/manager/select_location_policy.h"
-#include "src/master/manager/startup_config_loader.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
