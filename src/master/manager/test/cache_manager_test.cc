@@ -4691,6 +4691,34 @@ TEST_F(CacheManagerTest, ReadPreferenceUsesSpecsBatchWithoutPerSpecUriQueries) {
     EXPECT_TRUE(pruned.empty());
 }
 
+TEST_F(CacheManagerTest, ReadPreferenceSkipsClassificationWithoutDrainingBackends) {
+    auto backend = std::make_shared<testing::NiceMock<SpecsCapableDrainingBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    EXPECT_CALL(*backend, HasDrainingNodes()).WillOnce(testing::Return(false));
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).Times(0);
+    registry_manager_->data_storage_manager_->storage_map_["ready_storage"] = backend;
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    EXPECT_FALSE(policy->WantsDrainingPreclassify());
+    const auto location = std::make_shared<CacheLocation>(
+        "ready",
+        CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        2,
+        std::vector<LocationSpec>{{"tp0", "pace://ready_storage/a"}, {"tp1", "pace://ready_storage/b"}});
+    policy->PreclassifyDraining({location.get()});
+    EXPECT_FALSE(policy->IsDrainingForRead(*location));
+    EXPECT_TRUE(policy->draining_cache_.empty());
+    EXPECT_EQ(0, backend->specs_calls);
+
+    auto write_policy = cache_manager_->genSelectLocationPolicy(
+        request_context_.get(), "test_instance", /*allow_unavailable_storages=*/false, /*for_read=*/false);
+    ASSERT_TRUE(write_policy);
+    EXPECT_FALSE(write_policy->WantsDrainingPreclassify());
+}
+
 TEST_F(CacheManagerTest, ReadPreferenceBatchesSpecsPerStorage) {
     auto backend = std::make_shared<testing::NiceMock<SpecsCapableDrainingBackend>>(metrics_registry_);
     ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
