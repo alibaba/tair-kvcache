@@ -1120,7 +1120,11 @@ TEST_F(CacheManagerTest, TestInitRejectsInvalidMigrationWorkerBudget) {
 TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
     const std::string id = "test_instance";
     const auto instance = registry_manager_->instance_infos_.at(id);
-    registry_manager_->instance_group_configs_.at("default")->set_empty_instance_idle_timeout_seconds(1);
+    auto group = *registry_manager_->GetInstanceGroupConfig("default");
+    const auto version = group.version();
+    group.set_version(version + 1);
+    group.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, version));
 
     std::weak_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
     enum class LoseLeaseBefore { Mark, Retire, Complete, Never };
@@ -1244,8 +1248,7 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
 
 TEST_F(CacheManagerTest, IdleReclaimSkipsAdmissionWhenAllGroupsOffAndWaitsForOlderRequestsOnEnable) {
     const std::string id = "test_instance";
-    // The fixture also injects a second group directly into the registry.
-    registry_manager_->instance_group_configs_.at("test_group")->set_empty_instance_idle_timeout_seconds(0);
+    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
     auto group = *registry_manager_->GetInstanceGroupConfig("default");
     const auto set_timeout = [&](int64_t seconds) {
         const auto version = group.version();

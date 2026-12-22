@@ -443,9 +443,9 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 ## CacheManager Initial Config
 
-`instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。创建组、读取启动配置和恢复旧注册表时，缺省为 7 天（`604800` 秒）。显式 `0` 用作该组的关闭开关，支持热更新。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。支持单进程内存协调，以及使用 Redis 选主并共享 Redis 注册表的主备部署。
+`instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。创建组、读取启动配置和恢复旧注册表时，缺省为 `0`，关闭该组的静默回收。设为正数即可启用，支持热更新。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。支持单进程内存协调，以及使用 Redis 选主并共享 Redis 注册表的主备部署。
 
-Redis 主备沿用原有注册表目录格式。注册表部分恢复时，未加载的 ID 暂时无法注册。升级后，旧记录缺字段的组也会按 7 天计时。要让请求入口跳过回收跟踪，须将所有组（包括内置 `default` 组）都设为 `0`。回退前先确认自动删除已完成。详见[灰度注意事项](design/idle_empty_instance_gc.md#61-灰度注意事项)。
+Redis 主备沿用原有注册表目录格式。注册表快照不完整时，节点无法升主，也不会启动静默回收。升级后，旧记录缺少超时字段的组默认关闭回收，已保存的正数继续生效。要让请求入口跳过回收跟踪，须将所有组（包括内置 `default` 组）都设为 `0`。回退前先确认自动删除已完成。详见[灰度注意事项](design/idle_empty_instance_gc.md#61-灰度注意事项)。
 
 主备模式下仅 Leader 收到的访问参与续期，发往 Follower 的 `GetClusterInfo` 无法保活。生产环境建议采用天级静默窗口，为旧主异步写入留出时间。启用前请查看[部署要求](design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)和[已知限制](design/idle_empty_instance_gc.md#62-known-issues)。
 
@@ -461,7 +461,7 @@ Redis 主备沿用原有注册表目录格式。注册表部分恢复时，未�
     },
     "instance_group": {
         "name": "default", # instance group的名字，需要全局唯一
-        "empty_instance_idle_timeout_seconds": 604800, # 默认 7 天，设为 0 关闭该组的自动回收
+        "empty_instance_idle_timeout_seconds": 0, # 默认关闭，设为正数时按秒计时
         "storage_candidates": [ # storage backend列表，用于指定写入cache数据的候选storage，即写入目标只会从这个列表指定的backend中选择
             "nfs_01"
         ],

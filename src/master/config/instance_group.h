@@ -13,7 +13,7 @@ namespace kv_cache_manager {
 
 class InstanceGroup : public Jsonizable {
 public:
-    static constexpr int64_t kDefaultEmptyInstanceIdleTimeoutSeconds = 7 * 24 * 60 * 60;
+    static constexpr int64_t kDefaultEmptyInstanceIdleTimeoutSeconds = 0;
 
     ~InstanceGroup() override;
 

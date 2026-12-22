@@ -587,7 +587,7 @@ def parse_instance_group_args(is_create: bool):
         "--empty_instance_idle_timeout_seconds",
         type=idle_timeout_seconds_value,
         default=argparse.SUPPRESS,
-        help="Idle timeout in seconds. Defaults to 7 days on create. Omit on update to keep the value. 0 disables."
+        help="Idle timeout in seconds. 0 disables reclamation (default). Omit on update to keep the current value."
     )
 
     parser.add_argument(
