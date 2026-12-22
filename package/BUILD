@@ -30,13 +30,13 @@ bundle_files(
 )
 
 filegroup(
-    name = "empty_extra_scripts",
+    name = "empty_pre_start_hook",
     srcs = [],
 )
 
 label_flag(
-    name = "extra_bin_scripts",
-    build_setting_default = ":empty_extra_scripts",
+    name = "pre_start_hook",
+    build_setting_default = ":empty_pre_start_hook",
     visibility = ["//visibility:public"],
 )
 
@@ -46,7 +46,7 @@ bundle_files(
         "//package/script:decode_stack_trace_script",
         "//package/script:start_server_script",
         "//package/script:start_server_spectrum_script",
-        ":extra_bin_scripts",
+        ":pre_start_hook",
     ],
     prefix = "bin",
 )

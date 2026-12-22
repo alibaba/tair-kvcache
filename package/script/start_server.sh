@@ -4,11 +4,6 @@ set -x
 
 SCRIPT_PATH=$(readlink -f "$0")
 SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
-_KVCM_SCRIPT_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-if [ -r "$_KVCM_SCRIPT_DIR/start_server_env.sh" ]; then
-    # shellcheck source=/dev/null
-    source "$_KVCM_SCRIPT_DIR/start_server_env.sh"
-fi
 ROOT_PATH=${SCRIPT_DIR%/bin}
 KVCM_OPS_WHEEL_PATH=$ROOT_PATH/kvcm_ops-0.1.0-py3-none-any.whl
 # Hippo may put the system Python ahead of the image's ac2 environment.
@@ -153,9 +148,6 @@ function use_home_admin_logger_config_if_writable() {
 
 function start_server() {
     configure_jemalloc
-    if declare -F kvcm_prepare_server_env >/dev/null 2>&1; then
-        kvcm_prepare_server_env "$DEFAULT_SERVER_CONFIG" "$@"
-    fi
     echo "start server at: $BINARY"
     exec "$BINARY" -c "$DEFAULT_SERVER_CONFIG" -l "$LOGGER_CONFIG" "$@"
 }
@@ -333,6 +325,12 @@ function launch_server() {
 }
 
 function main() {
+    local hook_script
+    hook_script="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pre_start_hook.sh"
+    if [ -r "$hook_script" ]; then
+        # shellcheck source=/dev/null
+        source "$hook_script" "$DEFAULT_SERVER_CONFIG" "$@" || return $?
+    fi
     install_kvcm_ops
     use_home_admin_logger_config_if_writable || true
     ADMIN_URL=$(resolve_admin_url "$@") || return 1
