@@ -46,7 +46,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
 | **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 KVMeta 默认关闭，启用后与普通 MetaService 共用主 gRPC 监听器、CompletionQueue 和有界工作池。 |
-| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
+| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicationTrigger`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
 | **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 维护 cache key → `CacheLocation` 的索引，提供 Get/Put/CAS/Sample 与分片锁；`MetaStorageBackendManager` 组合 local、Redis、memory-primary + async Redis 等后端并负责恢复/备份。`CacheLocation` 是被广泛共享的核心类型。 |
 | **config** | `config/` | 配置模型 + 注册表 + HA 协调层。晋升时 `RegistryManager` 恢复数据并按需加载 `StartupConfig`。服务入口与注册表共享本次晋升的 `LeaseTerm`。定义 Instance Group/Instance/Storage/Quota/回收/迁移等配置对象；`RegistryManager` 持久化实例注册信息（local/Redis/[Nacos](nacos.md) registry backend）；`CoordinationBackend`（memory/file/redis/nacos）+ `LeaderElector` 提供一主多备的分布式选主。 |
 | **data_storage** | `data_storage/` | 可插拔的 KVCache 数据存储后端。`DataStorageManager` 管理后端集合、URI、健康探测与水位；`DataStorageBackend` 抽象物理存储；`EventReportBackend` 维护 EventReport 类型的 Reporter/Snapshot 状态与 GC 清理判定；`DataStorageUri` 统一位置描述。内置/可选后端：HF3FS、NFS、TairMemPool（DRAM/SSD）、Mooncake（构建开关）、VCNS HF3FS（构建开关）、EventReport（L1.5/L2）与 Dummy。 |
@@ -372,10 +372,12 @@ flowchart LR
 
     migration["MigrationManager<br/>统一 Copy / Mark 准入与活跃任务表"]
     monitor["MigrationManager monitor<br/>完成校验 / promote / cleanup"]
+    replication["ReplicationTrigger<br/>排空窗口内热块打标 / 窗口截断"]
 
     reclaim -->|优先入队| reclaim_task
     snapshot -->|Async Prepare Job| prepare
     prepare --> migration
+    replication -->|SubmitReplicaBatch<br/>独立副本额度| migration
     migration --> continuation
     continuation --> monitor
     migration -->|Mark| meta["MetaIndexer"]
@@ -398,13 +400,14 @@ flowchart LR
 - **增量为主、快照可选**：`ADD`/`DELETE` 可持续上报；具备全量能力的 reporter 可低频发送 `SNAPSHOT` 做对账。成功 snapshot 会提交 `committed_snapshot_version`；KVCM 在 reporter 提供的 URI 上追加 `s_version`，作为该 reporter 的查询栅栏，不修改数据面。
 - **生命周期**：`EVENT_NODE_REGISTER`/`HEARTBEAT` 维护 reporter liveness；节点失活或当前进程尚未收到合法事件时，其 metadata 不会被查询返回；后台 GC 结合 reporter lifecycle 与 snapshot generation 清理 stale metadata。
 - **查询**：`GetCacheLocation` 过滤 EventReport Location，`GetCacheLocationsByBackend` 可命中 EventReport Location；`GetHostCacheState` 以 `top_k_host_count` 和 `backend_types` 计算主机级本地/全局连续命中块数，供调度器评估跨机复用。
+- **排空期间的热块复制**：`GetCacheLocation` 和 `GetCacheLocationsByBackend` 都在裁剪 spec 前调用 `ReplicationTrigger`。多后端查询保留每个 key 与其全部返回 Location 的对应关系；触发器只为排空节点上的热块排队，并复用同一套窗口检查与去重逻辑。诊断记录见 [存储节点替换期间的复制诊断](../develop/replication_audit.md)。
 - **数据面**：ReportEvent 只写 metadata；缓存数据仍由对应缓存系统持有，读取不经过 KVCM。
 
 `ReportEvent` 与 `GetHostCacheState` 均为 Leader-only；`EventReportBackend` 负责 EventReport 类型的后端状态与清理判定，不搬运数据。完整语义见 [ReportEvent 与查询接口行为](../api/report_event.md) 和 [ReportEvent 增量上报与权威快照设计](report_event_snapshot_uri_version.md)。
 
 ### 4.9 HA 故障转移
 
-`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、启动 MigrationManager，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再 join GC、停止 MigrationManager，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
+`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、依次启动 `MigrationManager` 和 `ReplicationTrigger`，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再等待 GC 结束、依次停止 `ReplicationTrigger` 和 `MigrationManager`，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
 
 `CacheManager` 使用独立的有界 worker 恢复 Instance，每任务持有自己的 `RequestContext`，执行前在 CacheManager 的
 `metrics_lifecycle` 共享锁内重新读取 Registry；已删除的快照条目直接跳过，不重新注册。

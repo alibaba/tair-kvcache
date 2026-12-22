@@ -21,7 +21,7 @@ flowchart TD
     meta --> config["config（注册表/启动配置/选主任期）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
-    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
+    manager -->|"回收任务读取存储负载基准与结构化 Delete 结果；ReplicationTrigger 读取节点排空截止时间"| data_storage
 
     manager --> event["event"]
     event --> protocol["protocol（proto/grpc）"]

@@ -626,6 +626,45 @@ std::vector<bool> DataStorageManager::MightExistSpecs(std::string_view unique_na
     return iter->second->MightExistSpecs(storages);
 }
 
+bool DataStorageManager::HasDrainingNodes(std::string_view unique_name) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        return false;
+    }
+    return iter->second->HasDrainingNodes();
+}
+
+std::vector<int64_t> DataStorageManager::GetDrainingDeadlineMs(std::string_view unique_name,
+                                                               const std::vector<std::string_view> &storage_uris) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        return {};
+    }
+    return iter->second->GetDrainingDeadlineMs(storage_uris);
+}
+
+bool DataStorageManager::SupportsGetDrainingDeadlineMsSpecs(std::string_view unique_name) const {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    return iter != storage_map_.end() && iter->second && iter->second->SupportsGetDrainingDeadlineMsSpecs();
+}
+
+std::vector<int64_t>
+DataStorageManager::GetDrainingDeadlineMsSpecs(std::string_view unique_name,
+                                               const std::vector<const LocationSpecStorage *> &storages) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const decltype(storage_map_)::const_iterator iter = storage_map_.find(unique_name);
+    if (iter == storage_map_.end()) {
+        // Same as GetDrainingDeadlineMs: an unregistered name is normal, so do not log. Empty
+        // means "cannot tell" and the caller falls back on a length mismatch. This layer does
+        // not depend on meta, so SpecCount() is unavailable and it cannot pad one 0 per spec.
+        return {};
+    }
+    return iter->second->GetDrainingDeadlineMsSpecs(storages);
+}
+
 std::vector<ErrorCode> DataStorageManager::Lock(const std::string &unique_name,
                                                 const std::vector<DataStorageUri> &storage_uris) {
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
