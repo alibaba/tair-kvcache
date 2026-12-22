@@ -3281,6 +3281,143 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
     return aggregate_ec;
 }
 
+ErrorCode MetaSearcher::BatchPromoteReplicaAndTrimSource(RequestContext *request_context,
+                                                         const KeyVector &keys,
+                                                         const std::vector<PromoteReplicaTask> &tasks,
+                                                         std::vector<PromoteReplicaResult> &out_results) {
+    out_results.assign(keys.size(), PromoteReplicaResult{});
+    if (keys.size() != tasks.size()) {
+        for (auto &result : out_results) {
+            result.ec = ErrorCode::EC_BADARGS;
+        }
+        return ErrorCode::EC_BADARGS;
+    }
+    // modifier 是否接受过该 key。all-locations RMW 的读前栅栏与写后栅栏都报 EC_TIMEOUT，
+    // 但只有后者意味着写入已落地；没有这个标记就无法区分「可以删副本」与「必须留副本」。
+    std::vector<bool> accepted(keys.size(), false);
+    // 实际摘掉的字节数与 storage 类型，RMW 成功后才扣减 usage。源被完全取代时不在此扣减：
+    // 源仍留在元数据里，由后续 prune/reclaim 连同 location 一起结算。
+    std::vector<std::pair<DataStorageType, std::uint64_t>> trimmed_bytes(
+        keys.size(), {DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, 0});
+
+    auto modifier = [&](const CacheLocationMap &existing,
+                        ErrorCode ec,
+                        size_t index,
+                        PropertyMap &upsert_property_map,
+                        CacheLocationMap &replacements) -> ModifierResult {
+        (void)upsert_property_map;
+        if (ec != ErrorCode::EC_OK) {
+            return {MA_FAIL, ec};
+        }
+        const auto &task = tasks[index];
+        const auto dst = existing.find(task.dst_location_id);
+        if (dst == existing.end() || !dst->second || dst->second->status() != CLS_WRITING) {
+            return {MA_FAIL, ErrorCode::EC_NOENT};
+        }
+        const auto src = existing.find(task.src_location_id);
+        if (src == existing.end() || !src->second || src->second->status() != CLS_SERVING ||
+            src->second->create_time() != task.src_create_time) {
+            return {MA_FAIL, ErrorCode::EC_NOENT};
+        }
+        const CacheLocation &source = *src->second;
+        const size_t count = source.SpecCount();
+        std::vector<LocationSpec> kept;
+        kept.reserve(count);
+        std::string uri_scratch;
+        std::uint64_t removed_bytes = 0;
+        size_t matched = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const std::uint32_t name_id = source.SpecNameId(i);
+            const std::string_view uri = source.SpecUriView(i, uri_scratch);
+            // spec 数为个位数，且本路径跑在完成线程上，线性比对即可，不必建哈希集合。
+            const auto moved = std::find_if(
+                task.moved_specs.begin(), task.moved_specs.end(), [name_id, uri](const LocationSpec &spec) {
+                    return spec.name_id() == name_id && spec.uri() == uri;
+                });
+            if (moved == task.moved_specs.end()) {
+                kept.push_back(source.CopyLocationSpec(i));
+                continue;
+            }
+            ++matched;
+            std::uint64_t size = 0;
+            if (!source.TryGetSpecSize(i, size)) {
+                size = 0;
+                StandardUri::ExtractValidParamAs<std::uint64_t>(uri, "size", size);
+            }
+            removed_bytes += size;
+        }
+
+        auto promoted = std::make_shared<CacheLocation>(*dst->second);
+        promoted->set_status(CLS_SERVING);
+        replacements[dst->first] = std::move(promoted);
+        accepted[index] = true;
+        out_results[index].source_spec_count = count;
+        if (matched == 0) {
+            // 幂等重放：源上已没有本次搬迁的 spec，只提升副本。
+            return {MA_OK, ErrorCode::EC_OK};
+        }
+        if (kept.empty()) {
+            // 源被完全取代：只提升副本，源不动。不能用 MA_DELETE——all-locations 路径下
+            // 它删除整个 key，会连副本一起删掉。
+            out_results[index].source_superseded = true;
+            return {MA_OK, ErrorCode::EC_OK};
+        }
+        std::uint64_t validated_total_size = 0;
+        const bool old_specs_validated = source.GetValidatedTotalSize(validated_total_size);
+        const size_t kept_count = kept.size();
+        auto trimmed = std::make_shared<CacheLocation>(source.CloneMetadataWithoutSpecs());
+        trimmed->set_location_specs(std::move(kept));
+        trimmed->set_spec_size(trimmed->SpecCount());
+        if (old_specs_validated && removed_bytes <= validated_total_size) {
+            trimmed->set_validated_total_size(validated_total_size - removed_bytes);
+        }
+        replacements[src->first] = std::move(trimmed);
+        trimmed_bytes[index] = {source.type(), removed_bytes};
+        out_results[index].source_spec_count = kept_count;
+        return {MA_OK, ErrorCode::EC_OK};
+    };
+
+    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteBlock);
+    auto result = meta_indexer_->ReadModifyWriteAllLocations(request_context, keys, modifier);
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteBlock);
+
+    if (result.error_codes.size() != keys.size()) {
+        KVCM_LOG_ERROR("BatchPromoteReplicaAndTrimSource result size mismatch, expect: %lu, actual: %lu",
+                       keys.size(),
+                       result.error_codes.size());
+        for (auto &out_result : out_results) {
+            out_result.ec = ErrorCode::EC_MISMATCH;
+            out_result.source_superseded = false;
+            out_result.source_spec_count = 0;
+        }
+        return ErrorCode::EC_MISMATCH;
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        out_results[i].ec = result.error_codes[i];
+        if (!accepted[i]) {
+            out_results[i].source_superseded = false;
+            out_results[i].source_spec_count = 0;
+            // 读前栅栏失败：modifier 从未运行，写入未落地。归一成普通失败，调用方可删副本。
+            if (out_results[i].ec == ErrorCode::EC_TIMEOUT) {
+                out_results[i].ec = ErrorCode::EC_ERROR;
+            }
+            continue;
+        }
+        if (out_results[i].ec != ErrorCode::EC_OK) {
+            out_results[i].source_superseded = false;
+            continue;
+        }
+        if (trimmed_bytes[i].first != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
+            meta_indexer_->SubStorageUsageByType(trimmed_bytes[i].first, trimmed_bytes[i].second);
+        }
+    }
+    if (result.ec != ErrorCode::EC_OK) {
+        LogErrorCodes("meta_indexer_->ReadModifyWriteAllLocations", result.error_codes, keys);
+    }
+    return result.ec;
+}
+
 namespace {
 
 void ClassifyAddLocationRollbackItems(const KeyVector &keys,
