@@ -167,6 +167,7 @@ struct CacheLocationCopyRequest {
     std::vector<DataStorageUri> src_uris; // 源端各 spec 的 uri
     std::vector<DataStorageUri> dst_uris; // 目标端各 spec 预分配的 uri（与 src_uris 一一对应）
     std::chrono::microseconds delay{std::chrono::seconds(0)};
+    uint64_t total_bytes{0}; // prepared migration size; zero uses the single-task path
 };
 
 struct AsyncCopyExecuteSubmitResult {
@@ -228,6 +229,11 @@ public:
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
     std::future<PlanExecuteResult> Submit(const CacheLocationCopyRequest &task);
+    // Coalesce already prepared locations before acquiring executor workers.
+    // Each future still belongs to exactly one original location.
+    std::vector<std::future<PlanExecuteResult>> SubmitCopyBatch(const std::vector<CacheLocationCopyRequest> &tasks,
+                                                                size_t max_gas = 32,
+                                                                uint64_t max_bytes = 8ULL * 1024 * 1024);
     AsyncCopyExecuteSubmitResult SubmitAsyncCopy(const CacheLocationCopyRequest &task,
                                                  const std::string &operation_id,
                                                  const AsyncCopyOptions &options);
