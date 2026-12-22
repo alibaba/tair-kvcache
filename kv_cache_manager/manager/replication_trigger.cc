@@ -1,6 +1,7 @@
 #include "kv_cache_manager/manager/replication_trigger.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -110,38 +111,30 @@ bool ReplicationTrigger::ShardedKeySet::insert(const DedupKey &key) {
 
 std::size_t ReplicationTrigger::ShardedKeySet::erase(const DedupKey &key) {
     std::lock_guard<std::mutex> lock(mutexes_[ShardIndex(key)]);
+    return EraseLocked(key);
+}
+
+std::size_t ReplicationTrigger::ShardedKeySet::EraseLocked(const DedupKey &key) {
     const std::size_t removed = sets_[ShardIndex(key)].erase(key);
-    if (removed > 0) {
-        total_.fetch_sub(removed, std::memory_order_relaxed);
-    }
+    Release(removed);
     return removed;
 }
 
-void ReplicationTrigger::ShardedKeySet::clear() {
-    for (std::size_t i = 0; i < kDedupShardCount; ++i) {
-        std::lock_guard<std::mutex> lock(mutexes_[i]);
-        sets_[i].clear();
-    }
-    total_.store(0, std::memory_order_relaxed);
-}
-
 std::size_t ReplicationTrigger::ShardedKeySet::Reserve(std::size_t want, std::size_t capacity) {
-    if (want == 0) {
-        return 0;
+    std::size_t used = total_.load(std::memory_order_relaxed);
+    while (want != 0 && used < capacity) {
+        const std::size_t granted = std::min(want, capacity - used);
+        if (total_.compare_exchange_weak(used, used + granted, std::memory_order_relaxed)) {
+            return granted;
+        }
     }
-    // 先占再退：并发批次各自 fetch_add，超额部分立即归还，因此全局永不越界。
-    const std::size_t before = total_.fetch_add(want, std::memory_order_relaxed);
-    if (before + want <= capacity) {
-        return want;
-    }
-    const std::size_t granted = before < capacity ? capacity - before : 0;
-    total_.fetch_sub(want - granted, std::memory_order_relaxed);
-    return granted;
+    return 0;
 }
 
 void ReplicationTrigger::ShardedKeySet::Release(std::size_t count) {
     if (count > 0) {
-        total_.fetch_sub(count, std::memory_order_relaxed);
+        [[maybe_unused]] const auto before = total_.fetch_sub(count, std::memory_order_relaxed);
+        assert(before >= count);
     }
 }
 
@@ -167,7 +160,7 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
                                        kDefaultQueueCapacity,
                                        1,
                                        std::numeric_limits<int32_t>::max()))
-    , snapshot_(std::make_shared<DrainingSnapshot>()) {
+    , snapshot_(std::make_shared<DrainingSnapshot>(std::make_shared<AdmissionGeneration>())) {
     if (metrics_registry_ != nullptr) {
         metrics_enabled_ = true;
         m_marked_total_ = metrics_registry_->GetCounter("replication.marked_total");
@@ -232,10 +225,8 @@ void ReplicationTrigger::Stop() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
-    // 内存态不跨 leader 恢复：切主后由新 leader 重新观察排空状态并重新打标。
-    PublishSnapshot(std::make_shared<DrainingSnapshot>());
-    has_draining_.store(false, std::memory_order_relaxed);
-    ClearMarksAndQueue();
+    ResetDrainingState();
+    retired_admissions_.clear();
     KVCM_LOG_INFO("ReplicationTrigger stopped");
 }
 
@@ -244,12 +235,14 @@ void ReplicationTrigger::RegisterReplicaTerminalCallback() {
         return;
     }
     std::weak_ptr<ReplicationTrigger> weak_self = weak_from_this();
-    migration_manager_->SetReplicaTerminalFailureCallback(
-        [weak_self](const std::string &instance_id, int64_t block_key, const std::string &src_location_id) {
-            if (auto self = weak_self.lock()) {
-                self->EraseDedup(instance_id, block_key, src_location_id);
-            }
-        });
+    migration_manager_->SetReplicaTerminalFailureCallback([weak_self](const std::string &instance_id,
+                                                                      int64_t block_key,
+                                                                      const std::string &src_location_id,
+                                                                      uint64_t generation) {
+        if (auto self = weak_self.lock()) {
+            self->EraseDedup(instance_id, block_key, src_location_id, generation);
+        }
+    });
 }
 
 std::shared_ptr<const ReplicationTrigger::DrainingSnapshot> ReplicationTrigger::GetSnapshot() const {
@@ -261,20 +254,22 @@ void ReplicationTrigger::PublishSnapshot(std::shared_ptr<const DrainingSnapshot>
     std::shared_ptr<const DrainingSnapshot> retired;
     {
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        retired = std::move(snapshot_);
-        snapshot_ = std::move(next);
+        retired = std::exchange(snapshot_, std::move(next));
+        has_draining_.store(!snapshot_->first_seen_ms.empty(), std::memory_order_relaxed);
     }
-    // 旧快照可能在这里才真正析构，放到锁外避免读侧被释放开销阻塞。
-    retired.reset();
 }
 
 void ReplicationTrigger::RefreshDrainingSnapshot() {
+    retired_admissions_.erase(std::remove_if(retired_admissions_.begin(),
+                                             retired_admissions_.end(),
+                                             [](const auto &admission) { return admission.use_count() == 1; }),
+                              retired_admissions_.end());
     if (data_storage_manager_ == nullptr) {
         return;
     }
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
-    const std::shared_ptr<const DrainingSnapshot> previous = GetSnapshot();
-    auto next = std::make_shared<DrainingSnapshot>();
+    const auto previous = GetSnapshot();
+    auto next = std::make_shared<DrainingSnapshot>(previous->admission);
     for (const auto &storage_name : data_storage_manager_->GetAllStorageNames()) {
         // HasDrainingNodes 只读后端的内存缓存态，未注册的 storage 直接返回 false。
         if (!data_storage_manager_->HasDrainingNodes(storage_name)) {
@@ -291,61 +286,65 @@ void ReplicationTrigger::RefreshDrainingSnapshot() {
         next->first_seen_ms.emplace(storage_name, first_seen_ms);
     }
 
-    if (previous != nullptr && previous->first_seen_ms == next->first_seen_ms) {
-        return; // 集合与首次观察时刻都未变化，读侧继续复用旧快照
+    if (previous->first_seen_ms == next->first_seen_ms) {
+        return;
     }
-    const bool became_empty = next->first_seen_ms.empty();
     const std::size_t draining_count = next->first_seen_ms.size();
-    // 先更新读热路径开关再发布快照：WantSourceCandidates 据此决定是否收集候选。
-    has_draining_.store(!became_empty, std::memory_order_relaxed);
-    PublishSnapshot(std::move(next));
-    if (became_empty) {
-        // 排空窗口结束：去重键与排队任务都失去意义，一起清掉。
-        ClearMarksAndQueue();
+    if (draining_count == 0) {
+        ResetDrainingState();
         KVCM_LOG_INFO("ReplicationTrigger draining snapshot became empty, cleared marks and queued tasks");
     } else {
+        PublishSnapshot(std::move(next));
         KVCM_LOG_INFO("ReplicationTrigger draining snapshot published, draining_storage_count=%zu", draining_count);
     }
 }
 
-void ReplicationTrigger::ClearMarksAndQueue() {
-    // 先递增 generation 再逐片清空：清空期间入队的任务属于新一代，其 pending 条目可能
-    // 被清掉，FinishTask 到时删不到东西，无副作用；旧一代的在途批次一律失效。
-    generation_.fetch_add(1, std::memory_order_release);
-    mark_dedup_.clear();
-    pending_tasks_.clear();
+void ReplicationTrigger::ResetDrainingState() {
+    auto next = std::make_shared<DrainingSnapshot>(std::make_shared<AdmissionGeneration>());
+    std::shared_ptr<const DrainingSnapshot> retired;
+    std::deque<ReplicationTask> retired_queue;
     {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        queue_.clear();
+        std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+        std::unique_lock<std::shared_mutex> snapshot_lock(snapshot_mutex_);
+        next->admission->id = generation_.load(std::memory_order_relaxed) + 1;
+        retired = std::exchange(snapshot_, std::move(next));
+        queue_.swap(retired_queue);
+        generation_.store(snapshot_->admission->id, std::memory_order_release);
+        has_draining_.store(false, std::memory_order_relaxed);
+        if (metrics_enabled_) {
+            m_queue_depth_ = 0.0;
+        }
     }
-    if (metrics_enabled_) {
-        m_queue_depth_ = 0.0;
-    }
+    retired_admissions_.push_back(retired->admission);
 }
 
 ReplicationTrigger::DedupKey ReplicationTrigger::TaskKey(const ReplicationTask &task) {
     return MakeDedupKey(task.instance_id, task.block_key, task.src_location_id);
 }
 
-void ReplicationTrigger::FinishTask(const ReplicationTask &task, bool keep_mark) {
-    if (task.generation != generation_.load(std::memory_order_acquire)) {
+void ReplicationTrigger::FinishTask(AdmissionGeneration &admission, const ReplicationTask &task, bool keep_mark) {
+    if (task.generation != admission.id) {
         return;
     }
     const auto key = TaskKey(task);
-    pending_tasks_.erase(key);
+    std::lock_guard<std::mutex> lock(admission.mutexes[ShardedKeySet::ShardIndex(key)]);
+    admission.pending.EraseLocked(key);
     if (!keep_mark) {
-        mark_dedup_.erase(key);
+        admission.marks.EraseLocked(key);
     }
 }
 
-bool ReplicationTrigger::RetryTask(ReplicationTask task, const char *reason) {
+bool ReplicationTrigger::RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason) {
     const bool first_retry = task.retry_count++ == 0;
-    if (!running_.load(std::memory_order_relaxed) || task.generation != generation_.load(std::memory_order_acquire) ||
-        pending_tasks_.count(TaskKey(task)) == 0) {
+    if (task.generation != admission.id || admission.pending.count(TaskKey(task)) == 0) {
         return false;
     }
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_.load(std::memory_order_relaxed) ||
+            task.generation != generation_.load(std::memory_order_relaxed)) {
+            return false;
+        }
         // The original admission owns a pending slot even if new reads arrived
         // while SubmitReplicaBatch was executing. Never drop an admitted retry.
         queue_.push_back(task);
@@ -366,15 +365,20 @@ bool ReplicationTrigger::RetryTask(ReplicationTask task, const char *reason) {
 
 void ReplicationTrigger::EraseDedup(const std::string &instance_id,
                                     int64_t block_key,
-                                    const std::string &src_location_id) {
-    mark_dedup_.erase(MakeDedupKey(instance_id, block_key, src_location_id));
+                                    const std::string &src_location_id,
+                                    uint64_t generation) {
+    const auto snapshot = GetSnapshot();
+    if (snapshot->admission->id == generation) {
+        snapshot->admission->marks.erase(MakeDedupKey(instance_id, block_key, src_location_id));
+    }
 }
 
 void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                                              const DrainingSnapshot &snapshot,
                                              const std::vector<std::pair<int64_t, const CacheLocation *>> &served,
                                              const std::string &trace_id) {
-    if (data_storage_manager_ == nullptr) {
+    auto &state = *snapshot.admission;
+    if (data_storage_manager_ == nullptr || state.id != generation_.load(std::memory_order_acquire)) {
         return;
     }
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
@@ -531,10 +535,10 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         if (by_shard[shard].empty()) {
             continue;
         }
-        std::lock_guard<std::mutex> lock(dedup_mutexes_[shard]);
+        std::lock_guard<std::mutex> lock(state.mutexes[shard]);
         for (const std::size_t index : by_shard[shard]) {
             Admission &admission = admissions[index];
-            if (mark_dedup_.CountLocked(admission.key) == 0 && pending_tasks_.CountLocked(admission.key) == 0) {
+            if (state.marks.CountLocked(admission.key) == 0 && state.pending.CountLocked(admission.key) == 0) {
                 admission.wants_task = true;
                 ++wanted;
             }
@@ -574,26 +578,25 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
     if (!running_.load(std::memory_order_relaxed)) {
         return;
     }
-    const std::size_t pending_granted = pending_tasks_.Reserve(wanted, static_cast<std::size_t>(queue_capacity_));
-    const std::size_t mark_granted = mark_dedup_.Reserve(wanted, static_cast<std::size_t>(mark_dedup_capacity_));
+    const std::size_t pending_granted = state.pending.Reserve(wanted, static_cast<std::size_t>(queue_capacity_));
+    const std::size_t mark_granted = state.marks.Reserve(wanted, static_cast<std::size_t>(mark_dedup_capacity_));
     const std::size_t allowed = std::min(pending_granted, mark_granted);
 
     std::size_t accepted = 0;
     std::size_t dropped = 0;
-    const uint64_t generation = generation_.load(std::memory_order_acquire);
     // 同样每片只取一次锁。额度不足时按分片顺序认领，被丢弃的具体项可能与逐候选实现不同，
     // 但受理/丢弃的条数一致；入队仍按 admissions 原序，故队列 FIFO 不变。
     for (std::size_t shard = 0; shard < kDedupShardCount; ++shard) {
         if (by_shard[shard].empty()) {
             continue;
         }
-        std::lock_guard<std::mutex> lock(dedup_mutexes_[shard]);
+        std::lock_guard<std::mutex> lock(state.mutexes[shard]);
         for (const std::size_t index : by_shard[shard]) {
             Admission &admission = admissions[index];
             if (!admission.wants_task) {
                 continue;
             }
-            if (mark_dedup_.CountLocked(admission.key) > 0 || pending_tasks_.CountLocked(admission.key) > 0) {
+            if (state.marks.CountLocked(admission.key) > 0 || state.pending.CountLocked(admission.key) > 0) {
                 admission.result = EnqueueResult::kDuplicate; // 判重不占容量，与逐候选实现一致
                 continue;
             }
@@ -602,27 +605,29 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                 ++dropped;
                 continue;
             }
-            mark_dedup_.InsertLocked(admission.key);
-            pending_tasks_.InsertLocked(admission.key);
-            admission.task.generation = generation;
+            state.marks.InsertLocked(admission.key);
+            state.pending.InsertLocked(admission.key);
+            admission.task.generation = state.id;
             admission.result = EnqueueResult::kAccepted;
             ++accepted;
         }
     }
-    // 归还各集合「已获批但未用掉」的槽位。Reserve 内部已退掉未获批部分，这里只能按
-    // granted 结算，否则会把同一份额度退两次，使计数偏低、后续批次反而超额受理。
-    pending_tasks_.Release(pending_granted - accepted);
-    mark_dedup_.Release(mark_granted - accepted);
+    state.pending.Release(pending_granted - accepted);
+    state.marks.Release(mark_granted - accepted);
 
-    std::size_t depth = 0;
-    {
+    if (accepted > 0) {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_.load(std::memory_order_relaxed) || state.id != generation_.load(std::memory_order_relaxed)) {
+            return;
+        }
         for (auto &admission : admissions) {
             if (admission.result == EnqueueResult::kAccepted) {
                 queue_.push_back(std::move(admission.task));
             }
         }
-        depth = queue_.size();
+        if (metrics_enabled_) {
+            m_queue_depth_ = static_cast<double>(queue_.size());
+        }
     }
     // 解锁后再 notify，避免被唤醒线程立刻撞在还没释放的锁上。worker 取完一批会继续检查队列，
     // 且空闲等待有上限，因此整批一次 notify 足够。
@@ -637,7 +642,6 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         if (dropped > 0) {
             m_mark_dropped_total_ += dropped;
         }
-        m_queue_depth_ = static_cast<double>(depth);
     }
     for (const auto &admission : admissions) {
         if (!admission.wants_task || admission.result == EnqueueResult::kDuplicate) {
@@ -733,7 +737,6 @@ void ReplicationTrigger::WorkerLoop() {
             continue;
         }
         std::vector<ReplicationTask> batch;
-        std::size_t remaining_depth = 0;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             if (!running_.load(std::memory_order_acquire)) {
@@ -749,10 +752,9 @@ void ReplicationTrigger::WorkerLoop() {
                 batch.push_back(std::move(queue_.front()));
                 queue_.pop_front();
             }
-            remaining_depth = queue_.size();
-        }
-        if (metrics_enabled_) {
-            m_queue_depth_ = static_cast<double>(remaining_depth);
+            if (metrics_enabled_) {
+                m_queue_depth_ = static_cast<double>(queue_.size());
+            }
         }
         if (SubmitBatch(std::move(batch))) {
             std::unique_lock<std::mutex> lock(queue_mutex_);
@@ -763,9 +765,11 @@ void ReplicationTrigger::WorkerLoop() {
 }
 
 bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
+    const auto snapshot = GetSnapshot();
+    auto &admission = *snapshot->admission;
     if (batch.empty() || migration_manager_ == nullptr) {
         for (const auto &task : batch) {
-            FinishTask(task, false);
+            FinishTask(admission, task, false);
         }
         return false;
     }
@@ -778,8 +782,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
     std::size_t window_expired = 0;
     std::string trace_id;
     for (auto &task : batch) {
-        // generation 是原子量，这里无锁读即可：省掉 worker 每批逐任务一次取锁。
-        if (task.generation != generation_.load(std::memory_order_acquire)) {
+        if (task.generation != admission.id) {
             continue;
         }
         // 窗口截断必须在任何分配之前完成：否则 SIGKILL 边界上会留下已分配却从未拷贝的目标 GA。
@@ -798,7 +801,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
                                     AuditSpecs(writer, "source_specs", task.src_specs);
                                 });
             ++window_expired;
-            FinishTask(task, true);
+            FinishTask(admission, task, true);
             continue;
         }
         MigrationManager::MigrationRequest request;
@@ -811,6 +814,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
         request.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
         request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
         request.is_replica_request = true;
+        request.replica_generation = task.generation;
         request.src_specs = task.src_specs; // Retain the source snapshot for admission retries.
         request.src_create_time = task.src_create_time;
         if (trace_id.empty() && !task.trace_id.empty()) {
@@ -827,7 +831,8 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
                       window_expired,
                       static_cast<long>(min_remaining_ms_));
     }
-    if (requests.empty()) {
+    if (requests.empty() || !running_.load(std::memory_order_acquire) ||
+        admission.id != generation_.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -843,14 +848,15 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
         const ErrorCode ec = i < results.size() ? results[i] : EC_ERROR;
         auto &task = submitted_tasks[i];
         if (ec == EC_OK) {
-            FinishTask(task, true); // Accepted: retain this source's mark unless an async failure cleared it.
+            FinishTask(admission, task, true); // Accepted: retain this source's mark unless an async failure cleared it.
             continue;
         }
         if (ec == EC_EXIST || ec == EC_OUT_OF_LIMIT) {
             // MigrationManager serializes by block. An active copy may belong
             // to ANOTHER source; busy/full never proves this source was copied.
             retry_pending =
-                RetryTask(std::move(task), ec == EC_EXIST ? "block_busy" : "concurrency_limit") || retry_pending;
+                RetryTask(admission, std::move(task), ec == EC_EXIST ? "block_busy" : "concurrency_limit") ||
+                retry_pending;
             continue;
         }
         LogReplicationAudit("replica_submit_rejected",
@@ -862,7 +868,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
                                 writer.Key("error_code");
                                 writer.Int(static_cast<int>(ec));
                             });
-        FinishTask(task, false);
+        FinishTask(admission, task, false);
     }
     return retry_pending;
 }

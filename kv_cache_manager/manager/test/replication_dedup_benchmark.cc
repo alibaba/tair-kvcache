@@ -1,6 +1,4 @@
-// 手动基准：量化读路径打标中去重/准入的吞吐与单次持锁时长。
-// 规格对齐线上：每请求 600 个 key。对比批量化前后只需在同一基准下切换
-// replication_trigger.{h,cc} 的版本，本文件不依赖任何一侧的私有实现细节。
+// Manual benchmark for admission throughput and mutex wait at 600 keys per read.
 //
 // 运行（tags=manual，需显式指定 target）：
 //   bazelisk test //kv_cache_manager/manager/test:ReplicationDedupBenchmark --test_output=all
@@ -172,9 +170,9 @@ public:
 
     // 往去重表里塞入无关键，制造真实规模的缓存压力（默认容量 1e6）。
     void PrepopulateMarks(std::size_t count) {
-        std::lock_guard<std::mutex> lock(trigger_->queue_mutex_);
+        const auto snapshot = trigger_->GetSnapshot();
         for (std::size_t i = 0; i < count; ++i) {
-            trigger_->mark_dedup_.insert(
+            snapshot->admission->marks.insert(
                 ReplicationTrigger::DedupKey{std::string(kBenchInstance) + "_other_" + std::to_string(i % 64),
                                              static_cast<int64_t>(i),
                                              "pad_" + std::to_string(i)});
@@ -196,7 +194,8 @@ public:
                 sample.call_us.reserve(iterations_per_thread);
                 for (int i = 0; i < iterations_per_thread; ++i) {
                     if (clear_before_each) {
-                        trigger_->ClearMarksAndQueue();
+                        trigger_->ResetDrainingState();
+                        trigger_->RefreshDrainingSnapshot();
                     }
                     const auto begin = std::chrono::steady_clock::now();
                     Serve();
@@ -225,7 +224,9 @@ public:
     std::vector<double> RunWithLockProbe(int serving_iterations, bool probe_shard) {
         Serve(); // 全部标记，进入 steady
 #ifdef KVCM_BENCH_SHARDED
-        std::mutex &target = probe_shard ? trigger_->dedup_mutexes_[ShardIndexOfFirstKey()] : trigger_->queue_mutex_;
+        const auto snapshot = trigger_->GetSnapshot();
+        std::mutex &target =
+            probe_shard ? snapshot->admission->mutexes[ShardIndexOfFirstKey()] : trigger_->queue_mutex_;
 #else
         (void)probe_shard; // 旧版本没有分片锁，热路径锁就是队列锁
         std::mutex &target = trigger_->queue_mutex_;
