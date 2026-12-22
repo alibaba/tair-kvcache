@@ -362,6 +362,26 @@ void WriteLocationManager::Put(const std::string &write_session_id,
                                std::vector<SubBlockBindingInfo> &&sub_block_bindings,
                                int64_t write_timeout_seconds,
                                CallBack callback) {
+    Put(write_session_id,
+        std::move(instance_id),
+        std::move(keys),
+        std::move(location_ids),
+        std::move(location_spec_names),
+        std::move(sub_block_bindings),
+        {},
+        write_timeout_seconds,
+        std::move(callback));
+}
+
+void WriteLocationManager::Put(const std::string &write_session_id,
+                               std::string instance_id,
+                               std::vector<int64_t> &&keys,
+                               std::vector<std::string> &&location_ids,
+                               std::unordered_set<std::string> &&location_spec_names,
+                               std::vector<SubBlockBindingInfo> &&sub_block_bindings,
+                               std::vector<WriteLocationInfo::WriteKeyMetricInfo> &&key_metrics,
+                               int64_t write_timeout_seconds,
+                               CallBack callback) {
     KVCM_LOG_DEBUG("Putting session %s with %zu keys and %zu location_ids, timeout: %ld seconds",
                    write_session_id.c_str(),
                    keys.size(),
@@ -374,6 +394,7 @@ void WriteLocationManager::Put(const std::string &write_session_id,
     unit_ptr->callback = std::move(callback);
     unit_ptr->write_location_info.instance_id = std::move(instance_id);
     unit_ptr->write_location_info.keys = std::move(keys);
+    unit_ptr->write_location_info.key_metrics = std::move(key_metrics);
     unit_ptr->write_location_info.location_ids = std::move(location_ids);
     unit_ptr->write_location_info.location_spec_names = std::move(location_spec_names);
     unit_ptr->write_location_info.sub_block_bindings = std::move(sub_block_bindings);

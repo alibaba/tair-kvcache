@@ -117,6 +117,23 @@ std::string_view GetBatchSpecUri(const CacheLocation *location,
     return uri;
 }
 
+std::uint64_t GetLocationSpecSize(const CacheLocation &location, size_t index, std::string &scratch) {
+    std::uint64_t size = 0;
+    if (location.TryGetSpecSize(index, size)) {
+        return size;
+    }
+    StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUriView(index, scratch), "size", size);
+    return size;
+}
+
+std::uint64_t GetLocationBytes(const CacheLocation &location, std::string &scratch) {
+    std::uint64_t bytes = 0;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        bytes += GetLocationSpecSize(location, i, scratch);
+    }
+    return bytes;
+}
+
 MetaSearcher::StorageLocationExistResult
 CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vector<const CacheLocation *> &locations) {
     struct StorageBatch {
@@ -890,11 +907,36 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.retry_memory_bytes = cache_reclaimer_async_delete_config.free_busy_retry_memory_limit_bytes;
     }
     sub_block_bind_ok_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_bind_ok_count");
+    sub_block_bind_dup_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_bind_dup_count");
     sub_block_bind_skip_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_bind_skip_count");
     sub_block_fifo_evict_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_fifo_evict_count");
     sub_block_fifo_reclaim_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_fifo_reclaim_count");
     sub_block_query_hit_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_query_hit_count");
     sub_block_query_miss_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_query_miss_count");
+    write_commit_full_prefill_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_prefill_blocks");
+    write_commit_full_prefill_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_prefill_bytes");
+    write_commit_full_decode_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_decode_blocks");
+    write_commit_full_decode_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_decode_bytes");
+    write_commit_full_other_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_other_blocks");
+    write_commit_full_other_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_full_other_bytes");
+    write_commit_sub_prefill_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_prefill_blocks");
+    write_commit_sub_prefill_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_prefill_bytes");
+    write_commit_sub_decode_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_decode_blocks");
+    write_commit_sub_decode_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_decode_bytes");
+    write_commit_sub_other_blocks_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_other_blocks");
+    write_commit_sub_other_bytes_metric_ =
+        metrics_registry_->GetCounter("cache_manager.write_commit_sub_other_bytes");
 
     schedule_plan_executor_ = std::make_shared<SchedulePlanExecutor>(schedule_plan_executor_thread_count,
                                                                      meta_indexer_manager_,
@@ -2071,6 +2113,7 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
         sub_block_bind_skip_metric_ += bindings.size();
         return;
     }
+    const std::unordered_set<KeyType> initial_serving_keys = serving_keys;
     RequestContext bind_context(request_context->trace_id());
     KeyVector skipped_keys;
     for (const auto &binding : bindings) {
@@ -2131,6 +2174,16 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
             }
             sub_block_bind_ok_.fetch_add(additions.size(), std::memory_order_relaxed);
             sub_block_bind_ok_metric_ += additions.size();
+            size_t duplicate_count = 0;
+            for (const auto &entry : additions) {
+                if (!initial_serving_keys.count(entry.sub_key)) {
+                    ++duplicate_count;
+                }
+            }
+            if (duplicate_count != 0) {
+                sub_block_bind_dup_.fetch_add(duplicate_count, std::memory_order_relaxed);
+                sub_block_bind_dup_metric_ += duplicate_count;
+            }
         };
         if (pre_result.error_codes.size() == main_keys.size() && pre_properties.size() == main_keys.size() &&
             pre_result.error_codes[index] == EC_OK) {
@@ -2389,6 +2442,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     KeyVector new_keys;
     std::vector<std::string_view> new_location_spec_group_names;
     std::vector<std::string> new_keys_tiered_targets;
+    std::vector<WriteLocationManager::WriteLocationInfo::WriteKeyMetricInfo> key_metrics;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerFilterWriteCache);
     KeyVector query_keys = keys;
 
@@ -2528,6 +2582,31 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         }
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
     }
+    {
+        std::unordered_set<KeyType> sub_block_keys;
+        if (!skip_sub_blocks) {
+            for (const auto &binding : sub_block_bindings) {
+                sub_block_keys.insert(binding.sub_block_key);
+            }
+        }
+        key_metrics.reserve(new_keys.size());
+        std::string scratch;
+        for (size_t index = 0; index < new_keys.size(); ++index) {
+            WriteLocationManager::WriteLocationInfo::WriteKeyMetricInfo key_metric;
+            if (index < new_locations.size() && new_locations[index] != nullptr) {
+                key_metric.bytes = GetLocationBytes(*new_locations[index], scratch);
+                const auto cache_key_meta = new_locations[index]->cache_key_meta();
+                if (cache_key_meta == "P") {
+                    key_metric.origin =
+                        WriteLocationManager::WriteLocationInfo::WriteKeyOrigin::Prefill;
+                } else if (cache_key_meta == "D") {
+                    key_metric.origin = WriteLocationManager::WriteLocationInfo::WriteKeyOrigin::Decode;
+                }
+            }
+            key_metric.is_sub_block = sub_block_keys.count(new_keys[index]) != 0;
+            key_metrics.push_back(key_metric);
+        }
+    }
     std::vector<SubBlockBindingInfo> pending_bindings;
     std::vector<SubBlockBindingInfo> skipped_bindings;
     if (!sub_block_bindings.empty() && !skip_sub_blocks) {
@@ -2557,6 +2636,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::move(pending_bindings),
+        std::move(key_metrics),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
         [this, trace_id, instance_id, write_session_id](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
@@ -2775,6 +2855,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
                                      location_info.keys.size());
     }
     std::vector<KeyType> success_batch_keys;
+    std::vector<size_t> success_batch_key_indices;
     std::vector<std::string> success_batch_location_ids;
     std::vector<std::vector<MetaSearcher::LocationUpdateTask>> success_batch_update_tasks;
     CacheLocationDelRequest failed_del_request{.instance_id = instance_id, .delay = std::chrono::seconds(0)};
@@ -2783,6 +2864,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         if (IsIndexInMaskRange(success_block_mask, block_key_idx)) {
             // success
             success_batch_keys.push_back(location_info.keys[block_key_idx]);
+            success_batch_key_indices.push_back(block_key_idx);
             success_batch_location_ids.push_back(location_info.location_ids[block_key_idx]);
             MetaSearcher::LocationUpdateTask task{
                 .location_id = location_info.location_ids[block_key_idx],
@@ -2815,6 +2897,53 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         }
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchUpdateLocation);
+
+    const auto record_write_commit_metric = [&](const auto &key_metric) {
+        Counter *blocks = nullptr;
+        Counter *bytes = nullptr;
+        using WriteKeyOrigin = WriteLocationManager::WriteLocationInfo::WriteKeyOrigin;
+        if (key_metric.is_sub_block) {
+            switch (key_metric.origin) {
+            case WriteKeyOrigin::Prefill:
+                blocks = &write_commit_sub_prefill_blocks_metric_;
+                bytes = &write_commit_sub_prefill_bytes_metric_;
+                break;
+            case WriteKeyOrigin::Decode:
+                blocks = &write_commit_sub_decode_blocks_metric_;
+                bytes = &write_commit_sub_decode_bytes_metric_;
+                break;
+            case WriteKeyOrigin::Other:
+                blocks = &write_commit_sub_other_blocks_metric_;
+                bytes = &write_commit_sub_other_bytes_metric_;
+                break;
+            }
+        } else {
+            switch (key_metric.origin) {
+            case WriteKeyOrigin::Prefill:
+                blocks = &write_commit_full_prefill_blocks_metric_;
+                bytes = &write_commit_full_prefill_bytes_metric_;
+                break;
+            case WriteKeyOrigin::Decode:
+                blocks = &write_commit_full_decode_blocks_metric_;
+                bytes = &write_commit_full_decode_bytes_metric_;
+                break;
+            case WriteKeyOrigin::Other:
+                blocks = &write_commit_full_other_blocks_metric_;
+                bytes = &write_commit_full_other_bytes_metric_;
+                break;
+            }
+        }
+        ++*blocks;
+        *bytes += key_metric.bytes;
+    };
+    for (size_t i = 0; i < success_batch_key_indices.size() && i < out_batch_results.size(); ++i) {
+        if (!out_batch_results[i].empty() && out_batch_results[i][0] == ErrorCode::EC_OK) {
+            const size_t original_index = success_batch_key_indices[i];
+            if (original_index < location_info.key_metrics.size()) {
+                record_write_commit_metric(location_info.key_metrics[original_index]);
+            }
+        }
+    }
 
     if (!location_info.sub_block_bindings.empty()) {
         const std::unordered_set<KeyType> session_keys(location_info.keys.begin(), location_info.keys.end());

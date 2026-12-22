@@ -55,6 +55,17 @@ public:
     struct WriteLocationInfo {
         std::string instance_id;
         std::vector<int64_t> keys;
+        enum class WriteKeyOrigin : uint8_t {
+            Other = 0,
+            Prefill = 1,
+            Decode = 2,
+        };
+        struct WriteKeyMetricInfo {
+            uint64_t bytes{0};
+            WriteKeyOrigin origin{WriteKeyOrigin::Other};
+            bool is_sub_block{false};
+        };
+        std::vector<WriteKeyMetricInfo> key_metrics;
         std::vector<std::string> location_ids;
         std::unordered_set<std::string> location_spec_names;
         std::vector<SubBlockBindingInfo> sub_block_bindings;
@@ -89,6 +100,15 @@ public:
              std::vector<std::string> &&location_ids,
              std::unordered_set<std::string> &&location_spec_names,
              std::vector<SubBlockBindingInfo> &&sub_block_bindings,
+             int64_t write_timeout_seconds,
+             CallBack callback);
+    void Put(const std::string &write_session_id,
+             std::string instance_id,
+             std::vector<int64_t> &&keys,
+             std::vector<std::string> &&location_ids,
+             std::unordered_set<std::string> &&location_spec_names,
+             std::vector<SubBlockBindingInfo> &&sub_block_bindings,
+             std::vector<WriteLocationInfo::WriteKeyMetricInfo> &&key_metrics,
              int64_t write_timeout_seconds,
              CallBack callback);
     void Put(const std::string &write_session_id,

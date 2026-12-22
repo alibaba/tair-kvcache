@@ -326,6 +326,7 @@ public:
 
     void SetMaxSubBlocksPerMainBlock(size_t limit);
     uint64_t sub_block_bind_ok() const { return sub_block_bind_ok_.load(std::memory_order_relaxed); }
+    uint64_t sub_block_bind_dup() const { return sub_block_bind_dup_.load(std::memory_order_relaxed); }
     uint64_t sub_block_bind_skip() const { return sub_block_bind_skip_.load(std::memory_order_relaxed); }
     uint64_t sub_block_fifo_evict() const { return sub_block_fifo_evict_.load(std::memory_order_relaxed); }
     uint64_t sub_block_fifo_reclaim() const { return sub_block_fifo_reclaim_.load(std::memory_order_relaxed); }
@@ -581,17 +582,31 @@ private:
     // 无需清理
     std::atomic<size_t> max_sub_blocks_per_main_block_{0};
     std::atomic<uint64_t> sub_block_bind_ok_{0};
+    std::atomic<uint64_t> sub_block_bind_dup_{0};
     std::atomic<uint64_t> sub_block_bind_skip_{0};
     std::atomic<uint64_t> sub_block_fifo_evict_{0};
     std::atomic<uint64_t> sub_block_fifo_reclaim_{0};
     mutable std::atomic<uint64_t> sub_block_query_hit_{0};
     mutable std::atomic<uint64_t> sub_block_query_miss_{0};
     Counter sub_block_bind_ok_metric_;
+    Counter sub_block_bind_dup_metric_;
     Counter sub_block_bind_skip_metric_;
     Counter sub_block_fifo_evict_metric_;
     Counter sub_block_fifo_reclaim_metric_;
     mutable Counter sub_block_query_hit_metric_;
     mutable Counter sub_block_query_miss_metric_;
+    Counter write_commit_full_prefill_blocks_metric_;
+    Counter write_commit_full_prefill_bytes_metric_;
+    Counter write_commit_full_decode_blocks_metric_;
+    Counter write_commit_full_decode_bytes_metric_;
+    Counter write_commit_full_other_blocks_metric_;
+    Counter write_commit_full_other_bytes_metric_;
+    Counter write_commit_sub_prefill_blocks_metric_;
+    Counter write_commit_sub_prefill_bytes_metric_;
+    Counter write_commit_sub_decode_blocks_metric_;
+    Counter write_commit_sub_decode_bytes_metric_;
+    Counter write_commit_sub_other_blocks_metric_;
+    Counter write_commit_sub_other_bytes_metric_;
     OnInstanceRemovedFn on_instance_removed_;
     // 无需清理 - serialize recovery and cleanup; stop retry before locking.
     std::mutex recover_run_mutex_;

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <vector>
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/request_context.h"
+#include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/instance_group.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
@@ -248,6 +250,16 @@ protected:
         EXPECT_EQ(expected, Counter(values.front().second).Get()) << name;
     }
 
+    uint64_t LocationBytes(const CacheLocationView &location) {
+        uint64_t bytes = 0;
+        for (size_t index = 0; index < location.SpecCount(); ++index) {
+            uint64_t size = 0;
+            StandardUri::ExtractValidParamAs<uint64_t>(location.SpecUriString(index), "size", size);
+            bytes += size;
+        }
+        return bytes;
+    }
+
     RequestContext context_{"sub_block_test"};
     const std::string instance_ = "sub_blocks";
     std::unique_ptr<CacheManager> manager_;
@@ -360,6 +372,103 @@ TEST_F(SubBlockTest, ReadsPreserveCacheKeyMetaForMainAndSubBlocks) {
     ASSERT_EQ(1u, backend_query.matches.size());
     ASSERT_EQ(1u, backend_query.matches.front().locations.size());
     EXPECT_EQ("D", backend_query.matches.front().locations.front()->cache_key_meta());
+}
+TEST_F(SubBlockTest, WriteCommitMetricsTrackFullAndSubOrigins) {
+    const KeyVector keys{1001, 1002, 1003, 1004, 1101, 1102, 1103, 1104};
+    const std::vector<std::string> metas{"P", "D", "", "other", "P", "D", "", "other"};
+    const std::vector<SubBlockBindingInfo> bindings{{1001, 10, 1101},
+                                                    {1002, 20, 1102},
+                                                    {1003, 30, 1103},
+                                                    {1004, 40, 1104}};
+    auto [ec, write] = manager_->StartWriteCache(&context_,
+                                                 instance_,
+                                                 keys,
+                                                 {},
+                                                 {},
+                                                 60,
+                                                 0,
+                                                 std::nullopt,
+                                                 metas,
+                                                 {},
+                                                 bindings);
+    ASSERT_EQ(EC_OK, ec);
+    const auto &locations = write.locations().cache_locations_view();
+    ASSERT_EQ(keys.size(), locations.size());
+
+    std::array<uint64_t, 6> expected_bytes{};
+    for (size_t index = 0; index < locations.size(); ++index) {
+        EXPECT_EQ(metas[index], locations[index].cache_key_meta());
+        const bool is_sub_block = index >= 4;
+        const auto meta = locations[index].cache_key_meta();
+        const size_t origin = meta == "P" ? 0 : (meta == "D" ? 1 : 2);
+        expected_bytes[(is_sub_block ? 3 : 0) + origin] += LocationBytes(locations[index]);
+    }
+
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, write.write_session_id(), BlockMaskOffset{8}));
+    ExpectCounter("cache_manager.write_commit_full_prefill_blocks", 1);
+    ExpectCounter("cache_manager.write_commit_full_prefill_bytes", expected_bytes[0]);
+    ExpectCounter("cache_manager.write_commit_full_decode_blocks", 1);
+    ExpectCounter("cache_manager.write_commit_full_decode_bytes", expected_bytes[1]);
+    ExpectCounter("cache_manager.write_commit_full_other_blocks", 2);
+    ExpectCounter("cache_manager.write_commit_full_other_bytes", expected_bytes[2]);
+    ExpectCounter("cache_manager.write_commit_sub_prefill_blocks", 1);
+    ExpectCounter("cache_manager.write_commit_sub_prefill_bytes", expected_bytes[3]);
+    ExpectCounter("cache_manager.write_commit_sub_decode_blocks", 1);
+    ExpectCounter("cache_manager.write_commit_sub_decode_bytes", expected_bytes[4]);
+    ExpectCounter("cache_manager.write_commit_sub_other_blocks", 2);
+    ExpectCounter("cache_manager.write_commit_sub_other_bytes", expected_bytes[5]);
+}
+TEST_F(SubBlockTest, WriteCommitMetricsIgnoreFailedAndTimedOutWrites) {
+    auto [failed_ec, failed] = manager_->StartWriteCache(
+        &context_, instance_, {1201}, {}, {}, 60, 0, std::nullopt, {"P"}, {}, {});
+    ASSERT_EQ(EC_OK, failed_ec);
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, failed.write_session_id(), BlockMaskOffset{0}));
+
+    auto [timeout_ec, timeout] = manager_->StartWriteCache(
+        &context_, instance_, {1202}, {}, {}, 60, 0, std::nullopt, {"D"}, {}, {});
+    ASSERT_EQ(EC_OK, timeout_ec);
+    static_cast<void>(timeout);
+    manager_->write_location_manager_->session_id_map_.DropByExpirePoint(std::numeric_limits<int64_t>::max());
+
+    ExpectCounter("cache_manager.write_commit_full_prefill_blocks", 0);
+    ExpectCounter("cache_manager.write_commit_full_prefill_bytes", 0);
+    ExpectCounter("cache_manager.write_commit_full_decode_blocks", 0);
+    ExpectCounter("cache_manager.write_commit_full_decode_bytes", 0);
+    EXPECT_TRUE(WaitAbsent({1201, 1202}));
+}
+TEST_F(SubBlockTest, DuplicateSubBlockBindsCountOnlyExistingStorage) {
+    auto [seed_ec, seed] = manager_->StartWriteCache(&context_,
+                                                     instance_,
+                                                     {1301, 1302},
+                                                     {},
+                                                     {},
+                                                     60,
+                                                     0,
+                                                     std::nullopt,
+                                                     {"P", "P"},
+                                                     {},
+                                                     {{1301, 10, 1302}});
+    ASSERT_EQ(EC_OK, seed_ec);
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, seed.write_session_id(), BlockMaskOffset{2}));
+
+    auto [skipped_ec, skipped] = Start({1301, 1302}, {{1301, 10, 1302}});
+    ASSERT_EQ(EC_OK, skipped_ec);
+    ASSERT_TRUE(skipped.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, skipped.write_session_id(), BlockMaskOffset{0}));
+
+    auto [pending_ec, pending] = Start({1303, 1302}, {{1303, 20, 1302}}, {"F", "F"});
+    ASSERT_EQ(EC_OK, pending_ec);
+    ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, pending.write_session_id(), BlockMaskOffset{1}));
+
+    EXPECT_EQ(3u, manager_->sub_block_bind_ok());
+    EXPECT_EQ(2u, manager_->sub_block_bind_dup());
+    ExpectCounter("cache_manager.sub_block_bind_ok_count", 3);
+    ExpectCounter("cache_manager.sub_block_bind_dup_count", 2);
+    ExpectCounter("cache_manager.write_commit_sub_prefill_blocks", 1);
+    ExpectCounter("cache_manager.write_commit_sub_prefill_bytes",
+                  LocationBytes(seed.locations().cache_locations_view()[1]));
+    ExpectCounter("cache_manager.write_commit_sub_decode_blocks", 0);
+    ExpectCounter("cache_manager.write_commit_sub_decode_bytes", 0);
 }
 TEST_F(SubBlockTest, RuntimeDisableHidesBindingsAndStopsNewWork) {
     Write({1, 11}, {{1, 10, 11}});

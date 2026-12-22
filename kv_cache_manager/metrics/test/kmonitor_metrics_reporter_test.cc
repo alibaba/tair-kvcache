@@ -73,6 +73,9 @@ void CaptureSubBlockMetrics(kmonitor::MutableMetric *metric, const kmonitor::Met
     if (offset == std::string::npos) {
         offset = metric->metric_name_.find("cache_reclaimer.sub_block_");
     }
+    if (offset == std::string::npos) {
+        offset = metric->metric_name_.find("cache_manager.write_commit_");
+    }
     if (offset != std::string::npos) {
         EXPECT_EQ(kmonitor::GAUGE, metric->GetMetricType());
         EXPECT_TRUE(tags->GetTagsMap().empty());
@@ -373,11 +376,24 @@ TEST_F(KmonitorMetricsReporterTest, SubBlockCountersReportCumulativeValuesWithou
     ASSERT_TRUE(registry_manager_->Init());
     ASSERT_TRUE(cache_manager_->Init(2));
     std::map<std::string, double> expected{{"cache_manager.sub_block_bind_ok_count", 11},
+                                           {"cache_manager.sub_block_bind_dup_count", 2},
                                            {"cache_manager.sub_block_bind_skip_count", 3},
                                            {"cache_manager.sub_block_fifo_evict_count", 7},
                                            {"cache_manager.sub_block_fifo_reclaim_count", 5},
                                            {"cache_manager.sub_block_query_hit_count", 13},
                                            {"cache_manager.sub_block_query_miss_count", 2},
+                                           {"cache_manager.write_commit_full_prefill_blocks", 1},
+                                           {"cache_manager.write_commit_full_prefill_bytes", 101},
+                                           {"cache_manager.write_commit_full_decode_blocks", 2},
+                                           {"cache_manager.write_commit_full_decode_bytes", 102},
+                                           {"cache_manager.write_commit_full_other_blocks", 3},
+                                           {"cache_manager.write_commit_full_other_bytes", 103},
+                                           {"cache_manager.write_commit_sub_prefill_blocks", 4},
+                                           {"cache_manager.write_commit_sub_prefill_bytes", 104},
+                                           {"cache_manager.write_commit_sub_decode_blocks", 5},
+                                           {"cache_manager.write_commit_sub_decode_bytes", 105},
+                                           {"cache_manager.write_commit_sub_other_blocks", 6},
+                                           {"cache_manager.write_commit_sub_other_bytes", 106},
                                            {"cache_reclaimer.sub_block_cascade_reclaim_count", 17}};
     for (const auto &[name, value] : expected) {
         ASSERT_NE(nullptr, metrics_registry_->GetMetricsData(name)) << name;

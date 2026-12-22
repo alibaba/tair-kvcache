@@ -238,11 +238,24 @@ struct KmonitorMetricsReporter::Context {
     // cache manager
     DECLARE_METRICS(cache_manager, write_location_expire_size);
     DECLARE_METRICS(cache_manager, sub_block_bind_ok_count);
+    DECLARE_METRICS(cache_manager, sub_block_bind_dup_count);
     DECLARE_METRICS(cache_manager, sub_block_bind_skip_count);
     DECLARE_METRICS(cache_manager, sub_block_fifo_evict_count);
     DECLARE_METRICS(cache_manager, sub_block_fifo_reclaim_count);
     DECLARE_METRICS(cache_manager, sub_block_query_hit_count);
     DECLARE_METRICS(cache_manager, sub_block_query_miss_count);
+    DECLARE_METRICS(cache_manager, write_commit_full_prefill_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_full_prefill_bytes);
+    DECLARE_METRICS(cache_manager, write_commit_full_decode_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_full_decode_bytes);
+    DECLARE_METRICS(cache_manager, write_commit_full_other_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_full_other_bytes);
+    DECLARE_METRICS(cache_manager, write_commit_sub_prefill_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_sub_prefill_bytes);
+    DECLARE_METRICS(cache_manager, write_commit_sub_decode_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_sub_decode_bytes);
+    DECLARE_METRICS(cache_manager, write_commit_sub_other_blocks);
+    DECLARE_METRICS(cache_manager, write_commit_sub_other_bytes);
     DECLARE_METRICS(cache_manager_group, usage_ratio);
     DECLARE_METRICS(cache_manager_group, reference_capacity);
     DECLARE_METRICS(cache_manager_group, total_bytes_limit_enabled);
@@ -591,11 +604,24 @@ bool KmonitorMetricsReporter::InitMetrics() {
     // cache manager
     REGISTER_GAUGE_METRIC(cache_manager, write_location_expire_size);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_bind_ok_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_bind_dup_count);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_bind_skip_count);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_fifo_evict_count);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_fifo_reclaim_count);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_query_hit_count);
     REGISTER_GAUGE_METRIC(cache_manager, sub_block_query_miss_count);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_prefill_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_prefill_bytes);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_decode_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_decode_bytes);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_other_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_full_other_bytes);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_prefill_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_prefill_bytes);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_decode_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_decode_bytes);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_other_blocks);
+    REGISTER_GAUGE_METRIC(cache_manager, write_commit_sub_other_bytes);
     REGISTER_GAUGE_METRIC(cache_manager_group, usage_ratio);
     REGISTER_GAUGE_METRIC(cache_manager_group, reference_capacity);
     REGISTER_GAUGE_METRIC(cache_manager_group, total_bytes_limit_enabled);
@@ -1239,6 +1265,8 @@ void KmonitorMetricsReporter::ReportInterval() {
                                "cache_gc.event_report_delete_location_count");
         report_registry_metric(ctx_->cache_manager_sub_block_bind_ok_count_metrics.get(),
                                "cache_manager.sub_block_bind_ok_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_bind_dup_count_metrics.get(),
+                               "cache_manager.sub_block_bind_dup_count");
         report_registry_metric(ctx_->cache_manager_sub_block_bind_skip_count_metrics.get(),
                                "cache_manager.sub_block_bind_skip_count");
         report_registry_metric(ctx_->cache_manager_sub_block_fifo_evict_count_metrics.get(),
@@ -1249,6 +1277,30 @@ void KmonitorMetricsReporter::ReportInterval() {
                                "cache_manager.sub_block_query_hit_count");
         report_registry_metric(ctx_->cache_manager_sub_block_query_miss_count_metrics.get(),
                                "cache_manager.sub_block_query_miss_count");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_prefill_blocks_metrics.get(),
+                               "cache_manager.write_commit_full_prefill_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_prefill_bytes_metrics.get(),
+                               "cache_manager.write_commit_full_prefill_bytes");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_decode_blocks_metrics.get(),
+                               "cache_manager.write_commit_full_decode_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_decode_bytes_metrics.get(),
+                               "cache_manager.write_commit_full_decode_bytes");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_other_blocks_metrics.get(),
+                               "cache_manager.write_commit_full_other_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_full_other_bytes_metrics.get(),
+                               "cache_manager.write_commit_full_other_bytes");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_prefill_blocks_metrics.get(),
+                               "cache_manager.write_commit_sub_prefill_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_prefill_bytes_metrics.get(),
+                               "cache_manager.write_commit_sub_prefill_bytes");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_decode_blocks_metrics.get(),
+                               "cache_manager.write_commit_sub_decode_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_decode_bytes_metrics.get(),
+                               "cache_manager.write_commit_sub_decode_bytes");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_other_blocks_metrics.get(),
+                               "cache_manager.write_commit_sub_other_blocks");
+        report_registry_metric(ctx_->cache_manager_write_commit_sub_other_bytes_metrics.get(),
+                               "cache_manager.write_commit_sub_other_bytes");
     } while (false);
 
     do {
