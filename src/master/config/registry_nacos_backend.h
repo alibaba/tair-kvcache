@@ -28,6 +28,8 @@ private:
     using Table = std::map<std::string, Fields>;
     // Only acknowledged metadata is a valid precondition for the next write.
     Table confirmed_;
+    // Base version of a POST which might still arrive, by bucket.
+    std::map<size_t, std::string> pending_versions_;
     // A lost reply can leave the in-memory reference graph one commit behind.
     struct Registration {
         std::string group;
