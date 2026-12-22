@@ -322,6 +322,32 @@ public:
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
                                const LocationIdVector &metadata_source_ids = {});
+    struct PromoteReplicaTask {
+        std::string dst_location_id;
+        std::string src_location_id;
+        int64_t src_create_time = 0;
+        // 已搬迁的 spec，身份是 (name_id, uri) 二元组而非仅名称：源上同名但 URI 已变的
+        // spec 不是本次搬走的那一份，不能摘掉。
+        std::vector<LocationSpec> moved_specs;
+    };
+    struct PromoteReplicaResult {
+        // EC_OK：写入已确认。EC_TIMEOUT：modifier 已接受但发布未确认，写入可能已落地，
+        // 调用方必须保留副本。其他取值：写入未落地，可安全删除副本。
+        ErrorCode ec = EC_UNKNOWN;
+        // 源的全部 spec 都已搬走，源保持原样不动：副本已覆盖整个 block，源随后由
+        // prune/reclaim 收敛。调用方据此保持去重键粘性——源仍指向排空节点。
+        bool source_superseded = false;
+        // 本次写入之后源持有的 spec 数。被完全取代时源尚未删除，故仍为原数量。
+        size_t source_spec_count = 0;
+    };
+    // 每 key 一个 task。在同一次 RMW、同一分片锁内把副本提升为 SERVING 并从源上摘掉
+    // 已搬迁的 spec，因此读侧只会看到「完整源 + WRITING 副本」或「收窄源 + SERVING 副本」，
+    // 两者的 spec 并集都完整。源不匹配 id + create_time 时整个 task 失败，副本不提升。
+    // 不能用 MA_DELETE 表达「源被完全取代」：all-locations 路径下它删除整个 key。
+    ErrorCode BatchPromoteReplicaAndTrimSource(RequestContext *request_context,
+                                               const KeyVector &keys,
+                                               const std::vector<PromoteReplicaTask> &tasks,
+                                               std::vector<PromoteReplicaResult> &out_results);
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.
