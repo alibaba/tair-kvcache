@@ -948,14 +948,8 @@ void MetaServiceImpl::GetClusterInfo(RequestContext *request_context,
         return;
     }
 
-    if (!request->instance_id().empty() && !leader_elector_->IsLeader() &&
-        cache_manager_->RecordIdleDiscovery(request->instance_id()) != EC_OK) {
-        status->set_code(proto::meta::SERVICE_NOT_READY);
-        status->set_message("instance discovery temporarily unavailable");
-        request_context->set_status_code(status->code());
-        return;
-    }
-
+    // Discovery on followers does not renew an instance. Before allowing
+    // follower reads, account for their activity and in-flight work at removal.
     std::string self_node_id = leader_elector_->GetSelfNodeID();
     std::string leader_node_id = leader_elector_->GetLeaderNodeID();
 

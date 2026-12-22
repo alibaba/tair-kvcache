@@ -98,8 +98,13 @@ CacheManager::TrackIdleInstanceRequest(const std::string &instance_id, bool *clo
     return activity;
 }
 
-ErrorCode CacheManager::RecordIdleDiscovery(const std::string &instance_id) const {
-    return idle_redis_ ? idle_redis_->RecordDiscovery(instance_id) : EC_OK;
+bool CacheManager::CheckIdleReclaimWriter() const {
+    if (idle_redis_ && !idle_redis_->CanReclaim()) {
+        RecordIdleReclaimResult(metrics_registry_.get(), "observation_unavailable");
+        KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds, "idle reclaim cannot confirm leader or writer drain");
+        return false;
+    }
+    return idle_reclaim_running_.load();
 }
 
 void CacheManager::StartIdleInstanceReclaim() {
@@ -109,7 +114,9 @@ void CacheManager::StartIdleInstanceReclaim() {
     try {
         idle_reclaim_worker_ =
             LoopThread::CreateLoopThread([this] { RunIdleInstanceReclaim(); }, 1000000, "IdleInstanceGC", true);
-    } catch (const std::exception &e) { KVCM_LOG_WARN("failed to start idle instance reclaim worker: %s", e.what()); }
+    } catch (const std::exception &e) {
+        KVCM_LOG_WARN("failed to start idle instance reclaim worker: %s", e.what());
+    }
 }
 
 void CacheManager::JoinIdleInstanceReclaim() {
@@ -280,27 +287,14 @@ void CacheManager::RunIdleInstanceReclaim() {
     }
     RequestContext request_context("idle_instance_gc");
     std::vector<RegistryManager::IdleReclaimCandidate> candidates;
-    if (idle_redis_ || !idle_probe_) {
+    if (!idle_probe_) {
         candidates = registry_manager_->ListIdleReclaimCandidates();
     }
-    if (idle_redis_) {
-        std::unordered_set<std::string> ids;
-        for (const auto &[instance, group] : candidates) {
-            ids.insert(instance->instance_id());
-        }
-        std::vector<std::string> changed;
-        if (!idle_redis_->Refresh(ids, changed)) {
-            RecordIdleReclaimResult(metrics_registry_.get(), "observation_unavailable");
-            KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
-                                 "idle reclaim observation incomplete or writer draining");
-            candidates.clear();
-            if (idle_probe_ && idle_probe_->group) {
-                ResetIdleInstanceProbe();
-            }
-        }
-        for (const auto &id : changed) {
-            TrackIdleInstanceRequest(id, nullptr);
-        }
+    // Start the new leader's idle windows only after the previous writers drain.
+    // Pending removals already own their deletion IDs and can still resume.
+    if ((!candidates.empty() || (idle_probe_ && idle_probe_->group)) && !CheckIdleReclaimWriter()) {
+        candidates.clear();
+        ResetIdleInstanceProbe();
     }
     if (!idle_probe_) {
         for (const auto &pending : registry_manager_->ListRemovingInstanceInfos()) {
@@ -335,6 +329,11 @@ void CacheManager::RunIdleInstanceReclaim() {
 void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
                                              const IdleInstanceProbe &probe,
                                              std::shared_ptr<MetaIndexer> expected_indexer) {
+    // A scan can span many ticks. Recheck outside locks while local admission
+    // is still open. The checks below reject an intervening visit or demotion.
+    if (probe.group && !CheckIdleReclaimWriter()) {
+        return;
+    }
     const auto &id = probe.instance->instance_id();
     InstanceRemovalGuard removal_guard(*metrics_lifecycle_, id);
     if (!removal_guard.acquired() || !idle_reclaim_running_.load()) {
@@ -434,23 +433,11 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         }
     }
 
-    // Order a remote discovery against this decision outside the lifecycle lock.
-    if (probe.group && idle_redis_ && (!idle_redis_->Claim(id) || !idle_reclaim_running_.load())) {
-        RecordIdleReclaimResult(metrics_registry_.get(), "claim_rejected");
-        std::unique_lock lock(metrics_lifecycle_->mut_);
-        restore(true);
-        return;
-    }
     const auto ec = probe.group ? registry_manager_->BeginIdleInstanceRemoval(
                                       probe.instance, probe.group, StringUtil::GenerateRandomString(24))
                                 : registry_manager_->BeginRemoveInstance(request_context, id);
     const bool pending = ec == EC_OK || registry_manager_->GetRemovingInstanceInfo(id);
     gate.reopen = probe.group && !pending;
-    if (probe.group && idle_redis_ && (ec == EC_OK || !pending)) {
-        // The registry now fences registration, or the claim was aborted.
-        // Keep an uncertain write fenced until the next reconciliation.
-        idle_redis_->ReleaseClaim(id);
-    }
     if (ec != EC_OK) {
         if (pending) {
             RecordIdleReclaimResult(metrics_registry_.get(), "mark_failed");

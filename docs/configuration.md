@@ -422,7 +422,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 ## CacheManager Initial Config
 
-`instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。缺省和 `0` 关闭静默空实例回收。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。支持单进程内存协调，以及使用 Redis 选主并共享 Redis 注册表的主备部署。主备升级、异常退出和 Redis 分片限制见 [启用条件与判空规则](design/idle_empty_instance_gc.md)
+`instance_group.empty_instance_idle_timeout_seconds` 为非负整数，单位是秒。缺省和 `0` 关闭静默空实例回收。通过 `kvcm_ops create_instance_group` 或 `update_instance_group` 的 `--empty_instance_idle_timeout_seconds` 参数配置。更新时省略参数将保留当前值，指定 `0` 将关闭。支持单进程内存协调，以及使用 Redis 选主并共享 Redis 注册表的主备部署。主备模式下仅 Leader 收到的访问参与续期，发往 Follower 的 `GetClusterInfo` 无法保活。启用前请查看[部署要求](design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)和[已知限制](design/idle_empty_instance_gc.md#62-known-issues)。
 
 ```TEXT
 {

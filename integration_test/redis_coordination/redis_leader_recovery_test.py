@@ -132,7 +132,7 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             "location_spec_infos": [{"name": "tp0", "size": 1024}],
         }
 
-    def test_idle_reclaim_observes_follower_and_restarts_window_after_demotion(self):
+    def test_idle_reclaim_only_leader_discovery_renews_and_demotion_restarts_window(self):
         registry = self.redis.uri + "?cluster_name=" + self.CLUSTER
         for worker in (0, 1):
             self._start(worker, through_proxy=False, **{"kvcm.registry_storage.uri": registry})
@@ -141,14 +141,16 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         def call(worker, method, body, meta=False):
             result = self._post(worker, method, body, meta)
             self.assertEqual("OK", self._status(result), result)
+            return result
 
         call(0, "addStorage", {"storage": {
             "global_unique_name": "idle_nfs", "nfs": {"root_path": self.get_workdir() + "/"},
             "check_storage_available_when_open": False,
         }})
+        timeout = 3
         call(0, "createInstanceGroup", {"instance_group": {
             "name": "idle", "storage_candidates": ["idle_nfs"], "global_quota_group_name": "idle",
-            "max_instance_count": 8, "version": 1, "empty_instance_idle_timeout_seconds": 3,
+            "max_instance_count": 8, "version": 1, "empty_instance_idle_timeout_seconds": timeout,
             "quota": {"capacity": 1048576, "quota_config": [{"storage_type": 4, "capacity": 1048576}]},
             "cache_config": {
                 "reclaim_strategy": {"storage_unique_name": "idle_nfs", "reclaim_policy": 1,
@@ -167,29 +169,47 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
             key = f"kvcache_registry:{self.CLUSTER}:{instance}"
             return json.loads(self.redis.command("HGET", key, instance) or "{}")
 
+        self._wait(lambda: call(1, "getClusterInfo", {}, meta=True).get("leader_endpoint"))
         register(0, "silent")
+        register(0, "follower_only")
         register(0, "active")
         old = info("active")
 
         def discover():
-            call(1, "getClusterInfo", {}, meta=True)
-            call(1, "getClusterInfo", {"instance_id": "active"}, meta=True)
-            return not info("silent")
+            call(0, "getClusterInfo", {}, meta=True)
+            call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
+            result = call(1, "getClusterInfo", {"instance_id": "follower_only"}, meta=True)
+            self.assertEqual(self._node(0), result["leader_node_id"])
+            self.assertTrue(result.get("leader_endpoint"))
+            return not info("silent") and not info("follower_only")
 
         self._wait(discover)
         self.assertEqual(old, info("active"))
+        self.assertFalse(self.redis.keys("*:idle_activity"))
+        # Hold the new leader behind an undrained writer for a full timeout.
+        writers, = self.redis.keys("*:idle_writers")
+        self.redis.command("HSET", writers, "0", "draining")
         call(0, "updateLeaderElectorConfig", {"campaign_delay_time_ms": 10000})
         call(0, "leaderDemote", {})
         self._wait_ready(1)
         adopted = info("active")
         self.assertEqual(old["registration_id"], adopted["registration_id"])
         self.assertGreater(adopted["registration_epoch"], old["registration_epoch"])
-        time.sleep(1)
+        time.sleep(timeout + 1)
         self.assertEqual(adopted, info("active"))
-        self._wait(lambda: not info("active"))
+        released = time.monotonic()
+        self.assertEqual(1, self.redis.command("HDEL", writers, "0"))
+
+        def discover_from_old_leader():
+            result = call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
+            self.assertEqual(self._node(1), result["leader_node_id"])
+            return not info("active")
+
+        self._wait(discover_from_old_leader)
+        self.assertGreaterEqual(time.monotonic() - released, timeout)
         self.assertFalse(self.redis.command("EXISTS", "kvcache:instance_active:metadata"))
         self._wait(lambda: not self.redis.command("HEXISTS", f"kvcache_registry:{self.CLUSTER}:instance", "active"))
-        # A client can rediscover the leader before the next observation tick.
+        # Discovery stays available even after the instance has been removed.
         call(0, "getClusterInfo", {"instance_id": "active"}, meta=True)
         register(1, "active")
         self.assertNotEqual(old["registration_id"], info("active")["registration_id"])

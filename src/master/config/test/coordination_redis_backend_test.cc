@@ -52,9 +52,7 @@ CoordinationBackendTestConfig redis_backend_with_cluster_name_config{
             client.Close();
         }};
 
-INSTANTIATE_TEST_SUITE_P(CoordinationBackendRedisTest,
-                         CoordinationBackendTest,
-                         testing::Values(redis_backend_config));
+INSTANTIATE_TEST_SUITE_P(CoordinationBackendRedisTest, CoordinationBackendTest, testing::Values(redis_backend_config));
 
 INSTANTIATE_TEST_SUITE_P(CoordinationBackendRedisWithClusterNameTest,
                          CoordinationBackendTest,
@@ -101,7 +99,7 @@ protected:
     std::unique_ptr<CoordinationBackend> backend_with_cluster_;
 };
 
-TEST_F(CoordinationRedisClusterNameIsolationTest, IdleClaimOrdersDiscoveryAndWaitsForDrain) {
+TEST_F(CoordinationRedisClusterNameIsolationTest, IdleReclaimRequiresCurrentLeaseAndDrainedWriters) {
     auto backend = std::make_shared<CoordinationRedisBackend>();
     ASSERT_EQ(EC_OK, backend->Init(StandardUri::FromUri(kRedisUriWithClusterName)));
     using Action = CoordinationBackend::LeaseAction;
@@ -109,49 +107,25 @@ TEST_F(CoordinationRedisClusterNameIsolationTest, IdleClaimOrdersDiscoveryAndWai
     ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "A", Action::Acquire, 30000, epoch));
     RedisIdleReclaim first(backend, "lock", "A");
     RedisIdleReclaim second(backend, "lock", "B");
+    EXPECT_FALSE(second.Begin(epoch));
     ASSERT_TRUE(first.Begin(epoch));
-    std::vector<std::string> changed;
-    ASSERT_TRUE(first.Refresh({"x"}, changed));
-    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
-    ASSERT_TRUE(first.Refresh({"x", "other"}, changed));
-    const auto session = first.session_;
-    ASSERT_TRUE(first.Claim("x"));
-    EXPECT_EQ(EC_MISMATCH, second.RecordDiscovery("x"));
-    first.ReleaseClaim("x");
-    EXPECT_EQ(EC_OK, second.RecordDiscovery("x"));
-    ASSERT_TRUE(first.Refresh({"x", "other"}, changed));
-    EXPECT_EQ(session, first.session_);
-    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
-    ASSERT_TRUE(first.Refresh({"x"}, changed));
-    changed.clear();
-    ASSERT_EQ(EC_OK, second.RecordDiscovery("unknown"));
-    ASSERT_TRUE(first.Refresh({"x"}, changed));
-    EXPECT_TRUE(changed.empty());
-    ASSERT_EQ(EC_OK, second.RecordDiscovery("x"));
-    EXPECT_FALSE(first.Claim("x"));
-    ASSERT_TRUE(first.Refresh({"x"}, changed));
-    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
+    ASSERT_TRUE(first.CanReclaim());
+    RedisIdleReclaim other(backend, "lock", "A");
+    EXPECT_FALSE(other.Begin(epoch));
+    EXPECT_FALSE(other.CanReclaim());
+    ASSERT_TRUE(other.End());
+    EXPECT_TRUE(first.CanReclaim());
 
-    RedisClientExt client(StandardUri::FromUri(kRedisUriWithClusterName));
-    ASSERT_TRUE(client.Open());
-    ASSERT_EQ(EC_OK, client.RedisClient::Delete({first.keys_[2]})[0]);
-    EXPECT_FALSE(first.Refresh({"x"}, changed));
-    changed.clear();
-    ASSERT_TRUE(first.Refresh({"x"}, changed));
-    EXPECT_EQ((std::vector<std::string>{"x"}), changed);
     ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "A", Action::Release, 0, epoch));
+    EXPECT_FALSE(first.CanReclaim());
     ASSERT_EQ(EC_OK, backend->UpdateEpochLease("lock", "B", Action::Acquire, 30000, epoch));
     ASSERT_TRUE(second.Begin(epoch));
-    EXPECT_FALSE(first.Claim("x"));
-    EXPECT_FALSE(second.Refresh({"x"}, changed));
+    EXPECT_FALSE(first.CanReclaim());
+    EXPECT_FALSE(second.CanReclaim());
     ASSERT_TRUE(first.End());
-    ASSERT_TRUE(second.Refresh({"x"}, changed));
-    EXPECT_TRUE(second.Claim("x"));
-    first.ReleaseClaim("x"); // A late release must not undo the new leader's claim.
-    EXPECT_EQ(EC_MISMATCH, first.RecordDiscovery("x"));
-    ASSERT_TRUE(second.Refresh({}, changed));
-    EXPECT_EQ(EC_OK, first.RecordDiscovery("x"));
-    EXPECT_TRUE(second.End());
+    EXPECT_TRUE(second.CanReclaim());
+    ASSERT_TRUE(second.End());
+    EXPECT_FALSE(second.CanReclaim());
 }
 
 TEST_F(CoordinationRedisClusterNameIsolationTest, TestLockIsolation) {

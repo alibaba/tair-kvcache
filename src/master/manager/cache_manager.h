@@ -300,7 +300,6 @@ public:
         idle_redis_ = std::move(redis);
         idle_reclaim_supported_ = true;
     }
-    ErrorCode RecordIdleDiscovery(const std::string &instance_id) const;
     void StartIdleInstanceReclaim();
     void AllowIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(idle_reclaim_supported_); }
     void RequestStopIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(false); }
@@ -366,6 +365,7 @@ private:
     };
 
     void RememberIdleInstance(const InstanceInfoConstPtr &instance);
+    bool CheckIdleReclaimWriter() const;
     std::optional<IdleInstanceProbe> StartIdleInstanceProbe(RequestContext *request_context,
                                                             const InstanceInfoConstPtr &instance,
                                                             const std::shared_ptr<const InstanceGroup> &group);
