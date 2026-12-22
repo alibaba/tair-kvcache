@@ -15,20 +15,24 @@ using CheckLocDataExistFunc = std::function<bool(const CacheLocation &loc)>;
 
 class SelectLocationPolicy {
 public:
-    using IsDrainingSpecFunc = std::function<bool(DataStorageType, const LocationSpec &)>;
+    // 一次判定整个 location：返回是否有任一 spec 落在排空节点上；out_spec_flags 非空时
+    // 顺带填出每个 spec 的判定（长度恒为 SpecCount()），供合并按 spec 取用。
+    // 按 location 而非按 spec 调用，实现才能用 specs 批量接口：既不必逐 spec 深拷贝
+    // LocationSpec，也不必为每个 spec 单独发一次 URI 查询。
+    using IsDrainingLocationFunc =
+        std::function<bool(const CacheLocation &location, std::vector<bool> *out_spec_flags)>;
     // Read preference only: draining replicas remain valid for fallback and are not pruned.
-    void SetIsDrainingSpecFunc(IsDrainingSpecFunc check) { is_draining_spec_ = std::move(check); }
-    bool IsDrainingForRead(DataStorageType type, const LocationSpec &spec) const {
-        return is_draining_spec_ && is_draining_spec_(type, spec);
-    }
+    void SetIsDrainingLocationFunc(IsDrainingLocationFunc check) { is_draining_location_ = std::move(check); }
     bool IsDrainingForRead(const CacheLocation &location) const {
-        if (!is_draining_spec_)
+        return is_draining_location_ && is_draining_location_(location, nullptr);
+    }
+    // 合并用：一次取回该 location 每个 spec 的判定，避免逐 spec 调用。
+    bool DrainingSpecFlags(const CacheLocation &location, std::vector<bool> &out_flags) const {
+        if (!is_draining_location_) {
+            out_flags.assign(location.SpecCount(), false);
             return false;
-        for (size_t i = 0; i < location.SpecCount(); ++i) {
-            if (IsDrainingForRead(location.type(), location.CopyLocationSpec(i)))
-                return true;
         }
-        return false;
+        return is_draining_location_(location, &out_flags);
     }
 
     // for match : select best location
@@ -53,7 +57,7 @@ public:
     virtual ~SelectLocationPolicy() = default;
 
 private:
-    IsDrainingSpecFunc is_draining_spec_;
+    IsDrainingLocationFunc is_draining_location_;
 };
 
 class WeightSLPolicy : public SelectLocationPolicy {
