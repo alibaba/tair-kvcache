@@ -35,6 +35,8 @@ Instance Group 可以设置静默超时。只有 **Leader 在完整静默窗口�
 
 Admin proto 使用 `Int64Value` 区分缺省和显式 `0`。 [JSON 配置](../../src/master/config/instance_group.cc) · [Admin proto](../../src/master/protocol/protobuf/admin_service.proto) · [proto 转换](../../src/master/service/util/manager_message_proto_util.cc)
 
+[环境变量初始化](kvcm_env_startup_bootstrap.md#instance-group)支持在 `KVCM_INSTANCE_GROUP` 中指定该字段。普通启动只为新组设置超时。已有组可通过 `kvcm_ops update_instance_group` 单独调整，或在 `bootstrap --reconcile` 时显式指定。
+
 内置 `default` 组也默认关闭。要启用 7 天的静默窗口，可在 `kvcm_ops update_instance_group` 中指定 `--name default --empty_instance_idle_timeout_seconds 604800`。改为 `0` 即可关闭。旧版内置组可能缺少更新接口必填的 `reclaim_strategy.storage_unique_name`。显式调整超时时，工具会为只有一个存储候选且该字段为空的 `default` 组补上候选名称。
 
 每个启用的实例用 `steady_clock` 记录最近访问时间。观察到新注册、策略启用、组配置换版或实例恢复后，扫描器从当前时刻开始计时，留出一个完整窗口。最近访问只保存在运行时。扫描读取最新组配置，提交时检查实例记录和组配置是否仍匹配。 [组版本更新](../../src/master/config/registry_manager.cc)
