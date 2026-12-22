@@ -40,7 +40,8 @@ private:
     void DetectAvailableLoop(const std::string &trace_id);
 
 private:
-    client_t client_{nullptr};
+    // A delete pins the client for its batch even if Close unpublishes the backend.
+    std::shared_ptr<void> client_;
     MooncakeStorageSpec spec_;
     std::thread available_thread_;
 };

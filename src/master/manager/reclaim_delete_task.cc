@@ -82,8 +82,11 @@ struct TaskCompletion {
     PlanExecuteResult result;
     std::function<void(PlanExecuteResult)> done;
 
-    void FinishBatch(bool ok) {
+    void FinishBatch(bool ok, bool owner_changed = false) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (owner_changed) {
+            result = {EC_SERVICE_NOT_LEADER, "Delete owner changed"};
+        }
         if (!ok && result.status == EC_OK) {
             result = {EC_PARTIAL_OK, "reclaim delete or CAD failed", true};
         }
@@ -127,6 +130,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         , indexer(indexer)
         , task(request.free_busy)
         , reservation(request.reservation)
+        , generation(*request.generation)
         , instance(request.instance_id)
         , name(std::move(name))
         , completion(std::move(completion))
@@ -140,6 +144,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     const std::weak_ptr<MetaIndexer> indexer;
     const std::shared_ptr<FreeBusyTask> task;
     const std::shared_ptr<DeleteReservation> reservation;
+    const uint64_t generation;
     const std::string instance, name;
     const std::shared_ptr<TaskCompletion> completion;
     std::map<std::pair<int64_t, std::string>, SavedLocation> records;
@@ -151,6 +156,15 @@ struct Batch : std::enable_shared_from_this<Batch> {
     bool failed = false;
     bool holds_slot = false;
     bool retried_primary_read = false;
+    bool owner_changed = false;
+
+    bool Active() {
+        if (!executor.Deletes().Accepting(generation)) {
+            owner_changed = true;
+            return false;
+        }
+        return task->Active();
+    }
 
     void ReleaseSlot() {
         if (holds_slot) {
@@ -169,7 +183,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (reservation) {
             reservation->ReleaseStorage(name);
         }
-        completion->FinishBatch(ok && !failed);
+        completion->FinishBatch(ok && !failed, owner_changed);
     }
 
     // Also used by the executor's synchronous cancellation callback. Never issue metadata I/O here.
@@ -179,13 +193,14 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     void Stop(const char *reason, const char *detail) {
-        if (!task->Active()) {
+        if (!Active()) {
             Retain("cancelled");
             return;
         }
         ReleaseSlot();
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
+            owner_changed = true;
             Retain("instance_changed");
             return;
         }
@@ -199,7 +214,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     bool StopIfCancelledOrExpired(bool expired, const char *deadline_reason) {
-        if (!task->Active()) {
+        if (!Active()) {
             Retain("cancelled");
             return true;
         }
@@ -210,6 +225,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         // Backoff may outlive the original allocation. Filter stale targets before counting or deleting them.
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
+            owner_changed = true;
             Retain("instance_changed");
             return true;
         }
@@ -285,21 +301,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
             while (it != records.end() && it->first.first == keys[i]) {
                 const auto found = maps[i].find(it->first.second);
                 const auto loc = found == maps[i].end() ? nullptr : found->second;
-                const auto matches_saved = [&]() {
-                    const auto &original = *it->second.original;
-                    if (original.SpecCount() != loc->SpecCount()) {
-                        return false;
-                    }
-                    std::string before, now;
-                    for (size_t j = 0; j < original.SpecCount(); ++j) {
-                        if (original.SpecUriView(j, before) != loc->SpecUriView(j, now)) {
-                            return false;
-                        }
-                    }
-                    return true;
-                };
                 if (read.error_codes[i] == EC_NOENT || !loc || loc->status() != CacheLocationStatus::CLS_DELETING ||
-                    !matches_saved()) {
+                    !loc->Equals(*it->second.original)) {
                     it = records.erase(it);
                     continue;
                 }
@@ -321,6 +324,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         holds_slot = true;
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
+            owner_changed = true;
             Retain("instance_changed");
             return;
         }
@@ -344,59 +348,47 @@ struct Batch : std::enable_shared_from_this<Batch> {
 
     bool Cad(const ReclaimDeleteLocations &targets,
              const std::shared_ptr<MetaIndexer> &idx,
-             bool retry,
              bool storage_failed = false,
              bool retry_cad = true) {
-        if (!task->Active()) {
-            RecordRetained(*task->resources, "cancelled", targets.size());
-            return false;
-        }
-        if (meta->GetMetaIndexer(instance) != idx) {
-            RecordRetained(*task->resources, "instance_changed", targets.size());
-            return false;
-        }
-        const bool check_snapshot = retry || storage_failed;
         KeyVector keys;
         LocationIdsPerKey ids;
-        std::vector<std::vector<CacheLocationConstPtr>> expected;
-        std::vector<std::vector<MetaSearcher::LocationCADTask>> statuses;
+        LocationsPerKey expected;
         for (const auto &[key, loc] : targets) {
             if (keys.empty() || keys.back() != key) {
                 keys.push_back(key);
-                if (check_snapshot) {
-                    ids.emplace_back();
-                    expected.emplace_back();
-                } else {
-                    statuses.emplace_back();
-                }
+                ids.emplace_back();
+                expected.emplace_back();
             }
-            if (check_snapshot) {
-                ids.back().push_back(loc->id());
-                expected.back().push_back(loc);
-            } else {
-                statuses.back().push_back({loc->id(), CacheLocationStatus::CLS_DELETING});
-            }
+            ids.back().push_back(loc->id());
+            expected.back().push_back(loc);
         }
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
-        static const std::vector<std::vector<std::string>> kEmptyExpectedValues;
-        const auto ec = check_snapshot ? searcher.BatchDeleteLocations(&ctx,
-                                                                       keys,
-                                                                       ids,
-                                                                       results,
-                                                                       kEmptyExpectedValues,
-                                                                       /*adjust_storage_usage=*/true,
-                                                                       /*adjust_reclaimed_key_count=*/true,
-                                                                       /*maintenance_no_touch=*/false,
-                                                                       /*force_delete_on_noent=*/false,
-                                                                       &expected)
-                                       : searcher.BatchCADLocationStatus(&ctx, keys, statuses, results);
+        if (!Active()) {
+            RecordRetained(*task->resources, "cancelled", targets.size());
+            return false;
+        }
+        if (meta->GetMetaIndexer(instance) != idx) {
+            owner_changed = true;
+            RecordRetained(*task->resources, "instance_changed", targets.size());
+            return false;
+        }
+        const auto ec = searcher.BatchDeleteLocations(&ctx,
+                                                      keys,
+                                                      ids,
+                                                      results,
+                                                      {},
+                                                      /*adjust_storage_usage=*/true,
+                                                      /*adjust_reclaimed_key_count=*/true,
+                                                      /*maintenance_no_touch=*/false,
+                                                      /*force_delete_on_noent=*/false,
+                                                      &expected);
         DeleteSize cleared, skipped, unresolved;
         ReclaimDeleteLocations again;
         size_t pos = 0;
         for (size_t i = 0; i < keys.size(); ++i) {
-            const auto n = check_snapshot ? ids[i].size() : statuses[i].size();
+            const auto n = ids[i].size();
             for (size_t j = 0; j < n; ++j) {
                 const auto code = i < results.size() && j < results[i].size() ? results[i][j] : EC_ERROR;
                 const auto &loc = targets[pos++].second;
@@ -424,7 +416,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         if (!again.empty()) {
             // Recheck task ownership and the expected value on retry. Never send another Free here.
-            return Cad(again, idx, true, storage_failed, false) && !unresolved.locations && !skipped.locations;
+            return Cad(again, idx, storage_failed, false) && !unresolved.locations && !skipped.locations;
         }
         return !unresolved.locations && !skipped.locations && ec == EC_OK;
     }
@@ -480,7 +472,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
 
         const auto stop_reason = [&]() -> const char * {
-            if (!task->Active()) {
+            if (!Active()) {
                 return "cancelled";
             }
             return retry && Clock::now() >= deadline ? "dispatch_deadline" : nullptr;
@@ -490,8 +482,13 @@ struct Batch : std::enable_shared_from_this<Batch> {
         DataStorageDeleteResult reply;
         if (!uris_to_send.empty()) {
             const bool check_original = std::exchange(attempted, true) || HasControlBlock(original_backend);
-            auto can_send = [&] { return stop_reason() == nullptr; };
-            reply = storage->WithRegisteredBackend(name, [&](const auto &current) -> DataStorageDeleteResult {
+            const auto current = storage->GetDataStorageBackend(name);
+            auto can_send = [&] {
+                return task->Active() && executor.Deletes().Accepting(generation) &&
+                       meta->GetMetaIndexer(instance) == idx && storage->GetDataStorageBackend(name) == current &&
+                       (!retry || Clock::now() < deadline);
+            };
+            reply = [&]() -> DataStorageDeleteResult {
                 if (!current || (check_original && original_backend.lock() != current)) {
                     dispatch_failure_reason = !current ? "backend_unavailable" : "backend_changed";
                     return {};
@@ -513,8 +510,13 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 if (retry) {
                     options.retry_deadline = deadline;
                 }
+                if (meta->GetMetaIndexer(instance) != idx) {
+                    owner_changed = true;
+                    dispatch_failure_reason = "instance_changed";
+                    return {};
+                }
                 return current->Delete(uris_to_send, "location_del_task_trace", options);
-            });
+            }();
         }
         ReleaseSlot();
 
@@ -593,7 +595,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                          uint64_t wait,
                          const char *deadline_reason,
                          bool stop = false) {
-        if (!task->Active()) {
+        if (!Active()) {
             Retain("cancelled");
             return;
         }
@@ -645,7 +647,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
             records.erase(record_it);
             (storage_failed ? failed_targets : completed).emplace_back(key, loc);
         }
-        if (!completed.empty() && !Cad(completed, idx, retry)) {
+        if (!completed.empty() && !Cad(completed, idx)) {
             failed = true;
             KVCM_LOG_WARN("Reclaim CAD failed instance[%s] storage[%s] locations[%zu]",
                           instance.c_str(),
@@ -653,7 +655,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                           completed.size());
         }
         if (!failed_targets.empty()) {
-            Cad(failed_targets, idx, retry, /*storage_failed=*/true);
+            Cad(failed_targets, idx, /*storage_failed=*/true);
         }
         for (const auto &[reason, summary] : failed_specs) {
             const auto &[key, loc] = targets[summary.target];
@@ -702,6 +704,11 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
                                                 std::function<void(PlanExecuteResult)> complete) {
     ReclaimDeleteLocations locations;
     auto result = DoLocationDelTask(request, indexer, &locations);
+    if (result.status == EC_SERVICE_NOT_LEADER) {
+        request.free_busy->ReleaseUnused();
+        complete(std::move(result));
+        return;
+    }
     struct StorageGroup {
         ReclaimDeleteLocations locations;
         std::set<std::string> skipped;
@@ -796,7 +803,7 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
                               key,
                               loc->id().c_str());
             }
-            batch->Finish(batch->Cad(targets, indexer, /*retry=*/false, /*storage_failed=*/name.empty()));
+            batch->Finish(batch->Cad(targets, indexer, /*storage_failed=*/name.empty()));
             continue;
         }
         uint64_t bytes = 0;
@@ -808,7 +815,7 @@ void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &r
                           request.instance_id.c_str(),
                           name.c_str(),
                           targets.size());
-            batch->Cad(targets, indexer, /*retry=*/false, /*storage_failed=*/true);
+            batch->Cad(targets, indexer, /*storage_failed=*/true);
             batch->Finish(false);
             continue;
         }

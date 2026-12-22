@@ -33,7 +33,7 @@ bool MooncakeBackend::Available() { return IsOpen() && IsAvailable(); }
 
 double MooncakeBackend::GetStorageUsageRatio(const std::string &trace_id) const {
     MooncakeStoreStatus_t status;
-    auto ec = mooncake_client_get_store_status(client_, &status);
+    auto ec = mooncake_client_get_store_status(client_.get(), &status);
     if (ec != MOONCAKE_ERROR_OK) {
         KVCM_LOG_WARN("get store status failed, error: [%d]", ec);
         return 0.0;
@@ -59,18 +59,19 @@ ErrorCode MooncakeBackend::DoOpen(const StorageConfig &storage_config, const std
                               << "_" << rand_val;
 
     // 完成初始化 transfer engine, 并连接 master server
-    client_ = mooncake_client_create(regenerate_local_hostname.str().c_str(),
-                                     spec_.metadata_connstring().c_str(),
-                                     spec_.protocol().c_str(),
-                                     spec_.rdma_device().c_str(),
-                                     spec_.master_server_entry().c_str());
-    if (client_ == nullptr) {
+    auto client = mooncake_client_create(regenerate_local_hostname.str().c_str(),
+                                         spec_.metadata_connstring().c_str(),
+                                         spec_.protocol().c_str(),
+                                         spec_.rdma_device().c_str(),
+                                         spec_.master_server_entry().c_str());
+    if (client == nullptr) {
         KVCM_LOG_WARN("create mooncake client failed, regenerate_local_hostname: [%s], config: [%s]",
                       regenerate_local_hostname.str().c_str(),
                       spec_.ToString().c_str());
         return EC_ERROR;
     }
 
+    std::atomic_store(&client_, std::shared_ptr<void>(client, mooncake_client_destroy));
     SetOpen(true);
     available_thread_ = std::thread([this, trace_id]() { this->DetectAvailableLoop(trace_id); });
     KVCM_LOG_INFO("open mooncake backend success, config: [%s]", spec_.ToString().c_str());
@@ -84,10 +85,7 @@ ErrorCode MooncakeBackend::Close() {
         available_thread_.join();
     }
     KVCM_LOG_INFO("close mooncake backend");
-    if (client_) {
-        mooncake_client_destroy(client_);
-        client_ = nullptr;
-    }
+    std::atomic_store(&client_, std::shared_ptr<void>{});
     return EC_OK;
 };
 
@@ -113,15 +111,15 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> MooncakeBackend::Create(const 
 std::vector<ErrorCode> MooncakeBackend::Delete(const std::vector<DataStorageUri> &storage_uris,
                                                const std::string &trace_id,
                                                std::function<void()> cb) {
+    const auto client = std::atomic_load(&client_);
     std::vector<ErrorCode> result;
-    for (int i = 0; i < storage_uris.size(); i++) {
-        MooncakeDataStorageItem item = MooncakeDataStorageItem::FromUri(storage_uris[i]);
-        ErrorCode_t err = mooncake_client_remove(client_, item.key.c_str());
-        if (err != MOONCAKE_ERROR_OK) {
-            KVCM_LOG_WARN("mooncake remove item failed, key: [%s], error: [%d]", item.key.c_str(), err);
-            result.push_back(EC_ERROR);
-        } else {
-            result.push_back(EC_OK);
+    if (!client) {
+        result.assign(storage_uris.size(), EC_ERROR);
+    } else {
+        for (const auto &uri : storage_uris) {
+            MooncakeDataStorageItem item = MooncakeDataStorageItem::FromUri(uri);
+            ErrorCode_t err = mooncake_client_remove(client.get(), item.key.c_str());
+            result.push_back(err == MOONCAKE_ERROR_OK ? EC_OK : EC_ERROR);
         }
     }
     if (cb) {
@@ -133,7 +131,7 @@ std::vector<bool> MooncakeBackend::Exist(const std::vector<DataStorageUri> &stor
     std::vector<bool> result;
     for (int i = 0; i < storage_uris.size(); i++) {
         MooncakeDataStorageItem item = MooncakeDataStorageItem::FromUri(storage_uris[i]);
-        ErrorCode_t err = mooncake_client_query(client_, item.key.c_str());
+        ErrorCode_t err = mooncake_client_query(client_.get(), item.key.c_str());
         if (err == MOONCAKE_ERROR_OK) {
             result.push_back(true);
         } else if (err == MOONCAKE_ERROR_OBJECT_NOT_FOUND) {
@@ -156,7 +154,7 @@ void MooncakeBackend::DetectAvailableLoop(const std::string &trace_id) {
             if (!IsOpen()) {
                 return;
             }
-            auto ec = mooncake_client_get_store_status(client_, &status);
+            auto ec = mooncake_client_get_store_status(client_.get(), &status);
             if (ec != MOONCAKE_ERROR_OK) {
                 KVCM_LOG_WARN("get store status failed, error: [%d]", ec);
             } else if (status.healthy) {

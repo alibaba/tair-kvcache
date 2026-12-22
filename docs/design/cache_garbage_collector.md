@@ -59,7 +59,7 @@ V1 采用“以固定间隔扫完一轮，再休眠固定时间”的简单策�
 - 数据已经释放，只缺最终 CAD；
 - URI 空间已经被其他数据复用。
 
-后两种情况下盲目重试物理删除可能造成 UAF。安全恢复依赖 storage URI version/epoch 和后端原子校验，因此长期 DELETING 是已知场景，但不进入 V1。
+后两种情况下盲目重试物理删除可能造成 UAF。安全恢复依赖 storage URI version/epoch 和后端原子校验，因此 V1 跳过长期 DELETING。后续版本对明确支持幂等删除的后端增加了恢复路径，详见[残留 CLS_DELETING 清理设计](cache_gc_deleting_location_cleanup.md)。
 
 ### 1.3 V1 取舍
 

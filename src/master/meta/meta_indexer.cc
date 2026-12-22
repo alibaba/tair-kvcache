@@ -2706,6 +2706,14 @@ size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetM
 
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
 
+bool MetaIndexer::SyncDeletingLocations(RequestContext *request_context,
+                                        const KeyVector &keys,
+                                        const LocationIdsPerKey &location_ids,
+                                        const std::vector<std::vector<std::string>> &expected_values,
+                                        std::vector<std::vector<ErrorCode>> &confirmed) noexcept {
+    return backend_manager_->SyncDeletingLocations(request_context, keys, location_ids, expected_values, confirmed);
+}
+
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,
                                        const LocationIdsPerKey &location_ids) noexcept {

@@ -68,6 +68,7 @@ using StorageProbeKey = std::tuple<std::string_view, DataStorageType>;
 enum class CandidateReason {
     kOrphanWriting,
     kStorageMissing,
+    kStaleDeleting,
     kEventReportStaleSnapshot,
     kEventReportDownHost,
     kEventReportRecoveryAbsentHost,
@@ -79,6 +80,8 @@ const char *CandidateReasonName(CandidateReason reason) {
         return kOrphanWritingReason;
     case CandidateReason::kStorageMissing:
         return kStorageMissingReason;
+    case CandidateReason::kStaleDeleting:
+        return "stale_deleting";
     case CandidateReason::kEventReportDownHost:
         return kEventReportDownHostReason;
     case CandidateReason::kEventReportRecoveryAbsentHost:
@@ -95,31 +98,21 @@ int CandidatePriority(CandidateReason reason) {
         return 0;
     case CandidateReason::kStorageMissing:
         return 1;
-    case CandidateReason::kEventReportDownHost:
+    case CandidateReason::kStaleDeleting:
         return 2;
-    case CandidateReason::kEventReportRecoveryAbsentHost:
+    case CandidateReason::kEventReportDownHost:
         return 3;
-    case CandidateReason::kEventReportStaleSnapshot:
+    case CandidateReason::kEventReportRecoveryAbsentHost:
         return 4;
+    case CandidateReason::kEventReportStaleSnapshot:
+        return 5;
     }
-    return 5;
+    return 6;
 }
 
 bool IsEventReportReason(CandidateReason reason) {
     return reason == CandidateReason::kEventReportStaleSnapshot || reason == CandidateReason::kEventReportDownHost ||
            reason == CandidateReason::kEventReportRecoveryAbsentHost;
-}
-
-CandidateReason EventReportTokenReason(const EventReportBackend::MaintenanceCleanupToken &token) {
-    switch (token.reason) {
-    case EventReportBackend::MaintenanceCleanupReason::kStaleSnapshot:
-        return CandidateReason::kEventReportStaleSnapshot;
-    case EventReportBackend::MaintenanceCleanupReason::kDownHost:
-        return CandidateReason::kEventReportDownHost;
-    case EventReportBackend::MaintenanceCleanupReason::kRecoveryAbsentHost:
-        return CandidateReason::kEventReportRecoveryAbsentHost;
-    }
-    return CandidateReason::kEventReportStaleSnapshot;
 }
 
 const char *MaintenanceUnknownReasonName(EventReportBackend::MaintenanceProbeUnknownReason reason) {
@@ -359,7 +352,7 @@ void CacheGarbageCollector::ResetWorkerState() noexcept {
 ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
                                                          InstanceScanEntry &entry,
                                                          MaintenanceScanBatch &out,
-                                                         bool single_action) {
+                                                         size_t max_actions) {
     out.Clear();
     auto &buffer = entry.buffered_scan;
     if (buffer.keys.empty()) {
@@ -385,9 +378,10 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
     out.next_cursor = buffer.next_cursor;
     size_t location_count = 0;
     std::set<KeyType> event_report_keys;
-    // RunOneTick already checked the inflight limit. With only one free slot,
-    // don't consume a slice that could need both kinds of delete action.
-    std::optional<bool> event_report_action;
+    // Do not consume the first target of a new action without a free request slot.
+    constexpr unsigned kOrdinary = 1u, kReplay = 2u, kEventReport = 4u;
+    unsigned actions = 0;
+    size_t action_count = 0;
     while (entry.buffered_key_index < buffer.keys.size() && out.keys.size() < config_.scan_batch_size &&
            location_count < config_.scan_batch_size) {
         if (stop_requested_.load(std::memory_order_acquire)) {
@@ -405,8 +399,15 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
             const bool is_event_report = config_.event_report_cleanup_enabled && location &&
                                          location->status() == CLS_SERVING &&
                                          IsEventReportStorageType(location->type());
-            if (single_action && event_report_action.has_value() && event_report_action.value() != is_event_report) {
-                break;
+            const unsigned action = is_event_report                                  ? kEventReport
+                                    : location && location->status() == CLS_DELETING ? kReplay
+                                                                                     : kOrdinary;
+            if (!(actions & action)) {
+                if (action_count == max_actions) {
+                    break;
+                }
+                actions |= action;
+                ++action_count;
             }
             if (is_event_report) {
                 if (event_report_keys.count(key) == 0 &&
@@ -415,7 +416,6 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
                 }
                 event_report_keys.insert(key);
             }
-            event_report_action = is_event_report;
             slice.insert(locations.extract(locations.begin()));
             ++location_count;
         }
@@ -487,7 +487,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
 
         MaintenanceScanBatch batch;
         const std::string scan_cursor = entry.cursor;
-        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch, remaining == 1);
+        ErrorCode ec = GetNextMaintenanceBatch(*indexer, entry, batch, std::min<size_t>(remaining, 3));
         if (ec != EC_OK) {
             RecordOperationError("scan");
             ++entry.scan_failure_count;
@@ -533,6 +533,15 @@ void CacheGarbageCollector::RunOneTick() noexcept {
             if (request_targets.empty()) {
                 return false;
             }
+            auto record_throttle = [&] {
+                for (const auto &[reason, count] : reason_counts) {
+                    RecordCandidateDropped(reason, "inflight_limit", count);
+                }
+            };
+            if (!schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive)) {
+                record_throttle();
+                return false;
+            }
             InflightDelete tracked_action;
             try {
                 // Prepare the tracking record before SubmitAsync. Pending-set insertion still allocates after
@@ -549,6 +558,7 @@ void CacheGarbageCollector::RunOneTick() noexcept {
             try {
                 request.reservation = schedule_plan_executor_->Deletes().TryReserve(DeleteSource::GC, request.demand);
                 if (!request.reservation) {
+                    record_throttle();
                     return false;
                 }
                 request.demand = {};
@@ -623,14 +633,18 @@ void CacheGarbageCollector::RunOneTick() noexcept {
             return true;
         };
 
-        std::vector<PendingLocationKey> physical_targets;
-        for (size_t i = 0; i < actions.executor_request.block_keys.size(); ++i) {
-            for (const auto &location_id : actions.executor_request.location_ids[i]) {
-                physical_targets.push_back({instance_id, actions.executor_request.block_keys[i], location_id});
-            }
-        }
-        submit_and_track(
-            actions.executor_request, std::move(physical_targets), "physical_delete", actions.executor_reason_counts);
+        auto submit_physical =
+            [&](CacheLocationDelRequest &request, const char *name, const std::map<std::string, size_t> &counts) {
+                std::vector<PendingLocationKey> targets;
+                for (size_t i = 0; i < request.block_keys.size(); ++i) {
+                    for (const auto &id : request.location_ids[i]) {
+                        targets.push_back({instance_id, request.block_keys[i], id});
+                    }
+                }
+                submit_and_track(request, std::move(targets), name, counts);
+            };
+        submit_physical(actions.executor_request, "physical_delete", actions.executor_reason_counts);
+        submit_physical(actions.deleting_request, "stale_deleting", actions.deleting_reason_counts);
 
         std::vector<PendingLocationKey> event_report_targets;
         for (size_t i = 0; i < actions.event_report_request.block_keys.size(); ++i) {
@@ -639,20 +653,10 @@ void CacheGarbageCollector::RunOneTick() noexcept {
                     {instance_id, actions.event_report_request.block_keys[i], target.location_id});
             }
         }
-        if (!event_report_targets.empty() &&
-            !schedule_plan_executor_->Deletes().RemainingRequests(DeleteSource::GC, adaptive)) {
-            for (const auto &targets : actions.event_report_request.targets) {
-                for (const auto &target : targets) {
-                    RecordCandidateDropped(
-                        CandidateReasonName(EventReportTokenReason(target.cleanup_token)), "inflight_limit", 1);
-                }
-            }
-        } else {
-            submit_and_track(actions.event_report_request,
-                             std::move(event_report_targets),
-                             "event_report_metadata",
-                             actions.event_report_reason_counts);
-        }
+        submit_and_track(actions.event_report_request,
+                         std::move(event_report_targets),
+                         "event_report_metadata",
+                         actions.event_report_reason_counts);
         UpdateInflightDeleteMetrics();
         if (scan_completed) {
             LogInstanceScanSummary(entry);
@@ -931,6 +935,17 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     actions.executor_request.instance_id = instance_id;
     actions.executor_request.authoritative_read = true;
     actions.event_report_request.instance_id = instance_id;
+    auto &replay = actions.deleting_request;
+    replay.instance_id = instance_id;
+    replay.authoritative_read = true;
+    replay.replay_deleting = true;
+    replay.demand.adaptive = demand.adaptive;
+    replay.demand.scale = demand.scale;
+    if (group && group->cache_config() && group->cache_config()->reclaim_strategy()) {
+        replay.delay = std::chrono::milliseconds(
+            std::max<int32_t>(0, group->cache_config()->reclaim_strategy()->delay_before_delete_ms()));
+    }
+    SchedulePlanExecutor::DeleteBackendCache replay_backends;
 
     if (instance_id.empty() || batch.keys.size() != batch.locations.size() ||
         batch.keys.size() != batch.location_results.size()) {
@@ -974,6 +989,17 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             }
 
             const CandidateKey candidate_key{batch.keys[i], location_id};
+            if (location->status() == CLS_DELETING) {
+                if (group && !pending_locations_.count({instance_id, batch.keys[i], location_id}) &&
+                    !schedule_plan_executor_->IsLocationDeleteActive(instance_id, batch.keys[i], location_id) &&
+                    schedule_plan_executor_->CanReplayDelete(*location, replay_backends)) {
+                    candidates.emplace(candidate_key,
+                                       DeleteCandidate{.location = location,
+                                                       .expected_location_value = location->ToJsonString(),
+                                                       .reason = CandidateReason::kStaleDeleting});
+                }
+                continue;
+            }
             if (IsOrphanWriting(location_id, *location, now_us)) {
                 if (copy_fence != copy_fences.end() && copy_fence->second.ProtectsTarget(location_id)) {
                     continue;
@@ -1363,6 +1389,19 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             });
             event_report_selected_keys.insert(block_key);
             ++actions.event_report_reason_counts[CandidateReasonName(candidate.reason)];
+        } else if (candidate.reason == CandidateReason::kStaleDeleting) {
+            if (!add_candidate(replay.demand)) {
+                continue;
+            }
+            // Same priority candidates are ordered by (key, id).
+            if (replay.block_keys.empty() || replay.block_keys.back() != block_key) {
+                replay.block_keys.push_back(block_key);
+                replay.location_ids.emplace_back();
+                replay.expected_location_values.emplace_back();
+            }
+            replay.location_ids.back().push_back(location_id);
+            replay.expected_location_values.back().push_back(candidate.expected_location_value);
+            ++actions.deleting_reason_counts[CandidateReasonName(candidate.reason)];
         } else {
             if (!add_candidate(actions.executor_request.demand)) {
                 continue;

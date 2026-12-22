@@ -235,6 +235,12 @@ public:
 
     // Synchronously flush pending writes for the given keys to persistent storage.
     bool Sync(const KeyVector &keys) noexcept;
+    // Replay only. Memory-primary backup barriers alone do not confirm individual writes.
+    bool SyncDeletingLocations(RequestContext *request_context,
+                               const KeyVector &keys,
+                               const LocationIdsPerKey &location_ids,
+                               const std::vector<std::vector<std::string>> &expected_values,
+                               std::vector<std::vector<ErrorCode>> &confirmed) noexcept;
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;
