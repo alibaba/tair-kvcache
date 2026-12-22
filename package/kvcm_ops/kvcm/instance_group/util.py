@@ -331,18 +331,24 @@ class CacheConfig(JsonData):
     def __init__(self,
                  data_storage_strategy: str = "CPS_PREFER_3FS",
                  reclaim_strategy: ReclaimStrategy = ReclaimStrategy(),
-                 meta_indexer_config: MetaIndexerConfig = MetaIndexerConfig()):
+                 meta_indexer_config: MetaIndexerConfig = MetaIndexerConfig(),
+                 migration_config: dict = None):
         self._data_storage_strategy = data_storage_strategy
         self._reclaim_strategy = reclaim_strategy
         self._meta_indexer_config = meta_indexer_config
+        # UpdateInstanceGroup replaces the whole group. Keep migration settings opaque to the CLI.
+        self._migration_config = migration_config
         self.check()
 
     def to_json_data(self) -> dict:
-        return {
+        data = {
             "reclaim_strategy": self._reclaim_strategy.to_json_data(),
             "data_storage_strategy": self._data_storage_strategy,
             "meta_indexer_config": self._meta_indexer_config.to_json_data()
         }
+        if self._migration_config is not None:
+            data["migration_config"] = self._migration_config
+        return data
 
     def check(self) -> bool:
         _data_storage_strategy = self._data_storage_strategy.upper()
@@ -367,7 +373,7 @@ class CacheConfig(JsonData):
             reclaim_strategy = ReclaimStrategy.from_json_data(json_data["reclaim_strategy"])
         if JsonData.expect_exist("meta_indexer_config", json_data, dict):
             meta_indexer_config = MetaIndexerConfig.from_json_data(json_data["meta_indexer_config"])
-        return cls(data_storage_strategy, reclaim_strategy, meta_indexer_config)
+        return cls(data_storage_strategy, reclaim_strategy, meta_indexer_config, json_data.get("migration_config"))
 
 
 # Aligned with server-side StringUtil::ParseBucketBoundaries: comma separated,

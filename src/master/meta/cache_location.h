@@ -23,7 +23,7 @@
 #include "src/master/common/error_code.h"
 #include "src/master/common/kv_meta_constants.h"
 #include "src/master/data_storage/common_define.h"
-#include "src/master/meta/spec_storage/location_spec_storage.h"
+#include "src/master/data_storage/location_spec_storage.h"
 
 namespace kv_cache_manager {
 
