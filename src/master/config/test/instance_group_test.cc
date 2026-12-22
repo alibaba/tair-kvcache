@@ -168,7 +168,14 @@ TEST_F(InstanceGroupTest, JsonRoundTripWithoutBuckets) {
         "global_quota_group_name": "default",
         "max_instance_count": 10,
         "quota": {"capacity": 1024},
-        "cache_config": {"meta_indexer_config": {"max_key_count": 1000, "mutex_shard_num": 16, "batch_key_size": 32, "persist_meta_data_interval_time_ms": 1000, "meta_storage_backend_config": {"storage_type": "local"}}},
+        "cache_config": {
+            "reclaim_strategy": {"storage_unique_name": "local"},
+            "cache_prefer_strategy": 2,
+            "meta_indexer_config": {
+                "max_key_count": 1000, "mutex_shard_num": 16, "batch_key_size": 32,
+                "persist_meta_data_interval_time_ms": 1000, "meta_storage_backend_config": {"storage_type": "local"}
+            }
+        },
         "version": 1
     })";
 

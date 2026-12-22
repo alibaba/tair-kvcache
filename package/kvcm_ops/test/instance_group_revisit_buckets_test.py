@@ -215,6 +215,19 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
 
 
 class UpdateInstanceGroupTest(unittest.TestCase):
+    def test_disable_idle_reclaim_on_legacy_default_group(self):
+        response = _get_response()
+        group = response["instance_group"]
+        group["name"] = "default"
+        group["cache_config"]["reclaim_strategy"]["storage_unique_name"] = ""
+        argv = ["prog", "--name", "default", "--empty_instance_idle_timeout_seconds", "0"]
+        with patch("sys.argv", argv), patch.object(update_instance_group, "http_post") as post:
+            post.side_effect = [response, {"header": {"status": {"code": "OK"}}}]
+            update_instance_group.main()
+            updated = post.call_args_list[1].args[2]["instance_group"]
+            self.assertEqual("0", updated["empty_instance_idle_timeout_seconds"])
+            self.assertEqual("nfs_01", updated["cache_config"]["reclaim_strategy"]["storage_unique_name"])
+
     def test_update_preserves_memory_primary(self):
         response = _get_response()
         storage = response["instance_group"]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]

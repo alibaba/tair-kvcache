@@ -46,6 +46,7 @@ static const std::string DEFAULT_STARTUP_CONFIG = R"(
         },
         "cache_config": {
             "reclaim_strategy": {
+                "storage_unique_name": "nfs_01",
                 "reclaim_policy": 1,
                 "trigger_strategy": {
                     "used_percentage": 0.8
