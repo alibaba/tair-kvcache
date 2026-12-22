@@ -191,7 +191,7 @@ void ReplicationTrigger::Start() {
     if (!running_.compare_exchange_strong(expected, true)) {
         return; // already running
     }
-    RegisterReplicaTerminalCallback();
+    RegisterReplicaMarkReleaseCallback();
     // 先刷新一次再进周期循环，避免启动后第一秒读路径看到的还是空快照。
     RefreshDrainingSnapshot();
     snapshot_loop_ = LoopThread::CreateLoopThread(
@@ -215,7 +215,7 @@ void ReplicationTrigger::Stop() {
         return; // not running
     }
     if (migration_manager_ != nullptr) {
-        migration_manager_->SetReplicaTerminalFailureCallback(nullptr);
+        migration_manager_->SetReplicaMarkReleaseCallback(nullptr);
     }
     if (snapshot_loop_ != nullptr) {
         snapshot_loop_->Stop();
@@ -230,15 +230,15 @@ void ReplicationTrigger::Stop() {
     KVCM_LOG_INFO("ReplicationTrigger stopped");
 }
 
-void ReplicationTrigger::RegisterReplicaTerminalCallback() {
+void ReplicationTrigger::RegisterReplicaMarkReleaseCallback() {
     if (migration_manager_ == nullptr) {
         return;
     }
     std::weak_ptr<ReplicationTrigger> weak_self = weak_from_this();
-    migration_manager_->SetReplicaTerminalFailureCallback([weak_self](const std::string &instance_id,
-                                                                      int64_t block_key,
-                                                                      const std::string &src_location_id,
-                                                                      uint64_t generation) {
+    migration_manager_->SetReplicaMarkReleaseCallback([weak_self](const std::string &instance_id,
+                                                                  int64_t block_key,
+                                                                  const std::string &src_location_id,
+                                                                  uint64_t generation) {
         if (auto self = weak_self.lock()) {
             self->EraseDedup(instance_id, block_key, src_location_id, generation);
         }
@@ -424,11 +424,16 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         int64_t deadline_ms = 0;
         bool wants_task = false;
         DedupKey key; // 锁外构造并算好哈希，临界区内不再分配、不再做字符串哈希
+        // 落在排空节点上的 spec 下标。只有这些 spec 需要搬迁，其余 spec 留在源 location。
+        std::vector<std::uint32_t> moved_spec_indexes;
         ReplicationTask task;
         EnqueueResult result = EnqueueResult::kDuplicate;
     };
     std::vector<Admission> admissions;
     admissions.reserve(candidates.size());
+    // 逐候选复用的暂存缓冲：capacity 跨候选、跨 storage 保留，未通过窗口检查的候选
+    // 不产生任何分配。通过者才拷入 Admission，而那批候选本来就要深拷贝源快照。
+    std::vector<std::uint32_t> draining_indexes;
 
     for (const auto &[storage_name, indexes] : by_storage) {
         // 每个候选一段 [begin, end) 的 spec 区间；两条查询路径共用后面的「解析 -1 + 取最小」逻辑。
@@ -489,13 +494,15 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         for (std::size_t r = 0; r < indexes.size(); ++r) {
             const auto &candidate = candidates[indexes[r]];
             int64_t deadline_ms = 0;
+            draining_indexes.clear();
             for (std::size_t u = ranges[r].first; u < ranges[r].second; ++u) {
                 if (deadlines[u] == 0) {
                     continue; // 该 spec 所在节点未排空
                 }
+                draining_indexes.push_back(static_cast<std::uint32_t>(u - ranges[r].first));
                 // -1 表示正在排空但后端无法给出截止时间，用本地首次观察时刻兜底。
                 const int64_t resolved = deadlines[u] > 0 ? deadlines[u] : candidate.first_seen_ms + fallback_grace_ms_;
-                // 取最小非零截止时间：本次复制要读全部源 spec，最早排空的节点先退出，
+                // 取最小非零截止时间：本次复制要读全部被搬迁的 spec，最早排空的节点先退出，
                 // 窗口由它约束；取 max 会放行「最早源已来不及读完」的复制。
                 deadline_ms = deadline_ms == 0 ? resolved : std::min(deadline_ms, resolved);
             }
@@ -511,6 +518,7 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
             admission.candidate_index = indexes[r];
             admission.storage_name = std::string_view(storage_name);
             admission.deadline_ms = deadline_ms;
+            admission.moved_spec_indexes = draining_indexes;
             admission.key = MakeDedupKey(instance_id, candidate.block_key, candidate.location->id());
             admissions.push_back(std::move(admission));
         }
@@ -563,10 +571,12 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         task.deadline_ms = admission.deadline_ms;
         task.enqueue_time_ms = enqueue_ms;
         task.trace_id = trace_id;
-        const std::size_t spec_count = candidate.location->SpecCount();
-        task.src_specs.reserve(spec_count);
-        for (std::size_t i = 0; i < spec_count; ++i) {
-            task.src_specs.push_back(candidate.location->CopyLocationSpec(i));
+        // 只搬迁排空节点上的 spec，健康节点上的 spec 留在源 location。复制完成后
+        // MigrationManager 在同一次元数据写里提升副本并从源上摘掉已搬迁的 spec，
+        // 因此源与副本的 spec 并集始终完整。
+        task.src_specs.reserve(admission.moved_spec_indexes.size());
+        for (const std::uint32_t index : admission.moved_spec_indexes) {
+            task.src_specs.push_back(candidate.location->CopyLocationSpec(index));
         }
         task.src_create_time = candidate.location->create_time();
     }
@@ -656,7 +666,10 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                             admission.result == EnqueueResult::kAccepted ? "enqueued" : "queue_or_dedup_capacity");
                 writer.Key("deadline_ms");
                 writer.Int64(admission.deadline_ms);
+                // 两个集合都记：source_specs 是整个 location，moved_specs 是实搬子集，
+                // 二者之比即放大倍数，现场据此核对收窄是否生效。
                 AuditSpecs(writer, "source_specs", *candidate.location);
+                AuditSpecs(writer, "moved_specs", admission.task.src_specs);
             });
     }
 }
