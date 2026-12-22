@@ -2802,7 +2802,10 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy = genSelectLocationPolicy(request_context,
+                                          instance_id,
+                                          /*allow_unavailable_storages=*/false,
+                                          /*for_read=*/false);
     if (!policy) {
         return EC_ERROR;
     }
@@ -2968,7 +2971,10 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy = genSelectLocationPolicy(request_context,
+                                          instance_id,
+                                          /*allow_unavailable_storages=*/false,
+                                          /*for_read=*/false);
     if (!policy) {
         return EC_ERROR;
     }
@@ -6147,16 +6153,27 @@ ErrorCode CacheManager::DoCleanup() {
 
 std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(RequestContext *request_context,
                                                                             const std::string &instance_id,
-                                                                            bool allow_unavailable_storages) const {
+                                                                            bool allow_unavailable_storages,
+                                                                            bool for_read) const {
     const auto &trace_id = request_context->trace_id();
+    const auto storage_manager = registry_manager_->data_storage_manager();
+    const auto all_storages = storage_manager->GetAllStorageNames();
+    const auto all_available_storages = storage_manager->GetAvailableStorages();
     const auto configure_read_preference =
-        [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
-            // 按 storage 归并：一次请求内，同一 storage 的全部候选只问后端一次。
-            // 后端可能用锁保护自己的缓存节点态并以共享快照返回，逐 location 调用会把
-            // 「取快照」的固定开销（加锁、共享所有权计数、结果分配）放大到候选数量级；
-            // 而 specs 接口本就接受多个 storage 并逐 spec 展平，正是为批量设计的。
-            // policy 每请求新建、只在顺序循环中使用，故 backend 记忆化无需加锁。
-            policy->SetClassifyDrainingBatchFunc(
+        [&](std::unique_ptr<SelectLocationPolicy> policy) -> std::unique_ptr<SelectLocationPolicy> {
+        if (!for_read ||
+            std::none_of(all_available_storages.begin(), all_available_storages.end(), [](const auto &backend) {
+                return IsTairMempoolStorageType(backend->GetType()) && backend->HasDrainingNodes();
+            })) {
+            return policy;
+        }
+        // 按 storage 归并：一次请求内，同一 storage 的全部候选只问后端一次。
+        // 后端可能用锁保护自己的缓存节点态并以共享快照返回，逐 location 调用会把
+        // 「取快照」的固定开销（加锁、共享所有权计数、结果分配）放大到候选数量级；
+        // 而 specs 接口本就接受多个 storage 并逐 spec 展平，正是为批量设计的。
+        // policy 每请求新建、只在顺序循环中使用，故 backend 记忆化无需加锁。
+        policy
+            ->SetClassifyDrainingBatchFunc(
                 [storage_manager, backends = std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>>{}](
                     const std::vector<const CacheLocation *> &locations,
                     std::vector<std::vector<bool>> &out_flags) mutable {
@@ -6252,10 +6269,8 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
                         }
                     }
                 });
-            return policy;
-        };
-    auto all_storages = registry_manager_->data_storage_manager()->GetAllStorageNames();
-    auto all_available_storages = registry_manager_->data_storage_manager()->GetAvailableStorages();
+        return policy;
+    };
     if (all_available_storages.size() >= all_storages.size()) {
         return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }

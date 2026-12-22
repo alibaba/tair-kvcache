@@ -35,6 +35,7 @@ public:
         classify_draining_batch_ = std::move(classify);
     }
     bool WantsDrainingPreclassify() const { return static_cast<bool>(classify_draining_batch_); }
+    bool HasDrainingReadPreference() const { return is_draining_location_ || classify_draining_batch_; }
     // 在候选全集已知处调用一次，把判定缓存到本 policy；之后两个访问器只读缓存。
     void PreclassifyDraining(const std::vector<const CacheLocation *> &locations);
 

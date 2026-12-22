@@ -82,7 +82,7 @@ const std::vector<bool> *SelectLocationPolicy::EnsureDrainingFlags(const CacheLo
 }
 
 bool SelectLocationPolicy::IsDrainingForRead(const CacheLocation &location) const {
-    if (!classify_draining_batch_ && !is_draining_location_) {
+    if (!HasDrainingReadPreference()) {
         return false;
     }
     const std::vector<bool> *flags = EnsureDrainingFlags(location);
@@ -90,7 +90,7 @@ bool SelectLocationPolicy::IsDrainingForRead(const CacheLocation &location) cons
 }
 
 bool SelectLocationPolicy::DrainingSpecFlags(const CacheLocation &location, std::vector<bool> &out_flags) const {
-    if (!classify_draining_batch_ && !is_draining_location_) {
+    if (!HasDrainingReadPreference()) {
         out_flags.assign(location.SpecCount(), false);
         return false;
     }

@@ -6392,6 +6392,37 @@ TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
     }
 }
 
+TEST_F(MetaSearcherTest, PrefixPreclassifiesOnlyServingLocationsInTheMetadataPrefix) {
+    const auto make_location = [](const char *id, CacheLocationStatus status) {
+        return std::make_shared<CacheLocation>(id,
+                                               status,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               1,
+                                               std::vector<LocationSpec>{{"tp0", "pace://storage/location"}});
+    };
+    const KeyVector keys{62890, 62891, 62892};
+    const auto serving = make_location("serving", CLS_SERVING);
+    const auto writing = make_location("writing", CLS_WRITING);
+    const auto tail = make_location("tail", CLS_SERVING);
+    CacheLocationMapVector maps{{{"serving", serving}, {"writing", writing}}, {{"tail", tail}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {keys.front(), keys.back()}, maps, properties).ec);
+
+    StaticWeightSLPolicy policy;
+    std::vector<std::string> classified;
+    policy.SetClassifyDrainingBatchFunc([&classified](const auto &locations, auto &flags) {
+        for (const auto *location : locations) {
+            classified.push_back(location->id());
+            flags.emplace_back(location->SpecCount(), false);
+        }
+    });
+    CacheLocationVector matches;
+    ASSERT_EQ(EC_OK, meta_searcher_->PrefixMatch(request_context_.get(), keys, BlockMask{}, matches, &policy));
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ("serving", matches.front()->id());
+    EXPECT_THAT(classified, ElementsAre("serving"));
+}
+
 TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
     StaticWeightSLPolicy policy;
     policy.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
