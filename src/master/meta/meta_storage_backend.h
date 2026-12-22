@@ -492,7 +492,8 @@ public:
         return EC_UNIMPLEMENTED;
     }
 
-    // Persistent backends must opt in with a scan that covers the entire instance.
+    // MetaStorageBackendManager selects supported backends. Local uses ListKeys
+    // for the whole instance. Redis backends override this to validate scan continuity.
     virtual ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
                                            const std::string &cursor,
                                            std::string &next_cursor,

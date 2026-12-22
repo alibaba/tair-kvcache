@@ -28,6 +28,7 @@ namespace kv_cache_manager {
 namespace {
 constexpr int kIdleReclaimLogPeriodSeconds = 10;
 constexpr auto kPendingProbeBackoff = std::chrono::seconds(30);
+constexpr auto kPendingCommitBackoff = std::chrono::seconds(10);
 
 void RecordIdleReclaimResult(MetricsRegistry *registry, const char *result) noexcept {
     try {
@@ -435,13 +436,18 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         }
     }
 
-    const auto ec = probe.group ? registry_manager_->BeginIdleInstanceRemoval(
-                                      probe.instance, probe.group, StringUtil::GenerateRandomString(24))
+    // The first probe still holds the serving record, which has no removal ID.
+    const auto removal_id = probe.group ? StringUtil::GenerateRandomString(24) : probe.instance->idle_removal_id();
+    const auto defer_rescan = [&] {
+        idle_pending_retry_after_[removal_id] = std::chrono::steady_clock::now() + kPendingCommitBackoff;
+    };
+    const auto ec = probe.group ? registry_manager_->BeginIdleInstanceRemoval(probe.instance, probe.group, removal_id)
                                 : registry_manager_->BeginRemoveInstance(request_context, id);
     const bool pending = ec == EC_OK || registry_manager_->GetRemovingInstanceInfo(id);
     gate.reopen = probe.group && !pending;
     if (ec != EC_OK) {
         if (pending) {
+            defer_rescan();
             RecordIdleReclaimResult(metrics_registry_.get(), "mark_failed");
             KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
                                  "idle instance reclaim failed, instance[%s] stage[mark] ec[%d]",
@@ -453,12 +459,15 @@ void CacheManager::CommitIdleInstanceRemoval(RequestContext *request_context,
         return;
     }
     searcher.reset();
+    // Pending blocks registration and the removal guard excludes another delete.
+    // Only the indexer can be restored here, under MetaIndexerManager's own locks.
     if (!can_continue()) {
         restore(false);
         return;
     }
     const auto retire_ec = indexer->Retire();
     if (retire_ec != EC_OK) {
+        defer_rescan();
         const bool restored = meta_indexer_manager_->RestoreMetaIndexer(id, indexer);
         RecordIdleReclaimResult(metrics_registry_.get(), "retire_failed");
         KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,

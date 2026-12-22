@@ -343,6 +343,8 @@ private:
         bool acquired_ = false;
     };
 
+    // Only the table and admitted requests may hold long-lived strong references.
+    // Extra owners look like in-flight requests and prevent reclamation.
     struct IdleInstanceActivity {
         std::mutex mutex;
         InstanceInfoConstPtr instance;

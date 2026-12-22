@@ -1327,7 +1327,7 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     EXPECT_FALSE(std::static_pointer_cast<CacheManager::IdleInstanceActivity>(visit)->observing.load());
 }
 
-TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffOnlyAfterFailedProbes) {
+TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffBeforeRescanButNotRegistryCompletion) {
     class PendingBackend : public MetaLocalBackend {
     public:
         int syncs = 0;
@@ -1366,23 +1366,43 @@ TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffOnlyAfterFailedProbes) {
 
     cache_manager_->EnableIdleInstanceReclaim();
     cache_manager_->AllowIdleInstanceReclaim();
-    const auto expect_backoff = [&] {
+    const auto expect_backoff = [&](int seconds) {
         const auto before = std::chrono::steady_clock::now();
         const int syncs = probe->syncs;
         cache_manager_->RunIdleInstanceReclaim();
         auto &retry = cache_manager_->idle_pending_retry_after_.at("remove-1");
-        EXPECT_GE(retry, before + std::chrono::seconds(30));
-        EXPECT_LE(retry, std::chrono::steady_clock::now() + std::chrono::seconds(30));
+        EXPECT_GE(retry, before + std::chrono::seconds(seconds));
+        EXPECT_LE(retry, std::chrono::steady_clock::now() + std::chrono::seconds(seconds));
         cache_manager_->RunIdleInstanceReclaim();
         EXPECT_EQ(syncs + 1, probe->syncs);
         retry = {};
     };
-    expect_backoff(); // SyncAll failed.
+    expect_backoff(30); // SyncAll failed.
     probe->sync_ok = true;
-    expect_backoff(); // Scan timed out.
+    expect_backoff(30); // Scan timed out.
     probe->scan_result = EC_OK;
-    expect_backoff(); // Residual key.
+    expect_backoff(30); // Residual key.
     probe->nonempty = false;
+
+    struct FailFirstMark : FailFinalIndexDeleteRegistryBackend {
+        bool fail_mark = true;
+        ErrorCode UpsertField(const std::string &key,
+                              const std::string &field,
+                              const std::string &value) noexcept override {
+            return std::exchange(fail_mark, false) ? EC_IO_ERROR : RegistryLocalBackend::UpsertField(key, field, value);
+        }
+    };
+    registry_manager_->storage_ = std::make_unique<FailFirstMark>();
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->Init(StandardUri::FromUri("local://?cluster_name=test")));
+    expect_backoff(10); // Mark failed.
+    {
+        Stub stub;
+        stub.set(ADDR(MetaIndexer, Retire), remove_instance_retire_stub::Fail);
+        expect_backoff(10);
+    }
+    cache_manager_->RunIdleInstanceReclaim(); // Final directory deletion failed.
+    ASSERT_TRUE(registry_manager_->IsInstanceRemovalRetired(id));
+    EXPECT_TRUE(cache_manager_->idle_pending_retry_after_.empty());
     cache_manager_->RunIdleInstanceReclaim();
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
     EXPECT_TRUE(cache_manager_->idle_pending_retry_after_.empty());
