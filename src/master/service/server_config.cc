@@ -25,6 +25,8 @@ namespace kv_cache_manager {
 
 namespace {
 
+constexpr size_t kMaxReplicationMembers = 6;
+
 bool ParseUint32Setting(const std::string &value, uint32_t &out) {
     try {
         std::size_t parsed_length = 0;
@@ -155,7 +157,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          for (size_t start = 0; start < value.size();) {
              const auto end = value.find(',', start);
              auto endpoint = value.substr(start, end == std::string::npos ? end : end - start);
-             if (members.size() == 6 || !ValidReplicationMemberEndpoint(endpoint) ||
+             if (members.size() == kMaxReplicationMembers || !ValidReplicationMemberEndpoint(endpoint) ||
                  !endpoints.insert(endpoint).second || end == value.size() - 1) return false;
              members.push_back(std::move(endpoint));
              if (end == std::string::npos) break;
@@ -167,7 +169,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.meta_replication.local_slot", [](const std::string &value, ServerConfig *config) {
          uint64_t slot = 0;
-         if (!ParseUint64Setting(value, slot) || slot >= 6) return false;
+         if (!ParseUint64Setting(value, slot) || slot >= kMaxReplicationMembers) return false;
          config->meta_replication_local_slot_ = static_cast<uint32_t>(slot);
          return true;
      }},
@@ -958,13 +960,16 @@ std::string ServerConfig::MetaReplicationStorageDirectory() const {
 bool ServerConfig::Check() {
     if (MetaReplicationMulti() || meta_replication_local_slot_) {
         const auto count = meta_replication_members_.size();
-        if (!meta_replication_enabled_ || (count != 4 && count != 6) || !meta_replication_local_slot_ ||
-            *meta_replication_local_slot_ >= count || !meta_replication_peer_endpoint_.empty() ||
-            !meta_recovery_enabled_ || meta_replication_worker_count_ < count - 1 || advertised_host_.empty() ||
+        if (!meta_replication_enabled_ || count < 2 || count > kMaxReplicationMembers ||
+            !meta_replication_local_slot_ || *meta_replication_local_slot_ >= count ||
+            !meta_replication_peer_endpoint_.empty() || !meta_recovery_enabled_ ||
+            meta_replication_worker_count_ < count - 1 || advertised_host_.empty() ||
             meta_replication_members_[*meta_replication_local_slot_] !=
                 advertised_host_ + ":" + std::to_string(GetServiceRpcPort())) {
-            fprintf(stderr, "Invalid metadata replication topology: expected 4 or 6 members, matching local slot, "
-                            "recovery enabled, one worker per peer, and no single-peer endpoint\n");
+            fprintf(stderr,
+                    "Invalid metadata replication topology: expected 2 to %zu members, matching local slot, "
+                    "recovery enabled, at least one worker per peer, and no single-peer endpoint\n",
+                    kMaxReplicationMembers);
             return false;
         }
     }

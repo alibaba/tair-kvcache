@@ -109,7 +109,7 @@ void EncodeProgress(const MetadataReplicationController::Progress &progress, Res
 } // namespace
 
 struct MetadataReplicationController::Impl {
-    static constexpr uint32_t kMaxTopologySlot = 5;
+    static constexpr uint32_t kMaxTopologyMembers = 6;
     static constexpr size_t kMaxTopologyIdBytes = 1024;
 
     struct PeerTransport {
@@ -287,7 +287,7 @@ struct MetadataReplicationController::Impl {
                options.worker_count <= 64 && options.max_batch_records > 0 && options.max_batch_records <= 65536 &&
                options.max_batch_bytes > 0 && options.max_batch_bytes <= (8u << 20) && options.rpc_timeout_ms > 0 &&
                options.retry_interval_ms > 0 && options.topology_id.size() <= kMaxTopologyIdBytes &&
-               (!options.local_slot || (*options.local_slot <= kMaxTopologySlot && !options.topology_id.empty()));
+               (!options.local_slot || (*options.local_slot < kMaxTopologyMembers && !options.topology_id.empty()));
     }
 
     void SetTarget(const SourceStream &stream, wire::OpenSessionRequest &request) const {
@@ -1116,15 +1116,16 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
     const bool multi = !options.source_peers.empty();
     if (!impl_->ValidOptions() || identity.source_id.empty() || identity.leader_epoch == 0 || impl_->stopped.load() ||
         (!multi && (options.peer_endpoint.empty() || options.local_slot.has_value())) ||
-        (multi && (options.topology_id.empty() || !options.peer_endpoint.empty() || options.source_peers.size() < 2 ||
-                   options.source_peers.size() > 5 || options.worker_count < options.source_peers.size()))) {
+        (multi && (options.topology_id.empty() || !options.peer_endpoint.empty() ||
+                   options.source_peers.size() >= Impl::kMaxTopologyMembers ||
+                   options.worker_count < options.source_peers.size()))) {
         return false;
     }
     std::vector<std::shared_ptr<Impl::PeerTransport>> peers;
     std::unordered_set<std::string> endpoints;
     std::unordered_set<uint32_t> slots;
     for (const auto &peer : options.source_peers) {
-        if (peer.slot > Impl::kMaxTopologySlot || peer.slot == options.local_slot || peer.endpoint.empty() ||
+        if (peer.slot >= Impl::kMaxTopologyMembers || peer.slot == options.local_slot || peer.endpoint.empty() ||
             !endpoints.insert(peer.endpoint).second || !slots.insert(peer.slot).second) {
             return false;
         }

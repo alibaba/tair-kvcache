@@ -68,6 +68,31 @@ TEST_F(ServerConfigTest, MetadataReplicationRequiresExplicitBootstrapAndRedis) {
     EXPECT_FALSE(config.Check());
 }
 
+TEST_F(ServerConfigTest, StaticReplicationTopologyAcceptsOneToFiveStandbys) {
+    auto settings = ReplicationSettings();
+    settings.erase("kvcm.meta_replication.peer_endpoint");
+    auto &members = settings["kvcm.meta_replication.members"];
+    members = "node0:6380";
+    settings["kvcm.meta_replication.local_slot"] = "0";
+    settings["kvcm.service.advertised_host"] = "node0";
+    settings["kvcm.service.rpc_port"] = "6380";
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_FALSE(config.Check());
+
+    for (unsigned standbys = 1; standbys <= 5; ++standbys) {
+        SCOPED_TRACE(standbys);
+        members += ",node" + std::to_string(standbys) + ":6380";
+        settings["kvcm.meta_replication.worker_count"] = std::to_string(standbys);
+        ASSERT_TRUE(config.Parse("", settings));
+        ASSERT_TRUE(config.Check());
+        EXPECT_EQ(standbys + 1, config.MetaReplicationMembers().size());
+    }
+    members += ",node6:6380";
+    settings["kvcm.meta_replication.worker_count"] = "6";
+    EXPECT_FALSE(config.Parse("", settings));
+}
+
 TEST_F(ServerConfigTest, MetadataReplicationValidatesStaticMultiStandbyTopology) {
     auto settings = ReplicationSettings();
     settings.erase("kvcm.meta_replication.peer_endpoint");

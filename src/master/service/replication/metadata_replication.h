@@ -111,7 +111,7 @@ public:
         uint64_t recovery_bytes_per_second = 64u << 20;
         std::string recovery_target_directory;
         uint64_t recovery_min_free_bytes = 0;
-        // 仅供多备发送层使用；恢复和交接接入之前，Server 不配置此字段。
+        // 固定成员模式下除本机外的所有节点，与 peer_endpoint 互斥。
         std::vector<SourcePeer> source_peers;
         std::optional<uint32_t> local_slot;
         std::string topology_id;

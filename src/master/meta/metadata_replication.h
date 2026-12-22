@@ -121,7 +121,7 @@ public:
         size_t max_bytes = 64u << 20;
         size_t max_instances = 1024;
         size_t max_batch_bytes = 4u << 20;
-        // 0 保留单备行为；多备按每条 lane 的有界 slot 管理消费进度。
+        // peer_endpoint 模式为 0；固定成员模式为每条 lane 的备机消费槽位数（1～5）。
         uint32_t consumer_slots = 0;
     };
 

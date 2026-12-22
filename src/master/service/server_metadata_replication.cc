@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cinttypes>
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <utility>
 
 #include "src/master/common/loop_thread.h"
@@ -49,6 +51,42 @@ std::string EncodeHandoffPositions(std::vector<std::pair<std::string, std::vecto
         result += ';';
     }
     return result;
+}
+
+// A fallback may lose a suffix of each lane, but must not resurrect writes the failed primary never inherited.
+bool IsReplicaPrefix(std::string_view applied, std::string_view inherited) {
+    if (applied.empty()) {
+        return false;
+    }
+    auto read_sequence = [](std::string_view &input, uint64_t &value) {
+        const auto end = input.data() + input.size();
+        const auto [ptr, ec] = std::from_chars(input.data(), end, value);
+        if (ec != std::errc{} || ptr == end || *ptr != ',') {
+            return false;
+        }
+        input.remove_prefix(ptr - input.data() + 1);
+        return true;
+    };
+    while (!applied.empty()) {
+        const auto colon = applied.find(':');
+        if (colon == std::string_view::npos || applied.substr(0, colon + 1) != inherited.substr(0, colon + 1)) {
+            return false;
+        }
+        applied.remove_prefix(colon + 1);
+        inherited.remove_prefix(colon + 1);
+        while (!applied.empty() && applied.front() != ';') {
+            uint64_t local, limit;
+            if (!read_sequence(applied, local) || !read_sequence(inherited, limit) || local > limit) {
+                return false;
+            }
+        }
+        if (applied.empty() || inherited.empty() || inherited.front() != ';') {
+            return false;
+        }
+        applied.remove_prefix(1);
+        inherited.remove_prefix(1);
+    }
+    return inherited.empty();
 }
 
 } // namespace
@@ -581,14 +619,13 @@ bool Server::MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin>
             return false;
         }
     }
-    // Only an uninterrupted hot copy at the exact positions inherited by the new primary can bridge this gap.
     return std::all_of(origins.begin(), origins.end(), [&](const auto &copy) {
                return copy.source_id == previous.owner && copy.leader_epoch == previous.epoch &&
                       copy.history_id == previous.history && copy.baseline_id == config_.MetaReplicationBaselineId() &&
                       copy.local_copy_id == member.copy_id;
            }) &&
            (adopted ? adopted->activation.barrier == previous.barrier
-                    : ReplicaMemoryBarrier(origins) == previous.barrier);
+                    : IsReplicaPrefix(ReplicaMemoryBarrier(origins), previous.barrier));
 }
 
 ErrorCode Server::ReadMetadataReady(bool live,
@@ -703,15 +740,16 @@ bool Server::PreferMetadataCandidate() const {
     if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK) {
         return false;
     }
-    const auto &member = ready.members[slot];
-    if (member.owner != leader_elector_->GetSelfNodeID()) {
-        return MatchesReplicaFallback(origins, ready);
+    const bool fallback = ready.members[slot].owner != leader_elector_->GetSelfNodeID();
+    if (fallback && !MatchesReplicaFallback(origins, ready)) {
+        return false;
     }
+    const auto &member = fallback ? ready.fallback->members[slot] : ready.members[slot];
     // Compare only positions from the same history. This is a preference, never a Ready grant.
     uint64_t applied = 0;
     for (const auto &origin : origins) {
-        if (origin.leader_epoch != ready.epoch || origin.source_id != ready.owner ||
-            origin.local_copy_id != member.copy_id || ready.payload != origin.history_id + "\n" + origin.baseline_id) {
+        if (!fallback && (origin.leader_epoch != ready.epoch || origin.source_id != ready.owner ||
+                          origin.local_copy_id != member.copy_id || ready.payload != origin.history_id + "\n" + origin.baseline_id)) {
             return false;
         }
         const auto progress = metadata_replica_store_->GetProgress(origin.instance_id);
@@ -1011,6 +1049,7 @@ bool Server::PromoteMetadataPrimary() {
                 const auto &previous = roster.fallback->members[activation.slot];
                 activation.copy_id = previous.copy_id;
                 activation.member_revision = previous.revision;
+                // Compare the frozen roster in Redis. This is not the candidate's applied progress.
                 activation.barrier = roster.fallback->barrier;
                 activation.use_fallback = true;
             } else if (adopted && last_owner == leader_elector_->GetSelfNodeID() &&

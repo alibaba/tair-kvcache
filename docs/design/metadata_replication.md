@@ -1,6 +1,6 @@
 # 元数据异步复制
 
-同一组由一个主节点和 1、3 或 5 个热备组成。主节点处理读写，热备可选承接四类查询。每台机器都有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
+同一组由一个主节点和 1 至 5 个热备组成。主节点处理读写，热备可选承接四类查询。每台机器都有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
 
 主节点的普通写请求无需等待备机。**主机故障时，已经返回成功但尚未复制的修改可能丢失。** 备机内存与磁盘分别记录进度，磁盘落后不妨碍健康内存接管。关于启动、选主和恢复，见[元数据故障切换与恢复](metadata_failover_recovery.md)。
 
@@ -100,7 +100,7 @@ kvcm.meta_replication.peer_endpoint=127.0.0.1:6381
 kvcm.meta_replication.replica_storage_uri=rocksdb:///var/lib/kvcm/meta?persistent_type=rocksdb&cache_type=local&capacity=1024
 ```
 
-**一主多备**使用固定成员列表，删除上例的 `peer_endpoint`，保留其他设置，启用恢复并增加以下配置。所有节点的 `members` 顺序必须一致，`local_slot` 从 0 开始，对应本机公布的 Meta RPC 地址，与谁当主无关。六节点时列出 6 个地址，`worker_count` 至少为 5。请为新拓扑独立建组，不支持原地切换拓扑或动态增减成员。
+**一主多备**使用固定成员列表，删除上例的 `peer_endpoint`，保留其他设置，启用恢复并增加以下配置。所有节点的 `members` 顺序必须一致，`local_slot` 从 0 开始，对应本机公布的 Meta RPC 地址，与谁当主无关。`members` 填写 2 至 6 个地址（含主节点），`worker_count` 至少等于备机数。下例为一主三备。一主一备也可沿用上例的 `peer_endpoint`。请为新拓扑独立建组，不支持原地切换拓扑或动态增减成员。
 
 ```properties
 kvcm.meta_replication.members=10.0.0.1:6380,10.0.0.2:6380,10.0.0.3:6380,10.0.0.4:6380

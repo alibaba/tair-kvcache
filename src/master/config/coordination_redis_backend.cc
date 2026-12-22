@@ -890,12 +890,15 @@ ErrorCode CoordinationRedisBackend::ExecuteReplicaReadyScript(const std::string 
         if op == 'prefer' then
             if holder then return 'wait' end
             local slot = ARGV[3]
+            -- The first current registration atomically clears the previous roster.
+            local prefix = redis.call('HEXISTS', ready, 'prev_owner') == 1 and 'prev_slot:' or 'slot:'
             if not topology or not owner or not payload or epoch ~= ARGV[2] or
-               redis.call('HGET', ready, 'slot:' .. slot) ~= ARGV[4] then return 'stale' end
+               redis.call('HGET', ready, prefix .. slot) ~= ARGV[4] then return 'stale' end
             if pin ~= '' then return pin_slot == slot and 'ok' or 'wait' end
             local window = tonumber(ARGV[6])
             if window == 0 then return 'ok' end
-            local roster = redis.call('HMGET', ready, 'slot:0', 'slot:1', 'slot:2', 'slot:3', 'slot:4', 'slot:5')
+            local roster = redis.call('HMGET', ready, prefix .. '0', prefix .. '1', prefix .. '2',
+                                      prefix .. '3', prefix .. '4', prefix .. '5')
             local registered = 0
             for _, member in ipairs(roster) do
                 if member and string.match(member, '^[^\t]+\t[^\t]+\t[^\t]+$') then registered = registered + 1 end

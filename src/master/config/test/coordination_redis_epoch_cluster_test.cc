@@ -336,7 +336,7 @@ TEST_F(CoordinationRedisEpochClusterTest, MissingCandidateAndLostWinnerCannotRes
     }
 }
 
-TEST_F(CoordinationRedisEpochClusterTest, HotFallbackRequiresTheSameProcessCopyRevisionAndFrozenPositions) {
+TEST_F(CoordinationRedisEpochClusterTest, HotFallbackRanksSurvivorsAndChecksFrozenRosterOnPublication) {
     using Action = CoordinationBackend::LeaseAction;
     using Activation = CoordinationBackend::ReplicaActivation;
     CoordinationRedisBackend backend;
@@ -368,6 +368,15 @@ TEST_F(CoordinationRedisEpochClusterTest, HotFallbackRequiresTheSameProcessCopyR
     ASSERT_EQ(EC_OK, backend.UpdateEpochLease(key, "B", Action::Release, 0, next));
     ASSERT_EQ(EC_OK, backend.GetReplicaReady(key, false, ready));
     ASSERT_TRUE(ready.fallback);
+    bool preferred = false;
+    ASSERT_EQ(EC_OK, backend.PreferReplicaCandidate(key, next, 3, {"D", "d", "v3"}, 97, 1000, preferred));
+    EXPECT_FALSE(preferred);
+    EXPECT_EQ(EC_MISMATCH, backend.PreferReplicaCandidate(key, next, 2, {"C", "c", "stale"}, 100, 1000, preferred));
+    ASSERT_EQ(EC_OK, backend.PreferReplicaCandidate(key, next, 2, {"C", "c", "v2"}, 98, 1000, preferred));
+    EXPECT_TRUE(preferred);
+    ASSERT_EQ(EC_OK, backend.PreferReplicaCandidate(key, next, 3, {"D", "d", "v3"}, 97, 1000, preferred));
+    EXPECT_FALSE(preferred);
+    // Publication compares the frozen roster, not the score reported by C.
     const Activation fallback{next, 2, "c", "v2", "", "", positions, true};
     ASSERT_EQ(EC_OK, backend.UpdateEpochLease(key, "new-C", Action::Acquire, 5000, other));
     EXPECT_EQ(EC_MISMATCH,

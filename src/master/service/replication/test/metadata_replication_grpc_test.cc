@@ -462,6 +462,32 @@ TEST_F(MetadataReplicationGRpcTest, MultiPeerOpenRejectsMissingOrWrongTargetBefo
     before_open_ = {};
 }
 
+TEST_F(MetadataReplicationGRpcTest, TwoMemberTopologyReplicatesToTheOnlyStandbyBySlot) {
+    StopServer();
+    CreateReceiver(0);
+    StartServer();
+    MetadataReplicationBuffer::Options window;
+    window.consumer_slots = 1;
+    buffer_ = std::make_shared<MetadataReplicationBuffer>(window);
+    ASSERT_EQ(EC_OK, buffer_->RegisterInstance(origin_.instance_id, origin_));
+    MetadataReplicationController::Options options;
+    options.group_id = origin_.group_id;
+    options.baseline_id = origin_.baseline_id;
+    options.source_peers = {{0, Endpoint()}};
+    options.local_slot = 1;
+    options.topology_id = "test-topology";
+    options.worker_count = 1;
+    sender_ = std::make_unique<MetadataReplicationController>(options, MetadataReplicationController::Callbacks{});
+    ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+    ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
+    buffer_->OnMutations(origin_.instance_id, {{MetadataMutationKind::kPut, 7, {{"BP#value", "replicated"}}}});
+    ASSERT_TRUE(WaitUntil([this] {
+        const auto memory = store_->GetProgress(origin_.instance_id).first;
+        return memory.size() == origin_.lane_count && memory[HashKey(7) % origin_.lane_count] == 1 &&
+               buffer_->Stats().buffered_records == 0;
+    }));
+}
+
 TEST_F(MetadataReplicationGRpcTest, ThreeSourceTargetsContinueWhenOnePeerFallsBehindTheWindow) {
     StopServer();
     CreateReceiver(5);

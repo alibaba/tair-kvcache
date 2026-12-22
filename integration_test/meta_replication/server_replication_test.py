@@ -358,6 +358,20 @@ class MultiStandbyReplicationTestBase(ServerReplicationTestBase):
         return leader
 
 
+class SingleStandbyMembersTest(MultiStandbyReplicationTestBase):
+    node_count = 2
+
+    def test_single_standby_with_explicit_members(self):
+        self._exercise_switch(planned=False)
+
+
+class TwoStandbyReplicationTest(MultiStandbyReplicationTestBase):
+    node_count = 3
+
+    def test_two_readable_standbys_and_failover(self):
+        self._exercise_switch(planned=False)
+
+
 class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
     node_count = 4
 
@@ -388,6 +402,12 @@ class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
         self._verify_group(leader, self.KEY + 1, latest)
 
     def test_second_failover_before_new_primary_registers_a_standby(self):
+        self._exercise_second_failover(staggered=False)
+
+    def test_second_failover_prefers_the_most_advanced_remaining_hot_copy(self):
+        self._exercise_second_failover(staggered=True)
+
+    def _exercise_second_failover(self, *, staggered):
         self._boot_group()
         expected = self._write_replicated(0, self.KEY)
         ready_key, = self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready")
@@ -400,13 +420,23 @@ class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
             process.kill()
             self.assertEqual(-signal.SIGKILL, process.wait(timeout=5))
 
-        # Keep both surviving copies on the first history until the second primary exits.
-        survivors = [self.processes[node] for node in (2, 3)]
+        def pause(node):
+            process = self.processes[node]
+            process.send_signal(signal.SIGSTOP)
+            _, status = os.waitpid(process.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+
+        # Freeze D, then C, so neither can register with B before its crash.
         try:
-            for process in survivors:
-                process.send_signal(signal.SIGSTOP)
-                _, status = os.waitpid(process.pid, os.WUNTRACED)
-                self.assertTrue(os.WIFSTOPPED(status))
+            pause(3)
+            if staggered:
+                on_c = self._write(0, self.KEY + 1)
+                for node in (1, 2):
+                    self._wait(lambda: self._query(node, self.KEY + 1).get("locations") == on_c)
+            pause(2)
+            if staggered:
+                only_on_b = self._write(0, self.KEY + 2)
+                self._wait(lambda: self._query(1, self.KEY + 2).get("locations") == only_on_b)
             crash(0)
             self._wait(lambda: self._status(self._post(1, "listStorage")) == "OK")
             second = self.redis.hgetall(ready_key)
@@ -416,18 +446,24 @@ class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
                 self.assertFalse(second.get(f"slot:{node}"))
             crash(1)
         finally:
-            for process in survivors:
-                process.send_signal(signal.SIGCONT)
+            for node in (2, 3):
+                self.processes[node].send_signal(signal.SIGCONT)
 
         leader = self._wait_leader()
         third = self.redis.hgetall(ready_key)
         self.assertEqual(str(leader), third["primary_slot"])
         self.assertGreater(int(third["epoch"]), int(second["epoch"]))
         self.assertEqual(expected, self._query(leader, self.KEY)["locations"])
-        fresh = self._write(leader, self.KEY + 1)
+        if staggered:
+            self.assertEqual(2, leader)
+            self.assertEqual(on_c, self._query(leader, self.KEY + 1)["locations"])
+            missing = self._query(leader, self.KEY + 2)
+            self.assertEqual("OK", self._status(missing), missing)
+            self.assertFalse(missing.get("locations"), missing)
+        fresh = self._write(leader, self.KEY + 3)
         for node in (0, 1):
             self._start_member(node)
-        self._verify_group(leader, self.KEY + 1, fresh)
+        self._verify_group(leader, self.KEY + 3, fresh)
 
     def test_all_processes_restart_with_disks_after_handoff(self):
         leader = self._exercise_switch(planned=True)
@@ -449,6 +485,13 @@ class MultiStandbyReplicationTest(MultiStandbyReplicationTestBase):
         recovered = self._wait_leader()
         self._wait(lambda: self._node_values(recovered).get("serving_epoch", 0) > epoch)
         self._verify_group(recovered, key, expected)
+
+
+class FourStandbyReplicationTest(MultiStandbyReplicationTestBase):
+    node_count = 5
+
+    def test_four_readable_standbys_and_planned_handoff(self):
+        self._exercise_switch(planned=True)
 
 
 class FiveStandbyReplicationTest(MultiStandbyReplicationTestBase):

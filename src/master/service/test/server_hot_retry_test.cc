@@ -354,6 +354,31 @@ TEST_F(MultiStandbyHotRetryTest, FallbackRetryRetainsTheUnpublishedHotCopy) {
     RetryPublication();
 }
 
+TEST_F(MultiStandbyHotRetryTest, LaggingFallbackRetainsItsHotCopyAcrossPublicationFailure) {
+    PrepareFallback();
+    const auto prefix = barrier_.substr(0, barrier_.find(':') + 1);
+    ASSERT_EQ(prefix + "1,;", barrier_);
+    barrier_ = prefix + "99,;";
+    backend_->roster.fallback->barrier = barrier_;
+    server_->RefreshMetadataRole();
+    ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->ReadReady());
+    FailPublication();
+    ASSERT_FALSE(HasFatalFailure());
+    RetryPublication();
+}
+
+TEST_F(MultiStandbyHotRetryTest, FallbackRejectsUninheritedWritesAndDifferentInstanceOrLaneSets) {
+    PrepareFallback();
+    const auto prefix = barrier_.substr(0, barrier_.find(':') + 1);
+    for (const auto &invalid : {prefix + "0,;", prefix + "2,1,;", prefix + "2,;ff:1,;", std::string("ff:2,;"),
+                                prefix + "bogus,;"}) {
+        backend_->roster.fallback->barrier = invalid;
+        server_->RefreshMetadataRole();
+        EXPECT_FALSE(server_->metadata_campaign_eligible_.load()) << invalid;
+    }
+}
+
 TEST_F(MultiStandbyHotRetryTest, ChangedFallbackRevisionRevokesRetryBeforePublication) {
     PrepareFallback();
     FailPublication();
