@@ -79,7 +79,7 @@ public:
             std::lock_guard guard(mutex);
             if (reject_write || (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected)) {
                 if (delayed) {
-                    rejected.set_value();
+                    delayed_rejected.set_value(true);
                 }
                 res.status = 500;
                 res.set_content(R"({"code":20005})", "application/json");
@@ -94,6 +94,9 @@ public:
                         {"group", "test"},
                         {"content", req.get_param_value("content")},
                         {"md5", std::string(32 - token.size(), '0') + token}};
+            if (delayed) {
+                delayed_rejected.set_value(false);
+            }
             if (lose_response.exchange(false) || (lose_at > 0 && --lose_at == 0)) {
                 res.status = 503; // Upstream committed, but the proxy lost the acknowledgement.
                 unavailable = lose_readback.load();
@@ -129,6 +132,12 @@ public:
         EXPECT_EQ(EC_OK, backend->Init(StandardUri(uri)));
         return backend;
     }
+    void ReleaseDelayedWrite() {
+        auto rejected = delayed_rejected.get_future();
+        resume.set_value();
+        ASSERT_EQ(std::future_status::ready, rejected.wait_for(std::chrono::seconds(2)));
+        EXPECT_TRUE(rejected.get());
+    }
     std::unique_ptr<RegistryNacosBackend> MakeRegistry() {
         auto backend = std::make_unique<RegistryNacosBackend>();
         EXPECT_EQ(EC_OK, backend->Init(StandardUri(uri)));
@@ -138,7 +147,8 @@ public:
     std::atomic<int64_t> now{10000};
     std::atomic<int64_t> response_delay{0};
     std::atomic<bool> hold_request{false};
-    std::promise<void> pending, rejected;
+    std::promise<void> pending;
+    std::promise<bool> delayed_rejected;
     std::atomic<bool> hold_response{false};
     std::promise<void> committed;
     std::promise<void> resume;
@@ -191,6 +201,55 @@ static StorageConfig FileConfig(const std::string &path) {
     spec->set_root_path(path);
     spec->set_key_count_per_file(8);
     return {DataStorageType::DATA_STORAGE_TYPE_NFS, "files", spec};
+}
+
+TEST_F(NacosBackendTest, DeleteAlreadyAbsentFieldFencesDelayedCreation) {
+    auto registry = MakeRegistry();
+    ASSERT_EQ(EC_OK, registry->LoadAll({}, snapshot));
+    hold_request = true;
+    ASSERT_EQ(EC_IO_ERROR, registry->UpsertField("account", "user", "value"));
+    ASSERT_EQ(EC_OK, registry->DeleteField("account", "user"));
+    ReleaseDelayedWrite();
+    ASSERT_EQ(EC_OK, registry->LoadAll({}, snapshot));
+    EXPECT_TRUE(snapshot.accounts.empty());
+}
+
+TEST_F(NacosBackendTest, LateStorageToggleCannotUndoAcknowledgedState) {
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        RegistryManager manager(uri + (enabled ? "on" : "off"), std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(manager.Init());
+        ASSERT_EQ(EC_OK, manager.DoRecover());
+        RequestContext ctx("toggle");
+        ASSERT_EQ(EC_OK, manager.AddStorage(&ctx, FileConfig("original")));
+        auto toggle = [&](bool on) {
+            return on ? manager.EnableStorage(&ctx, "files") : manager.DisableStorage(&ctx, "files");
+        };
+        ASSERT_EQ(EC_OK, toggle(enabled));
+        hold_request = true;
+        ASSERT_EQ(EC_IO_ERROR, toggle(!enabled));
+        ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(0)));
+        fail_read = true;
+        EXPECT_EQ(EC_IO_ERROR, toggle(enabled));
+        EXPECT_EQ(EC_OK, toggle(enabled));
+        const auto count = posts.load();
+        EXPECT_EQ(EC_OK, toggle(enabled));
+        EXPECT_EQ(count, posts);
+        ReleaseDelayedWrite();
+        Fields fields;
+        ASSERT_EQ(EC_OK, manager.storage_->Load("storage", fields));
+        StorageConfig config;
+        ASSERT_TRUE(config.FromJsonString(fields.at("files")));
+        EXPECT_EQ(enabled, config.is_available());
+        EXPECT_EQ(enabled, manager.data_storage_manager()->GetStorageConfig("files")->is_available());
+        ASSERT_EQ(EC_OK, manager.DoCleanup());
+        ASSERT_EQ(EC_OK, manager.DoRecover());
+        EXPECT_EQ(enabled, manager.data_storage_manager()->GetStorageConfig("files")->is_available());
+        std::lock_guard guard(mutex);
+        pending = {};
+        resume = {};
+        delayed_rejected = {};
+    }
 }
 
 TEST_F(NacosBackendTest, FailedStorageChangesDoNotPoisonRecovery) {
@@ -277,6 +336,29 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
     return group;
 }
 
+TEST_F(NacosBackendTest, RegistryKeysSurviveEmbeddedNullAndColdStart) {
+    RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(manager.Init());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    RequestContext ctx("binary-keys");
+    const std::vector<std::string> names{"prefix", std::string("prefix\0a", 8), std::string("prefix\0b", 8)};
+    for (const auto &name : names) {
+        auto group = Group(1);
+        group.set_name(name);
+        ASSERT_EQ(EC_OK, manager.CreateInstanceGroup(&ctx, group));
+        ASSERT_EQ(EC_OK, manager.RegisterInstance(&ctx, name, name, 16, {}, {}, {}, 0));
+    }
+    ASSERT_EQ(EC_OK, manager.DoCleanup());
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    for (const auto &name : names) {
+        ASSERT_TRUE(manager.GetInstanceGroupConfig(name));
+        auto instance = manager.GetInstanceInfo(&ctx, name);
+        ASSERT_TRUE(instance);
+        EXPECT_EQ(name, instance->instance_group_name());
+        EXPECT_EQ(name, instance->instance_id());
+    }
+}
+
 TEST_F(NacosBackendTest, FailedPreflightReadsDoNotBlockOtherWrites) {
     RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
     ASSERT_TRUE(manager.Init());
@@ -310,8 +392,7 @@ TEST_F(NacosBackendTest, LateRegistrationCannotFollowGroupRemoval) {
     fail_read = true;
     EXPECT_EQ(EC_IO_ERROR, manager.RemoveInstanceGroup(&ctx, "group"));
     EXPECT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "group"));
-    resume.set_value();
-    ASSERT_EQ(std::future_status::ready, rejected.get_future().wait_for(std::chrono::seconds(2)));
+    ReleaseDelayedWrite();
     ASSERT_EQ(EC_OK, manager.DoCleanup());
     ASSERT_EQ(EC_OK, manager.DoRecover());
     EXPECT_FALSE(manager.GetInstanceGroupConfig("group"));

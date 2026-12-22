@@ -84,6 +84,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
     lease_ = std::move(lease);
     out = {};
     confirmed_.clear();
+    pending_versions_.clear();
     uncertain_instances_.clear();
     uncertain_groups_.clear();
     writer_ = StringUtil::GenerateRandomString(32);
@@ -189,7 +190,14 @@ ErrorCode RegistryNacosBackend::Update(size_t slot,
         }
         if (change) {
             ec = change(bucket.table);
-            if (ec != EC_OK) {
+            if (ec == EC_EXIST) {
+                // A no-op is safe only if no delayed CAS can still change this
+                // version. Otherwise publish a fresh revision before returning.
+                auto pending = pending_versions_.find(slot);
+                if (pending == pending_versions_.end() || pending->second != version) {
+                    return EC_OK;
+                }
+            } else if (ec != EC_OK) {
                 return ec;
             }
         }
@@ -203,15 +211,21 @@ ErrorCode RegistryNacosBackend::Update(size_t slot,
             NacosConfigClient::Record committed;
             if (client_.Read(BucketKey(slot), committed) == EC_OK && committed.content == content && lease_.IsValid()) {
                 ec = EC_OK;
-            } else if (unconfirmed) {
-                *unconfirmed = true;
+            } else {
+                pending_versions_[slot] = std::move(version);
+                if (unconfirmed) {
+                    *unconfirmed = true;
+                }
             }
         }
         if (!lease_.IsValid()) {
             return EC_MISMATCH;
         }
-        if (ec == EC_OK && claim) {
-            *claim = std::move(bucket.table);
+        if (ec == EC_OK) {
+            pending_versions_.erase(slot);
+            if (claim) {
+                *claim = std::move(bucket.table);
+            }
         }
         if (ec != EC_MISMATCH) {
             return ec;
@@ -349,7 +363,7 @@ ErrorCode RegistryNacosBackend::CheckRegistrations(const std::string &group, con
                 }
                 return id == incoming->instance_id() ? EC_DUPLICATE_ENTITY : EC_CONFIG_ERROR;
             }
-            return EC_OK;
+            return EC_EXIST; // Already absent. Update fences any outstanding CAS.
         });
         if (ec != EC_OK) {
             return ec;
@@ -377,8 +391,8 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
             auto ec = Update(Slot("instance_group"), [&](Table &table) {
                 const auto &known = confirmed_.at("instance_group");
                 const auto &groups = table["instance_group"];
-                return known.count(group) && groups.count(group) && known.at(group) == groups.at(group) ? EC_OK
-                                                                                                        : EC_MISMATCH;
+                const bool unchanged = known.count(group) && groups.count(group) && known.at(group) == groups.at(group);
+                return unchanged ? EC_EXIST : EC_MISMATCH;
             });
             if (ec != EC_OK) {
                 return ec;
@@ -413,10 +427,10 @@ ErrorCode RegistryNacosBackend::RegisterInstance(const std::string &index,
         if (info.FromJsonString(detail)) {
             uncertain_instances_[id] = {info.instance_group_name(), IsKvMetaInstance(info)};
         }
-    } else if (ec == EC_OK || ec == EC_EXIST) {
+    } else if (ec == EC_OK) {
         uncertain_instances_.erase(id);
     }
-    return ec == EC_EXIST ? EC_OK : ec;
+    return ec;
 }
 
 ErrorCode
@@ -456,9 +470,6 @@ RegistryNacosBackend::UpsertField(const std::string &key, const std::string &fie
     };
     bool unconfirmed = false;
     auto ec = Update(Slot(key == kIndex ? field : key), change, nullptr, &unconfirmed);
-    if (ec == EC_EXIST) {
-        ec = EC_OK;
-    }
     if (ec == EC_OK && metadata) {
         confirmed_[key][field] = value;
     }
@@ -496,9 +507,6 @@ ErrorCode RegistryNacosBackend::DeleteField(const std::string &key, const std::s
     };
     bool unconfirmed = false;
     auto ec = Update(Slot(key == kIndex ? field : key), change, nullptr, &unconfirmed);
-    if (ec == EC_EXIST) {
-        ec = EC_OK;
-    }
     if (ec == EC_OK && confirmed_.count(key)) {
         confirmed_.at(key).erase(field);
     }
