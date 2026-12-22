@@ -6190,25 +6190,31 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
     const auto &trace_id = request_context->trace_id();
     const auto configure_read_preference =
         [storage_manager = registry_manager_->data_storage_manager()](std::unique_ptr<SelectLocationPolicy> policy) {
-            // Resolve each storage once per request instead of once per spec: GetDataStorageBackend
-            // takes the process-wide DataStorageManager lock, and this predicate runs inside the
-            // per-key / per-location / per-spec loops of both selection and merging. The policy is
-            // built per request and only used from sequential loops, so the memo needs no lock.
-            // Keyed with std::less<> so lookups take a string_view without allocating. HasDrainingNodes
-            // stays per-spec: it is a cached-state read on the backend, not a locked map lookup.
-            policy->SetIsDrainingSpecFunc(
+            // 按 location 判定，且每个 storage 只解析一次 backend：GetDataStorageBackend 取的是
+            // 进程级 DataStorageManager 锁，而本判定位于选点与合并的逐 key / 逐 location 循环内。
+            // policy 每请求新建、只在顺序循环中使用，故 memo 无需加锁；用 std::less<> 作键比较，
+            // 查找接受 string_view 而不分配。截止时间走 specs 批量接口：一次拿回该 location 全部
+            // spec 的判定，既不深拷贝 LocationSpec，也不为每个 spec 单发一次 URI 查询。
+            policy->SetIsDrainingLocationFunc(
                 [storage_manager, backends = std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>>{}](
-                    DataStorageType type, const LocationSpec &spec) mutable {
-                    if (!IsTairMempoolStorageType(type)) {
+                    const CacheLocation &location, std::vector<bool> *out_spec_flags) mutable {
+                    const std::size_t spec_count = location.SpecCount();
+                    if (out_spec_flags != nullptr) {
+                        out_spec_flags->assign(spec_count, false);
+                    }
+                    if (spec_count == 0 || !IsTairMempoolStorageType(location.type())) {
                         return false;
                     }
-                    std::string_view storage_name;
-                    if (!StandardUri::ExtractHostName(spec.uri(), storage_name)) {
+                    // 一个 location 的所有 spec 必然同 host，取第 0 个即可；优先零拷贝访问器。
+                    std::string uri_scratch;
+                    std::string_view host;
+                    if (!location.TryGetSpecHostName(0, host) &&
+                        !StandardUri::ExtractHostName(location.SpecUriView(0, uri_scratch), host)) {
                         return false;
                     }
-                    auto cached = backends.find(storage_name);
+                    auto cached = backends.find(host);
                     if (cached == backends.end()) {
-                        std::string name(storage_name);
+                        std::string name(host);
                         auto backend = storage_manager->GetDataStorageBackend(name);
                         cached = backends.emplace(std::move(name), std::move(backend)).first;
                     }
@@ -6216,9 +6222,40 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
                     if (!backend || !backend->HasDrainingNodes()) {
                         return false;
                     }
-                    // Cached backend state only; -1 also means draining (unknown deadline).
-                    const auto deadlines = backend->GetDrainingDeadlineMs({spec.uri()});
-                    return deadlines.size() == 1 && deadlines.front() != 0;
+                    const auto apply = [spec_count, out_spec_flags](const std::vector<int64_t> &deadlines) {
+                        bool any = false;
+                        for (std::size_t i = 0; i < spec_count; ++i) {
+                            // 非零即排空，-1 表示排空但截止时间未知。
+                            const bool draining = deadlines[i] != 0;
+                            if (out_spec_flags != nullptr) {
+                                (*out_spec_flags)[i] = draining;
+                            }
+                            any = any || draining;
+                        }
+                        return any;
+                    };
+                    const LocationSpecStorage *spec_storage = location.spec_storage();
+                    if (spec_storage != nullptr && backend->SupportsGetDrainingDeadlineMsSpecs()) {
+                        const auto deadlines = backend->GetDrainingDeadlineMsSpecs({spec_storage});
+                        if (deadlines.size() == spec_count) {
+                            return apply(deadlines);
+                        }
+                    }
+                    // 回退：后端不支持 specs 或结果长度不符。仍按 location 批量查一次，
+                    // 且用 SpecUriView 而非 CopyLocationSpec，不构造 LocationSpec。
+                    // scratch 用 deque：push_back 不会让已有元素的引用失效，view 要活到查询返回。
+                    std::deque<std::string> scratch;
+                    std::vector<std::string_view> uris;
+                    uris.reserve(spec_count);
+                    for (std::size_t i = 0; i < spec_count; ++i) {
+                        scratch.emplace_back();
+                        uris.push_back(location.SpecUriView(i, scratch.back()));
+                    }
+                    const auto deadlines = backend->GetDrainingDeadlineMs(uris);
+                    if (deadlines.size() != spec_count) {
+                        return false; // 判定不了：保守方向是不动手，标记保持全 false
+                    }
+                    return apply(deadlines);
                 });
             return policy;
         };

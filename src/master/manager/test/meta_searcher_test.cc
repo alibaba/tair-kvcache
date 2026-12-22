@@ -6400,8 +6400,21 @@ TEST_F(MetaSearcherTest, TestBatchGetMergesSpecsByStorageType) {
 
 TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
     StaticWeightSLPolicy policy;
-    policy.SetIsDrainingSpecFunc(
-        [](DataStorageType, const LocationSpec &spec) { return spec.uri().find("old") != std::string::npos; });
+    policy.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
+        bool any = false;
+        if (flags != nullptr) {
+            flags->assign(location.SpecCount(), false);
+        }
+        std::string scratch;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            const bool draining = location.SpecUriView(i, scratch).find("old") != std::string_view::npos;
+            if (flags != nullptr) {
+                (*flags)[i] = draining;
+            }
+            any = any || draining;
+        }
+        return any;
+    });
     const auto replica = [](const std::string &id, const std::vector<LocationSpec> &specs) {
         return std::make_shared<CacheLocation>(
             id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);

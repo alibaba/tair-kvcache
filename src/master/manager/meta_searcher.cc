@@ -398,10 +398,8 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     std::unordered_map<const CacheLocation *, std::vector<bool>> draining;
     for (const auto &ref : unique_specs) {
         if (draining.count(ref.location) == 0) {
-            auto &flags = draining[ref.location];
-            for (size_t i = 0; i < ref.location->SpecCount(); ++i) {
-                flags.push_back(policy.IsDrainingForRead(ref.location->type(), ref.location->CopyLocationSpec(i)));
-            }
+            // 每个 location 只判定一次，一次拿回全部 spec 的标记：不逐 spec 深拷贝。
+            policy.DrainingSpecFlags(*ref.location, draining[ref.location]);
         }
     }
     // Prefer a non-draining provider for a duplicate spec name, then the selected replica.

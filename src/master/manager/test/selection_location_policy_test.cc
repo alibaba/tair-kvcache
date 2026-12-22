@@ -870,8 +870,21 @@ CacheLocationConstPtr Select(const SelectLocationPolicy &policy,
 class DrainingReadSelectionTest : public TESTBASE {
 public:
     void SetUp() override {
-        policy.SetIsDrainingSpecFunc(
-            [](DataStorageType, const LocationSpec &spec) { return spec.uri() == "pace://storage/old"; });
+        policy.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
+            bool any = false;
+            if (flags != nullptr) {
+                flags->assign(location.SpecCount(), false);
+            }
+            std::string scratch;
+            for (size_t i = 0; i < location.SpecCount(); ++i) {
+                const bool draining = location.SpecUriView(i, scratch) == "pace://storage/old";
+                if (flags != nullptr) {
+                    (*flags)[i] = draining;
+                }
+                any = any || draining;
+            }
+            return any;
+        });
     }
     StaticWeightSLPolicy policy;
     std::vector<std::string> pruned;
@@ -925,8 +938,21 @@ TEST_F(DrainingReadSelectionTest, KeepsWeightsWithinNormalPoolAndHonorsZeroWeigh
             return loc.id() == "heavy" ? 100 : 1;
         }
     } weighted;
-    weighted.SetIsDrainingSpecFunc(
-        [](DataStorageType, const LocationSpec &spec) { return spec.uri() == "pace://storage/old"; });
+    weighted.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
+        bool any = false;
+        if (flags != nullptr) {
+            flags->assign(location.SpecCount(), false);
+        }
+        std::string scratch;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            const bool draining = location.SpecUriView(i, scratch) == "pace://storage/old";
+            if (flags != nullptr) {
+                (*flags)[i] = draining;
+            }
+            any = any || draining;
+        }
+        return any;
+    });
     const auto old = Replica("old", true);
     const auto disabled = Replica("disabled", false);
     EXPECT_EQ(old, Select(weighted, {old, disabled}, nullptr, pruned));
