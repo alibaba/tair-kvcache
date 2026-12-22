@@ -20,7 +20,7 @@ TEST_F(InstanceGroupTest, IdleTimeoutPreservesProtoPresenceAndRejectsNegativeVal
     InstanceGroup absent;
     ProtoConvert::InstanceGroupFromProto(&wire, absent);
     EXPECT_FALSE(absent.has_empty_instance_idle_timeout_seconds());
-    EXPECT_EQ(0, absent.empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(604800, absent.empty_instance_idle_timeout_seconds());
 
     wire.mutable_empty_instance_idle_timeout_seconds()->set_value(0);
     InstanceGroup disabled;
@@ -177,6 +177,11 @@ TEST_F(InstanceGroupTest, JsonRoundTripWithoutBuckets) {
     EXPECT_EQ("test_group", parsed.name());
     EXPECT_TRUE(parsed.revisit_interval_buckets_raw().empty());
     EXPECT_TRUE(parsed.revisit_interval_buckets().empty());
+    EXPECT_EQ(604800, parsed.empty_instance_idle_timeout_seconds());
+    parsed.set_empty_instance_idle_timeout_seconds(0);
+    InstanceGroup disabled;
+    ASSERT_TRUE(disabled.FromJsonString(parsed.ToJsonString()));
+    EXPECT_EQ(0, disabled.empty_instance_idle_timeout_seconds());
 }
 
 TEST_F(InstanceGroupTest, JsonRoundTripInvalidBuckets) {

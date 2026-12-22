@@ -16,7 +16,7 @@ flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
-    service --> manager["manager（CacheManager / KvMetaManager）"]
+    service -->|"请求分发和静默回收启用时的队列检查回调"| manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/选主）"]
     config --> data_storage["data_storage（存储后端）"]

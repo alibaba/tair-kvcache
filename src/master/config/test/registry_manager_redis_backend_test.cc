@@ -137,6 +137,34 @@ TEST_F(RegistryManagerRedisBackendTest, TestRedisDbIsolation) {
     EXPECT_EQ(EC_OK, backend_db1->Delete(key));
 }
 
+TEST_F(RegistryManagerRedisBackendTest, IdleReclaimSwitchTracksAllGroupsAndSurvivesRecovery) {
+    ASSERT_TRUE(InitRegistryManager());
+    auto *ctx = request_context_.get();
+    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
+    CreateInstanceGroup("off");
+    ASSERT_TRUE(registry_manager_->HasIdleReclaimGroups());
+    auto group = *registry_manager_->GetInstanceGroupConfig("off");
+    EXPECT_EQ(604800, group.empty_instance_idle_timeout_seconds());
+    auto omitted = group;
+    group.set_version(1);
+    group.set_empty_instance_idle_timeout_seconds(0);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
+    omitted.set_version(2);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, omitted, 1));
+    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
+    CreateInstanceGroup("on");
+    ASSERT_TRUE(registry_manager_->HasIdleReclaimGroups());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecoverOnce());
+    ASSERT_TRUE(registry_manager_->HasIdleReclaimGroups());
+    EXPECT_EQ(0, registry_manager_->GetInstanceGroupConfig("off")->empty_instance_idle_timeout_seconds());
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "on"));
+    EXPECT_FALSE(registry_manager_->HasIdleReclaimGroups());
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "off"));
+}
+
 TEST_F(RegistryManagerRedisBackendTest, IdleRemovalResumesWithOriginalDirectoryFormat) {
     ASSERT_TRUE(InitRegistryManager());
     auto *ctx = request_context_.get();

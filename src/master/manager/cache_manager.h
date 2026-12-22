@@ -299,7 +299,7 @@ public:
         idle_leader_ready_ = std::move(leader_ready);
         idle_reclaim_supported_ = true;
     }
-    void StartIdleInstanceReclaim();
+    void StartIdleInstanceReclaim(std::function<bool(std::chrono::steady_clock::time_point)> has_older_work = {});
     void AllowIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(idle_reclaim_supported_); }
     void RequestStopIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(false); }
     void JoinIdleInstanceReclaim();
@@ -376,6 +376,8 @@ private:
                                    const IdleInstanceProbe &probe,
                                    std::shared_ptr<MetaIndexer> expected_indexer);
     std::function<bool()> idle_leader_ready_;
+    std::function<bool(std::chrono::steady_clock::time_point)> idle_has_older_work_;
+    std::chrono::steady_clock::time_point idle_drained_through_{};
     bool idle_reclaim_supported_ = false;
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;

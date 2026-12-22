@@ -1,5 +1,6 @@
 #include "src/master/config/registry_manager.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -275,6 +276,7 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
+    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "create instance group OK");
     return EC_OK;
 }
@@ -318,6 +320,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, updated.get());
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     iter->second = std::move(updated);
+    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "update instance group OK");
     return EC_OK;
 }
@@ -337,6 +340,7 @@ ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
     auto ec = DeleteRegistryField(kRegistryGroupKey, instance_group_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "delete instance group failed");
     instance_group_configs_.erase(iter);
+    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "remove instance group OK");
     return EC_OK;
 }
@@ -485,16 +489,29 @@ ErrorCode RegistryManager::BeginIdleInstanceRemoval(const std::shared_ptr<const 
     return BeginRemoveInstanceUnsafe(id, removal_id);
 }
 
-std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::ListIdleReclaimCandidates() const {
-    std::shared_lock lock(mutex_);
-    std::vector<IdleReclaimCandidate> candidates;
-    const auto enabled = [](const auto &entry) { return entry.second->empty_instance_idle_timeout_seconds() > 0; };
-    if (std::none_of(instance_group_configs_.begin(), instance_group_configs_.end(), enabled)) {
-        return candidates;
+void RegistryManager::RefreshIdleReclaimGroupsUnsafe() {
+    const bool enabled = std::any_of(instance_group_configs_.begin(), instance_group_configs_.end(), [](const auto &g) {
+        return g.second->empty_instance_idle_timeout_seconds() > 0;
+    });
+    if (enabled != HasIdleReclaimGroups()) {
+        has_idle_reclaim_groups_.store(enabled, std::memory_order_relaxed);
+        idle_reclaim_enabled_at_ = enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     }
+}
+
+std::vector<RegistryManager::IdleReclaimCandidate>
+RegistryManager::ListIdleReclaimCandidates(std::chrono::steady_clock::time_point &enabled_at) const {
+    if (!HasIdleReclaimGroups()) {
+        enabled_at = {};
+        return {};
+    }
+    std::shared_lock lock(mutex_);
+    enabled_at = idle_reclaim_enabled_at_;
+    std::vector<IdleReclaimCandidate> candidates;
     for (const auto &[id, instance] : instance_infos_) {
         const auto group = instance_group_configs_.find(instance->instance_group_name());
-        if (group != instance_group_configs_.end() && enabled(*group) && !IsKvMetaInstance(*instance)) {
+        if (group != instance_group_configs_.end() && group->second->empty_instance_idle_timeout_seconds() > 0 &&
+            !IsKvMetaInstance(*instance)) {
             candidates.emplace_back(instance, group->second);
         }
     }
@@ -869,6 +886,7 @@ ErrorCode RegistryManager::DoRecoverOnce() {
     error_count += RecoverStorageUnsafe();
     error_count += RecoverAccountUnsafe();
     error_count += RecoverInstanceGroupUnsafe();
+    RefreshIdleReclaimGroupsUnsafe();
     error_count += RecoverInstanceInfoUnsafe();
 
     KVCM_LOG_INFO("registry manager do recover once done, error_count[%lu], account num[%lu], "
@@ -942,6 +960,7 @@ ErrorCode RegistryManager::DoCleanup() {
     }
     // clear config and infos
     instance_group_configs_.clear();
+    RefreshIdleReclaimGroupsUnsafe();
     instance_infos_.clear();
     removing_instance_infos_.clear();
     accounts_.clear();

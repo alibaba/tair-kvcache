@@ -13,6 +13,8 @@ namespace kv_cache_manager {
 
 class InstanceGroup : public Jsonizable {
 public:
+    static constexpr int64_t kDefaultEmptyInstanceIdleTimeoutSeconds = 7 * 24 * 60 * 60;
+
     ~InstanceGroup() override;
 
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
@@ -25,7 +27,9 @@ public:
     const std::vector<std::string> &storage_candidates() const { return storage_candidates_; }
     const std::string &global_quota_group_name() const { return global_quota_group_name_; }
     int64_t max_instance_count() const { return max_instance_count_; }
-    int64_t empty_instance_idle_timeout_seconds() const { return empty_instance_idle_timeout_seconds_.value_or(0); }
+    int64_t empty_instance_idle_timeout_seconds() const {
+        return empty_instance_idle_timeout_seconds_.value_or(kDefaultEmptyInstanceIdleTimeoutSeconds);
+    }
     bool has_empty_instance_idle_timeout_seconds() const { return empty_instance_idle_timeout_seconds_.has_value(); }
     const InstanceGroupQuota &quota() const { return quota_; }
     CacheConfigConstPtr cache_config() const { return cache_config_; }

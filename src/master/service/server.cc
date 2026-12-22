@@ -225,7 +225,8 @@ bool Server::OnBecomeLeader() {
     }
     cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
-    cache_manager_->StartIdleInstanceReclaim();
+    cache_manager_->StartIdleInstanceReclaim(
+        [executor = request_executor_](auto cutoff) { return executor && executor->HasRequestsThrough(cutoff); });
 
     // Starting workers can join previous threads, so keep it outside the
     // elector's fast transition callback. Admission opens only for this epoch.

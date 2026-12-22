@@ -1218,6 +1218,48 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
     EXPECT_NE(instance, registered_again);
 }
 
+TEST_F(CacheManagerTest, IdleReclaimSkipsAdmissionWhenAllGroupsOffAndWaitsForOlderRequestsOnEnable) {
+    const std::string id = "test_instance";
+    // The fixture also injects a second group directly into the registry.
+    registry_manager_->instance_group_configs_.at("test_group")->set_empty_instance_idle_timeout_seconds(0);
+    auto group = *registry_manager_->GetInstanceGroupConfig("default");
+    const auto set_timeout = [&](int64_t seconds) {
+        const auto version = group.version();
+        group.set_version(version + 1);
+        group.set_empty_instance_idle_timeout_seconds(seconds);
+        ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, version));
+    };
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    bool backlog = false;
+    int checks = 0;
+    cache_manager_->idle_has_older_work_ = [&](auto) {
+        ++checks;
+        return backlog;
+    };
+    for (int i = 0; i < 2; ++i) {
+        set_timeout(0);
+        ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
+        bool closing = false;
+        EXPECT_EQ(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
+        EXPECT_FALSE(closing);
+        auto session = cache_manager_->TrackIdleInstanceRequest(id, nullptr, false);
+        ASSERT_NE(nullptr, session);
+        set_timeout(1);
+        backlog = true;
+        cache_manager_->RunIdleInstanceReclaim();
+        auto activity = std::static_pointer_cast<CacheManager::IdleInstanceActivity>(session);
+        EXPECT_NE(registry_manager_->GetInstanceGroupConfig("default"), activity->group.lock());
+        backlog = false;
+        cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_EQ(registry_manager_->GetInstanceGroupConfig("default"), activity->group.lock());
+        EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
+        cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_EQ(2 * (i + 1), checks);
+    }
+}
+
 TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite) {
     class PagedProbeBackend : public MetaLocalBackend {
     public:
@@ -1318,10 +1360,21 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     EXPECT_EQ(pages_read + 2, backend_ptr->pages_read);
     EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
 
+    expire_backoff();
+    backend_ptr->sync_ok = true;
+    backend_ptr->nonempty = false;
+    cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_TRUE(cache_manager_->idle_probe_);
+    const auto before_disable = backend_ptr->pages_read;
     auto disabled = enabled;
     disabled.set_version(enabled.version() + 1);
     disabled.set_empty_instance_idle_timeout_seconds(0);
     ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), disabled, enabled.version()));
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_FALSE(cache_manager_->idle_probe_);
+    EXPECT_EQ(before_disable, backend_ptr->pages_read);
+    EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
+    // The fixture's other group still has the default timeout.
     auto visit = cache_manager_->TrackIdleInstanceRequest(id, nullptr);
     ASSERT_NE(nullptr, visit);
     EXPECT_FALSE(std::static_pointer_cast<CacheManager::IdleInstanceActivity>(visit)->observing.load());

@@ -15,7 +15,8 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_MACRO(rapid_value, "global_quota_group_name", global_quota_group_name_);
     KVCM_JSON_GET_MACRO(rapid_value, "max_instance_count", max_instance_count_);
     int64_t idle_seconds;
-    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "empty_instance_idle_timeout_seconds", idle_seconds, int64_t{0});
+    KVCM_JSON_GET_DEFAULT_MACRO(
+        rapid_value, "empty_instance_idle_timeout_seconds", idle_seconds, kDefaultEmptyInstanceIdleTimeoutSeconds);
     if (idle_seconds < 0) {
         return false;
     }
@@ -76,7 +77,7 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     Put(writer, "storage_candidates", storage_candidates_);
     Put(writer, "global_quota_group_name", global_quota_group_name_);
     Put(writer, "max_instance_count", max_instance_count_);
-    if (empty_instance_idle_timeout_seconds() != 0) {
+    if (empty_instance_idle_timeout_seconds() != kDefaultEmptyInstanceIdleTimeoutSeconds) {
         Put(writer, "empty_instance_idle_timeout_seconds", empty_instance_idle_timeout_seconds());
     }
     Put(writer, "quota", quota_);

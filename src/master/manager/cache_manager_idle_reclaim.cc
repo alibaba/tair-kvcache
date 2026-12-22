@@ -62,15 +62,17 @@ void CacheManager::RememberIdleInstance(const InstanceInfoConstPtr &instance) {
 
 std::shared_ptr<void>
 CacheManager::TrackIdleInstanceRequest(const std::string &instance_id, bool *closing, bool record_activity) {
-    if (!idle_reclaim_supported_ || instance_id.empty()) {
+    // Only asynchronous work (write sessions, EventReport cleanup) can outlive
+    // its worker. Keep those leases across a later enable, even with all groups off.
+    if (!idle_reclaim_supported_ || (record_activity && !registry_manager_->HasIdleReclaimGroups()) ||
+        instance_id.empty()) {
         return {};
     }
     std::shared_ptr<IdleInstanceActivity> activity;
     if (!idle_activities_.Get(instance_id, activity)) {
         return {};
     }
-    // Retain the admitted request even before the group is enabled. An older
-    // queued request must still keep the instance alive once observation starts.
+    // While any group is enabled, retain requests even before their first scan.
     if (!activity->observing.load()) {
         return activity;
     }
@@ -98,10 +100,11 @@ CacheManager::TrackIdleInstanceRequest(const std::string &instance_id, bool *clo
     return activity;
 }
 
-void CacheManager::StartIdleInstanceReclaim() {
+void CacheManager::StartIdleInstanceReclaim(std::function<bool(std::chrono::steady_clock::time_point)> has_older_work) {
     if (!idle_reclaim_supported_ || idle_reclaim_worker_) {
         return;
     }
+    idle_has_older_work_ = std::move(has_older_work);
     try {
         idle_reclaim_worker_ =
             LoopThread::CreateLoopThread([this] { RunIdleInstanceReclaim(); }, 1000000, "IdleInstanceGC", true);
@@ -120,6 +123,8 @@ void CacheManager::JoinIdleInstanceReclaim() {
     idle_pending_retry_after_.clear();
     ResetIdleInstanceProbe();
     idle_scan_after_.clear();
+    idle_has_older_work_ = {};
+    idle_drained_through_ = {};
 }
 
 void CacheManager::ResetIdleInstanceProbe() {
@@ -201,6 +206,9 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
     }
     std::shared_ptr<IdleInstanceActivity> activity;
     if (probe.group) {
+        if (registry_manager_->GetInstanceGroupConfig(probe.instance->instance_group_name()) != probe.group) {
+            return false;
+        }
         if (!idle_activities_.Get(id, activity) || activity->instance != probe.instance) {
             return false;
         }
@@ -281,7 +289,17 @@ void CacheManager::RunIdleInstanceReclaim() {
     }
     RequestContext request_context("idle_instance_gc");
     if (!idle_probe_) {
-        auto candidates = registry_manager_->ListIdleReclaimCandidates();
+        std::chrono::steady_clock::time_point enabled_at;
+        auto candidates = registry_manager_->ListIdleReclaimCandidates(enabled_at);
+        // Requests queued while all groups were off have no activity lease. Only
+        // wait for that backlog, never for later traffic or pending removals.
+        if (!candidates.empty() && idle_drained_through_ < enabled_at) {
+            if (idle_has_older_work_ && idle_has_older_work_(enabled_at)) {
+                candidates.clear();
+            } else {
+                idle_drained_through_ = enabled_at;
+            }
+        }
         // A manual removal can finish during backoff. Expire its entry even if it is no longer listed.
         const auto now = std::chrono::steady_clock::now();
         for (auto it = idle_pending_retry_after_.begin(); it != idle_pending_retry_after_.end();) {

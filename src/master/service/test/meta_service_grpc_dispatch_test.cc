@@ -561,6 +561,7 @@ TEST_P(MetaServiceGrpcDispatchTest, ForwardedCallsSkipLocalIdleAdmission) {
     handler_ = std::make_shared<Forwarder>();
     ASSERT_NO_FATAL_FAILURE(Start(0, false, 1, nullptr, false));
     cache_manager_->EnableIdleInstanceReclaim();
+    registry_->has_idle_reclaim_groups_.store(true);
     auto activity = std::make_shared<CacheManager::IdleInstanceActivity>();
     activity->observing.store(true);
     activity->closing = true;
