@@ -27,6 +27,7 @@
 #include "kv_cache_manager/manager/meta_searcher.h"
 #include "kv_cache_manager/manager/select_location_policy.h"
 #include "kv_cache_manager/manager/write_location_manager.h"
+#include "kv_cache_manager/metrics/metrics_registry.h"
 #include "kv_cache_manager/protocol/protobuf/meta_service.pb.h"
 
 namespace kv_cache_manager {
@@ -35,7 +36,6 @@ class RegistryManager;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
-class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
 class ReclaimerTaskSupervisor;
@@ -586,6 +586,12 @@ private:
     std::atomic<uint64_t> sub_block_fifo_reclaim_{0};
     mutable std::atomic<uint64_t> sub_block_query_hit_{0};
     mutable std::atomic<uint64_t> sub_block_query_miss_{0};
+    Counter sub_block_bind_ok_metric_;
+    Counter sub_block_bind_skip_metric_;
+    Counter sub_block_fifo_evict_metric_;
+    Counter sub_block_fifo_reclaim_metric_;
+    mutable Counter sub_block_query_hit_metric_;
+    mutable Counter sub_block_query_miss_metric_;
     OnInstanceRemovedFn on_instance_removed_;
     // 无需清理 - serialize recovery and cleanup; stop retry before locking.
     std::mutex recover_run_mutex_;

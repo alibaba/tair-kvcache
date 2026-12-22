@@ -150,6 +150,7 @@ struct KmonitorMetricsReporter::Context {
     DECLARE_METRICS(cache_reclaimer, reclaim_cron_count);
     DECLARE_METRICS(cache_reclaimer, reclaim_job_count);
     DECLARE_METRICS(cache_reclaimer, block_submit_count);
+    DECLARE_METRICS(cache_reclaimer, sub_block_cascade_reclaim_count);
     DECLARE_METRICS(cache_reclaimer, location_submit_count);
     DECLARE_METRICS(cache_reclaimer, block_del_count);
     DECLARE_METRICS(cache_reclaimer, location_del_count);
@@ -236,6 +237,12 @@ struct KmonitorMetricsReporter::Context {
 
     // cache manager
     DECLARE_METRICS(cache_manager, write_location_expire_size);
+    DECLARE_METRICS(cache_manager, sub_block_bind_ok_count);
+    DECLARE_METRICS(cache_manager, sub_block_bind_skip_count);
+    DECLARE_METRICS(cache_manager, sub_block_fifo_evict_count);
+    DECLARE_METRICS(cache_manager, sub_block_fifo_reclaim_count);
+    DECLARE_METRICS(cache_manager, sub_block_query_hit_count);
+    DECLARE_METRICS(cache_manager, sub_block_query_miss_count);
     DECLARE_METRICS(cache_manager_group, usage_ratio);
     DECLARE_METRICS(cache_manager_group, reference_capacity);
     DECLARE_METRICS(cache_manager_group, total_bytes_limit_enabled);
@@ -494,6 +501,7 @@ bool KmonitorMetricsReporter::InitMetrics() {
     REGISTER_GAUGE_METRIC(cache_reclaimer, reclaim_cron_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, reclaim_job_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, block_submit_count);
+    REGISTER_GAUGE_METRIC(cache_reclaimer, sub_block_cascade_reclaim_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, location_submit_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, block_del_count);
     REGISTER_GAUGE_METRIC(cache_reclaimer, location_del_count);
@@ -582,6 +590,12 @@ bool KmonitorMetricsReporter::InitMetrics() {
 
     // cache manager
     REGISTER_GAUGE_METRIC(cache_manager, write_location_expire_size);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_bind_ok_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_bind_skip_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_fifo_evict_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_fifo_reclaim_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_query_hit_count);
+    REGISTER_GAUGE_METRIC(cache_manager, sub_block_query_miss_count);
     REGISTER_GAUGE_METRIC(cache_manager_group, usage_ratio);
     REGISTER_GAUGE_METRIC(cache_manager_group, reference_capacity);
     REGISTER_GAUGE_METRIC(cache_manager_group, total_bytes_limit_enabled);
@@ -880,6 +894,7 @@ void KmonitorMetricsReporter::ReportInterval() {
         std::uint64_t reclaim_cron_count_v;
         std::uint64_t reclaim_job_count_v;
         std::uint64_t blk_submit_count_v;
+        std::uint64_t sub_block_cascade_reclaim_count_v;
         std::uint64_t loc_submit_count_v;
         std::uint64_t blk_del_count_v;
         std::uint64_t loc_del_count_v;
@@ -952,6 +967,7 @@ void KmonitorMetricsReporter::ReportInterval() {
         GET_METRICS_(cr, cache_reclaimer, reclaim_cron_count, reclaim_cron_count_v);
         GET_METRICS_(cr, cache_reclaimer, reclaim_job_count, reclaim_job_count_v);
         GET_METRICS_(cr, cache_reclaimer, block_submit_count, blk_submit_count_v);
+        GET_METRICS_(cr, cache_reclaimer, sub_block_cascade_reclaim_count, sub_block_cascade_reclaim_count_v);
         GET_METRICS_(cr, cache_reclaimer, location_submit_count, loc_submit_count_v);
         GET_METRICS_(cr, cache_reclaimer, block_del_count, blk_del_count_v);
         GET_METRICS_(cr, cache_reclaimer, location_del_count, loc_del_count_v);
@@ -1028,6 +1044,8 @@ void KmonitorMetricsReporter::ReportInterval() {
         REPORT_METRICS(cache_reclaimer, reclaim_cron_count, static_cast<double>(reclaim_cron_count_v));
         REPORT_METRICS(cache_reclaimer, reclaim_job_count, static_cast<double>(reclaim_job_count_v));
         REPORT_METRICS(cache_reclaimer, block_submit_count, static_cast<double>(blk_submit_count_v));
+        REPORT_METRICS(
+            cache_reclaimer, sub_block_cascade_reclaim_count, static_cast<double>(sub_block_cascade_reclaim_count_v));
         REPORT_METRICS(cache_reclaimer, location_submit_count, static_cast<double>(loc_submit_count_v));
         REPORT_METRICS(cache_reclaimer, block_del_count, static_cast<double>(blk_del_count_v));
         REPORT_METRICS(cache_reclaimer, location_del_count, static_cast<double>(loc_del_count_v));
@@ -1219,6 +1237,18 @@ void KmonitorMetricsReporter::ReportInterval() {
                                "cache_gc.event_report_probe_unknown_count");
         report_registry_metric(ctx_->cache_gc_event_report_delete_location_count_metrics.get(),
                                "cache_gc.event_report_delete_location_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_bind_ok_count_metrics.get(),
+                               "cache_manager.sub_block_bind_ok_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_bind_skip_count_metrics.get(),
+                               "cache_manager.sub_block_bind_skip_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_fifo_evict_count_metrics.get(),
+                               "cache_manager.sub_block_fifo_evict_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_fifo_reclaim_count_metrics.get(),
+                               "cache_manager.sub_block_fifo_reclaim_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_query_hit_count_metrics.get(),
+                               "cache_manager.sub_block_query_hit_count");
+        report_registry_metric(ctx_->cache_manager_sub_block_query_miss_count_metrics.get(),
+                               "cache_manager.sub_block_query_miss_count");
     } while (false);
 
     do {

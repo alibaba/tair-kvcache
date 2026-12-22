@@ -2883,6 +2883,7 @@ TEST_F(CacheReclaimerTest, LruCascadeCoversTierAlignmentAndAdaptivePadding) {
     auto requests = SubmittedDelRequestsSnapshot();
     ASSERT_EQ(1u, requests.size());
     EXPECT_EQ((KeyVector{1, 11, 12}), requests.front().block_keys);
+    EXPECT_EQ(2u, mr_->GetCounter("cache_reclaimer.sub_block_cascade_reclaim_count").Get());
     EXPECT_THAT(requests.front().location_ids[1], UnorderedElementsAre("sub_hot", "sub_cold"));
     ASSERT_EQ(3u, requests.front().expected_locations.size());
     EXPECT_TRUE(std::any_of(requests.front().expected_locations[1].begin(),
@@ -6304,6 +6305,7 @@ TEST_F(CacheReclaimerTest, GroupLruSkipsLookupAndPreservesRejectedColdState) {
     spe_submit_accepted = false;
     EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
     EXPECT_EQ((KeyVector{1, 11}), SubmittedDelRequestsSnapshot().front().block_keys);
+    EXPECT_EQ(0u, mr_->GetCounter("cache_reclaimer.sub_block_cascade_reclaim_count").Get());
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend->GetProperties(nullptr, {1}, {PROPERTY_SUB_BLOCKS}, properties));
 }
 
@@ -6336,6 +6338,7 @@ TEST_F(CacheReclaimerTest, GroupLruDeduplicatesCascadeWithinRemainingBudget) {
     const auto requests = SubmittedDelRequestsSnapshot();
     ASSERT_EQ(1u, requests.size());
     EXPECT_EQ((KeyVector{1, 2, 11}), requests.front().block_keys);
+    EXPECT_EQ(1u, mr_->GetCounter("cache_reclaimer.sub_block_cascade_reclaim_count").Get());
     EXPECT_EQ((std::vector<KeyVector>{{1, 2}, {11}}), group_lru_read_keys);
     const auto ages = GroupLruAgeMetrics();
     EXPECT_GE(ages[0], 1000000);

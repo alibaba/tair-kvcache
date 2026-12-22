@@ -851,6 +851,10 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                         CacheReclaimerGroupLruConfig group_lru_config,
                         WriteLocationManager::Config write_location_manager_config,
                         std::optional<DeleteLimits> configured_limits) {
+    if (!metrics_registry_) {
+        KVCM_LOG_ERROR("metrics registry is nullptr");
+        return false;
+    }
     if (schedule_plan_executor_thread_count <= 1 || schedule_plan_migration_worker_budget == 0 ||
         schedule_plan_migration_worker_budget >= static_cast<uint32_t>(schedule_plan_executor_thread_count)) {
         KVCM_LOG_ERROR("invalid schedule executor budget: worker_count=%d migration_worker_budget=%u",
@@ -885,6 +889,13 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.initial_backoff_ms = cache_reclaimer_async_delete_config.free_busy_initial_backoff_ms;
         limits.retry_memory_bytes = cache_reclaimer_async_delete_config.free_busy_retry_memory_limit_bytes;
     }
+    sub_block_bind_ok_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_bind_ok_count");
+    sub_block_bind_skip_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_bind_skip_count");
+    sub_block_fifo_evict_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_fifo_evict_count");
+    sub_block_fifo_reclaim_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_fifo_reclaim_count");
+    sub_block_query_hit_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_query_hit_count");
+    sub_block_query_miss_metric_ = metrics_registry_->GetCounter("cache_manager.sub_block_query_miss_count");
+
     schedule_plan_executor_ = std::make_shared<SchedulePlanExecutor>(schedule_plan_executor_thread_count,
                                                                      meta_indexer_manager_,
                                                                      registry_manager_->data_storage_manager(),
@@ -1495,6 +1506,7 @@ void CacheManager::ResolveTailSubBlocks(RequestContext *request_context,
 
     if (anchors.empty()) {
         sub_block_query_miss_.fetch_add(1, std::memory_order_relaxed);
+        ++sub_block_query_miss_metric_;
         return;
     }
 
@@ -1540,6 +1552,8 @@ void CacheManager::ResolveTailSubBlocks(RequestContext *request_context,
     }
     auto &counter = query.matches.empty() ? sub_block_query_miss_ : sub_block_query_hit_;
     counter.fetch_add(1, std::memory_order_relaxed);
+    auto &metric = query.matches.empty() ? sub_block_query_miss_metric_ : sub_block_query_hit_metric_;
+    ++metric;
 }
 
 ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_context,
@@ -2054,6 +2068,7 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
             KVCM_LOG_WARN("trace_id [%s] sub block bind failed, missing indexer", request_context->trace_id().c_str());
         }
         sub_block_bind_skip_.fetch_add(bindings.size(), std::memory_order_relaxed);
+        sub_block_bind_skip_metric_ += bindings.size();
         return;
     }
     RequestContext bind_context(request_context->trace_id());
@@ -2081,6 +2096,7 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
         protected_keys.insert(binding.main_block_key);
         if (!serving_keys.count(binding.sub_block_key)) {
             sub_block_bind_skip_.fetch_add(1, std::memory_order_relaxed);
+            ++sub_block_bind_skip_metric_;
             continue;
         }
         auto &additions = grouped[binding.main_block_key];
@@ -2114,6 +2130,7 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
                 protected_keys.insert(entry.sub_key);
             }
             sub_block_bind_ok_.fetch_add(additions.size(), std::memory_order_relaxed);
+            sub_block_bind_ok_metric_ += additions.size();
         };
         if (pre_result.error_codes.size() == main_keys.size() && pre_properties.size() == main_keys.size() &&
             pre_result.error_codes[index] == EC_OK) {
@@ -2157,6 +2174,7 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
             if (stale != additions.end()) {
                 const auto stale_skipped = static_cast<size_t>(additions.end() - stale);
                 sub_block_bind_skip_.fetch_add(stale_skipped, std::memory_order_relaxed);
+                sub_block_bind_skip_metric_ += stale_skipped;
                 additions.erase(stale, additions.end());
                 if (additions.empty()) {
                     return {MA_SKIP, EC_OK};
@@ -2196,9 +2214,11 @@ void CacheManager::BindSubBlocksToMainKeys(RequestContext *request_context,
         if (bound) {
             record_bound();
             sub_block_fifo_evict_.fetch_add(group_evicted.size(), std::memory_order_relaxed);
+            sub_block_fifo_evict_metric_ += group_evicted.size();
             all_evicted.insert(all_evicted.end(), group_evicted.begin(), group_evicted.end());
         } else if (!additions.empty()) {
             sub_block_bind_skip_.fetch_add(additions.size(), std::memory_order_relaxed);
+            sub_block_bind_skip_metric_ += additions.size();
         }
     }
     if (!all_evicted.empty()) {
@@ -2267,6 +2287,7 @@ void CacheManager::ScheduleFifoEvictedSubBlockDeletes(RequestContext *request_co
         const size_t reclaimed_keys = del_req.block_keys.size();
         reclaimer_task_supervisor_->Submit(request_context->trace_id(), std::move(del_req));
         sub_block_fifo_reclaim_.fetch_add(reclaimed_keys, std::memory_order_relaxed);
+        sub_block_fifo_reclaim_metric_ += reclaimed_keys;
     }
 }
 
@@ -2398,6 +2419,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         }
         if (skip_sub_blocks) {
             sub_block_bind_skip_.fetch_add(sub_block_bindings.size(), std::memory_order_relaxed);
+            sub_block_bind_skip_metric_ += sub_block_bindings.size();
             skipped.resize(query_keys.size());
             for (size_t index = 0; index < query_keys.size(); ++index) {
                 if (sub_keys.count(query_keys[index])) {
@@ -2808,6 +2830,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
             return failed_in_session(binding.sub_block_key) || failed_in_session(binding.main_block_key);
         });
         sub_block_bind_skip_.fetch_add(bindings.end() - failed, std::memory_order_relaxed);
+        sub_block_bind_skip_metric_ += bindings.end() - failed;
         bindings.erase(failed, bindings.end());
         if (!bindings.empty()) {
             BindSubBlocksToMainKeys(request_context,

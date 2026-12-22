@@ -60,6 +60,11 @@ TEST(SubBlockConfigTest, EnvironmentEnablesSubBlocks) {
     EXPECT_EQ(4u, manager.max_sub_blocks_per_main_block_.load());
     ASSERT_TRUE(manager.Init(2));
 }
+TEST(SubBlockConfigTest, InitRejectsMissingMetricsRegistry) {
+    auto registry = std::make_shared<RegistryManager>("", std::make_shared<MetricsRegistry>());
+    CacheManager manager(nullptr, registry);
+    EXPECT_FALSE(manager.Init(2));
+}
 class PropertyTrackingBackend : public MetaLocalBackend {
 public:
     using MetaLocalBackend::GetLocations;
@@ -234,6 +239,15 @@ protected:
         return query;
     }
 
+    void ExpectCounter(const std::string &name, uint64_t expected) {
+        const auto data = manager_->metrics_registry_->GetMetricsData(name);
+        ASSERT_NE(nullptr, data) << name;
+        const auto values = data->GetMetricsValues();
+        ASSERT_EQ(1u, values.size()) << name;
+        EXPECT_TRUE(values.front().first.empty()) << name;
+        EXPECT_EQ(expected, Counter(values.front().second).Get()) << name;
+    }
+
     RequestContext context_{"sub_block_test"};
     const std::string instance_ = "sub_blocks";
     std::unique_ptr<CacheManager> manager_;
@@ -261,8 +275,11 @@ TEST_F(SubBlockDefaultTest, KZeroPreservesShapeAndSkipsSubBlockWork) {
     EXPECT_TRUE(WaitAbsent({11, 12}));
     EXPECT_EQ(2u, manager_->sub_block_bind_skip());
     EXPECT_EQ(0u, manager_->sub_block_bind_ok());
+    ExpectCounter("cache_manager.sub_block_bind_skip_count", 2);
+    ExpectCounter("cache_manager.sub_block_bind_ok_count", 0);
     EXPECT_TRUE(Read({1}).matches.empty());
     EXPECT_TRUE(Read({}, {1}).matches.empty());
+    ExpectCounter("cache_manager.sub_block_query_miss_count", 0);
 
     const auto info = manager_->GetRegistryManager()->GetInstanceInfo(&context_, instance_);
     ASSERT_NE(nullptr, info);
@@ -345,6 +362,10 @@ TEST_F(SubBlockTest, LazyPropertiesCommitOnlySuccessfulWrites) {
     EXPECT_TRUE(WaitAbsent({12}));
     ASSERT_EQ(1u, Read({1}).matches.size());
     EXPECT_EQ(600, Read({1}).matches[0].binding.sub_block_len);
+    ExpectCounter("cache_manager.sub_block_bind_ok_count", 1);
+    ExpectCounter("cache_manager.sub_block_bind_skip_count", 1);
+    ExpectCounter("cache_manager.sub_block_query_hit_count", 2);
+    ExpectCounter("cache_manager.sub_block_query_miss_count", 1);
 
     Write({2});
     auto [pending_ec, pending] = Start({21}, {{2, 60, 21}});
@@ -396,6 +417,9 @@ TEST_F(SubBlockTest, FifoOverflowWaitsForConfiguredDelay) {
     EXPECT_EQ("30:13,40:14", Property(1));
     EXPECT_EQ(2u, manager_->sub_block_fifo_evict());
     EXPECT_EQ(2u, manager_->sub_block_fifo_reclaim());
+    ExpectCounter("cache_manager.sub_block_bind_ok_count", 4);
+    ExpectCounter("cache_manager.sub_block_fifo_evict_count", 2);
+    ExpectCounter("cache_manager.sub_block_fifo_reclaim_count", 2);
     EXPECT_EQ(CLS_DELETING, Locations(11).begin()->second->status());
     EXPECT_EQ(CLS_DELETING, Locations(12).begin()->second->status());
     ASSERT_TRUE(WaitAbsent({11, 12}));
@@ -438,6 +462,8 @@ TEST_F(SubBlockTest, FifoProtectsSharedChildrenAndActiveWriters) {
     EXPECT_EQ("10:11,40:14", Property(2));
     EXPECT_EQ(1u, manager_->sub_block_fifo_evict());
     EXPECT_EQ(0u, manager_->sub_block_fifo_reclaim());
+    ExpectCounter("cache_manager.sub_block_fifo_evict_count", 1);
+    ExpectCounter("cache_manager.sub_block_fifo_reclaim_count", 0);
 
     manager_->SetMaxSubBlocksPerMainBlock(1);
     Write({5});
@@ -465,6 +491,8 @@ TEST_F(SubBlockTest, QueriesStopAtGapsAndPreserveBackendOffset) {
     EXPECT_EQ(0, query.matches[1].main_block_index);
     EXPECT_EQ(11, query.matches[1].binding.sub_block_key);
     EXPECT_TRUE(Read({99, 3}).matches.empty());
+    ExpectCounter("cache_manager.sub_block_query_hit_count", 1);
+    ExpectCounter("cache_manager.sub_block_query_miss_count", 1);
 
     const std::vector<BackendSelector> selectors = {
         {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};

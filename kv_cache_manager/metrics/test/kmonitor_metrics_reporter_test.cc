@@ -58,12 +58,25 @@ void CaptureInstanceMetadataMetrics(kmonitor::MutableMetric *metric, const kmoni
 }
 
 thread_local std::map<std::string, double> reported_executor_metrics;
+thread_local std::map<std::string, double> reported_sub_block_metrics;
 thread_local std::vector<double> reported_body_budget_rejections;
 
 void CaptureExecutorMetrics(kmonitor::MutableMetric *metric, const kmonitor::MetricsTags *, double value) {
     const auto offset = metric->metric_name_.find("service.request_");
     if (offset != std::string::npos) {
         reported_executor_metrics[metric->metric_name_.substr(offset)] = value;
+    }
+}
+
+void CaptureSubBlockMetrics(kmonitor::MutableMetric *metric, const kmonitor::MetricsTags *tags, double value) {
+    auto offset = metric->metric_name_.find("cache_manager.sub_block_");
+    if (offset == std::string::npos) {
+        offset = metric->metric_name_.find("cache_reclaimer.sub_block_");
+    }
+    if (offset != std::string::npos) {
+        EXPECT_EQ(kmonitor::GAUGE, metric->GetMetricType());
+        EXPECT_TRUE(tags->GetTagsMap().empty());
+        EXPECT_TRUE(reported_sub_block_metrics.emplace(metric->metric_name_.substr(offset), value).second);
     }
 }
 
@@ -354,6 +367,37 @@ TEST_F(KmonitorMetricsReporterTest, ExecutorWindowMetricsAndCumulativeCountersRe
         EXPECT_DOUBLE_EQ(1.5, reported_executor_metrics.at("service.request_queue_wait_seconds_sum"));
         EXPECT_DOUBLE_EQ(23, reported_executor_metrics.at("service.request_queue_wait_seconds_count"));
     }
+}
+
+TEST_F(KmonitorMetricsReporterTest, SubBlockCountersReportCumulativeValuesWithoutInstanceTags) {
+    ASSERT_TRUE(registry_manager_->Init());
+    ASSERT_TRUE(cache_manager_->Init(2));
+    std::map<std::string, double> expected{{"cache_manager.sub_block_bind_ok_count", 11},
+                                           {"cache_manager.sub_block_bind_skip_count", 3},
+                                           {"cache_manager.sub_block_fifo_evict_count", 7},
+                                           {"cache_manager.sub_block_fifo_reclaim_count", 5},
+                                           {"cache_manager.sub_block_query_hit_count", 13},
+                                           {"cache_manager.sub_block_query_miss_count", 2},
+                                           {"cache_reclaimer.sub_block_cascade_reclaim_count", 17}};
+    for (const auto &[name, value] : expected) {
+        ASSERT_NE(nullptr, metrics_registry_->GetMetricsData(name)) << name;
+        metrics_registry_->GetCounter(name) += static_cast<uint64_t>(value);
+    }
+    Stub stub;
+    stub.set(static_cast<void (kmonitor::MutableMetric::*)(const kmonitor::MetricsTags *, double)>(
+                 &kmonitor::MutableMetric::Report),
+             CaptureSubBlockMetrics);
+    for (int interval = 0; interval < 2; ++interval) {
+        reported_sub_block_metrics.clear();
+        reporter_->ReportInterval();
+        EXPECT_EQ(expected, reported_sub_block_metrics);
+    }
+
+    cache_manager_->cache_reclaimer()->Pause();
+    expected.erase("cache_reclaimer.sub_block_cascade_reclaim_count");
+    reported_sub_block_metrics.clear();
+    reporter_->ReportInterval();
+    EXPECT_EQ(expected, reported_sub_block_metrics);
 }
 
 TEST_F(KmonitorMetricsReporterTest, BodyBudgetRejectionsUseNativeQpsUpdates) {
