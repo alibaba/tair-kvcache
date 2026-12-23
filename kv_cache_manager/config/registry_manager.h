@@ -24,6 +24,7 @@ class InstanceGroup;
 class CacheConfig;
 class MetricsRegistry;
 class DataStorageManager;
+class DataStorageBackend;
 class InstanceInfo;
 class ModelDeployment;
 class StorageConfig;
@@ -43,11 +44,23 @@ public:
     ErrorCode DoCleanup();
 
 public:
-    ErrorCode AddStorage(RequestContext *request_context, const StorageConfig &storage_config);
+    // `retired` receives backend references removed from DataStorageManager. Declare
+    // it before every lock the caller holds: releasing the last reference runs a
+    // third-party destructor that may never return. nullptr lets the callee release
+    // them after its own locks. The type is the RetiredStorages alias declared in
+    // data_storage/data_storage_manager.h.
+    ErrorCode AddStorage(RequestContext *request_context,
+                         const StorageConfig &storage_config,
+                         std::vector<std::shared_ptr<DataStorageBackend>> *retired = nullptr);
     ErrorCode EnableStorage(RequestContext *request_context, const std::string &global_unique_name);
     ErrorCode DisableStorage(RequestContext *request_context, const std::string &global_unique_name);
-    ErrorCode RemoveStorage(RequestContext *request_context, const std::string &global_unique_name);
-    ErrorCode UpdateStorage(RequestContext *request_context, const StorageConfig &storage_config, bool force_update);
+    ErrorCode RemoveStorage(RequestContext *request_context,
+                            const std::string &global_unique_name,
+                            std::vector<std::shared_ptr<DataStorageBackend>> *retired = nullptr);
+    ErrorCode UpdateStorage(RequestContext *request_context,
+                            const StorageConfig &storage_config,
+                            bool force_update,
+                            std::vector<std::shared_ptr<DataStorageBackend>> *retired = nullptr);
     std::pair<ErrorCode, std::vector<StorageConfig>> ListStorage(RequestContext *request_context);
 
     ErrorCode CreateInstanceGroup(RequestContext *request_context,
@@ -111,7 +124,7 @@ private:
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
     // return error count (0 means success)
-    size_t RecoverStorageUnsafe();
+    size_t RecoverStorageUnsafe(std::vector<std::shared_ptr<DataStorageBackend>> &retired);
     size_t RecoverAccountUnsafe();
     size_t RecoverInstanceGroupUnsafe();
     size_t RecoverInstanceInfoUnsafe();

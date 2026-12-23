@@ -150,6 +150,10 @@ AdminServiceImpl::AdminServiceImpl(std::shared_ptr<CacheManager> cache_manager,
 void AdminServiceImpl::AddStorage(RequestContext *request_context,
                                   const proto::admin::AddStorageRequest *request,
                                   proto::admin::CommonResponse *response) {
+    // Declared before API_CALL_GUARD: a backend whose Open failed is destroyed after
+    // ~ServiceCallGuard has decremented the leader-only request count, so a wedged
+    // destructor cannot block the demotion drain.
+    RetiredStorages retired;
     API_CALL_GUARD("AddStorage", true);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
@@ -163,7 +167,7 @@ void AdminServiceImpl::AddStorage(RequestContext *request_context,
         CHECK_REQUIRED_FIELDS_VALIDATION_AND_RETURN("AddStorage", "StorageConfig", false);
     }
     // KVCM_LOG_INFO("storage config: %s", storage_req.global_unique_name().c_str());
-    ErrorCode ec_info = registry_manager_->AddStorage(request_context, storage_req);
+    ErrorCode ec_info = registry_manager_->AddStorage(request_context, storage_req, &retired);
 
     if (ec_info != EC_OK) {
         status->set_code(proto::admin::INTERNAL_ERROR);
@@ -232,6 +236,11 @@ void AdminServiceImpl::DisableStorage(RequestContext *request_context,
 void AdminServiceImpl::RemoveStorage(RequestContext *request_context,
                                      const proto::admin::RemoveStorageRequest *request,
                                      proto::admin::CommonResponse *response) {
+    // Declared before API_CALL_GUARD and both lifecycle guards: the retired backend is
+    // destroyed after the leader-only count is decremented and after removal_mut_ and
+    // mut_ are released, so a wedged destructor blocks neither the demotion drain nor
+    // interval metric publication.
+    RetiredStorages retired;
     API_CALL_GUARD("RemoveStorage", true);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
@@ -246,7 +255,7 @@ void AdminServiceImpl::RemoveStorage(RequestContext *request_context,
     std::unique_lock<std::shared_mutex> removal_guard(metrics_lifecycle->removal_mut_);
     std::unique_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle->mut_);
 
-    ErrorCode ec_info = registry_manager_->RemoveStorage(request_context, request->storage_unique_name());
+    ErrorCode ec_info = registry_manager_->RemoveStorage(request_context, request->storage_unique_name(), &retired);
     if (ec_info != EC_OK) {
         status->set_code(proto::admin::INTERNAL_ERROR);
         request_context->set_status_code(status->code());
@@ -264,6 +273,11 @@ void AdminServiceImpl::RemoveStorage(RequestContext *request_context,
 void AdminServiceImpl::UpdateStorage(RequestContext *request_context,
                                      const proto::admin::UpdateStorageRequest *request,
                                      proto::admin::CommonResponse *response) {
+    // Declared before API_CALL_GUARD and removal_mut_: the replaced backend is
+    // destroyed after the leader-only count is decremented and after the guard is
+    // released, so a wedged destructor blocks neither the demotion drain nor other
+    // storage mutations.
+    RetiredStorages retired;
     API_CALL_GUARD("UpdateStorage", true);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
@@ -278,7 +292,8 @@ void AdminServiceImpl::UpdateStorage(RequestContext *request_context,
         return;
     }
     std::unique_lock<std::shared_mutex> removal_guard(cache_manager_->metrics_lifecycle()->removal_mut_);
-    ErrorCode ec_info = registry_manager_->UpdateStorage(request_context, storage_req, request->force_update());
+    ErrorCode ec_info =
+        registry_manager_->UpdateStorage(request_context, storage_req, request->force_update(), &retired);
     if (ec_info != EC_OK) {
         status->set_code(proto::admin::INTERNAL_ERROR);
         request_context->set_status_code(status->code());

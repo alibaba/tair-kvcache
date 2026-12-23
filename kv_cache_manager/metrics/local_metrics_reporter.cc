@@ -120,6 +120,10 @@ void LocalMetricsReporter::ReportInterval() {
         return;
     }
 
+    // Declared before lifecycle_guard: a concurrent removal can make an exported
+    // backend reference the last owner, and its destructor must not run under mut_,
+    // which RemoveStorage/UpdateStorage take exclusively.
+    RetiredStorages retired_backends;
     // hold a shared lifecycle lock across the entire metrics publication
     // so concurrent RemoveInstance/RemoveInstanceGroup/RemoveStorage
     // (which hold the lock as a writer) cannot interleave a tag-filter
@@ -148,7 +152,7 @@ void LocalMetricsReporter::ReportInterval() {
 
         const auto storage_names = data_storage_manager->GetAllStorageNames();
         for (const auto &unique_name : storage_names) {
-            const auto storage_backend = data_storage_manager->GetDataStorageBackend(unique_name);
+            auto storage_backend = data_storage_manager->GetDataStorageBackend(unique_name);
             if (storage_backend == nullptr) {
                 continue;
             }
@@ -189,6 +193,7 @@ void LocalMetricsReporter::ReportInterval() {
                     SET_METRICS_(p, data_storage, storage_usage_ratio, usage_ratio);
                 }
             });
+            retired_backends.push_back(std::move(storage_backend));
         }
     } while (false);
 

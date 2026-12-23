@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -18,6 +19,14 @@ namespace kv_cache_manager {
 
 class LocationSpecStorage;
 class MetricsRegistry;
+
+// Backend references retired by a lifecycle operation: one whose Open failed, or
+// one removed from storage_map_. ~DataStorageBackend can block forever in
+// third-party teardown, and a frame that never returns never releases the locks it
+// holds. Declare the sink BEFORE every lock guard in the frame that owns it, since
+// locals are destroyed in reverse declaration order. Passing nullptr releases the
+// references inside DataStorageManager, after its own locks are gone.
+using RetiredStorages = std::vector<std::shared_ptr<DataStorageBackend>>;
 
 class DataStorageManager {
 public:
@@ -46,10 +55,19 @@ public:
 
     ErrorCode EnableStorage(const std::string &name);
     ErrorCode DisableStorage(const std::string &name);
-    ErrorCode
-    RegisterStorage(RequestContext *request_context, const std::string &name, const StorageConfig &storage_config);
-    ErrorCode UnRegisterStorage(const std::string &name);
-    ErrorCode DoCleanup();
+    // Constructs and opens the backend with no storage lock held, then publishes it
+    // under a short exclusive section. A backend that fails to open goes to `retired`.
+    ErrorCode RegisterStorage(RequestContext *request_context,
+                              const std::string &name,
+                              const StorageConfig &storage_config,
+                              RetiredStorages *retired = nullptr);
+    // Close and the map erase run under the storage lock, which drains in-flight
+    // dispatch. The last reference goes to `retired` for release with no lock held.
+    // A failed Close leaves the backend registered and returns its error.
+    ErrorCode UnRegisterStorage(const std::string &name, RetiredStorages *retired = nullptr);
+    // Same contract as UnRegisterStorage, applied to every registered backend.
+    // Returns the last non-OK Close error.
+    ErrorCode DoCleanup(RetiredStorages *retired = nullptr);
 
     // Publish only while this exact backend is still registered. The callback
     // must be short, perform no backend/network I/O and not reenter this manager.
@@ -123,6 +141,11 @@ private:
 
 private:
     mutable std::shared_mutex rw_lock_;
+    // Serializes backend lifecycle (construct / Open / Close / retire) against other
+    // lifecycle calls only, keeping the serialization rw_lock_ used to provide while
+    // rw_lock_ itself covers just storage_map_ mutation and metric detachment. Never
+    // taken by a read or dispatch path, and always acquired before rw_lock_.
+    std::mutex lifecycle_mutex_;
     // stroage unique name -> storage_backend
     std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;

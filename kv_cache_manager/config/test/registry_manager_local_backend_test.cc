@@ -1,3 +1,9 @@
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <thread>
+
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/account.h"
@@ -7,6 +13,7 @@
 #include "kv_cache_manager/config/registry_local_backend.h"
 #include "kv_cache_manager/config/registry_manager.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
+#include "kv_cache_manager/data_storage/dummy_backend.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 
@@ -1025,6 +1032,116 @@ TEST_F(RegistryManagerLocalBackendTest, TestRecoverRetryLoopLifecycle) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         rm.reset(); // destructor -> DoCleanup -> StopRecoverRetryLoop
     }
+}
+
+namespace {
+
+// Models a third-party teardown that never returns. The gate lets the test observe
+// that the destructor was entered and release it afterwards, so a regression fails
+// the test instead of hanging the suite.
+struct DestroyGate {
+    std::promise<void> entered;
+    std::shared_future<void> release;
+    std::atomic<int> destroyed{0};
+};
+
+class BlockingDestroyBackend : public DummyBackend {
+public:
+    BlockingDestroyBackend(const std::shared_ptr<MetricsRegistry> &metrics, std::shared_ptr<DestroyGate> gate)
+        : DummyBackend(metrics), gate_(std::move(gate)) {}
+    ~BlockingDestroyBackend() override {
+        gate_->entered.set_value();
+        gate_->release.wait();
+        gate_->destroyed.fetch_add(1);
+    }
+
+private:
+    std::shared_ptr<DestroyGate> gate_;
+};
+
+} // namespace
+
+TEST_F(RegistryManagerLocalBackendTest, DoCleanupDestroysBackendOutsideRegistryLock) {
+    const std::string path = GetPrivateTestRuntimeDataPath() + "_cleanup_destroy_lock";
+    ASSERT_TRUE(InitRegistryManager("local://" + path + "?cluster_name=test"));
+    CreateInstanceGroup("group1");
+    AddNfsStorage("retiring", 1);
+
+    std::promise<void> release_prom;
+    auto gate = std::make_shared<DestroyGate>();
+    gate->release = release_prom.get_future().share();
+    registry_manager_->data_storage_manager()->storage_map_["retiring"] =
+        std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
+
+    auto entered = gate->entered.get_future();
+    auto cleanup = std::async(std::launch::async, [&] { return registry_manager_->DoCleanup(); });
+    if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release_prom.set_value();
+        cleanup.wait();
+        FAIL() << "backend destructor was never entered";
+    }
+
+    // Every registry reader takes mutex_ shared. A wedged backend destructor must not
+    // keep them waiting.
+    auto probe = std::async(std::launch::async,
+                            [&] { return registry_manager_->GetInstanceGroup(request_context_.get(), "group1"); });
+    if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        release_prom.set_value();
+        probe.wait();
+        cleanup.wait();
+        FAIL() << "registry read blocked while a backend destructor was wedged";
+    }
+    probe.get();
+    EXPECT_EQ(0, gate->destroyed.load());
+
+    release_prom.set_value();
+    EXPECT_EQ(EC_OK, cleanup.get());
+    EXPECT_EQ(1, gate->destroyed.load());
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceGroupConfig("group1"));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, UpdateStorageDestroysReplacedBackendOutsideRegistryLock) {
+    const std::string path = GetPrivateTestRuntimeDataPath() + "_update_destroy_lock";
+    ASSERT_TRUE(InitRegistryManager("local://" + path + "?cluster_name=test"));
+    CreateInstanceGroup("group1");
+    AddNfsStorage("replaced", 1);
+
+    std::promise<void> release_prom;
+    auto gate = std::make_shared<DestroyGate>();
+    gate->release = release_prom.get_future().share();
+    registry_manager_->data_storage_manager()->storage_map_["replaced"] =
+        std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
+
+    auto entered = gate->entered.get_future();
+    auto update = std::async(std::launch::async, [&] {
+        auto spec = GetDefaultNfsStorageSpec();
+        spec->set_key_count_per_file(2);
+        StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_NFS, "replaced", spec);
+        return registry_manager_->UpdateStorage(request_context_.get(), config, /*force_update=*/false);
+    });
+    if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release_prom.set_value();
+        update.wait();
+        FAIL() << "backend destructor was never entered";
+    }
+
+    // The replacement is already published and mutex_ is already released, so an
+    // unrelated registry read must succeed while the old backend is still tearing down.
+    auto probe = std::async(std::launch::async,
+                            [&] { return registry_manager_->GetInstanceGroup(request_context_.get(), "group1"); });
+    if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        release_prom.set_value();
+        probe.wait();
+        update.wait();
+        FAIL() << "registry read blocked while a replaced backend destructor was wedged";
+    }
+    EXPECT_EQ(EC_OK, probe.get().first);
+    EXPECT_EQ(0, gate->destroyed.load());
+
+    release_prom.set_value();
+    EXPECT_EQ(EC_OK, update.get());
+    EXPECT_EQ(1, gate->destroyed.load());
+    EXPECT_NE(nullptr, registry_manager_->data_storage_manager()->GetDataStorageBackend("replaced"));
 }
 
 } // namespace kv_cache_manager

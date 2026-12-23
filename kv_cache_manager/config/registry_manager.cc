@@ -164,12 +164,14 @@ bool RegistryManager::Init() {
     return true;
 }
 
-ErrorCode RegistryManager::AddStorage(RequestContext *request_context, const StorageConfig &storage_config) {
+ErrorCode RegistryManager::AddStorage(RequestContext *request_context,
+                                      const StorageConfig &storage_config,
+                                      RetiredStorages *retired) {
     const auto &trace_id = request_context->request_id();
     const auto &global_unique_name = storage_config.global_unique_name();
     auto ec = UpsertRegistryField(kRegistryStorageKey, global_unique_name, &storage_config);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "upsert storage failed");
-    ec = data_storage_manager_->RegisterStorage(request_context, global_unique_name, storage_config);
+    ec = data_storage_manager_->RegisterStorage(request_context, global_unique_name, storage_config, retired);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "add storage failed");
     PREFIX_LOG_S(INFO, "add storage OK");
     return ec;
@@ -195,11 +197,13 @@ ErrorCode RegistryManager::DisableStorage(RequestContext *request_context, const
     return ec;
 }
 
-ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const std::string &global_unique_name) {
+ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context,
+                                         const std::string &global_unique_name,
+                                         RetiredStorages *retired) {
     const auto &trace_id = request_context->request_id();
     auto ec = DeleteRegistryField(kRegistryStorageKey, global_unique_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "delete storage failed");
-    ec = data_storage_manager_->UnRegisterStorage(global_unique_name);
+    ec = data_storage_manager_->UnRegisterStorage(global_unique_name, retired);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "remove storage failed");
     PREFIX_LOG_S(INFO, "remove storage OK");
     return ec;
@@ -207,11 +211,17 @@ ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const 
 
 ErrorCode RegistryManager::UpdateStorage(RequestContext *request_context,
                                          const StorageConfig &storage_config,
-                                         bool force_update) {
+                                         bool force_update,
+                                         RetiredStorages *retired) {
+    // Declared before every lock below: the replaced backend is released here, after
+    // mutex_ and after any guard the caller holds.
+    RetiredStorages local_retired;
+    RetiredStorages &sink = retired != nullptr ? *retired : local_retired;
+    std::shared_ptr<DataStorageBackend> current_backend;
     std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto &trace_id = request_context->request_id();
     const auto &global_unique_name = storage_config.global_unique_name();
-    const auto current_backend = data_storage_manager_->GetDataStorageBackend(global_unique_name);
+    current_backend = data_storage_manager_->GetDataStorageBackend(global_unique_name);
     const auto current_type = current_backend == nullptr ? DataStorageType::DATA_STORAGE_TYPE_UNKNOWN
                                                          : current_backend->GetStorageConfig().type();
     if (current_backend != nullptr && current_type != storage_config.type() &&
@@ -239,9 +249,9 @@ ErrorCode RegistryManager::UpdateStorage(RequestContext *request_context,
         }
     }
     // 重建期间短暂不可用
-    auto ec = RemoveStorage(request_context, global_unique_name);
+    auto ec = RemoveStorage(request_context, global_unique_name, &sink);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "update storage failed: remove storage failed");
-    ec = AddStorage(request_context, storage_config);
+    ec = AddStorage(request_context, storage_config, &sink);
     RETURN_IF_EC_NOT_OK_WITH_LOG_S(WARN, ec, "update storage failed: add storage failed");
     PREFIX_LOG_S(INFO, "update storage OK");
     return EC_OK;
@@ -645,7 +655,7 @@ ErrorCode RegistryManager::UpdateStorageAvailableStatus(const std::string &globa
     return UpsertRegistryField(kRegistryStorageKey, global_unique_name, &storage_config);
 }
 
-size_t RegistryManager::RecoverStorageUnsafe() {
+size_t RegistryManager::RecoverStorageUnsafe(RetiredStorages &retired) {
     size_t error_count = 0;
     auto request_context = std::make_shared<RequestContext>("registry_manager_recover_trace");
     std::map<std::string, std::string> value_map;
@@ -671,9 +681,12 @@ size_t RegistryManager::RecoverStorageUnsafe() {
                     ++error_count;
                 }
             }
+            // A concurrent removal can make this exported copy the last owner, and it
+            // must not be destroyed under mutex_.
+            retired.push_back(std::move(existing_backend));
             continue;
         }
-        ec = data_storage_manager_->RegisterStorage(request_context.get(), name, storage_config);
+        ec = data_storage_manager_->RegisterStorage(request_context.get(), name, storage_config, &retired);
         if (ec != EC_OK) {
             KVCM_LOG_WARN(
                 "register storage failed when recover, skip. name[%s], json string[%s]", name.c_str(), val.c_str());
@@ -796,10 +809,13 @@ size_t RegistryManager::RecoverInstanceInfoUnsafe() {
 }
 
 ErrorCode RegistryManager::DoRecoverOnce() {
+    // Declared before the lock: recovery retires backends whose Open failed, and their
+    // destructors must not run under mutex_.
+    RetiredStorages retired;
     std::unique_lock<std::shared_mutex> lock(mutex_);
 
     size_t error_count = 0;
-    error_count += RecoverStorageUnsafe();
+    error_count += RecoverStorageUnsafe(retired);
     error_count += RecoverAccountUnsafe();
     error_count += RecoverInstanceGroupUnsafe();
     error_count += RecoverInstanceInfoUnsafe();
@@ -862,9 +878,13 @@ ErrorCode RegistryManager::DoCleanup() {
     StopRecoverRetryLoop(); // need to be outside of lock
     recover_complete_.store(false);
 
+    // Declared before the lock: DataStorageManager retires every backend here, and
+    // their destructors must not run under mutex_, which every registry reader takes
+    // shared.
+    RetiredStorages retired;
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (data_storage_manager_) {
-        auto ec = data_storage_manager_->DoCleanup();
+        auto ec = data_storage_manager_->DoCleanup(&retired);
         if (ec != EC_OK) {
             KVCM_LOG_WARN("failed during cleanup data_storage_manager, ec[%d]", ec);
         }

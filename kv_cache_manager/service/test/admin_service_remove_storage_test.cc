@@ -10,6 +10,7 @@
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/registry_manager.h"
+#include "kv_cache_manager/data_storage/dummy_backend.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
 #include "kv_cache_manager/manager/cache_manager.h"
 #include "kv_cache_manager/metrics/local_metrics_reporter.h"
@@ -261,19 +262,20 @@ TEST_F(AdminServiceRemoveStorageTest, DoesNotPurgeReplacementMetricsAfterStorage
     // released but before the Admin success path resumes. Use real unload
     // and registration so the old lifetime is actually removed.
     Stub stub;
-    auto remove_and_replace = +[](RegistryManager *manager, RequestContext *context, const std::string &name) {
-        const auto config = manager->data_storage_manager()->GetDataStorageBackend(name)->GetStorageConfig();
-        auto ec = manager->data_storage_manager()->UnRegisterStorage(name);
-        if (ec != EC_OK) {
+    auto remove_and_replace =
+        +[](RegistryManager *manager, RequestContext *context, const std::string &name, RetiredStorages *retired) {
+            const auto config = manager->data_storage_manager()->GetDataStorageBackend(name)->GetStorageConfig();
+            auto ec = manager->data_storage_manager()->UnRegisterStorage(name, retired);
+            if (ec != EC_OK) {
+                return ec;
+            }
+            ec = manager->AddStorage(context, config, retired);
+            if (ec == EC_OK) {
+                manager->metrics_registry_->GetGauge("data_storage.storage_usage_ratio",
+                                                     {{"unique_name", name}, {"type", "dummy"}}) = 0.25;
+            }
             return ec;
-        }
-        ec = manager->AddStorage(context, config);
-        if (ec == EC_OK) {
-            manager->metrics_registry_->GetGauge("data_storage.storage_usage_ratio",
-                                                {{"unique_name", name}, {"type", "dummy"}}) = 0.25;
-        }
-        return ec;
-    };
+        };
     stub.set(&RegistryManager::RemoveStorage, remove_and_replace);
     RequestContext context("remove-and-recreate");
     proto::admin::RemoveStorageRequest request;
@@ -284,4 +286,77 @@ TEST_F(AdminServiceRemoveStorageTest, DoesNotPurgeReplacementMetricsAfterStorage
     ASSERT_EQ(proto::admin::OK, response.header().status().code());
     EXPECT_NE(previous, registry_manager_->data_storage_manager()->GetDataStorageBackend("reused_store"));
     EXPECT_DOUBLE_EQ(0.25, metrics_registry_->GetGauge("data_storage.storage_usage_ratio", tags).Get());
+}
+
+namespace {
+
+// Models a third-party teardown that never returns. The gate lets the test observe
+// that the destructor was entered and release it afterwards, so a regression fails
+// the test instead of hanging the suite.
+struct DestroyGate {
+    std::promise<void> entered;
+    std::shared_future<void> release;
+    std::atomic<int> destroyed{0};
+};
+
+class BlockingDestroyBackend : public DummyBackend {
+public:
+    BlockingDestroyBackend(const std::shared_ptr<MetricsRegistry> &metrics, std::shared_ptr<DestroyGate> gate)
+        : DummyBackend(metrics), gate_(std::move(gate)) {}
+    ~BlockingDestroyBackend() override {
+        gate_->entered.set_value();
+        gate_->release.wait();
+        gate_->destroyed.fetch_add(1);
+    }
+
+private:
+    std::shared_ptr<DestroyGate> gate_;
+};
+
+} // namespace
+
+TEST_F(AdminServiceRemoveStorageTest, RemoveStorageReleasesLifecycleGuardsBeforeBackendDestruction) {
+    SeedStorage("wedged_store");
+    std::promise<void> release_prom;
+    auto gate = std::make_shared<DestroyGate>();
+    gate->release = release_prom.get_future().share();
+    registry_manager_->data_storage_manager()->storage_map_["wedged_store"] =
+        std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
+
+    auto entered = gate->entered.get_future();
+    auto removal = std::async(std::launch::async, [&] {
+        RequestContext context("remove-wedged");
+        proto::admin::RemoveStorageRequest request;
+        request.set_storage_unique_name("wedged_store");
+        proto::admin::CommonResponse response;
+        admin_service_->RemoveStorage(&context, &request, &response);
+        return response.header().status().code();
+    });
+    if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release_prom.set_value();
+        removal.wait();
+        FAIL() << "backend destructor was never entered";
+    }
+
+    // Both lifecycle guards must already be released and the leader-only request count
+    // already decremented, so demotion can drain while teardown is wedged.
+    auto probe = std::async(std::launch::async, [&] {
+        const auto lifecycle = cache_manager_->metrics_lifecycle();
+        std::unique_lock<std::shared_mutex> removal_guard(lifecycle->removal_mut_);
+        std::unique_lock<std::shared_mutex> lifecycle_guard(lifecycle->mut_);
+        return admin_service_->active_leader_only_request_count_.load();
+    });
+    if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        release_prom.set_value();
+        probe.wait();
+        removal.wait();
+        FAIL() << "storage lifecycle guards held while a backend destructor was wedged";
+    }
+    EXPECT_EQ(0, probe.get());
+    EXPECT_EQ(0, gate->destroyed.load());
+
+    release_prom.set_value();
+    EXPECT_EQ(proto::admin::OK, removal.get());
+    EXPECT_EQ(1, gate->destroyed.load());
+    EXPECT_EQ(nullptr, registry_manager_->data_storage_manager()->GetDataStorageBackend("wedged_store"));
 }

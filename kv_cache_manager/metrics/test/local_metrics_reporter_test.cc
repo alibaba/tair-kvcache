@@ -21,6 +21,7 @@
 #include "kv_cache_manager/meta/meta_indexer_manager.h"
 #include "kv_cache_manager/metrics/local_metrics_reporter.h"
 #include "kv_cache_manager/metrics/metrics_collector.h"
+#include "kv_cache_manager/metrics/metrics_lifecycle.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
 #include "kv_cache_manager/metrics/node_status_metrics.h"
 #include "kv_cache_manager/metrics/prometheus_exporter.h"
@@ -1254,4 +1255,86 @@ TEST_F(LocalMetricsReporterTest, HeartbeatPublishesZeroAfterSnapshotWithoutChang
     EXPECT_DOUBLE_EQ(0., shared->get_meta_indexer_query_key_count_metrics());
     EXPECT_DOUBLE_EQ(3600000., snapshot->get_meta_indexer_query_key_count_metrics());
     EXPECT_EQ(2u, shared->get_service_query_counter_metrics());
+}
+
+namespace {
+
+// Models a third-party teardown that never returns. The gate lets the test observe
+// that the destructor was entered and release it afterwards, so a regression fails
+// the test instead of hanging the suite.
+struct DestroyGate {
+    std::promise<void> entered;
+    std::shared_future<void> release;
+    std::atomic<int> destroyed{0};
+};
+
+// Drops the map's reference during its own usage observation, so the reporter's
+// exported copy becomes the last owner exactly as a concurrent RemoveStorage would.
+class SelfErasingBlockingBackend : public NfsBackend {
+public:
+    SelfErasingBlockingBackend(const std::shared_ptr<MetricsRegistry> &metrics, std::shared_ptr<DestroyGate> gate)
+        : NfsBackend(metrics), gate_(std::move(gate)) {}
+    ~SelfErasingBlockingBackend() override {
+        gate_->entered.set_value();
+        gate_->release.wait();
+        gate_->destroyed.fetch_add(1);
+    }
+    double GetStorageUsageRatio(const std::string & /*trace_id*/) const override {
+        if (!erased_) {
+            erased_ = true;
+            manager_->UnRegisterStorage(name_);
+        }
+        return 0.5;
+    }
+
+    DataStorageManager *manager_ = nullptr;
+    std::string name_;
+
+private:
+    std::shared_ptr<DestroyGate> gate_;
+    mutable bool erased_ = false;
+};
+
+} // namespace
+
+TEST_F(LocalMetricsReporterTest, ReportIntervalReleasesLifecycleLockBeforeBackendDestruction) {
+    std::promise<void> release_prom;
+    auto gate = std::make_shared<DestroyGate>();
+    gate->release = release_prom.get_future().share();
+    auto manager = std::make_shared<DataStorageManager>(metrics_registry_);
+    registry_manager_->data_storage_manager_ = manager;
+    auto backend = std::make_shared<SelfErasingBlockingBackend>(metrics_registry_, gate);
+    backend->SetOpen(true);
+    backend->SetAvailable(true);
+    backend->manager_ = manager.get();
+    backend->name_ = "wedged_store";
+    manager->storage_map_["wedged_store"] = backend;
+    backend.reset();
+
+    auto entered = gate->entered.get_future();
+    auto tick = std::async(std::launch::async, [&] { reporter_->ReportInterval(); });
+    if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release_prom.set_value();
+        tick.wait();
+        FAIL() << "backend destructor was never entered";
+    }
+
+    // RemoveStorage and UpdateStorage take mut_ exclusively. A wedged destructor must
+    // not keep them waiting behind the reporter's shared hold.
+    auto probe = std::async(std::launch::async, [&] {
+        std::unique_lock<std::shared_mutex> guard(cache_manager_->metrics_lifecycle()->mut_);
+        return true;
+    });
+    if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        release_prom.set_value();
+        probe.wait();
+        tick.wait();
+        FAIL() << "metrics lifecycle lock held while a backend destructor was wedged";
+    }
+    EXPECT_TRUE(probe.get());
+    EXPECT_EQ(0, gate->destroyed.load());
+
+    release_prom.set_value();
+    tick.wait();
+    EXPECT_EQ(1, gate->destroyed.load());
 }

@@ -119,78 +119,122 @@ ErrorCode DataStorageManager::DisableStorage(const std::string &name) {
 
 ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
                                               const std::string &name,
-                                              const StorageConfig &storage_config) {
+                                              const StorageConfig &storage_config,
+                                              RetiredStorages *retired) {
     SPAN_TRACER(request_context);
-    std::unique_lock<std::shared_mutex> lock(rw_lock_);
+    // Declared before every lock below: a backend that fails to open is destroyed
+    // here, and its destructor can block forever in third-party teardown.
+    RetiredStorages local_retired;
+    RetiredStorages &sink = retired != nullptr ? *retired : local_retired;
+    std::shared_ptr<DataStorageBackend> storage_backend;
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     const std::string &trace_id = request_context->trace_id();
-    if (storage_map_.find(name) != storage_map_.end()) {
-        KVCM_LOG_WARN("RegisterStorage failed, name: %s already exist", name.c_str());
-        return EC_EXIST;
+    {
+        std::shared_lock<std::shared_mutex> lock(rw_lock_);
+        if (storage_map_.find(name) != storage_map_.end()) {
+            KVCM_LOG_WARN("RegisterStorage failed, name: %s already exist", name.c_str());
+            return EC_EXIST;
+        }
     }
-    std::shared_ptr<DataStorageBackend> storage_backend = CreateStorageBackend(storage_config.type());
+    // DoOpen initializes third-party SDKs, starts thread pools and performs network
+    // I/O, and on failure destroys those objects again. None of it may run under
+    // rw_lock_, which every business reader takes shared.
+    storage_backend = CreateStorageBackend(storage_config.type());
     if (storage_backend == nullptr) {
         KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, create storage backend failed",
                       name.c_str(),
                       static_cast<uint8_t>(storage_config.type()));
         return EC_ERROR;
     }
-    auto ec = storage_backend->Open(storage_config, trace_id);
+    const auto ec = storage_backend->Open(storage_config, trace_id);
     if (ec != EC_OK) {
         KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, open storage backend failed with error code: %d",
                       name.c_str(),
                       static_cast<uint8_t>(storage_config.type()),
                       ec);
+        sink.push_back(std::move(storage_backend));
         return ec;
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
+        // lifecycle_mutex_ excludes every other Register/UnRegister/DoCleanup, so the
+        // slot checked above is still free.
+        storage_map_[name] = std::move(storage_backend);
     }
     KVCM_LOG_INFO("RegisterStorage success, name: %s", name.c_str());
-    storage_map_[name] = storage_backend;
-    return ec;
+    return EC_OK;
 }
 
-ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name) {
-    std::unique_lock<std::shared_mutex> lock(rw_lock_);
-    auto iter = storage_map_.find(name);
-    if (iter == storage_map_.end()) {
-        KVCM_LOG_WARN("UnRegisterStorage failed, name: %s not exist", name.c_str());
-        return EC_NOENT;
+ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name, RetiredStorages *retired) {
+    // Declared before every lock below: the last reference must be released with no
+    // lock held, and it must outlive Close so that an async-copy completion lease
+    // dropped on the backend's own coordinator thread is never the last owner.
+    RetiredStorages local_retired;
+    RetiredStorages &sink = retired != nullptr ? *retired : local_retired;
+    std::shared_ptr<DataStorageBackend> retiring;
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    {
+        // Every dispatch path holds rw_lock_ shared across its backend call, so this
+        // acquisition drains in-flight work and the erase blocks new work. That is
+        // what makes Close safe against the thread pools it stops.
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
+        auto iter = storage_map_.find(name);
+        if (iter == storage_map_.end()) {
+            KVCM_LOG_WARN("UnRegisterStorage failed, name: %s not exist", name.c_str());
+            return EC_NOENT;
+        }
+        retiring = iter->second;
+        const auto ec = retiring->Close();
+        if (ec != EC_OK) {
+            KVCM_LOG_WARN(
+                "UnRegisterStorage failed, name: %s, type: %d, close storage backend failed with error code: %d",
+                name.c_str(),
+                static_cast<uint8_t>(retiring->GetType()),
+                ec);
+            return ec;
+        }
+        if (metrics_registry_) {
+            metrics_registry_->RemoveByTagFilter({{"unique_name", name}});
+        }
+        storage_map_.erase(iter);
     }
-    auto ec = iter->second->Close();
-    if (ec != EC_OK) {
-        KVCM_LOG_WARN("UnRegisterStorage failed, name: %s, type: %d, close storage backend failed with error code: %d",
-                      name.c_str(),
-                      static_cast<uint8_t>(iter->second->GetType()),
-                      ec);
-        return ec;
-    }
-    if (metrics_registry_) {
-        metrics_registry_->RemoveByTagFilter({{"unique_name", name}});
-    }
-    storage_map_.erase(iter);
-    return ec;
+    sink.push_back(std::move(retiring));
+    return EC_OK;
 }
 
-ErrorCode DataStorageManager::DoCleanup() {
-    std::unique_lock<std::shared_mutex> lock(rw_lock_);
+ErrorCode DataStorageManager::DoCleanup(RetiredStorages *retired) {
+    // Declared before every lock below: clearing the map used to destroy every
+    // backend under rw_lock_, serializing N third-party teardowns in one hold.
+    RetiredStorages local_retired;
+    RetiredStorages &sink = retired != nullptr ? *retired : local_retired;
+    decltype(storage_map_) retiring;
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     KVCM_LOG_INFO("data storage manager start cleanup");
     ErrorCode result = EC_OK;
 
-    // clean all storage in DataStorageManager
-    for (const auto &pair : storage_map_) {
-        auto ec = pair.second->Close();
-        if (ec != EC_OK) {
-            KVCM_LOG_WARN("close storage backend name: %s, type: %d, failed with error code: %d",
-                          pair.first.c_str(),
-                          static_cast<uint8_t>(pair.second->GetType()),
-                          ec);
-            result = ec;
-        }
-        // The backend is unloaded even if Close failed. Detach all of its
-        // metric handles before permitting any new publication or registration.
-        if (metrics_registry_) {
-            metrics_registry_->RemoveByTagFilter({{"unique_name", pair.first}});
+    {
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
+        retiring.swap(storage_map_);
+        // clean all storage in DataStorageManager
+        for (const auto &pair : retiring) {
+            auto ec = pair.second->Close();
+            if (ec != EC_OK) {
+                KVCM_LOG_WARN("close storage backend name: %s, type: %d, failed with error code: %d",
+                              pair.first.c_str(),
+                              static_cast<uint8_t>(pair.second->GetType()),
+                              ec);
+                result = ec;
+            }
+            // The backend is unloaded even if Close failed. Detach all of its
+            // metric handles before permitting any new publication or registration.
+            if (metrics_registry_) {
+                metrics_registry_->RemoveByTagFilter({{"unique_name", pair.first}});
+            }
         }
     }
-    storage_map_.clear();
+    for (auto &pair : retiring) {
+        sink.push_back(std::move(pair.second));
+    }
 
     KVCM_LOG_INFO("data storage manager cleanup completed");
     return result;
