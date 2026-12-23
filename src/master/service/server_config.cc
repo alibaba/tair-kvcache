@@ -281,6 +281,10 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
              return false;
          }
      }},
+    {"kvcm.max_total_capacity_ratio",
+     [](const std::string &value, ServerConfig *config) {
+         return ParseCapacityRatio(value, config->max_total_capacity_ratio_);
+     }},
     {"kvcm.meta_query.worker_count",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_worker_count_);
@@ -653,6 +657,7 @@ void ServerConfig::UpdateDefaultConfig() {
     // 高吞吐默认：排空副本复制与常规迁移共享该预算，取 16 以支撑大节点排空窗口内的热块复制，
     // 同时远小于线程池 64，留足水位回收/系统任务 worker。需与 kvcm.replication.max_concurrency 联动。
     schedule_plan_migration_worker_budget_ = 16;
+    max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;

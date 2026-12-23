@@ -404,6 +404,9 @@ public: // functions
     // purge the released entries from the cache in order to lower the usage
     virtual void SetCapacity(size_t capacity) = 0;
 
+    // Adjust admission limits only. Metadata reclamation must go through the storage owner.
+    virtual void SetCapacityWithoutEviction(size_t capacity) = 0;
+
     // Set whether to return error on insertion when cache reaches its full
     // capacity.
     virtual void SetStrictCapacityLimit(bool strict_capacity_limit) = 0;
@@ -772,6 +775,7 @@ public:
     uint64_t NewId() override { return target_->NewId(); }
 
     void SetCapacity(size_t capacity) override { target_->SetCapacity(capacity); }
+    void SetCapacityWithoutEviction(size_t capacity) override { target_->SetCapacityWithoutEviction(capacity); }
 
     void SetStrictCapacityLimit(bool strict_capacity_limit) override {
         target_->SetStrictCapacityLimit(strict_capacity_limit);

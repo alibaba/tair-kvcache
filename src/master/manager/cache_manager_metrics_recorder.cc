@@ -7,6 +7,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/meta_indexer.h"
@@ -118,6 +119,11 @@ void CacheManagerMetricsRecorder::RecorderLoop() {
             std::size_t group_byte_size = 0;
             auto &quota_metric = group_quota_metric_map[instance_group_name];
             quota_metric.quota = ResolveEffectiveQuota(*instance_group, storage_manager.get());
+            if (const auto &budget = instance_group->cache_budget()) {
+                quota_metric.index_capacity_bytes = budget->CapacityBytes();
+                quota_metric.index_usage_bytes = budget->UsageBytes();
+                quota_metric.index_write_stopped = budget->WriteStopped();
+            }
             for (const auto &instance_info : instance_infos) {
                 if (instance_info == nullptr) {
                     KVCM_LOG_WARN("instance is nullptr");

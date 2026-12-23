@@ -1,0 +1,116 @@
+#pragma once
+
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace kv_cache_manager {
+
+class Cache;
+class ShardedCacheBase;
+class StandardUri;
+
+// Fallbacks only for malformed numeric fields in legacy registry entries.
+inline constexpr size_t META_LOCAL_BACKEND_DEFAULT_CAPACITY = 64ULL * 1024;
+inline constexpr int32_t META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS = 15;
+inline constexpr double kDefaultMaxTotalCapacityRatio = 0.80;
+inline constexpr uint64_t kCacheMiB = 1024 * 1024;
+
+struct MetaCacheSizing {
+    size_t capacity_mib = META_LOCAL_BACKEND_DEFAULT_CAPACITY;
+    int32_t shard_bits = META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS;
+    bool capacity_auto = false;
+    bool num_shard_bits_auto = false;
+    double capacity_ratio = 0.75; // Applies only when capacity_auto is true.
+
+    double reclaim_ratio = 0.60;
+    double stop_write_ratio = 0.90;
+    double resume_write_ratio = 0.80;
+
+    size_t EffectiveCapacityBytes() const { return capacity_mib * kCacheMiB; }
+};
+
+// One runtime budget per local-index group. Only configuration and background
+// sampling take mutex_. Writers read one flag per batch, never count keys here.
+class GroupCacheBudget {
+public:
+    // Backfill can populate the local cache before the persisted key count is available.
+    using UsageFlag = std::shared_ptr<std::atomic<bool>>;
+    explicit GroupCacheBudget(const MetaCacheSizing &sizing);
+    UsageFlag Bind(const std::shared_ptr<Cache> &cache);
+    void Update(const MetaCacheSizing &sizing);
+    MetaCacheSizing Sizing() const;
+    MetaCacheSizing LiveSizing(const ShardedCacheBase &cache) const;
+    size_t CapacityBytes() const { return Sizing().EffectiveCapacityBytes(); }
+    bool HasLiveCaches() const;
+    size_t MeasureUsage() const;
+    void Refresh();
+
+    bool WriteStopped() const { return write_stopped_.load(std::memory_order_relaxed); }
+    bool ShouldReclaim() const { return reclaim_requested_.load(std::memory_order_acquire); }
+    size_t UsageBytes() const { return usage_.load(std::memory_order_relaxed); }
+    // A successful round may immediately start the next one. Wait for a fresh
+    // sample before using the index watermark again. Storage triggers stay live.
+    void OnReclaimSubmitted() { reclaim_requested_.store(false, std::memory_order_relaxed); }
+
+private:
+    size_t MeasureUsageLocked() const;
+    void RefreshLocked();
+
+    mutable std::mutex mutex_;
+    MetaCacheSizing sizing_;
+    struct Member {
+        std::weak_ptr<Cache> cache;
+        UsageFlag has_usage;
+    };
+    std::vector<Member> caches_;
+    std::atomic<size_t> usage_{0};
+    std::atomic<bool> reclaim_requested_{false};
+    std::atomic<bool> write_stopped_{false};
+};
+
+// Each instance links its live cache to the current group policy.
+class MetaCacheBudget {
+public:
+    explicit MetaCacheBudget(std::shared_ptr<GroupCacheBudget> group) : group_(std::move(group)) { assert(group_); }
+    bool WriteStopped() const { return group_->WriteStopped(); }
+    bool ShouldReclaim() const { return group_->ShouldReclaim(); }
+    MetaCacheSizing sizing() const { return group_->Sizing(); }
+    void Bind(const std::shared_ptr<Cache> &cache);
+    bool HasIndexUsage() const;
+    std::optional<MetaCacheSizing> LiveSizing() const;
+
+private:
+    const std::shared_ptr<GroupCacheBudget> group_;
+    mutable std::mutex mutex_;
+    std::weak_ptr<Cache> cache_;
+    GroupCacheBudget::UsageFlag has_usage_;
+};
+
+bool ParseCapacityRatio(const std::string &value, double &ratio);
+uint64_t CapacityBytes(uint64_t limit, double ratio);
+bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stored = false);
+// Policy parsing does not probe the host. Ignore the numeric value of each
+// automatic field until CalculateSizing has resolved it for the group or standalone backend.
+std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::string &error);
+// Only for existing registry entries. StandardUri has already kept the last value of each key.
+std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
+uint64_t ReadHostMemoryBytes();
+// Use the tighter available bound. A finite cgroup limit of zero is binding.
+std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes);
+std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error);
+
+using MemoryLimitProbe = std::optional<uint64_t> (*)();
+// Standalone backends have no registry reservation. Check their single index against the default budget.
+std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
+                                                      MemoryLimitProbe probe = nullptr,
+                                                      uint64_t total_memory_bytes = 0);
+
+} // namespace kv_cache_manager

@@ -58,9 +58,11 @@ private:                                                                        
 class CacheReclaimStrategy;
 class CacheLocation;
 class EventManager;
+class GroupCacheBudget;
 class InstanceGroup;
 class InstanceGroupQuota;
 class InstanceInfo;
+class MetaIndexer;
 class MetaIndexerManager;
 class MetaSearcherManager;
 class MigrationManager;
@@ -670,6 +672,9 @@ private:
         WaterLevelExceed();
         ~WaterLevelExceed() = default;
 
+        bool index_water_level_exceed{false};
+        std::size_t SamplingWeight(const InstanceInfo &instance, const MetaIndexer &indexer) const noexcept;
+
         [[nodiscard]] bool GetGeneralWaterLevelExceed() const noexcept;
         [[nodiscard]] bool GetGroupBytesWaterLevelExceed() const noexcept;
         [[nodiscard]] bool GetGroupKeysWaterLevelExceed() const noexcept;
@@ -682,9 +687,6 @@ private:
         [[nodiscard]] bool CheckStorageTypeWaterLevelExceed() const noexcept; // any single storage type exceed
 
     private:
-        // Group byte usage and key count are independent trigger
-        // dimensions. GetGeneralWaterLevelExceed() remains as the
-        // compatibility view of their logical OR.
         bool group_bytes_water_level_exceed_;
         bool group_keys_water_level_exceed_;
 
@@ -840,6 +842,7 @@ private:
      * @param instance_group_quota Quota info for the instance group
      * @param reclaim_strategy Strategy to use for reclamation decisions
      * @param instance_infos Vector of instance information
+     * @param index_budget Optional local index watermark for this group
      * @return shared pointer to the result WaterLevelExceed data
      */
     [[nodiscard]] std::shared_ptr<WaterLevelExceed>
@@ -847,7 +850,8 @@ private:
                         const std::string &instance_group_name,
                         const InstanceGroupQuota &instance_group_quota,
                         const std::shared_ptr<CacheReclaimStrategy> &reclaim_strategy,
-                        const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept;
+                        const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                        const std::shared_ptr<GroupCacheBudget> &index_budget = nullptr) noexcept;
 
     /**
      * @brief Determine if a reclamation should be triggered for an
@@ -856,7 +860,8 @@ private:
      * A reclamation is triggered based on multiple criteria:
      * 1. Group total used percentage exceeds quota threshold
      * 2. Group total used percentage of key count exceeds threshold
-     * 3. A storage type used percentage exceeds it's quota threshold
+     * 3. A storage type used percentage exceeds its quota threshold
+     * 4. Sampled group index usage reaches the memory reclaim watermark
      *
      * @param water_level_exceed shared pointer to WaterLevelExceed
      * @return true for trigger and verse visa

@@ -110,6 +110,7 @@ cc_test(
     data = [],
     deps = [
         "//src/master/common:unittest",
+        "//src/master/common/cache",
         "//src/master/config",
         "//src/master/data_storage/test:storage_recovery",
     ],

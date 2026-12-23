@@ -145,8 +145,9 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:meta_local_backend",
     ],
 )
@@ -210,10 +211,12 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
+        "//src/master/common/cache",
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
         "//src/master/meta:meta_dummy_backend",
@@ -342,6 +345,21 @@ cc_test(
         "//src/master/config",
         "//src/master/meta:common",
         "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_local_backend",
+    ],
+)
+
+cc_test(
+    name = "meta_cache_sizing_test",
+    srcs = ["meta_cache_sizing_test.cc"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common/cache",
+        "//src/master/common:cgroup_memory",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:meta_local_backend",
     ],
 )

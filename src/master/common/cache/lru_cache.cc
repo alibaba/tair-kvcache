@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
+#include <vector>
 
 // #include "cache/secondary_cache_adapter.h"
 
@@ -384,14 +385,23 @@ void LRUCacheShard::NotifyEvicted(const autovector<LRUHandle *> &evicted_handles
     }
 }
 
+void LRUCacheShard::SetCapacityUnsafe(size_t capacity) {
+    capacity_ = capacity;
+    high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
+    low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
+}
+
 void LRUCacheShard::SetCapacity(size_t capacity) {
     autovector<LRUHandle *> last_reference_list;
     {
         std::lock_guard<std::mutex> l(mutex_);
-        capacity_ = capacity;
-        high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
-        low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
-        EvictFromLRU(0, &last_reference_list);
+        const bool shrinking = capacity < capacity_;
+        SetCapacityUnsafe(capacity);
+        // A metadata entry may have grown in place beyond the previous limit.
+        // Keep it on growth when the owner manages eviction explicitly.
+        if (shrinking || !no_evict_on_insert_) {
+            EvictFromLRU(0, &last_reference_list);
+        }
     }
 
     NotifyEvicted(last_reference_list);
@@ -956,6 +966,48 @@ LRUCache::LRUCache(const LRUCacheOptions &opts) : ShardedCache(opts) {
                                alloc,
                                &eviction_callback_);
     });
+}
+
+void LRUCache::SetCapacityWithoutEviction(size_t capacity) {
+    std::lock_guard<std::mutex> config_lock(config_mutex_);
+    const uint32_t count = GetNumShards();
+    std::vector<size_t> limits(count);
+    unsigned __int128 used = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        limits[i] = GetShard(i).GetUsage();
+        used += limits[i];
+    }
+
+    if (used <= capacity) {
+        // Keep each shard's resident charge and divide only the free bytes, including the remainder.
+        const size_t free_bytes = capacity - static_cast<size_t>(used);
+        const size_t share = free_bytes / count;
+        const size_t remainder = free_bytes % count;
+        for (uint32_t i = 0; i < count; ++i) {
+            limits[i] += share + (i < remainder ? 1 : 0);
+        }
+    } else {
+        // In-flight writes can outgrow the budget after validation. Reduce limits proportionally
+        // without dropping entries. The group reclaimer handles the excess resident charge.
+        size_t remaining = capacity;
+        for (auto &limit : limits) {
+            if (limit == 0) {
+                continue;
+            }
+            const auto adjusted = static_cast<size_t>(static_cast<unsigned __int128>(limit) * remaining / used);
+            used -= limit;
+            remaining -= adjusted;
+            limit = adjusted;
+        }
+    }
+
+    // Writers may have advanced since sampling. Apply admission limits under one shard lock at a time.
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &shard = GetShard(i);
+        std::lock_guard<std::mutex> shard_lock(shard.mutex_);
+        shard.SetCapacityUnsafe(limits[i]);
+    }
+    capacity_ = capacity;
 }
 
 Cache::ObjectPtr LRUCache::Value(Handle *handle) {

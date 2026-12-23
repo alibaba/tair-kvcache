@@ -24,6 +24,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/migration_strategy.h"
 #include "src/master/config/model_deployment.h"
 #include "src/master/config/registry_local_backend.h"
@@ -754,8 +755,8 @@ private:
 class CacheManagerTest : public TESTBASE {
 public:
     void SetUp() override {
-        cache_manager_ = createCacheManager();
         request_context_.reset(new RequestContext("fake_trace_id"));
+        cache_manager_ = createCacheManager();
     }
 
     void TearDown() override {}
@@ -764,6 +765,8 @@ public:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         std::shared_ptr<MetricsRegistry> &metrics_registry = metrics_registry_;
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry);
+        registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+        registry_manager_->system_memory_probe_ = []() -> uint64_t { return 1024 * kCacheMiB; };
         std::shared_ptr<InstanceGroup> instance_group = std::make_shared<InstanceGroup>();
         auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
         instance_group->cache_config_ = std::make_shared<CacheConfig>();
@@ -785,7 +788,8 @@ public:
         // Two workers let the trim tests fill both the executor and its queue with eight pages.
         EXPECT_TRUE(cache_manager->Init(/*schedule_plan_executor_thread_count=*/2));
 
-
+        // Keep room for tests that create additional groups.
+        UpdateIndexBackend("local", "local://?capacity=16");
         EXPECT_EQ(EC_OK, cache_manager->DoRecover());
 
         // 注册 tiered 测试用的冷热 dummy 后端。MarkForTieredWrite 要求 target 已注册，
@@ -855,6 +859,31 @@ public:
             LocationSpecInfo("tp3", 512),
         };
         return location_spec_infos;
+    }
+
+    void UpdateIndexBackend(const std::string &type, const std::string &uri) {
+        const auto current = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(current);
+        InstanceGroup updated;
+        ASSERT_TRUE(updated.FromJsonString(current->ToJsonString()));
+        updated.set_version(current->version() + 1);
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageType(type);
+        backend->SetStorageUri(uri);
+        ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated, current->version()));
+    }
+
+    ErrorCode RegisterIndexInstance(const std::string &id) {
+        RequestContext context(id);
+        const auto result = cache_manager_->RegisterInstance(&context,
+                                                             "default",
+                                                             id,
+                                                             64,
+                                                             createLocationSpecInfos(),
+                                                             createModelDeployment(),
+                                                             {},
+                                                             CacheManager::QueryType::QT_UNSPECIFIED);
+        return result.first;
     }
 
     void EnableTieredMigrationStrategy(const std::string &group_name = "default",
@@ -1561,6 +1590,88 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
             EXPECT_EQ(true, success_count == error_count);
         }
     }
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    const auto failed = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(failed);
+    EXPECT_FALSE(registry_manager_->GetInstanceCacheSizing(*failed));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
+
+    // Both instances use the repaired group configuration.
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.4");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(400u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+
+    RequestContext remove("remove_before_repair");
+    ASSERT_NE(EC_OK, cache_manager_->RemoveInstance(&remove, "default", "retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    RequestContext retry("remove_after_repair");
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+}
+
+TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRepair) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("pending"));
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+
+    // A failed recovery must not expose pending removals before the entire registry is admitted.
+    registry_manager_->SetMaxTotalCapacityRatio(0.70);
+    ASSERT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("default"));
+    EXPECT_FALSE(registry_manager_->GetRemovingInstanceInfo("pending"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("pending"));
+
+    registry_manager_->SetMaxTotalCapacityRatio(0.80);
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    ASSERT_TRUE(registry_manager_->GetRemovingInstanceInfo("pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    RequestContext retry("delete_after_repair");
+    EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "pending"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("pending"));
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("redis", ""); // The empty URI fails before opening a connection.
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.5");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    // The second instance shares the 500 MiB group limit, even with only 300 MiB unassigned.
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(500u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+    EXPECT_DOUBLE_EQ(0.5, sizing->capacity_ratio);
 }
 
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
@@ -2290,6 +2401,38 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
             ASSERT_EQ(std::string("tp") + std::to_string(j), cache_location.SpecName(j));
         }
     }
+}
+
+TEST_F(CacheManagerTest, IndexWatermarkStopsNewAllocationsAcrossInstancesButPreservesHitsAndFinish) {
+    cache_manager_->PauseReclaimer();
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    auto [ec, write] = cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, write.locations().cache_locations_view().size());
+
+    // A real index entry exceeds the tiny watermark. The online policy change applies to both live indexes.
+    UpdateIndexBackend("local",
+                       "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
+    const auto group = registry_manager_->GetInstanceGroupConfig("default");
+    ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx, "test_instance", write.write_session_id(), BlockMaskOffset{1}));
+    auto [hit_ec, hit] = cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, hit_ec);
+    EXPECT_TRUE(hit.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx, "test_instance", hit.write_session_id(), BlockMaskOffset{0}));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {101, 102}, {}, {}, 30).first);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30, 2).first);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30).first);
+
+    UpdateIndexBackend("local", "local://?capacity=16");
+    EXPECT_FALSE(group->cache_budget()->WriteStopped());
+    auto [resume_ec, resume] = cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, resume_ec);
+    EXPECT_EQ(1u, resume.locations().cache_locations_view().size());
+    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "peer", resume.write_session_id(), BlockMaskOffset{1}));
 }
 
 TEST_F(CacheManagerTest, TestStartWriteCacheRollsBackPartialBatchAdd) {
@@ -8523,7 +8666,10 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_EventReportFallbackLookup)
     ig->set_global_quota_group_name("test_quota_group");
     ig->set_max_instance_count(10);
     ig->set_version(1);
-    registry_manager_->instance_group_configs_[instance_group] = ig;
+    {
+        std::unique_lock lock(registry_manager_->mutex_);
+        registry_manager_->instance_group_configs_[instance_group] = ig;
+    }
 
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto event_report_backend = std::make_shared<EventReportBackend>(metrics_registry);
@@ -8549,6 +8695,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_EventReportFallbackLookup)
     ASSERT_EQ(func(loc), false);
 
     dsm->storage_map_.erase(event_report_storage_name);
+    std::unique_lock lock(registry_manager_->mutex_);
     registry_manager_->instance_group_configs_.erase(instance_group);
 }
 
@@ -9778,6 +9925,28 @@ TEST_F(CacheManagerTest, TestCleanupWaitsForForegroundRecoveryWorkers) {
     EXPECT_EQ(1, indexers->gate.calls);
     EXPECT_EQ(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("test_instance"));
     EXPECT_EQ(0, indexers->GetIndexerSize());
+}
+
+TEST_F(CacheManagerTest, RecoveryBindsServingIndexOnlyAfterCompleteRegistryAdmission) {
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("restored"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+
+    // The test group reserves 16 MiB. No instance may appear while that reservation fails.
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 16 * kCacheMiB; };
+    ASSERT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    EXPECT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "restored"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("restored"));
+
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    const auto info = registry_manager_->GetInstanceInfo(request_context_.get(), "restored");
+    ASSERT_TRUE(info);
+    const auto live = registry_manager_->GetInstanceCacheSizing(*info);
+    ASSERT_TRUE(live);
+    EXPECT_EQ(16u, live->capacity_mib);
 }
 
 TEST_F(CacheManagerTest, TestRecoveryAndRegistrationShareSearcherInitialization) {

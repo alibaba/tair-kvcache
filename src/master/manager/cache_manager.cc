@@ -28,12 +28,14 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
@@ -775,6 +777,7 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
 
 CacheManager::~CacheManager() {
     JoinIdleInstanceReclaim();
+    index_budget_monitor_.reset();
     if (schedule_plan_executor_) {
         schedule_plan_executor_->Deletes().SetPaused(true);
     }
@@ -934,6 +937,25 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         KVCM_LOG_ERROR("CacheManager init failed");
         return false;
     }
+    // Sampling must continue while reclaim is paused, stalled on storage or running back-to-back batches.
+    constexpr int64_t kSampleIntervalUs = 100 * 1000;
+    index_budget_monitor_ = LoopThread::CreateLoopThread(
+        [registry = registry_manager_]() {
+            if (!registry) {
+                return;
+            }
+            auto [ec, groups] = registry->ListInstanceGroup(nullptr);
+            if (ec != EC_OK) {
+                return;
+            }
+            for (const auto &group : groups) {
+                if (group && group->cache_budget()) {
+                    group->cache_budget()->Refresh();
+                }
+            }
+        },
+        kSampleIntervalUs,
+        "index_budget");
     reclaimer_task_supervisor_ = std::make_unique<ReclaimerTaskSupervisor>(schedule_plan_executor_);
     reclaimer_task_supervisor_->Start();
     write_location_manager_->Start();
@@ -1092,6 +1114,13 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
 
+    // A failed registration can leave a durable record without an indexer. Verify that
+    // cleanup can open its backend before a deletion marker would block group repairs.
+    if (!meta_indexer_manager_->GetMetaIndexer(instance_id) &&
+        registry_manager_->GetInstanceInfo(request_context, instance_id)) {
+        const auto prepare = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, false);
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, prepare, "remove instance failed: prepare index for cleanup");
+    }
     auto ec = registry_manager_->BeginRemoveInstance(request_context, instance_id);
     if (ec != EC_OK) {
         // A failed registry write may already have persisted the deletion
@@ -1124,14 +1153,7 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     if (!meta_indexer) {
-        const auto pending = registry_manager_->GetRemovingInstanceInfo(instance_id);
-        const auto group = registry_manager_->GetInstanceGroupConfig(pending->instance_group_name());
-        const auto cache_config = group ? group->cache_config() : nullptr;
-        if (!cache_config) {
-            RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: cache config unavailable");
-        }
-        ec = meta_indexer_manager_->CreateMetaIndexer(
-            instance_id, cache_config->meta_indexer_config(), group->revisit_interval_buckets(), pending);
+        ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
         meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     }
@@ -3557,6 +3579,12 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "instance not found");
     }
 
+    // Filtering has removed pure hits. Check once for the remaining batch, including explicit tiered targets.
+    if (RegistryManager::IndexWriteStopped(*instance_info)) {
+        request_context->error_tracer()->AddErrorMsg("instance group index memory reached the stop-write watermark");
+        return EC_OUT_OF_LIMIT;
+    }
+
     // 按目标 storage 对 keys 分组：Mark 命中且目标 storage 存在 -> 路由到冷层；未命中 -> 默认 storage。
     // FilterWriteCache 已验证 target；若 backend 在两阶段之间消失，拒绝本次写并由重试重新过滤，
     // 不能 fallback 默认层，否则可能重复写一个原本已满足普通写条件的 block。
@@ -5845,10 +5873,11 @@ ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, c
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
+    ErrorCode failure = EC_ERROR;
     auto meta_searcher = meta_searcher_manager_->TryCreateMetaSearcher(
-        request_context, instance_id, check_loc_data_exist, submit_del_req);
+        request_context, instance_id, check_loc_data_exist, submit_del_req, &failure);
     if (!meta_searcher) {
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "create meta searcher failed");
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, failure, "create meta searcher failed");
     }
     PREFIX_LOG(INFO, "create meta searcher success");
     return EC_OK;

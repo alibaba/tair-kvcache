@@ -22,6 +22,7 @@
 #include "src/master/config/cache_config.h"
 #include "src/master/config/cache_reclaim_strategy.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/config/registry_manager.h"
@@ -426,7 +427,11 @@ protected:
         const auto [group_ec, group] = registry_manager_->GetInstanceGroup(&context_, "default");
         ASSERT_EQ(EC_OK, group_ec);
         ASSERT_TRUE(group);
-        InstanceGroup updated(*group);
+        InstanceGroup updated;
+        ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
+        // Concurrent registration tests keep the default index and ten additional groups live.
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageUri("local://?capacity=8");
         updated.set_storage_candidates({kStorageName});
         updated.set_version(group->version() + 1);
         ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
@@ -1268,7 +1273,7 @@ TEST_F(KvMetaManagerTest, RemoveRetainsAllocationAndReportsMissingGraceGroup) {
     Commit(kDefaultInstance, "group-race", 31);
     const auto before = pace_backend_->delete_count();
     policy_backend->after_sync = [&]() {
-        ASSERT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        ASSERT_EQ(EC_BADARGS, registry_manager_->RemoveInstanceGroup(&context_, "default"));
         // Admin protects live references. Inject the missing group directly to exercise defensive cleanup.
         std::unique_lock lock(registry_manager_->mutex_);
         registry_manager_->instance_group_configs_.erase("default");
@@ -1428,6 +1433,39 @@ TEST_F(KvMetaManagerTest, GenerationComparisonIncludesCreationTime) {
     auto replacement = std::make_shared<CacheLocation>(*serving_generation);
     replacement->set_create_time(serving_generation->create_time() + 1);
     EXPECT_FALSE(KvMetaManager::SameGeneration(*serving_generation, *replacement));
+}
+
+TEST_F(KvMetaManagerTest, IndexWatermarkStopsNewObjectsAndTriggersReclaimBelowStorageQuota) {
+    constexpr const char *kGroup = "index-watermark";
+    constexpr const char *kInstance = "index-watermark-instance";
+    CreateGroup(kGroup, kInstance, 1000, 0.8);
+    const auto pending = Start(kInstance, {"first"}, {17});
+    const auto group = registry_manager_->GetInstanceGroupConfig(kGroup);
+    ASSERT_TRUE(group && group->cache_budget());
+    InstanceGroup updated;
+    ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
+    updated.set_version(group->version() + 1);
+    updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(
+        "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
+    ASSERT_TRUE(group->cache_budget()->WriteStopped());
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kInstance, pending.write_session_id, {true}));
+    const auto count = pace_backend_->create_count();
+    const auto hit = Start(kInstance, {"first"}, {17});
+    EXPECT_EQ((std::vector<bool>{true}), hit.key_mask);
+    EXPECT_EQ(EC_NOSPC, manager_->StartWrite(&context_, kInstance, {"first", "second"}, {17, 21}, 30).first);
+    EXPECT_EQ(count, pace_backend_->create_count());
+    Commit(kDefaultInstance, "other-group", 12);
+
+    // Only index pressure can trigger a delete at 17 out of 1000 storage bytes.
+    ASSERT_EQ(17u, Indexer(kInstance)->GetStorageUsage());
+    cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() { return Indexer(kInstance)->GetStorageUsage() == 0; }, std::chrono::seconds(3)));
+    ASSERT_TRUE(WaitUntil([&]() { return !group->cache_budget()->WriteStopped(); }, std::chrono::seconds(3)));
+    EXPECT_EQ(1u, pace_backend_->delete_count());
+    EXPECT_EQ(12u, Indexer(kDefaultInstance)->GetStorageUsage());
+    EXPECT_EQ(EC_OK, manager_->StartWrite(&context_, kInstance, {"next"}, {21}, 30).first);
 }
 
 TEST_F(KvMetaManagerTest, CapacityCheckIsSoftAndAllowsOneWriteToCrossTheLimit) {

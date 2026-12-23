@@ -26,6 +26,7 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/model_deployment.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_manager.h"
@@ -781,7 +782,10 @@ private:
         owner_->ObserveReclaimGauge(group->name(), "pending_oldest_ms", oldest_ms);
         const std::uint64_t projected_usage =
             group_usage > pending_credit_bytes ? group_usage - pending_credit_bytes : 0;
-        if (projected_usage <= target) {
+        const auto &budget = group->cache_budget();
+        const auto storage_excess = projected_usage > target ? projected_usage - target : 0;
+        const bool index_only = storage_excess == 0 && budget && budget->ShouldReclaim();
+        if (storage_excess == 0 && !index_only) {
             owner_->ObserveReclaimStage(group->name(), "round", "skipped");
             return;
         }
@@ -870,8 +874,10 @@ private:
         // Grow candidate-read batches only while more victims are needed. A
         // nearly balanced group must not deserialize the entire sample each round.
         std::size_t read_batch_size = std::min<std::size_t>(16, batching_size);
-        for (std::size_t offset = 0;
-             offset < candidates.size() && selected_count < round_limit && selected_bytes < projected_usage - target;) {
+        const auto needs_more = [&] {
+            return selected_count < round_limit && (index_only || selected_bytes < storage_excess);
+        };
+        for (std::size_t offset = 0; offset < candidates.size() && needs_more();) {
             const auto end = std::min(candidates.size(), offset + read_batch_size);
             std::map<std::string, KeyVector> keys_by_instance;
             for (auto i = offset; i < end; ++i) {
@@ -896,8 +902,7 @@ private:
                     }
                 }
             }
-            for (auto i = offset; i < end && selected_count < round_limit && selected_bytes < projected_usage - target;
-                 ++i) {
+            for (auto i = offset; i < end && needs_more(); ++i) {
                 const auto &candidate = candidates[i];
                 auto &maps = locations_by_instance[candidate.instance_id];
                 const auto found = maps.find(candidate.key);
@@ -931,7 +936,7 @@ private:
                     by_instance[candidate.instance_id].push_back(std::move(item));
                     selected_bytes = SaturatingAdd(selected_bytes, size);
                     ++selected_count;
-                    if (selected_count >= round_limit || selected_bytes >= projected_usage - target) {
+                    if (!needs_more()) {
                         break;
                     }
                 }
@@ -961,7 +966,7 @@ private:
         std::size_t requests = 0;
         for (auto &[instance_id, items] : by_instance) {
             for (std::size_t begin = 0; begin < items.size(); begin += batching_size) {
-                if (requests >= lru_config.max_delete_requests_per_round) {
+                if (requests >= lru_config.max_delete_requests_per_round || (index_only && !budget->ShouldReclaim())) {
                     break;
                 }
                 CacheLocationDelRequest request;
@@ -1017,6 +1022,9 @@ private:
                 ++requests;
                 owner_->ObserveReclaimStage(group->name(), "delete_submit", "success");
             }
+        }
+        if (submitted_count > 0 && budget) {
+            budget->OnReclaimSubmitted();
         }
         owner_->AddReclaimCounter(group->name(), "no_progress_rounds_total", submitted_count == 0);
         owner_->AddReclaimCounter(group->name(), "submitted_objects_total", submitted_count);
@@ -1886,6 +1894,10 @@ KvMetaManager::StartWrite(RequestContext *request_context,
     }
     if (missing.empty()) {
         return {EC_OK, std::move(response)};
+    }
+    if (RegistryManager::IndexWriteStopped(*instance)) {
+        AddError(request_context, "instance group index memory reached the stop-write watermark");
+        return {EC_NOSPC, {}};
     }
     if (!write_session_manager_ ||
         write_session_manager_->Availability() != KvMetaWriteSessionManager::PutResult::kOk) {

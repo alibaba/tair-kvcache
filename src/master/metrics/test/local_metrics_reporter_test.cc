@@ -889,6 +889,26 @@ TEST_F(LocalMetricsReporterTest, DroppedBackupMetricsExposePerInstanceSamplesAnd
     }
 }
 
+TEST_F(LocalMetricsReporterTest, GroupIndexMetricsReportTheLogicalBudgetAndWriteGate) {
+    auto recorder = std::make_shared<CacheManagerMetricsRecorder>(cache_manager_->meta_indexer_manager_,
+                                                                  cache_manager_->write_location_manager_,
+                                                                  registry_manager_,
+                                                                  cache_manager_->metrics_lifecycle());
+    cache_manager_->metrics_recorder_ = recorder;
+    auto &sample = recorder->group_quota_metric_map_["example"];
+    const MetricsTags tags{{"instance_group", "example"}};
+    sample.index_capacity_bytes = 1000;
+    sample.index_usage_bytes = 910;
+    sample.index_write_stopped = true;
+    reporter_->ReportInterval();
+    EXPECT_DOUBLE_EQ(1000, metrics_registry_->GetGauge("cache_manager_group.index_capacity_bytes", tags).Get());
+    EXPECT_DOUBLE_EQ(910, metrics_registry_->GetGauge("cache_manager_group.index_usage_bytes", tags).Get());
+    EXPECT_DOUBLE_EQ(1, metrics_registry_->GetGauge("cache_manager_group.index_write_stopped", tags).Get());
+    sample.index_write_stopped = false;
+    reporter_->ReportInterval();
+    EXPECT_DOUBLE_EQ(0, metrics_registry_->GetGauge("cache_manager_group.index_write_stopped", tags).Get());
+}
+
 TEST_F(LocalMetricsReporterTest, UnlimitedQuotaMetricsUseReferenceAndExposeUnknownCapacity) {
     cache_manager_->meta_indexer_manager_ = std::make_shared<MetaIndexerManager>();
     cache_manager_->write_location_manager_ = std::make_shared<WriteLocationManager>();

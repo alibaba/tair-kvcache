@@ -35,6 +35,7 @@
 #include "src/master/config/instance_group_quota.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/migration_strategy.h"
 #include "src/master/config/quota_config.h"
 #include "src/master/config/registry_manager.h"
@@ -506,8 +507,19 @@ CacheReclaimer::WaterLevelExceed::WaterLevelExceed()
     water_level_exceed_by_type_.fill(false);
 }
 
+std::size_t CacheReclaimer::WaterLevelExceed::SamplingWeight(const InstanceInfo &instance,
+                                                            const MetaIndexer &indexer) const noexcept {
+    const auto keys = indexer.GetKeyCount();
+    if (!index_water_level_exceed) {
+        return keys;
+    }
+    // During backfill, an empty LRU can have a large persisted count and a populated
+    // one can still report zero. Only resident indexes can relieve memory pressure.
+    return RegistryManager::HasIndexUsage(instance) ? std::max<std::size_t>(1, keys) : 0;
+}
+
 bool CacheReclaimer::WaterLevelExceed::GetGeneralWaterLevelExceed() const noexcept {
-    return group_bytes_water_level_exceed_ || group_keys_water_level_exceed_;
+    return group_bytes_water_level_exceed_ || group_keys_water_level_exceed_ || index_water_level_exceed;
 }
 
 bool CacheReclaimer::WaterLevelExceed::GetGroupBytesWaterLevelExceed() const noexcept {
@@ -851,7 +863,8 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
                                     const std::string &ins_gr,
                                     const InstanceGroupQuota &instance_group_quota,
                                     const std::shared_ptr<CacheReclaimStrategy> &reclaim_strategy,
-                                    const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
+                                    const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                                    const std::shared_ptr<GroupCacheBudget> &index_budget) noexcept {
     if (!IsRunning() || IsPaused()) {
         // fast exiting in the middle of one job round
         return nullptr;
@@ -977,6 +990,10 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
         }
     }
 
+    // Preserve the original scope whenever storage or key quotas already trigger reclaim.
+    if (index_budget && !water_level_exceed->CheckGroupWaterLevelExceed()) {
+        water_level_exceed->index_water_level_exceed = index_budget->ShouldReclaim();
+    }
     return water_level_exceed;
 }
 
@@ -2540,7 +2557,7 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
         out_plan.weight_dimension = FairWeightDimension::STORAGE_TYPE_BYTES;
     } else if (water_level_exceed.GetGroupBytesWaterLevelExceed()) {
         out_plan.weight_dimension = FairWeightDimension::GROUP_BYTES;
-    } else if (water_level_exceed.GetGroupKeysWaterLevelExceed()) {
+    } else if (water_level_exceed.GetGroupKeysWaterLevelExceed() || water_level_exceed.index_water_level_exceed) {
         out_plan.weight_dimension = FairWeightDimension::GROUP_KEYS;
     } else {
         return false;
@@ -2589,7 +2606,7 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
             }
             break;
         case FairWeightDimension::GROUP_KEYS:
-            weight = static_cast<std::uint64_t>(meta_indexer->GetKeyCount());
+            weight = water_level_exceed.SamplingWeight(*instance_info, *meta_indexer);
             break;
         case FairWeightDimension::NONE:
         default:
@@ -2866,6 +2883,10 @@ CacheReclaimer::TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request
         LOG_WITH_GR(ERROR, "invalid instance reclaim mode [%d], skip reclaim", static_cast<int>(budget_policy));
     }
 
+    if (result.made_progress && instance_group->cache_budget()) {
+        instance_group->cache_budget()->OnReclaimSubmitted();
+    }
+
     // Reclaim admission precedes migration preparation in the same cron round. An accepted
     // delete is synchronously recorded in pending_locations_, so the migration job snapshot
     // excludes that exact location before asynchronous Create/Copy starts. This only orders
@@ -2897,8 +2918,8 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
             continue;
         }
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();
-        const auto water_level_exceed =
-            GetWaterLevelExceed(request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos);
+        const auto water_level_exceed = GetWaterLevelExceed(
+            request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos, instance_group->cache_budget());
         METRICS_(cache_reclaimer, reclaim_quota_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - quota_begin_tp);
         if (!IsTriggerReclaiming(water_level_exceed)) {
@@ -2911,6 +2932,10 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
         }
 
         result.water_level_exceeded = true;
+        if (water_level_exceed->index_water_level_exceed &&
+            water_level_exceed->SamplingWeight(*instance_info, *eligible_indexer) == 0) {
+            continue;
+        }
         const std::int64_t begin_tp = TimestampUtil::GetSteadyTimeUs();
         bool submitted = false;
         switch (reclaim_strategy->reclaim_policy()) {
@@ -2949,7 +2974,8 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
 
     const auto read_water_level = [&]() {
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();
-        auto water_level = GetWaterLevelExceed(request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos);
+        auto water_level = GetWaterLevelExceed(
+            request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos, instance_group->cache_budget());
         METRICS_(cache_reclaimer, reclaim_quota_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - quota_begin_tp);
         return water_level;
@@ -3055,9 +3081,7 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
             return !current_water_level.CheckStorageTypeWaterLevelExceed() &&
                    current_water_level.GetGroupBytesWaterLevelExceed();
         case FairWeightDimension::GROUP_KEYS:
-            return !current_water_level.CheckStorageTypeWaterLevelExceed() &&
-                   !current_water_level.GetGroupBytesWaterLevelExceed() &&
-                   current_water_level.GetGroupKeysWaterLevelExceed();
+            return SameReclaimScope(*initial_water_level, current_water_level);
         case FairWeightDimension::NONE:
         default:
             return false;

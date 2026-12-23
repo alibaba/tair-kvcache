@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "src/master/config/meta_cache_sizing.h"
+
 namespace kv_cache_manager {
 static const std::string META_DUMMY_BACKEND_TYPE_STR = "dummy";
 static const std::string META_LOCAL_BACKEND_TYPE_STR = "local";
@@ -39,8 +41,6 @@ inline bool IsInternalPropertyName(const std::string &name) noexcept {
 }
 
 // MetaLocalBackend default constants
-static const size_t META_LOCAL_BACKEND_DEFAULT_CAPACITY = 64ULL * 1024;
-static const int32_t META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS = 15;
 static const int32_t META_LOCAL_BACKEND_DEFAULT_NUM_ITEM_MUTEX_SHARD_BITS = 16;
 static const int32_t META_LOCAL_BACKEND_DEFAULT_SAMPLE_TIMES = 1024;
 

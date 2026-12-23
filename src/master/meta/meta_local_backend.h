@@ -471,15 +471,12 @@ private:
                           OnHit &&on_hit,
                           OnMiss &&on_miss) noexcept;
 
-    static size_t ClampCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept;
-
     // The LRU maintenance callback holds its shard lock before taking this
     // lock. Normal paths must release it before AdjustCharge/Release/Erase.
     std::shared_mutex &ItemMutex(KeyType key) const {
         return item_mutexes_[GetShardIndex(key, item_mutex_shard_mask_)];
     }
 
-    std::shared_ptr<Cache::CacheItemHelper> cache_item_helper_;
     std::shared_ptr<Cache> cache_;
     std::unique_ptr<std::shared_mutex[]> item_mutexes_;
     uint32_t item_mutex_shard_mask_ = 0;

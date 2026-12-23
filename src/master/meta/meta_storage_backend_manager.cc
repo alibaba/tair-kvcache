@@ -16,6 +16,7 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
@@ -162,6 +163,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         }
         auto cache_config = std::make_shared<MetaStorageBackendConfig>(cache_type);
         cache_config->SetStorageUri(storage_uri);
+        cache_config->SetCacheBudget(config->GetCacheBudget());
         std::unique_ptr<MetaCacheBaseBackend> cache_backend = std::move(injected_local);
         if (cache_backend) {
             const ErrorCode cache_init_ec = cache_backend->Init(instance_id, cache_config);
@@ -182,6 +184,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         instance_id_ = instance_id;
         persistent_backend_ = std::move(persistent_backend);
         cache_backend_ = std::move(cache_backend);
+        cache_budget_ = config->GetCacheBudget();
         if (persistent_type == META_REDIS_BACKEND_TYPE_STR || persistent_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
             recover_pool_cap_ = GetRedisClientMaxPoolSize(uri);
         }
@@ -323,7 +326,12 @@ std::unique_ptr<MetaAsyncRecoverer> MetaStorageBackendManager::CreateRecoverer()
                                    success);
     };
     return std::make_unique<MetaAsyncRecoverer>(
-        instance_id_, *persistent_backend_, recover_pool_cap_, backfill, [this] { OnRecoverComplete(); });
+        instance_id_,
+        *persistent_backend_,
+        recover_pool_cap_,
+        backfill,
+        [this] { OnRecoverComplete(); },
+        [this] { return cache_budget_ && cache_budget_->WriteStopped(); });
 }
 
 void MetaStorageBackendManager::OnRecoverComplete() noexcept {
@@ -2333,7 +2341,8 @@ ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_c
 bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept {
     auto *source = persistent_backend_.get();
     if (cache_backend_) {
-        if (recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
+        if (recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning &&
+            !(cache_budget_ && cache_budget_->ShouldReclaim())) {
             return false;
         }
         source = cache_backend_.get();
@@ -2357,7 +2366,10 @@ ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *req
     if (count <= 0) {
         return EC_OK;
     }
-    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
+    // While index pressure is pausing recovery, a Redis-only key would cost
+    // storage I/O without freeing any of the local memory needed to resume.
+    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning ||
+        (cache_budget_ && cache_budget_->ShouldReclaim())) {
         if (cache_backend_) {
             return cache_backend_->SampleReclaimCandidates(
                 request_context, count, out_candidates, require_read_success);

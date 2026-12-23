@@ -113,6 +113,9 @@ bool CacheReclaimer::SameReclaimScope(const WaterLevelExceed &initial, const Wat
     if (current.CheckStorageTypeWaterLevelExceed()) {
         return false;
     }
+    if (initial.index_water_level_exceed) {
+        return current.index_water_level_exceed;
+    }
     if (initial.GetGroupBytesWaterLevelExceed()) {
         return current.GetGroupBytesWaterLevelExceed();
     }
@@ -158,7 +161,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
         if (!indexer) {
             continue;
         }
-        const auto key_count = static_cast<std::uint64_t>(indexer->GetKeyCount());
+        const auto key_count = scope.SamplingWeight(*info, *indexer);
         std::uint64_t usage = 0;
         if (!scope.CheckStorageTypeWaterLevelExceed() && !scope.GetGroupBytesWaterLevelExceed()) {
             usage = key_count;
@@ -722,8 +725,12 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     const auto delay = reclaim_strategy->delay_before_delete_ms();
     const auto read_water_level = [&]() {
-        return GetWaterLevelExceed(
-            request_context.get(), instance_group->name(), quota, reclaim_strategy, instance_infos);
+        return GetWaterLevelExceed(request_context.get(),
+                                   instance_group->name(),
+                                   quota,
+                                   reclaim_strategy,
+                                   instance_infos,
+                                   instance_group->cache_budget());
     };
     const auto initial = read_water_level();
     if (!IsTriggerReclaiming(initial)) {

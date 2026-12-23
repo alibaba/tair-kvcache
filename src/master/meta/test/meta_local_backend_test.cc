@@ -10,8 +10,9 @@
 #include <vector>
 
 #include "src/master/common/cache/lru_cache.h"
-#include "src/master/common/memory_util.h"
+#include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
@@ -389,17 +390,12 @@ TEST_F(MetaLocalBackendTest, TestInit) {
 TEST_F(MetaLocalBackendTest, TestParseStorageUri) {
     // URI with all parameters specified
     auto config = std::make_shared<MetaStorageBackendConfig>();
-    config->SetStorageUri("local://?capacity=1024&num_shard_bits=4&num_item_mutex_shard_bits=5&sample_times=50");
+    config->SetStorageUri("local://?capacity=32&num_shard_bits=4&num_item_mutex_shard_bits=5&sample_times=50");
 
     auto backend = std::make_shared<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, backend->Init("test_instance_uri_all", config));
     ASSERT_EQ(EC_OK, backend->Open());
-    size_t expected_capacity = 1024 * 1024 * 1024;
-    uint64_t total_memory_bytes = 0;
-    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
-        expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
-    }
-    ASSERT_EQ(expected_capacity, backend->cache_->GetCapacity());
+    ASSERT_EQ(32 * kCacheMiB, backend->cache_->GetCapacity());
     uint32_t expected_shard_mask = (1 << 4) - 1;
     ASSERT_EQ(expected_shard_mask, backend->shard_mask_);
     ASSERT_EQ(31u, backend->item_mutex_shard_mask_);
@@ -413,21 +409,18 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUri) {
 }
 
 TEST_F(MetaLocalBackendTest, TestParseStorageUriEmpty) {
-    // Empty URI should use all default values
+    // An empty URI and explicit automatic sizing must produce the same index.
     auto config = std::make_shared<MetaStorageBackendConfig>();
     config->SetStorageUri("");
 
     auto backend = std::make_shared<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, backend->Init("test_instance_uri_empty", config));
     ASSERT_EQ(EC_OK, backend->Open());
-    size_t expected_capacity = META_LOCAL_BACKEND_DEFAULT_CAPACITY * 1024 * 1024;
-    uint64_t total_memory_bytes = 0;
-    if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
-        expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
-    }
-    ASSERT_EQ(expected_capacity, backend->cache_->GetCapacity());
-    uint32_t expected_shard_mask = (1 << META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS) - 1;
-    ASSERT_EQ(expected_shard_mask, backend->shard_mask_);
+    const auto expected = ResolveMetaCacheSizing(
+        StandardUri("local://?capacity=auto&num_shard_bits=auto"), nullptr, ReadHostMemoryBytes());
+    ASSERT_TRUE(expected);
+    ASSERT_EQ(expected->EffectiveCapacityBytes(), backend->cache_->GetCapacity());
+    ASSERT_EQ((1u << expected->shard_bits) - 1, backend->shard_mask_);
     ASSERT_EQ((1u << META_LOCAL_BACKEND_DEFAULT_NUM_ITEM_MUTEX_SHARD_BITS) - 1, backend->item_mutex_shard_mask_);
     ASSERT_EQ(META_LOCAL_BACKEND_DEFAULT_SAMPLE_TIMES, backend->sample_times_);
 
@@ -437,32 +430,15 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUriEmpty) {
     ASSERT_EQ(EC_OK, backend->Close());
 }
 
-TEST_F(MetaLocalBackendTest, TestClampCapacityToSystemMemory) {
-    constexpr uint64_t kGiB = uint64_t{1} << 30;
-    EXPECT_EQ(40 * kGiB, MetaLocalBackend::ClampCapacityBytes(40 * kGiB, 100 * kGiB));
-    EXPECT_EQ(85 * kGiB, MetaLocalBackend::ClampCapacityBytes(85 * kGiB, 100 * kGiB));
-    EXPECT_EQ(85 * kGiB, MetaLocalBackend::ClampCapacityBytes(120 * kGiB, 100 * kGiB));
-    EXPECT_EQ(4 * kGiB, MetaLocalBackend::ClampCapacityBytes(4 * kGiB, 0));
-    EXPECT_EQ(1u, MetaLocalBackend::ClampCapacityBytes(1024, 1));
-
-    auto overflow_config = std::make_shared<MetaStorageBackendConfig>();
-    overflow_config->SetStorageUri("local://?capacity=18446744073709551615");
-    auto overflow_backend = std::make_shared<MetaLocalBackend>();
-    ASSERT_EQ(EC_BADARGS, overflow_backend->Init("test_instance_capacity_overflow", overflow_config));
-
-    uint64_t total_memory_bytes = 0;
-    ASSERT_TRUE(ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes));
-    const size_t oversized_mb = static_cast<size_t>(total_memory_bytes / (1024ULL * 1024ULL)) + 1024;
+TEST_F(MetaLocalBackendTest, RejectCapacityOverflowAndOverBudget) {
     auto config = std::make_shared<MetaStorageBackendConfig>();
-    config->SetStorageUri("local://?capacity=" + std::to_string(oversized_mb));
-    auto backend = std::make_shared<MetaLocalBackend>();
-    ASSERT_EQ(EC_OK, backend->Init("test_instance_capacity_clamp", config));
-    ASSERT_EQ(EC_OK, backend->Open());
-    const size_t configured_bytes = oversized_mb * 1024ULL * 1024ULL;
-    const size_t expected_bytes = MetaLocalBackend::ClampCapacityBytes(configured_bytes, total_memory_bytes);
-    EXPECT_LT(expected_bytes, configured_bytes);
-    EXPECT_EQ(expected_bytes, backend->cache_->GetCapacity());
-    ASSERT_EQ(EC_OK, backend->Close());
+    const auto host_bytes = ReadHostMemoryBytes();
+    ASSERT_GT(host_bytes, 0u);
+    config->SetStorageUri("local://?capacity=" + std::to_string(host_bytes / kCacheMiB + 1));
+    MetaLocalBackend backend;
+    EXPECT_EQ(EC_BADARGS, backend.Init("oversized", config));
+    config->SetStorageUri("local://?capacity=18446744073709551615");
+    EXPECT_EQ(EC_BADARGS, backend.Init("overflow", config));
 }
 
 TEST_F(MetaLocalBackendTest, TestParseStorageUriInvalidFormat) {

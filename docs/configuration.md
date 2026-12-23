@@ -38,7 +38,7 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ### Registry 首次初始化与升级
 
-`kvcm.startup_config` 只用于首次创建 Registry。未指定文件时使用内置示例。新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。
+`kvcm.startup_config` 只用于首次创建 Registry。未指定文件时通常使用内置示例。首次初始化空库时，若已通过环境变量同时指定实例组和存储，则跳过内置示例并标记初始化完成，由运维工具创建资源。新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。
 
 Redis、[Nacos](design/nacos.md) 与本地文件后端使用同一流程。无路径的 local 仅在当前进程的后端生命周期内保留数据。持久化 local 适用于单写者，需对 Registry 所在目录有写权限。恢复时无法读取完整配置或缺失必要引用会阻止晋升。已保存的合法存储暂时打不开时单独重试，其余存储与 Admin 可用。
 
@@ -535,6 +535,50 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
 ```
 
 `cached` 元数据后端默认使用本地缓存并异步写入 Redis。`--meta_storage_backend_config 'cached,redis://host:6379/?db=4&cluster_name=example'` 使用[元数据后端默认值](design/kvcm_env_startup_bootstrap.md#instance-group)。需要同步写入时，显式设置 `persistent_type=redis`。
+
+#### 本地索引自动配置
+
+`local` 和 `cached` 按实例组管理 Master 本地索引内存。组内每个实例有独立的 LRU，所有实例共享一份预算，不按实例数均分。空闲额度可由任一实例使用，写入受下述水位控制。纯 `redis` 后端不占这份预算。存储后端的数据容量仍由 `quota` 管理。
+
+| 配置位置 | 参数及默认值 | 作用 |
+| --- | --- | --- |
+| Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 所有组的本地索引容量之和最多占内存基数的 80%。 |
+| 实例组存储 URI | `capacity=auto` | 自动计算组容量并向下取整到 MiB，不足 1 MiB 时拒绝。也可指定固定的正整数 MiB。 |
+| 实例组存储 URI | `capacity_ratio=0.75` | 自动组容量占内存基数的比例。固定容量时忽略此比例。 |
+| 实例组存储 URI | `num_shard_bits=auto` | 新建 LRU 时按每片至少 2 MiB 选择最大的分片位数，容量不足 2 MiB 时使用一片。可固定为 0～19。 |
+| 实例组存储 URI | `reclaim_ratio=0.60` | 组用量达到组容量的 60% 时触发回收。 |
+| 实例组存储 URI | `stop_write_ratio=0.90` | 达到 90% 时暂停全组新增写入。 |
+| 实例组存储 URI | `resume_write_ratio=0.80` | 停写后降至 80% 或以下时恢复写入。 |
+
+**容量计算**
+
+Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。只读到一项时使用该值，两项都不可用时无法核准本地索引预算。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `reclaim_ratio <= resume_write_ratio < stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
+
+例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先把 A 组调到 `capacity_ratio=0.60`，再创建 B 组。此时 A 组按默认水位在 36 GiB 开始回收，54 GiB 停写，降至 48 GiB 恢复写入。
+
+**创建和更新**
+
+建组即预留额度，空组也计入预算，实际内存按需使用。固定和自动容量合并计算，更新时用新额度替换旧额度，允许恰好用完总预算。注册或删除实例不改变组额度。缩容前重新统计组内 LRU 用量，超过新额度时拒绝更新。配置保存成功后，新水位立即生效，已有实例的 LRU 容量上限同步调整为新组额度。删除本地索引组，或在本地索引与纯远端索引之间切换前，需要先移除实例并等待清理完成。
+
+在线扩容和缩容使用相同的分配方式。每个实例保留现有分片数量和 Key 位置，用新组额度减去该实例 LRU 的总用量，把剩余字节均分到各分片，再加上各分片已用字节。除不尽的字节按分片编号依次分配。各实例仍共享同一份组额度。
+
+调容本身不逐出索引。若保存配置期间的在途写入使某个 LRU 的用量超过新额度，则按各分片已用字节的比例分配上限，超出的用量由组停写和回收机制处理。建议缩容时预留写入空间。若某个 LRU 已用完新额度，空分片可能分到零字节。其他分片释放的空间不会自动转给它，需再次调整容量才能重新分配。新建或重启时，空 LRU 按当时配置重新均分容量。
+
+**回收和停写**
+
+Master 约每 100 ms 汇总各实例 LRU 计入的字节数。达到回收水位时，即使存储容量充足，Reclaimer 也会按已有策略选择冷数据并请求删除对应的后端数据。每轮沿用已有的采样和批量回收配置，轻微超限也可能一次回收多个 Key。成功提交后，索引水位等待下次采样再触发。请配置可用的 `reclaim_strategy`。回收暂停或无可删候选时，停写可能持续。
+
+停写期间，需分配新位置的 `StartWriteCache` 返回 `REACH_MAX_ENTITY_CAPACITY`，KVMeta 的 `PutStart` 返回 `RESOURCE_EXHAUSTED`。纯命中、读取和已有写会话的完成不受此检查限制。`cached` 的后台恢复在批次间暂停回填，恢复写入后继续。
+
+**监控与保护范围**
+
+按 `instance_group` 标签查看 `cache_manager_group.index_capacity_bytes`（组额度）、`cache_manager_group.index_usage_bytes`（最近采样用量）和 `cache_manager_group.index_write_stopped`（1 表示停写）。用量不等于进程 RSS。写入只检查采样状态，不逐请求预留字节，采样间隔和在途请求会造成短时超限。请为线程、队列、分片等额外开销留出内存，水位不能保证避免 OOM。
+
+**重启和升级**
+
+在线改变容器限额不会自动重算。重启时按当时的内存基数重新核算各组。若各组容量之和超出总预算，注册表会拒绝整批恢复，Master 无法就绪。请在缩减内存前调小组容量，或先恢复足够的内存预算再启动。待删除实例会保留 ID，清理尚未绑定索引时可仅调小原组的 `capacity` 或 `capacity_ratio`。升级前检查所有组，包括已持久化的 `default` 和其他空组。滚动升级时先升级所有 Master 再启用新参数。参见[环境变量初始化](design/kvcm_env_startup_bootstrap.md)。
+
+新建组或修改存储类型、URI 时，上表各 URI 参数最多出现一次，参数名不可转义。恢复旧配置时忽略转义参数名，重复参数取最后一个值。旧记录中无法解析的容量或分片位数沿用旧默认值 65536 MiB 或 15，并告警。能解析但越界的值仍会阻止恢复。更新时保留 URI 中其余连接参数和后端选项。用 [get_instance_group](api/admin_service.md#get-instance-group) 查看组策略，用 [get_instance](api/admin_service.md#get-instance-info) 核对已有 LRU 的容量和分片位数。
 
 `meta_storage_backend_config.memory_primary` 默认 `false`，保持原双写顺序。开启示例：
 
