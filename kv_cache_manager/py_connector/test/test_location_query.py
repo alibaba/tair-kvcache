@@ -13,7 +13,9 @@ never write into the new slot (late answers only beat older asks, never
 newer ones).
 """
 
+import json
 import threading
+from array import array
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +28,7 @@ from kv_cache_manager.py_connector.test.vllm_stubs import (  # noqa: F401  insta
 from kv_cache_manager.py_connector.vllm import location_query_manager
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
+    manager_block_keys,
 )
 
 
@@ -251,28 +254,45 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self.assertEqual(lqm.get_locations_for_query(self.req, 0), ["loc0", "loc1"])
         self.assertEqual(self.client.calls, 1)
 
-    def test_failed_query_drops_slot_for_retry(self):
-        lqm = self._manager()
+    def test_failed_queries_settle_as_a_miss_until_key_changes(self):
+        for async_mode in (False, True):
+            with self.subTest(async_mode=async_mode):
+                lqm = self._manager(async_mode)
+                with patch.object(
+                    self.client,
+                    "get_cache_location",
+                    side_effect=RuntimeError("manager down"),
+                ) as fetch:
+                    result = lqm.get_locations_for_query(self.req, 0)
+                    if async_mode:
+                        self.assertIsNone(result)
+                        self._await_landing(lqm)
+                    else:
+                        self.assertEqual(result, [])
+                    for _ in range(20):
+                        self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+                    fetch.assert_called_once()
+                    lqm.get_locations_for_query(self.req, 1)
+                    self.assertEqual(self._await_answer(lqm, 1), [])
+                    self.assertEqual(fetch.call_count, 2)
 
-        def boom(request):
-            raise RuntimeError("manager down")
-
-        self.client.get_cache_location = boom  # ty: ignore[invalid-assignment]
-        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
-        deadline = time.time() + 10  # failure pops the slot asynchronously
-        while time.time() < deadline:
-            with lqm._lock:
-                if not lqm._queries.get("r1"):
-                    break
-            time.sleep(0.01)
-        # The next ask re-issues instead of waiting forever on a dead slot.
-        restore = GatedClient.get_cache_location
-        self.client.get_cache_location = (  # ty: ignore[invalid-assignment]
-            lambda request: restore(self.client, request)
-        )
-        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))  # re-issue
-        self._gate(0).set()
-        self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
+    def test_explicit_key_queries_preserve_offset_and_fall_back_for_short_prompts(self):
+        lqm = self._manager(async_mode=False)
+        lqm._explicit_key_block_size = 2
+        with patch.object(
+            self.client, "get_cache_location", return_value={"locations": []}
+        ) as fetch:
+            self.req.prompt_token_ids = array("q", [1, 2, 3, 4, 5])
+            self.assertEqual(lqm.get_locations_for_query(self.req, 1), [])
+            request = fetch.call_args.args[0]
+            self.assertEqual(request["block_keys"], manager_block_keys([1, 2, 3, 4], 2))
+            self.assertEqual(request["block_mask"], {"offset": 1})
+            self.assertNotIn("token_ids", request)
+            self.req.prompt_token_ids = array("q", [1])
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            request = json.loads(json.dumps(fetch.call_args.args[0]))
+            self.assertEqual(request["token_ids"], [1])
+            self.assertNotIn("block_keys", request)
 
     # ------------------------------------------------------------------ #
     # Expiry: an old answer is a miss, never a hit

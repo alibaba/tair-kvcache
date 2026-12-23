@@ -353,6 +353,7 @@ def make_connector_scheduler(
         num_groups, num_state_groups, core._vllm_block_size
     )
     core._num_groups = len(core._group_metas)
+    core._hybrid_explicit_block_keys = False
     core._state_group_idxs = [
         m.group_idx for m in core._group_metas if isinstance(m, StateGroupMeta)
     ]

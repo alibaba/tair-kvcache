@@ -71,8 +71,10 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
 
     # --- Manager queries ---
     async_get_cache_location: bool = True
+    # For managers that validate group counts before deriving keys from tokens.
+    hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
-    # from query issue; an older hit is a miss and re-fetched. Keep this
+    # from RPC start; an older hit is a miss and re-fetched. Keep this
     # plus one scheduling step plus the load transfer duration under the
     # manager's delay_before_delete_ms -- the reclaimer may delete the
     # pointed-to blocks that late.
