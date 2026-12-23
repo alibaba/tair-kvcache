@@ -482,13 +482,11 @@ struct Batch : std::enable_shared_from_this<Batch> {
         DataStorageDeleteResult reply;
         if (!uris_to_send.empty()) {
             const bool check_original = std::exchange(attempted, true) || HasControlBlock(original_backend);
-            const auto current = storage->GetDataStorageBackend(name);
             auto can_send = [&] {
                 return task->Active() && executor.Deletes().Accepting(generation) &&
-                       meta->GetMetaIndexer(instance) == idx && storage->GetDataStorageBackend(name) == current &&
-                       (!retry || Clock::now() < deadline);
+                       meta->GetMetaIndexer(instance) == idx && (!retry || Clock::now() < deadline);
             };
-            reply = [&]() -> DataStorageDeleteResult {
+            reply = storage->WithRegisteredBackend(name, [&](const auto &current) -> DataStorageDeleteResult {
                 if (!current || (check_original && original_backend.lock() != current)) {
                     dispatch_failure_reason = !current ? "backend_unavailable" : "backend_changed";
                     return {};
@@ -516,7 +514,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     return {};
                 }
                 return current->Delete(uris_to_send, "location_del_task_trace", options);
-            }();
+            });
         }
         ReleaseSlot();
 

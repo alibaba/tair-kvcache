@@ -140,7 +140,7 @@ public:
 `RemoveCache`、写失败回滚与 `RemoveInstance` 经由 `DoLocationDelTask` 的非 `is_reclaim_task` 分支执行物理删除。为防止普通 `Delete` 丢失分配身份误删复用同一地址的新对象，在 `DoLocationDelTask` 非自适应分支内对每个 `storage_unique_name` 按 `backend->SupportsOrdinaryDelete(raw_uri)` 将待删 URI 拆分为两类子批并按原始下标归并结果：
 
 1. **普通子批（`SupportsOrdinaryDelete(raw_uri) == true`）**：调用原有 `backend->Delete(ordinary_uris, trace_id, nullptr)`，返回 `std::vector<ErrorCode>`，既有语义与统计不变。
-2. **带身份子批（`SupportsOrdinaryDelete(raw_uri) == false`）**检查 `Writable()`，调用 `backend->Delete(conditional, trace_id, DataStorageDeleteOptions{can_send})`，保留原分配身份。每个存储批次通过 `GetDataStorageBackend` 持有后端的共享引用，释放注册表锁后发起 I/O，派发前与 `can_send` 中复核任务归属和后端注册身份。仅支持条件删除的非自适应后端也按此规则执行 GC 重放。`MooncakeBackend` 在删除批次中保留客户端引用，`Close()` 后停止派发剩余的按 key 删除。
+2. **带身份子批（`SupportsOrdinaryDelete(raw_uri) == false`）**检查 `Writable()`，调用 `backend->Delete(conditional, trace_id, DataStorageDeleteOptions{can_send})`，保留原分配身份。普通删除、条件删除和 FreeBusy 重试沿用 `DataStorageManager` 的注册表读锁，单个存储批次派发期间后端不能被替换或关闭。发送前的 `can_send` 只复核任务归属和重试时限，避免重复获取注册表锁。仅支持条件删除的非自适应后端也按此规则执行 GC 重放。
 3. **结构化 `DataStorageDeleteResult` 映射与统计规则**：
    - **返回形状不匹配**（`reply.items.size() != conditional.size()`）或后端不可写/缺失：该子批全部视为物理释放失败，任务整体置 `result.status = EC_PARTIAL_OK`，**零项**计入物理删除成功统计，输出单条按存储批次聚合的 `WARN` 日志；
    - **逐项结果判定**：

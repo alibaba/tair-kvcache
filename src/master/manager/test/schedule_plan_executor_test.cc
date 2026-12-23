@@ -1214,7 +1214,7 @@ TEST_F(FreeBusyDeleteTest, DirectDeleteSplitsIdentityUrisAndAccountsOnlyConfirme
     }
 }
 
-TEST_F(FreeBusyDeleteTest, StructuredDeleteRechecksRegistrationWithoutHoldingTheLockAcrossRequests) {
+TEST_F(FreeBusyDeleteTest, StructuredDeleteProtectsTheRegisteredBackendThroughFirstSendAndRetry) {
     SetLocation(1, "missing", type, {"pace://store/1"});
     EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"missing"})).status);
     EXPECT_TRUE(Locations(1).empty());
@@ -1230,7 +1230,7 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteRechecksRegistrationWithoutHoldingThe
         auto writer = std::async(std::launch::async, [&] {
             return std::unique_lock<std::shared_mutex>(data_storage_manager_->rw_lock_, std::try_to_lock).owns_lock();
         });
-        EXPECT_TRUE(writer.get());
+        EXPECT_FALSE(writer.get());
     };
     backend->on_first = check_lock;
     backend->on_retry = check_lock;
@@ -1263,7 +1263,7 @@ TEST_F(FreeBusyDeleteTest, StructuredDeleteRechecksRegistrationWithoutHoldingThe
     backend = Backend("store", {{ScriptedReply::kSuccess}});
     std::shared_ptr<LegacyIdentityGuardedBackend> legacy_replacement;
     files->on_delete = [&] {
-        std::unique_lock<std::shared_mutex> lock(data_storage_manager_->rw_lock_);
+        // WithRegisteredBackend("files", ...) already holds rw_lock_ on this single worker thread.
         legacy_replacement = std::make_shared<LegacyIdentityGuardedBackend>("store", type);
         data_storage_manager_->storage_map_["store"] = legacy_replacement;
     };
