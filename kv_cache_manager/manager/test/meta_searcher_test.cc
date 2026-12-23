@@ -6392,6 +6392,104 @@ TEST_F(MetaSearcherTest, SameReplicaRefreshPreservesCacheKeyMeta) {
     }
 }
 
+TEST_F(MetaSearcherTest, PrefixPreclassifiesOnlyServingLocationsInTheMetadataPrefix) {
+    const auto make_location = [](const char *id, CacheLocationStatus status) {
+        return std::make_shared<CacheLocation>(id,
+                                               status,
+                                               DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                               1,
+                                               std::vector<LocationSpec>{{"tp0", "pace://storage/location"}});
+    };
+    const KeyVector keys{62890, 62891, 62892};
+    const auto serving = make_location("serving", CLS_SERVING);
+    const auto writing = make_location("writing", CLS_WRITING);
+    const auto tail = make_location("tail", CLS_SERVING);
+    CacheLocationMapVector maps{{{"serving", serving}, {"writing", writing}}, {{"tail", tail}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {keys.front(), keys.back()}, maps, properties).ec);
+
+    StaticWeightSLPolicy policy;
+    std::vector<std::string> classified;
+    policy.SetClassifyDrainingBatchFunc([&classified](const auto &locations, auto &flags) {
+        for (const auto *location : locations) {
+            classified.push_back(location->id());
+            flags.emplace_back(location->SpecCount(), false);
+        }
+    });
+    CacheLocationVector matches;
+    ASSERT_EQ(EC_OK, meta_searcher_->PrefixMatch(request_context_.get(), keys, BlockMask{}, matches, &policy));
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ("serving", matches.front()->id());
+    EXPECT_THAT(classified, ElementsAre("serving"));
+}
+
+TEST_F(MetaSearcherTest, ReadSelectionPrefersNormalPerSpecAndRetainsDrainingOnlySpecs) {
+    StaticWeightSLPolicy policy;
+    policy.SetIsDrainingLocationFunc([](const CacheLocation &location, std::vector<bool> *flags) {
+        bool any = false;
+        if (flags != nullptr) {
+            flags->assign(location.SpecCount(), false);
+        }
+        std::string scratch;
+        for (size_t i = 0; i < location.SpecCount(); ++i) {
+            const bool draining = location.SpecUriView(i, scratch).find("old") != std::string_view::npos;
+            if (flags != nullptr) {
+                (*flags)[i] = draining;
+            }
+            any = any || draining;
+        }
+        return any;
+    });
+    const auto replica = [](const std::string &id, const std::vector<LocationSpec> &specs) {
+        return std::make_shared<CacheLocation>(
+            id, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
+    };
+    // Neither location is wholly normal. The merge must prefer a normal URI
+    // independently for tp0/tp1, but retain tp2 which only exists on the old node.
+    auto a = replica("a",
+                     {LocationSpec("tp0", "pace://storage/old0"),
+                      LocationSpec("tp1", "pace://storage/new1"),
+                      LocationSpec("tp2", "pace://storage/old2")});
+    auto b = replica("b", {LocationSpec("tp0", "pace://storage/new0"), LocationSpec("tp1", "pace://storage/old1")});
+    a->set_cache_key_meta("same-meta");
+    b->set_cache_key_meta("same-meta");
+    const KeyVector keys{62900, 62901};
+    CacheLocationMapVector maps{{{"a", a}, {"b", b}}, {{"a", a}}};
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys, maps, properties).ec);
+    const auto check = [&](const CacheLocationConstPtr &location, bool fallback) {
+        ASSERT_TRUE(location);
+        std::vector<LocationSpec> specs;
+        for (size_t i = 0; i < location->SpecCount(); ++i)
+            specs.push_back(location->CopyLocationSpec(i));
+        ASSERT_EQ(3u, specs.size());
+        EXPECT_EQ(fallback ? "pace://storage/old0" : "pace://storage/new0", specs[0].uri());
+        EXPECT_EQ("pace://storage/new1", specs[1].uri());
+        EXPECT_EQ("pace://storage/old2", specs[2].uri());
+        EXPECT_EQ("same-meta", location->cache_key_meta());
+    };
+    for (int i = 0; i < 20; ++i) {
+        CacheLocationVector ordinary;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), keys, ordinary, &policy));
+        ASSERT_EQ(2u, ordinary.size());
+        check(ordinary[0], false);
+        check(ordinary[1], true);
+        LocationsPerKey by_backend;
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->BatchGetBestLocationByBackend(request_context_.get(),
+                                                                keys,
+                                                                by_backend,
+                                                                &policy,
+                                                                {{DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                                                  LocationSelectStrategy::LSS_WEIGHTED_RANDOM}}));
+        ASSERT_EQ(2u, by_backend.size());
+        ASSERT_EQ(1u, by_backend[0].size());
+        ASSERT_EQ(1u, by_backend[1].size());
+        check(by_backend[0][0], false);
+        check(by_backend[1][0], true);
+    }
+}
+
 TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyContributingMetadata) {
     class WinnerPolicy : public StaticWeightSLPolicy {
         uint32_t GetWeight(const CacheLocation &location) const override { return location.id() == "winner" ? 1 : 0; }

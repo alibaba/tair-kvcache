@@ -375,6 +375,8 @@ public:
                 (override));
     MOCK_METHOD(std::vector<bool>, Exist, (const std::vector<DataStorageUri> &), (override));
     MOCK_METHOD(std::vector<bool>, MightExist, (const std::vector<std::string_view> &), (override));
+    MOCK_METHOD(bool, HasDrainingNodes, (), (const, override));
+    MOCK_METHOD(std::vector<int64_t>, GetDrainingDeadlineMs, (const std::vector<std::string_view> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, Lock, (const std::vector<DataStorageUri> &), (override));
     MOCK_METHOD(std::vector<ErrorCode>, UnLock, (const std::vector<DataStorageUri> &), (override));
 };
@@ -4511,6 +4513,273 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_InvalidUri) {
     loc.set_type(DataStorageType::DATA_STORAGE_TYPE_NFS);
     loc.set_location_specs({LocationSpec("tp0", "no_protocol_here")});
     ASSERT_EQ(func(loc), true);
+}
+
+TEST_F(CacheManagerTest, ReadSelectionUsesCachedDrainingStateIncludingUnknownDeadline) {
+    auto backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    registry_manager_->data_storage_manager_->storage_map_["pace_read_test"] = backend;
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    // No data-plane or synchronous existence I/O is allowed for read preference.
+    EXPECT_CALL(*backend, Exist(_)).Times(0);
+    EXPECT_CALL(*backend, MightExist(_)).Times(0);
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).WillRepeatedly([](const auto &uris) {
+        // 契约：逐个 URI 返回一个截止时间。批量查询后输入可能多于一个，
+        // 固定返回单元素会被长度校验判为「判定不了」。
+        std::vector<int64_t> deadlines;
+        deadlines.reserve(uris.size());
+        for (const auto &uri : uris) {
+            deadlines.push_back(uri.find("old") != std::string_view::npos ? -1 : 0);
+        }
+        return deadlines;
+    });
+    for (auto type :
+         {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD}) {
+        const auto old = std::make_shared<CacheLocation>(
+            "old", CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/old")});
+        const auto normal = std::make_shared<CacheLocation>(
+            "new", CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/new")});
+        CacheLocationVector locations{old, normal};
+        std::vector<std::string> pruned;
+        for (int i = 0; i < 20; ++i) {
+            EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+            EXPECT_TRUE(pruned.empty());
+        }
+        EXPECT_TRUE(policy->IsDrainingForRead(*old));
+        const auto unknown_host = std::make_shared<CacheLocation>(
+            "unknown", CLS_SERVING, type, 1, std::vector<LocationSpec>{LocationSpec("tp0", "pace://unknown/old")});
+        EXPECT_FALSE(policy->IsDrainingForRead(*unknown_host));
+    }
+    const auto nfs_location =
+        std::make_shared<CacheLocation>("nfs",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_NFS,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/old")});
+    EXPECT_FALSE(policy->IsDrainingForRead(*nfs_location));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(false));
+    const auto mempool_location =
+        std::make_shared<CacheLocation>("mempool",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_read_test/old")});
+    EXPECT_FALSE(policy->IsDrainingForRead(*mempool_location));
+}
+
+TEST_F(CacheManagerTest, ReadPreferenceResolvesEachStorageOncePerRequest) {
+    auto backend = std::make_shared<testing::NiceMock<MockDataStorageBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetDrainingDeadlineMs(_)).WillByDefault([](const auto &uris) {
+        // 契约：逐个 URI 返回一个截止时间。批量查询后输入可能多于一个，
+        // 固定返回单元素会被长度校验判为「判定不了」。
+        std::vector<int64_t> deadlines;
+        deadlines.reserve(uris.size());
+        for (const auto &uri : uris) {
+            deadlines.push_back(uri.find("old") != std::string_view::npos ? -1 : 0);
+        }
+        return deadlines;
+    });
+    registry_manager_->data_storage_manager_->storage_map_["pace_memo_test"] = backend;
+
+    const auto old =
+        std::make_shared<CacheLocation>("old",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_memo_test/old"),
+                                                                  LocationSpec("tp1", "pace://pace_memo_test/old1")});
+    const auto normal =
+        std::make_shared<CacheLocation>("new",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_memo_test/new")});
+    CacheLocationVector locations{old, normal};
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    std::vector<std::string> pruned;
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+    }
+    ASSERT_TRUE(policy->IsDrainingForRead(*old));
+
+    // The backend was resolved on first use and memoized for this request. Unregistering it must
+    // not change the verdict: a per-spec re-lookup would now find nothing and drop the preference.
+    registry_manager_->data_storage_manager_->storage_map_.erase("pace_memo_test");
+    EXPECT_TRUE(policy->IsDrainingForRead(*old));
+    EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+
+    // The memo is per request, not process-wide: a fresh policy re-resolves and sees no backend.
+    auto fresh = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(fresh);
+    EXPECT_FALSE(fresh->IsDrainingForRead(*old));
+}
+
+namespace {
+// 支持 specs 批量接口的后端：按 spec 下标给出判定（0 号排空、其余正常），
+// 用于验证读偏好走快路径且不再逐 spec 发 URI 查询。
+class SpecsCapableDrainingBackend : public MockDataStorageBackend {
+public:
+    using MockDataStorageBackend::MockDataStorageBackend;
+    bool SupportsGetDrainingDeadlineMsSpecs() const noexcept override { return true; }
+    std::vector<int64_t> GetDrainingDeadlineMsSpecs(const std::vector<const LocationSpecStorage *> &storages) override {
+        ++specs_calls;
+        last_input_count = storages.size();
+        std::vector<int64_t> deadlines;
+        std::string scratch;
+        for (const LocationSpecStorage *storage : storages) {
+            const std::size_t count = storage != nullptr ? storage->SpecCount() : 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                // 按 URI 判定，才能只让指定 location 的指定 spec 排空。
+                const std::string_view uri = storage->SpecUriView(i, scratch);
+                deadlines.push_back(uri.size() >= 2 && uri.substr(uri.size() - 2) == "/a" ? -1 : 0);
+            }
+        }
+        return deadlines;
+    }
+    int specs_calls = 0;
+    std::size_t last_input_count = 0;
+};
+} // namespace
+
+TEST_F(CacheManagerTest, ReadPreferenceUsesSpecsBatchWithoutPerSpecUriQueries) {
+    auto backend = std::make_shared<testing::NiceMock<SpecsCapableDrainingBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    // 快路径命中时不应再走 URI 查询。
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).Times(0);
+    registry_manager_->data_storage_manager_->storage_map_["pace_specs_test"] = backend;
+
+    // 两个 spec：0 号落在排空节点，1 号正常。
+    const auto mixed =
+        std::make_shared<CacheLocation>("mixed",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        2,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_specs_test/a"),
+                                                                  LocationSpec("tp1", "pace://pace_specs_test/b")});
+    const auto normal =
+        std::make_shared<CacheLocation>("normal",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        2,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_specs_test/c"),
+                                                                  LocationSpec("tp1", "pace://pace_specs_test/d")});
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+
+    // 一次调用拿回全部 spec 的标记：混合 location 判为排空，且逐 spec 标记正确。
+    std::vector<bool> flags;
+    EXPECT_TRUE(policy->DrainingSpecFlags(*mixed, flags));
+    ASSERT_EQ(2u, flags.size());
+    EXPECT_TRUE(flags[0]);
+    EXPECT_FALSE(flags[1]);
+    EXPECT_TRUE(policy->IsDrainingForRead(*mixed));
+
+    // 判定已缓存：重复访问同一 location 不再产生任何后端调用。
+    const int before = backend->specs_calls;
+    EXPECT_TRUE(policy->IsDrainingForRead(*mixed));
+    EXPECT_EQ(before, backend->specs_calls);
+
+    // 选点仍偏好正常副本；排空副本不被清理。
+    CacheLocationVector locations{mixed, normal};
+    std::vector<std::string> pruned;
+    EXPECT_EQ(normal, policy->SelectForMatch({locations.begin(), locations.end()}, nullptr, pruned));
+    EXPECT_TRUE(pruned.empty());
+}
+
+TEST_F(CacheManagerTest, ReadPreferenceSkipsClassificationWithoutDrainingBackends) {
+    auto backend = std::make_shared<testing::NiceMock<SpecsCapableDrainingBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    EXPECT_CALL(*backend, HasDrainingNodes()).WillOnce(testing::Return(false));
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).Times(0);
+    registry_manager_->data_storage_manager_->storage_map_["ready_storage"] = backend;
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    EXPECT_FALSE(policy->WantsDrainingPreclassify());
+    const auto location = std::make_shared<CacheLocation>(
+        "ready",
+        CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+        2,
+        std::vector<LocationSpec>{{"tp0", "pace://ready_storage/a"}, {"tp1", "pace://ready_storage/b"}});
+    policy->PreclassifyDraining({location.get()});
+    EXPECT_FALSE(policy->IsDrainingForRead(*location));
+    EXPECT_TRUE(policy->draining_cache_.empty());
+    EXPECT_EQ(0, backend->specs_calls);
+
+    auto write_policy = cache_manager_->genSelectLocationPolicy(
+        request_context_.get(), "test_instance", /*allow_unavailable_storages=*/false, /*for_read=*/false);
+    ASSERT_TRUE(write_policy);
+    EXPECT_FALSE(write_policy->WantsDrainingPreclassify());
+}
+
+TEST_F(CacheManagerTest, ReadPreferenceBatchesSpecsPerStorage) {
+    auto backend = std::make_shared<testing::NiceMock<SpecsCapableDrainingBackend>>(metrics_registry_);
+    ON_CALL(*backend, Available()).WillByDefault(testing::Return(true));
+    ON_CALL(*backend, GetType()).WillByDefault(testing::Return(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL));
+    ON_CALL(*backend, HasDrainingNodes()).WillByDefault(testing::Return(true));
+    EXPECT_CALL(*backend, GetDrainingDeadlineMs(_)).Times(0);
+    registry_manager_->data_storage_manager_->storage_map_["pace_batch_test"] = backend;
+
+    // 同一 storage 上的 6 个候选，模拟一次多 key 请求展平后的候选全集。
+    std::vector<CacheLocationConstPtr> owned;
+    std::vector<const CacheLocation *> candidates;
+    for (int i = 0; i < 6; ++i) {
+        const std::string suffix = i % 2 == 0 ? "/a" : "/c";
+        auto location = std::make_shared<CacheLocation>(
+            "loc_" + std::to_string(i),
+            CLS_SERVING,
+            DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+            2,
+            std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_batch_test" + suffix),
+                                      LocationSpec("tp1", "pace://pace_batch_test/b")});
+        candidates.push_back(location.get());
+        owned.push_back(std::move(location));
+    }
+
+    auto policy = cache_manager_->genSelectLocationPolicy(request_context_.get(), "test_instance");
+    ASSERT_TRUE(policy);
+    ASSERT_TRUE(policy->WantsDrainingPreclassify());
+
+    // 整组一次 specs 调用，而不是每 location 一次。
+    policy->PreclassifyDraining(candidates);
+    EXPECT_EQ(1, backend->specs_calls);
+    EXPECT_EQ(6u, backend->last_input_count);
+
+    // 之后所有访问都只读缓存：不再产生任何后端调用。
+    for (int i = 0; i < 6; ++i) {
+        std::vector<bool> flags;
+        const bool any = policy->DrainingSpecFlags(*candidates[i], flags);
+        ASSERT_EQ(2u, flags.size());
+        EXPECT_EQ(i % 2 == 0, any);
+        EXPECT_EQ(i % 2 == 0, flags[0]);
+        EXPECT_FALSE(flags[1]);
+        EXPECT_EQ(i % 2 == 0, policy->IsDrainingForRead(*candidates[i]));
+    }
+    EXPECT_EQ(1, backend->specs_calls);
+
+    // 未预分类的入口退回单元素批量调用，语义一致。
+    const auto late =
+        std::make_shared<CacheLocation>("late",
+                                        CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("tp0", "pace://pace_batch_test/a")});
+    EXPECT_TRUE(policy->IsDrainingForRead(*late));
+    EXPECT_EQ(2, backend->specs_calls);
+    EXPECT_EQ(1u, backend->last_input_count);
 }
 
 TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_AllExist) {
