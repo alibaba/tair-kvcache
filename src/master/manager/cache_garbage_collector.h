@@ -174,7 +174,8 @@ private:
                                       MaintenanceScanBatch &out,
                                       size_t max_actions,
                                       const InstanceGroup *group);
-    bool CanSelectReplay(const std::string &instance,
+    bool CanSelectReplay(const InstanceGroup *group,
+                         const std::string &instance,
                          KeyType key,
                          const CacheLocation &location,
                          SchedulePlanExecutor::DeleteBackendCache &backends) const;

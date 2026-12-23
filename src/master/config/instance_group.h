@@ -51,6 +51,8 @@ public:
     void set_version(int64_t version) { version_ = version; }
     bool adaptive_reclaim_enabled() const { return adaptive_reclaim_enabled_; }
     void set_adaptive_reclaim_enabled(bool value) { adaptive_reclaim_enabled_ = value; }
+    bool gc_deleting_cleanup_enabled() const { return gc_deleting_cleanup_enabled_; }
+    void set_gc_deleting_cleanup_enabled(bool value) { gc_deleting_cleanup_enabled_ = value; }
     double adaptive_reclaim_locations_scale() const { return adaptive_reclaim_locations_scale_; }
     void set_adaptive_reclaim_locations_scale(double value) { adaptive_reclaim_locations_scale_ = value; }
     double adaptive_reclaim_bytes_scale() const { return adaptive_reclaim_bytes_scale_; }
@@ -86,6 +88,7 @@ private:
     std::string user_data_;
     int64_t version_;
     bool adaptive_reclaim_enabled_{true};
+    bool gc_deleting_cleanup_enabled_{true};
     double adaptive_reclaim_locations_scale_{0.0};
     double adaptive_reclaim_bytes_scale_{0.0};
     double adaptive_reclaim_decay_factor_{0.0};

@@ -349,11 +349,12 @@ void CacheGarbageCollector::ResetWorkerState() noexcept {
     METRICS_(cache_gc, round_duration_ms) = 0;
 }
 
-bool CacheGarbageCollector::CanSelectReplay(const std::string &instance,
+bool CacheGarbageCollector::CanSelectReplay(const InstanceGroup *group,
+                                            const std::string &instance,
                                             KeyType key,
                                             const CacheLocation &location,
                                             SchedulePlanExecutor::DeleteBackendCache &backends) const {
-    return !pending_locations_.count({instance, key, location.id()}) &&
+    return group && group->gc_deleting_cleanup_enabled() && !pending_locations_.count({instance, key, location.id()}) &&
            !schedule_plan_executor_->IsLocationDeleteActive(instance, key, location.id()) &&
            schedule_plan_executor_->CanReplayDelete(location, backends);
 }
@@ -416,7 +417,7 @@ ErrorCode CacheGarbageCollector::GetNextMaintenanceBatch(MetaIndexer &indexer,
             if (!(actions & action)) {
                 // An ineligible DELETING replica must not split a scan when slots are scarce.
                 if (action == kReplay && max_actions < 3 &&
-                    (!group || !CanSelectReplay(entry.instance_id, key, *location, replay_backends))) {
+                    !CanSelectReplay(group, entry.instance_id, key, *location, replay_backends)) {
                     locations.erase(locations.begin());
                     ++location_count;
                     continue;
@@ -1008,7 +1009,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
             const CandidateKey candidate_key{batch.keys[i], location_id};
             if (location->status() == CLS_DELETING) {
-                if (group && CanSelectReplay(instance_id, batch.keys[i], *location, replay_backends)) {
+                if (CanSelectReplay(group, instance_id, batch.keys[i], *location, replay_backends)) {
                     candidates.emplace(candidate_key,
                                        DeleteCandidate{.location = location,
                                                        .expected_location_value = location->ToJsonString(),

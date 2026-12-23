@@ -862,6 +862,37 @@ TEST_F(CacheGarbageCollectorTest, ReplayRequiresOptInForEverySpecAndUsesItsOwnFu
     EXPECT_TRUE(scan().deleting_request.block_keys.empty());
 }
 
+TEST_F(CacheGarbageCollectorTest, DeletingCleanupSwitchTakesEffectOnTheNextBatch) {
+    const auto config = DefaultConfig();
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
+    auto backend = std::make_shared<DummyBackend>(metrics_registry_);
+    backend->SetSupportsIdempotentDelete(true);
+    storage_backends["files"] = backend;
+    const auto target = MakeStoredLocation(
+        "deleting", CLS_DELETING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {"dummy://files/a?size=8"});
+    const auto orphan = MakeLocation("orphan", CLS_WRITING, OldCreateTimeUs(config, 1));
+    scan_responses["instance_a"] = {
+        {EC_OK, MakeBatch("next", {1}, {{{"deleting", target}, {"orphan", orphan}}})},
+        {EC_OK, MakeBatch(SCAN_BASE_CURSOR, {2}, {{{"deleting", target}}})},
+    };
+
+    const auto enabled = group_configs.at("group_a");
+    auto disabled = std::make_shared<InstanceGroup>();
+    disabled->set_name("group_a");
+    disabled->set_gc_deleting_cleanup_enabled(false);
+    group_configs["group_a"] = disabled;
+    gc->RunOneTick();
+    ASSERT_EQ(1u, submitted_requests.size());
+    EXPECT_EQ(LocationIdsPerKey{{"orphan"}}, submitted_requests.front().location_ids);
+
+    group_configs["group_a"] = enabled;
+    gc->RunOneTick();
+    ASSERT_EQ(2u, submitted_requests.size());
+    EXPECT_TRUE(submitted_requests.back().replay_deleting);
+    EXPECT_EQ(KeyVector{2}, submitted_requests.back().block_keys);
+}
+
 TEST_F(CacheGarbageCollectorTest, OrdinaryAndReplayActionsShareTheLocationBudget) {
     auto config = DefaultConfig();
     config.scan_batch_size = 4;

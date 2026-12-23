@@ -395,6 +395,10 @@ message InstanceGroup {
     // Per-busy multiplicative decay factor in [0.5, 1.0] (1.0 disables decay; 0 selects default 0.95).
     double adaptive_reclaim_decay_factor = 18;
     google.protobuf.Int64Value empty_instance_idle_timeout_seconds = 19; // 0 disables automatic removal
+    // Defaults to true. Only controls background GC of stale DELETING locations.
+    oneof gc_deleting_cleanup_enabled_presence {
+        bool gc_deleting_cleanup_enabled = 20;
+    }
 }
 
 message CreateInstanceGroupRequest {

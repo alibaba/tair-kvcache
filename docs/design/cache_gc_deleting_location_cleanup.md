@@ -22,6 +22,7 @@ KVCM 中普通缓存副本（`CacheLocation`）的删除分两阶段完成：
 本设计在保持最小变更、保持正常读写成功路径和水位驱逐策略不变的前提下，支持后台 GC 安全回收已存在的残留 `CLS_DELETING` Location：
 
 1. **单入口由后台 GC 统一发起**：
+   - 每批扫描读取 `InstanceGroup.gc_deleting_cleanup_enabled`（默认 `true`）。通过 `UpdateInstanceGroup` 关闭后，从下一批起跳过该组残留的 `CLS_DELETING`，不影响在途删除、其他 GC 任务和水位驱逐。
    - `CacheGarbageCollector` 在 Leader 上常驻按游标全量巡检，不受水位阈值限制，高低水位均能主动收敛残留 `CLS_DELETING`；同时单向游标推进 + 轮间休眠（`round_pause_ms`）天然不存在针对同一冷 key 的紧循环重试问题。
    - **不修改 `CacheReclaimer`**：水位驱逐的采样、Group LRU、水位 credit、分层保留及本地维护性轮转（`TouchKeysForMaintenance`）保持不变。
 2. **Backend + URI 级幂等能力与同存储约束门控**：默认所有存储后端不支持幂等重放（fail-closed）；仅当 Location 的所有 spec 归属同一 `storage_unique_name`（host）、后端非只读且明确声明各 URI 均支持幂等物理删除时，GC 才允许对其发起清理；旧版无身份裸地址及非幂等存储后端一律跳过。
