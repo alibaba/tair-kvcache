@@ -491,7 +491,7 @@ class DesiredConfigurationTest(unittest.TestCase):
         self.assertEqual([L1P5_NAME, L2_NAME], group["event_report_storage_candidates"])
         self.assertEqual({
             "capacity": -1,
-            "quota_config": [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 1.0}],
+            "quota_config": [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.9}],
         }, group["quota"])
         self.assertEqual(PACE_NAME, group["cache_config"]["reclaim_strategy"]["storage_unique_name"])
         self.assertEqual("CPS_PREFER_TAIR_MEMPOOL", group["cache_config"]["data_storage_strategy"])
