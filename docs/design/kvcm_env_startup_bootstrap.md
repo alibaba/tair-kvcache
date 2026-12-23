@@ -125,7 +125,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `batch_key_size` | 否 | 1024 |
 | `metadata_backend_mode` | 否 | 新建时不写入；更新已有 Group 时移除旧值 |
 
-配置了 `KVCM_PACE_STORAGE` 时，新建 Group 可同时省略 `quota_capacity` 和 `quota_config`。此时 Group 总字节数不限，`ST_TAIRMEMPOOL` 使用 `mode: "auto"` 和 `ratio: 1.0`，额度随关联后端总容量变化。仅配置 EventReport 时仍使用固定额度。已有 Group 在两项都省略时保留原额度，包括执行 `--reconcile` 时。
+配置了 `KVCM_PACE_STORAGE` 时，新建 Group 可同时省略 `quota_capacity` 和 `quota_config`。此时 Group 总字节数不限，`ST_TAIRMEMPOOL` 使用 `mode: "auto"` 和 `ratio: 0.9`，额度随关联后端总容量变化。仅配置 EventReport 时仍使用固定额度。已有 Group 在两项都省略时保留原额度，包括执行 `--reconcile` 时。
 
 下面的 Group 使用关联 TairMempool 容量的 50%，Group 总字节数不限。
 

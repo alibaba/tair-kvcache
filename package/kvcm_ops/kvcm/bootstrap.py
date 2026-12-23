@@ -193,7 +193,7 @@ class BootstrapConfig:
         quotas = self.storage_quotas
         if quotas is None:
             if self.pace_storage and not self.quota_capacity_explicit:
-                return InstanceGroupQuota(-1, [StorageQuota(self.primary_storage_type, mode="auto", ratio=1.0)])
+                return InstanceGroupQuota(-1, [StorageQuota(self.primary_storage_type, mode="auto", ratio=0.9)])
             quotas = [] if self.quota_capacity == -1 else [StorageQuota(self.primary_storage_type, self.quota_capacity)]
         return InstanceGroupQuota(self.quota_capacity, quotas)
 
