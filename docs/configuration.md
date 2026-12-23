@@ -357,8 +357,14 @@ KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim
 
 `kvcm.schedule_plan_executor_thread_count` 是删除、系统任务和分层迁移共同使用的进程级线程池总大小；
 `kvcm.schedule_plan_migration_worker_budget` 是该线程池内同时运行的 Migration Prepare、Copy 和 cleanup
-任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。随包提供的 `default_server_config.conf`
-将迁移预算设为 `3`，代码级迁移预算默认为 `1`。
+任务上限，与其他后台任务共享线程池。服务启动时，线程池默认大小为 `64`。面向大节点排空期热块复制的高吞吐场景，
+随包提供的 `default_server_config.conf` 与代码级迁移预算默认均设为 `16`（远小于 `64`，留足水位回收/系统任务 worker）。
+
+排空副本复制（`kvcm.replication.*`）走同步 Copy，与常规迁移**共享**该迁移预算。`kvcm.replication.max_concurrency`
+只控制副本任务的受理上限，实际并行度仍受 `kvcm.schedule_plan_migration_worker_budget` 约束：只调大前者而不同步
+调大后者，多受理的副本会占着目标 GA 与 `CLS_WRITING` 元数据在底层排队，并阻塞常规冷热迁移。两者默认已按高吞吐预设
+（`max_concurrency=16`、`migration_worker_budget=16`），调整时须联动，并保证 `migration_worker_budget < executor_thread_count`。
+所需并发可按「去重热块数 × 单块拷贝耗时 ÷ 排空窗口」估算（复制量由去重后的热块数决定，不随读 QPS 线性放大）。
 
 两个参数必须满足：
 

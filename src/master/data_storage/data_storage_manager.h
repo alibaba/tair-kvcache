@@ -113,6 +113,17 @@ public:
     bool SupportsMightExistSpecs(std::string_view unique_name) const;
     std::vector<bool> MightExistSpecs(std::string_view unique_name,
                                       const std::vector<const LocationSpecStorage *> &storages);
+
+    // Draining-node queries: pass through to the backend's cached state for the read hot path.
+    // An unknown storage name is normal, so a miss returns false / {} without logging.
+    bool HasDrainingNodes(std::string_view unique_name);
+    std::vector<int64_t> GetDrainingDeadlineMs(std::string_view unique_name,
+                                               const std::vector<std::string_view> &storage_uris);
+    // Per-spec deadlines: pass through so callers need not recompose URIs. An unknown storage
+    // name likewise returns false / {}, and callers fall back to the URI path on a length mismatch.
+    bool SupportsGetDrainingDeadlineMsSpecs(std::string_view unique_name) const;
+    std::vector<int64_t> GetDrainingDeadlineMsSpecs(std::string_view unique_name,
+                                                    const std::vector<const LocationSpecStorage *> &storages);
     std::vector<ErrorCode> Lock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
     std::vector<ErrorCode> UnLock(const std::string &unique_name, const std::vector<DataStorageUri> &storage_uris);
 

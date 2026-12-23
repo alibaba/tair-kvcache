@@ -332,7 +332,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(64, config.GetSchedulePlanExecutorThreadCount());
         ASSERT_EQ(0, config.GetServiceGrpcMaxThreads());
         ASSERT_EQ(0u, config.GetServiceGrpcMemoryQuotaBytes());
-        ASSERT_EQ(1u, config.GetSchedulePlanMigrationWorkerBudget());
+        ASSERT_EQ(16u, config.GetSchedulePlanMigrationWorkerBudget());
         ASSERT_EQ(4u, config.GetMetaQueryWorkerCount());
         ASSERT_EQ(256u, config.GetMetaQueryParallelThreshold());
         ASSERT_EQ(128u, config.GetMetaQueryChunkSize());

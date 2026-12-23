@@ -6,6 +6,18 @@ cc_library(
 )
 
 cc_library(
+    name = "replication_audit",
+    hdrs = ["replication_audit.h"],
+    deps = [
+        "//src/master/common:env_util",
+        "//src/master/common:jsonizable",
+        "//src/master/common:logger",
+        "//src/master/common:standard_uri",
+        "//src/master/meta:cache_location",
+    ],
+)
+
+cc_library(
     name = "hash_util",
     hdrs = [
         "hash_util.h",
@@ -31,6 +43,8 @@ cc_library(
         ":migration_manager",
         ":primary_epoch_guard",
         ":reclaimer_task_supervisor",
+        ":replication_audit",
+        ":replication_trigger",
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
@@ -167,6 +181,7 @@ cc_library(
         "meta_searcher_manager.h",
     ],
     deps = [
+        ":replication_audit",
         ":select_location_policy",
         "//src/master/common",
         "//src/master/meta",
@@ -209,6 +224,7 @@ cc_library(
         ":data_storage_selector",
         ":meta_searcher",
         ":primary_epoch_guard",
+        ":replication_audit",
         ":schedule_plan_executor",
         "//src/master/common",
         "//src/master/config",
@@ -218,6 +234,26 @@ cc_library(
         "//src/master/meta",
         "//src/master/meta:cache_location",
         "//src/master/meta:meta_indexer",
+        "//src/master/metrics:metrics_registry",
+    ],
+)
+
+cc_library(
+    name = "replication_trigger",
+    srcs = ["replication_trigger.cc"],
+    hdrs = ["replication_trigger.h"],
+    deps = [
+        ":migration_manager",
+        ":replication_audit",
+        "//src/master/common",
+        "//src/master/common:env_util",
+        "//src/master/common:loop_thread",
+        "//src/master/common:standard_uri",
+        "//src/master/common:timestamp_util",
+        "//src/master/config",
+        "//src/master/data_storage",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:types",
         "//src/master/metrics:metrics_registry",
     ],
 )

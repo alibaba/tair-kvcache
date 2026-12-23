@@ -135,6 +135,24 @@ cc_test(
 )
 
 cc_test(
+    name = "ReplicationTriggerTest",
+    srcs = [
+        "replication_trigger_test.cc",
+    ],
+    copts = ["-fno-access-control"],
+    data = [],
+    linkstatic = True,
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/data_storage:location_spec_storage_api",
+        "//src/master/event:event_publisher",
+        "//src/master/manager:migration_manager",
+        "//src/master/manager:replication_trigger",
+        "@cpp_stub",
+    ],
+)
+
+cc_test(
     name = "MetaSearcherTest",
     srcs = [
         "meta_searcher_test.cc",
@@ -161,6 +179,20 @@ cc_test(
         "//src/master/config",
         "//src/master/manager:meta_searcher",
         "//src/master/meta",
+    ],
+)
+
+cc_test(
+    name = "ReplicationDedupBenchmark",
+    srcs = ["replication_dedup_benchmark.cc"],
+    copts = ["-fno-access-control"],
+    tags = ["manual"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/data_storage",
+        "//src/master/manager:migration_manager",
+        "//src/master/manager:replication_trigger",
+        "//src/master/metrics:metrics_registry",
     ],
 )
 

@@ -818,6 +818,7 @@ void Server::RefreshMetadataRole() {
                     if (cache_manager_->StartCacheGarbageCollector() == EC_OK) {
                         cache_manager_->ResumeReclaimer();
                         cache_manager_->StartMigrationManager();
+                        cache_manager_->StartReplicationTrigger();
                         cache_manager_->SuspendEventCleanupCallbacks(false);
                         metadata_background_epoch_ = serving_epoch;
                     }
