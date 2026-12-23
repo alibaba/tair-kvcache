@@ -59,7 +59,6 @@ struct DeleteDemand {
 class DeleteReservation {
 public:
     ~DeleteReservation();
-    void RetainReplayTargets(const std::vector<const CacheLocation *> &targets, size_t instance_length);
     void RetainStorageBatches(const std::set<std::string> &names);
     void ReleaseStorage(const std::string &name);
     void Finish();
@@ -74,7 +73,6 @@ public:
 
 private:
     friend class DeleteAdmission;
-    void RetainLocked(DeleteDemand remaining);
     DeleteReservation(std::shared_ptr<DeleteAdmission> owner,
                       DeleteSource source,
                       DeleteDemand demand,

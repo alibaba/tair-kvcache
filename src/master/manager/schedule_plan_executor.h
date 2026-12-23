@@ -339,7 +339,7 @@ private:
                           bool replay_deleting = false,
                           bool authoritative_read = false,
                           const FreeBusyTask *free_busy = nullptr,
-                          DeleteReservation *reservation = nullptr,
+                          const DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,
                           const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr,
                           const std::vector<std::uint64_t> &migration_cleanup_task_ids = {});

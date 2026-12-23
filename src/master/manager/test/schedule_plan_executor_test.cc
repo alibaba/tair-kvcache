@@ -1056,46 +1056,15 @@ TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayUsesTheConditionalOverload) {
     EXPECT_TRUE(Locations(1).empty());
 }
 
-TEST_F(FreeBusyDeleteTest, PartialReplayReturnsUnconfirmedCapacityBeforeTheDelay) {
-    auto backend = Backend("pool", {});
-    SetLocation(1, "first", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"}, CLS_DELETING);
-    SetLocation(1, "second", type, {"pace://pool/2?alloc_generation=1&node_id=1&size=16"}, CLS_DELETING);
-    auto locations = Locations(1);
-    auto &admission = executor->Deletes();
-    DeleteDemand demand;
-    for (const auto &[id, location] : locations) {
-        demand.Add(admission.Describe(*location, kTestInstanceName.size(), DeleteSource::GC, {}, demand));
-    }
-    auto reservation = admission.TryReserve(DeleteSource::GC, demand);
-    ASSERT_TRUE(reservation);
-    ASSERT_EQ(2u, admission.used_[1].size.locations);
-    const auto &first = locations.at("first");
-    reservation->RetainReplayTargets({first.get()}, kTestInstanceName.size());
-    EXPECT_EQ(1u, admission.used_[1].size.locations);
-    EXPECT_EQ(8u, admission.used_[1].size.bytes);
-    EXPECT_EQ(1u, admission.buckets_.at("storage/pool").used.locations);
-    EXPECT_EQ(FreeBusyTask::RecordBytes(*first, kTestInstanceName.size()), admission.resources->reserved.load());
-    reservation->Finish();
-    EXPECT_EQ(0u, admission.used_[1].size.locations);
-    EXPECT_EQ(0u, admission.resources->reserved.load());
-}
-
-TEST_F(FreeBusyDeleteTest, UnconfirmedBackupReportsPartialOnceAndReturnsReplayCapacity) {
-    struct UnconfirmedBackup : MetaLocalBackend {
-        std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *,
-                                                                       const KeyTypeVec &,
-                                                                       const LocationIdsPerKey &,
-                                                                       LocationsPerKey &locations) noexcept override {
-            locations = {{nullptr}};
-            return {{EC_TIMEOUT}};
-        }
-    };
+TEST_F(FreeBusyDeleteTest, MemoryPrimaryReplayRequeuesDeletingAndStopsOnSyncFailure) {
     auto backend = Backend("pool", {});
     SetLocation(1, "old", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"}, CLS_DELETING);
     auto &manager = *indexer->backend_manager_;
-    auto backup = std::make_unique<UnconfirmedBackup>();
+    auto backup = std::make_unique<SyncResultBackend>();
     ASSERT_EQ(EC_OK, backup->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
     ASSERT_EQ(EC_OK, backup->Open());
+    backup->admit_upserts = false;
+    auto *backup_ptr = backup.get();
     manager.cache_backend_.reset(static_cast<MetaLocalBackend *>(manager.persistent_backend_.release()));
     manager.persistent_backend_ = std::move(backup);
     manager.memory_primary_ = true;
@@ -1108,9 +1077,10 @@ TEST_F(FreeBusyDeleteTest, UnconfirmedBackupReportsPartialOnceAndReturnsReplayCa
     ASSERT_TRUE(request.reservation);
     request.free_busy = request.reservation->protocol;
     const auto result = Run(request);
-    EXPECT_EQ(EC_PARTIAL_OK, result.status);
-    EXPECT_TRUE(result.error_logged);
-    EXPECT_EQ(1u, Retained("backup_unconfirmed"));
+    EXPECT_EQ(EC_ERROR, result.status);
+    EXPECT_EQ(KeyVector{1}, backup_ptr->forced_upsert_keys);
+    EXPECT_EQ(KeyVector{1}, backup_ptr->last_sync_keys);
+    EXPECT_EQ(1u, Retained("replay_sync_failed"));
     EXPECT_TRUE(backend->calls.empty());
     EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
     EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));

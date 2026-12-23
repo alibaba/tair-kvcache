@@ -55,7 +55,7 @@ public:
         size_t Acquire(KeyVector &keys,
                        std::vector<std::vector<MetaSearcher::LocationCASTask>> &tasks,
                        std::vector<const CacheLocationMap *> *snapshots = nullptr);
-        // Also used to prune failed persistence confirmations from a replay batch.
+        // Keep only the locations whose CAS succeeded.
         void RetainSuccessful(const std::vector<std::vector<ErrorCode>> &results);
 
     private:

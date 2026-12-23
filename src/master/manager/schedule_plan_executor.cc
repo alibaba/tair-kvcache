@@ -74,41 +74,6 @@ void HandleErrorPromise(const std::shared_ptr<std::promise<ResultType>> &promise
     });
 }
 
-// Preserve key, id and CAS value alignment when only some backup writes were confirmed.
-size_t FilterUnconfirmedDeletes(CacheLocationDelRequest &task, const std::vector<std::vector<ErrorCode>> &confirmed) {
-    size_t rejected = 0, keys = 0;
-    for (size_t i = 0; i < confirmed.size(); ++i) {
-        size_t kept = 0;
-        auto &ids = task.location_ids[i];
-        auto &values = task.expected_location_values[i];
-        for (size_t j = 0; j < confirmed[i].size(); ++j) {
-            if (confirmed[i][j] != EC_OK) {
-                ++rejected;
-                continue;
-            }
-            if (kept != j) {
-                ids[kept] = std::move(ids[j]);
-                values[kept] = std::move(values[j]);
-            }
-            ++kept;
-        }
-        if (kept) {
-            ids.resize(kept);
-            values.resize(kept);
-            if (keys != i) {
-                task.block_keys[keys] = task.block_keys[i];
-                task.location_ids[keys] = std::move(ids);
-                task.expected_location_values[keys] = std::move(values);
-            }
-            ++keys;
-        }
-    }
-    task.block_keys.resize(keys);
-    task.location_ids.resize(keys);
-    task.expected_location_values.resize(keys);
-    return rejected;
-}
-
 const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupReason reason) {
     switch (reason) {
     case EventReportBackend::MaintenanceCleanupReason::kStaleSnapshot:
@@ -150,7 +115,7 @@ struct SchedulePlanExecutor::PromiseCompletion {
         lease.reset();
         if (skipped && result.status == EC_OK) {
             result.status = EC_PARTIAL_OK;
-            result.error_message = "Location delete skipped busy or unconfirmed targets";
+            result.error_message = "Location delete skipped active targets";
             result.error_logged = true;
         }
         if (reservation_) {
@@ -1451,7 +1416,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             bool replay_deleting,
                                             bool authoritative_read,
                                             const FreeBusyTask *free_busy,
-                                            DeleteReservation *reservation,
+                                            const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
                                             const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
                                             const std::vector<std::uint64_t> &migration_cleanup_task_ids) {
@@ -1700,15 +1665,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
 
-    auto &actual = admission_result.actual_task;
-    std::vector<std::vector<ErrorCode>> confirmed;
-    const bool synced = replay_deleting ? indexer->SyncDeletingLocations(request_context.get(),
-                                                                         actual.block_keys,
-                                                                         actual.location_ids,
-                                                                         actual.expected_location_values,
-                                                                         confirmed)
-                                        : indexer->Sync(actual.block_keys);
-    if (!synced) {
+    const auto &actual = admission_result.actual_task;
+    if (!indexer->Sync(actual.block_keys)) {
         if (replay_deleting) {
             size_t affected = 0;
             for (const auto &ids : actual.location_ids) {
@@ -1723,35 +1681,6 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
 
-    if (!confirmed.empty()) {
-        const auto rejected = FilterUnconfirmedDeletes(actual, confirmed);
-        if (rejected) {
-            lease->RetainSuccessful(confirmed);
-            admission_result.skipped = true;
-            Deletes().resources->RecordRetained("backup_unconfirmed", rejected);
-            KVCM_INTERVAL_LOG_WARN(10,
-                                   "GC backup unconfirmed instance[%s] keys[%zu] retained[%zu]",
-                                   instance_id.c_str(),
-                                   confirmed.size(),
-                                   rejected);
-            if (actual.block_keys.empty()) {
-                return admission_result;
-            }
-            // Filtering preserves CAS row order. Only confirmed replicas need
-            // capacity and retry memory during the reader grace period.
-            std::vector<const CacheLocation *> retained;
-            size_t row = 0;
-            for (size_t i = 0; i < actual.block_keys.size(); ++i) {
-                while (batch_cas_block_keys[row] != actual.block_keys[i]) {
-                    ++row;
-                }
-                for (const auto &id : actual.location_ids[i]) {
-                    retained.push_back(batch_snapshots[row]->at(id).get());
-                }
-            }
-            reservation->RetainReplayTargets(retained, instance_id.size());
-        }
-    }
     if (trim_batch && update_ec != EC_OK) {
         admission_result.result = MakeErrorResult(update_ec, "Trim could not confirm all location status updates");
     }

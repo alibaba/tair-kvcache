@@ -80,34 +80,6 @@ protected:
     CacheLocationMapVector locations_;
 };
 
-TEST_F(MetaDeleteConfirmationTest, ReplayConfirmsOnlyMatchingDeletingOrAbsentSnapshots) {
-    manager_.memory_primary_ = true;
-    auto deleting = std::make_shared<CacheLocation>(*locations_[0].at("target"));
-    deleting->set_status(CLS_DELETING);
-    auto serving = std::make_shared<CacheLocation>(*locations_[0].at("sibling"));
-    serving->set_status(CLS_SERVING);
-    locations_[0]["target"] = deleting;
-    locations_[0]["sibling"] = serving;
-    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent_->Put(&context_, {1}, locations_, {{}}));
-    std::vector<std::vector<ErrorCode>> confirmed;
-    const LocationIdsPerKey ids{{"target", "sibling", "missing"}};
-    std::vector<std::vector<std::string>> expected{{deleting->ToJsonString(), serving->ToJsonString(), "absent"}};
-    auto confirm = [&] { return manager_.SyncDeletingLocations(&context_, {1}, ids, expected, confirmed); };
-    ASSERT_TRUE(confirm());
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_MISMATCH, EC_OK}), confirmed.at(0));
-    expected[0][0] = "replaced";
-    ASSERT_TRUE(confirm());
-    EXPECT_EQ(EC_MISMATCH, confirmed.at(0).at(0));
-    persistent_->read_error = EC_TIMEOUT;
-    ASSERT_TRUE(confirm());
-    EXPECT_EQ(EC_TIMEOUT, confirmed.at(0).at(0));
-    persistent_->malformed = true;
-    EXPECT_FALSE(confirm());
-    persistent_->sync_succeeds = false;
-    EXPECT_FALSE(confirm());
-    EXPECT_EQ(4, persistent_->read_count);
-}
-
 TEST_F(MetaDeleteConfirmationTest, ConfirmsOnlyDeletedLocationAndPreservesSibling) {
     DeleteTarget();
     EXPECT_TRUE(manager_.SyncDeletedLocations(&context_, {1}, {{"target"}}));

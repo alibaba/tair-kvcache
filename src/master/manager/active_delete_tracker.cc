@@ -156,12 +156,6 @@ size_t ActiveDeleteTracker::Lease::Acquire(KeyVector &keys,
 
 void ActiveDeleteTracker::Lease::RetainSuccessful(const std::vector<std::vector<ErrorCode>> &results) {
     Release(&results);
-    size_t index = 0;
-    for (auto &row : rows_) {
-        if (row.count) {
-            row.index = index++;
-        }
-    }
 }
 
 void ActiveDeleteTracker::Lease::Release(const std::vector<std::vector<ErrorCode>> *keep) {

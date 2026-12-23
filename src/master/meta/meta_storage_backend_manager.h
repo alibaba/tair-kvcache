@@ -219,12 +219,6 @@ public:
     // Synchronously flush pending writes for the given keys to persistent storage.
     // Returns true on success, false on failure/timeout.
     bool Sync(const KeyVector &keys) noexcept;
-    // Replay only. Memory-primary backup barriers alone do not confirm individual writes.
-    bool SyncDeletingLocations(RequestContext *request_context,
-                               const KeyVector &keys,
-                               const LocationIdsPerKey &location_ids,
-                               const std::vector<std::vector<std::string>> &expected_values,
-                               std::vector<std::vector<ErrorCode>> &confirmed) noexcept;
     // Callers must fence same-key mutations until this check completes.
     // An async barrier alone cannot prove that an earlier failed/dropped delete persisted.
     bool SyncDeletedLocations(RequestContext *request_context,

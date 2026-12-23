@@ -2441,40 +2441,6 @@ bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
     return persistent_backend_->Sync(keys);
 }
 
-bool MetaStorageBackendManager::SyncDeletingLocations(RequestContext *request_context,
-                                                      const KeyVector &keys,
-                                                      const LocationIdsPerKey &location_ids,
-                                                      const std::vector<std::vector<std::string>> &expected_values,
-                                                      std::vector<std::vector<ErrorCode>> &confirmed) noexcept {
-    if (!Sync(keys)) {
-        return false;
-    }
-    if (!memory_primary_) {
-        return true;
-    }
-    LocationsPerKey locations;
-    confirmed = persistent_backend_->GetLocationsForMaintenance(request_context, keys, location_ids, locations);
-    if (confirmed.size() != keys.size() || locations.size() != keys.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (confirmed[i].size() != location_ids[i].size() || locations[i].size() != location_ids[i].size()) {
-            return false;
-        }
-        for (size_t j = 0; j < location_ids[i].size(); ++j) {
-            auto &ec = confirmed[i][j];
-            const auto &location = locations[i][j];
-            if (ec == EC_NOENT && !location) {
-                ec = EC_OK;
-            } else if (ec == EC_OK && (!location || location->status() != CLS_DELETING ||
-                                       location->ToJsonString() != expected_values[i][j])) {
-                ec = EC_MISMATCH;
-            }
-        }
-    }
-    return true;
-}
-
 bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_context,
                                                      const KeyVector &keys,
                                                      const LocationIdsPerKey &location_ids) noexcept {
