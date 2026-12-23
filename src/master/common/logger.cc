@@ -152,34 +152,7 @@ LoggerBroker::PublisherLogSettings ParsePublisherLogSettings(const std::string &
     return settings;
 }
 
-std::string EscapeAlogFileName(const std::string &path) {
-    std::string escaped;
-    escaped.reserve(path.size());
-    for (char ch : path) {
-        if (ch == '%') {
-            escaped.push_back('%');
-        }
-        escaped.push_back(ch);
-    }
-    return escaped;
-}
-
-bool ValidateOverrideLogFilePath(const std::string &path) {
-    if (path.size() >= 900) {
-        return false;
-    }
-    if (path.find('\n') != std::string::npos || path.find('\r') != std::string::npos ||
-        path.find('#') != std::string::npos || path.find("${") != std::string::npos) {
-        return false;
-    }
-    return true;
-}
-
 bool ApplyLogFileOverride(const std::string &kvcm_log_file) {
-    if (!ValidateOverrideLogFilePath(kvcm_log_file)) {
-        std::cerr << "Invalid KVCM_LOG_FILE path: " << kvcm_log_file << std::endl;
-        return false;
-    }
     const std::filesystem::path log_path(kvcm_log_file);
     std::error_code ec;
     if (std::filesystem::is_directory(log_path, ec)) {
@@ -195,29 +168,18 @@ bool ApplyLogFileOverride(const std::string &kvcm_log_file) {
             return false;
         }
     }
+    auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(kvcm_log_file.c_str()));
+    auto *layout = new alog::PatternLayout();
+    layout->setLogPattern("[%%d] [%%l] [%%p:%%t] %%m");
+    appender->setLayout(layout);
     const bool async = EnvUtil::GetEnv("KVCM_LOG_ASYNC", 1) == 1;
-    const int previous_max_msg_len = alog::Logger::MAX_MESSAGE_LENGTH;
-    const uint32_t previous_root_level = alog::Logger::getRootLogger()->getLevel();
-    std::ostringstream override_conf;
-    override_conf << "alog.max_msg_len=" << previous_max_msg_len << "\n"
-                  << "alog.rootLogger=INFO, kvcmOverrideAppender\n"
-                  << "alog.appender.kvcmOverrideAppender=FileAppender\n"
-                  << "alog.appender.kvcmOverrideAppender.fileName=" << EscapeAlogFileName(kvcm_log_file) << "\n"
-                  << "alog.appender.kvcmOverrideAppender.layout=PatternLayout\n"
-                  << "alog.appender.kvcmOverrideAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m\n"
-                  << "alog.appender.kvcmOverrideAppender.async_flush=" << (async ? "true" : "false") << "\n"
-                  << "alog.appender.kvcmOverrideAppender.flush=" << (async ? "false" : "true") << "\n"
-                  << "alog.appender.kvcmOverrideAppender.flush_interval=100\n"
-                  << "alog.appender.kvcmOverrideAppender.compress=false\n";
-    try {
-        // Apply via alog::Configurator so async file appenders are registered
-        // with alog's background EventBase on all alog versions.
-        alog::Configurator::configureLoggerFromString(override_conf.str().c_str());
-    } catch (const std::exception &e) {
-        std::cerr << "Failed to configure KVCM_LOG_FILE [" << kvcm_log_file << "]: " << e.what() << std::endl;
-        return false;
-    }
-    alog::Logger::getRootLogger()->setLevel(previous_root_level);
+    appender->setAutoFlush(!async);
+    appender->setFlushIntervalInMS(100);
+    appender->setAsyncFlush(async);
+    appender->registerAsyncFlush();
+    auto *logger = alog::Logger::getRootLogger();
+    logger->setAppender(appender);
+    logger->setInheritFlag(false);
     return true;
 }
 } // namespace
