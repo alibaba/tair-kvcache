@@ -13,11 +13,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    MLAAttentionSpec,
-    MambaSpec,
-)
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.vllm.transfer_types import (
@@ -25,7 +21,7 @@ from kv_cache_manager.py_connector.vllm.transfer_types import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 # Spec group names advertised at registration and used per key in
 # start_write_cache. See build_spec_groups for the semantics.
@@ -39,9 +35,10 @@ ATTN_ONLY_SPEC_GROUP = "attn"
 ALL_SPEC_GROUP = "full"
 
 
-def spec_name(tp_rank: int, group_idx: int) -> str:
-    """Location spec name for one (tp rank, kv cache group) shard."""
-    return f"tp{tp_rank}_g{group_idx}"
+def spec_name(tp_rank: int, group_idx: int, *, whole_page: bool = False) -> str:
+    """Location spec name for a TP/group shard and its byte format."""
+    name = f"tp{tp_rank}_g{group_idx}"
+    return f"{name}_blnhc_v1" if whole_page else name
 
 
 def build_spec_groups(group_metas: List["GroupMeta"], tp_size: int) -> List[dict]:
@@ -67,14 +64,15 @@ def build_spec_groups(group_metas: List["GroupMeta"], tp_size: int) -> List[dict
     state_groups = [m for m in group_metas if isinstance(m, StateGroupMeta)]
     if not state_groups:
         return []
+    whole_page = any(isinstance(meta, PageGroupMeta) for meta in group_metas)
     attn_specs = sorted(
-        spec_name(rank, meta.group_idx)
+        spec_name(rank, meta.group_idx, whole_page=whole_page)
         for rank in range(tp_size)
         for meta in group_metas
         if isinstance(meta, AttentionGroupMeta)
     )
     all_specs = sorted(
-        spec_name(rank, meta.group_idx)
+        spec_name(rank, meta.group_idx, whole_page=whole_page)
         for rank in range(tp_size)
         for meta in group_metas
     )
@@ -112,6 +110,13 @@ class StateGroupMeta(GroupMeta):
 
     # Bytes per block per state layer (spec.page_size_bytes).
     page_size_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class PageGroupMeta(AttentionGroupMeta):
+    """Full-prefix pages in one block table, possibly with different layouts."""
+
+    layer_page_bytes: tuple[int, ...]
 
 
 def state_kv_view(
@@ -256,13 +261,164 @@ def _check_mla_supported(idx: int, spec: "MLAAttentionSpec") -> None:
         )
 
 
+def attention_page_view(cache: torch.Tensor, page_bytes: int) -> torch.Tensor:
+    """Alias a dense [B, H, N, C] view as compact byte pages."""
+    if cache.ndim != 4 or cache.shape[0] <= 0:
+        raise ValueError(f"expected [B, H, N, C] page view, got {cache.shape}")
+    size = 1
+    for stride, dim in sorted(zip(cache.stride()[1:], cache.shape[1:])):
+        if dim == 1:
+            continue
+        if stride != size or dim <= 0:
+            raise ValueError(
+                f"cache page is not dense: {cache.shape}, {cache.stride()}"
+            )
+        size *= dim
+    itemsize = cache.element_size()
+    block_stride = cache.stride(0) * itemsize
+    offset = cache.storage_offset() * itemsize
+    num_blocks = cache.shape[0]
+    storage = cache.untyped_storage()
+    if (
+        size * itemsize != page_bytes
+        or block_stride < page_bytes
+        or offset + (num_blocks - 1) * block_stride + page_bytes > storage.nbytes()
+    ):
+        raise ValueError(f"cache does not match its {page_bytes}-byte pages")
+    return torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+        storage, offset, (num_blocks, page_bytes), (block_stride, 1)
+    )
+
+
+def _supported_full_prefix_spec(spec: object, block_size: int) -> bool:
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        MLAAttentionSpec,
+        SparseCacheRole,
+    )
+
+    if type(spec) is AttentionSpec:
+        return spec.tokens_per_state == 1 and not getattr(spec, "kv_quant_mode", None)
+    if type(spec) is not MLAAttentionSpec:
+        return False
+    if spec.cache_role == SparseCacheRole.INDEXER:
+        ratio = spec.tokens_per_state
+        return isinstance(ratio, int) and ratio > 1 and block_size % ratio == 0
+    if spec.tokens_per_state != 1 or spec.cache_role is not None:
+        return False
+    _check_mla_supported(-1, spec)
+    return True
+
+
+def _parse_layer_groups(
+    kv_cache_config: "KVCacheConfig", manager_block_size: int
+) -> List[GroupMeta]:
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        MLAAttentionSpec,
+        SparseCacheRole,
+    )
+
+    groups = kv_cache_config.kv_cache_groups
+    indexers = {
+        name: spec.tokens_per_state
+        for group in groups
+        if group.manager_cls is FullAttentionManager and group.enable_kv_transfer
+        for name, spec in group.kv_cache_specs.items()
+        if type(spec) is MLAAttentionSpec and spec.cache_role == SparseCacheRole.INDEXER
+    }
+    metas: List[GroupMeta] = []
+    for idx, group in enumerate(groups):
+        specs = group.kv_cache_specs
+        manager = group.manager_cls
+        if (
+            manager is CircularBufferManager
+            and specs
+            and all(
+                name.endswith("raw_key_cache")
+                and isinstance(
+                    ratio := indexers.get(
+                        name.removesuffix("raw_key_cache") + "compressed_key_cache"
+                    ),
+                    int,
+                )
+                and ratio > 1
+                and group.block_size == ratio
+                and manager_block_size % ratio == 0
+                for name in specs
+            )
+        ):
+            # At a whole compression boundary, the ring holds no open-group
+            # keys. The next forward fills its own ring from the first new token.
+            continue
+        if (
+            not specs
+            or not group.enable_kv_transfer
+            or group.host_resident
+            or group.block_size != manager_block_size
+        ):
+            raise NotImplementedError(
+                f"group {idx}: expected transferable device pages of "
+                f"{manager_block_size} tokens, found {manager.__name__} "
+                f"with block size {group.block_size}"
+            )
+        sizes = tuple(spec.real_page_size_bytes for spec in specs.values())
+        if manager is MambaManager and all(
+            isinstance(spec, MambaSpec) for spec in specs.values()
+        ):
+            params = group.manager_config.params
+            if (
+                not isinstance(params, MambaManager.Params)
+                or not params.enable_prefix_caching
+                or len(set(sizes)) != 1
+            ):
+                raise NotImplementedError(
+                    f"group {idx}: expected aligned recurrent state pages"
+                )
+            metas.append(
+                StateGroupMeta(idx, list(specs), group.block_size, sum(sizes), sizes[0])
+            )
+        elif manager is FullAttentionManager and all(
+            _supported_full_prefix_spec(spec, manager_block_size)
+            for spec in specs.values()
+        ):
+            metas.append(
+                PageGroupMeta(idx, list(specs), group.block_size, sum(sizes), sizes)
+            )
+        else:
+            raise NotImplementedError(
+                f"group {idx}: unsupported cache group {manager.__name__} "
+                f"with specs {[type(spec).__name__ for spec in specs.values()]}"
+            )
+    return metas
+
+
 def parse_groups(
+    kv_cache_config: "KVCacheConfig", manager_block_size: int
+) -> List[GroupMeta]:
+    """Derive transfer metadata from the engine's group and layer specs."""
+    groups = kv_cache_config.kv_cache_groups
+    if not groups or not hasattr(groups[0], "kv_cache_specs"):
+        return _parse_legacy_groups(kv_cache_config, manager_block_size)
+    metas = _parse_layer_groups(kv_cache_config, manager_block_size)
+    if not any(isinstance(meta, AttentionGroupMeta) for meta in metas):
+        raise NotImplementedError("no transferable full attention KV cache groups")
+    return metas
+
+
+def _parse_legacy_groups(
     kv_cache_config: "KVCacheConfig", manager_block_size: int
 ) -> List[GroupMeta]:
     """Derive the transferable GroupMeta list from vLLM's KVCacheConfig
     (https://github.com/vllm-project/vllm/blob/v0.26.0/vllm/v1/kv_cache_interface.py#L952:
     kv_cache_groups holds one KVCacheGroupSpec per block table, each with its
     kv_cache_spec -- FullAttentionSpec at L227, MambaSpec at L690)."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec
+
     metas = []
     for idx, group in enumerate(kv_cache_config.kv_cache_groups):
         if getattr(group, "is_eagle_group", False):

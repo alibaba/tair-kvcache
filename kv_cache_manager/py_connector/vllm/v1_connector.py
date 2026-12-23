@@ -42,7 +42,6 @@ except ImportError:
     )
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
@@ -72,6 +71,7 @@ from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
 from kv_cache_manager.py_connector.vllm.metadata import SavePinCompletions
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     GroupMeta,
+    StateGroupMeta,
     attn_kv_views,
     build_spec_groups,
     ensure_hybrid_supported,
@@ -150,30 +150,60 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config.cache_config.cache_dtype, model_config.dtype
         )
 
-        # Manager block size: attention KV is token-granular and can be re-blocked,
-        # but mamba state exists once per scheduler block, so hybrid models must
-        # keep manager block == scheduler block.
+        groups = kv_cache_config.kv_cache_groups
+        whole_pages = bool(groups) and hasattr(groups[0], "kv_cache_specs")
         manager_block_size = self._vllm_block_size
+        if whole_pages:
+            if kv_cache_config.kv_cache_layout != "BLNHC":
+                raise NotImplementedError(
+                    "Whole-page transfer requires VLLM_KV_CACHE_LAYOUT=BLNHC"
+                )
+            if vllm_config.scheduler_config.async_scheduling:
+                raise NotImplementedError(
+                    "Whole-page transfer requires --no-async-scheduling"
+                )
+            if (
+                vllm_config.num_speculative_tokens
+                or any(
+                    getattr(vllm_config.parallel_config, attr, 1) != 1
+                    for attr in (
+                        "decode_context_parallel_size",
+                        "prefill_context_parallel_size",
+                    )
+                )
+                or getattr(vllm_config.attention_config, "hisparse_config", None)
+                is not None
+            ):
+                raise NotImplementedError(
+                    "Whole-page transfer requires speculation, context parallelism and HiSparse disabled"
+                )
+            if kv_cache_config.cache_hit_alignment_tokens not in (
+                None,
+                manager_block_size,
+            ) or kv_cache_config.hash_block_size not in (None, manager_block_size):
+                raise NotImplementedError(
+                    "Whole-page transfer requires cache hit and hash alignment at the manager block size"
+                )
+        else:
+            from vllm.v1.kv_cache_interface import MambaSpec
+
+            if extra_config.preferred_block_size and not any(
+                isinstance(group.kv_cache_spec, MambaSpec) for group in groups
+            ):
+                manager_block_size = extra_config.preferred_block_size
+        self._manager_block_size = manager_block_size
+        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
         self._has_state_groups = any(
-            isinstance(g.kv_cache_spec, MambaSpec)
-            for g in kv_cache_config.kv_cache_groups
+            isinstance(meta, StateGroupMeta) for meta in self._group_metas
         )
         if self._has_state_groups:
             ensure_hybrid_supported(force=extra_config.force_hybrid_support)
-        if extra_config.preferred_block_size != 0:
-            if self._has_state_groups:
-                if extra_config.preferred_block_size != self._vllm_block_size:
-                    logger.warning(
-                        "preferred_block_size=%d ignored for hybrid model: mamba state is "
-                        "per scheduler block (%d)",
-                        extra_config.preferred_block_size,
-                        self._vllm_block_size,
-                    )
-            else:
-                manager_block_size = extra_config.preferred_block_size
-        self._manager_block_size = manager_block_size
-
-        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
+        if extra_config.preferred_block_size not in (0, manager_block_size):
+            logger.warning(
+                "preferred_block_size=%d ignored (manager blocks use %d tokens)",
+                extra_config.preferred_block_size,
+                manager_block_size,
+            )
 
         deployment = {
             "model_name": model_config.served_model_name,
@@ -197,7 +227,10 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
             "model_deployment": deployment,
             "block_size": manager_block_size,
             "location_spec_infos": [
-                {"name": spec_name(rank, meta.group_idx), "size": meta.per_block_bytes}
+                {
+                    "name": spec_name(rank, meta.group_idx, whole_page=whole_pages),
+                    "size": meta.per_block_bytes,
+                }
                 for rank in range(self._tp_size)
                 for meta in self._group_metas
             ],
