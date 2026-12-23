@@ -395,17 +395,33 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
         return winner;
     }
     AppendLocationSpecs(*pending_location, unique_specs);
-    // Prefer the selected replica for each spec. Break ties for missing specs by location ID.
-    std::stable_sort(
-        unique_specs.begin(), unique_specs.end(), [&winner](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
-            if (lhs.Name() != rhs.Name()) {
-                return lhs.Name() < rhs.Name();
+    // Freeze per-spec draining state before sorting.
+    std::unordered_map<const CacheLocation *, std::vector<bool>> draining;
+    if (policy.HasDrainingReadPreference()) {
+        for (const auto &ref : unique_specs) {
+            if (draining.count(ref.location) == 0) {
+                policy.DrainingSpecFlags(*ref.location, draining[ref.location]);
             }
-            if (lhs.location == winner.get() || rhs.location == winner.get()) {
-                return lhs.location == winner.get() && rhs.location != winner.get();
-            }
-            return lhs.location->id() < rhs.location->id();
-        });
+        }
+    }
+    std::stable_sort(unique_specs.begin(),
+                     unique_specs.end(),
+                     [&winner, &draining](const LocationSpecRef &lhs, const LocationSpecRef &rhs) {
+                         if (lhs.Name() != rhs.Name()) {
+                             return lhs.Name() < rhs.Name();
+                         }
+                         if (!draining.empty()) {
+                             const bool lhs_draining = draining.at(lhs.location)[lhs.index];
+                             const bool rhs_draining = draining.at(rhs.location)[rhs.index];
+                             if (lhs_draining != rhs_draining) {
+                                 return !lhs_draining;
+                             }
+                         }
+                         if (lhs.location == winner.get() || rhs.location == winner.get()) {
+                             return lhs.location == winner.get() && rhs.location != winner.get();
+                         }
+                         return lhs.location->id() < rhs.location->id();
+                     });
     unique_specs.erase(
         std::unique(unique_specs.begin(),
                     unique_specs.end(),
@@ -452,6 +468,23 @@ CacheLocationConstPtr MergeSelectedLocationSpecs(CacheLocationValueView candidat
     result->set_spec_size(specs.size());
     result->set_location_specs(std::move(specs));
     return result;
+}
+
+void PreclassifyDrainingCandidates(SelectLocationPolicy &policy,
+                                   const CompactLocationsPerKey &locations,
+                                   std::size_t key_limit) {
+    if (key_limit == 0 || !policy.WantsDrainingPreclassify()) {
+        return;
+    }
+    std::vector<const CacheLocation *> candidates;
+    for (std::size_t i = 0; i < key_limit; ++i) {
+        for (const CacheLocationConstPtr &location : locations[i]) {
+            if (location && location->status() == CLS_SERVING && location->HasSpecs()) {
+                candidates.push_back(location.get());
+            }
+        }
+    }
+    policy.PreclassifyDraining(candidates);
 }
 
 CacheLocationConstPtr SelectAndMergeValidLocations(SelectLocationPolicy *policy,
@@ -2104,14 +2137,18 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
 
-    StorageLocationExistResult storage_exist_result;
     std::size_t prefix_limit = 0;
-    if (check_storage_locations_exist) {
+    while (prefix_limit < keys.size() && result.error_codes[prefix_limit] == EC_OK &&
+           HasAnyServingLocation(locations[prefix_limit])) {
+        ++prefix_limit;
+    }
+    PreclassifyDrainingCandidates(*policy, locations, prefix_limit);
+
+    StorageLocationExistResult storage_exist_result;
+    if (check_storage_locations_exist && prefix_limit > 0) {
         std::vector<const CacheLocation *> candidates;
-        while (prefix_limit < keys.size() && result.error_codes[prefix_limit] == EC_OK &&
-               HasAnyServingLocation(locations[prefix_limit])) {
-            AppendServingNonEventReportLocations(locations[prefix_limit], candidates);
-            ++prefix_limit;
+        for (std::size_t idx = 0; idx < prefix_limit; ++idx) {
+            AppendServingNonEventReportLocations(locations[idx], candidates);
         }
         if (!candidates.empty()) {
             storage_exist_result = check_storage_locations_exist(candidates);
@@ -2318,10 +2355,11 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     std::int64_t candidate_check_us = 0;
     std::int64_t select_merge_us = 0;
-    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
     if (check_storage_locations_exist) {
@@ -2588,6 +2626,8 @@ ErrorCode MetaSearcher::BatchGetBestLocationByBackendWithStorageCheck(
         }
     }
 
+    PreclassifyDrainingCandidates(*policy, locations, valid_key_count);
+
     auto needs_base_hits = [](const BackendSelector &selector) {
         return selector.backend_type == DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2 &&
                (selector.strategy == LocationSelectStrategy::LSS_V6D_PREFIX ||
@@ -2816,6 +2856,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     CompactLocationsPerKey locations;
     const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
     std::vector<bool> key_storage_checked;

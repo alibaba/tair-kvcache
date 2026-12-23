@@ -1,6 +1,7 @@
 #include "kv_cache_manager/manager/replication_trigger.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -39,7 +40,7 @@ constexpr bool kDefaultEnabled = false;
 // 联动（副本同步 Copy 共享该预算），后者默认亦为 16。
 constexpr int32_t kDefaultMaxConcurrency = 16;
 constexpr int32_t kDefaultBatchSize = 32;
-constexpr int64_t kDefaultMinRemainingMs = 90000;
+constexpr int64_t kDefaultMinRemainingMs = 10000;
 constexpr int64_t kDefaultFallbackGraceMs = 480000;
 constexpr int64_t kDefaultMarkDedupCapacity = 1000000;
 constexpr int32_t kDefaultQueueCapacity = 100000;
@@ -76,6 +77,9 @@ bool ReadBoolEnv(const char *dotted_key, const char *fallback_key, bool default_
 } // namespace
 
 std::size_t ReplicationTrigger::DedupKeyHash::operator()(const DedupKey &key) const {
+    if (key.hash != 0) {
+        return key.hash; // 热路径在锁外算好，锁内不再做字符串哈希
+    }
     const std::size_t instance_hash = std::hash<std::string>{}(key.instance_id);
     const std::size_t block_hash = std::hash<int64_t>{}(key.block_key);
     const std::size_t location_hash = std::hash<std::string>{}(key.src_location_id);
@@ -83,20 +87,72 @@ std::size_t ReplicationTrigger::DedupKeyHash::operator()(const DedupKey &key) co
     return instance_hash ^ (block_hash * 0x9e3779b97f4a7c15ULL) ^ (location_hash * 0xc2b2ae3d27d4eb4fULL);
 }
 
+ReplicationTrigger::DedupKey ReplicationTrigger::MakeDedupKey(const std::string &instance_id,
+                                                              int64_t block_key,
+                                                              const std::string &src_location_id) {
+    DedupKey key{instance_id, block_key, src_location_id, 0};
+    key.hash = DedupKeyHash{}(key);
+    return key;
+}
+
+std::size_t ReplicationTrigger::ShardedKeySet::count(const DedupKey &key) const {
+    std::lock_guard<std::mutex> lock(mutexes_[ShardIndex(key)]);
+    return sets_[ShardIndex(key)].count(key);
+}
+
+bool ReplicationTrigger::ShardedKeySet::insert(const DedupKey &key) {
+    std::lock_guard<std::mutex> lock(mutexes_[ShardIndex(key)]);
+    if (!sets_[ShardIndex(key)].insert(key).second) {
+        return false;
+    }
+    total_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+std::size_t ReplicationTrigger::ShardedKeySet::erase(const DedupKey &key) {
+    std::lock_guard<std::mutex> lock(mutexes_[ShardIndex(key)]);
+    return EraseLocked(key);
+}
+
+std::size_t ReplicationTrigger::ShardedKeySet::EraseLocked(const DedupKey &key) {
+    const std::size_t removed = sets_[ShardIndex(key)].erase(key);
+    Release(removed);
+    return removed;
+}
+
+std::size_t ReplicationTrigger::ShardedKeySet::Reserve(std::size_t want, std::size_t capacity) {
+    std::size_t used = total_.load(std::memory_order_relaxed);
+    while (want != 0 && used < capacity) {
+        const std::size_t granted = std::min(want, capacity - used);
+        if (total_.compare_exchange_weak(used, used + granted, std::memory_order_relaxed)) {
+            return granted;
+        }
+    }
+    return 0;
+}
+
+void ReplicationTrigger::ShardedKeySet::Release(std::size_t count) {
+    if (count > 0) {
+        [[maybe_unused]] const auto before = total_.fetch_sub(count, std::memory_order_relaxed);
+        assert(before >= count);
+    }
+}
+
 ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
-                           std::shared_ptr<DataStorageManager> data_storage_manager,
-                           std::shared_ptr<MetricsRegistry> metrics_registry)
+                                       std::shared_ptr<DataStorageManager> data_storage_manager,
+                                       std::shared_ptr<MetricsRegistry> metrics_registry)
     : migration_manager_(std::move(migration_manager))
     , data_storage_manager_(std::move(data_storage_manager))
     , metrics_registry_(std::move(metrics_registry))
     , enabled_(ReadBoolEnv("kvcm.replication.enabled", "kvcm_replication_enabled", kDefaultEnabled))
-    , max_concurrency_(
-          ReadBoundedInt32("kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 16))
-    , batch_size_(ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
-    , min_remaining_ms_(
-          ReadPositiveInt64("kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))
-    , fallback_grace_ms_(
-          ReadPositiveInt64("kvcm.replication.fallback_grace_ms", "kvcm_replication_fallback_grace_ms", kDefaultFallbackGraceMs))
+    , max_concurrency_(ReadBoundedInt32(
+          "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 64))
+    , batch_size_(
+          ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
+    , min_remaining_ms_(ReadPositiveInt64(
+          "kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))
+    , fallback_grace_ms_(ReadPositiveInt64(
+          "kvcm.replication.fallback_grace_ms", "kvcm_replication_fallback_grace_ms", kDefaultFallbackGraceMs))
     , mark_dedup_capacity_(ReadPositiveInt64(
           "kvcm.replication.mark_dedup_capacity", "kvcm_replication_mark_dedup_capacity", kDefaultMarkDedupCapacity))
     , queue_capacity_(ReadBoundedInt32("kvcm.replication.queue_capacity",
@@ -104,7 +160,7 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
                                        kDefaultQueueCapacity,
                                        1,
                                        std::numeric_limits<int32_t>::max()))
-    , snapshot_(std::make_shared<DrainingSnapshot>()) {
+    , snapshot_(std::make_shared<DrainingSnapshot>(std::make_shared<AdmissionGeneration>())) {
     if (metrics_registry_ != nullptr) {
         metrics_enabled_ = true;
         m_marked_total_ = metrics_registry_->GetCounter("replication.marked_total");
@@ -169,10 +225,8 @@ void ReplicationTrigger::Stop() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
-    // 内存态不跨 leader 恢复：切主后由新 leader 重新观察排空状态并重新打标。
-    PublishSnapshot(std::make_shared<DrainingSnapshot>());
-    has_draining_.store(false, std::memory_order_relaxed);
-    ClearMarksAndQueue();
+    ResetDrainingState();
+    retired_admissions_.clear();
     KVCM_LOG_INFO("ReplicationTrigger stopped");
 }
 
@@ -181,12 +235,14 @@ void ReplicationTrigger::RegisterReplicaTerminalCallback() {
         return;
     }
     std::weak_ptr<ReplicationTrigger> weak_self = weak_from_this();
-    migration_manager_->SetReplicaTerminalFailureCallback(
-        [weak_self](const std::string &instance_id, int64_t block_key, const std::string &src_location_id) {
-            if (auto self = weak_self.lock()) {
-                self->EraseDedup(instance_id, block_key, src_location_id);
-            }
-        });
+    migration_manager_->SetReplicaTerminalFailureCallback([weak_self](const std::string &instance_id,
+                                                                      int64_t block_key,
+                                                                      const std::string &src_location_id,
+                                                                      uint64_t generation) {
+        if (auto self = weak_self.lock()) {
+            self->EraseDedup(instance_id, block_key, src_location_id, generation);
+        }
+    });
 }
 
 std::shared_ptr<const ReplicationTrigger::DrainingSnapshot> ReplicationTrigger::GetSnapshot() const {
@@ -198,20 +254,22 @@ void ReplicationTrigger::PublishSnapshot(std::shared_ptr<const DrainingSnapshot>
     std::shared_ptr<const DrainingSnapshot> retired;
     {
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        retired = std::move(snapshot_);
-        snapshot_ = std::move(next);
+        retired = std::exchange(snapshot_, std::move(next));
+        has_draining_.store(!snapshot_->first_seen_ms.empty(), std::memory_order_relaxed);
     }
-    // 旧快照可能在这里才真正析构，放到锁外避免读侧被释放开销阻塞。
-    retired.reset();
 }
 
 void ReplicationTrigger::RefreshDrainingSnapshot() {
+    retired_admissions_.erase(std::remove_if(retired_admissions_.begin(),
+                                             retired_admissions_.end(),
+                                             [](const auto &admission) { return admission.use_count() == 1; }),
+                              retired_admissions_.end());
     if (data_storage_manager_ == nullptr) {
         return;
     }
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
-    const std::shared_ptr<const DrainingSnapshot> previous = GetSnapshot();
-    auto next = std::make_shared<DrainingSnapshot>();
+    const auto previous = GetSnapshot();
+    auto next = std::make_shared<DrainingSnapshot>(previous->admission);
     for (const auto &storage_name : data_storage_manager_->GetAllStorageNames()) {
         // HasDrainingNodes 只读后端的内存缓存态，未注册的 storage 直接返回 false。
         if (!data_storage_manager_->HasDrainingNodes(storage_name)) {
@@ -228,90 +286,99 @@ void ReplicationTrigger::RefreshDrainingSnapshot() {
         next->first_seen_ms.emplace(storage_name, first_seen_ms);
     }
 
-    if (previous != nullptr && previous->first_seen_ms == next->first_seen_ms) {
-        return; // 集合与首次观察时刻都未变化，读侧继续复用旧快照
+    if (previous->first_seen_ms == next->first_seen_ms) {
+        return;
     }
-    const bool became_empty = next->first_seen_ms.empty();
     const std::size_t draining_count = next->first_seen_ms.size();
-    // 先更新读热路径开关再发布快照：WantSourceCandidates 据此决定是否收集候选。
-    has_draining_.store(!became_empty, std::memory_order_relaxed);
-    PublishSnapshot(std::move(next));
-    if (became_empty) {
-        // 排空窗口结束：去重键与排队任务都失去意义，一起清掉。
-        ClearMarksAndQueue();
+    if (draining_count == 0) {
+        ResetDrainingState();
         KVCM_LOG_INFO("ReplicationTrigger draining snapshot became empty, cleared marks and queued tasks");
     } else {
+        PublishSnapshot(std::move(next));
         KVCM_LOG_INFO("ReplicationTrigger draining snapshot published, draining_storage_count=%zu", draining_count);
     }
 }
 
-void ReplicationTrigger::ClearMarksAndQueue() {
+void ReplicationTrigger::ResetDrainingState() {
+    auto next = std::make_shared<DrainingSnapshot>(std::make_shared<AdmissionGeneration>());
+    std::shared_ptr<const DrainingSnapshot> retired;
+    std::deque<ReplicationTask> retired_queue;
     {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        mark_dedup_.clear();
-        queue_.clear();
+        std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+        std::unique_lock<std::shared_mutex> snapshot_lock(snapshot_mutex_);
+        next->admission->id = generation_.load(std::memory_order_relaxed) + 1;
+        retired = std::exchange(snapshot_, std::move(next));
+        queue_.swap(retired_queue);
+        generation_.store(snapshot_->admission->id, std::memory_order_release);
+        has_draining_.store(false, std::memory_order_relaxed);
+        if (metrics_enabled_) {
+            m_queue_depth_ = 0.0;
+        }
     }
-    if (metrics_enabled_) {
-        m_queue_depth_ = 0.0;
+    retired_admissions_.push_back(retired->admission);
+}
+
+ReplicationTrigger::DedupKey ReplicationTrigger::TaskKey(const ReplicationTask &task) {
+    return MakeDedupKey(task.instance_id, task.block_key, task.src_location_id);
+}
+
+void ReplicationTrigger::FinishTask(AdmissionGeneration &admission, const ReplicationTask &task, bool keep_mark) {
+    if (task.generation != admission.id) {
+        return;
+    }
+    const auto key = TaskKey(task);
+    std::lock_guard<std::mutex> lock(admission.mutexes[ShardedKeySet::ShardIndex(key)]);
+    admission.pending.EraseLocked(key);
+    if (!keep_mark) {
+        admission.marks.EraseLocked(key);
     }
 }
 
-ReplicationTrigger::EnqueueResult ReplicationTrigger::EnqueueTask(ReplicationTask task) {
-    EnqueueResult result = EnqueueResult::kDropped;
-    std::size_t depth = 0;
+bool ReplicationTrigger::RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason) {
+    const bool first_retry = task.retry_count++ == 0;
+    if (task.generation != admission.id || admission.pending.count(TaskKey(task)) == 0) {
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        depth = queue_.size();
-        DedupKey key{task.instance_id, task.block_key, task.src_location_id};
-        if (mark_dedup_.count(key) > 0) {
-            // 已经标记过。成功态是粘性的：否则热块每次被读都会重新入队并白白消耗一次提交准入。
-            result = EnqueueResult::kDuplicate;
-        } else if (static_cast<int64_t>(queue_.size()) >= static_cast<int64_t>(queue_capacity_)) {
-            result = EnqueueResult::kDropped;
-        } else if (static_cast<int64_t>(mark_dedup_.size()) >= mark_dedup_capacity_) {
-            // 去重表满时丢弃新标记，不淘汰既有键：淘汰会让已复制的热块重新入队。
-            result = EnqueueResult::kDropped;
-        } else {
-            mark_dedup_.insert(std::move(key));
-            queue_.push_back(std::move(task));
-            depth = queue_.size();
-            result = EnqueueResult::kAccepted;
+        if (!running_.load(std::memory_order_relaxed) ||
+            task.generation != generation_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        // The original admission owns a pending slot even if new reads arrived
+        // while SubmitReplicaBatch was executing. Never drop an admitted retry.
+        queue_.push_back(task);
+        if (metrics_enabled_) {
+            m_queue_depth_ = static_cast<double>(queue_.size());
         }
     }
-    // 解锁后再 notify，避免被唤醒线程立刻撞在还没释放的锁上。
-    if (result == EnqueueResult::kAccepted) {
-        queue_cv_.notify_one();
+    if (first_retry) {
+        LogReplicationAudit(
+            "replica_deferred", task.instance_id, task.block_key, task.trace_id, [&](ReplicationAuditWriter &writer) {
+                AuditString(writer, "src_location_id", task.src_location_id);
+                AuditString(writer, "reason", reason);
+                AuditSpecs(writer, "source_specs", task.src_specs);
+            });
     }
-    if (metrics_enabled_) {
-        if (result == EnqueueResult::kAccepted) {
-            ++m_marked_total_;
-        } else if (result == EnqueueResult::kDropped) {
-            ++m_mark_dropped_total_;
-        }
-        m_queue_depth_ = static_cast<double>(depth);
-    }
-    return result;
+    return true;
 }
 
 void ReplicationTrigger::EraseDedup(const std::string &instance_id,
                                     int64_t block_key,
-                                    const std::string &src_location_id) {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    mark_dedup_.erase(DedupKey{instance_id, block_key, src_location_id});
-}
-
-bool ReplicationTrigger::IsMarked(const std::string &instance_id,
-                                  int64_t block_key,
-                                  const std::string &src_location_id) const {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    return mark_dedup_.count(DedupKey{instance_id, block_key, src_location_id}) > 0;
+                                    const std::string &src_location_id,
+                                    uint64_t generation) {
+    const auto snapshot = GetSnapshot();
+    if (snapshot->admission->id == generation) {
+        snapshot->admission->marks.erase(MakeDedupKey(instance_id, block_key, src_location_id));
+    }
 }
 
 void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                                              const DrainingSnapshot &snapshot,
                                              const std::vector<std::pair<int64_t, const CacheLocation *>> &served,
                                              const std::string &trace_id) {
-    if (data_storage_manager_ == nullptr) {
+    auto &state = *snapshot.admission;
+    if (data_storage_manager_ == nullptr || state.id != generation_.load(std::memory_order_acquire)) {
         return;
     }
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
@@ -347,6 +414,21 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
     if (candidates.empty()) {
         return;
     }
+
+    // 一次读请求只做两次「查重 + 准入」临界区，而不是每个候选两次。phase 1 在锁外解析截止时间
+    // 并做窗口预检，phase 2 批量预筛去重，phase 3 只为新候选深拷贝源快照，phase 4 批量复核并
+    // 入队。预筛只是优化：phase 2 与 phase 4 之间锁被放开过，权威判定始终在 phase 4。
+    struct Admission {
+        std::size_t candidate_index = 0;
+        std::string_view storage_name;
+        int64_t deadline_ms = 0;
+        bool wants_task = false;
+        DedupKey key; // 锁外构造并算好哈希，临界区内不再分配、不再做字符串哈希
+        ReplicationTask task;
+        EnqueueResult result = EnqueueResult::kDuplicate;
+    };
+    std::vector<Admission> admissions;
+    admissions.reserve(candidates.size());
 
     for (const auto &[storage_name, indexes] : by_storage) {
         // 每个候选一段 [begin, end) 的 spec 区间；两条查询路径共用后面的「解析 -1 + 取最小」逻辑。
@@ -425,39 +507,157 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
             if (now_ms + min_remaining_ms_ > deadline_ms) {
                 continue;
             }
-            // 判重先于深拷贝：已标记的热块直接跳过，避免重复读付出 spec 拷贝与入队锁开销。
-            if (IsMarked(instance_id, candidate.block_key, candidate.location->id())) {
-                continue;
-            }
-            ReplicationTask task;
-            task.instance_id = instance_id;
-            task.block_key = candidate.block_key;
-            task.src_location_id = candidate.location->id();
-            task.storage_name = storage_name;
-            task.deadline_ms = deadline_ms;
-            task.enqueue_time_ms = TimestampUtil::GetCurrentTimeMs();
-            task.trace_id = trace_id;
-            const std::size_t spec_count = candidate.location->SpecCount();
-            task.src_specs.reserve(spec_count);
-            for (std::size_t i = 0; i < spec_count; ++i) {
-                task.src_specs.push_back(candidate.location->CopyLocationSpec(i));
-            }
-            task.src_create_time = candidate.location->create_time();
-            const auto enqueue_result = EnqueueTask(std::move(task));
-            if (enqueue_result != EnqueueResult::kDuplicate) {
-                LogReplicationAudit(
-                    "replica_candidate", instance_id, candidate.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
-                        AuditString(writer, "src_location_id", candidate.location->id());
-                        AuditString(writer,
-                                    "result",
-                                    enqueue_result == EnqueueResult::kAccepted ? "enqueued"
-                                                                               : "queue_or_dedup_capacity");
-                        writer.Key("deadline_ms");
-                        writer.Int64(deadline_ms);
-                        AuditSpecs(writer, "source_specs", *candidate.location);
-                    });
+            Admission admission;
+            admission.candidate_index = indexes[r];
+            admission.storage_name = std::string_view(storage_name);
+            admission.deadline_ms = deadline_ms;
+            admission.key = MakeDedupKey(instance_id, candidate.block_key, candidate.location->id());
+            admissions.push_back(std::move(admission));
+        }
+    }
+    if (admissions.empty()) {
+        return;
+    }
+
+    // phase 2：批量预筛，只锁各键所属分片，无全局锁。已标记的热块在此被挡掉，
+    // phase 3 就不会为它们深拷贝 spec。预筛只是优化，权威判定在 phase 4。
+    if (!running_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // 按分片归集后每片只取一次锁：否则每候选两次 count 会把「按请求批量」退化回
+    // 「按候选取锁」，只是把竞争摊到 16 把锁上，请求尾延迟反而变差。
+    std::array<std::vector<std::size_t>, kDedupShardCount> by_shard;
+    for (std::size_t i = 0; i < admissions.size(); ++i) {
+        by_shard[ShardedKeySet::ShardIndex(admissions[i].key)].push_back(i);
+    }
+    std::size_t wanted = 0;
+    for (std::size_t shard = 0; shard < kDedupShardCount; ++shard) {
+        if (by_shard[shard].empty()) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(state.mutexes[shard]);
+        for (const std::size_t index : by_shard[shard]) {
+            Admission &admission = admissions[index];
+            if (state.marks.CountLocked(admission.key) == 0 && state.pending.CountLocked(admission.key) == 0) {
+                admission.wants_task = true;
+                ++wanted;
             }
         }
+    }
+    if (wanted == 0) {
+        return;
+    }
+
+    // phase 3：锁外深拷贝，只针对预筛通过的新候选。
+    const int64_t enqueue_ms = TimestampUtil::GetCurrentTimeMs();
+    for (auto &admission : admissions) {
+        if (!admission.wants_task) {
+            continue;
+        }
+        const auto &candidate = candidates[admission.candidate_index];
+        ReplicationTask &task = admission.task;
+        task.instance_id = instance_id;
+        task.block_key = candidate.block_key;
+        task.src_location_id = candidate.location->id();
+        task.storage_name = std::string(admission.storage_name);
+        task.deadline_ms = admission.deadline_ms;
+        task.enqueue_time_ms = enqueue_ms;
+        task.trace_id = trace_id;
+        const std::size_t spec_count = candidate.location->SpecCount();
+        task.src_specs.reserve(spec_count);
+        for (std::size_t i = 0; i < spec_count; ++i) {
+            task.src_specs.push_back(candidate.location->CopyLocationSpec(i));
+        }
+        task.src_create_time = candidate.location->create_time();
+    }
+
+    // phase 4：认领。容量按批预留（每请求常数次原子操作，全局上限精确）；每个键的
+    // 「复核两个集合 + 同时登记」在其所属片锁内原子完成——两个集合共用片锁，故无需回滚。
+    // 入队是随后一次独立的短队列锁，只做 deque push。安全性由「认领已独占该键」保证：
+    // 并发批次看到 pending 里已有该键即跳过，不会重复入队。
+    if (!running_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const std::size_t pending_granted = state.pending.Reserve(wanted, static_cast<std::size_t>(queue_capacity_));
+    const std::size_t mark_granted = state.marks.Reserve(wanted, static_cast<std::size_t>(mark_dedup_capacity_));
+    const std::size_t allowed = std::min(pending_granted, mark_granted);
+
+    std::size_t accepted = 0;
+    std::size_t dropped = 0;
+    // 同样每片只取一次锁。额度不足时按分片顺序认领，被丢弃的具体项可能与逐候选实现不同，
+    // 但受理/丢弃的条数一致；入队仍按 admissions 原序，故队列 FIFO 不变。
+    for (std::size_t shard = 0; shard < kDedupShardCount; ++shard) {
+        if (by_shard[shard].empty()) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(state.mutexes[shard]);
+        for (const std::size_t index : by_shard[shard]) {
+            Admission &admission = admissions[index];
+            if (!admission.wants_task) {
+                continue;
+            }
+            if (state.marks.CountLocked(admission.key) > 0 || state.pending.CountLocked(admission.key) > 0) {
+                admission.result = EnqueueResult::kDuplicate; // 判重不占容量，与逐候选实现一致
+                continue;
+            }
+            if (accepted >= allowed) {
+                admission.result = EnqueueResult::kDropped;
+                ++dropped;
+                continue;
+            }
+            state.marks.InsertLocked(admission.key);
+            state.pending.InsertLocked(admission.key);
+            admission.task.generation = state.id;
+            admission.result = EnqueueResult::kAccepted;
+            ++accepted;
+        }
+    }
+    state.pending.Release(pending_granted - accepted);
+    state.marks.Release(mark_granted - accepted);
+
+    if (accepted > 0) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_.load(std::memory_order_relaxed) || state.id != generation_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        for (auto &admission : admissions) {
+            if (admission.result == EnqueueResult::kAccepted) {
+                queue_.push_back(std::move(admission.task));
+            }
+        }
+        if (metrics_enabled_) {
+            m_queue_depth_ = static_cast<double>(queue_.size());
+        }
+    }
+    // 解锁后再 notify，避免被唤醒线程立刻撞在还没释放的锁上。worker 取完一批会继续检查队列，
+    // 且空闲等待有上限，因此整批一次 notify 足够。
+    if (accepted > 0) {
+        queue_cv_.notify_one();
+    }
+    // 指标本地累加后一次写入：避免逐候选写共享 atomic。
+    if (metrics_enabled_) {
+        if (accepted > 0) {
+            m_marked_total_ += accepted;
+        }
+        if (dropped > 0) {
+            m_mark_dropped_total_ += dropped;
+        }
+    }
+    for (const auto &admission : admissions) {
+        if (!admission.wants_task || admission.result == EnqueueResult::kDuplicate) {
+            continue;
+        }
+        const auto &candidate = candidates[admission.candidate_index];
+        LogReplicationAudit(
+            "replica_candidate", instance_id, candidate.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
+                AuditString(writer, "src_location_id", candidate.location->id());
+                AuditString(writer,
+                            "result",
+                            admission.result == EnqueueResult::kAccepted ? "enqueued" : "queue_or_dedup_capacity");
+                writer.Key("deadline_ms");
+                writer.Int64(admission.deadline_ms);
+                AuditSpecs(writer, "source_specs", *candidate.location);
+            });
     }
 }
 
@@ -537,7 +737,6 @@ void ReplicationTrigger::WorkerLoop() {
             continue;
         }
         std::vector<ReplicationTask> batch;
-        std::size_t remaining_depth = 0;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             if (!running_.load(std::memory_order_acquire)) {
@@ -553,61 +752,75 @@ void ReplicationTrigger::WorkerLoop() {
                 batch.push_back(std::move(queue_.front()));
                 queue_.pop_front();
             }
-            remaining_depth = queue_.size();
+            if (metrics_enabled_) {
+                m_queue_depth_ = static_cast<double>(queue_.size());
+            }
         }
-        if (metrics_enabled_) {
-            m_queue_depth_ = static_cast<double>(remaining_depth);
+        if (SubmitBatch(std::move(batch))) {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait_for(
+                lock, std::chrono::milliseconds(100), [this] { return !running_.load(std::memory_order_acquire); });
         }
-        SubmitBatch(std::move(batch));
     }
 }
 
-void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
+bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
+    const auto snapshot = GetSnapshot();
+    auto &admission = *snapshot->admission;
     if (batch.empty() || migration_manager_ == nullptr) {
-        return;
+        for (const auto &task : batch) {
+            FinishTask(admission, task, false);
+        }
+        return false;
     }
     const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
     std::vector<MigrationManager::MigrationRequest> requests;
-    // 与 requests 逐项对齐，用于把逐项 ErrorCode 映射回对应的去重键（含源 location）。
-    std::vector<DedupKey> submitted_keys;
+    // 与 requests 逐项对齐，用于把逐项 ErrorCode 映射回对应的去重键。
+    std::vector<ReplicationTask> submitted_tasks;
     requests.reserve(batch.size());
-    submitted_keys.reserve(batch.size());
+    submitted_tasks.reserve(batch.size());
     std::size_t window_expired = 0;
     std::string trace_id;
     for (auto &task : batch) {
-        // 窗口截断必须在任何分配之前完成：否则节点终止的边界上会留下已分配却从未拷贝的目标地址。
-        if (now_ms + min_remaining_ms_ > task.deadline_ms) {
-            LogReplicationAudit(
-                "replica_skipped", task.instance_id, task.block_key, task.trace_id, [&](ReplicationAuditWriter &writer) {
-                    AuditString(writer, "src_location_id", task.src_location_id);
-                    AuditString(writer, "reason", "draining_window_too_short");
-                    writer.Key("remaining_ms");
-                    writer.Int64(task.deadline_ms - now_ms);
-                    writer.Key("min_remaining_ms");
-                    writer.Int64(min_remaining_ms_);
-                    AuditSpecs(writer, "source_specs", task.src_specs);
-                });
+        if (task.generation != admission.id) {
+            continue;
+        }
+        // 窗口截断必须在任何分配之前完成：否则 SIGKILL 边界上会留下已分配却从未拷贝的目标 GA。
+        if (task.deadline_ms <= now_ms || task.deadline_ms - now_ms < min_remaining_ms_) {
+            LogReplicationAudit("replica_skipped",
+                                task.instance_id,
+                                task.block_key,
+                                task.trace_id,
+                                [&](ReplicationAuditWriter &writer) {
+                                    AuditString(writer, "src_location_id", task.src_location_id);
+                                    AuditString(writer, "reason", "draining_window_too_short");
+                                    writer.Key("remaining_ms");
+                                    writer.Int64(task.deadline_ms - now_ms);
+                                    writer.Key("min_remaining_ms");
+                                    writer.Int64(min_remaining_ms_);
+                                    AuditSpecs(writer, "source_specs", task.src_specs);
+                                });
             ++window_expired;
-            // 保留去重键（粘性）：窗口只会更短，清键会让后续读反复重入队再丢弃。
-            // 排空结束由 ClearMarksAndQueue 统一清理。
+            FinishTask(admission, task, true);
             continue;
         }
         MigrationManager::MigrationRequest request;
         request.instance_id = task.instance_id;
         request.block_key = task.block_key;
         request.src_location_id = task.src_location_id;
-        // 源与目标是同一个 storage：副本落在其中的另一个后端节点上。
+        // 源与目标是同一个 storage：副本落在同一 PACE 集群内的另一个 Provider 节点上。
         request.src_storage_name = task.storage_name;
         request.dst_storage_name = task.storage_name;
         request.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
         request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
         request.is_replica_request = true;
-        request.src_specs = std::move(task.src_specs);
+        request.replica_generation = task.generation;
+        request.src_specs = task.src_specs; // Retain the source snapshot for admission retries.
         request.src_create_time = task.src_create_time;
         if (trace_id.empty() && !task.trace_id.empty()) {
             trace_id = "replica_request/" + task.trace_id;
         }
-        submitted_keys.push_back(DedupKey{std::move(task.instance_id), task.block_key, std::move(task.src_location_id)});
+        submitted_tasks.push_back(std::move(task));
         requests.push_back(std::move(request));
     }
     if (window_expired > 0) {
@@ -618,8 +831,9 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
                       window_expired,
                       static_cast<long>(min_remaining_ms_));
     }
-    if (requests.empty()) {
-        return;
+    if (requests.empty() || !running_.load(std::memory_order_acquire) ||
+        admission.id != generation_.load(std::memory_order_acquire)) {
+        return false;
     }
 
     if (trace_id.empty()) {
@@ -629,31 +843,34 @@ void ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
         trace_id,
         std::move(requests),
         MigrationManager::CopyConcurrencyLimit("", static_cast<std::size_t>(max_concurrency_)));
-    for (std::size_t i = 0; i < submitted_keys.size() && i < results.size(); ++i) {
-        const ErrorCode ec = results[i];
+    bool retry_pending = false;
+    for (std::size_t i = 0; i < submitted_tasks.size(); ++i) {
+        const ErrorCode ec = i < results.size() ? results[i] : EC_ERROR;
+        auto &task = submitted_tasks[i];
         if (ec == EC_OK) {
-            continue; // 成功态粘性保留去重键
-        }
-        if (ec == EC_EXIST) {
-            // 该 block 已有活跃任务，但按源 location 去重下本源并未被受理（活跃任务属同块
-            // 另一个源或非副本迁移）：不能把「同块有任务」当作「本源已在复制」。释放本源
-            // 去重键，让后续读在活跃任务结束后重试，否则本源的 spec 会随节点退出丢失。
-            EraseDedup(submitted_keys[i].instance_id, submitted_keys[i].block_key, submitted_keys[i].src_location_id);
+            FinishTask(admission, task, true); // Accepted: retain this source's mark unless an async failure cleared it.
             continue;
         }
-        // 其余（含 EC_OUT_OF_LIMIT 背压）按终态失败处理：清掉去重键，让后续读能重新触发。
-        if (ec != EC_OUT_OF_LIMIT) {
-            LogReplicationAudit("replica_submit_rejected",
-                                submitted_keys[i].instance_id,
-                                submitted_keys[i].block_key,
-                                trace_id,
-                                [&](ReplicationAuditWriter &writer) {
-                                    writer.Key("error_code");
-                                    writer.Int(static_cast<int>(ec));
-                                });
+        if (ec == EC_EXIST || ec == EC_OUT_OF_LIMIT) {
+            // MigrationManager serializes by block. An active copy may belong
+            // to ANOTHER source; busy/full never proves this source was copied.
+            retry_pending =
+                RetryTask(admission, std::move(task), ec == EC_EXIST ? "block_busy" : "concurrency_limit") ||
+                retry_pending;
+            continue;
         }
-        EraseDedup(submitted_keys[i].instance_id, submitted_keys[i].block_key, submitted_keys[i].src_location_id);
+        LogReplicationAudit("replica_submit_rejected",
+                            task.instance_id,
+                            task.block_key,
+                            task.trace_id,
+                            [&](ReplicationAuditWriter &writer) {
+                                AuditString(writer, "src_location_id", task.src_location_id);
+                                writer.Key("error_code");
+                                writer.Int(static_cast<int>(ec));
+                            });
+        FinishTask(admission, task, false);
     }
+    return retry_pending;
 }
 
 } // namespace kv_cache_manager

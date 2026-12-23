@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -2808,7 +2809,10 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy = genSelectLocationPolicy(request_context,
+                                          instance_id,
+                                          /*allow_unavailable_storages=*/false,
+                                          /*for_read=*/false);
     if (!policy) {
         return EC_ERROR;
     }
@@ -2974,7 +2978,10 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
     assert(keys.size() == location_maps.size());
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy = genSelectLocationPolicy(request_context,
+                                          instance_id,
+                                          /*allow_unavailable_storages=*/false,
+                                          /*for_read=*/false);
     if (!policy) {
         return EC_ERROR;
     }
@@ -6153,12 +6160,126 @@ ErrorCode CacheManager::DoCleanup() {
 
 std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(RequestContext *request_context,
                                                                             const std::string &instance_id,
-                                                                            bool allow_unavailable_storages) const {
+                                                                            bool allow_unavailable_storages,
+                                                                            bool for_read) const {
     const auto &trace_id = request_context->trace_id();
-    auto all_storages = registry_manager_->data_storage_manager()->GetAllStorageNames();
-    auto all_available_storages = registry_manager_->data_storage_manager()->GetAvailableStorages();
+    const auto storage_manager = registry_manager_->data_storage_manager();
+    const auto all_storages = storage_manager->GetAllStorageNames();
+    const auto all_available_storages = storage_manager->GetAvailableStorages();
+    const auto configure_read_preference =
+        [&](std::unique_ptr<SelectLocationPolicy> policy) -> std::unique_ptr<SelectLocationPolicy> {
+        if (!for_read ||
+            std::none_of(all_available_storages.begin(), all_available_storages.end(), [](const auto &backend) {
+                return IsTairMempoolStorageType(backend->GetType()) && backend->HasDrainingNodes();
+            })) {
+            return policy;
+        }
+        // 按 storage 归并：一次请求内，同一 storage 的全部候选只问后端一次。
+        // 后端可能用锁保护自己的缓存节点态并以共享快照返回，逐 location 调用会把
+        // 「取快照」的固定开销（加锁、共享所有权计数、结果分配）放大到候选数量级；
+        // 而 specs 接口本就接受多个 storage 并逐 spec 展平，正是为批量设计的。
+        // policy 每请求新建、只在顺序循环中使用，故 backend 记忆化无需加锁。
+        policy
+            ->SetClassifyDrainingBatchFunc(
+                [storage_manager, backends = std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>>{}](
+                    const std::vector<const CacheLocation *> &locations,
+                    std::vector<std::vector<bool>> &out_flags) mutable {
+                    out_flags.assign(locations.size(), std::vector<bool>{});
+                    for (std::size_t i = 0; i < locations.size(); ++i) {
+                        if (locations[i] != nullptr) {
+                            out_flags[i].assign(locations[i]->SpecCount(), false);
+                        }
+                    }
+                    // host 可能借 scratch，scratch 必须活到分组用完：deque 保证已有元素引用不失效。
+                    std::deque<std::string> host_scratch;
+                    std::map<std::string_view, std::vector<std::size_t>, std::less<>> by_storage;
+                    for (std::size_t i = 0; i < locations.size(); ++i) {
+                        const CacheLocation *location = locations[i];
+                        if (location == nullptr || location->SpecCount() == 0 ||
+                            !IsTairMempoolStorageType(location->type())) {
+                            continue;
+                        }
+                        std::string_view host;
+                        if (!location->TryGetSpecHostName(0, host)) {
+                            host_scratch.emplace_back();
+                            if (!StandardUri::ExtractHostName(location->SpecUriView(0, host_scratch.back()), host)) {
+                                continue;
+                            }
+                        }
+                        by_storage[host].push_back(i);
+                    }
+                    for (const auto &[host, indexes] : by_storage) {
+                        auto cached = backends.find(host);
+                        if (cached == backends.end()) {
+                            std::string name(host);
+                            auto backend = storage_manager->GetDataStorageBackend(name);
+                            cached = backends.emplace(std::move(name), std::move(backend)).first;
+                        }
+                        const auto &backend = cached->second;
+                        // 每个 storage 只问一次「有没有节点在排空」；没有就整组保持全 false。
+                        if (!backend || !backend->HasDrainingNodes()) {
+                            continue;
+                        }
+                        const auto apply = [&indexes, &locations, &out_flags](const std::vector<int64_t> &deadlines,
+                                                                              const std::vector<std::size_t> &begins,
+                                                                              std::size_t total) {
+                            if (deadlines.size() != total) {
+                                return; // 形状不符：判定不了，保持全 false
+                            }
+                            for (std::size_t r = 0; r < indexes.size(); ++r) {
+                                auto &flags = out_flags[indexes[r]];
+                                for (std::size_t i = 0; i < flags.size(); ++i) {
+                                    // 非零即排空，-1 表示排空但截止时间未知。
+                                    flags[i] = deadlines[begins[r] + i] != 0;
+                                }
+                            }
+                        };
+                        // 全组都能借出 spec storage 且后端支持时，一次 specs 调用覆盖整组。
+                        std::vector<const LocationSpecStorage *> storages;
+                        std::vector<std::size_t> begins;
+                        std::size_t total = 0;
+                        bool all_borrowed = backend->SupportsGetDrainingDeadlineMsSpecs();
+                        for (const std::size_t index : indexes) {
+                            const LocationSpecStorage *spec_storage = locations[index]->spec_storage();
+                            if (spec_storage == nullptr) {
+                                all_borrowed = false;
+                                break;
+                            }
+                            storages.push_back(spec_storage);
+                            begins.push_back(total);
+                            total += locations[index]->SpecCount();
+                        }
+                        if (all_borrowed) {
+                            apply(backend->GetDrainingDeadlineMsSpecs(storages), begins, total);
+                            continue;
+                        }
+                        // 回退：后端不支持 specs，或组内有 location 借不出 spec storage。
+                        // 仍按 location 批量查一次 URI，不逐 spec 深拷贝。
+                        for (const std::size_t index : indexes) {
+                            const CacheLocation *location = locations[index];
+                            const std::size_t spec_count = location->SpecCount();
+                            std::deque<std::string> uri_scratch;
+                            std::vector<std::string_view> uris;
+                            uris.reserve(spec_count);
+                            for (std::size_t i = 0; i < spec_count; ++i) {
+                                uri_scratch.emplace_back();
+                                uris.push_back(location->SpecUriView(i, uri_scratch.back()));
+                            }
+                            const auto deadlines = backend->GetDrainingDeadlineMs(uris);
+                            if (deadlines.size() != spec_count) {
+                                continue;
+                            }
+                            auto &flags = out_flags[index];
+                            for (std::size_t i = 0; i < spec_count; ++i) {
+                                flags[i] = deadlines[i] != 0;
+                            }
+                        }
+                    }
+                });
+        return policy;
+    };
     if (all_available_storages.size() >= all_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info == nullptr) {
@@ -6197,13 +6318,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
         }
     }
     if (group_available_storages.size() >= group_storages.size()) {
-        return std::make_unique<StaticWeightSLPolicy>();
+        return configure_read_preference(std::make_unique<StaticWeightSLPolicy>());
     }
     if (group_available_storages.empty()) {
         if (allow_unavailable_storages) {
             // Host cache queries can still use local and V6D data. An empty
             // named policy excludes every base storage without changing shared weights.
-            return std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{});
+            return configure_read_preference(
+                std::make_unique<NamedStorageWeightedSLPolicy>(NamedStorageWeightedSLPolicy::WeightMap{}));
         }
         request_context->error_tracer()->AddErrorMsg("all storages are unavailable");
         KVCM_INTERVAL_LOG_WARN(10, "all storages are unavailable!");
@@ -6224,14 +6346,14 @@ std::unique_ptr<SelectLocationPolicy> CacheManager::genSelectLocationPolicy(Requ
             size_t idx = static_cast<size_t>(storage->GetType());
             weight_array[idx] = 1;
         }
-        return std::make_unique<DynamicWeightSLPoliy>(weight_array);
+        return configure_read_preference(std::make_unique<DynamicWeightSLPoliy>(weight_array));
     }
 
     NamedStorageWeightedSLPolicy::WeightMap weight_map;
     for (const auto &storage : group_available_storages) {
         weight_map[storage->GetStorageConfig().global_unique_name()] = 1;
     }
-    return std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map));
+    return configure_read_preference(std::make_unique<NamedStorageWeightedSLPolicy>(std::move(weight_map)));
 }
 
 namespace {

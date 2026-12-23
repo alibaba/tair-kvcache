@@ -467,7 +467,8 @@ private:
                                         LocationsPerKey *out_source_candidates = nullptr) const;
     std::unique_ptr<SelectLocationPolicy> genSelectLocationPolicy(RequestContext *request_context,
                                                                   const std::string &instance_id,
-                                                                  bool allow_unavailable_storages = false) const;
+                                                                  bool allow_unavailable_storages = false,
+                                                                  bool for_read = true) const;
     CheckLocDataExistFunc GetCheckLocDataExistFunc(const std::string &instance_id) const;
     CheckLocDataExistFunc GetRequestCheckLocDataExistFunc(const std::string &instance_id) const;
     MetaSearcher::CheckStorageLocationsExistFunc GetCheckStorageLocationsExistFunc() const;
