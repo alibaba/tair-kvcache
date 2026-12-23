@@ -2,6 +2,9 @@ name: coverage
 permissions:
   contents: read
   actions: write
+env:
+  # Actions changes HOME to /github/home. Reuse the Bazel download from Dockerfile.dev.
+  BAZELISK_HOME: /root/.cache/bazelisk
 on:
   pull_request:
     branches: [ "main" ]
@@ -56,7 +59,6 @@ jobs:
         name: setup_bazel
         uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
-          bazelisk-cache: true
           disk-cache: ${{ runner.os }}-${{ github.workflow }}
           repository-cache: true
           cache-save: ${{ inputs.rebuildDiskCache || false }}
