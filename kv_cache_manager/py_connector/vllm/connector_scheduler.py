@@ -10,14 +10,14 @@ never allocated are never tracked.
 
 Two small side tables carry the external-match discipline: ``_load_failed``
 (requests whose load came back invalid) and ``_load_attempted`` (requests
-that spent an external allocation -- relevant for hybrid models whose load
-failures cannot be reported). The worker side lives in connector_worker; both
+that spent an external allocation, tracked as a fallback for engines that
+cannot report multi-group failures). The worker side lives in connector_worker; both
 speak the vllm_common vocabulary.
 """
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
@@ -36,12 +36,14 @@ from kv_cache_manager.py_connector.vllm.location_query_manager import (
 from kv_cache_manager.py_connector.vllm.metadata import (
     FinishRequest,
     LoadRequest,
+    SavePinCompletions,
     SaveRequest,
     TairKvCacheConnectorMetadata,
 )
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     ATTN_ONLY_SPEC_GROUP,
     ALL_SPEC_GROUP,
+    AttentionGroupMeta,
     GroupMeta,
     StateGroupMeta,
     build_spec_groups,
@@ -52,7 +54,13 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+
+
+@dataclass(frozen=True)
+class StatePage:
+    block_id: int
+    detached: bool
 
 
 @dataclass
@@ -82,6 +90,10 @@ class RequestLedger:
     sent_saving_count: int = 0
     # Set when the request finished while sessions were still in flight.
     need_report_after_saving_finished: bool = False
+    load_pending: bool = False
+    receive_owns_retirement: bool = False
+    # Authoritative hand-offs by group and token boundary.
+    state_pages: Dict[int, Dict[int, StatePage]] = field(default_factory=dict)
 
 
 class ConnectorScheduler:
@@ -110,12 +122,17 @@ class ConnectorScheduler:
         self._coordinator_client = coordinator_client
 
         self._epoch = 0
+        # Keep the existing four-way concurrency for saves and give location
+        # lookups their own executor so a slow write cannot queue ahead of them.
         self._http_executor = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="kvcm_http_"
+            max_workers=4, thread_name_prefix="kvcm_save_http_"
+        )
+        self._location_query_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="kvcm_location_http_"
         )
         self._location_query_manager = LocationQueryManager(
             manager_client,
-            self._http_executor,
+            self._location_query_executor,
             extra_config.instance_id,
             extra_config.async_get_cache_location,
             extra_config.location_query_max_age_seconds,
@@ -127,14 +144,33 @@ class ConnectorScheduler:
         self._waiting_to_save_requests: List[SaveRequest] = []
         self._waiting_to_finish_requests: List[FinishRequest] = []
         self._canceled_save_request_ids_lock = threading.Lock()
-        self._canceled_save_request_ids: List[str] = []
+        self._canceled_save_request_ids: List[Tuple[str, Optional[int]]] = []
+        self._kv_cache_manager: Optional["KVCacheManager"] = None
+        self._next_save_pin_id = 0
+        self._pinned_saves: Dict[int, List[int]] = {}
         # External-match discipline; cleaned at retirement.
         self._load_failed: set = set()
         self._load_attempted: set = set()
 
     def shutdown(self) -> None:
         self._location_query_manager.shutdown()
-        self._http_executor.shutdown(wait=False)
+        self._location_query_executor.shutdown()
+        self._http_executor.shutdown()
+        self._coordinator_client.close()
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        if hasattr(kv_cache_manager, "touch_block_ids") and hasattr(
+            kv_cache_manager, "free_block_ids"
+        ):
+            self._kv_cache_manager = kv_cache_manager
+
+    def _release_save_pin(self, pin_id: Optional[int]) -> None:
+        if pin_id is None:
+            return
+        blocks = self._pinned_saves.pop(pin_id, None)
+        if blocks is not None:
+            assert self._kv_cache_manager is not None
+            self._kv_cache_manager.free_block_ids(reversed(blocks))
 
     # ------------------------------------------------------------------ #
     # Hybrid state coverage
@@ -149,30 +185,139 @@ class ConnectorScheduler:
                 return meta.block_size
         raise KeyError(f"no such transferred group: {group_idx}")
 
+    @staticmethod
+    def _live_block_ids(
+        scheduler_output: "SchedulerOutput", req_id: str
+    ) -> Optional[Sequence[Sequence[int]]]:
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if block_state is None:
+            return None
+        getter = getattr(block_state, "get_block_ids", None)
+        # Older hand-off producers expose the snapshot as a mapping.
+        return (
+            getter(req_id) if getter is not None else block_state.block_ids.get(req_id)
+        )
+
+    def _release_state_offers(
+        self, ledger: RequestLedger, through_boundary: Optional[int] = None
+    ) -> None:
+        if not ledger.state_pages:
+            return
+        assert self._kv_cache_manager is not None
+        released = []
+        for pages in ledger.state_pages.values():
+            for boundary in list(pages):
+                if through_boundary is None or boundary <= through_boundary:
+                    released.append(pages.pop(boundary).block_id)
+        if released:
+            self._kv_cache_manager.free_block_ids(released)
+
+    def _prune_state_offers(
+        self, ledger: RequestLedger, snapshot: Sequence[Sequence[int]]
+    ) -> None:
+        assert self._kv_cache_manager is not None
+        released = []
+        for gid, pages in ledger.state_pages.items():
+            if not pages:
+                continue
+            live = set(snapshot[gid])
+            for boundary, page in list(pages.items()):
+                if not page.detached and page.block_id not in live:
+                    released.append(pages.pop(boundary).block_id)
+        if released:
+            self._kv_cache_manager.free_block_ids(released)
+
+    def _record_state_offers(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> Dict[str, Sequence[Sequence[int]]]:
+        if not self._state_group_idxs or self._kv_cache_manager is None:
+            return {}
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if block_state is None:
+            return {}
+        snapshots = {}
+        for req_id, entries in block_state.boundary_state_offloads.items():
+            ledger = self._tracked.get(req_id)
+            if ledger is None or ledger.need_report_after_saving_finished:
+                continue
+            snapshot = self._live_block_ids(scheduler_output, req_id)
+            if snapshot is None:
+                continue
+            snapshots[req_id] = snapshot
+            self._prune_state_offers(ledger, snapshot)
+            acquired = []
+            replaced = []
+            for gid, page, boundary in entries:
+                if (
+                    gid not in self._state_group_idxs
+                    or page <= 0
+                    or boundary <= ledger.has_saved_block_num * self._manager_block_size
+                    or boundary % self._manager_block_size
+                    or boundary % self._group_block_size(gid)
+                ):
+                    continue
+                pages = ledger.state_pages.setdefault(gid, {})
+                previous = pages.get(boundary)
+                if previous is not None and previous.block_id == page:
+                    continue
+                # The engine retains same-step hand-offs, including detached
+                # checkpoints. Pin before it can drop that reference.
+                pages[boundary] = StatePage(page, page not in snapshot[gid])
+                acquired.append(page)
+                if previous is not None:
+                    replaced.append(previous.block_id)
+            if acquired:
+                self._kv_cache_manager.touch_block_ids(acquired)
+            if replaced:
+                self._kv_cache_manager.free_block_ids(replaced)
+        return snapshots
+
     def _state_complete_mask(
         self, ledger: RequestLedger, manager_block_idxes: Sequence[int]
     ) -> List[bool]:
-        """Per manager block: does *every* state group hold a real state?
-
-        vLLM's block table is the ground truth: in "align" mode a manager block
-        whose state block is the null block (id 0) has no materialized state.
-        Attention-only models return all True (nothing can be missing).
-        """
-        if not self._state_group_idxs:
-            return [True] * len(manager_block_idxes)
         mbs = self._manager_block_size
-        mask = []
-        for mb in manager_block_idxes:
-            complete = True
-            for group_idx in self._state_group_idxs:
-                table = ledger.block_ids_per_group[group_idx]
-                # State covers the prefix ending at the block's last token.
-                logical = ((mb + 1) * mbs - 1) // self._group_block_size(group_idx)
-                if logical >= len(table) or table[logical] == 0:
-                    complete = False
-                    break
-            mask.append(complete)
-        return mask
+        return [
+            all(
+                (mb + 1) * mbs in ledger.state_pages.get(gid, {})
+                for gid in self._state_group_idxs
+            )
+            for mb in manager_block_idxes
+        ]
+
+    def _tables_with_state_pages(
+        self, ledger: RequestLedger, snapshot: Sequence[Sequence[int]], mask: List[bool]
+    ) -> List[List[int]]:
+        tables = [list(group) for group in snapshot]
+        mbs = self._manager_block_size
+        for gid in self._state_group_idxs:
+            gbs = self._group_block_size(gid)
+            table = [0] * (len(mask) * mbs // gbs)
+            pages = ledger.state_pages.get(gid, {})
+            for mb, complete in enumerate(mask):
+                if complete:
+                    boundary = (mb + 1) * mbs
+                    table[boundary // gbs - 1] = pages[boundary].block_id
+            tables[gid] = table
+        return tables
+
+    def _pin_save_blocks(self, tables: List[List[int]], num_blocks: int) -> int:
+        assert self._kv_cache_manager is not None
+        tokens = num_blocks * self._manager_block_size
+        blocks = list(
+            dict.fromkeys(
+                block
+                for group in self._group_metas
+                for block in tables[group.group_idx][
+                    : (tokens + group.block_size - 1) // group.block_size
+                ]
+                if block
+            )
+        )
+        self._kv_cache_manager.touch_block_ids(blocks)
+        pin_id = self._next_save_pin_id
+        self._next_save_pin_id += 1
+        self._pinned_saves[pin_id] = blocks
+        return pin_id
 
     def _num_allocated_blocks(self, ledger: RequestLedger) -> int:
         """Min allocated block-table length across the *transferred* groups.
@@ -214,13 +359,9 @@ class ConnectorScheduler:
           as invalid block ids in update_connector_output -- the explicit
           signal. A mere preemption re-query keeps its match: the loaded KV
           is healthy, only the scheduling position was lost.
-        * multi-group block table (hybrid, or a skipped EAGLE/MTP drafter
-          group alongside the transferred attention group): vLLM's
-          invalid-block recovery unpacks a single group (upstream TODO), so
-          failures cannot be reported and no signal ever comes back. The
-          request instead gets one conservative shot: any allocation for an
-          external hit burns the match, because a failed block cannot be
-          told apart from a healthy one afterwards.
+        * multi-group block table (hybrid or a skipped drafter group): allow
+          one external attempt per request. Recent engines also report
+          failures by request because group-local block IDs may alias.
 
         The shape is read from the block-table snapshot recorded at
         allocation time (``ledger.block_ids_per_group``): it mirrors
@@ -371,6 +512,7 @@ class ConnectorScheduler:
             )
             self._tracked[req_id] = ledger
         ledger.block_ids_per_group = [list(b) for b in blocks.get_block_ids()]
+        self._release_state_offers(ledger)
 
         if num_external_tokens <= 0:
             return
@@ -407,14 +549,19 @@ class ConnectorScheduler:
         )
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
-        """Consume the worker's step output: mark requests whose external
-        load failed, at request granularity.
-
-        vLLM reports invalid blocks, not requests; a block id is matched
-        against the block tables recorded in update_state_after_alloc. One
-        failed block is enough -- the request recomputes as a whole, which
-        blocks to recompute exactly is vLLM's decision.
-        """
+        """Settle save pins and record request-level or block-level load failures."""
+        for req_id in getattr(connector_output, "finished_recving", None) or ():
+            ledger = self._tracked.get(req_id)
+            if ledger is not None:
+                ledger.load_pending = False
+        worker_meta = getattr(connector_output, "kv_connector_worker_meta", None)
+        if isinstance(worker_meta, SavePinCompletions):
+            for pin_id in worker_meta.pin_ids:
+                self._release_save_pin(pin_id)
+        self._load_failed.update(
+            set(getattr(connector_output, "failed_recving", None) or ())
+            & self._tracked.keys()
+        )
         invalid = getattr(connector_output, "invalid_block_ids", None)
         if not invalid:
             return
@@ -449,9 +596,14 @@ class ConnectorScheduler:
         meta = TairKvCacheConnectorMetadata(self._epoch)
         self._epoch += 1
 
+        for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+            ledger = self._tracked.get(req_id)
+            if ledger is not None:
+                self._release_state_offers(ledger)
         self._ingest_scheduled_reqs(scheduler_output)
-        self._dispatch_incremental_saves()
         self._collect_load_instructions(meta)
+        state_snapshots = self._record_state_offers(scheduler_output)
+        self._dispatch_incremental_saves(scheduler_output, state_snapshots)
         self._collect_save_instructions(meta)
         self._collect_finish_instructions(meta)
         return meta
@@ -512,6 +664,7 @@ class ConnectorScheduler:
                 # request with nothing allocated has no fresh slots to record.
                 continue
             if resumed:
+                self._release_state_offers(ledger)
                 ledger.block_ids_per_group = [list(b) for b in new_block_ids]
             else:
                 for group_ids, new_ids in zip(
@@ -519,7 +672,30 @@ class ConnectorScheduler:
                 ):
                     group_ids.extend(new_ids)
 
-    def _dispatch_incremental_saves(self) -> None:
+    def _clamp_save_window(self, ledger: RequestLedger, target_save_num: int) -> int:
+        """Keep a hybrid save window open until it has a usable end state."""
+        if not self._state_group_idxs or self._kv_cache_manager is None:
+            return target_save_num
+        mbs = self._manager_block_size
+        pages = [ledger.state_pages.get(gid, {}) for gid in self._state_group_idxs]
+        lower = ledger.has_saved_block_num * mbs
+        upper = target_save_num * mbs
+        boundary = max(
+            (
+                boundary
+                for boundary in min(pages, key=len)
+                if lower < boundary <= upper
+                and all(boundary in group for group in pages)
+            ),
+            default=lower,
+        )
+        return boundary // mbs
+
+    def _dispatch_incremental_saves(
+        self,
+        scheduler_output: "SchedulerOutput",
+        state_snapshots: Dict[str, Sequence[Sequence[int]]],
+    ) -> None:
         """Start async StartWriteCache calls for requests whose computed
         prefix crossed a manager-block boundary since the last step.
 
@@ -528,23 +704,38 @@ class ConnectorScheduler:
         gathered by the worker out of HBM. The session the http thread
         produces surfaces in _collect_save_instructions on a later step.
         """
-        for ledger in self._tracked.values():
-            # Count blocks by the key material (all_token_ids), never by the
-            # scheduled token count: during decode all_token_ids lags one
-            # token behind (the token scheduled in this step is appended only
-            # once sampled), so a scheduled-count-derived block count
-            # announces blocks whose last token -- and thus cache key -- is
-            # not known yet. The manager then returns one location fewer
-            # than announced and the worker's strict alignment check drops
-            # the whole session. The allocated cap still bounds the other
-            # way: under chunked prefill all_token_ids runs ahead of the
-            # computed KV.
-            target_save_num = (
-                min(
-                    len(ledger.vllm_request.all_token_ids),
-                    self._num_allocated_blocks(ledger) * self._vllm_block_size,
+        for req_id, ledger in self._tracked.items():
+            if ledger.load_pending or ledger.need_report_after_saving_finished:
+                continue
+            snapshot = state_snapshots.get(req_id)
+            mbs = self._manager_block_size
+            token_count = len(ledger.vllm_request.all_token_ids)
+            if self._state_group_idxs and self._kv_cache_manager is not None:
+                # The resolver walks the live page tables. Most decode steps
+                # have no new saveable boundary, so keep that walk off their path.
+                if (
+                    self._clamp_save_window(ledger, token_count // mbs)
+                    <= ledger.has_saved_block_num
+                ):
+                    continue
+                if snapshot is None:
+                    snapshot = self._live_block_ids(scheduler_output, req_id)
+                    if snapshot is None:
+                        continue
+                    self._prune_state_offers(ledger, snapshot)
+                allocated_tokens = min(
+                    len(snapshot[group.group_idx]) * group.block_size
+                    for group in self._group_metas
+                    if isinstance(group, AttentionGroupMeta)
                 )
-                // self._manager_block_size
+            else:
+                allocated_tokens = (
+                    self._num_allocated_blocks(ledger) * self._vllm_block_size
+                )
+            # The token stream supplies cache keys. Allocation bounds the
+            # other side under chunked prefill, where keys can be known early.
+            target_save_num = self._clamp_save_window(
+                ledger, min(token_count, allocated_tokens) // mbs
             )
             if target_save_num > ledger.has_saved_block_num:
                 logger.info(
@@ -556,21 +747,39 @@ class ConnectorScheduler:
                     len(ledger.vllm_request.all_token_ids),
                     self._num_allocated_blocks(ledger),
                 )
+                mask = self._state_complete_mask(ledger, range(target_save_num))
+                tables = None
+                pin_id = None
+                if self._state_group_idxs:
+                    if snapshot is None or self._kv_cache_manager is None:
+                        # An engine without pin support can still publish attention.
+                        # Never hand its unpinned recurrent pages to an async job.
+                        mask = [False] * target_save_num
+                    tables = self._tables_with_state_pages(
+                        ledger, snapshot or ledger.block_ids_per_group, mask
+                    )
+                    if self._kv_cache_manager is not None:
+                        pin_id = self._pin_save_blocks(tables, target_save_num)
+                try:
+                    self._http_executor.submit(
+                        self.start_save_kvcache_async,
+                        req_id,
+                        ledger.vllm_request.all_token_ids[  # ty: ignore[invalid-argument-type]
+                            : target_save_num * self._manager_block_size
+                        ],
+                        target_save_num,
+                        mask,
+                        tables,
+                        pin_id,
+                        self._epoch,
+                    )
+                except RuntimeError:
+                    self._release_save_pin(pin_id)
+                    raise
                 ledger.scheduled_saving_count += 1
-                # Per-block state completeness must be read here, in the
-                # scheduler loop: it comes from vLLM's block table, which the
-                # http_executor thread would race against later steps.
-                self._http_executor.submit(
-                    self.start_save_kvcache_async,
-                    ledger.vllm_request.request_id,
-                    # vLLM types all_token_ids as list[ConstantList | int];
-                    # at runtime it only ever holds ints.
-                    ledger.vllm_request.all_token_ids[  # ty: ignore[invalid-argument-type]
-                        : target_save_num * self._manager_block_size
-                    ],
-                    target_save_num,
-                    self._state_complete_mask(ledger, range(target_save_num)),
-                )
+                if pin_id is not None:
+                    # From now on the save job owns the exact source pages.
+                    self._release_state_offers(ledger, target_save_num * mbs)
             ledger.has_saved_block_num = target_save_num
 
     def _collect_load_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
@@ -580,7 +789,10 @@ class ConnectorScheduler:
         both halves of their address (manager locations + physical slots)
         became known; this stage only moves them into the envelope."""
         for load_req in self._waiting_to_load_requests:
-            meta.add_load_request(load_req)
+            ledger = self._tracked.get(load_req.req_id)
+            if ledger is not None:
+                ledger.load_pending = True
+                meta.add_load_request(load_req)
         self._waiting_to_load_requests = []
 
     def _collect_save_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
@@ -597,6 +809,7 @@ class ConnectorScheduler:
         for save_req in new_save_reqs:
             ledger = self._tracked.get(save_req.req_id)
             if ledger is None:
+                self._release_save_pin(save_req.pin_id)
                 logger.warning(
                     "request %s is not tracked, skip saving", save_req.req_id
                 )
@@ -604,7 +817,8 @@ class ConnectorScheduler:
             # Snapshot the ledger for the worker: the gather translates
             # manager blocks into physical slots through these tables, and
             # the worker keeps no mirror of its own.
-            save_req.all_block_ids = [list(b) for b in ledger.block_ids_per_group]
+            if not save_req.all_block_ids:
+                save_req.all_block_ids = [list(b) for b in ledger.block_ids_per_group]
             meta.add_save_request(save_req)
             ledger.sent_saving_count += 1
             if (
@@ -625,8 +839,10 @@ class ConnectorScheduler:
     def _retire_request(self, req_id: str) -> None:
         """The request's save obligations are settled: tell the worker to drop
         its bookkeeping and stop tracking the request ourselves."""
-        self._waiting_to_finish_requests.append(FinishRequest(req_id))
-        self._tracked.pop(req_id, None)
+        ledger = self._tracked.pop(req_id)
+        self._waiting_to_finish_requests.append(
+            FinishRequest(req_id, ledger.receive_owns_retirement)
+        )
         self._load_failed.discard(req_id)
         self._load_attempted.discard(req_id)
         self._location_query_manager.invalidate(req_id)
@@ -637,6 +853,9 @@ class ConnectorScheduler:
         token_ids: List[int],
         target_save_num: int,
         state_complete_mask: List[bool],
+        block_tables: Optional[List[List[int]]] = None,
+        pin_id: Optional[int] = None,
+        epoch: Optional[int] = None,
     ) -> None:
         """Ask the manager for write locations for a request's first
         ``target_save_num`` manager blocks.
@@ -648,7 +867,7 @@ class ConnectorScheduler:
         never encoded as a successful write.
         """
         request = {
-            "trace_id": "%s_%d" % (req_id, self._epoch),
+            "trace_id": "%s_%d" % (req_id, self._epoch if epoch is None else epoch),
             "instance_id": self._extra_config.instance_id,
             "block_keys": [],
             "token_ids": token_ids,
@@ -670,84 +889,80 @@ class ConnectorScheduler:
                     state_complete_mask.count(False),
                     target_save_num,
                 )
+        write_session_id = None
+        handed_off = False
         try:
             response = self._manager_client.start_write_cache(request)
-        except Exception as e:
-            logger.warning("start_write_cache error, skip saving: %s", e)
-            with self._canceled_save_request_ids_lock:
-                self._canceled_save_request_ids.append(req_id)
-            return
-
-        locations = response["locations"]
-        write_session_id = response["write_session_id"]
-        mask = response.get("block_mask") or {}
-        if "bool_masks" in mask:
-            values = mask["bool_masks"].get("values", [])
-            mask_summary = (
-                f"bool_masks offset={mask['bool_masks'].get('offset')} "
-                f"total={len(values)} "
-                f"existing={sum(1 for v in values if v)}"
+            write_session_id = response["write_session_id"]
+            locations = response["locations"]
+            if not isinstance(write_session_id, str) or not write_session_id:
+                raise ValueError("invalid write session ID")
+            if not isinstance(locations, list) or any(
+                not isinstance(location, dict) for location in locations
+            ):
+                raise ValueError("invalid write locations")
+            if not locations:
+                return
+            need_block_idx = self.parse_block_mask_to_save_indices(
+                response, target_save_num
             )
-        else:
-            mask_summary = f"offset={mask.get('offset')}"
-        logger.info(
-            "req:%s save session %s: block_mask %s locations=%d",
-            req_id,
-            write_session_id[:8],
-            mask_summary,
-            len(locations),
-        )
-        logger.debug(
-            "req:%s save session %s: block_mask=%s locations=%d",
-            req_id,
-            write_session_id[:8],
-            response.get("block_mask"),
-            len(locations),
-        )
-
-        if not locations:
-            try:
-                self._manager_client.finish_write_cache(
-                    {
-                        "trace_id": "finish_%s" % write_session_id[:8],
-                        "instance_id": self._extra_config.instance_id,
-                        "write_session_id": write_session_id,
-                        "success_blocks": {"bool_masks": {"offset": 0}},
-                    }
-                )
-            except Exception as e:
-                logger.warning(
-                    "finish_write_cache failed, session: %s, error: %s",
-                    write_session_id,
-                    e,
-                )
-            with self._canceled_save_request_ids_lock:
-                self._canceled_save_request_ids.append(req_id)
-            return
-
-        need_block_idx = self.parse_block_mask_to_save_indices(
-            response, target_save_num
-        )
-        message = CoordinateMessage(
-            time.time(),
-            SendBlockStartEvent(
-                request_id=req_id,
-                write_session_id=write_session_id,
-                locations=locations,
-            ),
-        )
-        self._coordinator_client.send(CoordinateMsgSerializer.dumps(message))
-
-        with self._waiting_to_save_requests_lock:
-            self._waiting_to_save_requests.append(
-                SaveRequest(req_id, locations, need_block_idx, write_session_id)
+            if len(need_block_idx) != len(locations) or any(
+                index < 0 or index >= target_save_num for index in need_block_idx
+            ):
+                raise ValueError("write locations and block mask disagree")
+            logger.debug(
+                "req:%s save session %s: block_mask=%s locations=%d",
+                req_id,
+                write_session_id[:8],
+                response.get("block_mask"),
+                len(locations),
             )
+            save_req = SaveRequest(
+                req_id,
+                locations,
+                need_block_idx,
+                write_session_id,
+                block_tables or [],
+                pin_id,
+            )
+            message = CoordinateMessage(
+                time.time(), SendBlockStartEvent(req_id, write_session_id, locations)
+            )
+            self._coordinator_client.send(CoordinateMsgSerializer.dumps(message))
+            with self._waiting_to_save_requests_lock:
+                self._waiting_to_save_requests.append(save_req)
+            handed_off = True
+        except Exception as exc:
+            logger.warning(
+                "req:%s start_write_cache failed, skip saving: %s", req_id, exc
+            )
+        finally:
+            if not handed_off:
+                if isinstance(write_session_id, str) and write_session_id:
+                    try:
+                        self._manager_client.finish_write_cache(
+                            {
+                                "trace_id": "finish_%s" % write_session_id[:8],
+                                "instance_id": self._extra_config.instance_id,
+                                "write_session_id": write_session_id,
+                                "success_blocks": {"bool_masks": {"offset": 0}},
+                            }
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "finish_write_cache failed for session %s: %s",
+                            write_session_id,
+                            exc,
+                        )
+                with self._canceled_save_request_ids_lock:
+                    self._canceled_save_request_ids.append((req_id, pin_id))
 
     def handle_canceled_save_req(self) -> None:
         with self._canceled_save_request_ids_lock:
             canceled = self._canceled_save_request_ids
             self._canceled_save_request_ids = []
-        for req_id in canceled:
+        for req_id, pin_id in canceled:
+            self._release_save_pin(pin_id)
             # Cancellations come from http_executor threads; the request may
             # already have been finished and removed by the scheduler loop.
             ledger = self._tracked.get(req_id)
@@ -804,6 +1019,8 @@ class ConnectorScheduler:
             "remote_matched_token_num": ledger.remote_matched_token_num,
         }
 
+        ledger.receive_owns_retirement = ledger.load_pending
+        self._release_state_offers(ledger)
         if ledger.scheduled_saving_count == ledger.sent_saving_count:
             self._retire_request(req_id)
             return True, extra_info

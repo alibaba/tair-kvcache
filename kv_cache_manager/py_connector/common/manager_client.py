@@ -498,8 +498,13 @@ class KvCacheManagerClient:
     def start_write_cache(
         self, data: Mapping[str, Any], check_response: bool = True
     ) -> Dict[str, Any]:
-        """Start writing cache data"""
-        return self._make_api_request("/api/startWriteCache", data, check_response)
+        """Start a write session, retrying one failure to connect."""
+        try:
+            return self._make_api_request("/api/startWriteCache", data, check_response)
+        except requests.ConnectTimeout:
+            # The connection never formed. A read timeout or ambiguous
+            # connection error may already have created a write session.
+            return self._make_api_request("/api/startWriteCache", data, check_response)
 
     def finish_write_cache(
         self, data: Mapping[str, Any], check_response: bool = True

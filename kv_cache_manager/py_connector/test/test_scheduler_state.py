@@ -14,12 +14,22 @@ Covers, against fake vLLM SchedulerOutput / Request objects:
   and the two ``request_finished`` paths (saves landed / in-flight).
 """
 
+import socket
+import threading
+import time
 import unittest
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Dict
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from kv_cache_manager.py_connector.common.tp_coordinator import (
+    LoadCompletion,
+    LoadId,
+    RunningId,
+    TpCoordinatorClient,
+    TpCoordinatorServer,
+)
 from kv_cache_manager.py_connector.test.vllm_stubs import (
     make_connector,
     make_connector_scheduler,
@@ -31,10 +41,14 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     parse_groups,
 )
 from kv_cache_manager.py_connector.vllm.metadata import (
+    FinishRequest,
     SaveRequest,
     LoadRequest,
+    SavePinCompletions,
     TairKvCacheConnectorMetadata,
 )
+from kv_cache_manager.py_connector.vllm.v1_connector import TairKvCacheConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
 
 # --------------------------------------------------------------------------- #
@@ -76,10 +90,12 @@ def fake_scheduler_output(
     new_block_ids=(),
     resumed_req_ids=frozenset(),
     legacy_resumed=None,
+    block_state=None,
 ):
     """Build a fake SchedulerOutput. legacy_resumed switches the cached-reqs
     container to the pre-0.26 interface (resumed_from_preemption list, no
-    resumed_req_ids attribute)."""
+    resumed_req_ids attribute). block_state attaches the engine's state
+    hand-off; an engine that has none leaves the attribute off entirely."""
     if legacy_resumed is not None:
         cached = SimpleNamespace(
             req_ids=list(cached_req_ids),
@@ -92,11 +108,19 @@ def fake_scheduler_output(
             resumed_req_ids=set(resumed_req_ids),
             new_block_ids=list(new_block_ids),
         )
-    return SimpleNamespace(
+    out = SimpleNamespace(
         scheduled_new_reqs=list(new_reqs),
         scheduled_cached_reqs=cached,
         num_scheduled_tokens=dict(num_scheduled or {}),
     )
+    if block_state is not None:
+        out.kv_connector_block_state = block_state
+    return out
+
+
+def block_state(offers, live):
+    """Engine hand-off with the nightly's same-step table resolver."""
+    return SimpleNamespace(boundary_state_offloads=offers, get_block_ids=live.get)
 
 
 def make_locations(n):
@@ -332,45 +356,111 @@ class TestSpecGroups(unittest.TestCase):
 
 
 class TestStateCompleteMask(unittest.TestCase):
-    """Which manager blocks have a materialized recurrent state is read from
-    vLLM's block table: a state group pointing at the null block (id 0) has
-    none. This mask is what start_write_cache announces per key."""
+    """Which manager blocks have a materialized recurrent state comes from the
+    engine's hand-off (``boundary_state_offloads``), not from the state group's
+    block table: that table is an allocation log, and the engine replaces a
+    boundary's page (copy-on-write) and frees the old ones while vLLM reports
+    only *newly allocated* blocks, so an append-only mirror keeps pages the
+    engine has already released. This mask is what start_write_cache announces
+    per key: a block without a hand-off at its boundary is announced
+    attention-only, so no reader resumes on a state nobody wrote."""
 
-    def _req(self, tables):
-        return RequestLedger(
-            vllm_request=FakeRequest("r0", []),  # ty: ignore[invalid-argument-type]
-            block_ids_per_group=tables,
-            has_saved_block_num=0,
+    MBS = 16
+
+    def _conn(self, num_groups=1, num_state_groups=1):
+        conn = make_connector_scheduler(
+            manager_block_size=self.MBS,
+            num_groups=num_groups,
+            num_state_groups=num_state_groups,
         )
+        conn.bind_kv_cache_manager(MagicMock())
+        return conn
+
+    def _mask(self, conn, offers, live=None, num_blocks=3):
+        """Feed one step's hand-off, then read the mask the way the save path
+        does: per manager block, for blocks 0 .. num_blocks-1."""
+        ledger = conn._tracked.setdefault(
+            "r0",
+            RequestLedger(FakeRequest("r0", []), [], 0),  # ty: ignore[invalid-argument-type]
+        )
+        conn._record_state_offers(
+            fake_scheduler_output(
+                num_scheduled={"r0": 1},
+                block_state=block_state(offers, live or {}),
+            )
+        )
+        return conn._state_complete_mask(ledger, range(num_blocks))
+
+    def test_detached_pages_survive_until_later_groups_offer_same_boundary(self):
+        conn = self._conn(num_state_groups=2)
+        live = {"r0": [[100], [50], [60]]}
+        self.assertEqual(self._mask(conn, {"r0": [(1, 77, 16)]}, live, 1), [False])
+        self.assertEqual(self._mask(conn, {"r0": [(2, 88, 16)]}, live, 1), [True])
+        ledger = conn._tracked["r0"]
+        self.assertEqual(ledger.state_pages[1][16].block_id, 77)
+        self.assertTrue(ledger.state_pages[1][16].detached)
+        conn._release_state_offers(ledger)
+        conn._kv_cache_manager.free_block_ids.assert_called_once_with([77, 88])
 
     def test_full_attention_is_always_complete(self):
-        conn = make_connector_scheduler(manager_block_size=16, num_groups=1)
-        req = self._req([[7, 0, 9]])
-        self.assertEqual(conn._state_complete_mask(req, range(3)), [True, True, True])
-
-    def test_null_state_blocks_are_incomplete(self):
-        conn = make_connector_scheduler(
-            manager_block_size=16, num_groups=1, num_state_groups=1
+        # No state group: nothing can be missing, whatever the hand-off says.
+        self.assertEqual(
+            self._mask(self._conn(num_state_groups=0), {}, num_blocks=3), [True] * 3
         )
-        # State table: blocks 0 and 2 are null (no state), block 1 is real.
-        req = self._req([[100, 101, 102], [0, 55, 0]])
-        self.assertEqual(conn._state_complete_mask(req, range(3)), [False, True, False])
 
-    def test_all_state_groups_must_have_state(self):
-        conn = make_connector_scheduler(
-            manager_block_size=16, num_groups=1, num_state_groups=2
-        )
-        # Block 1 has a state in group 1 but not in group 2 -> incomplete.
-        req = self._req([[100, 101], [7, 8], [7, 0]])
-        self.assertEqual(conn._state_complete_mask(req, range(2)), [True, False])
+    def test_only_handed_off_boundaries_are_complete(self):
+        # Boundary 16 (block 0's end) was handed off; 32 and 48 were not.
+        conn = self._conn()
+        mask = self._mask(conn, {"r0": [(1, 77, 16)]}, {"r0": [[100], [77, 78, 79]]})
+        self.assertEqual(mask, [True, False, False])
 
-    def test_short_state_table_is_incomplete(self):
-        # A state table that does not reach the block cannot prove a state.
-        conn = make_connector_scheduler(
-            manager_block_size=16, num_groups=1, num_state_groups=1
+    def test_every_state_group_must_have_its_page(self):
+        # Group 1 has pages at both boundaries, group 2 only at the first: a
+        # reader would get no state for group 2 on block 1 -> incomplete.
+        conn = self._conn(num_state_groups=2)
+        mask = self._mask(
+            conn,
+            {"r0": [(1, 77, 16), (2, 88, 16), (1, 78, 32)]},
+            {"r0": [[100], [77, 78], [88, 89]]},
         )
-        req = self._req([[100, 101], [55]])
-        self.assertEqual(conn._state_complete_mask(req, range(2)), [True, False])
+        self.assertEqual(mask, [True, False, False])
+
+    def test_allocation_log_pages_are_not_a_hand_off(self):
+        # The state table holds three real pages, but a page sitting in the
+        # allocation log says nothing about the boundary the manager block
+        # promises: only an offer does. Offers that name a non-state group, a
+        # boundary that is not a state-slot end, or the null page are dropped.
+        conn = self._conn()
+        ledger = RequestLedger(
+            vllm_request=FakeRequest("r0", []),  # ty: ignore[invalid-argument-type]
+            block_ids_per_group=[[100, 101], [55, 56, 57]],
+            has_saved_block_num=0,
+        )
+        conn._tracked["r0"] = ledger
+        conn._record_state_offers(
+            fake_scheduler_output(
+                block_state=block_state(
+                    # attention group, off-boundary, and null-page offers
+                    {"r0": [(0, 99, 16), (1, 58, 8), (1, 0, 16)]},
+                    {"r0": [[100], [55, 56, 57]]},
+                )
+            )
+        )
+        self.assertEqual(conn._state_complete_mask(ledger, range(2)), [False, False])
+
+    def test_a_freed_page_stops_counting(self):
+        # The engine copies a boundary's state into a fresh page and frees the
+        # old one; the hand-off map is pruned against the same step's block
+        # table so a released page can never be published.
+        conn = self._conn()
+        self.assertEqual(
+            self._mask(conn, {"r0": [(1, 77, 16)]}, {"r0": [[100], [77]]}),
+            [True, False, False],
+        )
+        self.assertEqual(
+            self._mask(conn, {"r0": [(0, 100, 16)]}, {"r0": [[100], [90]]}),
+            [False, False, False],
+        )
 
 
 class TestExternalHitTruncation(unittest.TestCase):
@@ -844,7 +934,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         self.assertEqual(args[3], [10, 11])  # report_ids from group 0's table
         self.assertTrue(kwargs["report_failures"])
 
-    def test_skipped_drafter_shape_disables_failure_reporting(self):
+    def test_skipped_drafter_shape_disables_block_id_reporting(self):
         # Two vLLM block tables (skipped drafter group 0 + transferred
         # attention group 1): upstream recovery unpacks exactly one table,
         # so reporting would crash the scheduler. Failures must NOT be
@@ -876,7 +966,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         self.assertEqual(args[3], [])  # no report ids when not reporting
         self.assertFalse(kwargs["report_failures"])
 
-    def test_multi_attention_group_shape_disables_failure_reporting(self):
+    def test_multi_attention_group_shape_disables_block_id_reporting(self):
         # Two transferred attention groups (e.g. unmerged sw + full): two
         # vLLM block tables, attention-only, still breaks the single-table
         # recovery unpack -- must not be reported.
@@ -900,7 +990,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         self.assertEqual(args[3], [])
         self.assertFalse(kwargs["report_failures"])
 
-    def test_hybrid_shape_disables_failure_reporting(self):
+    def test_hybrid_shape_disables_block_id_reporting(self):
         # Attention + mamba: two vLLM block tables, the original hybrid case.
         conn = make_connector(
             manager_block_size=self.MBS, num_groups=1, num_state_groups=1
@@ -924,10 +1014,15 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         self.assertEqual(args[3], [])
         self.assertFalse(kwargs["report_failures"])
 
-    def test_lone_state_group_refuses_to_report(self):
+    def test_lone_state_group_reports_nothing(self):
         # A single vLLM block table that is not attention (pure mamba): the
-        # token-granular recovery math upstream cannot consume state block
-        # ids; the worker must fail loudly instead of reporting nonsense.
+        # failure report speaks upstream's token-granular recovery, which
+        # divides by an *attention* group's block size, so state block ids must
+        # never reach it. With no attention group among the transferred ones
+        # there is nothing to express the report in, and the load proceeds
+        # unreported; parse_groups already refuses a pure-mamba model, so this
+        # shape is only a safety net, and a traceback in it would kill the
+        # engine for a model the connector never adopts.
         conn = make_connector(manager_block_size=self.MBS)
         conn._group_metas = [
             StateGroupMeta(
@@ -953,8 +1048,168 @@ class TestSkippedGroupIndexing(unittest.TestCase):
                 all_block_ids=[[10]],
             )
         )
-        with self.assertRaises(AssertionError):
-            conn.start_load_kv(MagicMock(), meta)
+        conn.start_load_kv(MagicMock(), meta)
+        args, kwargs = conn._data_transfer.create_load_done_callback.call_args
+        self.assertEqual(args[3], [])
+        self.assertFalse(kwargs["report_failures"])
+
+
+class TestWorkerLoadLifetime(unittest.TestCase):
+    def setUp(self):
+        self.worker = make_connector()
+        self.server = MagicMock()
+        self.worker._coordinator_server = self.server
+        self.worker._active_load_epochs["r"] = 8
+        self.meta = TairKvCacheConnectorMetadata(epoch=9)
+
+    def test_only_current_epoch_reports_completion_and_block_errors(self):
+        server = self.server
+        server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 7), [11])],
+        )
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), set()))
+        self.assertEqual(self.worker.get_block_ids_with_load_errors(), set())
+        server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 8), [22])],
+        )
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), {"r"}))
+        self.assertEqual(self.worker.get_block_ids_with_load_errors(), {22})
+
+    def test_receive_already_returned_never_generates_a_second_retirement(self):
+        self.server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 8), [])],
+        )
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), {"r"}))
+        scheduler = make_scheduler_connector(locations=make_locations(1))
+        req = FakeRequest("r", list(range(32)))
+        matched, _ = scheduler.get_num_new_matched_tokens(req, 0)
+        alloc(scheduler, req, matched, [[100, 101]])
+        scheduler.build_connector_meta(fake_scheduler_output())  # load handed to engine
+        scheduler._http_executor.submit.assert_not_called()
+        scheduler.request_finished(
+            req, [100, 101]
+        )  # abort before consuming worker output
+        scheduler.update_connector_output(SimpleNamespace(finished_recving={"r"}))
+        followup = scheduler.build_connector_meta(fake_scheduler_output())
+        self.assertTrue(followup.to_finish_requests[0].receive_owns_retirement)
+        self.server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(self.worker.get_finished({"r"}, followup), (set(), set()))
+        self.server.publish_finished_saving.assert_called_with({"r"})
+
+    def test_deferred_save_is_counted_before_draft_finalizes_it(self):
+        self.meta.add_save_request(SaveRequest("another", [], [], "s1"))
+        self.meta.add_finish_request(FinishRequest("another"))
+        self.worker.wait_for_save = MagicMock()
+        self.server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(
+            self.worker.get_finished(set(), self.meta, submit_saves=False),
+            (set(), set()),
+        )
+        self.worker.wait_for_save.assert_not_called()
+        self.server.drain_finished_tasks.return_value = [RunningId("s1", "another")], []
+        self.assertEqual(
+            self.worker.get_finished(set(), self.meta, submit_saves=False),
+            ({"another"}, set()),
+        )
+
+    def test_peer_acknowledges_last_retirement_without_another_engine_step(self):
+        peer = make_connector(tp_size=2)
+        peer._tp_rank = 1
+        with socket.socket() as events, socket.socket() as queries:
+            events.bind(("127.0.0.1", 0))
+            queries.bind(("127.0.0.1", 0))
+            port = events.getsockname()[1]
+            query_port = queries.getsockname()[1]
+        server = TpCoordinatorServer("127.0.0.1", port, 2, lambda *_: None, query_port)
+        self.addCleanup(server.close)
+        peer._coordinator_client = TpCoordinatorClient("127.0.0.1", port, query_port)
+        self.addCleanup(peer.shutdown)
+        first_query = threading.Event()
+        real_query = peer._coordinator_client.finished_saves
+        real_ack = peer._coordinator_client.acknowledge_finished_saves
+        attempts = []
+
+        def query(*args, **kwargs):
+            first_query.set()
+            return real_query(*args, **kwargs)
+
+        def ack(*args, **kwargs):
+            attempts.append(real_ack(*args, **kwargs))
+            return len(attempts) > 1 and attempts[-1]
+
+        with (
+            patch.object(peer._coordinator_client, "finished_saves", side_effect=query),
+            patch.object(
+                peer._coordinator_client, "acknowledge_finished_saves", side_effect=ack
+            ),
+        ):
+            self.meta.add_finish_request(FinishRequest("r"))
+            self.assertEqual(peer.get_finished(set(), self.meta), (None, None))
+            self.assertTrue(first_query.wait(2))
+            server.publish_finished_saving({"r", "next"})
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with peer._peer_finished:
+                    if not peer._peer_retirements:
+                        break
+                time.sleep(0.01)
+            self.assertEqual(peer._peer_retirements, set())
+            self.assertEqual(attempts, [True, True])
+        self.assertEqual(
+            peer._coordinator_client.finished_saves(1, {"r", "next"}), {"next"}
+        )
+
+    def test_engine_envelope_reports_request_failure_and_pin_once(self):
+        self.worker._pending_saves["other"] = 1
+        self.worker._save_pin_ids["save-session"] = 3
+        self.server.drain_finished_tasks.return_value = (
+            [RunningId("save-session", "other")],
+            [LoadCompletion(LoadId("r", 8), [], load_failed=True)],
+        )
+        shell = TairKvCacheConnector.__new__(TairKvCacheConnector)
+        shell.connector_worker = self.worker
+        shell._connector_metadata = self.meta
+
+        def base_envelope(connector, finished):
+            sending, receiving = connector.get_finished(finished)
+            return SimpleNamespace(
+                finished_sending=sending,
+                finished_recving=receiving,
+                failed_recving=set(),
+                engine_field="retained",
+            )
+
+        with patch.object(
+            KVConnectorBase_V1, "get_transfer_results", base_envelope, create=True
+        ):
+            result = shell.get_transfer_results(set())
+        self.assertEqual(result.finished_recving, {"r"})
+        self.assertEqual(result.failed_recving, {"r"})
+        self.assertEqual(result.engine_field, "retained")
+        self.assertEqual(shell.get_block_ids_with_load_errors(), set())
+        self.assertEqual(shell.build_connector_worker_meta(), SavePinCompletions({3}))
+        self.assertIsNone(shell.build_connector_worker_meta())
+
+    def test_abort_waits_for_load_and_save_then_releases_once(self):
+        server = self.server
+        self.worker._pending_saves["r"] = 1
+        self.meta.add_finish_request(FinishRequest("r"))
+        server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(self.worker.get_finished({"r"}, self.meta), (set(), set()))
+        followup = TairKvCacheConnectorMetadata(epoch=10)
+        server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 8), [42])],
+        )
+        self.assertEqual(self.worker.get_finished(set(), followup), (set(), set()))
+        self.assertEqual(self.worker.get_block_ids_with_load_errors(), set())
+        server.drain_finished_tasks.return_value = [RunningId("s1", "r")], []
+        self.assertEqual(self.worker.get_finished(set(), followup), (set(), {"r"}))
+        server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(self.worker.get_finished(set(), followup), (set(), set()))
 
 
 # --------------------------------------------------------------------------- #
@@ -987,11 +1242,145 @@ class TestBuildConnectorMeta(unittest.TestCase):
         # 40 tokens / 3 blocks -> min(40, 48)//16 = 2 blocks to save.
         conn._http_executor.submit.assert_called_once()
         args = conn._http_executor.submit.call_args[0]
-        # The per-block state-completeness mask is computed here, in the
-        # scheduler loop, and handed to the http thread: it is read off vLLM's
-        # block table, which later steps mutate.
-        self.assertEqual(args[1:], ("r0", list(range(32)), 2, [True, True]))
+        # The per-block state-completeness mask *and* the block tables it was
+        # computed against are read here, in the scheduler loop, and handed to
+        # the http thread together: a later step's tables would name pages the
+        # mask was not computed against. Attention-only models keep their
+        # allocation log as the table.
+        self.assertEqual(
+            args[1:], ("r0", list(range(32)), 2, [True, True], None, None, 1)
+        )
         self.assertEqual(conn._tracked["r0"].has_saved_block_num, 2)
+
+    def test_save_tables_name_the_hand_off_pages(self):
+        # Hybrid request: a state group's entry for a manager block is the page
+        # the engine handed off for that block's boundary, not the page the
+        # allocation log happens to hold there (the engine rewrites a boundary
+        # in a copy-on-write page and frees the old one), and the null block
+        # where no hand-off exists -- exactly the blocks the mask leaves out.
+        # Mask and tables are snapshotted in the same step so they agree.
+        conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
+        cache_manager = MagicMock()
+        conn.bind_kv_cache_manager(cache_manager)
+        conn._location_query_manager.locations = []
+        conn._location_query_manager.in_flight = False
+        req = FakeRequest("r0", list(range(40)))
+        matched, _ = conn.get_num_new_matched_tokens(req, 0)
+        tables = [[100, 101, 102], [50, 51, 52]]
+        conn.update_state_after_alloc(
+            req,
+            SimpleNamespace(get_block_ids=lambda: [list(t) for t in tables]),
+            matched,
+        )
+        conn.build_connector_meta(
+            fake_scheduler_output(
+                new_reqs=[SimpleNamespace(req_id="r0", block_ids=tables)],
+                # Boundary 32 lives in page 77; boundary 16 has no hand-off.
+                block_state=block_state(
+                    {"r0": [(1, 77, 32)]}, {"r0": [[100, 101, 102], [50, 51, 52]]}
+                ),
+            )
+        )
+        args = conn._http_executor.submit.call_args[0]
+        self.assertEqual(args[3], 2)  # target_save_num
+        self.assertEqual(args[4], [False, True])  # state completeness per block
+        self.assertEqual(args[5], [[100, 101, 102], [0, 77]])  # worker tables
+        self.assertEqual(
+            [call.args[0] for call in cache_manager.touch_block_ids.call_args_list],
+            [[77], [100, 101, 77]],
+        )
+        cache_manager.free_block_ids.assert_called_once_with([77])
+        pin_id = args[6]
+        conn.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=SavePinCompletions({pin_id}))
+        )
+        self.assertEqual(
+            list(cache_manager.free_block_ids.call_args.args[0]), [77, 101, 100]
+        )
+        self.assertEqual(conn._pinned_saves, {})
+
+    def test_save_waits_for_handoff_and_releases_pins_on_write_refusal(self):
+        conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
+        cache_manager = MagicMock()
+        conn.bind_kv_cache_manager(cache_manager)
+        req = FakeRequest("r0", list(range(32)))
+        tables = [[100, 101], [50, 51]]
+        alloc(conn, req, 0, tables)
+        conn.build_connector_meta(
+            fake_scheduler_output(
+                num_scheduled={"r0": 1},
+                block_state=block_state({}, {"r0": tables}),
+            )
+        )
+        conn._http_executor.submit.assert_not_called()
+        conn.build_connector_meta(
+            fake_scheduler_output(
+                num_scheduled={"r0": 1},
+                block_state=block_state({"r0": [(1, 51, 32)]}, {"r0": tables}),
+            )
+        )
+        args = conn._http_executor.submit.call_args.args
+        conn._extra_config = SimpleNamespace(
+            instance_id="inst", write_timeout_seconds=30
+        )
+        conn._manager_client.start_write_cache.side_effect = RuntimeError("refused")
+        args[0](*args[1:])
+        conn.handle_canceled_save_req()
+        self.assertEqual(
+            list(cache_manager.free_block_ids.call_args.args[0]), [51, 101, 100]
+        )
+        self.assertEqual(conn._pinned_saves, {})
+
+    def test_decode_without_save_candidate_never_resolves_live_table(self):
+        conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
+        conn.bind_kv_cache_manager(MagicMock())
+        alloc(conn, FakeRequest("r0", list(range(31))), 0, [[100, 101], [50, 51]])
+        resolver = MagicMock(return_value=[[100, 101], [50, 51]])
+        out = fake_scheduler_output(
+            num_scheduled={"r0": 1},
+            block_state=SimpleNamespace(
+                boundary_state_offloads={}, get_block_ids=resolver
+            ),
+        )
+        conn.build_connector_meta(out)
+        resolver.assert_not_called()
+
+    def test_failed_write_handoff_releases_pin_and_settles_request(self):
+        for malformed in (True, False):
+            with self.subTest(malformed=malformed):
+                conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
+                cache_manager = MagicMock()
+                conn.bind_kv_cache_manager(cache_manager)
+                conn._extra_config = SimpleNamespace(
+                    instance_id="inst", write_timeout_seconds=30
+                )
+                req = FakeRequest("r0", list(range(32)))
+                tables = [[100, 101], [50, 51]]
+                alloc(conn, req, 0, tables)
+                conn.build_connector_meta(
+                    fake_scheduler_output(
+                        num_scheduled={"r0": 1},
+                        block_state=block_state({"r0": [(1, 77, 32)]}, {"r0": tables}),
+                    )
+                )
+                args = conn._http_executor.submit.call_args.args
+                response = {"write_session_id": "s1"}
+                if not malformed:
+                    response.update(locations=[{}], block_mask={"offset": 1})
+                    conn._coordinator_client.send.side_effect = RuntimeError(
+                        "cannot send"
+                    )
+                conn._manager_client.start_write_cache.return_value = response
+                args[0](*args[1:])
+                conn.request_finished(req, [])
+                output = conn.build_connector_meta(fake_scheduler_output())
+                self.assertEqual([f.req_id for f in output.to_finish_requests], ["r0"])
+                self.assertFalse(output.to_save_requests)
+                self.assertFalse(conn._pinned_saves)
+                self.assertEqual(
+                    list(cache_manager.free_block_ids.call_args.args[0]), [77, 101, 100]
+                )
+                conn._manager_client.finish_write_cache.assert_called_once()
 
     def test_load_request_emitted_after_alloc(self):
         conn = make_scheduler_connector(mbs=self.MBS)
@@ -1226,7 +1615,7 @@ class TestBuildConnectorMeta(unittest.TestCase):
         # teardown; an unknown req_id must be skipped, not KeyError.
         conn = make_scheduler_connector(mbs=self.MBS)
         with conn._canceled_save_request_ids_lock:
-            conn._canceled_save_request_ids.append("ghost")
+            conn._canceled_save_request_ids.append(("ghost", None))
         conn.build_connector_meta(fake_scheduler_output())  # must not raise
 
     def test_canceled_save_finishes_request(self):
@@ -1234,7 +1623,7 @@ class TestBuildConnectorMeta(unittest.TestCase):
         req, _ = self._new_request(conn, "r0", 40, 3)
         conn.request_finished(req, [])  # save in flight -> delayed finish
         with conn._canceled_save_request_ids_lock:
-            conn._canceled_save_request_ids.append("r0")
+            conn._canceled_save_request_ids.append(("r0", None))
         meta = conn.build_connector_meta(fake_scheduler_output())
         self.assertEqual([f.req_id for f in meta.to_finish_requests], ["r0"])
         self.assertNotIn("r0", conn._tracked)

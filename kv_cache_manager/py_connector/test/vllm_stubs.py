@@ -12,6 +12,7 @@ module is modified; real modules are preferred whenever they are importable
 import importlib.util
 import json
 import sys
+import threading
 import types
 from typing import Any, Optional
 from unittest.mock import MagicMock
@@ -76,6 +77,7 @@ def _stub_third_party():
 
         req.RequestException = _RequestException
         req.HTTPError = _HTTPError
+        req.ConnectTimeout = _Timeout
         req.ConnectionError = _ConnectionError
         req.Timeout = _Timeout
         req.Session = MagicMock(name="requests.Session")
@@ -151,6 +153,7 @@ def _install_stubs():
 
     base.KVConnectorBase_V1 = KVConnectorBase_V1
     base.KVConnectorMetadata = KVConnectorMetadata
+    base.KVConnectorWorkerMetadata = type("KVConnectorWorkerMetadata", (), {})
     base.KVConnectorRole = KVConnectorRole
     base.SupportsHMA = SupportsHMA
 
@@ -269,6 +272,21 @@ def make_connector(
     )
     conn._tp_size = tp_size
     conn._tp_rank = 0
+    conn._active_load_epochs = {}
+    conn._aborted_loads = set()
+    conn._load_errors = set()
+    conn._failed_receives = set()
+    conn._save_pin_ids = {}
+    conn._finished_save_pins = set()
+    conn._pending_saves = {}
+    conn._finish_pending = {}
+    conn._peer_finished = threading.Condition()
+    conn._peer_retirements = set()
+    conn._peer_retirement_thread = None
+    conn._peer_retirement_closed = False
+    conn._peer_retirement_error = None
+    conn._saves_submitted_epoch = None
+    conn._saves_accounted_epoch = None
     conn._self_spec_names = {}
     conn._device = "cpu"
     conn._group_metas = _make_group_metas(
@@ -343,6 +361,12 @@ def make_connector_scheduler(
     core._load_failed = set()
     core._load_attempted = set()
     core._waiting_to_load_requests = []
+    # The engine's per-request boundary -> page hand-off, filled by
+    # _record_state_offers from the scheduler output. Empty until a step hands
+    # one over, exactly as in __init__.
+    core._kv_cache_manager = None
+    core._next_save_pin_id = 0
+    core._pinned_saves = {}
     import threading
 
     core._waiting_to_save_requests_lock = threading.Lock()

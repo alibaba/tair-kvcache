@@ -4,7 +4,7 @@ Field defaults double as the documentation of every knob; unknown keys are
 rejected (typos in extra_config fail at startup instead of silently
 defaulting)."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
@@ -12,7 +12,9 @@ from pydantic import BaseModel, Field
 class TairKvCacheConnectorExtraConfig(BaseModel):
     # --- Identity / registration ---
     manager_uri: str
-    coordinator_base_port: int
+    coordinator_base_port: int = Field(ge=1, le=65535)
+    # Peer retirement endpoint. Defaults to the port after the event port.
+    coordinator_query_port: Optional[int] = Field(default=None, ge=1, le=65535)
     instance_group: str
     instance_id: str
     # Manager block size override; 0 keeps the vLLM scheduler block size.
