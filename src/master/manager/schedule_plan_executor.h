@@ -204,6 +204,12 @@ public:
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
+    // Hide failed writes before returning to the caller. Sync and all physical
+    // cleanup share one worker task and the originating primary epoch.
+    bool SubmitWriteRollback(uint64_t primary_epoch,
+                             const std::shared_ptr<MetaIndexer> &indexer,
+                             const CacheLocationDelRequest &request,
+                             std::function<void()> cleanup);
     std::future<PlanExecuteResult> Submit(const CacheLocationCopyRequest &task);
     AsyncCopyExecuteSubmitResult SubmitAsyncCopy(const CacheLocationCopyRequest &task,
                                                  const std::string &operation_id,
@@ -296,6 +302,7 @@ private:
                           const std::vector<std::vector<std::string>> *target_location_ids,
                           const std::vector<std::vector<std::string>> *expected_location_values,
                           std::chrono::microseconds delay,
+                          const MetaIndexer *deferred_rollback_indexer,
                           bool authoritative_read = false,
                           bool metadata_only = false,
                           const FreeBusyTask *free_busy = nullptr,

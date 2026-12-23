@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -26,6 +27,7 @@
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <linux/fs.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #endif
 #include <shared_mutex>
@@ -56,12 +58,35 @@ constexpr size_t kMaxCheckpointReadBytes = 4u << 20;
 constexpr size_t kMaxCheckpointFiles = 100000;
 constexpr uint64_t kMaxQueueCount = 2048;
 constexpr uint64_t kMaxBackgroundJobs = 64;
+constexpr uint64_t kMaxSubcompactions = 8;
 constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
 constexpr uint64_t kMaxBatchJobs = 64;
 constexpr uint64_t kDefaultMaxBatchKeys = 204800;
 constexpr uint64_t kMaxBatchBytes = 16u << 20;
 constexpr auto kDropWarningInterval = std::chrono::seconds(30);
+
+uint64_t DefaultBackgroundJobs(uint64_t writers) {
+    uint64_t cpus = std::thread::hardware_concurrency();
+#if defined(__linux__)
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        cpus = CPU_COUNT(&mask);
+    }
+    // A container can see the entire host CPU mask but have a smaller CPU budget.
+    int64_t quota = 0, period = 0;
+    if (std::ifstream limit("/sys/fs/cgroup/cpu.max"); limit.is_open()) {
+        limit >> quota >> period;
+    } else {
+        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") >> quota;
+        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_period_us") >> period;
+    }
+    if (quota > 0 && period > 0) {
+        cpus = std::min<uint64_t>(cpus, quota / period);
+    }
+#endif
+    return std::clamp<uint64_t>(std::min(writers, cpus / 8), 2, 8);
+}
 
 ErrorCode StatusCode(const rocksdb::Status &status) {
     if (status.ok()) {
@@ -296,6 +321,7 @@ struct MetaRocksBackend::Impl {
         uint64_t timeout_ms = kDefaultSyncTimeoutMs;
         uint64_t max_batch_keys = kDefaultMaxBatchKeys;
         uint64_t max_background_jobs = 0;
+        uint64_t max_subcompactions = 1;
         bool asynchronous = true;
         bool memory_primary = false;
         const pid_t pid = getpid();
@@ -375,7 +401,7 @@ struct MetaRocksBackend::Impl {
             changed.wait(lock, [&] { return job->completed || !runtime->opened.load(); });
             return job->completed ? job->result : EC_ERROR;
         }
-        ErrorCode WriteBatch(const std::function<ErrorCode()> &hook) {
+        ErrorCode WriteBatch(const std::function<ErrorCode()> &hook, size_t &bytes, int64_t &write_us) {
             rocksdb::WriteBatch batch;
             uint64_t next_replication_durable = replication_durable;
             for (const auto &job : batch_jobs) {
@@ -449,7 +475,11 @@ struct MetaRocksBackend::Impl {
             }
             rocksdb::WriteOptions options;
             options.sync = true;
-            return StatusCode(runtime->database->Write(options, &batch));
+            bytes = batch.GetDataSize();
+            const auto start = Clock::now();
+            const auto result = runtime->database->Write(options, &batch);
+            write_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+            return StatusCode(result);
         }
         void Run() noexcept {
             for (;;) {
@@ -484,10 +514,12 @@ struct MetaRocksBackend::Impl {
                     }
                     error = runtime->failure.load();
                 }
+                size_t batch_bytes = 0;
+                int64_t write_us = 0;
                 const auto begin = Clock::now();
                 try {
                     if (error == EC_OK) {
-                        error = WriteBatch(hook);
+                        error = WriteBatch(hook, batch_bytes, write_us);
                     }
                 } catch (...) {
                     error = EC_IO_ERROR;
@@ -498,6 +530,9 @@ struct MetaRocksBackend::Impl {
                         runtime->Fail(error);
                         ++stats.pipeline_error_count;
                     } else {
+                        ++stats.flush_batch_count;
+                        stats.flush_batch_bytes += batch_bytes;
+                        stats.db_write_time_us += write_us;
                         durable = batch_jobs.back()->sequence;
                         for (const auto &job : batch_jobs) {
                             stats.flush_key_count += job->KeyCount();
@@ -571,13 +606,16 @@ struct MetaRocksBackend::Impl {
         if (state->max_background_jobs != 0) {
             options.max_background_jobs = static_cast<int>(state->max_background_jobs);
         }
+        options.max_subcompactions = static_cast<uint32_t>(state->max_subcompactions);
         rocksdb::DB *raw = nullptr;
         auto status = rocksdb::DB::Open(options, path, &raw);
         database.reset(raw);
         if (!status.ok()) {
             return StatusCode(status);
         }
-        state->max_background_jobs = database->GetDBOptions().max_background_jobs;
+        const auto db_options = database->GetDBOptions();
+        state->max_background_jobs = db_options.max_background_jobs;
+        state->max_subcompactions = db_options.max_subcompactions;
         sequences.assign(lanes.size(), 0);
         std::string format, stored_instance, text;
         status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
@@ -734,25 +772,40 @@ struct MetaRocksBackend::Impl {
                       static_cast<unsigned long long>(queued_bytes),
                       static_cast<unsigned long long>(incoming_bytes));
     }
-    ErrorCode WaitForPendingWrites(bool timed = false) {
-        if (state->pid != getpid()) {
-            return EC_ERROR;
-        }
-        const auto deadline =
-            timed ? Clock::now() + std::chrono::milliseconds(state->timeout_ms) : Clock::time_point::max();
-        std::vector<uint64_t> targets;
-        targets.reserve(lanes.size());
-        for (const auto &lane : lanes) {
-            std::lock_guard<std::mutex> lock(lane->mutex);
-            targets.push_back(lane->accepted);
-        }
+    ErrorCode WaitForPendingWrites(const KeyVector &keys = {}, bool timed = false) {
         if (const auto health = state->Health(); health != EC_OK) {
             return health;
         }
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            std::unique_lock<std::mutex> lock(lanes[i]->mutex);
-            const auto error = lanes[i]->WaitForSequence(targets[i], lock, deadline);
-            if (error != EC_OK) {
+        const auto deadline =
+            timed ? Clock::now() + std::chrono::milliseconds(state->timeout_ms) : Clock::time_point::max();
+        std::vector<std::pair<size_t, uint64_t>> targets;
+        targets.reserve(keys.empty() ? lanes.size() : std::min(keys.size(), lanes.size()));
+        const auto capture = [&](size_t index) {
+            const auto &lane = lanes[index];
+            std::lock_guard<std::mutex> lock(lane->mutex);
+            targets.emplace_back(index, lane->accepted);
+        };
+        if (keys.empty()) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                capture(i);
+            }
+        } else {
+            std::bitset<kMaxQueueCount> selected;
+            for (auto key : keys) {
+                const auto index = QueueIndex(key);
+                if (!selected.test(index)) {
+                    selected.set(index);
+                    capture(index);
+                    if (targets.size() == lanes.size()) {
+                        break;
+                    }
+                }
+            }
+        }
+        for (const auto &[index, sequence] : targets) {
+            const auto &lane = lanes[index];
+            std::unique_lock<std::mutex> lock(lane->mutex);
+            if (const auto error = lane->WaitForSequence(sequence, lock, deadline); error != EC_OK) {
                 return error;
             }
         }
@@ -867,6 +920,7 @@ bool MetaRocksBackend::GetStorageStats(StorageStats &out) const noexcept {
         stats.persistent_failure = out.persistent_failure;
         stats.directory = std::move(out.directory);
         stats.max_background_jobs = runtime.max_background_jobs;
+        stats.max_subcompactions = runtime.max_subcompactions;
         out = std::move(stats);
         return true;
     } catch (...) {
@@ -903,6 +957,15 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
         if (!PositiveParameter(uri, "rocksdb_max_background_jobs", 0, runtime.max_background_jobs) ||
             runtime.max_background_jobs == 1 || runtime.max_background_jobs > kMaxBackgroundJobs ||
             !BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
+            return EC_BADARGS;
+        }
+        const bool auto_size = runtime.max_background_jobs == 0 && queue_count > 1;
+        if (auto_size) {
+            runtime.max_background_jobs = DefaultBackgroundJobs(queue_count);
+        }
+        const uint64_t default_subcompactions = auto_size && runtime.max_background_jobs >= 4 ? 2 : 1;
+        if (!PositiveParameter(uri, "rocksdb_max_subcompactions", default_subcompactions, runtime.max_subcompactions) ||
+            runtime.max_subcompactions > kMaxSubcompactions) {
             return EC_BADARGS;
         }
         runtime.memory_primary = config->GetMemoryPrimary();
@@ -1269,11 +1332,11 @@ std::vector<ErrorCode> MetaRocksBackend::DeleteLocations(RequestContext *request
 
 bool MetaRocksBackend::HasSyncPersistentWrites() const noexcept { return !impl_->state->asynchronous; }
 
-bool MetaRocksBackend::Sync(const KeyVector &) noexcept { return SyncAll(); }
+bool MetaRocksBackend::SyncAll() noexcept { return Sync({}); }
 
-bool MetaRocksBackend::SyncAll() noexcept {
+bool MetaRocksBackend::Sync(const KeyVector &keys) noexcept {
     try {
-        return impl_->WaitForPendingWrites(true) == EC_OK;
+        return impl_->WaitForPendingWrites(keys, true) == EC_OK;
     } catch (...) {
         return false;
     }
@@ -1311,6 +1374,9 @@ MetaStorageBackend::AsyncWriteStats MetaRocksBackend::GetAsyncWriteStats() noexc
         stats.max_async_queue_size = std::max<int64_t>(stats.max_async_queue_size, lane->queued_keys);
         queued_keys += lane->queued_keys;
         stats.flush_key_count += lane->stats.flush_key_count;
+        stats.flush_batch_count += lane->stats.flush_batch_count;
+        stats.flush_batch_bytes += lane->stats.flush_batch_bytes;
+        stats.db_write_time_us += lane->stats.db_write_time_us;
         stats.pipeline_error_count += lane->stats.pipeline_error_count;
         flush_count += lane->flush_count;
         flush_time_us += lane->flush_time_us;
@@ -1320,6 +1386,9 @@ MetaStorageBackend::AsyncWriteStats MetaRocksBackend::GetAsyncWriteStats() noexc
     }
     stats.avg_async_queue_size = impl_->lanes.empty() ? 0 : queued_keys / impl_->lanes.size();
     stats.batch_flush_time_us = flush_count ? flush_time_us / flush_count : 0;
+    if (stats.flush_batch_count > 0) {
+        stats.db_write_time_us /= stats.flush_batch_count;
+    }
     stats.dropped_key_count = impl_->state->dropped_keys_sample.exchange(0);
     return stats;
 }
@@ -1331,7 +1400,7 @@ std::vector<ErrorCode> MetaRocksBackend::Get(RequestContext *,
     try {
         locations.assign(keys.size(), {});
         properties.assign(keys.size(), {});
-        if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+        if (const auto error = impl_->WaitForPendingWrites(keys); error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
         std::vector<ErrorCode> results(keys.size(), EC_OK);
@@ -1365,6 +1434,19 @@ std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocations(RequestContex
                                                                    const KeyVector &keys,
                                                                    const LocationIdsPerKey &ids,
                                                                    LocationsPerKey &locations) noexcept {
+    return ReadLocations(keys, ids, locations, /*timed=*/false);
+}
+std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocationsForMaintenance(RequestContext *,
+                                                                                 const KeyVector &keys,
+                                                                                 const LocationIdsPerKey &ids,
+                                                                                 LocationsPerKey &locations) noexcept {
+    // A write admitted after the deletion barrier must not strand the cleanup worker.
+    return ReadLocations(keys, ids, locations, /*timed=*/true);
+}
+std::vector<std::vector<ErrorCode>> MetaRocksBackend::ReadLocations(const KeyVector &keys,
+                                                                    const LocationIdsPerKey &ids,
+                                                                    LocationsPerKey &locations,
+                                                                    bool timed) noexcept {
     try {
         locations.clear();
         locations.resize(keys.size());
@@ -1375,7 +1457,7 @@ std::vector<std::vector<ErrorCode>> MetaRocksBackend::GetLocations(RequestContex
             }
             return results;
         }
-        const auto failure = impl_->WaitForPendingWrites();
+        const auto failure = impl_->WaitForPendingWrites(keys, timed);
         for (size_t i = 0; i < keys.size(); ++i) {
             locations[i].resize(ids[i].size());
             results[i].assign(ids[i].size(), failure);
@@ -1410,7 +1492,7 @@ std::vector<ErrorCode>
 MetaRocksBackend::GetLocationIds(RequestContext *, const KeyVector &keys, LocationIdsPerKey &ids) noexcept {
     try {
         ids.assign(keys.size(), {});
-        if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+        if (const auto error = impl_->WaitForPendingWrites(keys); error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
         std::vector<ErrorCode> results(keys.size());
@@ -1436,7 +1518,7 @@ std::vector<ErrorCode> MetaRocksBackend::GetProperties(RequestContext *,
         if (names.empty()) {
             return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
         }
-        if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+        if (const auto error = impl_->WaitForPendingWrites(keys); error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
         std::vector<ErrorCode> results(keys.size());
@@ -1465,7 +1547,7 @@ std::vector<ErrorCode>
 MetaRocksBackend::Exists(RequestContext *, const KeyVector &keys, std::vector<bool> &exists) noexcept {
     try {
         exists.assign(keys.size(), false);
-        if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+        if (const auto error = impl_->WaitForPendingWrites(keys); error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
         std::vector<ErrorCode> results(keys.size());
@@ -1484,7 +1566,7 @@ std::vector<ErrorCode>
 MetaRocksBackend::ExistsLocation(RequestContext *, const KeyVector &keys, std::vector<bool> &exists) noexcept {
     try {
         exists.assign(keys.size(), false);
-        if (const auto error = impl_->WaitForPendingWrites(); error != EC_OK) {
+        if (const auto error = impl_->WaitForPendingWrites(keys); error != EC_OK) {
             return std::vector<ErrorCode>(keys.size(), error);
         }
         std::vector<ErrorCode> results(keys.size());

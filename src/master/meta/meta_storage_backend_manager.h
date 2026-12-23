@@ -221,11 +221,14 @@ public:
     bool Sync(const KeyVector &keys) noexcept;
     // A diskless hot standby can drain memory work, but cannot authorize freeing physical storage.
     bool CanSyncBeforeRelease() const noexcept { return !hot_best_effort_backup_; }
-    // Callers must fence same-key mutations until this check completes.
+    bool ShouldDeferRollbackSync() const noexcept { return replication_rocks_ && CanSyncBeforeRelease(); }
+    // Fence concurrent mutations of these IDs, or use IDs retired by the failed write attempt.
     // An async barrier alone cannot prove that an earlier failed/dropped delete persisted.
+    // The optional output identifies rows safe to release even when other rows failed.
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
-                              const LocationIdsPerKey &location_ids) noexcept;
+                              const LocationIdsPerKey &location_ids,
+                              std::vector<bool> *confirmed_by_key = nullptr) noexcept;
     bool SyncAll() noexcept;
     // Capture once under the RMW shard fence for the deletion write order.
     // Cached maintenance reads always use hot, independently of this route.

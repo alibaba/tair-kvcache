@@ -148,7 +148,8 @@ TEST_F(MetaRocksBackendTest, CloseRetainsDataAndKeepsInstancesIndependent) {
 TEST_F(MetaRocksBackendTest, StorageStatsSampleOpenDatabaseWithoutDrainingWrites) {
     MetaRocksBackend backend;
     MetaRocksBackend::StorageStats stats;
-    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&rocksdb_max_background_jobs=4")));
+    ASSERT_EQ(EC_OK,
+              backend.Init("instance", Config(root, "&rocksdb_max_background_jobs=4&rocksdb_max_subcompactions=3")));
     EXPECT_FALSE(backend.GetStorageStats(stats));
     ASSERT_EQ(EC_OK, backend.Open());
     const auto gate = std::make_shared<Gate>();
@@ -165,10 +166,19 @@ TEST_F(MetaRocksBackendTest, StorageStatsSampleOpenDatabaseWithoutDrainingWrites
     EXPECT_FALSE(stats.persistent_failure);
     EXPECT_EQ(backend.GetDatabasePath(), stats.directory);
     EXPECT_EQ(4u, stats.max_background_jobs);
+    EXPECT_EQ(3u, stats.max_subcompactions);
     EXPECT_EQ(0u, stats.write_stopped);
     EXPECT_EQ(0u, stats.background_errors);
     ASSERT_TRUE(backend.SyncAll());
-    EXPECT_EQ(1, backend.GetAsyncWriteStats().flush_key_count);
+    const auto write_stats = backend.GetAsyncWriteStats();
+    EXPECT_EQ(1, write_stats.flush_key_count);
+    EXPECT_EQ(1, write_stats.flush_batch_count);
+    EXPECT_GT(write_stats.flush_batch_bytes, 0);
+    EXPECT_GE(write_stats.db_write_time_us, 0);
+    const auto reset = backend.GetAsyncWriteStats();
+    EXPECT_EQ(0, reset.flush_batch_count);
+    EXPECT_EQ(0, reset.flush_batch_bytes);
+    EXPECT_EQ(0, reset.db_write_time_us);
     ASSERT_EQ(EC_OK, backend.Close());
     EXPECT_FALSE(backend.GetStorageStats(stats));
     EXPECT_FALSE(stats.available);
@@ -195,6 +205,7 @@ TEST_F(MetaRocksBackendTest, StorageStatsIncludeFlushedSstFilesAndDefaultJobLimi
     MetaRocksBackend::StorageStats stats;
     ASSERT_TRUE(backend.GetStorageStats(stats));
     EXPECT_EQ(static_cast<uint64_t>(options.max_background_jobs), stats.max_background_jobs);
+    EXPECT_EQ(1u, stats.max_subcompactions);
     EXPECT_GT(stats.level0_files, 0u);
     EXPECT_GT(stats.live_sst_bytes, 0u);
     EXPECT_GE(stats.total_sst_bytes, stats.live_sst_bytes);
@@ -884,6 +895,47 @@ TEST_F(MetaRocksBackendTest, AnotherQueuesIoFailureDoesNotReturnBeforeThisSynchr
     EXPECT_EQ(EC_IO_ERROR, backend.Close());
 }
 
+TEST_F(MetaRocksBackendTest, KeySyncAndPointReadsIgnoreUnrelatedBlockedWriter) {
+    auto config = Config(root);
+    config->SetStorageUri("rocksdb://" + root + "?async_queue_count=3&async_sync_timeout_ms=100");
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto slow = KeysInLane(0, 1, 3).front();
+    const auto first = KeysInLane(1, 1, 3).front();
+    const auto second = KeysInLane(2, 1, 3).front();
+    const auto gate = std::make_shared<Gate>();
+    std::future<bool> read;
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting(0, [gate] { return gate->Wait(); });
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {slow}, {{}}, {{{"BP#v", "slow"}}}));
+    ASSERT_TRUE(gate->Entered());
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              backend.Put(nullptr, {first, second}, {{}, {}}, {{{"BP#v", "one"}}, {{"BP#v", "two"}}}));
+    ASSERT_TRUE(backend.Sync({first, second, first}));
+    read = std::async(std::launch::async, [&] {
+        PropertyMapVector values;
+        return backend.GetProperties(nullptr, {second, first}, {"BP#v"}, values) ==
+                   std::vector<ErrorCode>{EC_OK, EC_OK} &&
+               values == PropertyMapVector{{{"BP#v", "two"}}, {{"BP#v", "one"}}};
+    });
+    ASSERT_EQ(std::future_status::ready, read.wait_for(2s));
+    EXPECT_TRUE(read.get());
+    read = std::async(std::launch::async, [&] {
+        LocationsPerKey locations;
+        return backend.GetLocationsForMaintenance(nullptr, {slow}, {{"old"}}, locations) ==
+               std::vector<std::vector<ErrorCode>>{{EC_TIMEOUT}};
+    });
+    ASSERT_EQ(std::future_status::ready, read.wait_for(2s));
+    EXPECT_TRUE(read.get());
+    EXPECT_FALSE(backend.Sync({first, slow}));
+    EXPECT_FALSE(backend.Sync({}));
+    EXPECT_FALSE(backend.SyncAll());
+    gate->Release();
+    EXPECT_TRUE(backend.Sync({slow}));
+    EXPECT_TRUE(backend.SyncAll());
+}
+
 TEST_F(MetaRocksBackendTest, FailureInOneWriterWakesWaitersForEveryQueue) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=2")));
@@ -911,6 +963,7 @@ TEST_F(MetaRocksBackendTest, FailureInOneWriterWakesWaitersForEveryQueue) {
     blocked->Release();
     ASSERT_EQ(std::future_status::ready, state);
     EXPECT_FALSE(sync.get());
+    EXPECT_FALSE(backend.Sync(KeysInLane(0, 1, 2)));
     EXPECT_EQ((std::vector<ErrorCode>{EC_IO_ERROR}),
               backend.Put(nullptr, KeysInLane(0, 1, 2), {{}}, {{{"BP#v", "rejected"}}}));
     EXPECT_EQ(EC_IO_ERROR, backend.PutMetaData({{"key_count", "1"}}));
@@ -928,7 +981,30 @@ TEST_F(MetaRocksBackendTest, QueueCountAndCapacityParametersMustBeValid) {
     }
 }
 
+TEST_F(MetaRocksBackendTest, MultiQueueBackgroundLimitsRespectWriterCountAndExplicitOptions) {
+    for (const auto *params : {"", "&rocksdb_max_background_jobs=3"}) {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, std::string("&async_queue_count=6") + params)));
+        ASSERT_EQ(EC_OK, backend.Open());
+        MetaRocksBackend::StorageStats stats;
+        ASSERT_TRUE(backend.GetStorageStats(stats));
+        EXPECT_GE(stats.max_background_jobs, 2u);
+        EXPECT_LE(stats.max_background_jobs, 6u);
+        if (*params) {
+            EXPECT_EQ(3u, stats.max_background_jobs);
+        }
+        EXPECT_EQ(stats.max_background_jobs >= 4 ? 2u : 1u, stats.max_subcompactions);
+        ASSERT_EQ(EC_OK, backend.Close());
+    }
+}
+
 TEST_F(MetaRocksBackendTest, BackgroundJobLimitIsBoundedAndStrictlyParsed) {
+    for (const auto *value : {"", "-1", "0", "9", "2x", "18446744073709551616"}) {
+        SCOPED_TRACE(value);
+        MetaRocksBackend backend;
+        EXPECT_EQ(EC_BADARGS,
+                  backend.Init("instance", Config(root, std::string("&rocksdb_max_subcompactions=") + value)));
+    }
     const std::string parameter = "&rocksdb_max_background_jobs=";
     for (const auto *value : {"", "-1", "0", "1", "65", "4ms", "18446744073709551616"}) {
         SCOPED_TRACE(value);

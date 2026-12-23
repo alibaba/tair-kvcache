@@ -181,7 +181,7 @@ bazelisk test \
 | `stats_available`、`persistent_failure` | 属性采样成功、持久化路径失败或已无盘接管。内存可用和磁盘可用需要分别判断 |
 | `total_sst_bytes`、`live_sst_bytes`、`estimate_live_data_bytes` | SST 总量、当前版本引用的 SST 和有效数据估算。磁盘水位另含 WAL、临时文件及同盘其他数据 |
 | `pending_compaction_bytes`、`level0_files` | 待整理数据量估算及 L0 文件数。持续上升时检查写入速度、磁盘吞吐和剩余空间 |
-| `max_background_jobs`、`running_compactions`、`compaction_pending` | 后台任务配置上限、正在执行的 Compaction 数量和是否有待执行任务 |
+| `max_background_jobs`、`max_subcompactions`、`running_compactions`、`compaction_pending` | 后台任务上限、单个合并任务的并行度上限、正在执行的 Compaction 数量和是否有待执行任务 |
 | `write_stopped`、`delayed_write_rate`、`background_errors` | 停写状态、RocksDB 延迟写速率属性（字节/秒）和本次开库以来的后台错误数。重新开库后计数可能重置 |
 
-RocksDB 自行调度 Flush 和 Compaction。若积压持续增长，先看磁盘 I/O、剩余空间与后台错误，再分别调整主备存储 URI 的 [`rocksdb_max_background_jobs`](local_rocksdb_metadata.md#configuration)。增大并发可能抢占前台资源。应提前预留工作空间，避免在空间紧张时强制做全量 Compaction。
+RocksDB 自行调度 Flush 和 Compaction。若积压持续增长，先看磁盘 I/O、剩余空间与后台错误，再分别调整主备存储 URI 的 [`rocksdb_max_background_jobs` 和 `rocksdb_max_subcompactions`](local_rocksdb_metadata.md#configuration)。增大并发可能抢占前台资源。应提前预留工作空间，避免在空间紧张时强制做全量 Compaction。

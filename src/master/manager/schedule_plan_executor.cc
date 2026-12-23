@@ -1133,7 +1133,7 @@ bool SchedulePlanExecutor::ShouldDeferDelete(const CacheLocation &location,
 
 SchedulePlanExecutor::LocationDelAdmissionResult
 SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task) {
-    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, false);
+    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, nullptr);
 }
 
 SchedulePlanExecutor::LocationDelAdmissionResult
@@ -1178,6 +1178,7 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         &task.location_ids,
                                         expected_location_values,
                                         task.delay,
+                                        nullptr,
                                         task.authoritative_read,
                                         task.metadata_only,
                                         task.free_busy.get(),
@@ -1199,6 +1200,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *target_location_ids,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
+                                            const MetaIndexer *deferred_rollback_indexer,
                                             bool authoritative_read,
                                             bool metadata_only,
                                             const FreeBusyTask *free_busy,
@@ -1213,7 +1215,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
     std::shared_ptr<MetaIndexer> indexer = meta_manager_->GetMetaIndexer(instance_id);
-    if (!indexer || (trim_batch && trim_batch->indexer != indexer)) {
+    if (!indexer || (trim_batch && trim_batch->indexer != indexer) ||
+        (deferred_rollback_indexer && deferred_rollback_indexer != indexer.get())) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_NOENT, StringUtil::FormatString("MetaIndexer %s not found", instance_id.c_str()));
         return admission_result;
@@ -1396,7 +1399,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
 
-    if (!indexer->Sync(admission_result.actual_task.block_keys)) {
+    if (!deferred_rollback_indexer && !indexer->Sync(admission_result.actual_task.block_keys)) {
         admission_result.result =
             MakeErrorResult(ErrorCode::EC_ERROR,
                             StringUtil::FormatString("Sync failed or timed out for location delete, instance[%s]",
@@ -1458,6 +1461,48 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
     } catch (...) {
         completion->Complete(ErrorCode::EC_ERROR, "location delete admission threw unknown exception");
     }
+}
+
+bool SchedulePlanExecutor::SubmitWriteRollback(uint64_t primary_epoch,
+                                               const std::shared_ptr<MetaIndexer> &indexer,
+                                               const CacheLocationDelRequest &request,
+                                               std::function<void()> cleanup) {
+    EpochScope scope(*this, primary_epoch);
+    if (!TaskEpochIsCurrent() || !indexer || request.block_keys.size() != request.location_ids.size()) {
+        return false;
+    }
+    auto admission = std::make_shared<LocationDelAdmissionResult>();
+    if (!request.block_keys.empty()) {
+        *admission = PrepareDeleteTaskImpl(
+            request.instance_id, request.block_keys, &request.location_ids, nullptr, {}, indexer.get());
+        if (admission->result.status != EC_OK) {
+            KVCM_LOG_WARN("write rollback admission failed: %s", admission->result.error_message.c_str());
+        }
+    }
+    return SubmitTask([this, admission, indexer, instance_id = request.instance_id, cleanup = std::move(cleanup)] {
+        const auto still_current = [&] {
+            return TaskEpochIsCurrent() && meta_manager_->GetMetaIndexer(instance_id) == indexer;
+        };
+        if (!still_current()) {
+            return;
+        }
+        if (admission->needs_physical_delete) {
+            const auto &task = admission->actual_task;
+            if (!indexer->CanSyncBeforeRelease() || !indexer->Sync(task.block_keys)) {
+                KVCM_LOG_WARN("write rollback sync failed, retaining URIs, instance[%s]", task.instance_id.c_str());
+            } else if (still_current()) {
+                const auto result = DoLocationDelTask(task, indexer);
+                if (result.status != EC_OK && !result.error_logged) {
+                    KVCM_LOG_WARN("write rollback failed, instance[%s]: %s",
+                                  task.instance_id.c_str(),
+                                  result.error_message.c_str());
+                }
+            }
+        }
+        if (still_current()) {
+            cleanup();
+        }
+    });
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationDelRequest &task) {

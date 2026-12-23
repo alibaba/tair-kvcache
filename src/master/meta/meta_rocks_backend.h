@@ -71,6 +71,10 @@ public:
                                                      const KeyVector &keys,
                                                      const LocationIdsPerKey &location_ids,
                                                      LocationsPerKey &out_locations) noexcept override;
+    std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *request_context,
+                                                                   const KeyVector &keys,
+                                                                   const LocationIdsPerKey &location_ids,
+                                                                   LocationsPerKey &out_locations) noexcept override;
     std::vector<ErrorCode> GetLocationIds(RequestContext *request_context,
                                           const KeyVector &keys,
                                           LocationIdsPerKey &out_location_ids) noexcept override;
@@ -117,6 +121,7 @@ public:
         uint64_t pending_compaction_bytes = 0;
         uint64_t level0_files = 0;
         uint64_t max_background_jobs = 0;
+        uint64_t max_subcompactions = 0;
         uint64_t running_compactions = 0;
         uint64_t compaction_pending = 0;
         uint64_t write_stopped = 0;
@@ -193,6 +198,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
+    std::vector<std::vector<ErrorCode>>
+    ReadLocations(const KeyVector &keys, const LocationIdsPerKey &ids, LocationsPerKey &locations, bool timed) noexcept;
     ErrorCode SubmitMetadata(const FieldMap *fields) noexcept;
     std::vector<ErrorCode> Submit(WriteKind kind,
                                   RequestContext *request_context,

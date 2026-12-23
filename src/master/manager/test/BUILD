@@ -193,6 +193,7 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/manager:cache_manager",
+        "//src/master/meta:meta_rocks_backend",
         "//src/master/metrics:metrics_reporter",
         "//src/master/metrics:prometheus_exporter",
         "//src/master/service:meta_service_metrics_base",

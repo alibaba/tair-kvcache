@@ -65,6 +65,7 @@ struct Server::MetadataMetricSeries {
         Gauge("meta_rocksdb.pending_compaction_bytes", tags) = stats.pending_compaction_bytes;
         Gauge("meta_rocksdb.level0_files", tags) = stats.level0_files;
         Gauge("meta_rocksdb.max_background_jobs", tags) = stats.max_background_jobs;
+        Gauge("meta_rocksdb.max_subcompactions", tags) = stats.max_subcompactions;
         Gauge("meta_rocksdb.running_compactions", tags) = stats.running_compactions;
         Gauge("meta_rocksdb.compaction_pending", tags) = stats.compaction_pending;
         Gauge("meta_rocksdb.write_stopped", tags) = stats.write_stopped;

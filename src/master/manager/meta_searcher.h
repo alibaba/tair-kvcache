@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -221,6 +222,9 @@ public:
         // no reference (or was never written). The caller may delete their
         // allocated URIs directly.
         std::vector<size_t> direct_delete_indices;
+        // Only reachable between Prepare and Sync. Never release these URIs directly.
+        std::vector<size_t> pending_sync_indices;
+        LocationIdsPerKey pending_sync_ids;
     };
     // Reconciles a failed BatchAddLocation batch into a rollback plan.
     // Confirmed-successful items are routed to the standard delete pipeline;
@@ -498,6 +502,11 @@ public:
 
 private:
     friend class CacheManager;
+    ErrorCode PrepareAddLocationRollback(RequestContext *request_context,
+                                         const KeyVector &keys,
+                                         const std::vector<AddLocationResult> &add_results,
+                                         AddLocationRollbackPlan &out_plan);
+    void SyncAddLocationRollback(RequestContext *request_context, const KeyVector &keys, AddLocationRollbackPlan &plan);
     // Request-scoped. A standby never installs a mutable indexer or a prune callback.
     MetaSearcher(const MetadataReplicaStore &replica, const std::string &instance_id);
     ErrorCode ReadLocationValues(RequestContext *context,
@@ -554,6 +563,8 @@ private:
     const MetadataReplicaStore *replica_ = nullptr;
     std::string replica_instance_;
     std::shared_ptr<MetaIndexer> meta_indexer_;
+    // Scope backpressure to the affected instance and its current lifetime.
+    std::atomic<std::size_t> pending_write_rollbacks_{0};
     CheckLocDataExistFunc check_loc_data_exist_func_;
     SubmitDelReqFunc submit_del_req_func_;
 };

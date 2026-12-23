@@ -407,12 +407,22 @@ private:
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
                                         const std::vector<std::string_view> &cache_key_metas = {});
+    struct WriteRollback;
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
-                              const KeyVector &keys,
-                              const CacheLocationVector &locations,
+                              const std::shared_ptr<MetaSearcher> &searcher,
+                              KeyVector keys,
+                              CacheLocationVector locations,
                               const std::vector<MetaSearcher::AddLocationResult> &add_results,
                               uint64_t primary_epoch);
+    static void DeleteRollbackUris(RequestContext *request_context,
+                                   const std::string &instance_id,
+                                   const KeyVector &keys,
+                                   const CacheLocationVector &locations,
+                                   const std::vector<size_t> &indices,
+                                   const std::shared_ptr<DataStorageManager> &storage,
+                                   const PrimaryEpochGuard &guard,
+                                   uint64_t primary_epoch);
     ErrorCode CreateInSingleBatch(RequestContext *request_context,
                                   const std::string &instance_id,
                                   const CacheManager::KeyVector &keys,

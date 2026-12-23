@@ -377,6 +377,7 @@ cc_library(
     deps = [
         ":types",
         "@rocksdb",
+        "@zlib_archive//:zlib",
     ],
 )
 

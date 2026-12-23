@@ -3056,6 +3056,17 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
                                                      const KeyVector &keys,
                                                      const std::vector<AddLocationResult> &add_results,
                                                      AddLocationRollbackPlan &out_plan) {
+    const auto ec = PrepareAddLocationRollback(request_context, keys, add_results, out_plan);
+    if (ec == EC_OK) {
+        SyncAddLocationRollback(request_context, keys, out_plan);
+    }
+    return ec;
+}
+
+ErrorCode MetaSearcher::PrepareAddLocationRollback(RequestContext *request_context,
+                                                   const KeyVector &keys,
+                                                   const std::vector<AddLocationResult> &add_results,
+                                                   AddLocationRollbackPlan &out_plan) {
     out_plan = {};
     if (keys.size() != add_results.size()) {
         KVCM_LOG_ERROR("ReconcileAddLocationRollback input size mismatch, keys[%lu], results[%lu]",
@@ -3106,22 +3117,6 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
         return EC_OK;
     }
 
-    KeyVector sync_keys;
-    for (size_t i = 0; i < delete_results.size(); ++i) {
-        const ErrorCode per_location_ec = delete_results[i].front();
-        if (per_location_ec == EC_OK || per_location_ec == EC_NOENT) {
-            sync_keys.push_back(uncertain_keys[i]);
-        }
-    }
-    bool metadata_synced = true;
-    if (!sync_keys.empty()) {
-        metadata_synced = meta_indexer_->CanSyncBeforeRelease() && meta_indexer_->Sync(sync_keys);
-        if (!metadata_synced) {
-            KVCM_LOG_WARN("ReconcileAddLocationRollback failed to sync deleted metadata, key_count[%zu]",
-                          sync_keys.size());
-        }
-    }
-
     for (size_t i = 0; i < delete_results.size(); ++i) {
         const ErrorCode per_location_ec = delete_results[i].front();
         if (per_location_ec != EC_OK && per_location_ec != EC_NOENT) {
@@ -3130,11 +3125,48 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
                           uncertain_keys[i],
                           uncertain_location_ids[i].c_str(),
                           per_location_ec);
-        } else if (metadata_synced) {
-            out_plan.direct_delete_indices.push_back(uncertain_indices[i]);
+        } else {
+            out_plan.pending_sync_indices.push_back(uncertain_indices[i]);
+            if (meta_indexer_->ShouldDeferRollbackSync()) {
+                out_plan.pending_sync_ids.push_back(std::move(location_ids_per_key[i]));
+            }
         }
     }
     return EC_OK;
+}
+
+void MetaSearcher::SyncAddLocationRollback(RequestContext *request_context,
+                                           const KeyVector &keys,
+                                           AddLocationRollbackPlan &plan) {
+    if (plan.pending_sync_indices.empty()) {
+        return;
+    }
+    KeyVector sync_keys;
+    sync_keys.reserve(plan.pending_sync_indices.size());
+    for (size_t i : plan.pending_sync_indices) {
+        sync_keys.push_back(keys[i]);
+    }
+    // A best-effort delete can be dropped before admission. Check the IDs unique to this
+    // attempt so a later retry on the same key cannot authorize releasing a stale URI.
+    std::vector<bool> confirmed_by_key;
+    const bool all_confirmed =
+        meta_indexer_->CanSyncBeforeRelease() &&
+        (plan.pending_sync_ids.empty() ? meta_indexer_->Sync(sync_keys)
+                                       : meta_indexer_->SyncDeletedLocations(
+                                             request_context, sync_keys, plan.pending_sync_ids, &confirmed_by_key));
+    size_t retained = 0;
+    for (size_t i = 0; i < sync_keys.size(); ++i) {
+        if (all_confirmed || (i < confirmed_by_key.size() && confirmed_by_key[i])) {
+            plan.direct_delete_indices.push_back(plan.pending_sync_indices[i]);
+        } else {
+            ++retained;
+        }
+    }
+    if (retained != 0) {
+        KVCM_LOG_WARN("Failed to confirm rollback metadata, retaining URIs, key_count[%zu]", retained);
+    }
+    plan.pending_sync_indices.clear();
+    plan.pending_sync_ids.clear();
 }
 
 template <typename Task>

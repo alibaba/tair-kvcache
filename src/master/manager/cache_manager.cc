@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -2049,6 +2050,13 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         write_timeout_seconds = 10; // seconds
     } else {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
+        // As in TrimCache, allow two batches per worker. Already allocated requests
+        // must still enqueue their rollback, so throttle before allocating more URIs.
+        const auto pending = meta_searcher->pending_write_rollbacks_.load(std::memory_order_relaxed);
+        if (pending != 0 && pending >= 2 * schedule_plan_executor_->GetWorkerCount()) {
+            request_context->error_tracer()->AddErrorMsg("write rollback backlog full");
+            return {EC_OUT_OF_LIMIT, StartWriteCacheInfo{}};
+        }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, GenWriteLocation);
         std::vector<std::string_view> new_key_metas;
         if (!cache_key_metas.empty()) {
@@ -2059,6 +2067,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 }
             }
         }
+        using Clock = std::chrono::steady_clock;
+        const bool sample = !trace_id.empty() && std::hash<std::string>{}(trace_id) % 1024 == 0;
+        const auto allocate_begin = sample ? Clock::now() : Clock::time_point{};
         ec = GenWriteLocation(request_context,
                               instance_id,
                               new_keys,
@@ -2068,6 +2079,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               target_storage_type,
                               excluded_storage_types,
                               new_key_metas);
+        const auto allocate_end = sample ? Clock::now() : Clock::time_point{};
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
         if (!PrimaryEpochIsCurrent(primary_epoch)) {
@@ -2075,10 +2087,30 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
+        const auto index_begin = sample ? Clock::now() : Clock::time_point{};
         ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
+        if (sample) {
+            using Micros = std::chrono::microseconds;
+            const auto index_us = std::chrono::duration_cast<Micros>(Clock::now() - index_begin).count();
+            const auto allocate_us = std::chrono::duration_cast<Micros>(allocate_end - allocate_begin).count();
+            PREFIX_LOG(INFO,
+                       "StartWriteCache request_id[%s] keys[%zu] new_keys[%zu] allocate_us[%ld] index_us[%ld] ec[%d]",
+                       request_context->request_id().c_str(),
+                       query_keys.size(),
+                       new_keys.size(),
+                       allocate_us,
+                       index_us,
+                       ec);
+        }
         if (ec != EC_OK) {
-            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results, primary_epoch);
+            RollbackAddLocations(request_context,
+                                 instance_id,
+                                 meta_searcher,
+                                 std::move(new_keys),
+                                 std::move(new_locations),
+                                 add_results,
+                                 primary_epoch);
         } else {
             location_ids.reserve(add_results.size());
             for (const auto &add_result : add_results) {
@@ -2138,10 +2170,25 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                 CacheLocationViewVecWrapper(std::move(new_locations)))};
 }
 
+struct CacheManager::WriteRollback {
+    explicit WriteRollback(std::shared_ptr<MetaSearcher> owner) : searcher(std::move(owner)) {
+        searcher->pending_write_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~WriteRollback() { searcher->pending_write_rollbacks_.fetch_sub(1, std::memory_order_relaxed); }
+    WriteRollback(const WriteRollback &) = delete;
+    WriteRollback &operator=(const WriteRollback &) = delete;
+
+    std::shared_ptr<MetaSearcher> searcher;
+    KeyVector keys;
+    CacheLocationVector locations;
+    MetaSearcher::AddLocationRollbackPlan plan;
+};
+
 void CacheManager::RollbackAddLocations(RequestContext *request_context,
                                         const std::string &instance_id,
-                                        const KeyVector &keys,
-                                        const CacheLocationVector &locations,
+                                        const std::shared_ptr<MetaSearcher> &searcher,
+                                        KeyVector keys,
+                                        CacheLocationVector locations,
                                         const std::vector<MetaSearcher::AddLocationResult> &add_results,
                                         uint64_t primary_epoch) {
     const std::string &trace_id = request_context->trace_id();
@@ -2153,40 +2200,87 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
                    add_results.size());
         return;
     }
-
-    auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
-    MetaSearcher::AddLocationRollbackPlan plan;
     if (!PrimaryEpochIsCurrent(primary_epoch)) {
         return;
     }
-    if (!meta_searcher) {
-        // 无元数据访问时无法 reconcile uncertain 项，只能保留其 URI；但
-        // confirmed-success 与无 ID 项的清理不依赖元数据，照常执行。
-        const size_t uncertain_count = MetaSearcher::ClassifyAddLocationRollback(keys, add_results, plan);
-        PREFIX_LOG(ERROR,
-                   "rollback add locations without meta searcher: uncertain URIs retained, uncertain_count[%lu], "
-                   "key_count[%lu]",
-                   uncertain_count,
-                   keys.size());
-    } else if (meta_searcher->ReconcileAddLocationRollback(request_context, keys, add_results, plan) != EC_OK) {
+    const auto &indexer = searcher->meta_indexer_;
+    const bool defer = indexer->ShouldDeferRollbackSync();
+    MetaSearcher::AddLocationRollbackPlan plan;
+    if (searcher->PrepareAddLocationRollback(request_context, keys, add_results, plan) != EC_OK) {
         PREFIX_LOG(ERROR, "rollback add locations reconcile failed, key_count[%lu]", keys.size());
         return;
     }
-
-    // 已成功写入元数据的 location 复用标准删除流水线：标记 DELETING、Sync、删 URI、删元数据。
-    if (!plan.pipeline_keys.empty()) {
-        CacheLocationDelRequest metadata_rollback{.instance_id = instance_id, .delay = std::chrono::seconds(0)};
-        metadata_rollback.block_keys = plan.pipeline_keys;
-        metadata_rollback.location_ids.reserve(plan.pipeline_location_ids.size());
-        for (const auto &location_id : plan.pipeline_location_ids) {
-            metadata_rollback.location_ids.push_back({location_id});
-        }
-        if (!PrimaryEpochIsCurrent(primary_epoch)) {
-            return;
-        }
-        reclaimer_task_supervisor_->Submit(trace_id, std::move(metadata_rollback));
+    if (!defer) {
+        searcher->SyncAddLocationRollback(request_context, keys, plan);
+    }
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return;
+    }
+    CacheLocationDelRequest rollback{.instance_id = instance_id, .block_keys = std::move(plan.pipeline_keys)};
+    rollback.location_ids.reserve(plan.pipeline_location_ids.size());
+    for (const auto &location_id : plan.pipeline_location_ids) {
+        rollback.location_ids.push_back({location_id});
     }
 
+    const auto storage = registry_manager_->data_storage_manager();
+    if (!defer) {
+        if (!rollback.block_keys.empty()) {
+            reclaimer_task_supervisor_->Submit(trace_id, std::move(rollback));
+        }
+        DeleteRollbackUris(request_context,
+                           instance_id,
+                           keys,
+                           locations,
+                           plan.direct_delete_indices,
+                           storage,
+                           *primary_epoch_guard_,
+                           primary_epoch);
+        return;
+    }
+
+    // Keep the original searcher through cancellation or the final URI delete.
+    // The executor copies callbacks on dequeue, so move the batch only once.
+    auto batch = std::make_shared<WriteRollback>(searcher);
+    batch->keys = std::move(keys);
+    batch->locations = std::move(locations);
+    batch->plan.direct_delete_indices = std::move(plan.direct_delete_indices);
+    batch->plan.pending_sync_indices = std::move(plan.pending_sync_indices);
+    batch->plan.pending_sync_ids = std::move(plan.pending_sync_ids);
+    auto cleanup = [batch,
+                    instance_id,
+                    trace_id,
+                    storage,
+                    manager = meta_indexer_manager_,
+                    guard = primary_epoch_guard_,
+                    primary_epoch] {
+        RequestContext context(trace_id);
+        batch->searcher->SyncAddLocationRollback(&context, batch->keys, batch->plan);
+        if (manager->GetMetaIndexer(instance_id) != batch->searcher->meta_indexer_) {
+            return;
+        }
+        DeleteRollbackUris(&context,
+                           instance_id,
+                           batch->keys,
+                           batch->locations,
+                           batch->plan.direct_delete_indices,
+                           storage,
+                           *guard,
+                           primary_epoch);
+    };
+    if (!schedule_plan_executor_->SubmitWriteRollback(primary_epoch, indexer, rollback, std::move(cleanup))) {
+        PREFIX_LOG(WARN, "failed to schedule write rollback, key_count[%zu]", batch->keys.size());
+    }
+}
+
+void CacheManager::DeleteRollbackUris(RequestContext *request_context,
+                                      const std::string &instance_id,
+                                      const KeyVector &keys,
+                                      const CacheLocationVector &locations,
+                                      const std::vector<size_t> &indices,
+                                      const std::shared_ptr<DataStorageManager> &storage,
+                                      const PrimaryEpochGuard &guard,
+                                      uint64_t primary_epoch) {
+    const std::string &trace_id = request_context->trace_id();
     std::map<std::string, std::vector<DataStorageUri>> direct_delete_uris;
     auto queue_uri_delete = [&](size_t index) {
         if (!locations[index]) {
@@ -2208,24 +2302,23 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
             direct_delete_uris[uri.GetHostName()].push_back(std::move(uri));
         }
     };
-    for (const size_t index : plan.direct_delete_indices) {
+    for (const size_t index : indices) {
         queue_uri_delete(index);
     }
     if (direct_delete_uris.empty()) {
         return;
     }
 
-    auto data_storage_manager = registry_manager_->data_storage_manager();
-    if (!data_storage_manager) {
+    if (!storage) {
         PREFIX_LOG(ERROR, "rollback add locations failed: data storage manager not found");
         return;
     }
     // 已确认元数据无引用的项直接释放其已分配 URI。
     for (const auto &[storage_name, uris] : direct_delete_uris) {
-        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        if (!guard.IsCurrent(primary_epoch)) {
             return;
         }
-        const auto delete_results = data_storage_manager->Delete(request_context, storage_name, uris, nullptr);
+        const auto delete_results = storage->Delete(request_context, storage_name, uris, nullptr);
         if (delete_results.size() != uris.size()) {
             PREFIX_LOG(WARN,
                        "rollback data uri result size mismatch, storage[%s], expect[%lu], actual[%lu]",

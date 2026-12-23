@@ -2584,7 +2584,11 @@ bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
 
 bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_context,
                                                      const KeyVector &keys,
-                                                     const LocationIdsPerKey &location_ids) noexcept {
+                                                     const LocationIdsPerKey &location_ids,
+                                                     std::vector<bool> *confirmed_by_key) noexcept {
+    if (confirmed_by_key) {
+        confirmed_by_key->assign(keys.size(), false);
+    }
     if (keys.size() != location_ids.size() || !persistent_backend_ || !Sync(keys)) {
         return false;
     }
@@ -2594,17 +2598,18 @@ bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_con
     if (results.size() != keys.size() || locations.size() != keys.size()) {
         return false;
     }
+    bool all_confirmed = true;
     for (std::size_t i = 0; i < keys.size(); ++i) {
-        if (results[i].size() != location_ids[i].size() || locations[i].size() != location_ids[i].size()) {
-            return false;
+        bool confirmed = results[i].size() == location_ids[i].size() && locations[i].size() == location_ids[i].size();
+        for (std::size_t j = 0; confirmed && j < location_ids[i].size(); ++j) {
+            confirmed = results[i][j] == EC_NOENT && !locations[i][j];
         }
-        for (std::size_t j = 0; j < location_ids[i].size(); ++j) {
-            if (results[i][j] != EC_NOENT || locations[i][j]) {
-                return false;
-            }
+        if (confirmed_by_key) {
+            (*confirmed_by_key)[i] = confirmed;
         }
+        all_confirmed &= confirmed;
     }
-    return true;
+    return all_confirmed;
 }
 
 bool MetaStorageBackendManager::ReplicationEncodingDrained() const noexcept {

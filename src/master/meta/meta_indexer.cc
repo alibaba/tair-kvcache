@@ -2615,8 +2615,9 @@ bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_
 
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,
-                                       const LocationIdsPerKey &location_ids) noexcept {
-    return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
+                                       const LocationIdsPerKey &location_ids,
+                                       std::vector<bool> *confirmed_by_key) noexcept {
+    return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids, confirmed_by_key);
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }

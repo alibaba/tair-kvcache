@@ -599,6 +599,9 @@ public:
         int64_t pipeline_error_count = 0;
         int64_t dropped_key_count = 0;
         int64_t dropped_metadata_count = 0;
+        int64_t flush_batch_count = 0;
+        int64_t flush_batch_bytes = 0;
+        int64_t db_write_time_us = 0;
     };
     virtual AsyncWriteStats GetAsyncWriteStats() noexcept { return {}; }
 
