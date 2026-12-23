@@ -581,7 +581,11 @@ TEST_F(DataStorageManagerTest, TestOptionalBackendsFollowBuildConfig) {
     DataStorageManager data_storage_manager(metrics_registry_);
 
 #ifdef ENABLE_MOONCAKE
-    EXPECT_NE(nullptr, data_storage_manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE));
+    auto mooncake = data_storage_manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE);
+    ASSERT_NE(nullptr, mooncake);
+    ASSERT_EQ(EC_OK, mooncake->Close());
+    EXPECT_DOUBLE_EQ(0.0, mooncake->GetStorageUsageRatio("closed"));
+    EXPECT_TRUE(mooncake->Exist({DataStorageUri("mooncake://closed/?key=1")}).empty());
 #else
     EXPECT_EQ(nullptr, data_storage_manager.CreateStorageBackend(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE));
 #endif

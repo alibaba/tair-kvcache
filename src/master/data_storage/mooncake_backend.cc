@@ -32,8 +32,12 @@ DataStorageType MooncakeBackend::GetType() { return DataStorageType::DATA_STORAG
 bool MooncakeBackend::Available() { return IsOpen() && IsAvailable(); }
 
 double MooncakeBackend::GetStorageUsageRatio(const std::string &trace_id) const {
+    const auto client = std::atomic_load(&client_);
+    if (!client) {
+        return 0.0;
+    }
     MooncakeStoreStatus_t status;
-    auto ec = mooncake_client_get_store_status(client_.get(), &status);
+    auto ec = mooncake_client_get_store_status(client.get(), &status);
     if (ec != MOONCAKE_ERROR_OK) {
         KVCM_LOG_WARN("get store status failed, error: [%d]", ec);
         return 0.0;
@@ -134,10 +138,14 @@ std::vector<ErrorCode> MooncakeBackend::Delete(const std::vector<DataStorageUri>
     return result;
 }
 std::vector<bool> MooncakeBackend::Exist(const std::vector<DataStorageUri> &storage_uris) {
+    const auto client = std::atomic_load(&client_);
+    if (!client) {
+        return {};
+    }
     std::vector<bool> result;
     for (int i = 0; i < storage_uris.size(); i++) {
         MooncakeDataStorageItem item = MooncakeDataStorageItem::FromUri(storage_uris[i]);
-        ErrorCode_t err = mooncake_client_query(client_.get(), item.key.c_str());
+        ErrorCode_t err = mooncake_client_query(client.get(), item.key.c_str());
         if (err == MOONCAKE_ERROR_OK) {
             result.push_back(true);
         } else if (err == MOONCAKE_ERROR_OBJECT_NOT_FOUND) {
@@ -152,6 +160,10 @@ std::vector<bool> MooncakeBackend::Exist(const std::vector<DataStorageUri> &stor
 }
 
 void MooncakeBackend::DetectAvailableLoop(const std::string &trace_id) {
+    const auto client = std::atomic_load(&client_);
+    if (!client) {
+        return;
+    }
     MooncakeStoreStatus_t status;
     while (IsOpen()) {
         constexpr int detect_retry_count = 10;
@@ -160,7 +172,7 @@ void MooncakeBackend::DetectAvailableLoop(const std::string &trace_id) {
             if (!IsOpen()) {
                 return;
             }
-            auto ec = mooncake_client_get_store_status(client_.get(), &status);
+            auto ec = mooncake_client_get_store_status(client.get(), &status);
             if (ec != MOONCAKE_ERROR_OK) {
                 KVCM_LOG_WARN("get store status failed, error: [%d]", ec);
             } else if (status.healthy) {
