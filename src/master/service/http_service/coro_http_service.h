@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "google/protobuf/arena.h"
 #include "google/protobuf/message.h"
@@ -42,17 +44,62 @@ public:
 
     bool Start(int32_t port, size_t thread_num = std::thread::hardware_concurrency());
     bool StartListening(int32_t port, size_t thread_num);
+    uint16_t ListeningPort() const { return server_ ? server_->port() : 0; }
     bool WaitForExit();
     void Stop();
 
-    void MergeFrom(const CoroHttpService &other);
+    // Register and merge routes before starting the listener. A duplicate
+    // method/path pair rejects the entire merge. Handler captures are copied.
+    void RegisterGetHandler(const std::string &api, HandlerType handler);
+    void RegisterPostHandler(const std::string &api, HandlerType handler);
+    void RegisterDeleteHandler(const std::string &api, HandlerType handler);
+    void RegisterPutHandler(const std::string &api, HandlerType handler);
+    bool MergeFrom(const CoroHttpService &other);
+
+    // Call done when all access to the request and response has ended.
+    // It may run on any thread. Only the first completion takes effect.
+    using AsyncDispatchDone = std::function<void(CachedJsonResponse cached_response, bool failed)>;
+    using AsyncDispatchFn = std::function<void(AsyncDispatchDone)>;
+
+    static async_simple::coro::Lazy<HttpDispatchResult>
+    DispatchAsyncHttpRequest(ServiceRequestExecutor &executor,
+                             AsyncDispatchFn async_run,
+                             std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
+                             const char *request_type = "",
+                             std::shared_ptr<const RequestContext> context = nullptr,
+                             ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular);
+
+    struct RawHttpReply {
+        coro_http::status_type status = coro_http::status_type::ok;
+        std::string content_type = "application/json";
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string body;
+    };
+
+    using RawAsyncDone = std::function<void(RawHttpReply)>;
+    using RawAsyncWork = std::function<void(RawAsyncDone)>;
+
+    struct PreparedRawHttpRequest {
+        std::optional<RawHttpReply> immediate_reply;
+        RawAsyncWork async_work;
+    };
+
+    // Prepare on IO and return either an immediate reply or work that owns
+    // its inputs. Never carry request views or the connection into a worker.
+    using RawPrepareFn = std::function<PreparedRawHttpRequest(coro_http::coro_http_request &)>;
+    using RawRejectFn = std::function<RawHttpReply(ServiceRequestExecutor::SubmitResult, const char *)>;
+
+    static HandlerType
+    MakeRawAsyncHandler(std::shared_ptr<ServiceRequestExecutor> executor,
+                        RawPrepareFn prepare_on_io,
+                        RawRejectFn reject,
+                        const char *request_type = "",
+                        ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular);
 
     static std::string GetHttpClientIp(const coro_http::coro_http_connection *http_conn);
 
 protected:
     virtual CachedJsonResponse TryRejectRequest() { return std::nullopt; }
-    void RegisterGetHandler(const std::string &api, HandlerType handler);
-    void RegisterPostHandler(const std::string &api, HandlerType handler);
     HandlerType WrapWithLogger(const std::string &api, HandlerType handler);
 
     static async_simple::coro::Lazy<HttpDispatchResult>
@@ -78,6 +125,8 @@ private:
 
     std::unordered_map<std::string, HandlerType> get_handlers_{};
     std::unordered_map<std::string, HandlerType> post_handlers_{};
+    std::unordered_map<std::string, HandlerType> delete_handlers_{};
+    std::unordered_map<std::string, HandlerType> put_handlers_{};
     std::unique_ptr<coro_http::coro_http_server> server_{};
     std::optional<async_simple::Future<std::error_code>> exit_result_;
 };

@@ -3,10 +3,14 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#include "src/master/service/service_extension.h"
 
 namespace kv_cache_manager {
 
 class MetricsRegistry;
+class ServerConfig;
 
 struct ProcessExtensionContext {
     std::string config_file;
@@ -25,11 +29,19 @@ public:
     virtual bool Start(const ProcessExtensionContext &context) = 0;
     virtual void Stop() noexcept = 0;
 
+    // Optional extension-specific configuration settings registered before
+    // ServerConfig::Parse runs. Default no-op.
+    virtual void RegisterConfigSettings(ServerConfig & /*config*/) {}
+
+    // Optional per-Server service extensions created after Start succeeds and
+    // before Server::Init runs. Each returned extension is owned by Server and
+    // shares its gRPC/HTTP listeners and ServiceRequestExecutor. Default empty.
+    virtual std::vector<std::unique_ptr<ServiceExtension>> CreateServiceExtensions() { return {}; }
+
     // Post-hoc registry injection: the host calls this after Server::Init has
-    // built the shared metrics_registry, so process-scoped services (e.g. the
-    // MempoolMeta metrics bridge) can write into it. Start runs before the
-    // Server exists, hence the registry arrives through this hook, not Start.
-    // Default no-op; the open-source extension does not consume it.
+    // built the shared metrics_registry, so process-scoped services can write
+    // into it. Start runs before the Server exists, hence the registry arrives
+    // through this hook, not Start. Default no-op.
     virtual void OnServerReady(std::shared_ptr<MetricsRegistry> /*metrics_registry*/) {}
     // Called after Server::Stop/Wait and before the Server is destroyed, so
     // extensions can release registry references and stop writing. Default
