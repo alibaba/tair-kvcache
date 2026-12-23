@@ -108,7 +108,11 @@ jobs:
         name: Bundle HTML coverage for the PR
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
-        run: python3 tools/coverage/bundle_html.py coverage/html coverage/coverage.html
+        run: |
+          python3 tools/coverage/bundle_html.py coverage/html coverage/coverage.html
+          if [ -f coverage/diff-html/index.html ]; then
+            python3 tools/coverage/bundle_html.py coverage/diff-html coverage/coverage-diff.html
+          fi
 
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
@@ -216,22 +220,28 @@ jobs:
             const artifactUrl = process.env.COVERAGE_ARTIFACT_URL || '';
             const pr = context.payload.pull_request;
             const issue_number = pr.number;
-            const htmlPath = 'coverage-artifact/coverage/coverage.html';
             const links = [];
-            if (pr.head.repo?.full_name === pr.base.repo.full_name && fs.existsSync(htmlPath)) {
+            const published = [];
+            for (const name of ['coverage.html', 'coverage-diff.html']) {
+              const htmlPath = `coverage-artifact/coverage/${name}`;
+              if (pr.head.repo?.full_name !== pr.base.repo.full_name || !fs.existsSync(htmlPath)) continue;
               try {
-                await github.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/coverage.html', {
+                await github.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{name}', {
                   ...context.repo,
                   pull_number: pr.number,
+                  name,
                   commit_oid: pr.head.sha,
                   type: 'embedded_html',
                   body: fs.readFileSync(htmlPath, 'utf8'),
                   headers: { 'x-github-api-version': '2026-03-10' },
                 });
-                links.push(`[Preview coverage.html in PR Artifacts](${pr.html_url}/artifacts)`);
+                published.push(name);
               } catch (error) {
-                core.warning(`Could not publish the HTML coverage preview: ${error.message}`);
+                core.warning(`Could not publish ${name}: ${error.message}`);
               }
+            }
+            if (published.length) {
+              links.push(`[Preview ${published.join(' and ')} in PR Artifacts](${pr.html_url}/artifacts)`);
             }
 
             if (artifactUrl) {

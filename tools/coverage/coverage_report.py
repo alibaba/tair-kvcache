@@ -200,29 +200,34 @@ def summarize_coverage(coverage):
     }
 
 
+def iter_diff_hits(coverage, changed_lines):
+    """Use the same measured lines for the PR summary and the genhtml trace."""
+    for path in sorted(changed_lines.keys() & coverage.keys()):
+        hits = coverage[path].lines
+        measured = changed_lines[path] & hits.keys()
+        if measured:
+            yield path, {line: hits[line] for line in sorted(measured)}
+
+
+def write_diff_lcov(path, coverage, changed_lines):
+    with path.open("w", encoding="utf-8") as trace:
+        for source, hits in iter_diff_hits(coverage, changed_lines):
+            trace.write(f"SF:{source}\n")
+            for line, count in hits.items():
+                trace.write(f"DA:{line},{count}\n")
+            trace.write("end_of_record\n")
+
+
 def summarize_diff_coverage(coverage, changed_lines):
-    coverable = 0
-    covered = 0
-    changed = 0
+    measured = dict(iter_diff_hits(coverage, changed_lines))
+    covered, coverable = count_coverage(measured.values())
     uncovered = {}
-
-    for source_file, lines in sorted(changed_lines.items()):
-        changed += len(lines)
-        file_coverage = coverage.get(source_file)
-        if file_coverage is None:
-            continue
-
-        for line in sorted(lines):
-            if line not in file_coverage.lines:
-                continue
-            coverable += 1
-            if file_coverage.lines[line] > 0:
-                covered += 1
-            else:
-                uncovered.setdefault(source_file, []).append(line)
-
+    for source, hits in measured.items():
+        missed = [line for line, count in hits.items() if count == 0]
+        if missed:
+            uncovered[source] = missed
     return {
-        "changed_lines": changed,
+        "changed_lines": sum(len(lines) for lines in changed_lines.values()),
         "covered_lines": covered,
         "coverable_lines": coverable,
         "line_rate": coverage_rate(covered, coverable),
@@ -331,6 +336,7 @@ def main(argv):
     diff = summarize_diff_coverage(coverage, changed_lines)
 
     write_outputs(args.output_dir, overall, diff, args.base_ref, args.head_ref)
+    write_diff_lcov(args.output_dir / "diff.info", coverage, changed_lines)
 
     print(render_markdown(overall, diff, args.base_ref, args.head_ref))
 

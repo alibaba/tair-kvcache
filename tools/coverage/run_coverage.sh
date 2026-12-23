@@ -196,18 +196,23 @@ if [[ "${GENERATE_HTML}" == "1" ]]; then
   # absolute paths while keeping the downloadable LCOV file portable.
   GENHTML_INPUT="$(mktemp)"
   trap 'rm -f "${GENHTML_INPUT}"' EXIT
-  awk '/^SF:[^/]/ { $0 = "SF:" ENVIRON["PWD"] "/" substr($0, 4) } 1' "${LCOV_INFO}" > "${GENHTML_INPUT}"
-  GENHTML_ARGS=(
-    "${GENHTML_INPUT}"
-    --output-directory "${OUTPUT_DIR}/html"
-    --prefix "${PWD}"
-    --title "tair-kvcache coverage"
-    --legend
-    --show-details
-    --ignore-errors source
-  )
+  generate_coverage_html() {
+    local trace="$1" directory="$2" title="$3"
+    shift 3
+    awk '/^SF:[^/]/ { $0 = "SF:" ENVIRON["PWD"] "/" substr($0, 4) } 1' "${trace}" > "${GENHTML_INPUT}"
+    genhtml "${GENHTML_INPUT}" --output-directory "${directory}" --prefix "${PWD}" \
+      --title "${title}" --legend --ignore-errors source "$@"
+  }
+
+  GENHTML_ARGS=(--show-details)
   if grep -q '^BRDA:' "${LCOV_INFO}"; then
     GENHTML_ARGS+=(--branch-coverage)
   fi
-  genhtml "${GENHTML_ARGS[@]}"
+  generate_coverage_html "${LCOV_INFO}" "${OUTPUT_DIR}/html" "tair-kvcache coverage" "${GENHTML_ARGS[@]}"
+
+  if [[ -s "${OUTPUT_DIR}/diff.info" ]]; then
+    generate_coverage_html "${OUTPUT_DIR}/diff.info" "${OUTPUT_DIR}/diff-html" "tair-kvcache changed lines" \
+      --no-function-coverage --no-branch-coverage
+    cat "${SCRIPT_DIR}/diff_coverage.css" >> "${OUTPUT_DIR}/diff-html/gcov.css"
+  fi
 fi

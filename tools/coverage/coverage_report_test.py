@@ -88,6 +88,36 @@ class CoverageReportTest(unittest.TestCase):
         self.assertIsNone(diff_summary["line_rate"])
         self.assertEqual(diff_summary["changed_lines"], 0)
 
+    def test_diff_lcov_matches_summary_and_preserves_hit_counts(self):
+        path = "src/master/common/example.cc"
+        coverage = {
+            path: coverage_report.FileCoverage(lines={4: 0, 7: 8, 9: 0, 10: 2}),
+            "src/master/unchanged.cc": coverage_report.FileCoverage(lines={1: 1}),
+        }
+        changes = {path: {7, 8, 9}, "src/master/not_instrumented.cc": {1}}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            trace = root / "diff.info"
+            coverage_report.write_diff_lcov(trace, coverage, changes)
+            filtered = coverage_report.parse_lcov(trace, root, [])
+
+        self.assertEqual(set(filtered), {path})
+        self.assertEqual(filtered[path].lines, {7: 8, 9: 0})
+        summary = coverage_report.summarize_diff_coverage(coverage, changes)
+        self.assertEqual(summary["changed_lines"], 4)
+        self.assertEqual(summary["uncovered_lines"], {path: [9]})
+        totals = coverage_report.summarize_coverage(filtered)
+        for key in ("covered_lines", "coverable_lines", "line_rate"):
+            self.assertEqual(totals[key], summary[key])
+
+    def test_no_measured_changes_leave_an_empty_trace(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace = Path(tmpdir) / "diff.info"
+            coverage = {"src/master/example.cc": coverage_report.FileCoverage(lines={1: 2})}
+            for changes in ({}, {"src/master/example.cc": {2}}):
+                coverage_report.write_diff_lcov(trace, coverage, changes)
+                self.assertEqual(trace.read_bytes(), b"")
+
     def test_lcov_includes_master_and_client_sources(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir) / "workspace"
