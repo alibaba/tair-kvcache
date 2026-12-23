@@ -531,9 +531,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     if (backend->SupportsAdaptiveReclaim()) {
                         any_adaptive_backend = true;
                     }
-                    if (task.replay_deleting ? (!backend->SupportsIdempotentDelete(raw_uri) ||
-                                                backend->GetType() != iter->second->type())
-                                             : !backend->SupportsOrdinaryDelete(raw_uri)) {
+                    if (!backend->SupportsOrdinaryDelete(raw_uri) ||
+                        (task.replay_deleting &&
+                         (!backend->SupportsIdempotentDelete(raw_uri) || backend->GetType() != iter->second->type()))) {
                         unsupported_ordinary_delete = true;
                     }
                     parsed_reclaim_specs.emplace_back(std::move(raw_uri), std::move(parsed));
@@ -609,117 +609,95 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     if (task.cancel_before_physical && task.cancel_before_physical->load(std::memory_order_acquire)) {
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "KVMeta delete cancelled after leader change");
     }
-    RequestContext request_context("location_del_task_trace");
-    for (auto &[storage_unique_name, entries] : delete_entries_by_unique_name) {
+    auto request_context = std::make_shared<RequestContext>("location_del_task_trace");
+    for (auto &storage_entries_pair : delete_entries_by_unique_name) {
+        const std::string &storage_unique_name = storage_entries_pair.first;
+        auto &entries = storage_entries_pair.second;
         std::vector<DataStorageUri> storage_uris;
-        std::vector<size_t> identified;
         std::vector<ErrorCode> delete_results;
-        DataStorageDeleteResult reply;
-        size_t unsupported = 0;
-        // Keep the registered backend stable through both ordinary and conditional deletes.
-        const auto dispatch = [&](const auto &backend) {
-            if (!backend) {
-                if (is_reclaim_task) {
-                    for (const auto &entry : entries) {
-                        cad_candidates[entry.candidate_index].skip_physical = true;
+        if (is_reclaim_task) {
+            size_t unsupported = 0;
+            const auto dispatch_ec =
+                data_storage_manager_->WithRegisteredBackend(storage_unique_name, [&](const auto &backend) {
+                    if (!backend) {
+                        for (const auto &entry : entries) {
+                            cad_candidates[entry.candidate_index].skip_physical = true;
+                        }
+                        return EC_NOENT;
                     }
-                }
-                return EC_NOENT;
-            }
-            const bool skip_missing =
-                !task.confirmed_missing_uris.empty() && backend->ShouldSkipConfirmedMissingBackendDelete();
-            // An ordinary backend can have been replaced between parsing and dispatch.
-            if (is_reclaim_task && checked_backends.at(storage_unique_name) != backend) {
-                for (const auto &entry : entries) {
-                    if (task.replay_deleting ? !backend->SupportsIdempotentDelete(entry.raw_uri)
-                                             : !backend->SupportsOrdinaryDelete(entry.raw_uri)) {
-                        cad_candidates[entry.candidate_index].skip_physical = true;
-                        ++unsupported;
+                    if (checked_backends.at(storage_unique_name) != backend) {
+                        for (const auto &entry : entries) {
+                            if (!backend->SupportsOrdinaryDelete(entry.raw_uri) ||
+                                (task.replay_deleting && !backend->SupportsIdempotentDelete(entry.raw_uri))) {
+                                cad_candidates[entry.candidate_index].skip_physical = true;
+                                ++unsupported;
+                            }
+                        }
                     }
-                }
+                    const bool skip_missing =
+                        !task.confirmed_missing_uris.empty() && backend->ShouldSkipConfirmedMissingBackendDelete();
+                    storage_uris.reserve(entries.size());
+                    for (auto &entry : entries) {
+                        if (cad_candidates[entry.candidate_index].skip_physical ||
+                            (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()))) {
+                            continue;
+                        }
+                        storage_uris.push_back(std::move(entry.uri));
+                    }
+                    if (storage_uris.empty()) {
+                        return EC_OK;
+                    }
+                    if (!current()) {
+                        return EC_SERVICE_NOT_LEADER;
+                    }
+                    KVCM_LOG_DEBUG(
+                        "Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
+                    delete_results = backend->Delete(storage_uris, request_context->trace_id(), nullptr);
+                    return EC_OK;
+                });
+            if (dispatch_ec == EC_SERVICE_NOT_LEADER) {
+                return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
             }
-            storage_uris.reserve(entries.size());
-            for (auto &entry : entries) {
-                if (cad_candidates[entry.candidate_index].skip_physical ||
-                    (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()))) {
-                    continue;
-                }
-                if ((!is_reclaim_task || task.replay_deleting) && !backend->SupportsOrdinaryDelete(entry.raw_uri)) {
-                    identified.push_back(storage_uris.size());
-                }
-                storage_uris.push_back(std::move(entry.uri));
+            if (dispatch_ec == EC_NOENT) {
+                result.status = EC_PARTIAL_OK;
+                result.error_message = "storage backend unavailable";
+                KVCM_LOG_WARN("Delete backend unavailable, instance[%s] storage[%s] specs[%zu]",
+                              task.instance_id.c_str(),
+                              storage_unique_name.c_str(),
+                              entries.size());
+                continue;
+            }
+            if (unsupported) {
+                result.status = EC_PARTIAL_OK;
+                result.error_message = "Reclaim delete requires allocation identity support";
+                KVCM_LOG_WARN("%s, instance[%s] storage[%s] specs[%zu]",
+                              result.error_message.c_str(),
+                              task.instance_id.c_str(),
+                              storage_unique_name.c_str(),
+                              unsupported);
             }
             if (storage_uris.empty()) {
-                return EC_OK;
+                continue;
+            }
+        } else {
+            const bool skip_missing = !task.confirmed_missing_uris.empty() &&
+                                      data_storage_manager_->ShouldSkipConfirmedMissingDelete(storage_unique_name);
+            storage_uris.reserve(entries.size());
+            for (const auto &entry : entries) {
+                if (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()) != 0) {
+                    continue;
+                }
+                storage_uris.push_back(entry.uri);
+            }
+            if (storage_uris.empty()) {
+                continue;
             }
             if (!current()) {
-                return EC_SERVICE_NOT_LEADER;
+                return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
             }
             KVCM_LOG_DEBUG("Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
-            if (identified.empty()) {
-                delete_results = backend->Delete(storage_uris, request_context.trace_id(), nullptr);
-                return EC_OK;
-            }
-            // Identity-bearing URIs must never fall back to the address-only overload.
-            std::vector<DataStorageUri> ordinary, conditional;
-            std::vector<size_t> ordinary_indices;
-            ordinary_indices.reserve(storage_uris.size() - identified.size());
-            ordinary.reserve(storage_uris.size() - identified.size());
-            conditional.reserve(identified.size());
-            for (size_t i = 0; i < storage_uris.size(); ++i) {
-                if (conditional.size() < identified.size() && identified[conditional.size()] == i) {
-                    conditional.push_back(storage_uris[i]);
-                } else {
-                    ordinary.push_back(storage_uris[i]);
-                    ordinary_indices.push_back(i);
-                }
-            }
-            delete_results.assign(storage_uris.size(), EC_ERROR);
-            if (!ordinary.empty() && current()) {
-                const auto errors = backend->Delete(ordinary, request_context.trace_id(), nullptr);
-                if (errors.size() == ordinary.size()) {
-                    for (size_t i = 0; i < errors.size(); ++i) {
-                        delete_results[ordinary_indices[i]] = errors[i];
-                    }
-                }
-            }
-            if (backend->Writable() && current()) {
-                reply = backend->Delete(conditional, request_context.trace_id(), DataStorageDeleteOptions{current});
-            }
-            return EC_OK;
-        };
-        const auto dispatch_ec = data_storage_manager_->WithRegisteredBackend(storage_unique_name, dispatch);
-        if (dispatch_ec == EC_SERVICE_NOT_LEADER) {
-            return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
-        }
-        if (dispatch_ec == EC_NOENT) {
-            result.status = EC_PARTIAL_OK;
-            result.error_message = "storage backend unavailable";
-            KVCM_LOG_WARN("Delete backend unavailable, instance[%s] storage[%s] specs[%zu]",
-                          task.instance_id.c_str(),
-                          storage_unique_name.c_str(),
-                          entries.size());
-            continue;
-        }
-        if (unsupported) {
-            result.status = EC_PARTIAL_OK;
-            result.error_message = "Reclaim delete requires allocation identity support";
-            KVCM_LOG_WARN("%s, instance[%s] storage[%s] specs[%zu]",
-                          result.error_message.c_str(),
-                          task.instance_id.c_str(),
-                          storage_unique_name.c_str(),
-                          unsupported);
-        }
-        if (storage_uris.empty()) {
-            continue;
-        }
-        if (!identified.empty() && reply.items.size() == identified.size()) {
-            for (size_t j = 0; j < identified.size(); ++j) {
-                const auto &item = reply.items[j];
-                if (item.outcome == DataStorageDeleteOutcome::kDeleted) {
-                    delete_results[identified[j]] = item.error;
-                }
-            }
+            delete_results =
+                data_storage_manager_->Delete(request_context.get(), storage_unique_name, storage_uris, nullptr);
         }
         if (delete_results.size() != storage_uris.size()) {
             result.status = ErrorCode::EC_PARTIAL_OK;
@@ -732,7 +710,6 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             KVCM_LOG_WARN("%s", result.error_message.c_str());
         }
         const auto result_count = std::min(delete_results.size(), storage_uris.size());
-        const bool batch_failures = task.replay_deleting || !identified.empty();
         size_t failed_count = 0;
         size_t first_failed_index = 0;
         for (size_t i = 0; i < result_count; ++i) {
@@ -748,7 +725,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     first_failed_index = i;
                 }
                 ++failed_count;
-                if (!batch_failures) {
+                if (!task.replay_deleting) {
                     KVCM_LOG_WARN("storage delete failed, instance[%s] storage[%s] uri[%s] ec[%d]",
                                   task.instance_id.c_str(),
                                   storage_unique_name.c_str(),
@@ -758,11 +735,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             }
         }
         if (failed_count > 0) {
-            if (!identified.empty() && !current()) {
-                return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed during dispatch");
-            }
             result.status = ErrorCode::EC_PARTIAL_OK;
-            std::string failure_message = StringUtil::FormatString(
+            const std::string failure_message = StringUtil::FormatString(
                 "storage delete failed, instance[%s] storage[%s] failed[%zu] total[%zu] first_uri[%s] first_ec[%d]",
                 task.instance_id.c_str(),
                 storage_unique_name.c_str(),
@@ -770,20 +744,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 storage_uris.size(),
                 storage_uris[first_failed_index].ToUriString().c_str(),
                 static_cast<int>(delete_results[first_failed_index]));
-            if (!identified.empty()) {
-                const auto it = std::find(identified.begin(), identified.end(), first_failed_index);
-                if (reply.items.size() != identified.size()) {
-                    failure_message += StringUtil::FormatString(
-                        " conditional_results[%zu/%zu]", reply.items.size(), identified.size());
-                } else if (it != identified.end()) {
-                    const auto &item = reply.items[it - identified.begin()];
-                    failure_message += StringUtil::FormatString(" outcome[%d] reason[%s] error[%d]",
-                                                                static_cast<int>(item.outcome),
-                                                                item.retain_reason ? item.retain_reason : "",
-                                                                item.error);
-                }
-            }
-            if (batch_failures) {
+            if (task.replay_deleting) {
                 KVCM_LOG_WARN("%s", failure_message.c_str());
                 if (metrics_registry_) {
                     metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs",
@@ -1276,7 +1237,8 @@ bool SchedulePlanExecutor::CanReplayDelete(const CacheLocation &location,
         } else if (host != storage) {
             return false;
         }
-        if (!backend->SupportsIdempotentDelete(uri)) {
+        if (!backend->SupportsIdempotentDelete(uri) ||
+            (!backend->SupportsAdaptiveReclaim() && !backend->SupportsOrdinaryDelete(std::string(uri)))) {
             return false;
         }
     }

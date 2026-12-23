@@ -1031,14 +1031,13 @@ public:
     const DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
 };
 
-TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayUsesTheConditionalOverload) {
+TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayRequiresOrdinaryDelete) {
     struct ConditionalOnly : FakeAdaptiveBackend {
         using FakeAdaptiveBackend::FakeAdaptiveBackend;
         bool SupportsAdaptiveReclaim() const override { return false; }
     };
     auto backend = std::make_shared<ConditionalOnly>("pool");
     backend->allow_ordinary_delete = false;
-    backend->replies = {{ScriptedReply::kSuccess}};
     data_storage_manager_->storage_map_["pool"] = backend;
     const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
     SetLocation(1, "old", type, {uri}, CLS_DELETING);
@@ -1051,9 +1050,9 @@ TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayUsesTheConditionalOverload) {
     ASSERT_TRUE(request.reservation);
     ASSERT_FALSE(request.reservation->protocol);
     EXPECT_EQ(EC_OK, Run(request).status);
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}}), backend->calls);
+    EXPECT_TRUE(backend->calls.empty());
     EXPECT_EQ(0u, backend->ordinary_calls);
-    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
 }
 
 TEST_F(FreeBusyDeleteTest, MemoryPrimaryReplayRequeuesDeletingAndStopsOnSyncFailure) {
@@ -1089,6 +1088,7 @@ TEST_F(FreeBusyDeleteTest, MemoryPrimaryReplayRequeuesDeletingAndStopsOnSyncFail
 
 TEST_F(FreeBusyDeleteTest, ReplayRechecksSnapshotsAndReadOnlyStateBeforeWaitingForReaders) {
     auto backend = Backend("pool", {{ScriptedReply::kSuccess}});
+    backend->allow_ordinary_delete = false;
     const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
     SetLocation(1, "old", type, {uri}, CLS_DELETING);
     SetLocation(1, "mixed", type, {uri, "pace://pool/2?node_id=1&size=8"}, CLS_DELETING);
@@ -1142,54 +1142,6 @@ TEST_F(FreeBusyDeleteTest, AdaptiveDeleteAndRetryRejectSameUriWithChangedSpec) {
         EXPECT_EQ(1u, backend->calls.size());
         ASSERT_EQ(1u, Locations(1).size());
         EXPECT_EQ(0u, resources->reserved.load());
-    }
-}
-
-TEST_F(FreeBusyDeleteTest, CancellationDuringConditionalDispatchIsNotAStorageFailure) {
-    auto backend = Backend("pool", {{ScriptedReply::kNotSent}});
-    backend->allow_ordinary_delete = false;
-    backend->on_first = [&] { executor->Deletes().SetPaused(true); };
-    SetLocation(1, "old", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"});
-    const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get();
-    EXPECT_EQ(EC_SERVICE_NOT_LEADER, result.status);
-    EXPECT_EQ(1u, backend->calls.size());
-    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
-    EXPECT_EQ(
-        0u, metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "storage_delete"}}).Get());
-}
-
-TEST_F(FreeBusyDeleteTest, DirectDeleteSplitsIdentityUrisAndAccountsOnlyConfirmedReleases) {
-    struct MixedBackend : FakeAdaptiveBackend {
-        using FakeAdaptiveBackend::FakeAdaptiveBackend;
-        bool SupportsOrdinaryDelete(const std::string &uri) const override {
-            return uri.find("alloc_generation") == std::string::npos;
-        }
-    };
-    auto backend = std::make_shared<MixedBackend>("pool");
-    data_storage_manager_->storage_map_["pool"] = backend;
-    using Outcome = DataStorageDeleteOutcome;
-    const std::string identified = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
-    const std::string ordinary = "pace://pool/2?node_id=1&size=4";
-    for (auto outcome :
-         {Outcome::kBusy, Outcome::kRouteUnavailable, Outcome::kRetained, Outcome::kFailed, Outcome::kDeleted}) {
-        backend->replies.push_back({ScriptedReply::kCustomItems, 0, false, {{outcome, EC_OK, nullptr}}});
-        SetLocation(1, "old", type, {ordinary});
-        SetLocation(1, "new", type, {identified});
-        auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get();
-        ASSERT_EQ(backend->replies.size(), backend->calls.size());
-        EXPECT_EQ(std::vector<std::string>{identified}, backend->calls.back());
-        EXPECT_EQ(backend->calls.size(), backend->ordinary_calls);
-        EXPECT_EQ(outcome == Outcome::kDeleted ? EC_OK : EC_PARTIAL_OK, result.status);
-        EXPECT_EQ(outcome == Outcome::kDeleted ? 12u : 4u, result.physical_deleted_bytes);
-        EXPECT_TRUE(Locations(1).empty());
-    }
-    for (auto items : {std::vector<DataStorageDeleteItemResult>{},
-                       std::vector<DataStorageDeleteItemResult>{{Outcome::kDeleted, EC_NOENT, nullptr}}}) {
-        backend->replies.push_back({ScriptedReply::kCustomItems, 0, false, items});
-        SetLocation(1, "new", type, {identified});
-        const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get();
-        EXPECT_EQ(items.empty() ? EC_PARTIAL_OK : EC_OK, result.status);
-        EXPECT_EQ(0u, result.physical_deleted_locations);
     }
 }
 
