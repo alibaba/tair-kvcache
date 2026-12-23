@@ -696,6 +696,29 @@ TEST(ActiveDeleteTrackerTest, PreparingNeverRejectsAnotherCasAndOnlyTheWinnerSta
     EXPECT_FALSE(tracker.Active("instance", 8, "a"));
 }
 
+TEST(ActiveDeleteTrackerTest, EmptyRowsAndIdsDoNotAliasAnUnusedSlot) {
+    ActiveDeleteTracker tracker;
+    using Batch = std::vector<std::vector<MetaSearcher::LocationCASTask>>;
+    KeyVector keys{7};
+    {
+        ActiveDeleteTracker::Lease empty(tracker, "instance");
+        Batch rows(1);
+        EXPECT_EQ(0u, empty.Acquire(keys, rows));
+        EXPECT_FALSE(tracker.HasActiveDeletes("instance"));
+    }
+    {
+        ActiveDeleteTracker::Lease lease(tracker, "instance");
+        Batch tasks{{{"", CLS_DELETING, CLS_DELETING}, {"second", CLS_WRITING, CLS_DELETING}}};
+        EXPECT_EQ(0u, lease.Acquire(keys, tasks));
+        EXPECT_TRUE(tracker.HasActiveDeletes("instance"));
+        EXPECT_FALSE(tracker.HasActiveDeletes("other"));
+        lease.RetainSuccessful({{EC_OK, EC_MISMATCH}});
+        EXPECT_TRUE(tracker.Active("instance", 7, ""));
+        EXPECT_FALSE(tracker.Active("instance", 7, "second"));
+    }
+    EXPECT_FALSE(tracker.HasActiveDeletes("instance"));
+}
+
 TEST(ActiveDeleteTrackerTest, RecreatedReplicaStaysActiveWhenAnEarlierBatchFinishes) {
     ActiveDeleteTracker tracker;
     KeyVector keys{7};
@@ -724,7 +747,9 @@ TEST_F(BackendGcDeleteTest, TrimAndRemoveSkipOnlyTheInFlightReplica) {
     SetLocation(1, "trim", type, {"dummy://files/2?size=8"});
     CacheMetaDelRequest page{kTestInstanceName, {1}};
     auto check_partial = [](std::future<PlanExecuteResult> f) {
-        EXPECT_EQ(EC_PARTIAL_OK, f.get().status);
+        const auto result = f.get();
+        EXPECT_EQ(EC_PARTIAL_OK, result.status);
+        EXPECT_TRUE(result.error_logged);
         return true;
     };
     ASSERT_EQ(EC_OK,
@@ -738,6 +763,26 @@ TEST_F(BackendGcDeleteTest, TrimAndRemoveSkipOnlyTheInFlightReplica) {
     EXPECT_EQ(EC_OK, executor->Submit(page).get().status);
     EXPECT_THAT(DeletedUris(*backend),
                 UnorderedElementsAre("dummy://files/1?size=8", "dummy://files/2?size=8", "dummy://files/3?size=8"));
+}
+
+TEST_F(BackendGcDeleteTest, PausedWriteSessionRollbackOnlyAbortsPendingWrites) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "pending", type, {"dummy://files/1?size=8"}, CLS_WRITING);
+    SetLocation(1, "live", type, {"dummy://files/2?size=8"});
+    SetLocation(1, "deleting", type, {"dummy://files/3?size=8"}, CLS_DELETING);
+    CacheLocationDelRequest request{kTestInstanceName, {1}, {{"pending", "live", "deleting"}}};
+    executor->Deletes().SetPaused(true);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(request).get().status);
+
+    request.write_session_rollback = true;
+    EXPECT_EQ(EC_OK, executor->Submit(request).get().status);
+    EXPECT_THAT(DeletedUris(*backend), UnorderedElementsAre("dummy://files/1?size=8"));
+    const auto remaining = Locations(1);
+    ASSERT_EQ(2u, remaining.size());
+    EXPECT_EQ(CLS_SERVING, remaining.at("live")->status());
+    EXPECT_EQ(CLS_DELETING, remaining.at("deleting")->status());
+    EXPECT_FALSE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "pending"));
 }
 
 TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad) {
@@ -1026,6 +1071,43 @@ TEST_F(FreeBusyDeleteTest, PartialReplayReturnsUnconfirmedCapacityBeforeTheDelay
     EXPECT_EQ(0u, admission.resources->reserved.load());
 }
 
+TEST_F(FreeBusyDeleteTest, UnconfirmedBackupReportsPartialOnceAndReturnsReplayCapacity) {
+    struct UnconfirmedBackup : MetaLocalBackend {
+        std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *,
+                                                                       const KeyTypeVec &,
+                                                                       const LocationIdsPerKey &,
+                                                                       LocationsPerKey &locations) noexcept override {
+            locations = {{nullptr}};
+            return {{EC_TIMEOUT}};
+        }
+    };
+    auto backend = Backend("pool", {});
+    SetLocation(1, "old", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"}, CLS_DELETING);
+    auto &manager = *indexer->backend_manager_;
+    auto backup = std::make_unique<UnconfirmedBackup>();
+    ASSERT_EQ(EC_OK, backup->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backup->Open());
+    manager.cache_backend_.reset(static_cast<MetaLocalBackend *>(manager.persistent_backend_.release()));
+    manager.persistent_backend_ = std::move(backup);
+    manager.memory_primary_ = true;
+    auto request = Request(1, {"old"}, {});
+    request.replay_deleting = true;
+    auto &admission = executor->Deletes();
+    request.demand.Add(
+        admission.Describe(*Locations(1).at("old"), kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+    request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+    ASSERT_TRUE(request.reservation);
+    request.free_busy = request.reservation->protocol;
+    const auto result = Run(request);
+    EXPECT_EQ(EC_PARTIAL_OK, result.status);
+    EXPECT_TRUE(result.error_logged);
+    EXPECT_EQ(1u, Retained("backup_unconfirmed"));
+    EXPECT_TRUE(backend->calls.empty());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_EQ(0u, admission.resources->reserved.load());
+}
+
 TEST_F(FreeBusyDeleteTest, ReplayRechecksSnapshotsAndReadOnlyStateBeforeWaitingForReaders) {
     auto backend = Backend("pool", {{ScriptedReply::kSuccess}});
     const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
@@ -1082,6 +1164,19 @@ TEST_F(FreeBusyDeleteTest, AdaptiveDeleteAndRetryRejectSameUriWithChangedSpec) {
         ASSERT_EQ(1u, Locations(1).size());
         EXPECT_EQ(0u, resources->reserved.load());
     }
+}
+
+TEST_F(FreeBusyDeleteTest, CancellationDuringConditionalDispatchIsNotAStorageFailure) {
+    auto backend = Backend("pool", {{ScriptedReply::kNotSent}});
+    backend->allow_ordinary_delete = false;
+    backend->on_first = [&] { executor->Deletes().SetPaused(true); };
+    SetLocation(1, "old", type, {"pace://pool/1?alloc_generation=1&node_id=1&size=8"});
+    const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get();
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, result.status);
+    EXPECT_EQ(1u, backend->calls.size());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
+    EXPECT_EQ(
+        0u, metrics_registry_->GetCounter("cache_reclaimer.delete_failed_specs", {{"reason", "storage_delete"}}).Get());
 }
 
 TEST_F(FreeBusyDeleteTest, DirectDeleteSplitsIdentityUrisAndAccountsOnlyConfirmedReleases) {

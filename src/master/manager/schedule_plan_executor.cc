@@ -151,6 +151,7 @@ struct SchedulePlanExecutor::PromiseCompletion {
         if (skipped && result.status == EC_OK) {
             result.status = EC_PARTIAL_OK;
             result.error_message = "Location delete skipped busy or unconfirmed targets";
+            result.error_logged = true;
         }
         if (reservation_) {
             reservation_->Finish();
@@ -686,10 +687,10 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         };
         std::vector<ErrorCode> delete_results;
         DataStorageDeleteResult reply;
+        if (!current()) {
+            return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
+        }
         if (identified.empty()) {
-            if (!current()) {
-                return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
-            }
             if (data_storage_manager_->GetDataStorageBackend(storage_unique_name) == backend) {
                 delete_results = backend->Delete(storage_uris, request_context.trace_id(), nullptr);
             }
@@ -758,6 +759,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             }
         }
         if (failed_count > 0) {
+            if (!identified.empty() && !current()) {
+                return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed during dispatch");
+            }
             result.status = ErrorCode::EC_PARTIAL_OK;
             std::string failure_message = StringUtil::FormatString(
                 "storage delete failed, instance[%s] storage[%s] failed[%zu] total[%zu] first_uri[%s] first_ec[%d]",
@@ -1093,10 +1097,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     if (conflicts) {
         completion->skipped = true;
         Deletes().resources->RecordRetained("delete_in_progress", conflicts);
-        KVCM_LOG_WARN("Skipped active deletes, instance[%s] keys[%zu] conflicts[%zu]",
-                      task.instance_id.c_str(),
-                      block_keys.size(),
-                      conflicts);
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "Skipped active deletes, instance[%s] keys[%zu] conflicts[%zu]",
+                               task.instance_id.c_str(),
+                               block_keys.size(),
+                               conflicts);
     }
     if (batch_cas_block_keys.empty()) {
         completion->Complete(EC_OK, "");
@@ -1321,8 +1326,11 @@ SchedulePlanExecutor::LocationDelAdmissionResult SchedulePlanExecutor::PrepareDe
             MakeErrorResult(EC_SERVICE_NOT_LEADER, "Deferred prune cancelled after leader change");
         return admission_result;
     }
-    const auto captured =
-        generation ? *generation : (task.reservation ? task.reservation->generation : Deletes().Generation());
+    if (!generation && task.reservation) {
+        generation = task.reservation->generation;
+    } else if (!generation && !task.write_session_rollback) {
+        generation = Deletes().Generation();
+    }
     if ((!task.expected_location_values.empty() && !task.expected_locations.empty()) ||
         task.block_keys.size() != task.location_ids.size() ||
         (!task.migration_cleanup_task_ids.empty() &&
@@ -1373,7 +1381,7 @@ SchedulePlanExecutor::LocationDelAdmissionResult SchedulePlanExecutor::PrepareDe
                                         &task.location_ids,
                                         expected_location_values,
                                         task.delay,
-                                        captured,
+                                        generation,
                                         task.replay_deleting,
                                         task.authoritative_read,
                                         task.free_busy.get(),
@@ -1397,7 +1405,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *target_location_ids,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
-                                            uint64_t generation,
+                                            std::optional<uint64_t> generation,
                                             bool replay_deleting,
                                             bool authoritative_read,
                                             const FreeBusyTask *free_busy,
@@ -1409,7 +1417,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
     admission_result.actual_task.generation = generation;
     admission_result.actual_task.replay_deleting = replay_deleting;
-    if (!Deletes().Accepting(generation)) {
+    if (generation && !Deletes().Accepting(*generation)) {
         admission_result.result = MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete admission paused or leader changed");
         return admission_result;
     }
@@ -1472,6 +1480,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     std::unordered_map<std::string, bool> deferred_by_storage;
     DeleteBackendCache replay_backends;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
+    const bool write_session_rollback = !generation;
     // A null target list represents CacheMetaDelRequest and selects every non-deleting location.
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::unordered_set<std::string> target_ids;
@@ -1506,6 +1515,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 continue;
             }
             const CacheLocation &location = *loc_kv.second;
+            // Direct session cleanup can only abort a pending write, never take over a deletion.
+            if (write_session_rollback && location.status() != CLS_WRITING) {
+                continue;
+            }
             if (!trim && (location.status() == CLS_DELETING) != replay_deleting) {
                 continue;
             }
@@ -1524,7 +1537,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             }
             std::string expected_location_value;
             CacheLocationConstPtr expected_location;
-            if (trim_batch) {
+            if (trim_batch || write_session_rollback) {
                 expected_location = loc_kv.second;
             } else if (expected_locations != nullptr) {
                 const auto expected = expected_locations_by_id.find(location.id());
@@ -1596,12 +1609,17 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         Deletes().resources->RecordRetained("delete_in_progress", conflicts);
         if (trim) {
             admission_result.skipped = true;
+            KVCM_INTERVAL_LOG_WARN(10,
+                                   "Trim skipped active deletes, instance[%s] keys[%zu] conflicts[%zu]",
+                                   instance_id.c_str(),
+                                   block_keys.size(),
+                                   conflicts);
         }
         if (batch_cas_block_keys.empty()) {
             return admission_result;
         }
     }
-    if (!Deletes().Accepting(generation) || meta_manager_->GetMetaIndexer(instance_id) != indexer) {
+    if (generation && (!Deletes().Accepting(*generation) || meta_manager_->GetMetaIndexer(instance_id) != indexer)) {
         admission_result.result = MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
         return admission_result;
     }
@@ -1629,7 +1647,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                         admission_result.actual_task,
                         error_message,
                         batch_snapshots,
-                        trim_batch != nullptr || expected_locations != nullptr)) {
+                        trim_batch != nullptr || write_session_rollback || expected_locations != nullptr)) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_ERROR, StringUtil::FormatString("FillActualTask error: %s", error_message.c_str()));
         return admission_result;

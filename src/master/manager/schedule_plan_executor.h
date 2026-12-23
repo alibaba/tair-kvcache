@@ -137,7 +137,9 @@ struct CacheLocationDelRequest {
     std::optional<std::uint64_t> deferred_prune_generation;
     // GC keeps replays in a separate request with the full reader grace period.
     bool replay_deleting{false};
-    // Set on the admitted task. Only RemoveInstance owns a detached indexer.
+    // FinishWriteCache also aborts pending writes during shutdown, after admission is paused.
+    bool write_session_rollback{false};
+    // Set on admitted online tasks except direct write-session rollback and detached instance removal.
     std::optional<uint64_t> generation;
 };
 
@@ -223,6 +225,7 @@ public:
     bool IsLocationDeleteActive(const std::string &instance, int64_t key, const std::string &id) {
         return active_deletes_.Active(instance, key, id);
     }
+    bool HasActiveDeletes(const std::string &instance) { return active_deletes_.HasActiveDeletes(instance); }
     using DeleteBackendCache = std::unordered_map<std::string, std::shared_ptr<DataStorageBackend>>;
     bool CanReplayDelete(const CacheLocation &location,
                          DeleteBackendCache &backends,
@@ -335,7 +338,7 @@ private:
                           const std::vector<std::vector<std::string>> *target_location_ids,
                           const std::vector<std::vector<std::string>> *expected_location_values,
                           std::chrono::microseconds delay,
-                          uint64_t generation,
+                          std::optional<uint64_t> generation,
                           bool replay_deleting = false,
                           bool authoritative_read = false,
                           const FreeBusyTask *free_busy = nullptr,

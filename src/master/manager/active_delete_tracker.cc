@@ -12,7 +12,7 @@ size_t ActiveDeleteTracker::ShardIndex(const std::string &instance, int64_t key)
 }
 
 ActiveDeleteTracker::Slot *ActiveDeleteTracker::Block::Find(const std::string &id) {
-    if (first.id == id) {
+    if (first.id == id && first.occupied()) {
         return &first;
     }
     for (auto &slot : extra) {
@@ -24,7 +24,7 @@ ActiveDeleteTracker::Slot *ActiveDeleteTracker::Block::Find(const std::string &i
 }
 
 ActiveDeleteTracker::Slot &ActiveDeleteTracker::Block::Insert(const std::string &id) {
-    auto &slot = first.id.empty() ? first : *extra.emplace_back(std::make_unique<Slot>());
+    auto &slot = first.occupied() ? *extra.emplace_back(std::make_unique<Slot>()) : first;
     slot.id = id;
     return slot;
 }
@@ -46,6 +46,16 @@ bool ActiveDeleteTracker::Active(const std::string &instance, int64_t key, const
     }
     const auto block = it->second.find(key);
     return block != it->second.end() && block->second.Find(id);
+}
+
+bool ActiveDeleteTracker::HasActiveDeletes(const std::string &instance) {
+    for (auto &shard : shards_) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (shard.instances.count(instance)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ActiveDeleteTracker::Lease::Lease(ActiveDeleteTracker &tracker, const std::string &instance)
@@ -92,8 +102,11 @@ size_t ActiveDeleteTracker::Lease::Acquire(KeyVector &keys,
     refs_.resize(total);
     size_t conflicts = 0;
     VisitShards([&](Blocks &blocks, Row &row) {
-        auto &block = blocks[row.key];
         auto &candidates = tasks[row.index];
+        if (candidates.empty()) {
+            return;
+        }
+        auto &block = blocks[row.key];
         for (size_t j = 0; j < candidates.size(); ++j) {
             auto &task = candidates[j];
             const bool preparing = task.old_status != CLS_DELETING;
@@ -171,10 +184,10 @@ void ActiveDeleteTracker::Lease::Release(const std::vector<std::vector<ErrorCode
             if (!ref.preparing) {
                 --slot.deleting_count;
             }
-            if (!slot.preparing_count && !slot.deleting_count) {
+            if (!slot.occupied()) {
                 const auto it = blocks.find(row.key);
                 it->second.Erase(ref.slot);
-                if (it->second.first.id.empty() && it->second.extra.empty()) {
+                if (!it->second.first.occupied() && it->second.extra.empty()) {
                     blocks.erase(it);
                 }
             }

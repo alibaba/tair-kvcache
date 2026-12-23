@@ -19,6 +19,7 @@ class ActiveDeleteTracker {
         // A finished replica may be recreated under the same id before the
         // other storage groups finish. Each successful CAS owns one reference.
         uint32_t deleting_count = 0;
+        bool occupied() const { return preparing_count || deleting_count; }
     };
     struct Block {
         Slot first;
@@ -40,6 +41,8 @@ class ActiveDeleteTracker {
 
 public:
     bool Active(const std::string &instance, int64_t key, const std::string &id);
+    // Only used after RemoveInstance has detached the indexer.
+    bool HasActiveDeletes(const std::string &instance);
 
     class Lease {
     public:
