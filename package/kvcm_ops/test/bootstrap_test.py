@@ -160,6 +160,8 @@ class EnvironmentParsingTest(unittest.TestCase):
         })
 
         self.assertEqual(1000000000, config.quota_capacity)
+        self.assertEqual([{"storage_type": "ST_EVENT_REPORT_L1P5", "capacity": 1000000000}],
+                         config.new_group_quota().to_json_data()["quota_config"])
         self.assertEqual(512, config.max_instance_count)
         self.assertEqual("POLICY_LRU", config.reclaim_policy)
         self.assertEqual(0.8, config.reclaim_used_percentage)
@@ -530,10 +532,27 @@ class DesiredConfigurationTest(unittest.TestCase):
 
         self.assertEqual([PACE_NAME], group["storage_candidates"])
         self.assertEqual([L1P5_NAME, L2_NAME], group["event_report_storage_candidates"])
-        self.assertEqual(1000000000, group["quota"]["capacity"])
-        self.assertEqual("ST_TAIRMEMPOOL", group["quota"]["quota_config"][0]["storage_type"])
+        self.assertEqual({
+            "capacity": -1,
+            "quota_config": [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 1.0}],
+        }, group["quota"])
         self.assertEqual(PACE_NAME, group["cache_config"]["reclaim_strategy"]["storage_unique_name"])
         self.assertEqual("CPS_PREFER_TAIR_MEMPOOL", group["cache_config"]["data_storage_strategy"])
+
+    def test_pace_respects_explicit_quota_fields(self):
+        pace = json.dumps({"unique_name": PACE_NAME, "domain": "http://pace.example", "timeout": 5})
+        auto = {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.5}
+        cases = (
+            ({"quota_capacity": 123}, 123, [{"storage_type": "ST_TAIRMEMPOOL", "capacity": 123}]),
+            ({"quota_capacity": 0}, 0, [{"storage_type": "ST_TAIRMEMPOOL", "capacity": 0}]),
+            ({"quota_capacity": -1}, -1, []),
+            ({"quota_config": [auto]}, 1000000000, [auto]),
+            ({"quota_config": []}, 1000000000, []),
+        )
+        for fields, capacity, quotas in cases:
+            with self.subTest(fields=fields):
+                config = parse_environment({"KVCM_PACE_STORAGE": pace, "KVCM_INSTANCE_GROUP": group_env(**fields)})
+                self.assertEqual({"capacity": capacity, "quota_config": quotas}, config.new_group_quota().to_json_data())
 
     def test_explicit_meta_backend_flags_reach_created_and_reconciled_group(self):
         environ = dict(BASE_ENV)
