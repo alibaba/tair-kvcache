@@ -70,12 +70,17 @@ static const std::string DEFAULT_STARTUP_CONFIG = R"(
 bool StartupConfig::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_MACRO(rapid_value, "storage_config", storage_config_);
     KVCM_JSON_GET_MACRO(rapid_value, "instance_group", instance_group_);
+    KVCM_JSON_GET_DEFAULT_MACRO(
+        rapid_value, "bootstrap_instance", bootstrap_instance_, std::shared_ptr<InstanceInfo>{});
     return true;
 }
 
 void StartupConfig::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &writer) const noexcept {
     Put(writer, "storage_config", storage_config_);
     Put(writer, "instance_group", instance_group_);
+    if (bootstrap_instance_) {
+        Put(writer, "bootstrap_instance", bootstrap_instance_);
+    }
 }
 
 bool StartupConfig::Load(const std::string &path) {

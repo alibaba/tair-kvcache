@@ -55,6 +55,7 @@
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/types.h"
 #include "src/master/metrics/metrics_collector.h"
 #include "src/master/metrics/metrics_lifecycle.h"
@@ -849,6 +850,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         limits.initial_backoff_ms = cache_reclaimer_async_delete_config.free_busy_initial_backoff_ms;
         limits.retry_memory_bytes = cache_reclaimer_async_delete_config.free_busy_retry_memory_limit_bytes;
     }
+    const auto primary_epoch_provider = [guard = primary_epoch_guard_] { return guard->Capture(); };
     schedule_plan_executor_ = std::make_shared<SchedulePlanExecutor>(schedule_plan_executor_thread_count,
                                                                      meta_indexer_manager_,
                                                                      registry_manager_->data_storage_manager(),
@@ -863,6 +865,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         KVCM_LOG_ERROR("event_manager init failed");
     }
 
+    schedule_plan_executor_->SetPrimaryEpochProvider(primary_epoch_provider);
     migration_manager_ = std::make_shared<MigrationManager>(schedule_plan_executor_,
                                                             meta_indexer_manager_,
                                                             registry_manager_->data_storage_manager(),
@@ -873,6 +876,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // Invariant: migration_manager_ is always constructed here. Feature enablement is a per
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
+    migration_manager_->SetPrimaryEpochProvider(primary_epoch_provider);
 
     // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
     // 读热路径钩子只付一次 relaxed load）。它依赖 migration_manager_ 提交，构造顺序不可颠倒。
@@ -886,6 +890,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                                                                        schedule_plan_executor_,
                                                                        metrics_registry_,
                                                                        migration_manager_);
+    cache_garbage_collector_->SetPrimaryEpochProvider(primary_epoch_provider);
     if (cache_garbage_collector_->Validate() != EC_OK) {
         KVCM_LOG_ERROR("CacheManager init failed: invalid CacheGarbageCollector config");
         return false;
@@ -906,6 +911,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                                                         std::move(cache_reclaimer_async_delete_config),
                                                         migration_manager_,
                                                         group_lru_config);
+    cache_reclaimer_->SetPrimaryEpochProvider(primary_epoch_provider);
     if (cache_reclaimer_->Start() != EC_OK) {
         KVCM_LOG_ERROR("CacheManager init failed");
         return false;
@@ -993,6 +999,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
                                        const std::string & /*instance_group*/,
                                        const std::string &instance_id) {
     SPAN_TRACER(request_context);
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (primary_epoch == 0) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     InstanceRemovalGuard instance_removal_guard(*metrics_lifecycle_, instance_id);
     if (!instance_removal_guard.acquired()) {
         request_context->error_tracer()->AddErrorMsg("instance removal already in progress: " + instance_id);
@@ -1007,7 +1017,8 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Retire already removed persistent metadata; retry only the registry tail.
     if (registry_manager_->IsInstanceRemovalRetired(instance_id)) {
-        return registry_manager_->CompleteRemoveInstance(instance_id);
+        return PrimaryEpochIsCurrent(primary_epoch) ? registry_manager_->CompleteRemoveInstance(instance_id)
+                                                    : EC_SERVICE_NOT_LEADER;
     }
 
     // drain 活跃迁移 copy 后再 trim，避免 trim 与 backend copy 竞态。
@@ -1058,6 +1069,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
 
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     auto ec = registry_manager_->BeginRemoveInstance(request_context, instance_id);
     if (ec != EC_OK) {
         // A failed registry write may already have persisted the deletion
@@ -1087,6 +1101,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     lifecycle_guard.lock();
 
     InvalidateInstanceMetrics(instance_id);
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     if (!meta_indexer) {
@@ -1118,6 +1135,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     // cannot establish that an object's DMA stopped, so never free its remote
     // allocations here (including SERVING objects still held by readers).
     for (size_t trim_round = 1; !is_kv_meta && trim_round <= kMaxTrimRounds; ++trim_round) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            ec = EC_SERVICE_NOT_LEADER;
+            break;
+        }
         ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
         if (ec != EC_OK) {
             failure_reason = "trim cache";
@@ -1126,6 +1147,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         if (!WaitForOtherOwners(meta_indexer, /*timeout_seconds*/ 30)) {
             ec = EC_TIMEOUT;
             failure_reason = "indexer drain timeout";
+            break;
+        }
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            ec = EC_SERVICE_NOT_LEADER;
             break;
         }
 
@@ -1150,7 +1175,8 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
                 }
             }
             if (!empty_keys.empty()) {
-                ec = meta_indexer->Delete(request_context, empty_keys).ec;
+                ec = PrimaryEpochIsCurrent(primary_epoch) ? meta_indexer->Delete(request_context, empty_keys).ec
+                                                          : EC_SERVICE_NOT_LEADER;
                 deleted_empty_keys = ec == EC_OK;
             }
         }
@@ -1177,6 +1203,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         previous_residual = deleted_empty_keys ? std::nullopt : std::optional<KeyType>(remaining.front());
     }
 
+    if (ec == EC_OK && !PrimaryEpochIsCurrent(primary_epoch)) {
+        ec = EC_SERVICE_NOT_LEADER;
+    }
     if (ec == EC_OK) {
         ec = is_kv_meta ? meta_indexer->RetireKvMeta(request_context) : meta_indexer->Retire();
         failure_reason = "delete metadata";
@@ -1188,6 +1217,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
     if (ec != EC_OK) {
+        if (ec == EC_SERVICE_NOT_LEADER) {
+            failure_reason = "leadership changed";
+        }
         if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 ERROR, EC_ERROR, "remove instance failed: restore meta indexer, instance[%s]", instance_id.c_str());
@@ -1198,6 +1230,9 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     // Keep registration out until the tombstone and draining gate are retired.
     lifecycle_guard.lock();
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     ec = registry_manager_->CompleteRemoveInstance(instance_id);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: complete registry removal");
     PREFIX_LOG(INFO, "remove instance OK");
@@ -1253,11 +1288,12 @@ std::pair<ErrorCode, CacheMetaVecWrapper> CacheManager::GetCacheMeta(RequestCont
                                                                      const KeyVector &keys,
                                                                      const TokenIdsVector &tokens,
                                                                      const BlockMask &block_mask,
-                                                                     int32_t detail_level /*TODO*/) {
+                                                                     int32_t detail_level /*TODO*/,
+                                                                     MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(DEBUG, ec, CacheMetaVecWrapper, "get cache meta failed");
     std::vector<CacheLocationMap> location_maps;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchGetLocation);
@@ -1278,8 +1314,8 @@ std::pair<ErrorCode, CacheMetaVecWrapper> CacheManager::GetCacheMeta(RequestCont
     // 先临时只返回map里的第一个 location(不管是不是在serving状态), 将serving状态保存在meta里 这里现在非常 ugly
     CacheLocationVector cache_locations;
     std::vector<std::string> metas;
-    std::map<std::string, std::string> meta;
     for (CacheLocationMap &location_map : location_maps) {
+        std::map<std::string, std::string> meta;
         auto iter = location_map.begin();
         if (iter != location_map.end() && iter->second) {
             cache_locations.push_back(iter->second);
@@ -1474,11 +1510,12 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                                const TokenIdsVector &tokens,
                                const BlockMask &block_mask,
                                int32_t sw_size,
-                               const std::vector<std::string> &location_spec_names) {
+                               const std::vector<std::string> &location_spec_names,
+                               MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, CacheLocationViewVecWrapper, "check input or get meta searcher failed");
     if (query_type == QueryType::QT_UNSPECIFIED) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, CacheLocationViewVecWrapper, "unknown query type");
@@ -1504,7 +1541,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         query_keys,
         cache_locations,
         location_spec_names,
-        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
+        !replica && replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count actual hits (non-empty id), not total returned entries.
     // BatchGet/ReverseRollSW pad misses with empty CacheLocation objects.
@@ -1543,17 +1580,17 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
     // 也必须在下面 std::move(cache_locations) 交出所有权之前。钩子自身完全非阻塞。
     // 用真实候选而非 cache_locations：合并结果的 "_merged" id 在元数据里不存在，
     // 且 QT_PREFIX_MATCH 只返回命中前缀，与 query_keys 并不逐项对齐。
-    if (replication_trigger_) {
+    if (!replica && replication_trigger_) {
         replication_trigger_->OnCacheLocationBatchServed(instance_id, query_keys, source_candidates, trace_id);
     }
     FilterLocationSpecByName(cache_locations, location_spec_names);
 
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(
-        QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(
+            QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
         event_manager_->Publish(cache_get_event);
     }
     return {ec, CacheLocationViewVecWrapper(std::move(cache_locations))};
@@ -1662,11 +1699,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
                                          const BlockMask &block_mask,
                                          int32_t sw_size,
                                          const std::vector<std::string> &location_spec_names,
-                                         const std::vector<BackendSelector> &backend_selectors) {
+                                         const std::vector<BackendSelector> &backend_selectors,
+                                         MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, BatchLocationsView, "check input or get meta searcher failed");
     if (query_type != QueryType::QT_BATCH_GET) {
         request_context->error_tracer()->AddErrorMsg("GetCacheLocationsByBackend only supports QT_BATCH_GET");
@@ -1674,7 +1712,8 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
             WARN, EC_BADARGS, BatchLocationsView, "GetCacheLocationsByBackend only supports QT_BATCH_GET");
     }
 
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    auto policy =
+        replica ? std::make_unique<StaticWeightSLPolicy>() : genSelectLocationPolicy(request_context, instance_id);
     if (policy == nullptr) {
         request_context->error_tracer()->AddErrorMsg("gen select location policy failed");
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, BatchLocationsView, "gen select location policy failed");
@@ -1716,6 +1755,10 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     }
     std::unordered_set<DataStorageType> selected_backend_types;
     for (const auto &selector : backend_selectors) {
+        if (replica && IsEventReportStorageType(selector.backend_type)) {
+            request_context->error_tracer()->AddErrorMsg("event report visibility requires the leader");
+            return {EC_UNIMPLEMENTED, BatchLocationsView{}};
+        }
         const auto backend_index = ToIndex(selector.backend_type);
         if (selector.backend_type == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
             backend_index >= ToIndex(DataStorageType::COUNT)) {
@@ -1756,10 +1799,10 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
         backend_selectors,
         location_spec_names,
         block_mask,
-        GetRequestCheckLocDataExistFunc(instance_id),
-        GetCheckStorageLocationsExistFunc(),
+        replica ? CheckLocDataExistFunc{} : GetRequestCheckLocDataExistFunc(instance_id),
+        replica ? MetaSearcher::CheckStorageLocationsExistFunc{} : GetCheckStorageLocationsExistFunc(),
         instance_id,
-        replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
+        !replica && replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
     query_scope = ChronoScopeGuard{};
     // prefix_match_len: count keys with at least one hit (non-empty id).
     // Miss keys have empty CacheLocation objects with no id.
@@ -1790,7 +1833,7 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
     // 一样，必须在逐 key 的 FilterLocationSpecByName 之前（排空判定要看到完整的 spec
     // 集合），也必须在下面 std::move(key_locs) 交出所有权之前。钩子自身完全非阻塞。
     // 打标用合并前的真实候选：locations_per_key 里的 "_merged" id 无法回查源 location。
-    if (replication_trigger_) {
+    if (!replica && replication_trigger_) {
         replication_trigger_->OnCacheLocationBatchServed(instance_id, query_keys, source_candidates, trace_id);
     }
     if (!location_spec_names.empty()) {
@@ -1799,12 +1842,12 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
         }
     }
 
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(
-        QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(
+            QueryTypeToString(query_type), query_keys, tokens, block_mask, sw_size, location_spec_names);
         event_manager_->Publish(cache_get_event);
     }
 
@@ -1821,11 +1864,12 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
                                                                 QueryType query_type,
                                                                 const KeyVector &keys,
                                                                 const TokenIdsVector &tokens,
-                                                                int32_t sw_size) {
+                                                                int32_t sw_size,
+                                                                MetadataReplicaStore *replica) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
-    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens);
+    auto [ec, meta_searcher] = CheckInputAndGetMetaSearcher(request_context, instance_id, keys, tokens, replica);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, int64_t, "check input or get meta searcher failed");
     if (query_type == QueryType::QT_UNSPECIFIED) {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, int64_t, "unknown query type");
@@ -1873,11 +1917,11 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
     default:
         break;
     }
-    auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
-    cache_get_event->SetEventTriggerTime();
-    cache_get_event->set_trace_id(request_context->trace_id());
-    cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
-    if (event_manager_) {
+    if (!replica && event_manager_) {
+        auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
+        cache_get_event->SetEventTriggerTime();
+        cache_get_event->set_trace_id(request_context->trace_id());
+        cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
         event_manager_->Publish(cache_get_event);
     }
     return {ec, cache_location_len};
@@ -1916,6 +1960,10 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               const std::vector<std::string> &cache_key_metas,
                               const std::string &refresh_existing_key_meta) {
     SPAN_TRACER(request_context);
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (primary_epoch == 0) {
+        return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+    }
     if (const auto ec = CheckFixedBlockInstance(request_context, instance_id); ec != EC_OK) {
         return {ec, StartWriteCacheInfo{}};
     }
@@ -2049,6 +2097,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
     if (!refresh.keys.empty()) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+        }
         // Revalidate the live locations under the index lock before replacing their metadata.
         const auto refresh_ec =
             operation_indexer ? operation_indexer->UpdateCacheKeyMeta(request_context, refresh.keys, refresh.target).ec
@@ -2068,6 +2119,13 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         write_timeout_seconds = 10; // seconds
     } else {
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
+        // As in TrimCache, allow two batches per worker. Already allocated requests
+        // must still enqueue their rollback, so throttle before allocating more URIs.
+        const auto pending = meta_searcher->pending_write_rollbacks_.load(std::memory_order_relaxed);
+        if (pending != 0 && pending >= 2 * schedule_plan_executor_->GetWorkerCount()) {
+            request_context->error_tracer()->AddErrorMsg("write rollback backlog full");
+            return {EC_OUT_OF_LIMIT, StartWriteCacheInfo{}};
+        }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, GenWriteLocation);
         std::vector<std::string_view> new_key_metas;
         if (!cache_key_metas.empty()) {
@@ -2078,6 +2136,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 }
             }
         }
+        using Clock = std::chrono::steady_clock;
+        const bool sample = !trace_id.empty() && std::hash<std::string>{}(trace_id) % 1024 == 0;
+        const auto allocate_begin = sample ? Clock::now() : Clock::time_point{};
         ec = GenWriteLocation(request_context,
                               instance_id,
                               new_keys,
@@ -2087,14 +2148,38 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               target_storage_type,
                               excluded_storage_types,
                               new_key_metas);
+        const auto allocate_end = sample ? Clock::now() : Clock::time_point{};
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+        }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
+        const auto index_begin = sample ? Clock::now() : Clock::time_point{};
         ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
+        if (sample) {
+            using Micros = std::chrono::microseconds;
+            const auto index_us = std::chrono::duration_cast<Micros>(Clock::now() - index_begin).count();
+            const auto allocate_us = std::chrono::duration_cast<Micros>(allocate_end - allocate_begin).count();
+            PREFIX_LOG(INFO,
+                       "StartWriteCache request_id[%s] keys[%zu] new_keys[%zu] allocate_us[%ld] index_us[%ld] ec[%d]",
+                       request_context->request_id().c_str(),
+                       query_keys.size(),
+                       new_keys.size(),
+                       allocate_us,
+                       index_us,
+                       ec);
+        }
         if (ec != EC_OK) {
-            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
+            RollbackAddLocations(request_context,
+                                 instance_id,
+                                 meta_searcher,
+                                 std::move(new_keys),
+                                 std::move(new_locations),
+                                 add_results,
+                                 primary_epoch);
         } else {
             location_ids.reserve(add_results.size());
             for (const auto &add_result : add_results) {
@@ -2115,6 +2200,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             write_location_spec_names.insert(location->SpecName(i));
         }
     }
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+    }
     write_location_manager_->Put(
         write_session_id,
         instance_id,
@@ -2122,8 +2210,11 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this, trace_id, instance_id, write_session_id](
+        [this, trace_id, instance_id, write_session_id, primary_epoch](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
+            if (!PrimaryEpochIsCurrent(primary_epoch)) {
+                return;
+            }
             RequestContext temp_request_context(trace_id + "_timeout_callback");
             BlockMaskOffset succeed_block = 0;
             auto ec = this->FinishWriteCache(
@@ -2148,11 +2239,27 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                 CacheLocationViewVecWrapper(std::move(new_locations)))};
 }
 
+struct CacheManager::WriteRollback {
+    explicit WriteRollback(std::shared_ptr<MetaSearcher> owner) : searcher(std::move(owner)) {
+        searcher->pending_write_rollbacks_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~WriteRollback() { searcher->pending_write_rollbacks_.fetch_sub(1, std::memory_order_relaxed); }
+    WriteRollback(const WriteRollback &) = delete;
+    WriteRollback &operator=(const WriteRollback &) = delete;
+
+    std::shared_ptr<MetaSearcher> searcher;
+    KeyVector keys;
+    CacheLocationVector locations;
+    MetaSearcher::AddLocationRollbackPlan plan;
+};
+
 void CacheManager::RollbackAddLocations(RequestContext *request_context,
                                         const std::string &instance_id,
-                                        const KeyVector &keys,
-                                        const CacheLocationVector &locations,
-                                        const std::vector<MetaSearcher::AddLocationResult> &add_results) {
+                                        const std::shared_ptr<MetaSearcher> &searcher,
+                                        KeyVector keys,
+                                        CacheLocationVector locations,
+                                        const std::vector<MetaSearcher::AddLocationResult> &add_results,
+                                        uint64_t primary_epoch) {
     const std::string &trace_id = request_context->trace_id();
     if (keys.size() != locations.size() || keys.size() != add_results.size()) {
         PREFIX_LOG(ERROR,
@@ -2162,34 +2269,87 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
                    add_results.size());
         return;
     }
-
-    auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return;
+    }
+    const auto &indexer = searcher->meta_indexer_;
+    const bool defer = indexer->ShouldDeferRollbackSync();
     MetaSearcher::AddLocationRollbackPlan plan;
-    if (!meta_searcher) {
-        // 无元数据访问时无法 reconcile uncertain 项，只能保留其 URI；但
-        // confirmed-success 与无 ID 项的清理不依赖元数据，照常执行。
-        const size_t uncertain_count = MetaSearcher::ClassifyAddLocationRollback(keys, add_results, plan);
-        PREFIX_LOG(ERROR,
-                   "rollback add locations without meta searcher: uncertain URIs retained, uncertain_count[%lu], "
-                   "key_count[%lu]",
-                   uncertain_count,
-                   keys.size());
-    } else if (meta_searcher->ReconcileAddLocationRollback(request_context, keys, add_results, plan) != EC_OK) {
+    if (searcher->PrepareAddLocationRollback(request_context, keys, add_results, plan) != EC_OK) {
         PREFIX_LOG(ERROR, "rollback add locations reconcile failed, key_count[%lu]", keys.size());
         return;
     }
-
-    // 已成功写入元数据的 location 复用标准删除流水线：标记 DELETING、Sync、删 URI、删元数据。
-    if (!plan.pipeline_keys.empty()) {
-        CacheLocationDelRequest metadata_rollback{.instance_id = instance_id, .delay = std::chrono::seconds(0)};
-        metadata_rollback.block_keys = plan.pipeline_keys;
-        metadata_rollback.location_ids.reserve(plan.pipeline_location_ids.size());
-        for (const auto &location_id : plan.pipeline_location_ids) {
-            metadata_rollback.location_ids.push_back({location_id});
-        }
-        reclaimer_task_supervisor_->Submit(trace_id, std::move(metadata_rollback));
+    if (!defer) {
+        searcher->SyncAddLocationRollback(request_context, keys, plan);
+    }
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return;
+    }
+    CacheLocationDelRequest rollback{.instance_id = instance_id, .block_keys = std::move(plan.pipeline_keys)};
+    rollback.location_ids.reserve(plan.pipeline_location_ids.size());
+    for (const auto &location_id : plan.pipeline_location_ids) {
+        rollback.location_ids.push_back({location_id});
     }
 
+    const auto storage = registry_manager_->data_storage_manager();
+    if (!defer) {
+        if (!rollback.block_keys.empty()) {
+            reclaimer_task_supervisor_->Submit(trace_id, std::move(rollback));
+        }
+        DeleteRollbackUris(request_context,
+                           instance_id,
+                           keys,
+                           locations,
+                           plan.direct_delete_indices,
+                           storage,
+                           *primary_epoch_guard_,
+                           primary_epoch);
+        return;
+    }
+
+    // Keep the original searcher through cancellation or the final URI delete.
+    // The executor copies callbacks on dequeue, so move the batch only once.
+    auto batch = std::make_shared<WriteRollback>(searcher);
+    batch->keys = std::move(keys);
+    batch->locations = std::move(locations);
+    batch->plan.direct_delete_indices = std::move(plan.direct_delete_indices);
+    batch->plan.pending_sync_indices = std::move(plan.pending_sync_indices);
+    batch->plan.pending_sync_ids = std::move(plan.pending_sync_ids);
+    auto cleanup = [batch,
+                    instance_id,
+                    trace_id,
+                    storage,
+                    manager = meta_indexer_manager_,
+                    guard = primary_epoch_guard_,
+                    primary_epoch] {
+        RequestContext context(trace_id);
+        batch->searcher->SyncAddLocationRollback(&context, batch->keys, batch->plan);
+        if (manager->GetMetaIndexer(instance_id) != batch->searcher->meta_indexer_) {
+            return;
+        }
+        DeleteRollbackUris(&context,
+                           instance_id,
+                           batch->keys,
+                           batch->locations,
+                           batch->plan.direct_delete_indices,
+                           storage,
+                           *guard,
+                           primary_epoch);
+    };
+    if (!schedule_plan_executor_->SubmitWriteRollback(primary_epoch, indexer, rollback, std::move(cleanup))) {
+        PREFIX_LOG(WARN, "failed to schedule write rollback, key_count[%zu]", batch->keys.size());
+    }
+}
+
+void CacheManager::DeleteRollbackUris(RequestContext *request_context,
+                                      const std::string &instance_id,
+                                      const KeyVector &keys,
+                                      const CacheLocationVector &locations,
+                                      const std::vector<size_t> &indices,
+                                      const std::shared_ptr<DataStorageManager> &storage,
+                                      const PrimaryEpochGuard &guard,
+                                      uint64_t primary_epoch) {
+    const std::string &trace_id = request_context->trace_id();
     std::map<std::string, std::vector<DataStorageUri>> direct_delete_uris;
     auto queue_uri_delete = [&](size_t index) {
         if (!locations[index]) {
@@ -2211,21 +2371,23 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
             direct_delete_uris[uri.GetHostName()].push_back(std::move(uri));
         }
     };
-    for (const size_t index : plan.direct_delete_indices) {
+    for (const size_t index : indices) {
         queue_uri_delete(index);
     }
     if (direct_delete_uris.empty()) {
         return;
     }
 
-    auto data_storage_manager = registry_manager_->data_storage_manager();
-    if (!data_storage_manager) {
+    if (!storage) {
         PREFIX_LOG(ERROR, "rollback add locations failed: data storage manager not found");
         return;
     }
     // 已确认元数据无引用的项直接释放其已分配 URI。
     for (const auto &[storage_name, uris] : direct_delete_uris) {
-        const auto delete_results = data_storage_manager->Delete(request_context, storage_name, uris, nullptr);
+        if (!guard.IsCurrent(primary_epoch)) {
+            return;
+        }
+        const auto delete_results = storage->Delete(request_context, storage_name, uris, nullptr);
         if (delete_results.size() != uris.size()) {
             PREFIX_LOG(WARN,
                        "rollback data uri result size mismatch, storage[%s], expect[%lu], actual[%lu]",
@@ -2506,6 +2668,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     const std::string &trace_id = request_context->trace_id();
     RETURN_IF_EC_NOT_OK(CheckFixedBlockInstance(request_context, instance_id));
 
+    const auto primary_epoch = CapturePrimaryEpoch();
     // A Trim keeps its original submission window across all pages, even during a group update.
     const auto &admission = schedule_plan_executor_->Deletes();
     bool adaptive = false;
@@ -2523,7 +2686,7 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     bool stop_submit = false;
     std::string cursor = SCAN_BASE_CURSOR;
     do {
-        if (!detached_indexer && !admission.Accepting(generation)) {
+        if (!PrimaryEpochIsCurrent(primary_epoch) || (!detached_indexer && !admission.Accepting(generation))) {
             has_error = true;
             break;
         }
@@ -2591,7 +2754,8 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     if (!synced) {
         PREFIX_LOG(WARN, "trim cache metadata sync failed");
     }
-    if (has_error || !synced || (!detached_indexer && !admission.Accepting(generation))) {
+    if (has_error || !synced || !PrimaryEpochIsCurrent(primary_epoch) ||
+        (!detached_indexer && !admission.Accepting(generation))) {
         return EC_ERROR;
     }
 
@@ -2633,6 +2797,46 @@ void CacheManager::StartReplicationTrigger() {
 void CacheManager::StopReplicationTrigger() {
     if (replication_trigger_) {
         replication_trigger_->Stop();
+    }
+}
+
+void CacheManager::SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+    primary_epoch_guard_->SetProvider(std::move(provider));
+}
+
+uint64_t CacheManager::CapturePrimaryEpoch() const noexcept { return primary_epoch_guard_->Capture(); }
+
+bool CacheManager::PrimaryEpochIsCurrent(uint64_t epoch) const noexcept {
+    return primary_epoch_guard_->IsCurrent(epoch);
+}
+
+bool CacheManager::SetPrimaryTasksPaused(bool paused) {
+    const bool expiration_idle = write_location_manager_->SetExpirationPaused(paused);
+    const bool workers_idle = schedule_plan_executor_->SetWorkersPaused(paused);
+    return expiration_idle && workers_idle;
+}
+
+void CacheManager::StopPrimaryCallbacks() {
+    StopRecoverRetryLoop();
+    ClearEventCleanupCallbacks();
+    DeactivateEventCleanupCallbacks();
+    if (write_location_manager_) {
+        write_location_manager_->Stop();
+    }
+}
+
+ErrorCode CacheManager::ResumePrimaryCallbacks() {
+    try {
+        if (!write_location_manager_) {
+            return EC_ERROR;
+        }
+        write_location_manager_->Stop();
+        write_location_manager_->ClearSessionsWithoutCallbacks();
+        write_location_manager_->Start();
+        ActivateEventCleanupCallbacks();
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
     }
 }
 
@@ -4155,6 +4359,10 @@ private:
                         return;
                     }
                     const uint64_t callback_epoch = callback_state->epoch;
+                    const auto primary_epoch = manager->CapturePrimaryEpoch();
+                    if (!manager->PrimaryEpochIsCurrent(primary_epoch)) {
+                        return;
+                    }
                     std::shared_ptr<EventReportBackend> cleanup_backend = weak_backend.lock();
                     if (!cleanup_backend) {
                         return;
@@ -4166,9 +4374,11 @@ private:
                                           requested_type_ = requested_type_,
                                           cleanup_backend,
                                           callback_state,
-                                          callback_epoch] {
+                                          callback_epoch,
+                                          primary_epoch] {
                         std::shared_lock<std::shared_mutex> task_lease(callback_state->mutex);
-                        if (!callback_state->accepting || callback_state->epoch != callback_epoch) {
+                        if (!callback_state->accepting || callback_state->epoch != callback_epoch ||
+                            !manager->PrimaryEpochIsCurrent(primary_epoch)) {
                             return;
                         }
                         manager->CleanupHostLocations(
@@ -5304,6 +5514,7 @@ private:
                 snapshot_attempt_->Abort();
             } else if (!event_report_gc_cleanup_ && manager_.schedule_plan_executor_) {
                 const std::shared_ptr<EventReportBackend> cleanup_backend = event_backend_;
+                const auto primary_epoch = manager_.CapturePrimaryEpoch();
                 const std::shared_ptr<EventCleanupCallbackState> cleanup_state = manager_.event_cleanup_callback_state_;
                 uint64_t cleanup_epoch = 0;
                 {
@@ -5321,9 +5532,11 @@ private:
                          requested_type_ = requested_type_,
                          cleanup_backend,
                          cleanup_state,
-                         cleanup_epoch] {
+                         cleanup_epoch,
+                         primary_epoch] {
                             std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
-                            if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
+                            if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch ||
+                                !manager->PrimaryEpochIsCurrent(primary_epoch)) {
                                 return;
                             }
                             const ErrorCode cleanup_ec = manager->CleanupStaleSnapshotLocations(reporter_key_,
@@ -5361,6 +5574,7 @@ private:
                     // no per-event scan task is submitted.
                     cleanup_mode = "periodic_gc";
                 } else {
+                    const auto primary_epoch = manager_.CapturePrimaryEpoch();
                     const std::shared_ptr<EventCleanupCallbackState> cleanup_state =
                         manager_.event_cleanup_callback_state_;
                     uint64_t cleanup_epoch = 0;
@@ -5377,9 +5591,11 @@ private:
                                           requested_type_ = requested_type_,
                                           event_backend_ = event_backend_,
                                           cleanup_state,
-                                          cleanup_epoch] {
+                                          cleanup_epoch,
+                                          primary_epoch] {
                         std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
-                        if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
+                        if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch ||
+                            !manager->PrimaryEpochIsCurrent(primary_epoch)) {
                             return;
                         }
                         manager->CleanupHostLocations(
@@ -5615,6 +5831,10 @@ void CacheManager::CleanupHostLocations(const std::string &instance_id,
                                         uint64_t cleanup_generation,
                                         DataStorageType storage_type,
                                         const std::shared_ptr<EventReportBackend> &expected_backend) {
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return;
+    }
     if (!IsCurrentEventReportBackend(registry_manager_, instance_id, storage_type, expected_backend)) {
         KVCM_LOG_INFO("CleanupHostLocations: skipping stale backend incarnation for host [%s] instance [%s]",
                       host_ip_port.c_str(),
@@ -5643,9 +5863,11 @@ void CacheManager::CleanupHostLocations(const std::string &instance_id,
     RequestContext cleanup_ctx("cleanup_host_" + host_ip_port);
     const std::string host_suffix = event_backend->HostSuffix(host_ip_port);
 
-    auto backend_is_current = [registry_manager = registry_manager_, instance_id, storage_type, event_backend] {
-        return IsCurrentEventReportBackend(registry_manager, instance_id, storage_type, event_backend);
-    };
+    auto backend_is_current =
+        [this, primary_epoch, registry_manager = registry_manager_, instance_id, storage_type, event_backend] {
+            return PrimaryEpochIsCurrent(primary_epoch) &&
+                   IsCurrentEventReportBackend(registry_manager, instance_id, storage_type, event_backend);
+        };
     auto abort_if_reregistered =
         [event_backend, instance_id, host_ip_port, cleanup_generation, backend_is_current]() -> bool {
         return !backend_is_current() ||
@@ -5688,6 +5910,10 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
                                                       const std::shared_ptr<EventReportBackend> &event_backend,
                                                       uint64_t snapshot_attempt_epoch,
                                                       uint64_t lifecycle_generation) {
+    const auto primary_epoch = CapturePrimaryEpoch();
+    if (!PrimaryEpochIsCurrent(primary_epoch)) {
+        return EC_OK;
+    }
     if (!IsCurrentEventReportBackend(registry_manager_, reporter_key.instance_id, storage_type, event_backend)) {
         return EC_OK;
     }
@@ -5706,8 +5932,11 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
 
     const auto scan_begin = std::chrono::steady_clock::now();
     RequestContext cleanup_ctx("reclaim_snapshot_" + reporter_key.host_ip_port);
-    auto should_delete = [event_backend, reporter_key, snapshot_attempt_epoch](
+    auto should_delete = [this, primary_epoch, event_backend, reporter_key, snapshot_attempt_epoch](
                              int64_t, const std::string &location_id, const CacheLocation &location) {
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return false;
+        }
         if (snapshot_attempt_epoch != 0 &&
             event_backend->GetSnapshotAttemptEpoch(reporter_key) != snapshot_attempt_epoch) {
             return false;
@@ -5719,9 +5948,11 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
                IsSnapshotLocationStaleForCleanup(
                    event_backend.get(), reporter_key.instance_id, location, /*preserve_in_flight=*/true);
     };
-    auto backend_is_current = [registry_manager = registry_manager_, reporter_key, storage_type, event_backend] {
-        return IsCurrentEventReportBackend(registry_manager, reporter_key.instance_id, storage_type, event_backend);
-    };
+    auto backend_is_current =
+        [this, primary_epoch, registry_manager = registry_manager_, reporter_key, storage_type, event_backend] {
+            return PrimaryEpochIsCurrent(primary_epoch) &&
+                   IsCurrentEventReportBackend(registry_manager, reporter_key.instance_id, storage_type, event_backend);
+        };
     auto should_abort = [event_backend, reporter_key, snapshot_attempt_epoch, backend_is_current] {
         return !backend_is_current() || (snapshot_attempt_epoch != 0 && event_backend->GetSnapshotAttemptEpoch(
                                                                             reporter_key) != snapshot_attempt_epoch);
@@ -5809,9 +6040,23 @@ std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>
 CacheManager::CheckInputAndGetMetaSearcher(RequestContext *request_context,
                                            const std::string &instance_id,
                                            const KeyVector &keys,
-                                           const TokenIdsVector &tokens) const {
+                                           const TokenIdsVector &tokens,
+                                           MetadataReplicaStore *replica) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
+    if (replica) {
+        if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
+            return {EC_SERVICE_NOT_LEADER, nullptr};
+        }
+        const auto instance = registry_manager_->GetInstanceInfo(request_context, instance_id);
+        if (!instance || IsKvMetaInstance(*instance)) {
+            return {EC_INSTANCE_NOT_EXIST, nullptr};
+        }
+        if (keys.empty() && tokens.empty()) {
+            return {EC_BADARGS, nullptr};
+        }
+        return {EC_OK, std::shared_ptr<MetaSearcher>(new MetaSearcher(*replica, instance_id))};
+    }
     auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
     if (!meta_searcher) {
         PREFIX_LOG(WARN, "meta searcher not found");
@@ -5899,15 +6144,16 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
                                                     LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
-    auto policy = genSelectLocationPolicy(request_context, instance_id);
+    const bool replica = meta_searcher->replica_ != nullptr;
+    auto policy =
+        replica ? std::make_unique<StaticWeightSLPolicy>() : genSelectLocationPolicy(request_context, instance_id);
     if (policy == nullptr) {
         return EC_ERROR;
     }
-    const auto check_loc_data_exist = GetRequestCheckLocDataExistFunc(instance_id);
-    const auto check_storage_locations_exist = GetCheckStorageLocationsExistFunc();
-    // 仅 GetCacheLocation 传入收集器；其它入口（如 GetCacheLocationLen）为空，
-    // 查询函数据此跳过真实候选收集。
-    LocationsPerKey *source_candidates = out_source_candidates;
+    const auto check_loc_data_exist = replica ? CheckLocDataExistFunc{} : GetRequestCheckLocDataExistFunc(instance_id);
+    const auto check_storage_locations_exist =
+        replica ? MetaSearcher::CheckStorageLocationsExistFunc{} : GetCheckStorageLocationsExistFunc();
+    LocationsPerKey *source_candidates = replica ? nullptr : out_source_candidates;
     ErrorCode ec = EC_ERROR;
     switch (query_type) {
     case QueryType::QT_BATCH_GET: {
@@ -5934,7 +6180,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
         break;
     }
     case QueryType::QT_REVERSE_ROLL_SW_MATCH: {
-        if (keys.size() < sw_size || sw_size < 0) {
+        if (sw_size <= 0 || keys.size() < static_cast<size_t>(sw_size)) {
             request_context->error_tracer()->AddErrorMsg("QT_REVERSE_ROLL_SW_MATCH bad args");
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "bad keys size: %zu, %d", keys.size(), sw_size);
         }
@@ -5950,7 +6196,7 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
         break;
     }
     default:
-        assert(false);
+        return EC_BADARGS;
     }
     if (ec == EC_OK && query_type != QueryType::QT_PREFIX_MATCH) {
         auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
@@ -5962,6 +6208,168 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
         FillEmptyLocationSpecs(instance_info, spec_name_ids, cache_locations);
     }
     return ec;
+}
+
+ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
+                                           bool verify_persistent_catalog) const {
+    if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
+        return EC_TIMEOUT;
+    }
+    if (origins.empty() || !registry_manager_->ListRemovingInstanceInfos().empty()) {
+        return EC_MISMATCH;
+    }
+    RequestContext context("validate-hot-replica");
+    const auto [groups_ec, groups] = registry_manager_->ListInstanceGroup(&context);
+    if (groups_ec != EC_OK) {
+        return groups_ec;
+    }
+    std::map<std::string, std::shared_ptr<const InstanceInfo>> instances;
+    for (const auto &group : groups) {
+        const auto [ec, registered] = registry_manager_->ListInstanceInfo(&context, group->name());
+        if (ec != EC_OK) {
+            return ec;
+        }
+        for (const auto &instance : registered) {
+            if (!instance || !instances.emplace(instance->instance_id(), instance).second) {
+                return EC_MISMATCH;
+            }
+        }
+    }
+    if (instances.size() != origins.size()) {
+        return EC_MISMATCH;
+    }
+    if (verify_persistent_catalog) {
+        RegistryManager::InstanceCatalog persisted_instances;
+        RegistryManager::GroupCatalog persisted_groups;
+        std::map<std::string, StorageConfig> persisted_storages;
+        const auto ec = registry_manager_->ReadPersistentInstanceCatalog(
+            persisted_instances, persisted_groups, &persisted_storages);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        if (persisted_instances.size() != instances.size() || persisted_groups.size() != groups.size()) {
+            return EC_MISMATCH;
+        }
+        for (const auto &group : groups) {
+            const auto found = persisted_groups.find(group->name());
+            if (found == persisted_groups.end() || found->second->ToJsonString() != group->ToJsonString()) {
+                return EC_MISMATCH;
+            }
+        }
+        for (const auto &[id, instance] : instances) {
+            const auto found = persisted_instances.find(id);
+            if (found == persisted_instances.end() || found->second->ToJsonString() != instance->ToJsonString()) {
+                return EC_MISMATCH;
+            }
+        }
+        const auto [storage_ec, storages] = registry_manager_->ListStorage(&context);
+        if (storage_ec != EC_OK || storages.size() != persisted_storages.size()) {
+            return storage_ec == EC_OK ? EC_MISMATCH : storage_ec;
+        }
+        for (const auto &storage : storages) {
+            const auto found = persisted_storages.find(storage.global_unique_name());
+            if (found == persisted_storages.end() || found->second.ToJsonString() != storage.ToJsonString()) {
+                return EC_MISMATCH;
+            }
+        }
+    }
+    std::unordered_set<std::string> seen;
+    const auto &source = origins.front();
+    for (const auto &origin : origins) {
+        const auto found = instances.find(origin.instance_id);
+        if (found == instances.end() || !seen.insert(origin.instance_id).second || origin.group_id.empty() ||
+            origin.source_id.empty() || origin.history_id.empty() || origin.instance_generation.empty() ||
+            origin.baseline_id.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
+            origin.hash_version != 1 || origin.registration_fingerprint.empty() || origin.group_id != source.group_id ||
+            origin.source_id != source.source_id || origin.history_id != source.history_id ||
+            origin.baseline_id != source.baseline_id || origin.leader_epoch != source.leader_epoch) {
+            return EC_MISMATCH;
+        }
+        const auto &instance = found->second;
+        const auto group = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
+        const auto cache = group ? group->cache_config() : nullptr;
+        const auto config = cache ? cache->meta_indexer_config() : nullptr;
+        const auto storage = config ? config->GetMetaStorageBackendConfig() : nullptr;
+        if (!storage || IsKvMetaInstance(*instance) || storage->GetStorageType() != META_CACHED_BACKEND_TYPE_STR ||
+            !storage->GetMemoryPrimary()) {
+            return EC_CONFIG_ERROR;
+        }
+        const auto uri = StandardUri::FromUri(storage->GetStorageUri());
+        if (!uri.Valid() || uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR ||
+            (!uri.GetParam("cache_type").empty() && uri.GetParam("cache_type") != META_LOCAL_BACKEND_TYPE_STR) ||
+            origin.registration_fingerprint != MetaIndexerManager::RegistrationFingerprint(*instance, *config)) {
+            return EC_MISMATCH;
+        }
+    }
+    return EC_OK;
+}
+
+ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
+                                        const std::vector<MetadataReplicationOrigin> &origins,
+                                        bool *fully_adopted) {
+    if (fully_adopted) {
+        *fully_adopted = false;
+    }
+    std::lock_guard recover_guard(recover_run_mutex_);
+    auto ec = ValidateHotReplica(origins, true);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    if (meta_indexer_manager_->GetIndexerSize() != 0) {
+        return EC_EXIST;
+    }
+    std::vector<MetadataReplicationOrigin> current;
+    ec = store.GetHotOrigins(current);
+    if (ec != EC_OK || current.size() != origins.size()) {
+        return ec == EC_OK ? EC_MISMATCH : ec;
+    }
+    std::map<std::string, MetadataReplicationOrigin> expected;
+    for (const auto &origin : origins) {
+        expected.emplace(origin.instance_id, origin);
+    }
+    for (const auto &origin : current) {
+        const auto found = expected.find(origin.instance_id);
+        if (found == expected.end()) {
+            return EC_MISMATCH;
+        }
+        const auto &match = found->second;
+        if (origin.source_id != match.source_id || origin.history_id != match.history_id ||
+            origin.instance_generation != match.instance_generation || origin.leader_epoch != match.leader_epoch ||
+            origin.group_id != match.group_id || origin.baseline_id != match.baseline_id ||
+            origin.lane_count != match.lane_count || origin.hash_version != match.hash_version ||
+            origin.registration_fingerprint != match.registration_fingerprint) {
+            return EC_MISMATCH;
+        }
+    }
+    RequestContext context("adopt-hot-replica");
+    for (const auto &origin : origins) {
+        const auto instance = registry_manager_->GetInstanceInfo(&context, origin.instance_id);
+        const auto group =
+            instance ? registry_manager_->GetInstanceGroupConfig(instance->instance_group_name()) : nullptr;
+        if (!group || !group->cache_config()) {
+            return EC_MISMATCH;
+        }
+        pending_hot_runtimes_.push_back(std::make_unique<MetadataStoreRuntime>());
+        auto &runtime = *pending_hot_runtimes_.back();
+        ec = store.TakeHotRuntime(origin.instance_id, runtime);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        ec = meta_indexer_manager_->AdoptHotMetaIndexer(
+            group->cache_config()->meta_indexer_config(), group->revisit_interval_buckets(), instance, runtime);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        pending_hot_runtimes_.pop_back();
+        ec = TryCreateMetaSearcher(&context, origin.instance_id);
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    if (fully_adopted) {
+        *fully_adopted = true;
+    }
+    return ValidateHotReplica(origins, true);
 }
 
 ErrorCode CacheManager::DoRecoverOnce() {
@@ -6132,7 +6540,16 @@ void CacheManager::ActivateEventCleanupCallbacks() {
         return;
     }
     std::unique_lock<std::shared_mutex> callback_fence(event_cleanup_callback_state_->mutex);
-    event_cleanup_callback_state_->accepting = true;
+    event_cleanup_callback_state_->accepting = !event_cleanup_callback_state_->suspended;
+}
+
+void CacheManager::SuspendEventCleanupCallbacks(bool suspended) {
+    std::unique_lock<std::shared_mutex> callback_fence(event_cleanup_callback_state_->mutex);
+    event_cleanup_callback_state_->suspended = suspended;
+    event_cleanup_callback_state_->accepting = !suspended;
+    if (suspended) {
+        ++event_cleanup_callback_state_->epoch;
+    }
 }
 
 ErrorCode CacheManager::DoCleanup() {
@@ -6179,6 +6596,7 @@ ErrorCode CacheManager::DoCleanup() {
     if (meta_indexer_manager_) {
         meta_indexer_manager_->DoCleanup();
     }
+    pending_hot_runtimes_.clear();
     if (metrics_recorder_) {
         metrics_recorder_->DoCleanup();
     }
@@ -6669,6 +7087,10 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
                                const std::vector<std::vector<std::string>> &loc_ids,
                                const std::vector<std::vector<std::string>> &expected_location_values,
                                bool metadata_only) -> void {
+        const auto primary_epoch = CapturePrimaryEpoch();
+        if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            return;
+        }
         CacheLocationDelRequest request;
         request.instance_id = instance_id;
         request.delay = std::chrono::seconds(0);
@@ -6676,7 +7098,7 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
-        if (reclaimer_task_supervisor_) {
+        if (reclaimer_task_supervisor_ && PrimaryEpochIsCurrent(primary_epoch)) {
             reclaimer_task_supervisor_->Submit(instance_id, std::move(request));
             KVCM_LOG_DEBUG("meta data del request submitted to reclaimer supervisor");
         } else {

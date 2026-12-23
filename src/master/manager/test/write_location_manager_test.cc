@@ -1,3 +1,5 @@
+#include <future>
+
 #include "src/master/common/unittest.h"
 #include "src/master/manager/write_location_manager.h"
 
@@ -108,6 +110,30 @@ TEST_F(WriteLocationManagerTest, ExpireLoopTest) {
     ASSERT_EQ(1, manager_.ExpireSize());
     std::this_thread::sleep_for(std::chrono::seconds(6));
     ASSERT_EQ(0, manager_.ExpireSize());
+}
+
+TEST_F(WriteLocationManagerTest, HandoffRetainsExpiredSessionAndDrainsInFlightCallback) {
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto expired = entered->get_future();
+    std::promise<void> release;
+    auto resumed = release.get_future().share();
+    manager_.Put("session", {1}, {"location"}, 0, [entered, resumed](WriteLocationInfoPtr) {
+        entered->set_value();
+        resumed.wait();
+    });
+    ASSERT_TRUE(manager_.SetExpirationPaused(true));
+    manager_.Start();
+    EXPECT_EQ(std::future_status::timeout, expired.wait_for(30ms));
+    EXPECT_TRUE(manager_.HasLocationId("location"));
+    manager_.SetExpirationPaused(false);
+    EXPECT_EQ(std::future_status::ready, expired.wait_for(2s));
+    EXPECT_FALSE(manager_.SetExpirationPaused(true));
+    release.set_value();
+    manager_.Stop();
+    EXPECT_TRUE(manager_.SetExpirationPaused(false));
+    EXPECT_FALSE(manager_.HasLocationId("location"));
+    EXPECT_EQ(0, manager_.ExpireSize());
 }
 
 TEST_F(WriteLocationManagerTest, MultiThreadTest) {

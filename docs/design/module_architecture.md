@@ -32,7 +32,11 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ---
 
-元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引和读写、恢复流程，由 RocksDB 保存每个 Instance 的元数据。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。
+元数据的本地持久化可选用 [RocksDB 后端](local_rocksdb_metadata.md)：沿用现有 Local 内存索引和读写、恢复流程，由 RocksDB 保存每个 Instance 的元数据。该实现属于 meta 层，不改变上面的模块依赖方向或数据搬运路径。 开启[主备复制](metadata_replication.md)时，meta 层的 `MetadataEncodingPipeline` 在有界队列中持有已确定的变更快照，后台编码后分别提交复制窗口和本机 RocksDB；Sync 与关闭流程覆盖这条上游队列。
+
+备机 `MetadataReplicaStore` 先应用 Local 并推进 M，再非阻塞提交已有 Rocks 写队列。磁盘质量和 D 单独观测，不阻塞健康内存复制。`MetadataStoreRuntime` 是 meta 层内部所有权转交句柄，可将同一份 Local、可选 Rocks 和必要计数直接接入原生 MetaIndexer，省去重开与全量恢复扫描。Server 编排 Redis 主权、热接入和 Ready。config 提供条件 lease/Ready 与 boot 时钟，主节点请求及后台任务检查本地 epoch。旧主进入 NeedsRecovery，非主节点在后台加载本机备份或远端 Checkpoint，再衔接增量。恢复期间不开放业务请求。内部转交本身不授予主权。未启用复制时保留原单机路径。
+
+热备的 [四类只读查询](metadata_replication.md#热备只读与-proxy-接入) 从 MetaService 进入 CacheManager，复用 MetaSearcher，通过 `MetadataReplicaStore` 读取备机 Local。Server 在本地维护读资格。请求入口和返回前检查同一复制代次，热备查询不影响主机的请求排空。
 
 ## 2. 模块职责
 
@@ -45,10 +49,11 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
-| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 KVMeta 默认关闭，启用后与普通 MetaService 共用主 gRPC 监听器、CompletionQueue 和有界工作池。 |
-| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicationTrigger`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`。 `KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
-| **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 维护 cache key → `CacheLocation` 的索引，提供 Get/Put/CAS/Sample 与分片锁；`MetaStorageBackendManager` 组合 local、Redis、memory-primary + async Redis 等后端并负责恢复/备份。`CacheLocation` 是被广泛共享的核心类型。 |
-| **config** | `config/` | 配置模型 + 注册表 + HA 协调层。晋升时 `RegistryManager` 恢复数据并按需加载 `StartupConfig`。服务入口与注册表共享本次晋升的 `LeaseTerm`。定义 Instance Group/Instance/Storage/Quota/回收/迁移等配置对象；`RegistryManager` 持久化实例注册信息（local/Redis/[Nacos](nacos.md) registry backend）；`CoordinationBackend`（memory/file/redis/nacos）+ `LeaderElector` 提供一主多备的分布式选主。 |
+| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。复制模式由 Server 编排热接管/Ready，Meta/Admin 在请求准入和结束时检查本地 epoch。KVMeta 默认关闭，启用后共享主 gRPC 监听器、CompletionQueue 和有界工作池，暂不支持与复制同时启用。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
+| **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicationTrigger`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`；复制模式共享本地主代次守卫，隔离旧会话与后台提交。`KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
+| **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 提供索引读写与分片锁；`MetaStorageBackendManager` 组合 Local、Redis、RocksDB 等后端。可选复制从成功的 Local 修改捕获字段变更，`MetadataReplicationBuffer` 提供有界窗口；`MetadataReplicaStore` 维护不执行业务副作用的备机 Local 和尽力 RocksDB 备份，按实际变更维护计数，内存成功不等盘。`MetadataStoreRuntime` 支持内部热存储转交，接入不授予主权。`CacheLocation` 是被广泛共享的核心类型。 |
+| **replication** | `src/master/service/replication/` | 可选的列内主备传输。通过独立内部 gRPC 会话批量复制确定变更，负责身份核验、lane 顺序、P/M/D、独立磁盘质量、短断线重试与失同步状态；按 M 退窗，磁盘备份错误不使健康内存流失效。由 Server 装配，依赖 meta 和 protocol，不重新执行 CacheManager 业务。接管时冻结旧接收并转交热存储，来源批次检查保守 PTTL 授权缓存。在锁外恢复本机备份或远端 Checkpoint，恢复期间按独立 Q 缓存增量，再衔接 M；旧 Session 和旧恢复回调不能重新开放接收。详见[元数据异步复制](metadata_replication.md)。 |
+| **config** | `config/` | 配置模型 + 注册表 + HA 协调层。晋升时 `RegistryManager` 恢复数据并按需加载 `StartupConfig`。服务入口与注册表共享本次晋升的 `LeaseTerm`。定义 Instance Group/Instance/Storage/Quota/回收/迁移等配置对象；`RegistryManager` 持久化实例注册信息（local/Redis/[Nacos](nacos.md) registry backend）；`CoordinationBackend`（memory/file/redis/nacos）+ `LeaderElector` 提供一主多备的分布式选主。复制模式的 Redis 后端提供条件 epoch lease/Ready、首次基线标记与真实 PTTL，选主器提供 boot 时钟和无锁服务资格快照。 |
 | **data_storage** | `data_storage/` | 可插拔的 KVCache 数据存储后端。`DataStorageManager` 管理后端集合、URI、健康探测与水位；`DataStorageBackend` 抽象物理存储；`EventReportBackend` 维护 EventReport 类型的 Reporter/Snapshot 状态与 GC 清理判定；`DataStorageUri` 统一位置描述。内置/可选后端：HF3FS、NFS、TairMemPool（DRAM/SSD）、Mooncake（构建开关）、VCNS HF3FS（构建开关）、EventReport（L1.5/L2）与 Dummy。 |
 
 ### 通用支撑模块（被多层复用）
@@ -150,6 +155,7 @@ flowchart TD
 
     subgraph access["接入层"]
         service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]
+        replication["replication<br/>主备异步复制 · 热接管 · 后台恢复 · 有界 gRPC"]
     end
 
     subgraph core["编排与业务核心"]
@@ -157,8 +163,8 @@ flowchart TD
     end
 
     subgraph dataplane["元数据 / 存储 / 配置"]
-        meta["meta<br/>MetaIndexer · CacheLocation"]
-        config["config<br/>Registry · LeaderElector · Coordination"]
+        meta["meta<br/>MetaIndexer · CacheLocation · 后台编码 · 热存储转交"]
+        config["config<br/>Registry · epoch lease / Ready · LeaderElector"]
         data_storage["data_storage<br/>DataStorageManager · Backends"]
     end
 
@@ -182,6 +188,9 @@ flowchart TD
     %% 核心下降链（控制流）
     main --> service --> manager --> meta --> config --> data_storage --> common
     manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
+    service --> replication
+    replication --> meta
+    replication --> protocol
 
     %% 通用支撑依赖
     manager --> event

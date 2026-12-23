@@ -13,6 +13,7 @@
 #include "src/master/config/registry_manager.h"
 #include "src/master/event/optimizer_stream/subscription_event_sink.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/service/service_impl_base.h"
 #include "src/master/service/util/optimizer_event_proto_util.h"
 
 namespace kv_cache_manager {
@@ -71,7 +72,8 @@ grpc::Status OptimizerEventServiceGRpc::GetConfiguration(grpc::ServerContext *,
                                                          const proto::optimizer::KvcmConfigurationRequest *request,
                                                          proto::optimizer::KvcmConfigurationResponse *response) {
     auto *status = response->mutable_header()->mutable_status();
-    if (!IsAvailable()) {
+    ServiceImplBase::LeaderRequest admission(request_gate_);
+    if (!admission.Current() || !IsAvailable()) {
         status->set_code(proto::optimizer::SERVICE_NOT_READY);
         status->set_message("KVCM is unavailable");
         return grpc::Status::OK;
@@ -120,7 +122,7 @@ grpc::Status OptimizerEventServiceGRpc::GetConfiguration(grpc::ServerContext *,
         }
     }
 
-    if (!term.IsValid() || !IsAvailable()) {
+    if (!admission.Current() || !term.IsValid() || !IsAvailable()) {
         response->clear_instance_groups();
         response->clear_instances();
         status->set_code(proto::optimizer::SERVICE_NOT_READY);
@@ -136,7 +138,8 @@ grpc::Status OptimizerEventServiceGRpc::ReportOptimizerEvent(grpc::ServerContext
                                                              const proto::optimizer::TraceQueryRequest *request,
                                                              proto::optimizer::CommonResponse *response) {
     auto *status = response->mutable_header()->mutable_status();
-    if (!IsAvailable() || !cache_manager_) {
+    ServiceImplBase::LeaderRequest admission(request_gate_);
+    if (!admission.Current() || !IsAvailable() || !cache_manager_) {
         status->set_code(proto::optimizer::SERVICE_NOT_READY);
         status->set_message("KVCM is unavailable");
         return grpc::Status::OK;
@@ -145,6 +148,10 @@ grpc::Status OptimizerEventServiceGRpc::ReportOptimizerEvent(grpc::ServerContext
     RequestContext request_context(request->trace_id());
     std::vector<int64_t> tokens;
     auto ec = DecodeOptimizerEventTokens(*request, &request_context, &tokens);
+    if (!admission.Current()) {
+        status->set_code(proto::optimizer::SERVICE_NOT_READY);
+        return grpc::Status::OK;
+    }
     if (ec == EC_OK) {
         ec = cache_manager_->ReportOptimizerEvent(
             &request_context,
@@ -155,7 +162,7 @@ grpc::Status OptimizerEventServiceGRpc::ReportOptimizerEvent(grpc::ServerContext
             request->timestamp_ns(),
             {request->location_spec_names().begin(), request->location_spec_names().end()});
     }
-    SetOptimizerEventStatus(ec, request_context, status);
+    SetOptimizerEventStatus(admission.Current() ? ec : EC_SERVICE_NOT_LEADER, request_context, status);
     return grpc::Status::OK;
 }
 
@@ -163,7 +170,13 @@ grpc::Status
 OptimizerEventServiceGRpc::SubscribeEvents(grpc::ServerContext *context,
                                            const proto::optimizer::OptimizerEventSubscriptionRequest *request,
                                            grpc::ServerWriter<proto::optimizer::TraceQueryRequest> *writer) {
-    if (!IsAvailable()) {
+    // A long-lived stream must not hold up a handoff while blocked in gRPC Write.
+    const auto epoch = request_gate_ ? request_gate_->CurrentLeaderRequestEpoch() : 0;
+    auto revoked = [&] {
+        return request_gate_ &&
+               (!request_gate_->AcceptingLeaderRequests() || !request_gate_->IsLeaderRequestEpochCurrent(epoch));
+    };
+    if (revoked() || !IsAvailable()) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "KVCM is unavailable");
     }
     const auto term = leader_elector_->CurrentTerm();
@@ -179,7 +192,7 @@ OptimizerEventServiceGRpc::SubscribeEvents(grpc::ServerContext *context,
     while (!context->IsCancelled()) {
         proto::optimizer::TraceQueryRequest event;
         const auto result = subscription->WaitNext(&event, std::chrono::milliseconds(100));
-        if (result == SubscriptionEventSink::Subscription::WaitResult::kClosed || !term.IsValid()) {
+        if (result == SubscriptionEventSink::Subscription::WaitResult::kClosed || !term.IsValid() || revoked()) {
             subscription_closed = true;
             break;
         }

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "3rdparty/mooncake/client_c.h"
@@ -37,10 +40,14 @@ public:
     std::vector<ErrorCode> UnLock(const std::vector<DataStorageUri> &storage_uris) override;
 
 private:
-    void DetectAvailableLoop(const std::string &trace_id);
+    std::shared_ptr<void> GetClient() const;
+    bool WaitForStop(std::chrono::seconds delay);
+    void DetectAvailableLoop();
 
 private:
-    client_t client_{nullptr};
+    mutable std::mutex client_mutex_;
+    std::condition_variable stop_cv_;
+    std::shared_ptr<void> client_;
     MooncakeStorageSpec spec_;
     std::thread available_thread_;
 };

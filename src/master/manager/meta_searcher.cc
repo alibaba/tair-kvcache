@@ -26,6 +26,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/replication_audit.h"
 #include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
@@ -726,6 +727,27 @@ SelectV6DByIncrementalCoverage(const std::vector<bool> &base_hits,
 }
 
 using SelectedStorageTypeMask = std::array<bool, static_cast<size_t>(DataStorageType::COUNT)>;
+
+bool IsVisibleOnStandby(const CacheLocation &location, std::string &scratch) {
+    // Reporter liveness and committed snapshot versions are local to the primary.
+    if (IsEventReportStorageType(location.type())) {
+        return false;
+    }
+    if (location.status() != CLS_SERVING) {
+        return true; // GetCacheMeta exposes the actual state, including in-flight writes.
+    }
+    if (location.id().empty() || !location.HasSpecs() ||
+        location.type() == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
+        ToIndex(location.type()) >= ToIndex(DataStorageType::COUNT)) {
+        return false;
+    }
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        if (location.SpecUriView(i, scratch).empty()) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool IsValidMatchLocation(const CacheLocationConstPtr &loc,
                           const CheckLocDataExistFunc &check_loc_data_exist,
@@ -2096,7 +2118,31 @@ MetaSearcher::MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_indexer,
     , check_loc_data_exist_func_(check_loc_data_exist)
     , submit_del_req_func_(submit_del_req) {}
 
+MetaSearcher::MetaSearcher(const MetadataReplicaStore &replica, const std::string &instance_id)
+    : replica_(&replica), replica_instance_(instance_id) {}
+
 MetaSearcher::~MetaSearcher() = default;
+
+ErrorCode MetaSearcher::ReadLocationValues(RequestContext *context,
+                                           const KeyVector &keys,
+                                           CompactLocationsPerKey &locations,
+                                           std::vector<ErrorCode> &errors) const {
+    if (!replica_) {
+        errors = meta_indexer_->GetLocationValues(context, keys, locations).error_codes;
+        return EC_OK;
+    }
+    const auto ec = replica_->ReadLocations(replica_instance_, keys, locations, errors);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    std::string scratch;
+    for (auto &location : locations.values) {
+        if (location && !IsVisibleOnStandby(*location, scratch)) {
+            location.reset();
+        }
+    }
+    return EC_OK;
+}
 
 std::string MetaSearcher::BatchErrorCodeToStr(const std::vector<std::vector<ErrorCode>> &batch_results) {
     std::stringstream result_stream;
@@ -2137,11 +2183,15 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
-    const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
+    std::vector<ErrorCode> errors;
+    const auto read_ec = ReadLocationValues(request_context, keys, locations, errors);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    if (read_ec != EC_OK) {
+        return read_ec;
+    }
 
     std::size_t prefix_limit = 0;
-    while (prefix_limit < keys.size() && result.error_codes[prefix_limit] == ErrorCode::EC_OK &&
+    while (prefix_limit < keys.size() && errors[prefix_limit] == ErrorCode::EC_OK &&
            HasAnyServingLocation(locations[prefix_limit])) {
         ++prefix_limit;
     }
@@ -2165,8 +2215,8 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
     CacheLocationVector scratch;
     std::size_t i = 0;
     for (; i != keys.size(); ++i) {
-        if (result.error_codes[i] != ErrorCode::EC_OK) {
-            KVCM_LOG_DEBUG("prefix match end because Get keys[%lu](%lu) return %d", i, keys[i], result.error_codes[i]);
+        if (errors[i] != ErrorCode::EC_OK) {
+            KVCM_LOG_DEBUG("prefix match end because Get keys[%lu](%lu) return %d", i, keys[i], errors[i]);
             break;
         }
 
@@ -2205,7 +2255,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
         if (check_storage_locations_exist && prefix_limit < keys.size()) {
             std::vector<const CacheLocation *> tail_candidates;
             for (std::size_t idx = std::max(tail_start, prefix_limit); idx < keys.size(); ++idx) {
-                if (result.error_codes[idx] == ErrorCode::EC_OK && !locations[idx].empty()) {
+                if (errors[idx] == ErrorCode::EC_OK && !locations[idx].empty()) {
                     AppendServingNonEventReportLocations(locations[idx], tail_candidates);
                 }
             }
@@ -2214,7 +2264,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
             }
         }
         for (i = tail_start; i != keys.size(); ++i) {
-            if (result.error_codes[i] != ErrorCode::EC_OK) {
+            if (errors[i] != ErrorCode::EC_OK) {
                 continue;
             }
             const CacheLocationValueView candidates = locations[i];
@@ -2299,10 +2349,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
             (*out_source_candidates)[query_to_original_index[i]] = std::move(query_source_candidates[i]);
         }
     }
-    if (ec != EC_OK) {
-        KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");
-    }
-    return EC_OK;
+    return ec;
 }
 
 ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
@@ -2327,8 +2374,12 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     std::int64_t select_merge_us = 0;
     CompactLocationsPerKey locations;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
-    const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
+    std::vector<ErrorCode> errors;
+    const auto read_ec = ReadLocationValues(request_context, keys, locations, errors);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    if (read_ec != EC_OK) {
+        return read_ec;
+    }
     PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
@@ -2336,10 +2387,10 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         const std::int64_t batch_check_begin_us = service_metrics_collector ? TimestampUtil::GetSteadyTimeUs() : 0;
         std::vector<const CacheLocation *> candidates;
         for (size_t i = 0; i < keys.size(); ++i) {
-            if (result.error_codes[i] == ErrorCode::EC_NOENT) {
+            if (errors[i] == ErrorCode::EC_NOENT) {
                 continue;
             }
-            if (result.error_codes[i] != ErrorCode::EC_OK) {
+            if (errors[i] != ErrorCode::EC_OK) {
                 break;
             }
             AppendServingNonEventReportLocations(locations[i], candidates);
@@ -2358,12 +2409,12 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     CacheLocationVector scratch;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (result.error_codes[i] == ErrorCode::EC_NOENT) {
+        if (errors[i] == ErrorCode::EC_NOENT) {
             out_locations.push_back(std::make_shared<CacheLocation>());
             continue;
         }
-        if (result.error_codes[i] != ErrorCode::EC_OK) {
-            KVCM_LOG_WARN("get key failed, key[%lu](%lu), error_code: %d", i, keys[i], result.error_codes[i]);
+        if (errors[i] != ErrorCode::EC_OK) {
+            KVCM_LOG_WARN("get key failed, key[%lu](%lu), error_code: %d", i, keys[i], errors[i]);
             break;
         }
 
@@ -2480,8 +2531,12 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
-    const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, query_keys, locations);
+    std::vector<ErrorCode> errors;
+    const auto read_ec = ReadLocationValues(request_context, query_keys, locations, errors);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    if (read_ec != EC_OK) {
+        return read_ec;
+    }
 
     // Retain the pre-prune locations only during a diagnostic experiment.
     // Once missing metadata is pruned, subsequent misses have a key but no address.
@@ -2494,7 +2549,7 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     if (check_storage_locations_exist) {
         std::vector<const CacheLocation *> candidates;
         for (size_t i = 0; i < query_keys.size(); ++i) {
-            const auto ec = result.error_codes[i];
+            const auto ec = errors[i];
             if (ec == EC_NOENT) {
                 continue;
             }
@@ -2525,9 +2580,9 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     size_t valid_key_count = query_keys.size();
     const StorageLocationExistResult *exist_result = check_storage_locations_exist ? &storage_exist_result : nullptr;
     for (size_t i = 0; i < query_keys.size(); ++i) {
-        const ErrorCode ec = result.error_codes[i];
+        const ErrorCode ec = errors[i];
         if (ec != EC_OK && ec != EC_NOENT) {
-            KVCM_LOG_WARN("get key failed, key[%lu](%lu), error_code: %d", i, query_keys[i], result.error_codes[i]);
+            KVCM_LOG_WARN("get key failed, key[%lu](%lu), error_code: %d", i, query_keys[i], errors[i]);
             valid_key_count = i;
             break;
         }
@@ -2674,7 +2729,7 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
                 request_context->trace_id(),
                 [&](ReplicationAuditWriter &writer) {
                     AuditString(writer, "result", selected.empty() ? "miss" : "hit_with_unavailable_location");
-                    AuditString(writer, "metadata_result", result.error_codes[i] == EC_NOENT ? "no_entry" : "ok");
+                    AuditString(writer, "metadata_result", errors[i] == EC_NOENT ? "no_entry" : "ok");
                     AuditString(writer,
                                 "requested_spec",
                                 requested_spec_names.empty() ? "" : requested_spec_names[query_to_output_index[i]]);
@@ -2757,8 +2812,12 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
-    const MetaIndexer::Result result = meta_indexer_->GetLocationValues(request_context, keys, locations);
+    std::vector<ErrorCode> errors;
+    const auto read_ec = ReadLocationValues(request_context, keys, locations, errors);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
+    if (read_ec != EC_OK) {
+        return read_ec;
+    }
     PreclassifyDrainingCandidates(*policy, locations, locations.size());
 
     StorageLocationExistResult storage_exist_result;
@@ -2784,7 +2843,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     for (int base = keys.size() - sw_size; base >= 0;) {
         for (int offset = 0; offset < sw_size; ++offset) {
             const size_t idx = static_cast<size_t>(base + offset);
-            if (result.error_codes[idx] != ErrorCode::EC_OK ||
+            if (errors[idx] != ErrorCode::EC_OK ||
                 (check_storage_locations_exist && !HasAnyServingLocation(locations[idx]))) {
                 base -= sw_size - offset;
                 is_match = false;
@@ -3018,6 +3077,23 @@ ErrorCode MetaSearcher::BatchGetLocation(RequestContext *request_context,
         return EC_OK;
     }
 
+    if (replica_) {
+        CompactLocationsPerKey locations;
+        std::vector<ErrorCode> errors;
+        const auto ec = ReadLocationValues(request_context, query_keys, locations, errors);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        out_location_maps.resize(query_keys.size());
+        for (size_t i = 0; i < query_keys.size(); ++i) {
+            for (const auto &location : locations[i]) {
+                if (location) {
+                    out_location_maps[i].emplace(location->id(), location);
+                }
+            }
+        }
+        return EC_OK;
+    }
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     auto result = meta_indexer_->GetLocations(request_context, query_keys, out_location_maps);
@@ -3228,6 +3304,17 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
                                                      const KeyVector &keys,
                                                      const std::vector<AddLocationResult> &add_results,
                                                      AddLocationRollbackPlan &out_plan) {
+    const auto ec = PrepareAddLocationRollback(request_context, keys, add_results, out_plan);
+    if (ec == EC_OK) {
+        SyncAddLocationRollback(request_context, keys, out_plan);
+    }
+    return ec;
+}
+
+ErrorCode MetaSearcher::PrepareAddLocationRollback(RequestContext *request_context,
+                                                   const KeyVector &keys,
+                                                   const std::vector<AddLocationResult> &add_results,
+                                                   AddLocationRollbackPlan &out_plan) {
     out_plan = {};
     if (keys.size() != add_results.size()) {
         KVCM_LOG_ERROR("ReconcileAddLocationRollback input size mismatch, keys[%lu], results[%lu]",
@@ -3278,22 +3365,6 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
         return EC_OK;
     }
 
-    KeyVector sync_keys;
-    for (size_t i = 0; i < delete_results.size(); ++i) {
-        const ErrorCode per_location_ec = delete_results[i].front();
-        if (per_location_ec == EC_OK || per_location_ec == EC_NOENT) {
-            sync_keys.push_back(uncertain_keys[i]);
-        }
-    }
-    bool metadata_synced = true;
-    if (!sync_keys.empty()) {
-        metadata_synced = meta_indexer_->Sync(sync_keys);
-        if (!metadata_synced) {
-            KVCM_LOG_WARN("ReconcileAddLocationRollback failed to sync deleted metadata, key_count[%zu]",
-                          sync_keys.size());
-        }
-    }
-
     for (size_t i = 0; i < delete_results.size(); ++i) {
         const ErrorCode per_location_ec = delete_results[i].front();
         if (per_location_ec != EC_OK && per_location_ec != EC_NOENT) {
@@ -3302,11 +3373,48 @@ ErrorCode MetaSearcher::ReconcileAddLocationRollback(RequestContext *request_con
                           uncertain_keys[i],
                           uncertain_location_ids[i].c_str(),
                           per_location_ec);
-        } else if (metadata_synced) {
-            out_plan.direct_delete_indices.push_back(uncertain_indices[i]);
+        } else {
+            out_plan.pending_sync_indices.push_back(uncertain_indices[i]);
+            if (meta_indexer_->ShouldDeferRollbackSync()) {
+                out_plan.pending_sync_ids.push_back(std::move(location_ids_per_key[i]));
+            }
         }
     }
     return EC_OK;
+}
+
+void MetaSearcher::SyncAddLocationRollback(RequestContext *request_context,
+                                           const KeyVector &keys,
+                                           AddLocationRollbackPlan &plan) {
+    if (plan.pending_sync_indices.empty()) {
+        return;
+    }
+    KeyVector sync_keys;
+    sync_keys.reserve(plan.pending_sync_indices.size());
+    for (size_t i : plan.pending_sync_indices) {
+        sync_keys.push_back(keys[i]);
+    }
+    // A best-effort delete can be dropped before admission. Check the IDs unique to this
+    // attempt so a later retry on the same key cannot authorize releasing a stale URI.
+    std::vector<bool> confirmed_by_key;
+    const bool all_confirmed =
+        meta_indexer_->CanSyncBeforeRelease() &&
+        (plan.pending_sync_ids.empty() ? meta_indexer_->Sync(sync_keys)
+                                       : meta_indexer_->SyncDeletedLocations(
+                                             request_context, sync_keys, plan.pending_sync_ids, &confirmed_by_key));
+    size_t retained = 0;
+    for (size_t i = 0; i < sync_keys.size(); ++i) {
+        if (all_confirmed || (i < confirmed_by_key.size() && confirmed_by_key[i])) {
+            plan.direct_delete_indices.push_back(plan.pending_sync_indices[i]);
+        } else {
+            ++retained;
+        }
+    }
+    if (retained != 0) {
+        KVCM_LOG_WARN("Failed to confirm rollback metadata, retaining URIs, key_count[%zu]", retained);
+    }
+    plan.pending_sync_indices.clear();
+    plan.pending_sync_ids.clear();
 }
 
 template <typename Task>

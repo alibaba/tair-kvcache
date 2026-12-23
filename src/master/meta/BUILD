@@ -1,6 +1,68 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "metadata_replication",
+    srcs = ["metadata_replication.cc"],
+    hdrs = ["metadata_replication.h"],
+    deps = [
+        ":types",
+        ":utils",
+        "//src/master/common",
+    ],
+)
+
+cc_library(
+    name = "metadata_encoding_pipeline",
+    srcs = ["metadata_encoding_pipeline.cc"],
+    hdrs = ["metadata_encoding_pipeline.h"],
+    deps = [
+        ":common",
+        ":meta_rocks_backend",
+        ":metadata_replication",
+        ":utils",
+        "//src/master/common",
+    ],
+)
+
+cc_library(
+    name = "metadata_store_runtime",
+    hdrs = ["metadata_store_runtime.h"],
+    deps = [
+        ":meta_cache_base_backend",
+        ":meta_rocks_backend",
+        ":metadata_replication",
+        "//src/master/data_storage:common_define",
+    ],
+)
+
+cc_library(
+    name = "metadata_recovery",
+    srcs = ["metadata_recovery.cc"],
+    hdrs = ["metadata_recovery.h"],
+    deps = [
+        ":metadata_replication",
+        ":utils",
+    ],
+)
+
+cc_library(
+    name = "metadata_replica_store",
+    srcs = ["metadata_replica_store.cc"],
+    hdrs = ["metadata_replica_store.h"],
+    deps = [
+        ":common",
+        ":meta_local_backend",
+        ":meta_rocks_backend",
+        ":metadata_recovery",
+        ":metadata_replication",
+        ":metadata_store_runtime",
+        ":utils",
+        "//src/master/common:standard_uri",
+        "//src/master/config",
+    ],
+)
+
+cc_library(
     name = "meta",
     deps = [
         ":meta_indexer_manager",
@@ -26,9 +88,12 @@ cc_library(
     ],
     deps = [
         ":meta_indexer",
+        ":metadata_replication",
+        ":metadata_store_runtime",
         ":query_executor",
         "//src/master/config",
         "//src/master/metrics:revisit_interval_histogram",
+        "@boringssl//:crypto",
     ],
 )
 
@@ -63,6 +128,7 @@ cc_library(
         ":common",
         ":meta_rocks_backend",
         ":meta_storage_backend_manager",
+        ":metadata_store_runtime",
         ":query_executor",
         ":storage_usage_data",
         ":types",
@@ -111,6 +177,9 @@ cc_library(
         ":meta_redis_backend",
         ":meta_rocks_backend",
         ":meta_storage_backend",
+        ":metadata_encoding_pipeline",
+        ":metadata_replication",
+        ":metadata_store_runtime",
         ":types",
         ":utils",
         "//src/master/common",
@@ -308,17 +377,22 @@ cc_library(
     deps = [
         ":types",
         "@rocksdb",
+        "@zlib_archive//:zlib",
     ],
 )
 
 cc_library(
     name = "meta_rocks_backend",
     srcs = ["meta_rocks_backend.cc"],
-    hdrs = ["meta_rocks_backend.h"],
+    hdrs = [
+        "meta_rocks_backend.h",
+        "metadata_checkpoint.h",
+    ],
     deps = [
         ":common",
         ":meta_rocks_codec",
         ":meta_storage_backend",
+        ":metadata_replication",
         ":utils",
         "//src/master/common",
         "//src/master/common:standard_uri",

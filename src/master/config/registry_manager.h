@@ -40,6 +40,15 @@ public:
     bool Init();
     ErrorCode DoRecover(LeaseTerm lease = {}, const std::optional<std::string> &startup_file = std::nullopt);
     bool IsRecoverComplete() const;
+    // Standby observation must not complete a pending seed or a retired deletion.
+    ErrorCode LoadStandbyRegistry();
+    ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
+    using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
+    using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    // Read current persisted configuration without changing loaded objects or running storage lifecycle.
+    ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
+                                            GroupCatalog &groups,
+                                            std::map<std::string, StorageConfig> *storages = nullptr) const;
     ErrorCode DoCleanup();
 
 public:
@@ -107,7 +116,9 @@ public:
 
 private:
     using Startup = RegistryStorageBackend::Startup;
+    ErrorCode ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const;
     ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
+    ErrorCode InstallSeed(const StartupConfig &config, bool resume);
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
     bool ValidateGroupStorages(const InstanceGroup &group,
                                std::string &invalid_fields,

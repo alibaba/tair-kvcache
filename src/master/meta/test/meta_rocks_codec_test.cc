@@ -136,6 +136,35 @@ TEST(MetaRocksCodecTest, StableWireVectorsAndBinaryFieldNames) {
     ASSERT_TRUE(DecodeFields(encoded, &decoded));
     EXPECT_EQ(binary, decoded);
 }
+TEST(MetaRocksCodecTest, CompatibleWithBitwiseCrcAcrossLengthsAndUnalignedReads) {
+    std::string bytes(4097, '\0');
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<char>(i);
+    }
+    for (size_t length : {0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 255, 256, 4095, 4096, 4097}) {
+        SCOPED_TRACE(length);
+        const auto value = bytes.substr(0, length);
+        const auto base = RawFields({{"k", value}});
+        auto delta = RawFields({{"k", value}}, true);
+        std::string encoded;
+        ASSERT_TRUE(EncodeFields({{"k", value}}, &encoded));
+        EXPECT_EQ(base, encoded);
+        ASSERT_TRUE(EncodeDelta({{"k", value}}, {}, &encoded));
+        EXPECT_EQ(delta, encoded);
+
+        const auto padded = "!" + base;
+        FieldMap fields;
+        ASSERT_TRUE(DecodeFields(std::string_view(padded).substr(1), &fields));
+        EXPECT_EQ(value, fields.at("k"));
+        ASSERT_TRUE(Merge(nullptr, {delta}, encoded));
+        EXPECT_EQ(base, encoded);
+        if (length > 0) {
+            delta[delta.size() - 5] ^= 1;
+            EXPECT_FALSE(Merge(&base, {delta}, encoded));
+            EXPECT_EQ(base, encoded);
+        }
+    }
+}
 TEST(MetaRocksCodecTest, ValidChecksumsDoNotHideMalformedValueStructure) {
     std::string good;
     ASSERT_TRUE(EncodeFields({{"a", "one"}}, &good));

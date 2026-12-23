@@ -36,8 +36,8 @@ cc_library(
         "//src/master/service:admin_service_impl",
         "//src/master/service:debug_service_impl",
         "//src/master/service:kv_meta_service_impl",
-        "//src/master/service:meta_service_impl",
         "//src/master/service:meta_request_handler",
+        "//src/master/service:meta_service_impl",
         "//src/master/service:meta_service_metrics_base",
         "//src/master/service:service_request_executor",
         "@com_google_protobuf//:protobuf",
@@ -61,6 +61,7 @@ cc_library(
         "//src/master/manager:cache_manager",
         "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/service:grpc_wrapper",
+        "//src/master/service:service_impl_base",
         "//src/master/service/util:optimizer_event_proto_util",
     ],
 )

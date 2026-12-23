@@ -1159,6 +1159,19 @@ TEST_F(FreeBusyDeleteTest, DemotionDuringRejectedFreePreventsMetadataDeletion) {
     EXPECT_EQ(1u, Retained("cancelled"));
 }
 
+TEST_F(FreeBusyDeleteTest, EpochChangeDuringRejectedFreePreventsMetadataDeletion) {
+    auto epoch = std::make_shared<std::atomic<uint64_t>>(1);
+    executor->SetPrimaryEpochProvider([epoch] { return epoch->load(); });
+    auto backend = Backend("pool", {{ScriptedReply::kRejected}});
+    SetLocation(1, "loc", type, {"pace://pool/7?alloc_generation=9&node_id=11&size=8"});
+    backend->on_first = [epoch] { epoch->store(2); };
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"loc"})).status);
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("loc")->status());
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+    EXPECT_EQ(1u, Retained("cancelled"));
+}
+
 TEST_F(FreeBusyDeleteTest, CancelledRetryCannotRetireANewAllocationOrDetachedInstance) {
     auto backend = Backend("pool", {{ScriptedReply::kBusy, 1}});
     const std::string uri = "pace://pool/1?alloc_generation=1&node_id=7&size=8";
@@ -2526,6 +2539,25 @@ TEST_F(BackendGcDeleteTest, ReadOnlyStorageDefersDeleteAndKeepsLocationReadable)
     EXPECT_EQ(EC_OK, Run(Request(102, {"healthy"}, {})).status);
     EXPECT_EQ((std::vector<std::string>{healthy_uri}), DeletedUris(*healthy_backend));
     EXPECT_TRUE(Locations(102).empty());
+}
+
+TEST_F(BackendGcDeleteTest, DisklessTakeoverBlocksPhysicalReleaseButAllowsMetadataCleanup) {
+    indexer->backend_manager_->hot_best_effort_backup_ = true;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("cache", type);
+    SetLocation(1, "physical", type, {"dummy://cache/1"});
+    auto request = Request(1, {"physical"}, {});
+    EXPECT_EQ(EC_ERROR, Run(request).status);
+    EXPECT_EQ(EC_ERROR, executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}).get().status);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("physical")->status());
+
+    request.metadata_only = true;
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_TRUE(Locations(1).empty());
+    SetLocation(2, "external", DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, {"event_report://cache/2"});
+    EXPECT_EQ(EC_OK, Run(Request(2, {"external"}, {})).status);
+    EXPECT_TRUE(Locations(2).empty());
+    EXPECT_TRUE(backend->delete_batches.empty());
 }
 
 TEST_F(BackendGcDeleteTest, MetadataOnlySkipsDeleteForBothSettings) {

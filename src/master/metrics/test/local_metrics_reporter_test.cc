@@ -889,6 +889,54 @@ TEST_F(LocalMetricsReporterTest, DroppedBackupMetricsExposePerInstanceSamplesAnd
     }
 }
 
+TEST_F(LocalMetricsReporterTest, AsyncFlushMetricsAreIsolatedResetAndRemovedByInstance) {
+    cache_manager_->meta_indexer_manager_ = std::make_shared<MetaIndexerManager>();
+    cache_manager_->write_location_manager_ = std::make_shared<WriteLocationManager>();
+    auto recorder = std::make_shared<CacheManagerMetricsRecorder>(cache_manager_->meta_indexer_manager_,
+                                                                  cache_manager_->write_location_manager_,
+                                                                  registry_manager_,
+                                                                  cache_manager_->metrics_lifecycle());
+    cache_manager_->metrics_recorder_ = recorder;
+    auto &samples = recorder->group_instance_id_metric_map_["group"];
+    samples["a"].async_flush_batch_count = 4;
+    samples["a"].async_flush_batch_bytes = 8192;
+    samples["a"].async_db_write_time_us = 42;
+    samples["b"].async_flush_batch_count = 1;
+    samples["b"].async_flush_batch_bytes = 1024;
+    samples["b"].async_db_write_time_us = 9;
+
+    const auto expect_sample = [&](const std::string &id, int64_t batches, int64_t bytes, int64_t micros) {
+        const auto output = PrometheusExporter::Expose(*metrics_registry_);
+        const auto tags = "{instance_group=\"group\",instance_id=\"" + id + "\"} ";
+        const auto expect_gauge = [&](const std::string &metric, int64_t value) {
+            const auto series = "kvcm_cache_manager_instance_async_" + metric + tags + std::to_string(value) + "\n";
+            EXPECT_NE(std::string::npos, output.find(series)) << series;
+        };
+        expect_gauge("flush_batch_count", batches);
+        expect_gauge("flush_batch_bytes", bytes);
+        expect_gauge("db_write_time_us", micros);
+    };
+
+    reporter_->ReportInterval();
+    expect_sample("a", 4, 8192, 42);
+    expect_sample("b", 1, 1024, 9);
+    samples["a"] = {};
+    reporter_->ReportInterval();
+    expect_sample("a", 0, 0, 0);
+    expect_sample("b", 1, 1024, 9);
+
+    cache_manager_->InvalidateInstanceMetrics("a");
+    reporter_->ReportInterval();
+    for (const auto *name : {"cache_manager_instance.async_flush_batch_count",
+                             "cache_manager_instance.async_flush_batch_bytes",
+                             "cache_manager_instance.async_db_write_time_us"}) {
+        const auto data = metrics_registry_->GetMetricsData(name);
+        ASSERT_NE(nullptr, data);
+        EXPECT_EQ(1u, data->GetSize());
+    }
+    expect_sample("b", 1, 1024, 9);
+}
+
 TEST_F(LocalMetricsReporterTest, UnlimitedQuotaMetricsUseReferenceAndExposeUnknownCapacity) {
     cache_manager_->meta_indexer_manager_ = std::make_shared<MetaIndexerManager>();
     cache_manager_->write_location_manager_ = std::make_shared<WriteLocationManager>();

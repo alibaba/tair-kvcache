@@ -772,6 +772,106 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
     return EC_OK;
 }
 
+ErrorCode RegistryManager::ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const {
+    // Nacos LoadAll claims buckets for a new writer; it is not a standby read.
+    if (!storage_ || registry_storage_uri_.rfind("nacos://", 0) == 0) {
+        return EC_CONFIG_ERROR;
+    }
+    const auto ec = storage_->LoadAll(lease, snapshot);
+    RETURN_IF_EC_NOT_OK(ec);
+    if (!lease.IsValid() || snapshot.startup.state == Startup::Pending || !snapshot.retired.empty()) {
+        return EC_MISMATCH;
+    }
+    return EC_OK;
+}
+
+ErrorCode RegistryManager::LoadStandbyRegistry() {
+    std::unique_lock lock(mutex_);
+    RegistryStorageBackend::Snapshot snapshot;
+    auto ec = ReadReplicaSnapshot({}, snapshot);
+    RETURN_IF_EC_NOT_OK(ec);
+    // An empty observer may refresh after the first primary seeds the shared registry.
+    // A populated standby must go through coordinated cleanup before replacing its storage.
+    if (IsRecoverComplete() && (!instance_infos_.empty() || !removing_instance_infos_.empty())) {
+        return EC_EXIST;
+    }
+    recover_complete_.store(false);
+    if (!data_storage_manager_->ListStorageConfig().empty()) {
+        data_storage_manager_->DoCleanup();
+    }
+    ec = Restore(snapshot);
+    recover_complete_.store(ec == EC_OK);
+    return ec;
+}
+
+ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease, const StartupConfig *seed) {
+    if (!IsRecoverComplete() || !lease.IsValid()) {
+        return EC_MISMATCH;
+    }
+    // Hot adoption already checks the catalog. Do not reopen storage underneath its live index.
+    if (!seed) {
+        return EC_OK;
+    }
+    RegistryStorageBackend::Snapshot snapshot;
+    auto ec = ReadReplicaSnapshot(lease, snapshot);
+    RETURN_IF_EC_NOT_OK(ec);
+    if (snapshot.startup.state != Startup::Empty || !snapshot.storages.empty() || !snapshot.groups.empty() ||
+        !snapshot.instances.empty() || !snapshot.accounts.empty()) {
+        return EC_MISMATCH;
+    }
+    ec = InstallSeed(*seed, false);
+    RETURN_IF_EC_NOT_OK(ec);
+    return lease.IsValid() ? EC_OK : EC_MISMATCH;
+}
+
+ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instances,
+                                                         GroupCatalog &groups,
+                                                         std::map<std::string, StorageConfig> *storages) const {
+    instances.clear();
+    groups.clear();
+    if (storages) {
+        storages->clear();
+    }
+    std::shared_lock lock(mutex_);
+    RegistryStorageBackend::Snapshot snapshot;
+    const auto ec = ReadReplicaSnapshot({}, snapshot);
+    RETURN_IF_EC_NOT_OK(ec);
+    InstanceCatalog fresh_instances;
+    GroupCatalog fresh_groups;
+    std::map<std::string, StorageConfig> fresh_storages;
+    for (const auto &[id, json] : snapshot.groups) {
+        auto group = std::make_shared<InstanceGroup>();
+        if (!group->FromJsonString(json) || group->name() != id) {
+            return EC_CORRUPTION;
+        }
+        fresh_groups.emplace(id, std::move(group));
+    }
+    for (const auto &[id, json] : snapshot.instances) {
+        auto instance = std::make_shared<InstanceInfo>();
+        if (!instance->FromJsonString(json) || instance->instance_id() != id ||
+            instance->state() != InstanceInfo::State::kServing ||
+            fresh_groups.find(instance->instance_group_name()) == fresh_groups.end()) {
+            return EC_MISMATCH;
+        }
+        fresh_instances.emplace(id, std::move(instance));
+    }
+    if (storages) {
+        for (const auto &[id, json] : snapshot.storages) {
+            StorageConfig config;
+            if (!config.FromJsonString(json) || config.global_unique_name() != id) {
+                return EC_CORRUPTION;
+            }
+            fresh_storages.emplace(id, std::move(config));
+        }
+    }
+    instances.swap(fresh_instances);
+    groups.swap(fresh_groups);
+    if (storages) {
+        storages->swap(fresh_storages);
+    }
+    return EC_OK;
+}
+
 bool RegistryManager::IsRecoverComplete() const { return recover_complete_.load(); }
 
 ErrorCode RegistryManager::Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file) {
@@ -793,6 +893,10 @@ ErrorCode RegistryManager::Bootstrap(const RegistryStorageBackend::Snapshot &sna
         }
         return EC_CONFIG_ERROR;
     }
+    return InstallSeed(config, resume);
+}
+
+ErrorCode RegistryManager::InstallSeed(const StartupConfig &config, bool resume) {
     RequestContext ctx("system_startup");
     const auto &storage = config.storage_config();
     const auto &group = config.instance_group();

@@ -1,0 +1,214 @@
+syntax = "proto3";
+
+package kv_cache_manager.proto.replication;
+
+option cc_generic_services = false;
+
+enum ReplicationStatus {
+    STATUS_UNSPECIFIED = 0;
+    OK = 1;
+    NOT_READY = 2;
+    NEEDS_BOOTSTRAP = 3;
+    INVALID_ARGUMENT = 4;
+    STALE_SESSION = 5;
+}
+
+message Status {
+    ReplicationStatus code = 1;
+    string message = 2;
+}
+
+message Origin {
+    uint32 protocol_version = 1;
+    string group_id = 2;
+    string source_id = 3;
+    string history_id = 4;
+    string instance_id = 5;
+    string instance_generation = 6;
+    string baseline_id = 7;
+    uint64 leader_epoch = 8;
+    uint32 lane_count = 9;
+    uint32 hash_version = 10;
+    string registration_fingerprint = 11;
+}
+
+message LaneProgress {
+    uint32 lane_id = 1;
+    uint64 memory_sequence = 2;
+    uint64 durable_sequence = 3;
+}
+
+enum BackupQuality {
+    BACKUP_UNKNOWN = 0;
+    BACKUP_HEALTHY = 1;
+    BACKUP_LAGGING = 2;
+    BACKUP_GAP = 3;
+    BACKUP_IO_ERROR = 4;
+    BACKUP_UNAVAILABLE = 5;
+}
+
+// Disk backup quality is observational; it does not gate memory replication.
+message BackupStatus {
+    BackupQuality quality = 1;
+    uint64 dropped_batches = 2;
+    uint64 failed_batches = 3;
+}
+
+message Field {
+    bytes name = 1;
+    bytes value = 2;
+}
+
+message Mutation {
+    enum Kind {
+        KIND_UNSPECIFIED = 0;
+        PUT = 1;
+        UPSERT = 2;
+        DELETE = 3;
+        DELETE_LOCATIONS = 4;
+    }
+    Kind kind = 1;
+    sint64 key = 2;
+    repeated Field fields = 3;
+    repeated bytes erase_fields = 4;
+}
+
+// 多备建流时绑定目标；单备协议不携带该字段。
+message ReplicaTarget {
+    string topology_id = 1;
+    uint32 slot = 2;
+}
+
+message OpenSessionRequest {
+    Origin origin = 1;
+    bool requires_existing_baseline = 2;
+    bool recovery_required = 3;
+    string replica_session_id = 4;
+    string replica_process_id = 5;
+    ReplicaTarget target = 6;
+}
+
+message OpenSessionResponse {
+    Status status = 1;
+    string session_id = 2;
+    string replica_process_id = 3;
+    repeated LaneProgress lanes = 4;
+    BackupStatus backup = 5;
+    ReplicaTarget target = 6;
+    string replica_copy_id = 7;
+    string replica_owner = 8;
+}
+
+message ApplyBatchRequest {
+    string instance_id = 1;
+    string session_id = 2;
+    uint32 lane_id = 3;
+    uint64 first_sequence = 4;
+    repeated Mutation mutations = 5;
+}
+
+message ApplyBatchResponse {
+    Status status = 1;
+    LaneProgress progress = 2;
+    BackupStatus backup = 3;
+}
+
+message GetProgressRequest {
+    string instance_id = 1;
+    string session_id = 2;
+    bool handoff_probe = 3;
+}
+
+message GetProgressResponse {
+    Status status = 1;
+    repeated LaneProgress lanes = 2;
+    BackupStatus backup = 3;
+    bool handoff_ready = 4;
+}
+
+message PrepareRecoveryRequest {
+    string group_id = 1;
+    string baseline_id = 2;
+    string receiver_endpoint = 3;
+    string receiver_process_id = 4;
+    string request_id = 5;
+    ReplicaTarget target = 6;
+}
+
+message RecoveryInstance {
+    Origin origin = 1;
+    repeated uint64 start_sequences = 2;
+    // Empty requires a source checkpoint. Otherwise only this copy may resume.
+    string previous_copy_id = 3;
+}
+
+message PrepareRecoveryResponse {
+    Status status = 1;
+    string recovery_token = 2;
+    repeated RecoveryInstance instances = 3;
+    ReplicaTarget target = 4;
+}
+
+message RecoveryManifestRequest {
+    string recovery_token = 1;
+    string instance_id = 2;
+    bool use_local_baseline = 3;
+}
+
+message CheckpointFile {
+    string name = 1;
+    uint64 size = 2;
+    string sha256 = 3;
+}
+
+message RecoveryManifestResponse {
+    Status status = 1;
+    repeated CheckpointFile files = 2;
+    repeated uint64 target_sequences = 3;
+}
+
+message RecoveryFileRequest {
+    string recovery_token = 1;
+    string instance_id = 2;
+    string name = 3;
+    uint64 offset = 4;
+    uint32 max_bytes = 5;
+}
+
+message RecoveryFileResponse {
+    Status status = 1;
+    bytes data = 2;
+}
+
+message PullRecoveryRequest {
+    string recovery_token = 1;
+    string instance_id = 2;
+    uint32 lane_id = 3;
+    // Continuous ownership transfer into the bounded recovery inbox, not M or D.
+    uint64 received_sequence = 4;
+}
+
+message PullRecoveryResponse {
+    Status status = 1;
+    uint64 first_sequence = 2;
+    repeated Mutation mutations = 3;
+}
+
+message FinishRecoveryRequest {
+    string recovery_token = 1;
+    bool cancel = 2;
+}
+
+message FinishRecoveryResponse { Status status = 1; }
+
+service MetadataReplicationService {
+    // A legacy PrepareRecovery would discard retained changes before negotiation.
+    rpc PrepareRecoveryV2(PrepareRecoveryRequest) returns (PrepareRecoveryResponse);
+    rpc GetRecoveryManifest(RecoveryManifestRequest) returns (RecoveryManifestResponse);
+    rpc ReadRecoveryFile(RecoveryFileRequest) returns (RecoveryFileResponse);
+    rpc PullRecovery(PullRecoveryRequest) returns (PullRecoveryResponse);
+    rpc FinishRecovery(FinishRecoveryRequest) returns (FinishRecoveryResponse);
+    rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+    rpc ApplyBatch(ApplyBatchRequest) returns (ApplyBatchResponse);
+    rpc GetProgress(GetProgressRequest) returns (GetProgressResponse);
+}

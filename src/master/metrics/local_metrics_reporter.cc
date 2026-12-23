@@ -327,6 +327,18 @@ void LocalMetricsReporter::ReportInterval() {
                                  static_cast<double>(instance_metric.async_flush_key_count));
                     SET_METRICS_(p,
                                  cache_manager_instance,
+                                 async_flush_batch_count,
+                                 static_cast<double>(instance_metric.async_flush_batch_count));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
+                                 async_flush_batch_bytes,
+                                 static_cast<double>(instance_metric.async_flush_batch_bytes));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
+                                 async_db_write_time_us,
+                                 static_cast<double>(instance_metric.async_db_write_time_us));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
                                  async_batch_flush_time_us,
                                  static_cast<double>(instance_metric.async_batch_flush_time_us));
                     SET_METRICS_(p,

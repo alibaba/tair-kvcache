@@ -10,6 +10,7 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/config/registry_local_backend.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/config/startup_config.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/data_storage/test/storage_recovery.h"
@@ -85,6 +86,48 @@ TEST_F(RegistryManagerLocalBackendTest, BootstrapOnlyOnceAcrossEmptyColdRestart)
     ASSERT_EQ(EC_OK, next.DoRecover({}, "missing-on-standby.json"));
     EXPECT_TRUE(next.ListStorage(&ctx).second.empty());
     EXPECT_FALSE(next.GetInstanceGroupConfig("default"));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, StandbyNeverFinishesBootstrapOrRemovesRetiredInstances) {
+    using Startup = RegistryStorageBackend::Startup;
+    ASSERT_TRUE(InitRegistryManager("local://"));
+    auto &registry = *registry_manager_;
+    auto &storage = *registry.storage_;
+    ASSERT_EQ(EC_OK, storage.SaveStartup({Startup::Pending, "uncommitted"}));
+    EXPECT_EQ(EC_MISMATCH, registry.LoadStandbyRegistry());
+    EXPECT_FALSE(registry.IsRecoverComplete());
+    RegistryStorageBackend::Snapshot snapshot;
+    ASSERT_EQ(EC_OK, storage.LoadAll({}, snapshot));
+    EXPECT_EQ(Startup::Pending, snapshot.startup.state);
+    EXPECT_EQ("uncommitted", snapshot.startup.seed);
+    ASSERT_EQ(EC_OK, storage.SaveStartup({Startup::Complete, {}}));
+    ASSERT_EQ(EC_OK, storage.UpsertField("instance", "old", "old:retired"));
+    EXPECT_EQ(EC_MISMATCH, registry.LoadStandbyRegistry());
+    ASSERT_EQ(EC_OK, storage.LoadAll({}, snapshot));
+    EXPECT_EQ(std::vector<std::string>{"old"}, snapshot.retired);
+}
+
+TEST_F(RegistryManagerLocalBackendTest, ReplicaActivationChecksTermAndPreservesOpenedStorage) {
+    ASSERT_TRUE(InitRegistryManager("local://"));
+    auto &registry = *registry_manager_;
+    ASSERT_EQ(EC_OK, registry.LoadStandbyRegistry());
+    StartupConfig seed;
+    ASSERT_TRUE(seed.Load(""));
+    const auto lease = std::make_shared<Lease>([] { return int64_t{1}; });
+    lease->Grant(1, 100);
+    const LeaseTerm old(lease);
+    lease->Grant(2, 100);
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(old, &seed));
+    EXPECT_TRUE(registry.ListStorage(request_context_.get()).second.empty());
+    ASSERT_EQ(EC_OK, registry.ActivateReplica(LeaseTerm(lease), &seed));
+    RegisterInstance("default", "live");
+    const auto storage = registry.data_storage_manager()->GetDataStorageBackend("nfs_01");
+    ASSERT_TRUE(storage);
+    EXPECT_EQ(EC_EXIST, registry.LoadStandbyRegistry());
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(old));
+    ASSERT_EQ(EC_OK, registry.ActivateReplica(LeaseTerm(lease)));
+    EXPECT_EQ(storage, registry.data_storage_manager()->GetDataStorageBackend("nfs_01"));
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(LeaseTerm(lease), &seed));
 }
 
 TEST_F(RegistryManagerLocalBackendTest, FailedPublishKeepsPendingSeed) {

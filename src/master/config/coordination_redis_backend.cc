@@ -13,6 +13,197 @@
 
 namespace kv_cache_manager {
 
+namespace {
+ErrorCode DecodeEpochRecord(const std::string &record, std::string &owner, uint64_t &epoch, std::string &payload) {
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (record == "absent") {
+        return EC_NOENT;
+    }
+    if (record.rfind("ok\n", 0) != 0) {
+        return EC_ERROR;
+    }
+    const auto size_end = record.find('\n', 3);
+    if (size_end == std::string::npos) {
+        return EC_ERROR;
+    }
+    size_t size = 0;
+    const auto length = std::from_chars(record.data() + 3, record.data() + size_end, size);
+    const auto owner_begin = size_end + 1;
+    if (length.ec != std::errc{} || length.ptr != record.data() + size_end || size == 0 ||
+        size > record.size() - owner_begin) {
+        return EC_ERROR;
+    }
+    const auto epoch_begin = owner_begin + size;
+    const auto epoch_end = record.find('\n', epoch_begin);
+    if (epoch_end == std::string::npos) {
+        return EC_ERROR;
+    }
+    uint64_t parsed_epoch = 0;
+    const auto parsed = std::from_chars(record.data() + epoch_begin, record.data() + epoch_end, parsed_epoch);
+    if (parsed.ec != std::errc{} || parsed.ptr != record.data() + epoch_end || parsed_epoch == 0) {
+        return EC_ERROR;
+    }
+    owner.assign(record, owner_begin, size);
+    epoch = parsed_epoch;
+    payload.assign(record, epoch_end + 1, std::string::npos);
+    return EC_OK;
+}
+
+ErrorCode DecodeReadyRecord(const std::string &record,
+                            std::string &owner,
+                            uint64_t &epoch,
+                            std::string &payload,
+                            std::string *standby_generation) {
+    if (record == "absent") {
+        return EC_NOENT;
+    }
+    const auto end = record.find('\n');
+    if (end == std::string::npos || end > 128) {
+        return EC_ERROR;
+    }
+    const auto ec = DecodeEpochRecord(record.substr(end + 1), owner, epoch, payload);
+    if (ec == EC_OK && standby_generation) {
+        standby_generation->assign(record, 0, end);
+    }
+    return ec;
+}
+
+ErrorCode EpochMutationResult(const std::string &result) {
+    if (result == "ok") {
+        return EC_OK;
+    }
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    return result == "stale" || result == "conflict" ? EC_MISMATCH : EC_ERROR;
+}
+
+bool ValidReplicaField(std::string_view value, size_t max_size = 512, bool optional = false) {
+    return (optional || !value.empty()) && value.size() <= max_size &&
+           value.find_first_of("\n\r\t") == std::string_view::npos && value.find('\0') == std::string_view::npos;
+}
+
+bool ValidReplicaMember(const CoordinationBackend::ReplicaMember &member) {
+    return member.owner.empty() == member.copy_id.empty() && ValidReplicaField(member.owner, 512, true) &&
+           ValidReplicaField(member.copy_id, 512, true) && ValidReplicaField(member.revision, 128);
+}
+
+std::string EncodeReplicaMember(const CoordinationBackend::ReplicaMember &member) {
+    return member.owner + '\t' + member.copy_id + '\t' + member.revision;
+}
+
+bool DecodeReplicaMember(std::string_view line, CoordinationBackend::ReplicaMember &member) {
+    if (line.empty()) {
+        return true;
+    }
+    const auto first = line.find('\t');
+    const auto second = first == std::string_view::npos ? first : line.find('\t', first + 1);
+    if (second == std::string_view::npos) {
+        return false;
+    }
+    member.owner = line.substr(0, first);
+    member.copy_id = line.substr(first + 1, second - first - 1);
+    member.revision = line.substr(second + 1);
+    return ValidReplicaMember(member);
+}
+
+template <typename Number> bool ParseReplicaNumber(std::string_view value, Number &number) {
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+    return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size();
+}
+
+ErrorCode DecodeReplicaReady(const std::string &encoded, CoordinationBackend::ReplicaReady &output) {
+    if (encoded == "absent") {
+        return EC_NOENT;
+    }
+    std::string_view rest(encoded);
+    const auto next = [&](std::string_view &field) {
+        const auto end = rest.find('\n');
+        if (end == std::string_view::npos) {
+            return false;
+        }
+        field = rest.substr(0, end);
+        rest.remove_prefix(end + 1);
+        return true;
+    };
+    CoordinationBackend::ReplicaReady ready;
+    std::string_view ttl, topology, version, id, slot, barrier, timeout, primary_slot;
+    if (!next(ttl) || !ParseReplicaNumber(ttl, ready.remaining_ttl_ms) || ready.remaining_ttl_ms < 0 ||
+        !next(topology) || !ValidReplicaField(topology, 1024) || !next(version) ||
+        !ParseReplicaNumber(version, ready.handoff_version) || !next(id) || !next(slot) || !next(barrier) ||
+        !next(timeout) || !next(primary_slot) || !ParseReplicaNumber(primary_slot, ready.primary_slot) ||
+        ready.primary_slot >= CoordinationBackend::kReplicaSlotCount) {
+        return EC_ERROR;
+    }
+    ready.topology = topology;
+    if (!id.empty()) {
+        uint32_t target = 0, timeout_ms = 0;
+        if (!ParseReplicaNumber(slot, target) || target >= CoordinationBackend::kReplicaSlotCount ||
+            !ParseReplicaNumber(timeout, timeout_ms) || timeout_ms == 0 ||
+            !ValidReplicaField(id, 128) || !ValidReplicaField(barrier, CoordinationBackend::kMaxReplicaBarrierBytes)) {
+            return EC_ERROR;
+        }
+        ready.handoff = CoordinationBackend::ReplicaHandoff{target, std::string(id), std::string(barrier), timeout_ms};
+    } else if (!slot.empty() || !barrier.empty()) {
+        return EC_ERROR;
+    }
+    for (auto &member : ready.members) {
+        std::string_view field;
+        if (!next(field) || !DecodeReplicaMember(field, member)) {
+            return EC_ERROR;
+        }
+    }
+    if (ready.handoff && ready.members[ready.handoff->slot].owner.empty()) {
+        return EC_ERROR;
+    }
+    constexpr std::string_view fallback_marker = "fallback\n";
+    if (rest.substr(0, fallback_marker.size()) == fallback_marker) {
+        rest.remove_prefix(fallback_marker.size());
+        auto &fallback = ready.fallback.emplace();
+        std::string_view owner, epoch, history, positions;
+        if (ready.handoff || !next(owner) || !ValidReplicaField(owner) || !next(epoch) ||
+            !ParseReplicaNumber(epoch, fallback.epoch) || fallback.epoch == 0 || !next(history) ||
+            !ValidReplicaField(history) || !next(positions) ||
+            !ValidReplicaField(positions, CoordinationBackend::kMaxReplicaBarrierBytes)) {
+            return EC_ERROR;
+        }
+        fallback.owner = owner;
+        fallback.history = history;
+        fallback.barrier = positions;
+        bool eligible = false;
+        for (size_t i = 0; i < fallback.members.size(); ++i) {
+            std::string_view field;
+            auto &member = fallback.members[i];
+            if (!ready.members[i].owner.empty() || !next(field) || !DecodeReplicaMember(field, member) ||
+                (!field.empty() && (i == ready.primary_slot || member.owner.empty() || member.owner == owner))) {
+                return EC_ERROR;
+            }
+            eligible |= !field.empty();
+        }
+        if (!eligible) {
+            return EC_ERROR;
+        }
+    }
+    const auto ec = DecodeEpochRecord(std::string(rest), ready.owner, ready.epoch, ready.payload);
+    if (ec == EC_OK) {
+        if (ready.fallback) {
+            if (ready.fallback->epoch >= ready.epoch || ready.fallback->owner == ready.owner) {
+                return EC_ERROR;
+            }
+            for (const auto &member : ready.fallback->members) {
+                if (member.owner == ready.owner) {
+                    return EC_ERROR;
+                }
+            }
+        }
+        output = std::move(ready);
+    }
+    return ec;
+}
+} // namespace
+
 CoordinationRedisBackend::CoordinationRedisBackend() = default;
 
 CoordinationRedisBackend::~CoordinationRedisBackend() = default;
@@ -326,6 +517,7 @@ ErrorCode CoordinationRedisBackend::UpdateEpochLease(
     static constexpr const char *script = R"(
         -- kvcm:coordination:epoch_lease
         local holder = redis.call('GET', KEYS[1])
+        if holder and ARGV[1] ~= 'release' and redis.call('PTTL', KEYS[1]) <= 0 then return 'stale' end
         local epoch = redis.call('GET', KEYS[2])
         if ARGV[1] == 'acquire' then
             if holder then
@@ -391,6 +583,666 @@ ErrorCode CoordinationRedisBackend::UpdateEpochLease(
         return EC_ERROR;
     epoch = value;
     return EC_OK;
+}
+
+ErrorCode
+CoordinationRedisBackend::ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) {
+    if (key.empty() || owner.empty() || epoch == 0) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:validate_epoch_lease
+        local holder = redis.call('GET', KEYS[1])
+        if not holder then return 'absent' end
+        if holder ~= ARGV[1] then return 'stale' end
+        if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        if redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(validate_epoch_lease_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script, {GetRedisLockKey(key), GetRedisEpochKey(key)}, {owner, std::to_string(epoch)}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(validate_epoch_lease_sha1_, sha);
+    if (result == "ok") {
+        return EC_OK;
+    }
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    return result == "stale" ? EC_MISMATCH : EC_ERROR;
+}
+
+ErrorCode CoordinationRedisBackend::PublishEpochReady(const std::string &key,
+                                                      const std::string &owner,
+                                                      uint64_t epoch,
+                                                      const std::string &payload) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || payload.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:publish_epoch_ready
+        if redis.call('HEXISTS', KEYS[3], 'replica_topology') == 1 then return 'conflict' end
+        local holder = redis.call('GET', KEYS[1])
+        if not holder or redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if holder ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        if redis.call('HGET', KEYS[3], 'owner') == ARGV[1]
+           and redis.call('HGET', KEYS[3], 'epoch') == ARGV[2] then
+            if redis.call('HGET', KEYS[3], 'payload') == ARGV[3] then return 'ok' end
+            return 'conflict'
+        end
+        redis.call('HDEL', KEYS[3], 'standby')
+        redis.call('HSET', KEYS[3], 'owner', ARGV[1], 'epoch', ARGV[2], 'payload', ARGV[3])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(publish_epoch_ready_sha1_);
+    std::string result;
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), payload},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(publish_epoch_ready_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::SelectEpochStandby(const std::string &key,
+                                                       const std::string &owner,
+                                                       uint64_t epoch,
+                                                       const std::string &generation) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || generation.empty() ||
+        generation.size() > 128 || generation.find('\n') != std::string::npos) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:select_epoch_standby
+        if redis.call('HEXISTS', KEYS[3], 'replica_topology') == 1 then return 'conflict' end
+        if redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2]
+           or redis.call('HGET', KEYS[3], 'owner') ~= ARGV[1]
+           or redis.call('HGET', KEYS[3], 'epoch') ~= ARGV[2] then return 'stale' end
+        redis.call('HSET', KEYS[3], 'standby', ARGV[3])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    const auto epoch_key = GetRedisEpochKey(key);
+    auto sha = GetCachedScriptSha1(select_epoch_standby_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), generation},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(select_epoch_standby_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::GetEpochReady(const std::string &key,
+                                                  std::string &owner,
+                                                  uint64_t &epoch,
+                                                  std::string &payload,
+                                                  int64_t *remaining_ttl_ms,
+                                                  std::string *standby_generation) {
+    if (standby_generation) {
+        standby_generation->clear();
+    }
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (remaining_ttl_ms) {
+        *remaining_ttl_ms = 0;
+    }
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_epoch_ready
+        local holder = redis.call('GET', KEYS[1])
+        local epoch = redis.call('GET', KEYS[2])
+        local ttl = redis.call('PTTL', KEYS[1])
+        if not holder or not epoch or ttl <= 0 then return 'absent' end
+        if redis.call('HGET', KEYS[3], 'owner') ~= holder
+           or redis.call('HGET', KEYS[3], 'epoch') ~= epoch then return 'absent' end
+        local payload = redis.call('HGET', KEYS[3], 'payload')
+        if not payload then return 'absent' end
+        local standby = redis.call('HGET', KEYS[3], 'standby') or ''
+        return ttl .. '\n' .. standby .. '\n' .. 'ok\n' .. string.len(holder) .. '\n' .. holder .. epoch .. '\n' .. payload
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_epoch_ready_sha1_);
+    const auto epoch_key = GetRedisEpochKey(key);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script, {GetRedisLockKey(key), epoch_key, epoch_key + ".ready"}, {}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_epoch_ready_sha1_, sha);
+    if (result == "absent") {
+        return EC_NOENT;
+    }
+    const auto end = result.find('\n');
+    if (end == std::string::npos) {
+        return EC_ERROR;
+    }
+    int64_t ttl = 0;
+    const auto parsed = std::from_chars(result.data(), result.data() + end, ttl);
+    if (parsed.ec != std::errc{} || parsed.ptr != result.data() + end || ttl <= 0) {
+        return EC_ERROR;
+    }
+    const auto decoded = DecodeReadyRecord(result.substr(end + 1), owner, epoch, payload, standby_generation);
+    if (decoded == EC_OK && remaining_ttl_ms) {
+        *remaining_ttl_ms = ttl;
+    }
+    return decoded;
+}
+
+ErrorCode CoordinationRedisBackend::GetLastEpochReady(const std::string &key,
+                                                      std::string &owner,
+                                                      uint64_t &epoch,
+                                                      std::string &payload,
+                                                      std::string *standby_generation) {
+    if (standby_generation) {
+        standby_generation->clear();
+    }
+    owner.clear();
+    epoch = 0;
+    payload.clear();
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_last_epoch_ready
+        local owner = redis.call('HGET', KEYS[1], 'owner')
+        local epoch = redis.call('HGET', KEYS[1], 'epoch')
+        local payload = redis.call('HGET', KEYS[1], 'payload')
+        if not owner or not epoch or not payload then return 'absent' end
+        local standby = redis.call('HGET', KEYS[1], 'standby') or ''
+        return standby .. '\n' .. 'ok\n' .. string.len(owner) .. '\n' .. owner .. epoch .. '\n' .. payload
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_last_epoch_ready_sha1_);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script, {GetRedisEpochKey(key) + ".ready"}, {}, sha, result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_last_epoch_ready_sha1_, sha);
+    return DecodeReadyRecord(result, owner, epoch, payload, standby_generation);
+}
+
+ErrorCode CoordinationRedisBackend::ExecuteReplicaReadyScript(const std::string &key,
+                                                               const std::string &baseline,
+                                                               const std::vector<std::string> &args,
+                                                               std::string &result) {
+    if (!initialized_.load() || key.empty()) {
+        return EC_BADARGS;
+    }
+    // KEYS[1..7] 全部落在现有租约的 slot。租约代次只比较字符串，避免 Lua 数值精度丢失。
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:replica_ready
+        local op = ARGV[1]
+        local ready = KEYS[3]
+        local owner = redis.call('HGET', ready, 'owner')
+        local epoch = redis.call('HGET', ready, 'epoch')
+        local topology = redis.call('HGET', ready, 'replica_topology')
+        local pin = redis.call('HGET', ready, 'pin_id') or ''
+        local pin_slot = redis.call('HGET', ready, 'pin_slot') or ''
+        local barrier = redis.call('HGET', ready, 'pin_barrier') or ''
+        local version = redis.call('HGET', ready, 'pin_version') or '0'
+        local holder = redis.call('GET', KEYS[1])
+        local lease_epoch = redis.call('GET', KEYS[2])
+        local ttl = redis.call('PTTL', KEYS[1])
+        local payload = redis.call('HGET', ready, 'payload')
+        local function clear_pin()
+            pin, pin_slot, barrier = '', '', ''
+            version = tostring(tonumber(version) + 1)
+            redis.call('HSET', ready, 'pin_id', '', 'pin_slot', '', 'pin_barrier', '',
+                       'pin_version', version, 'pin_waiting', '')
+        end
+        local function clear_fallback()
+            redis.call('HDEL', ready, 'prev_owner', 'prev_epoch', 'prev_history', 'prev_barrier',
+                       'prev_slot:0', 'prev_slot:1', 'prev_slot:2', 'prev_slot:3', 'prev_slot:4', 'prev_slot:5')
+        end
+        local function fallback_fields()
+            return redis.call('HMGET', ready, 'prev_owner', 'prev_epoch', 'prev_history', 'prev_barrier',
+                              'prev_slot:0', 'prev_slot:1', 'prev_slot:2', 'prev_slot:3', 'prev_slot:4', 'prev_slot:5')
+        end
+        if op == 'read' then
+            if not topology or not owner or not epoch or not payload then return 'absent' end
+            local timeout = (pin ~= '' and redis.call('HGET', ready, 'pin_timeout_ms')) or '2000'
+            -- A lease held by either the old primary or an activating candidate
+            -- protects the pin even if the grace period has elapsed.
+            if pin ~= '' and not holder then
+                if redis.call('HGET', ready, 'pin_waiting') ~= pin then
+                    redis.call('SET', KEYS[6], pin, 'PX', timeout)
+                    redis.call('HSET', ready, 'pin_waiting', pin)
+                elseif redis.call('EXISTS', KEYS[6]) == 0 then
+                    clear_pin()
+                end
+            end
+            local active = ttl > 0 and owner == holder and epoch == lease_epoch
+            if ARGV[2] == 'live' and not active then return 'absent' end
+            local out = {active and tostring(ttl) or '0', topology, version, pin, pin_slot, barrier, timeout,
+                         redis.call('HGET', ready, 'primary_slot') or ''}
+            for i = 0, 5 do
+                out[#out + 1] = redis.call('HGET', ready, 'slot:' .. i) or ''
+            end
+            if redis.call('HEXISTS', ready, 'prev_epoch') == 1 then
+                out[#out + 1] = 'fallback'
+                for _, value in ipairs(fallback_fields()) do
+                    out[#out + 1] = value or ''
+                end
+            end
+            return table.concat(out, '\n') .. '\n' .. 'ok\n' .. string.len(owner) .. '\n' ..
+                   owner .. epoch .. '\n' .. payload
+        end
+        if op == 'prefer' then
+            if holder then return 'wait' end
+            local slot = ARGV[3]
+            -- The first current registration atomically clears the previous roster.
+            local prefix = redis.call('HEXISTS', ready, 'prev_owner') == 1 and 'prev_slot:' or 'slot:'
+            if not topology or not owner or not payload or epoch ~= ARGV[2] or
+               redis.call('HGET', ready, prefix .. slot) ~= ARGV[4] then return 'stale' end
+            if pin ~= '' then return pin_slot == slot and 'ok' or 'wait' end
+            local window = tonumber(ARGV[6])
+            if window == 0 then return 'ok' end
+            local roster = redis.call('HMGET', ready, prefix .. '0', prefix .. '1', prefix .. '2',
+                                      prefix .. '3', prefix .. '4', prefix .. '5')
+            local registered = 0
+            for _, member in ipairs(roster) do
+                if member and string.match(member, '^[^\t]+\t[^\t]+\t[^\t]+$') then registered = registered + 1 end
+            end
+            if registered == 1 then return 'ok' end
+            local election = KEYS[7]
+            if redis.call('HGET', ready, 'election_epoch') ~= epoch then
+                -- The first candidate owns the clock. Neither retries nor late reports extend the deadline.
+                redis.call('HSET', ready, 'election_epoch', epoch)
+                redis.call('DEL', election)
+                redis.call('HSET', election, 'window', ARGV[6])
+                redis.call('PEXPIRE', election, 3 * window)
+            end
+            local remaining = redis.call('PTTL', election)
+            -- The marker outlives the scores so a stalled winner cannot start another collection round.
+            if remaining <= 0 then return 'ok' end
+            window = tonumber(redis.call('HGET', election, 'window'))
+            redis.call('HSET', election, slot, ARGV[5])
+            local scores = redis.call('HMGET', election, '0', '1', '2', '3', '4', '5')
+            local seen, best = 0, ''
+            for _, score in ipairs(scores) do
+                if score then
+                    seen = seen + 1
+                    -- Decimal uint64 values can exceed Lua's exact integer range.
+                    if #score > #best or (#score == #best and score > best) then best = score end
+                end
+            end
+            if seen < registered and remaining > 2 * window then return 'wait' end
+            return ARGV[5] == best and 'ok' or 'wait'
+        end
+        if not holder or ttl <= 0 then return 'absent' end
+        if holder ~= ARGV[2] or lease_epoch ~= ARGV[3] then return 'stale' end
+        local slot = ARGV[5]
+        local field = 'slot:' .. slot
+        if op == 'publish' then
+            if owner == holder and epoch == lease_epoch then
+                return (topology == ARGV[4] and payload == ARGV[7] and
+                        redis.call('HGET', ready, 'primary_slot') == slot) and 'ok' or 'conflict'
+            end
+            if redis.call('GET', KEYS[5]) ~= ARGV[10] then return 'conflict' end
+            local fallback = ARGV[13] == '1'
+            local positions = ARGV[12]
+            if ARGV[6] == '0' then
+                if redis.call('EXISTS', ready) ~= 0 or redis.call('HGET', KEYS[4], 'owner') ~= holder or
+                   redis.call('HGET', KEYS[4], 'epoch') ~= lease_epoch then return 'conflict' end
+            else
+                if topology ~= ARGV[4] or epoch ~= ARGV[6] or not owner or not payload or pin ~= ARGV[9] or
+                   (pin ~= '' and pin_slot ~= slot) then return 'conflict' end
+                if fallback then
+                    local prev = fallback_fields()
+                    if pin ~= '' or ARGV[11] ~= '' or positions == '' or not prev[1] or prev[1] == '' or
+                       not prev[2] or not string.match(prev[2], '^[1-9][0-9]*$') or not prev[3] or prev[3] == '' or
+                       prev[4] ~= positions or prev[5 + tonumber(slot)] ~= ARGV[8] or
+                       redis.call('HGET', ready, 'primary_slot') == slot then return 'conflict' end
+                    for i = 0, 5 do
+                        local current = redis.call('HGET', ready, 'slot:' .. i) or ''
+                        if current ~= '' and not string.match(current, '^\t\t[^\t]+$') then return 'conflict' end
+                    end
+                elseif ARGV[11] ~= '' and redis.call('HGET', ready, 'primary_slot') == slot then
+                    if owner ~= ARGV[11] or ARGV[8] ~= owner then return 'conflict' end
+                elseif redis.call('HGET', ready, field) ~= ARGV[8] then return 'conflict' end
+            end
+            -- The designated target has consumed its pin. Preserve only the verified positions, not the pin.
+            if pin ~= '' and positions ~= barrier then return 'conflict' end
+            local siblings = {}
+            if not fallback and ARGV[6] ~= '0' and ARGV[11] == '' and positions ~= '' then
+                for i = 0, 5 do
+                    local member = redis.call('HGET', ready, 'slot:' .. i) or ''
+                    if tostring(i) ~= slot and string.match(member, '^[^\t]+\t[^\t]+\t[^\t]+$') then
+                        siblings[#siblings + 1] = 'prev_slot:' .. i
+                        siblings[#siblings + 1] = member
+                    end
+                end
+            end
+            local history = payload and string.match(payload, '^([^\n]+)\n')
+            if #siblings > 0 and not history then return 'conflict' end
+            clear_fallback()
+            if #siblings > 0 then
+                redis.call('HSET', ready, 'prev_owner', owner, 'prev_epoch', epoch, 'prev_history', history,
+                           'prev_barrier', positions, unpack(siblings))
+            end
+            redis.call('DEL', KEYS[7])
+            redis.call('HSET', ready, 'owner', holder, 'epoch', lease_epoch, 'payload', ARGV[7], 'election_epoch', '',
+                       'replica_topology', ARGV[4], 'primary_slot', slot, 'standby', '', 'pin_id', '', 'pin_slot', '',
+                       'pin_barrier', '', 'pin_version', '0', 'slot:0', '', 'slot:1', '',
+                       'slot:2', '', 'slot:3', '', 'slot:4', '', 'slot:5', '')
+            return 'ok'
+        end
+        if topology ~= ARGV[4] or owner ~= holder or epoch ~= lease_epoch then return 'stale' end
+        if op == 'member' then
+            if redis.call('HGET', ready, 'primary_slot') == slot then return 'conflict' end
+            local current = redis.call('HGET', ready, field) or ''
+            if current == ARGV[7] then return 'ok' end
+            if (pin ~= '' and pin_slot == slot) or string.match(current, '[^\t]*$') ~= ARGV[6] then
+                return 'conflict'
+            end
+            local new_owner, new_copy = string.match(ARGV[7], '^([^\t]*)\t([^\t]*)\t')
+            if new_owner ~= '' then
+                for i = 0, 5 do
+                    if tostring(i) ~= slot then
+                        local other = redis.call('HGET', ready, 'slot:' .. i) or ''
+                        local other_owner, other_copy = string.match(other, '^([^\t]*)\t([^\t]*)\t')
+                        if new_owner == other_owner or new_copy == other_copy then return 'conflict' end
+                    end
+                end
+                clear_fallback()
+            end
+            redis.call('HSET', ready, field, ARGV[7])
+            return 'ok'
+        end
+        if op == 'pin' then
+            if redis.call('HGET', ready, field) ~= ARGV[8] then return 'conflict' end
+            if pin ~= '' then
+                return (pin == ARGV[6] and pin_slot == slot and barrier == ARGV[7]) and 'ok' or 'conflict'
+            end
+            if version ~= ARGV[9] or tonumber(version) >= 4294967294 then return 'conflict' end
+            redis.call('HSET', ready, 'pin_id', ARGV[6], 'pin_slot', slot, 'pin_barrier', ARGV[7],
+                       'pin_version', tostring(tonumber(version) + 1), 'pin_timeout_ms', ARGV[10], 'pin_waiting', '')
+            return 'ok'
+        end
+        if op == 'cancel' then
+            if pin ~= ARGV[6] then return 'conflict' end
+            clear_pin()
+            return 'ok'
+        end
+        return 'invalid'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(replica_ready_sha1_);
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key), epoch_key, epoch_key + ".ready",
+                                                       epoch_key + ".bootstrap/" + baseline, epoch_key + ".bootstrap",
+                                                       epoch_key + ".handoff", epoch_key + ".election"},
+                                                      args,
+                                                      sha,
+                                                      result);
+    if (ec == EC_OK) {
+        UpdateCachedScriptSha1(replica_ready_sha1_, sha);
+    }
+    return ec;
+}
+
+ErrorCode CoordinationRedisBackend::PublishReplicaReady(const std::string &key,
+                                                       const std::string &owner,
+                                                       uint64_t epoch,
+                                                       const std::string &payload,
+                                                       const std::string &baseline,
+                                                       const std::string &topology,
+                                                       const ReplicaActivation &activation) {
+    const auto delimiter = payload.find('\n');
+    const bool local = !activation.recovered_owner.empty();
+    const bool local_primary = local && activation.member_revision.empty();
+    const ReplicaMember member{local ? activation.recovered_owner : owner, activation.copy_id,
+                               activation.member_revision};
+    if (!ValidReplicaField(owner) || epoch == 0 || epoch <= activation.previous_epoch ||
+        !ValidReplicaField(topology, 1024) || !ValidReplicaField(baseline) || activation.slot >= kReplicaSlotCount ||
+        delimiter == std::string::npos || !ValidReplicaField(std::string_view(payload).substr(0, delimiter)) ||
+        payload.substr(delimiter + 1) != baseline ||
+        !ValidReplicaField(activation.handoff_id, 128, true) ||
+        !ValidReplicaField(activation.barrier, kMaxReplicaBarrierBytes, true) ||
+        (activation.use_fallback && (local || activation.previous_epoch == 0 || !activation.handoff_id.empty() ||
+                                     activation.barrier.empty())) ||
+        (local && (activation.previous_epoch == 0 || !activation.handoff_id.empty() ||
+                   !ValidReplicaField(activation.recovered_owner))) ||
+        (local_primary && activation.copy_id != activation.recovered_owner) ||
+        (activation.previous_epoch > 0 && !local_primary && !ValidReplicaMember(member)) ||
+        (activation.previous_epoch == 0 &&
+         (!activation.copy_id.empty() || !activation.member_revision.empty() || !activation.handoff_id.empty()))) {
+        return EC_BADARGS;
+    }
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(key,
+                                              baseline,
+                                              {"publish", owner, std::to_string(epoch), topology,
+                                               std::to_string(activation.slot), std::to_string(activation.previous_epoch),
+                                               payload, local_primary ? activation.copy_id : EncodeReplicaMember(member),
+                                               activation.handoff_id, baseline, activation.recovered_owner,
+                                               activation.barrier, activation.use_fallback ? "1" : "0"},
+                                              result);
+    return ec == EC_OK ? EpochMutationResult(result) : ec;
+}
+
+ErrorCode CoordinationRedisBackend::GetReplicaReady(const std::string &key, bool live_only, ReplicaReady &ready) {
+    ready = {};
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(key, "", {"read", live_only ? "live" : "history"}, result);
+    return ec == EC_OK ? DecodeReplicaReady(result, ready) : ec;
+}
+
+ErrorCode CoordinationRedisBackend::PreferReplicaCandidate(const std::string &key,
+                                                           uint64_t previous_epoch,
+                                                           uint32_t slot,
+                                                           const ReplicaMember &member,
+                                                           uint64_t applied,
+                                                           uint32_t wait_ms,
+                                                           bool &preferred) {
+    preferred = false;
+    if (previous_epoch == 0 || slot >= kReplicaSlotCount || member.owner.empty() || !ValidReplicaMember(member)) {
+        return EC_BADARGS;
+    }
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(key,
+                                              "",
+                                              {"prefer", std::to_string(previous_epoch), std::to_string(slot),
+                                               EncodeReplicaMember(member), std::to_string(applied), std::to_string(wait_ms)},
+                                              result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    preferred = result == "ok";
+    return result == "wait" ? EC_OK : EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::UpdateReplicaMember(const std::string &key,
+                                                       const std::string &owner,
+                                                       uint64_t epoch,
+                                                       const std::string &topology,
+                                                       uint32_t slot,
+                                                       const std::string &expected_revision,
+                                                       const ReplicaMember &member) {
+    if (!ValidReplicaField(owner) || epoch == 0 || !ValidReplicaField(topology, 1024) || slot >= kReplicaSlotCount ||
+        !ValidReplicaField(expected_revision, 128, true) || !ValidReplicaMember(member) || member.owner == owner ||
+        member.revision == expected_revision) {
+        return EC_BADARGS;
+    }
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(key,
+                                              "",
+                                              {"member", owner, std::to_string(epoch), topology, std::to_string(slot),
+                                               expected_revision, EncodeReplicaMember(member)},
+                                              result);
+    return ec == EC_OK ? EpochMutationResult(result) : ec;
+}
+
+ErrorCode CoordinationRedisBackend::PinReplicaHandoff(const std::string &key,
+                                                      const std::string &owner,
+                                                      uint64_t epoch,
+                                                      const std::string &topology,
+                                                      uint32_t expected_handoff_version,
+                                                      const ReplicaHandoff &handoff,
+                                                      const ReplicaMember &expected_member) {
+    if (!ValidReplicaField(owner) || epoch == 0 || !ValidReplicaField(topology, 1024) ||
+        handoff.slot >= kReplicaSlotCount || handoff.timeout_ms == 0 || !ValidReplicaField(handoff.id, 128) ||
+        !ValidReplicaField(handoff.barrier, kMaxReplicaBarrierBytes) || !ValidReplicaMember(expected_member) ||
+        expected_member.owner.empty()) {
+        return EC_BADARGS;
+    }
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(key,
+                                              "",
+                                              {"pin", owner, std::to_string(epoch), topology, std::to_string(handoff.slot),
+                                               handoff.id, handoff.barrier, EncodeReplicaMember(expected_member),
+                                               std::to_string(expected_handoff_version),
+                                               std::to_string(handoff.timeout_ms)},
+                                              result);
+    return ec == EC_OK ? EpochMutationResult(result) : ec;
+}
+
+ErrorCode CoordinationRedisBackend::CancelReplicaHandoff(const std::string &key,
+                                                         const std::string &owner,
+                                                         uint64_t epoch,
+                                                         const std::string &topology,
+                                                         const std::string &handoff_id) {
+    if (!ValidReplicaField(owner) || epoch == 0 || !ValidReplicaField(topology, 1024) ||
+        !ValidReplicaField(handoff_id, 128)) {
+        return EC_BADARGS;
+    }
+    std::string result;
+    const auto ec = ExecuteReplicaReadyScript(
+        key, "", {"cancel", owner, std::to_string(epoch), topology, "", handoff_id}, result);
+    return ec == EC_OK ? EpochMutationResult(result) : ec;
+}
+
+ErrorCode CoordinationRedisBackend::ClaimEpochBootstrap(const std::string &key,
+                                                        const std::string &owner,
+                                                        uint64_t epoch,
+                                                        const std::string &baseline) {
+    if (!initialized_.load() || key.empty() || owner.empty() || epoch == 0 || baseline.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:claim_epoch_bootstrap
+        local holder = redis.call('GET', KEYS[1])
+        if not holder or redis.call('PTTL', KEYS[1]) <= 0 then return 'absent' end
+        if holder ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 'stale' end
+        local baseline = redis.call('GET', KEYS[4])
+        if baseline and baseline ~= ARGV[3] then return 'conflict' end
+        local previous = redis.call('HGET', KEYS[3], 'owner')
+        if previous then
+            if previous ~= ARGV[1] or redis.call('HGET', KEYS[3], 'epoch') ~= ARGV[2] then return 'conflict' end
+        elseif baseline or redis.call('EXISTS', KEYS[5]) == 1 then
+            return 'conflict'
+        end
+        redis.call('SET', KEYS[4], ARGV[3])
+        redis.call('HSET', KEYS[3], 'owner', ARGV[1], 'epoch', ARGV[2])
+        return 'ok'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(claim_epoch_bootstrap_sha1_);
+    const auto epoch_key = GetRedisEpochKey(key);
+    std::string result;
+    const auto ec = handle->ExecuteScriptWithFallback(script,
+                                                      {GetRedisLockKey(key),
+                                                       epoch_key,
+                                                       epoch_key + ".bootstrap/" + baseline,
+                                                       epoch_key + ".bootstrap",
+                                                       epoch_key + ".ready"},
+                                                      {owner, std::to_string(epoch), baseline},
+                                                      sha,
+                                                      result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(claim_epoch_bootstrap_sha1_, sha);
+    return EpochMutationResult(result);
+}
+
+ErrorCode CoordinationRedisBackend::GetEpochBootstrap(const std::string &key,
+                                                      const std::string &baseline,
+                                                      std::string &owner,
+                                                      uint64_t &epoch) {
+    owner.clear();
+    epoch = 0;
+    if (!initialized_.load() || key.empty() || baseline.empty()) {
+        return EC_BADARGS;
+    }
+    static constexpr const char *script = R"(
+        -- kvcm:coordination:get_epoch_bootstrap
+        local baseline = redis.call('GET', KEYS[2])
+        if baseline and baseline ~= ARGV[1] then return 'conflict' end
+        local owner = redis.call('HGET', KEYS[1], 'owner')
+        local epoch = redis.call('HGET', KEYS[1], 'epoch')
+        if not owner or not epoch then
+            if baseline or owner or epoch or redis.call('EXISTS', KEYS[3]) == 1 then return 'conflict' end
+            return 'absent'
+        end
+        return 'ok\n' .. string.len(owner) .. '\n' .. owner .. epoch .. '\n'
+    )";
+    auto handle = AcquireClient();
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    auto sha = GetCachedScriptSha1(get_epoch_bootstrap_sha1_);
+    std::string result;
+    const auto epoch_key = GetRedisEpochKey(key);
+    const auto ec = handle->ExecuteScriptWithFallback(
+        script,
+        {epoch_key + ".bootstrap/" + baseline, epoch_key + ".bootstrap", epoch_key + ".ready"},
+        {baseline},
+        sha,
+        result);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    UpdateCachedScriptSha1(get_epoch_bootstrap_sha1_, sha);
+    if (result == "conflict") {
+        return EC_MISMATCH;
+    }
+    std::string ignored;
+    return DecodeEpochRecord(result, owner, epoch, ignored);
 }
 
 ErrorCode CoordinationRedisBackend::GetLockHolder(const std::string &lock_key,
@@ -461,7 +1313,10 @@ ErrorCode CoordinationRedisBackend::CreateValue(const std::string &key, const st
         return EC_TIMEOUT;
     }
     std::string created;
-    auto ec = handle->Eval("return redis.call('SETNX', KEYS[1], ARGV[1])", {GetRedisKVKey(key)}, {value}, created);
+    auto ec = handle->Eval("-- kvcm:coordination:create_value\nreturn redis.call('SETNX', KEYS[1], ARGV[1])",
+                           {GetRedisKVKey(key)},
+                           {value},
+                           created);
     if (ec != EC_OK) {
         return ec;
     }

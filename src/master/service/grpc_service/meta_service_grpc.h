@@ -32,6 +32,7 @@ public:
     void Init();
     void SetHandler(std::shared_ptr<AsyncMetaHandler> handler) { handler_ = std::move(handler); }
     void SetFilter(std::shared_ptr<MetaRequestFilter> filter) { filter_ = std::move(filter); }
+    void SetLeaderGuardBeforeRegistryBinding(bool enabled) { leader_guard_before_registry_binding_ = enabled; }
     // Register the services and prepare one CQ per poller before BuildAndStart.
     // The optional KVMeta service must outlive the registered calls.
     bool RegisterAsyncServices(grpc::ServerBuilder &builder,
@@ -95,6 +96,7 @@ private:
     std::shared_ptr<MetaServiceImpl> meta_service_impl_;
     std::shared_ptr<AsyncMetaHandler> handler_;
     std::shared_ptr<MetaRequestFilter> filter_;
+    bool leader_guard_before_registry_binding_ = false;
     std::unique_ptr<AsyncCalls> async_calls_;
 };
 

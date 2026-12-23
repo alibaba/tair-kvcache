@@ -20,6 +20,7 @@
 
 #include "src/master/common/error_code.h"
 #include "src/master/config/migration_strategy.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -115,6 +116,9 @@ public:
                      std::shared_ptr<RegistryManager> registry_manager = nullptr,
                      std::shared_ptr<DataStorageSelector> data_storage_selector = nullptr);
     ~MigrationManager();
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_.SetProvider(std::move(provider));
+    }
 
     MigrationManager(const MigrationManager &) = delete;
     MigrationManager &operator=(const MigrationManager &) = delete;
@@ -338,6 +342,7 @@ public:
     MigrationStats GetStats() const;
 
 private:
+    PrimaryEpochGuard primary_epoch_guard_;
     // 仅供 DispatchMigrationBatch 使用的 prepared-request API，返回结果与 requests 逐项对齐。
     // 前置条件：同批 request 属于同一 instance、目标 storage 相同、block_key 已去重，且每项已经
     // 完成 admission 并填充非空 src_location_id/src_storage_name/src_specs。实现仍在入口做轻量
@@ -364,6 +369,7 @@ private:
 
     // 单个活跃 Copy 任务的上下文。
     struct CopyTaskContext {
+        uint64_t primary_epoch = 1;
         std::string instance_group_name;
         std::string instance_id;
         int64_t block_key = 0;
@@ -399,6 +405,7 @@ private:
         std::string instance_id;
         int64_t block_key = 0;
         std::string target_storage;
+        uint64_t primary_epoch = 1;
     };
 
     struct ExpiringMarkGreater {

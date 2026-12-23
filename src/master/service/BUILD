@@ -22,13 +22,20 @@ label_flag(
 
 cc_library(
     name = "worker_api",
-    hdrs = ["worker.h", "worker_factory.h"],
+    hdrs = [
+        "worker.h",
+        "worker_factory.h",
+    ],
 )
 
 cc_library(
     name = "meta_request_handler",
     hdrs = ["meta_request_handler.h"],
-    deps = [":grpc_wrapper", "//src/master/common:timestamp_util", "//src/master/protocol/protobuf:service_cc_proto"],
+    deps = [
+        ":grpc_wrapper",
+        "//src/master/common:timestamp_util",
+        "//src/master/protocol/protobuf:service_cc_proto",
+    ],
 )
 
 cc_library(
@@ -47,40 +54,59 @@ cc_library(
 
 cc_library(
     name = "server",
-    srcs = ["server.cc"],
-    hdrs = ["server.h"],
-    copts = ["-std=c++20", "-fcoroutines"],
+    srcs = [
+        "restart_lease_file.cc",
+        "server.cc",
+        "server_metadata_metrics.cc",
+        "server_metadata_recovery.cc",
+        "server_metadata_replication.cc",
+    ],
+    hdrs = [
+        "restart_lease_file.h",
+        "server.h",
+    ],
+    copts = [
+        "-std=c++20",
+        "-fcoroutines",
+    ],
     deps = [
         ":command_line_api",
-        ":server_config",
-        ":worker_api",
-        "//src/master/common:build_version",
-        ":service_request_executor",
         ":grpc_wrapper",
+        ":server_config",
+        ":service_request_executor",
+        ":worker_api",
         "//src/master/common",
+        "//src/master/common:build_version",
         "//src/master/common:loop_thread",
+        "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
         "//src/master/event:event_publisher",
         "//src/master/event:event_publishers_config",
+        "//src/master/event:optimizer_event_publisher",
         "//src/master/event/optimizer_stream:subscription_event_sink",
         "//src/master/manager:cache_garbage_collector",
-        "//src/master/event:optimizer_event_publisher",
         "//src/master/manager:cache_location_view",
         "//src/master/manager:cache_manager",
         "//src/master/manager:kv_meta_manager",
         "//src/master/manager:schedule_plan_executor",
         "//src/master/manager:write_location_manager",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:metadata_replication",
         "//src/master/metrics:metrics_lifecycle",
         "//src/master/metrics:metrics_registry",
         "//src/master/metrics:metrics_reporter",
         "//src/master/metrics:metrics_reporter_factory",
-        "//src/master/metrics:redis_health_metrics",
         "//src/master/metrics:prometheus_exporter",
+        "//src/master/metrics:redis_health_metrics",
         "//src/master/service/grpc_service",
         "//src/master/service/grpc_service:grpc_server_options",
         "//src/master/service/grpc_service:optimizer_event_service_grpc",
         "//src/master/service/http_service",
+        "//src/master/service/replication:metadata_replication",
         "//src/master/service/util:manager_message_proto_util",
         "//src/master/service/util:report_event_body_budget",
         "//src/master/service/util:service_call_guard",
@@ -219,6 +245,7 @@ cc_library(
     ]),
     deps = [
         ":grpc_wrapper",
+        ":service_impl_base",
         "//src/master/common",
         "//src/master/config",
         "//src/master/data_storage",
@@ -251,9 +278,9 @@ cc_library(
     ],
     deps = [
         "//src/master/config",
-        "//src/master/metrics:node_status_metrics",
         "//src/master/metrics:metrics_collector",
         "//src/master/metrics:metrics_lifecycle",
+        "//src/master/metrics:node_status_metrics",
         "//src/master/service/util:common",
     ],
 )
