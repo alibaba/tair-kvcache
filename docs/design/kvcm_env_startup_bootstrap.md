@@ -115,8 +115,8 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `name` | 是 | 无 |
 | `meta_storage_backend_config` | 是 | 无 |
 | `user_data` | 否 | Group 名称 |
-| `quota_capacity` | 否 | 1000000000 |
-| `quota_config` | 否 | 分类型额度列表。新建时省略该字段且总额有限，会给主存储类型设置同额的固定额度 |
+| `quota_capacity` | 否 | 新建 PACE Group 且两个额度字段均省略时为 `-1`，其他新建场景为 1000000000 |
+| `quota_config` | 否 | PACE 默认按后端容量自动计算。总额有限且省略该列表时，主存储类型使用同额固定额度 |
 | `max_instance_count` | 否 | 512 |
 | `reclaim_policy` | 否 | `POLICY_LRU` |
 | `reclaim_used_percentage` | 否 | 0.8 |
@@ -124,6 +124,8 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `mutex_shard_num` | 否 | 131072 |
 | `batch_key_size` | 否 | 1024 |
 | `metadata_backend_mode` | 否 | 新建时不写入；更新已有 Group 时移除旧值 |
+
+配置了 `KVCM_PACE_STORAGE` 时，新建 Group 可同时省略 `quota_capacity` 和 `quota_config`。此时 Group 总字节数不限，`ST_TAIRMEMPOOL` 使用 `mode: "auto"` 和 `ratio: 0.9`，额度随关联后端总容量变化。仅配置 EventReport 时仍使用固定额度。已有 Group 在两项都省略时保留原额度，包括执行 `--reconcile` 时。
 
 下面的 Group 使用关联 TairMempool 容量的 50%，Group 总字节数不限。
 
@@ -135,16 +137,18 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 普通启动只创建缺失的 Group。对已有 Group 执行 `--reconcile` 时，传入的列表会替换全部分类型配置，`[]` 会清空列表。只传列表会保留现有总额。
 如果只传 `quota_capacity`，`-1` 会保留各类型额度，非负值会给主存储类型设置同额的固定额度。
 
-`meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`；local URI 不需要 Redis 地址或参数。local 的 `capacity`、`num_shard_bits`、`sample_times` 可分别省略，省略时由 KVCM 后端使用默认值。显式填写时，`capacity` 和 `sample_times` 必须是正整数，`num_shard_bits` 必须是 0～19 的整数，URI 原样传给后端。Bootstrap 只为 `redis` 和 `cached` 补齐缺失的 URI 参数。Group 的数值字段应直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
+`meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`cached,rocksdb:///绝对路径`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`；local URI 不需要 Redis 地址或参数。local 的 `capacity`、`num_shard_bits`、`sample_times` 可分别省略，省略时由 KVCM 后端使用默认值。显式填写时，`capacity` 和 `sample_times` 必须是正整数，`num_shard_bits` 必须是 0～19 的整数，URI 原样传给后端。Bootstrap 只为 `redis` 和 `cached` 补齐缺失的 URI 参数。Group 的数值字段应直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
+
+例如，`"meta_storage_backend_config":"cached,rocksdb:///var/lib/kvcm/meta?capacity=4096"` 使用本地内存索引和 [RocksDB 持久化](local_rocksdb_metadata.md)。Bootstrap 自动补齐 `persistent_type=rocksdb` 和 `cache_type=local`，不添加 Redis 连接和队列参数。RocksDB 默认异步写入，设置 `rocksdb_async=false` 可等待 WAL 写入完成。重启恢复需要复用同一数据卷，切换后端不会迁移 Redis 中的元数据。
 
 | URI 参数 | 代码默认值 | 适用类型 |
 |---|---:|---|
-| `timeout_ms` | 1000 | `redis`、`cached` |
-| `retry_count` | 3 | `redis`、`cached` |
+| `timeout_ms` | 1000 | Redis URI |
+| `retry_count` | 3 | Redis URI |
 | `capacity` | 65536 MiB | `local`、`cached` |
 | `num_shard_bits` | 15 | `local`、`cached` |
 | `sample_times` | 1024 | `local`、`cached` |
-| `persistent_type` | `async_redis` | `cached` |
+| `persistent_type` | Redis URI 为 `async_redis`，RocksDB URI 为 `rocksdb` | `cached` |
 | `cache_type` | `local` | `cached` |
 | `async_queue_count` | 64 | `cached` 且使用 `async_redis` |
 | `async_max_batch` | 204800 | `cached` 且使用 `async_redis` |
@@ -152,7 +156,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `async_enqueue_timeout_ms` | 10 | `cached` 且使用 `async_redis` |
 | `async_wait_us` | 1000000 | `cached` 且使用 `async_redis` |
 
-直接调用 `create_instance_group` 和通过 Bootstrap 创建 Group 都使用表中的默认值。显式传入的 URI 参数优先。已有 Group 中保存的显式值继续生效，例如 `async_queue_count=32`。旧的 `cached` 配置若依赖省略 `persistent_type` 时同步写 Redis，升级前需显式填写 `persistent_type=redis`。
+通过 Bootstrap 创建 Group 时，显式传入的 URI 参数优先。直接调用 `create_instance_group` 使用 RocksDB 时需显式指定 `persistent_type=rocksdb`。已有 Group 中保存的显式值继续生效，例如 `async_queue_count=32`。旧的 `cached` 配置若依赖省略 `persistent_type` 时同步写 Redis，升级前需显式填写 `persistent_type=redis`。
 
 ## 3. 普通启动：只初始化缺失的 Group
 
