@@ -32,6 +32,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
+    manager_block_keys,
 )
 from kv_cache_manager.py_connector.vllm.metadata import (
     FinishRequest,
@@ -116,6 +117,9 @@ class ConnectorScheduler:
             m.group_idx for m in group_metas if isinstance(m, StateGroupMeta)
         ]
         self._manager_block_size = manager_block_size
+        self._hybrid_explicit_block_keys = (
+            bool(self._state_group_idxs) and extra_config.hybrid_explicit_block_keys
+        )
         self._vllm_block_size = vllm_block_size
         self._tp_size = tp_size
         self._manager_client = manager_client
@@ -136,6 +140,9 @@ class ConnectorScheduler:
             extra_config.instance_id,
             extra_config.async_get_cache_location,
             extra_config.location_query_max_age_seconds,
+            explicit_key_block_size=manager_block_size
+            if self._hybrid_explicit_block_keys
+            else 0,
         )
 
         self._tracked: Dict[str, RequestLedger] = {}
@@ -850,7 +857,7 @@ class ConnectorScheduler:
     def start_save_kvcache_async(
         self,
         req_id: str,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         target_save_num: int,
         state_complete_mask: List[bool],
         block_tables: Optional[List[List[int]]] = None,
@@ -869,8 +876,6 @@ class ConnectorScheduler:
         request = {
             "trace_id": "%s_%d" % (req_id, self._epoch if epoch is None else epoch),
             "instance_id": self._extra_config.instance_id,
-            "block_keys": [],
-            "token_ids": token_ids,
             "write_timeout_seconds": self._extra_config.write_timeout_seconds,
         }
         if self._state_group_idxs:
@@ -892,6 +897,18 @@ class ConnectorScheduler:
         write_session_id = None
         handed_off = False
         try:
+            if self._hybrid_explicit_block_keys:
+                keys = manager_block_keys(token_ids, self._manager_block_size)
+                if not keys or len(keys) != target_save_num:
+                    raise ValueError(
+                        "hybrid write key count disagrees with the save window"
+                    )
+                request["block_keys"] = keys
+            else:
+                request["block_keys"] = []
+                request["token_ids"] = (
+                    token_ids if isinstance(token_ids, list) else list(token_ids)
+                )
             response = self._manager_client.start_write_cache(request)
             write_session_id = response["write_session_id"]
             locations = response["locations"]

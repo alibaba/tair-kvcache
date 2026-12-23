@@ -31,7 +31,8 @@ queries are never expired -- the client's request timeout bounds them.
 **An empty answer never expires.** ``[]`` contains no location pointer, so
 there is no staleness risk. Keep it until the query key changes; expiring it
 would only repeat the query without improving safety. Non-empty answers remain
-subject to the freshness gate.
+subject to the freshness gate. An RPC failure settles the current query as a
+miss so the request can proceed locally.
 
 **Object identity is the version.** A superseded (or invalidated /
 consumed) query must not write its late answer into the new slot. Each
@@ -44,7 +45,7 @@ import threading
 import time
 from concurrent.futures import Executor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
 from kv_cache_manager.py_connector.common.logger import logger
@@ -77,6 +78,20 @@ class _Query:
     exposure_start: Optional[float] = None
 
 
+def manager_block_keys(token_ids: Sequence[int], block_size: int) -> List[int]:
+    """Generate the server's signed 64-bit cache keys for full prefix blocks."""
+    mask = (1 << 64) - 1
+    sign = 1 << 63
+    chained = 0
+    keys = []
+    for block_start in range(0, len(token_ids) // block_size * block_size, block_size):
+        for token in token_ids[block_start : block_start + block_size]:
+            chained ^= token + 0x9E3779B97F4A7C15 + (chained << 12) + (chained >> 32)
+            chained = ((chained & mask) ^ sign) - sign
+        keys.append(chained)
+    return keys
+
+
 class LocationQueryManager:
     """Per-request location query cache: produce on match, consume on alloc.
 
@@ -94,12 +109,15 @@ class LocationQueryManager:
         instance_id: str,
         async_get_cache_location: bool,
         max_answer_age_s: float = 1.0,
+        *,
+        explicit_key_block_size: int = 0,
     ) -> None:
         self._manager_client = manager_client
         self._http_executor = http_executor
         self._instance_id = instance_id
         self._async_get_cache_location = async_get_cache_location
         self._max_answer_age_s = max_answer_age_s
+        self._explicit_key_block_size = explicit_key_block_size
         self._lock = threading.Lock()
         # req_id -> the request's one active query slot.
         self._queries: Dict[str, _Query] = {}
@@ -120,7 +138,7 @@ class LocationQueryManager:
             query_type=QUERY_TYPE,
             # vLLM types prompt_token_ids as Optional; a live Request
             # always carries its prompt.
-            token_length=len(request.prompt_token_ids),  # ty: ignore[invalid-argument-type]
+            token_length=len(request.prompt_token_ids or ()),
             computed_blocks=computed_blocks,
         )
 
@@ -132,34 +150,37 @@ class LocationQueryManager:
             # Before serialization and request flight: the manager can only
             # snapshot the location later, so this never understates its age.
             q.exposure_start = time.monotonic()
+        token_ids = request.prompt_token_ids or ()
+        key_size = self._explicit_key_block_size
         get_request = {
             "trace_id": request.request_id,
-            "token_ids": request.prompt_token_ids,
             "instance_id": self._instance_id,
             "query_type": QUERY_TYPE,
             "block_mask": {"offset": computed_blocks},
         }
+        if key_size and len(token_ids) >= key_size:
+            get_request["block_keys"] = manager_block_keys(token_ids, key_size)
+        else:
+            get_request["token_ids"] = list(token_ids)
         logger.debug("get_kvcache_location request: %s", get_request)
         result = self._manager_client.get_cache_location(get_request)
         logger.debug("get_kvcache_location result: %s", result)
         return result["locations"]
 
-    def _query_async(self, request: "Request", key: QueryCacheKey, q: _Query) -> None:
+    def _fetch_or_miss(self, request: "Request", q: _Query) -> List[dict]:
+        try:
+            return self._fetch_from_manager(request, q.key.computed_blocks, q)
+        except Exception as exc:
+            logger.warning(
+                "get_cache_location error, request_id: %s, error: %s",
+                request.request_id,
+                exc,
+            )
+            return []
+
+    def _query_async(self, request: "Request", q: _Query) -> None:
         def run() -> None:
-            try:
-                locations = self._fetch_from_manager(request, key.computed_blocks, q)
-            except Exception as e:
-                logger.warning(
-                    "get_cache_location error, request_id: %s, error: %s",
-                    request.request_id,
-                    e,
-                )
-                with self._lock:
-                    # Drop the slot: the next match hook re-issues the query.
-                    if self._queries.get(request.request_id) is q:
-                        self._queries.pop(request.request_id, None)
-                        self._expired_streaks.pop(q.key, None)
-                return
+            locations = self._fetch_or_miss(request, q)
             with self._lock:
                 if self._queries.get(request.request_id) is q:
                     q.locations = locations
@@ -188,8 +209,8 @@ class LocationQueryManager:
         hit" (that answer never expires: it holds no pointer). An ask at a
         different offset -- or one whose cached hit has expired --
         supersedes the slot: a new query starts immediately, and the old
-        answer can no longer be consumed. A failed query drops its slot so
-        the next hook call re-issues.
+        answer can no longer be consumed. An RPC error settles the current
+        slot as a miss, which lets the request compute locally.
         """
         req_id = request.request_id
         key = self._key(request, computed_blocks)
@@ -246,19 +267,9 @@ class LocationQueryManager:
             self._queries[req_id] = q
 
         if self._async_get_cache_location:
-            self._query_async(request, key, q)
+            self._query_async(request, q)
             return None
-        try:
-            locations = self._fetch_from_manager(request, computed_blocks, q)
-        except Exception as e:
-            logger.warning(
-                "get_cache_location error, request_id: %s, error: %s", req_id, e
-            )
-            with self._lock:
-                if self._queries.get(req_id) is q:
-                    self._queries.pop(req_id, None)
-                    self._expired_streaks.pop(q.key, None)
-            return []
+        locations = self._fetch_or_miss(request, q)
         with self._lock:
             if self._queries.get(req_id) is q:
                 q.locations = locations

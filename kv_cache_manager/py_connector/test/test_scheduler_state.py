@@ -14,6 +14,7 @@ Covers, against fake vLLM SchedulerOutput / Request objects:
   and the two ``request_finished`` paths (saves landed / in-flight).
 """
 
+from array import array
 import socket
 import threading
 import time
@@ -579,6 +580,28 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
     def _request_sent(self, conn):
         (req,), _ = conn._manager_client.start_write_cache.call_args
         return req
+
+    def test_write_protocol_is_explicit_and_stable_across_prefix_growth(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                conn = self._conn(num_state_groups=1)
+                conn._hybrid_explicit_block_keys = explicit
+                conn.start_save_kvcache_async("r", array("q", range(16)), 1, [True])
+                conn.start_save_kvcache_async(
+                    "r", array("q", range(32)), 2, [False, True]
+                )
+                first, second = [
+                    call.args[0]
+                    for call in conn._manager_client.start_write_cache.call_args_list
+                ]
+                self.assertEqual(second["location_spec_group_names"], ["attn", "full"])
+                if explicit:
+                    self.assertNotIn("token_ids", second)
+                    self.assertEqual(first["block_keys"], second["block_keys"][:1])
+                    self.assertEqual(len(second["block_keys"]), 2)
+                else:
+                    self.assertEqual(second["token_ids"], list(range(32)))
+                    self.assertEqual(second["block_keys"], [])
 
     def test_hybrid_sends_per_key_group_names(self):
         conn = self._conn(num_state_groups=1)
