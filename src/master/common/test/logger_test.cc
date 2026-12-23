@@ -300,21 +300,46 @@ TEST_F(LoggerTest, TestExternalLogRouter) {
     LoggerBroker::SetExternalRouter(nullptr);
 }
 
-TEST_F(LoggerTest, TestDefaultErrorLogFlushesImmediately) {
-    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+TEST_F(LoggerTest, TestAsyncConfigErrorLogFlushesImmediately) {
+    // Debug builds set KVCM_LOG_TO_CONSOLE=1 in unittest.h; explicitly route to file here.
+    ScopedEnv env_console("KVCM_LOG_TO_CONSOLE", "0");
+    const std::filesystem::path base_dir =
+        std::filesystem::temp_directory_path() / ("kvcm_async_err_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(base_dir, ec));
+
+    const std::filesystem::path log_file = base_dir / "async.log";
+    const std::filesystem::path conf_file = base_dir / "logger.conf";
+    {
+        std::ofstream ofs(conf_file);
+        ofs << "alog.rootLogger=INFO, rootAppender\n"
+            << "alog.appender.rootAppender=FileAppender\n"
+            << "alog.appender.rootAppender.fileName=" << log_file.string() << "\n"
+            << "alog.appender.rootAppender.layout=PatternLayout\n"
+            << "alog.appender.rootAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m\n"
+            << "alog.appender.rootAppender.async_flush=true\n"
+            << "alog.appender.rootAppender.flush=false\n"
+            << "alog.appender.rootAppender.flush_interval=60000\n"
+            << "alog.appender.rootAppender.compress=false\n";
+    }
+
+    ASSERT_TRUE(LoggerBroker::InitLogger(conf_file.string()));
     LoggerBroker::SetLogLevel(Logger::LEVEL_INFO);
-    const std::string marker = "kvcm_default_error_flush_" + std::to_string(::getpid());
+    const std::string marker = "kvcm_async_error_flush_" + std::to_string(::getpid());
     KVCM_LOG_ERROR("%s", marker.c_str());
 
-    std::ifstream ifs("logs/kv_cache_manager.log");
+    std::ifstream ifs(log_file);
     ASSERT_TRUE(ifs.is_open());
     std::ostringstream oss;
     oss << ifs.rdbuf();
     EXPECT_NE(oss.str().find(marker), std::string::npos);
     LoggerBroker::DestroyLogger();
+    std::filesystem::remove_all(base_dir, ec);
 }
 
 TEST_F(LoggerTest, TestLogFileOverrideAndInvalidDirectory) {
+    ScopedEnv env_console("KVCM_LOG_TO_CONSOLE", "0");
     const std::filesystem::path base_dir =
         std::filesystem::temp_directory_path() / ("kvcm_logger_test_" + std::to_string(::getpid()));
     std::error_code ec;
