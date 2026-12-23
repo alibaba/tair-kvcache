@@ -32,7 +32,7 @@ KVCM 中普通缓存副本（`CacheLocation`）的删除分两阶段完成：
 4. **分离准入/CAD 快照、`memory_primary` 持久层确认与 `Accepting(generation)` 降主停写**：
    - **分离准入快照与最终 `CAD` 快照**：最终 `CAD` 统一使用物理删除前已校验通过的 `CLS_DELETING` 对象快照（`CacheLocationConstPtr`）执行 `BatchDeleteLocations`，避免误传 `CAS` 前 `CLS_SERVING` 快照；`FreeBusy` 重试同步校验完整原始对象；
    - **`memory_primary` 持久层确认**只用于 `stale_deleting` 重放。`Sync()` 后批量复核 Redis 中对应记录的完整快照，避免在备份仍为 `CLS_SERVING` 时释放物理空间。
-   - **在线删除的代次校验**。回收、GC、在线 Trim、RemoveCache 和其他在线清理任务在入队前绑定代次。直接写会话回滚和摘除索引后的实例清理沿用各自的生命周期，详见 §3.4.3。
+   - **在线删除的代次校验**。带预留的回收、GC、在线 Trim 和在线 RemoveCache 校验代次。无预留的 Location 删除和摘除索引后的实例清理沿用各自的生命周期，详见 §3.4.3。
    - 完全遵循存储后端只读降级（`InReadOnlyMode()` / `!Writable()`）停止发送 Free 的既有机制，执行删除再次失败时沿用现有有界重试 + 强制 `CAD` 元数据收尾逻辑。
 
 ---
@@ -235,9 +235,9 @@ public:
 
 #### 3.4.3 删除代次与写会话清理
 
-1. `CacheReclaimer`、GC（含重放）和在线 `TrimCache` 复用 `DeleteReservation::generation`。在线 `RemoveCache`、读路径清理以及迁移和 KVMeta 等异步入口在首次投递前捕获代次。缺少 `reservation` 不能作为跳过代次校验的依据。
-2. 上述任务在 CAS 前、延迟唤醒后、物理删除派发和最终 CAD 前检查 `Accepting(generation)` 和实例索引身份。条件释放在发送前通过 `can_send` 复核。失去归属时停止后续操作，取消不计作存储失败。
-3. 优雅停机沿用 `PauseReclaimer → DoCleanup → DropAll → FinishWriteCache`。由 `FinishWriteCache` 显式标记的直接写失败回滚没有延迟和预留，允许在暂停后使用接收任务时的索引。回滚只选择会话所列的 `CLS_WRITING`，校验快照并参与在途登记，跳过 `CLS_SERVING` 与已有的 `CLS_DELETING`。停机和选主顺序保持不变。
+1. `CacheReclaimer`、GC（含重放）和在线 `TrimCache` 复用 `DeleteReservation::generation`。在线 `RemoveCache` 在首次投递前捕获代次。沿用暂停时推进代次、恢复时重新开放准入的逻辑。
+2. 上述任务在 CAS 前、延迟唤醒后、物理删除派发和最终 CAD 前检查代次和实例索引身份。FreeBusy 已在准入时捕获代次，重试沿用 `FreeBusyTask::Active()` 和原有取消返回码。条件释放在发送前通过 `can_send` 复核，失去归属时停止后续操作。
+3. 无预留的 `CacheLocationDelRequest` 沿用原有准入和取消语义，涵盖写失败回滚、读路径清理、迁移和 KVMeta。优雅停机仍由 `PauseReclaimer → DoCleanup → DropAll → FinishWriteCache` 直接回滚会话列出的失败项。与其他删除共用在途登记，跳过已有的 `CLS_DELETING`。
 4. 固定块 `RemoveInstance` 摘除索引后，等待旧索引持有者和该实例在途删除登记排空，合计最多 30 秒。FreeBusy 在退避时可能只持索引弱引用，唤醒后发现索引已摘除即退出并释放登记。随后通过显式传入索引的 `Submit` 执行独立清理，无需在注册表中重新查找已摘除的索引。
 
 ---
@@ -268,13 +268,13 @@ public:
 
 ### 5.1 可观测性
 
-全部复用既有低基数指标族与聚合日志，不引入 key / location / URI 等高基数标签，不在扫描或重试循环中逐条输出日志：
+新增的重放与条件释放复用既有低基数指标和聚合日志。普通删除保留原有诊断粒度，指标标签不包含 key、location 或 URI。
 
 - `cache_gc.candidate_count{reason="stale_deleting"}`：GC 扫描识别出的可安全清理残留 `CLS_DELETING` 数量；
 - `cache_gc.candidate_dropped_count{reason="stale_deleting", cause="total_budget|inflight_limit"}`：因单批上限或 GC 流控窗口满而顺延至后续轮次的候选数；
 - `cache_gc.delete_target_count` / `cache_gc.delete_result_count{status}`：实际提交数与任务终态统计；
 - `cache_reclaimer.free_busy_retained_location_count{reason}` 区分 `delete_in_progress`、`replay_backend_unavailable`、`replay_sync_failed` 和 `backup_unconfirmed` 等保留原因。
-- 每轮实例扫描结束时汇总 `stale_deleting` 数量。冲突和备份未确认在准入处按批限频告警，完成回调保留部分失败状态，避免上层重复告警。物理释放失败使用按存储批次聚合的告警和 `cache_reclaimer.delete_failed_specs{reason}`。
+- 每轮实例扫描结束时汇总 `stale_deleting` 数量。冲突和备份未确认在准入处按批限频告警，完成回调保留部分失败状态，避免上层重复告警。重放与条件释放失败使用按存储批次聚合的告警和 `cache_reclaimer.delete_failed_specs{reason}`。
 
 ### 5.2 测试覆盖清单
 
@@ -292,5 +292,5 @@ public:
 4. **分离准入/`CAD` 快照、只读降级与任务归属测试**：
    - 验证普通后端与自适应后端的 `TrimCache`、`CacheReclaimer` 混合存储批次在 `CLS_SERVING → CLS_DELETING` 正常流转后，基于 `CLS_DELETING` 对象快照的最终 `CAD` 正常删除元数据、无 `EC_MISMATCH` 误判；若物理删除期间同 ID 被重建为新快照（含同 URI 不同属性），`ReadTargets` 与最终 `CAD` 均能识别并保留新记录；
    - 后端 `InReadOnlyMode() == true` 时，GC 扫描期与 Executor 准入期均跳过 `CLS_DELETING`、零 Free 请求发出；恢复可写后下一轮正常清理；
-   - 暂停后验证延迟任务停止派发，条件删除取消不增加存储失败计数。验证优雅停机回滚未完成的写会话并释放配额，同批已上线和已处于删除中的副本不受影响。
+   - 暂停后验证带预留的延迟任务和在线 RemoveCache 停止派发，条件删除取消不增加存储失败计数。验证无预留的 Location 清理保持原有行为，优雅停机回滚未完成的写会话并释放配额。
    - 模拟摘除索引后仍有 FreeBusy 删除登记，验证释放登记后首次 `RemoveInstance` 即可完成。

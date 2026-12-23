@@ -82,11 +82,8 @@ struct TaskCompletion {
     PlanExecuteResult result;
     std::function<void(PlanExecuteResult)> done;
 
-    void FinishBatch(bool ok, bool owner_changed = false) {
+    void FinishBatch(bool ok) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (owner_changed) {
-            result = {EC_SERVICE_NOT_LEADER, "Delete owner changed"};
-        }
         if (!ok && result.status == EC_OK) {
             result = {EC_PARTIAL_OK, "reclaim delete or CAD failed", true};
         }
@@ -130,7 +127,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
         , indexer(indexer)
         , task(request.free_busy)
         , reservation(request.reservation)
-        , generation(*request.generation)
         , instance(request.instance_id)
         , name(std::move(name))
         , completion(std::move(completion))
@@ -144,7 +140,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
     const std::weak_ptr<MetaIndexer> indexer;
     const std::shared_ptr<FreeBusyTask> task;
     const std::shared_ptr<DeleteReservation> reservation;
-    const uint64_t generation;
     const std::string instance, name;
     const std::shared_ptr<TaskCompletion> completion;
     std::map<std::pair<int64_t, std::string>, SavedLocation> records;
@@ -156,15 +151,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
     bool failed = false;
     bool holds_slot = false;
     bool retried_primary_read = false;
-    bool owner_changed = false;
-
-    bool Active() {
-        if (!executor.Deletes().Accepting(generation)) {
-            owner_changed = true;
-            return false;
-        }
-        return task->Active();
-    }
 
     void ReleaseSlot() {
         if (holds_slot) {
@@ -183,7 +169,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         if (reservation) {
             reservation->ReleaseStorage(name);
         }
-        completion->FinishBatch(ok && !failed, owner_changed);
+        completion->FinishBatch(ok && !failed);
     }
 
     // Also used by the executor's synchronous cancellation callback. Never issue metadata I/O here.
@@ -193,14 +179,13 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     void Stop(const char *reason, const char *detail) {
-        if (!Active()) {
+        if (!task->Active()) {
             Retain("cancelled");
             return;
         }
         ReleaseSlot();
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
-            owner_changed = true;
             Retain("instance_changed");
             return;
         }
@@ -214,7 +199,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     bool StopIfCancelledOrExpired(bool expired, const char *deadline_reason) {
-        if (!Active()) {
+        if (!task->Active()) {
             Retain("cancelled");
             return true;
         }
@@ -225,7 +210,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
         // Backoff may outlive the original allocation. Filter stale targets before counting or deleting them.
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
-            owner_changed = true;
             Retain("instance_changed");
             return true;
         }
@@ -324,7 +308,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
         holds_slot = true;
         auto idx = indexer.lock();
         if (!idx || meta->GetMetaIndexer(instance) != idx) {
-            owner_changed = true;
             Retain("instance_changed");
             return;
         }
@@ -365,12 +348,11 @@ struct Batch : std::enable_shared_from_this<Batch> {
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
-        if (!Active()) {
+        if (!task->Active()) {
             RecordRetained(*task->resources, "cancelled", targets.size());
             return false;
         }
         if (meta->GetMetaIndexer(instance) != idx) {
-            owner_changed = true;
             RecordRetained(*task->resources, "instance_changed", targets.size());
             return false;
         }
@@ -472,7 +454,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
 
         const auto stop_reason = [&]() -> const char * {
-            if (!Active()) {
+            if (!task->Active()) {
                 return "cancelled";
             }
             return retry && Clock::now() >= deadline ? "dispatch_deadline" : nullptr;
@@ -482,10 +464,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         DataStorageDeleteResult reply;
         if (!uris_to_send.empty()) {
             const bool check_original = std::exchange(attempted, true) || HasControlBlock(original_backend);
-            auto can_send = [&] {
-                return task->Active() && executor.Deletes().Accepting(generation) &&
-                       meta->GetMetaIndexer(instance) == idx && (!retry || Clock::now() < deadline);
-            };
+            auto can_send = [&] { return stop_reason() == nullptr && meta->GetMetaIndexer(instance) == idx; };
             reply = storage->WithRegisteredBackend(name, [&](const auto &current) -> DataStorageDeleteResult {
                 if (!current || (check_original && original_backend.lock() != current)) {
                     dispatch_failure_reason = !current ? "backend_unavailable" : "backend_changed";
@@ -509,7 +488,6 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     options.retry_deadline = deadline;
                 }
                 if (meta->GetMetaIndexer(instance) != idx) {
-                    owner_changed = true;
                     dispatch_failure_reason = "instance_changed";
                     return {};
                 }
@@ -593,7 +571,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                          uint64_t wait,
                          const char *deadline_reason,
                          bool stop = false) {
-        if (!Active()) {
+        if (!task->Active()) {
             Retain("cancelled");
             return;
         }

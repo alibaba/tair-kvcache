@@ -137,9 +137,7 @@ struct CacheLocationDelRequest {
     std::optional<std::uint64_t> deferred_prune_generation;
     // GC keeps replays in a separate request with the full reader grace period.
     bool replay_deleting{false};
-    // FinishWriteCache also aborts pending writes during shutdown, after admission is paused.
-    bool write_session_rollback{false};
-    // Set on admitted online tasks except direct write-session rollback and detached instance removal.
+    // Managed location deletes and online RemoveCache carry their admission generation.
     std::optional<uint64_t> generation;
 };
 
@@ -330,8 +328,7 @@ private:
     };
     LocationDelAdmissionResult PrepareDeleteTask(const CacheMetaDelRequest &task, uint64_t generation);
     LocationDelAdmissionResult PrepareDeleteTask(const CacheLocationDelRequest &task,
-                                                 const TrimBatch *trim_batch = nullptr,
-                                                 std::optional<uint64_t> generation = {});
+                                                 const TrimBatch *trim_batch = nullptr);
     LocationDelAdmissionResult
     PrepareDeleteTaskImpl(const std::string &instance_id,
                           const std::vector<int64_t> &block_keys,
@@ -362,8 +359,7 @@ private:
                                                     ErrorCode *admission_ec = nullptr);
     std::future<PlanExecuteResult> SubmitLocationDelete(const CacheLocationDelRequest &task,
                                                         ScheduleTaskClass task_class,
-                                                        const TrimBatch *trim_batch = nullptr,
-                                                        std::optional<uint64_t> generation = {});
+                                                        const TrimBatch *trim_batch = nullptr);
     PlanExecuteResult DoLocationDelTask(const CacheLocationDelRequest &task,
                                         const std::shared_ptr<MetaIndexer> &indexer,
                                         ReclaimDeleteLocations *adaptive_locations = nullptr);

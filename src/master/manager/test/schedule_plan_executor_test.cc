@@ -765,17 +765,14 @@ TEST_F(BackendGcDeleteTest, TrimAndRemoveSkipOnlyTheInFlightReplica) {
                 UnorderedElementsAre("dummy://files/1?size=8", "dummy://files/2?size=8", "dummy://files/3?size=8"));
 }
 
-TEST_F(BackendGcDeleteTest, PausedWriteSessionRollbackOnlyAbortsPendingWrites) {
+TEST_F(BackendGcDeleteTest, UnreservedLocationDeletesKeepTheirOwnLifecycle) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
     auto backend = AddBackend("files", type);
     SetLocation(1, "pending", type, {"dummy://files/1?size=8"}, CLS_WRITING);
     SetLocation(1, "live", type, {"dummy://files/2?size=8"});
     SetLocation(1, "deleting", type, {"dummy://files/3?size=8"}, CLS_DELETING);
-    CacheLocationDelRequest request{kTestInstanceName, {1}, {{"pending", "live", "deleting"}}};
+    CacheLocationDelRequest request{kTestInstanceName, {1}, {{"pending", "deleting"}}};
     executor->Deletes().SetPaused(true);
-    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(request).get().status);
-
-    request.write_session_rollback = true;
     EXPECT_EQ(EC_OK, executor->Submit(request).get().status);
     EXPECT_THAT(DeletedUris(*backend), UnorderedElementsAre("dummy://files/1?size=8"));
     const auto remaining = Locations(1);
@@ -783,6 +780,11 @@ TEST_F(BackendGcDeleteTest, PausedWriteSessionRollbackOnlyAbortsPendingWrites) {
     EXPECT_EQ(CLS_SERVING, remaining.at("live")->status());
     EXPECT_EQ(CLS_DELETING, remaining.at("deleting")->status());
     EXPECT_FALSE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "pending"));
+
+    auto cleanup = executor->SubmitAsync(Request(1, {"live"}, {}));
+    ASSERT_TRUE(cleanup.accepted);
+    EXPECT_EQ(EC_OK, cleanup.future.get().status);
+    EXPECT_EQ(0u, Locations(1).count("live"));
 }
 
 TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad) {
@@ -791,20 +793,27 @@ TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad
     SetLocation(1, "live", type, {"dummy://files/1?size=8"});
     auto request = Request(1, {"live"}, {});
     auto &admission = executor->Deletes();
+    request.demand.Add(
+        admission.Describe(*Locations(1).at("live"), kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+    request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+    ASSERT_TRUE(request.reservation);
     std::promise<void> release;
     auto wait = release.get_future().share();
     ASSERT_TRUE(executor->SubmitTask([wait] { wait.wait(); }));
     EXPECT_TRUE(executor->SubmitNonBlocking(CacheMetaDelRequest{kTestInstanceName, {1}}, ScheduleTaskClass::kSystem));
     auto queued = executor->SubmitAsync(request);
     admission.SetPaused(true);
-    EXPECT_FALSE(executor->SubmitNonBlocking(request, ScheduleTaskClass::kSystem));
-    EXPECT_FALSE(executor->SubmitAsync(request).accepted);
-    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(request).get().status);
+    CacheMetaDelRequest remove{kTestInstanceName, {1}};
+    EXPECT_FALSE(executor->SubmitNonBlocking(remove, ScheduleTaskClass::kSystem));
+    EXPECT_FALSE(executor->SubmitAsync(remove).accepted);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(remove).get().status);
     admission.SetPaused(false);
     release.set_value();
     ASSERT_TRUE(queued.accepted);
     EXPECT_EQ(EC_SERVICE_NOT_LEADER, queued.future.get().status);
     ASSERT_EQ(CLS_SERVING, Locations(1).at("live")->status());
+    request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+    ASSERT_TRUE(request.reservation);
     request.delay = std::chrono::milliseconds(40);
     auto delayed = executor->Submit(request);
     admission.SetPaused(true);
@@ -1766,7 +1775,7 @@ TEST_F(FreeBusyDeleteTest, CancelledRetryCannotRetireANewAllocationOrDetachedIns
     backend->on_first = [&] {
         EXPECT_EQ(indexer, meta_manager_->ExtractMetaIndexer(kTestInstanceName));
     };
-    EXPECT_EQ(EC_SERVICE_NOT_LEADER, Run(Evict(2, {"loc"})).status);
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(2, {"loc"})).status);
     EXPECT_EQ(1u, backend->calls.size());
     EXPECT_EQ(1u, Retained("instance_changed"));
     ASSERT_TRUE(meta_manager_->RestoreMetaIndexer(kTestInstanceName, indexer));
@@ -4443,10 +4452,14 @@ TEST_F(SchedulePlanExecutorTest, TestPhysicalDeleteHandlesMissingUrisIdempotentl
     EXPECT_EQ(EC_PARTIAL_OK, error_result.status);
     EXPECT_TRUE(error_result.error_logged);
     EXPECT_NE(std::string::npos, error_result.error_message.find("failed[2]"));
-    EXPECT_THAT(
-        physical_delete_warnings,
-        UnorderedElementsAre(HasSubstr("storage[gc_delete_backend] failed[2] total[2] first_uri[" + error_uri + "]"),
-                             HasSubstr("storage[gc_other_backend] failed[1] total[1] first_uri[" + other_uri + "]")));
+    EXPECT_THAT(physical_delete_warnings,
+                UnorderedElementsAre(
+                    "storage delete failed, instance[" + kTestInstanceName + "] storage[gc_delete_backend] uri[" +
+                        error_uri + "] ec[" + std::to_string(EC_ERROR) + "]",
+                    "storage delete failed, instance[" + kTestInstanceName + "] storage[gc_delete_backend] uri[" +
+                        timeout_uri + "] ec[" + std::to_string(EC_TIMEOUT) + "]",
+                    "storage delete failed, instance[" + kTestInstanceName + "] storage[gc_other_backend] uri[" +
+                        other_uri + "] ec[" + std::to_string(EC_ERROR) + "]"));
     expect_location_deleted(error_block_key);
 
     // Worker/admission errors have not been diagnosed by DoLocationDelTask.
@@ -4464,7 +4477,7 @@ TEST_F(SchedulePlanExecutorTest, TestPhysicalDeleteHandlesMissingUrisIdempotentl
     EXPECT_EQ(EC_ERROR, exception_result.status);
     EXPECT_FALSE(exception_result.error_logged);
     EXPECT_THAT(exception_result.error_message, HasSubstr("injected storage delete exception"));
-    EXPECT_EQ(2u, physical_delete_warnings.size());
+    EXPECT_EQ(3u, physical_delete_warnings.size());
     const auto admission_error = executor
                                      .Submit(CacheLocationDelRequest{
                                          .instance_id = "missing_instance",

@@ -636,10 +636,8 @@ bool DeleteAdmission::Accepting(uint64_t generation) const {
 
 void DeleteAdmission::SetPaused(bool value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (value != paused_) {
-        ++resources->generation;
-    }
     if (value && !paused_) {
+        ++resources->generation;
         for (auto it = buckets_.begin(); it != buckets_.end();) {
             auto &bucket = it->second;
             bucket.baseline = bucket.effective = Hard(it->first);
