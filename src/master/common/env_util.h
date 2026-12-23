@@ -11,7 +11,9 @@ public:
     using EnvLookupFn = const char *(*)(const char *);
 
     // Registers an optional process-wide environment lookup hook (e.g., for
-    // alias resolution). Passing nullptr restores direct std::getenv lookup.
+    // alias resolution). When the hook returns non-null (including an empty
+    // string), that value is returned directly; returning nullptr falls back to
+    // std::getenv. Passing nullptr restores direct std::getenv lookup.
     static void SetEnvLookup(EnvLookupFn fn);
     static const char *GetEnvRaw(const char *key);
     template <typename T>

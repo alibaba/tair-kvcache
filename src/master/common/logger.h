@@ -99,6 +99,12 @@ private:
 
 // Optional runtime router allowing an embedding host to intercept client
 // logger initialization and log routing without modifying core sources.
+//
+// Lifetime contract: a registered ExternalLogRouter must be immutable and
+// remain alive for all concurrent log callers (typically an object with static
+// storage duration). If unregistered via LoggerBroker::SetExternalRouter(nullptr),
+// callers must ensure all in-flight log calls have quiesced before destroying
+// the router instance.
 struct ExternalLogRouter {
     bool (*should_skip_client_init)() = nullptr;
     bool (*try_is_level_enabled)(uint32_t level, bool *enabled) = nullptr;

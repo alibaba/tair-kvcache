@@ -21,6 +21,7 @@ class ServiceProcessController {
 
 public:
     bool StartServiceInSubProcess(const std::filesystem::path &workspace_path) {
+        service_pid_ = -1;
         if (!GenFreePorts()) {
             return false;
         }
@@ -62,9 +63,13 @@ public:
     }
 
     void StopService() {
+        if (service_pid_ <= 0) {
+            return;
+        }
         fprintf(stdout, "stop service\n");
         fflush(stdout);
         kill(service_pid_, SIGTERM);
+        service_pid_ = -1;
         while (true) {
             auto result = GetServiceProcessPid(service_ports_);
             if (result.has_value() && !result.value().second) {

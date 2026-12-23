@@ -17,7 +17,9 @@ const char *EnvUtil::GetEnvRaw(const char *key) {
         return nullptr;
     }
     if (const auto fn = g_env_lookup.load(std::memory_order_acquire)) {
-        return fn(key);
+        if (const char *val = fn(key)) {
+            return val;
+        }
     }
     return std::getenv(key);
 }

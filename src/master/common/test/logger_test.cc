@@ -1,5 +1,9 @@
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <sstream>
 #include <thread>
+#include <unistd.h>
 
 #include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
@@ -140,7 +144,15 @@ TEST_F(LoggerTest, TestClientLogger) {
         LoggerBroker::InitLoggerForClient();
         ASSERT_EQ(Logger::LEVEL_DEBUG, LoggerBroker::base_log_level_);
         KVCM_LOG_DEBUG("test debug");
-        KVCM_LOG_INFO("test info");
+        const std::string client_marker = "kvcm_client_autoflush_info_" + std::to_string(::getpid());
+        KVCM_LOG_INFO("%s", client_marker.c_str());
+        {
+            std::ifstream ifs("logs/kv_cache_manager_client.log");
+            ASSERT_TRUE(ifs.is_open());
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            EXPECT_NE(oss.str().find(client_marker), std::string::npos);
+        }
         KVCM_LOG_WARN("test warn");
         KVCM_LOG_ERROR("test error");
         LoggerBroker::SetLogLevel(Logger::LEVEL_INFO);
@@ -286,4 +298,79 @@ TEST_F(LoggerTest, TestExternalLogRouter) {
     EXPECT_GE(level_calls.load(), 4);
     EXPECT_EQ(1, log_calls.load());
     LoggerBroker::SetExternalRouter(nullptr);
+}
+
+TEST_F(LoggerTest, TestDefaultErrorLogFlushesImmediately) {
+    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+    LoggerBroker::SetLogLevel(Logger::LEVEL_INFO);
+    const std::string marker = "kvcm_default_error_flush_" + std::to_string(::getpid());
+    KVCM_LOG_ERROR("%s", marker.c_str());
+
+    std::ifstream ifs("logs/kv_cache_manager.log");
+    ASSERT_TRUE(ifs.is_open());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    EXPECT_NE(oss.str().find(marker), std::string::npos);
+    LoggerBroker::DestroyLogger();
+}
+
+TEST_F(LoggerTest, TestLogFileOverrideAndInvalidDirectory) {
+    const std::filesystem::path base_dir =
+        std::filesystem::temp_directory_path() / ("kvcm_logger_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(base_dir, ec));
+
+    // Valid KVCM_LOG_FILE override (async enabled): ERROR flushes immediately,
+    // and INFO flushes asynchronously via alog's background EventBase.
+    const std::filesystem::path valid_log = base_dir / "nested" / "override.log";
+    {
+        ScopedEnv env_file("KVCM_LOG_FILE", valid_log.c_str());
+        ScopedEnv env_async("KVCM_LOG_ASYNC", "1");
+        ASSERT_TRUE(LoggerBroker::InitLogger(""));
+        LoggerBroker::SetLogLevel(Logger::LEVEL_INFO);
+        const std::string err_marker = "kvcm_override_error_" + std::to_string(::getpid());
+        const std::string info_marker = "kvcm_override_async_info_" + std::to_string(::getpid());
+        KVCM_LOG_ERROR("%s", err_marker.c_str());
+
+        {
+            std::ifstream ifs(valid_log);
+            ASSERT_TRUE(ifs.is_open());
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            EXPECT_NE(oss.str().find(err_marker), std::string::npos);
+        }
+
+        KVCM_LOG_INFO("%s", info_marker.c_str());
+        bool saw_async_info = false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::ifstream ifs(valid_log);
+            if (ifs.is_open()) {
+                std::ostringstream oss;
+                oss << ifs.rdbuf();
+                if (oss.str().find(info_marker) != std::string::npos) {
+                    saw_async_info = true;
+                    break;
+                }
+            }
+        }
+        EXPECT_TRUE(saw_async_info);
+        LoggerBroker::DestroyLogger();
+    }
+
+    // Invalid KVCM_LOG_FILE where a parent component is a regular file must fail
+    // cleanly without throwing an uncaught filesystem exception.
+    const std::filesystem::path regular_file = base_dir / "not_a_dir";
+    {
+        std::ofstream ofs(regular_file);
+        ofs << "placeholder";
+    }
+    const std::filesystem::path invalid_log = regular_file / "kvcm.log";
+    {
+        ScopedEnv env_file("KVCM_LOG_FILE", invalid_log.c_str());
+        EXPECT_FALSE(LoggerBroker::InitLogger(""));
+    }
+
+    std::filesystem::remove_all(base_dir, ec);
 }
