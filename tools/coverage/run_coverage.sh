@@ -192,9 +192,15 @@ if [[ "${GENERATE_HTML}" == "1" ]]; then
     echo "genhtml not found; install lcov or rerun with --no-html" >&2
     exit 1
   fi
+  # genhtml 2.0 can repeat directories for relative SF entries. Give it
+  # absolute paths while keeping the downloadable LCOV file portable.
+  GENHTML_INPUT="$(mktemp)"
+  trap 'rm -f "${GENHTML_INPUT}"' EXIT
+  awk '/^SF:[^/]/ { $0 = "SF:" ENVIRON["PWD"] "/" substr($0, 4) } 1' "${LCOV_INFO}" > "${GENHTML_INPUT}"
   GENHTML_ARGS=(
-    "${LCOV_INFO}"
+    "${GENHTML_INPUT}"
     --output-directory "${OUTPUT_DIR}/html"
+    --prefix "${PWD}"
     --title "tair-kvcache coverage"
     --legend
     --show-details

@@ -102,6 +102,12 @@ jobs:
             --test-output errors \
             --fetch-main
 
+      - &bundle_coverage_html_step
+        name: Bundle HTML coverage for the PR
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        run: python3 tools/coverage/bundle_html.py coverage/html coverage/coverage.html
+
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
         if: ${{ inputs.rebuildDiskCache || false }}
@@ -160,6 +166,7 @@ jobs:
       - *clean_disk_cache_step
       - *install_coverage_tools_step
       - *bazel_coverage_step
+      - *bundle_coverage_html_step
       - *delete_old_disk_cache_step
       - *append_coverage_summary_step
       - *upload_coverage_artifacts_step
@@ -173,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      issues: write
+      pull-requests: write
     steps:
       - name: Download coverage artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -182,7 +189,7 @@ jobs:
           name: coverage-report
           path: coverage-artifact
 
-      - name: Comment PR coverage
+      - name: Publish PR coverage
         uses: actions/github-script@v8
         env:
           COVERAGE_ARTIFACT_URL: ${{ needs.coverage-github.outputs.coverage-artifact-url || needs.coverage-aliyun.outputs.coverage-artifact-url }}
@@ -205,19 +212,31 @@ jobs:
 
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const artifactUrl = process.env.COVERAGE_ARTIFACT_URL || '';
-            const body = [
-              marker,
-              summary,
-              '',
-              ...(artifactUrl ? [`HTML report and raw LCOV: [coverage-report](${artifactUrl})`] : []),
-              `Workflow run: [${context.runId}](${runUrl})`,
-            ].join('\n');
-
-            const issue_number = context.payload.pull_request?.number;
-            if (!issue_number) {
-              core.warning('No pull request number found; skip coverage comment.');
-              return;
+            const pr = context.payload.pull_request;
+            const issue_number = pr.number;
+            const htmlPath = 'coverage-artifact/coverage/coverage.html';
+            const links = [];
+            if (pr.head.repo?.full_name === pr.base.repo.full_name && fs.existsSync(htmlPath)) {
+              try {
+                await github.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/coverage.html', {
+                  ...context.repo,
+                  pull_number: pr.number,
+                  commit_oid: pr.head.sha,
+                  type: 'embedded_html',
+                  body: fs.readFileSync(htmlPath, 'utf8'),
+                  headers: { 'x-github-api-version': '2026-03-10' },
+                });
+                links.push(`[Preview coverage.html in PR Artifacts](${pr.html_url}/artifacts)`);
+              } catch (error) {
+                core.warning(`Could not publish the HTML coverage preview: ${error.message}`);
+              }
             }
+
+            if (artifactUrl) {
+              links.push(`[Download HTML and LCOV](${artifactUrl})`);
+            }
+            links.push(`[Workflow run ${context.runId}](${runUrl})`);
+            const body = [marker, summary, '', links.join(' · ')].join('\n');
 
             try {
               const { owner, repo } = context.repo;

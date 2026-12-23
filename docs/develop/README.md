@@ -72,7 +72,8 @@ bazelisk info --announce_rc repository_cache
 - 启用ASAN：上述命令后添加 ```--config=debug --config=asan --test_env ASAN_OPTIONS=detect_odr_violation=0```
 - 覆盖率：
   - ```tools/coverage/run_coverage.sh``` 默认运行 ```//src/master/... //kv_cache_manager/... //integration_test/...```，摘要统计 ```src/master/``` 和 ```kv_cache_manager/``` 下的源码。需安装 ```genhtml```，也可以加 ```--no-html``` 跳过 HTML 报告。
-  - ```coverage/coverage-summary.md``` 和 PR 评论展示全量行、函数、分支覆盖率，以及改动行覆盖率。打开 ```coverage/html/index.html``` 可查看详细报告，CI 会将其随覆盖率产物上传。
+  - `coverage/coverage-summary.md` 和 PR 评论展示全量行、函数、分支覆盖率，以及改动行覆盖率。下载 Actions 产物 `coverage-report` 并解压，打开 `coverage/html/index.html` 可查看详细报告。
+  - 同仓库 PR 的 CI 还会将详细报告打包为 `coverage.html`，发布到 PR 的 Artifacts 页签。发布成功后，评论里会提供预览链接。打包或发布失败不影响原报告和摘要。可在本地运行 `python3 tools/coverage/bundle_html.py coverage/html coverage/coverage.html` 生成相同的单文件报告。
 ### 测试资源清理
 
 测试结束后会自动清理资源。测试工作目录位于 bazel runfiles 目录中，不会污染源代码目录。如果测试异常退出，可能需要手动清理：
