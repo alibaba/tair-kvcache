@@ -88,7 +88,9 @@ jobs:
       - &bazel_coverage_step
         name: bazel_coverage
         env:
-          COVERAGE_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          # PR coverage runs on the test merge. Its first parent is the exact
+          # main revision tested, so updates to main do not count as PR changes.
+          COVERAGE_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'origin/main' }}
           COVERAGE_XTRACE: "1"
         run: |
           set -e
