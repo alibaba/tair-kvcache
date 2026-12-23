@@ -15,6 +15,10 @@ KVCM 启动时，若目标 Instance Group 不存在，可从环境变量创建 S
 
 三个 Storage 变量可以单独设置，也可以组合。它们的 `unique_name` 必须各不相同。没有配置任何 Storage 时，Bootstrap 跳过资源初始化，不会创建、更新或删除已有资源。
 
+首次初始化空注册表且未指定 `kvcm.startup_config` 文件时，若 Master 同时收到非空的 `KVCM_INSTANCE_GROUP` 和至少一个非空的 Storage 变量，会跳过内置 `default` 组和 `nfs_01` 存储，避免空组提前占用索引预算。跳过后仍会标记注册表初始化完成。只配置 Group 时，首次初始化仍会加载内置资源。显式启动文件也只在首次初始化时生效。重启时，Master 从注册表恢复已持久化的配置。
+
+升级或调低内存上限前，请检查已有组的索引额度，必要时先缩小或删除不再使用的空组。若恢复时各组所需的索引容量总和超出 Master 预算，整批恢复失败，所有实例均不会发布。此时无法在线调整组配置，需先恢复足够的内存预算并重新启动 Master。
+
 **环境变量何时生效**
 
 - **普通启动只做首次初始化**：同名 Group 不存在时，创建所需的 Storage 和 Group；同名 Group 已存在时，跳过整个初始化。比如手工用 `kvcm_ops update_instance_group` 修改 quota 后，普通重启会保留这个修改。
@@ -41,7 +45,7 @@ export KVCM_L2P_STORAGE='{"unique_name":"vineyard_s_test"}'
 export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"local,local://?capacity=65536&num_shard_bits=15&sample_times=1024"}'
 ```
 
-`local` 不需要 Redis 地址或 `cluster_name`；也可简写为 `"meta_storage_backend_config":"local"`，此时使用 KVCM 后端默认值 `capacity=65536` MiB、`num_shard_bits=15`、`sample_times=1024`。纯内存 Meta 数据不会从旧 Redis 迁移，重启后也不会由 local 后端持久化恢复。
+`local` 不需要 Redis 地址或 `cluster_name`；也可简写为 `"meta_storage_backend_config":"local"`，此时由 Master 自动计算容量和分片位数，`sample_times` 默认为 1024。纯内存 Meta 数据不会从旧 Redis 迁移，重启后也不会由 local 后端持久化恢复。
 
 ### 组合示例：PACE + L2
 
@@ -140,7 +144,9 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 普通启动只创建缺失的 Group。对已有 Group 执行 `--reconcile` 时，传入的列表会替换全部分类型配置，`[]` 会清空列表。只传列表会保留现有总额。
 如果只传 `quota_capacity`，`-1` 会保留各类型额度，非负值会给主存储类型设置同额的固定额度。
 
-`meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`cached,rocksdb:///绝对路径`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`；local URI 不需要 Redis 地址或参数。local 的 `capacity`、`num_shard_bits`、`sample_times` 可分别省略，省略时由 KVCM 后端使用默认值。显式填写时，`capacity` 和 `sample_times` 必须是正整数，`num_shard_bits` 必须是 0～19 的整数，URI 原样传给后端。Bootstrap 只为 `redis` 和 `cached` 补齐缺失的 URI 参数。Group 的数值字段应直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
+`meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`cached,rocksdb:///绝对路径`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`。local URI 不需要 Redis 地址或参数。`local` 和 `cached` 省略容量或分片位数时，Master 会自动计算省略的项。显式填写时，`sample_times` 必须是正整数，`capacity` 支持正整数（MiB）或 `auto`，`num_shard_bits` 支持 0～19 的整数或 `auto`。`local` 和 `cached` 在省略 `capacity` 或设置 `capacity=auto` 时可用 `capacity_ratio` 指定组内所有实例共享的容量比例（默认 0.75）。进程总预算比例由 Master 启动配置 `kvcm.max_total_capacity_ratio` 指定（默认 0.80），详见[本地索引自动配置](../configuration.md#本地索引自动配置)。
+
+容量、分片和索引水位写在 `meta_storage_backend_config` 的 URI 中，例如 `local,local://?capacity_ratio=0.6&reclaim_ratio=0.5`。Bootstrap 校验后原样传给 Master，仅为 `redis` 和 `cached` 补齐其他缺失的 URI 参数。`quota_capacity` 等 Group 字段直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
 
 例如，`"meta_storage_backend_config":"cached,rocksdb:///var/lib/kvcm/meta?capacity=4096"` 使用本地内存索引和 [RocksDB 持久化](local_rocksdb_metadata.md)。Bootstrap 自动补齐 `persistent_type=rocksdb` 和 `cache_type=local`，不添加 Redis 连接和队列参数。RocksDB 默认异步写入，设置 `rocksdb_async=false` 可等待 WAL 写入完成。重启恢复需要复用同一数据卷，切换后端不会迁移 Redis 中的元数据。
 
@@ -148,8 +154,12 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 |---|---:|---|
 | `timeout_ms` | 1000 | Redis URI |
 | `retry_count` | 3 | Redis URI |
-| `capacity` | 65536 MiB | `local`、`cached` |
-| `num_shard_bits` | 15 | `local`、`cached` |
+| `capacity` | `auto` | `local`、`cached` |
+| `capacity_ratio` | 0.75 | `local`、`cached` 自动组容量 |
+| `reclaim_ratio` | 0.60 | `local`、`cached` 组回收水位 |
+| `stop_write_ratio` | 0.90 | `local`、`cached` 组停写水位 |
+| `resume_write_ratio` | 0.80 | `local`、`cached` 组恢复写入水位 |
+| `num_shard_bits` | `auto` | `local`、`cached` |
 | `sample_times` | 1024 | `local`、`cached` |
 | `persistent_type` | Redis URI 为 `async_redis`，RocksDB URI 为 `rocksdb` | `cached` |
 | `cache_type` | `local` | `cached` |
@@ -190,11 +200,11 @@ python3 -m kvcm_ops bootstrap --reconcile
 - 环境变量指定的 Storage 或 Group 不存在时创建，配置有变化时更新，相同则跳过。Group 中不由 bootstrap 管理的字段会保留；环境变量中省略的字段按第 2 节所列规则处理。
 - 改名会创建新资源，旧资源不会删除。删除部分 Storage 环境变量会移除 Group 对它们的引用，但仍保留旧 Storage。
 - 删除全部 Storage 环境变量时不执行同步，不会修改已有资源。
-- 从 Redis Meta 改为 local 时只更新 Group 配置，不迁移旧 Meta 数据；旧 Storage 资源仍按上述规则保留。
+- 在纯远端索引和本地索引之间切换时，先清理已有实例。切换存储后端不会迁移旧 Meta 数据。
 
-**何时需要重启？** 仅当 Group 已有 Instance，且本次同步改变了 MetaIndexer 配置时，命令会提示重启并返回退出码 `3`。执行者重启 KVCM 后，新配置才会用于重建 MetaIndexer。只改 Storage、quota、reclaim 或 candidates，无需因 bootstrap 再重启。
+**何时需要重启？** 对于 `local` 和 `cached`，仅修改组容量（`capacity`、`capacity_ratio`）或三项水位，无需重启。已有实例继续使用原分片数。仅修改 Storage、quota、reclaim 或 candidates 也无需重启。
 
-MetaIndexer 配置包括 `meta_storage_backend_config`、`max_key_count`、`mutex_shard_num` 和 `batch_key_size`。
+如果组内已有实例，且改动涉及后端连接、`num_shard_bits`、`max_key_count`、`mutex_shard_num` 或 `batch_key_size` 等需要重建索引的配置，同步命令会提示重启并返回退出码 `3`。
 
 ## 5. 失败时如何处理
 

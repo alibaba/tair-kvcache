@@ -1,0 +1,403 @@
+#include <filesystem>
+#include <fstream>
+
+#include "src/master/common/cache/advanced_cache.h"
+#include "src/master/common/cgroup_memory.h"
+#include "src/master/common/standard_uri.h"
+#include "src/master/common/unittest.h"
+#include "src/master/config/meta_cache_sizing.h"
+#include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/meta/meta_local_backend.h"
+
+namespace kv_cache_manager {
+namespace {
+constexpr uint64_t kMiB = 1024 * 1024;
+
+class MetaCacheSizingTest : public TESTBASE {
+protected:
+    void Write(const std::string &name, const std::string &value) {
+        const auto file = root / name;
+        std::filesystem::create_directories(file.parent_path());
+        ASSERT_TRUE(std::ofstream(file) << value << '\n');
+    }
+
+    const std::filesystem::path root = std::filesystem::path(GetTestTempRootPath()) / GetCurrentTestName();
+};
+
+TEST_F(MetaCacheSizingTest, UnifiedParentAndNamespaceRoot) {
+    Write("proc/self/cgroup", "0::/pod/child");
+    Write("proc/self/mountinfo", "1 2 0:3 / /sys/cgroup rw - cgroup2 cgroup rw");
+    Write("sys/cgroup/pod/child/memory.max", "max");
+    Write("sys/cgroup/pod/memory.max", "2147483648");
+    EXPECT_EQ(2048 * kMiB, DetectCgroupMemoryLimit(root));
+    Write("sys/cgroup/pod/child/memory.max", "1073741824");
+    EXPECT_EQ(1024 * kMiB, DetectCgroupMemoryLimit(root));
+    Write("sys/cgroup/pod/child/memory.max", "invalid");
+    EXPECT_FALSE(DetectCgroupMemoryLimit(root));
+    Write("proc/self/cgroup", "0::/");
+    Write("sys/cgroup/memory.max", "max");
+    EXPECT_FALSE(DetectCgroupMemoryLimit(root));
+    Write("sys/cgroup/memory.max", "536870912");
+    EXPECT_EQ(512 * kMiB, DetectCgroupMemoryLimit(root));
+}
+
+TEST_F(MetaCacheSizingTest, LegacyHybridMount) {
+    Write("proc/self/cgroup", "0::/\n7:cpu,memory:/tenant/service");
+    Write("proc/self/mountinfo",
+          "1 2 0:3 / /unified rw - cgroup2 none rw\n2 3 0:5 /tenant /cg\\040legacy rw - cgroup none rw,cpu,memory");
+    Write("unified/memory.max", "1024");
+    Write("cg legacy/memory.limit_in_bytes", "9223372036854771712");
+    Write("cg legacy/service/memory.limit_in_bytes", "9223372036854771712");
+    EXPECT_FALSE(DetectCgroupMemoryLimit(root));
+    Write("cg legacy/memory.limit_in_bytes", "1073741824");
+    EXPECT_EQ(1024 * kMiB, DetectCgroupMemoryLimit(root));
+}
+
+TEST_F(MetaCacheSizingTest, LegacySubtreeRespectsHiddenAncestor) {
+    Write("proc/self/cgroup", "5:memory:/pod/worker");
+    Write("proc/self/mountinfo", "1 2 0:3 /pod/worker /mem rw - cgroup none rw,memory");
+    Write("mem/memory.limit_in_bytes", "8589934592");
+    Write("mem/memory.stat", "cache 8192\nhierarchical_memory_limit 2147483648\ntotal_cache 16384");
+    EXPECT_EQ(2048 * kMiB, DetectCgroupMemoryLimit(root));
+    Write("mem/memory.limit_in_bytes", "1073741824");
+    EXPECT_EQ(1024 * kMiB, DetectCgroupMemoryLimit(root));
+    Write("mem/memory.limit_in_bytes", "9223372036854771712");
+    EXPECT_EQ(2048 * kMiB, DetectCgroupMemoryLimit(root));
+    Write("mem/memory.stat", "hierarchical_memory_limit 9223372036854771712");
+    EXPECT_FALSE(DetectCgroupMemoryLimit(root));
+    Write("mem/memory.limit_in_bytes", "8589934592");
+    Write("mem/memory.stat", "hierarchical_memory_limit 1024junk");
+    EXPECT_EQ(8192 * kMiB, DetectCgroupMemoryLimit(root));
+}
+
+TEST_F(MetaCacheSizingTest, AutoAndManual) {
+    const auto probe = []() -> std::optional<uint64_t> { return 512 * 1024 * kMiB; };
+    const StandardUri both("redis://host:6379?cache_type=local&capacity=auto&num_shard_bits=auto");
+    auto resolved = ResolveMetaCacheSizing(both, probe);
+    ASSERT_TRUE(resolved);
+    EXPECT_TRUE(resolved->capacity_auto);
+    EXPECT_EQ(393216u, resolved->capacity_mib);
+    EXPECT_EQ(17, resolved->shard_bits);
+    EXPECT_TRUE(ResolveMetaCacheSizing(both, probe));
+    auto fixed = ResolveMetaCacheSizing(StandardUri("local://?capacity=auto&num_shard_bits=5"), probe);
+    ASSERT_TRUE(fixed);
+    EXPECT_EQ(5, fixed->shard_bits);
+    EXPECT_EQ(393216u, fixed->capacity_mib);
+    const auto defaults = ResolveMetaCacheSizing(StandardUri(), probe);
+    ASSERT_TRUE(defaults);
+    EXPECT_TRUE(defaults->capacity_auto);
+    EXPECT_TRUE(defaults->num_shard_bits_auto);
+    EXPECT_EQ(resolved->capacity_mib, defaults->capacity_mib);
+    EXPECT_EQ(resolved->shard_bits, defaults->shard_bits);
+    const auto large = []() -> std::optional<uint64_t> { return 8ULL << 40; };
+    for (const auto &[capacity, bits] : {std::pair{1, 0}, {3, 0}, {4, 1}, {409600, 17}, {4194304, 19}}) {
+        auto sizes = ResolveMetaCacheSizing(
+            StandardUri("local://?capacity=" + std::to_string(capacity)), large);
+        ASSERT_TRUE(sizes);
+        EXPECT_EQ(bits, sizes->shard_bits);
+    }
+}
+
+TEST_F(MetaCacheSizingTest, RejectsInvalidLimitsAndNumbers) {
+    const StandardUri uri("local://?capacity=auto&num_shard_bits=auto");
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return std::nullopt; }));
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return kMiB; }));
+    for (const auto *arg : {"capacity=", "num_shard_bits=", "capacity=0", "capacity=-1",
+                            "capacity=18446744073709551615", "capacity=autoX", "num_shard_bits=20",
+                            "num_shard_bits=-1", "num_shard_bits=-0", "num_shard_bits=32"}) {
+        EXPECT_FALSE(ResolveMetaCacheSizing(StandardUri(std::string("local://?") + arg))) << arg;
+    }
+}
+
+TEST_F(MetaCacheSizingTest, RejectsDuplicateAndEncodedPolicyKeysBeforeParsing) {
+    for (const auto *arg : {"capacity=auto&capacity=128", "capacity=&capacity=auto",
+                            "capacity_ratio=1&capacity_ratio=1", "num_shard_bits=auto&num_shard_bits=0",
+                            "%63apacity=auto", "num%5Fshard_bits=3", "capacity%5fratio=0.2",
+                            "max%5Ftotal_capacity_ratio=0.8"}) {
+        std::string error;
+        EXPECT_FALSE(ValidateCapacityQuery(std::string("local://?") + arg, error)) << arg;
+        EXPECT_FALSE(error.empty());
+    }
+    std::string error;
+    EXPECT_TRUE(
+        ValidateCapacityQuery("redis://host?capacity=auto&capacity_ratio=0.5&num_shard_bits=auto&x=1&x=2", error));
+}
+
+TEST_F(MetaCacheSizingTest, StoredQueryAllowsDuplicateKeysButRejectsMasterSettings) {
+    std::string error;
+    const std::string duplicate = "local://?capacity=1&capacity=auto&capacity_ratio=0.5&capacity_ratio=0.4"
+                                  "&num_shard_bits=0&num_shard_bits=auto";
+    EXPECT_TRUE(ValidateCapacityQuery(duplicate, error, true));
+    EXPECT_TRUE(error.empty());
+    EXPECT_FALSE(ValidateCapacityQuery("local://?max_total_capacity_ratio=0.8", error, true));
+}
+
+TEST_F(MetaCacheSizingTest, StoredQueryIgnoresEscapedKeysWithoutOverridingLiteralKeys) {
+    const std::string escaped = "local://?%63apacity=64&num%5Fshard_bits=0&capacity%5Fratio=0.4"
+                                "&max%5Ftotal_capacity_ratio=0.8";
+    std::string error;
+    ASSERT_TRUE(ValidateCapacityQuery(escaped, error, true));
+    const auto defaults = ParseStoredSizingPolicy(StandardUri(escaped), error);
+    ASSERT_TRUE(defaults);
+    EXPECT_TRUE(defaults->capacity_auto);
+    EXPECT_TRUE(defaults->num_shard_bits_auto);
+    EXPECT_DOUBLE_EQ(0.75, defaults->capacity_ratio);
+
+    const std::string mixed = "local://?capacity=24&%63apacity=auto&num%5Fshard_bits=0&num_shard_bits=3";
+    ASSERT_TRUE(ValidateCapacityQuery(mixed, error, true));
+    const auto fixed = ParseStoredSizingPolicy(StandardUri(mixed), error);
+    ASSERT_TRUE(fixed);
+    EXPECT_FALSE(fixed->capacity_auto);
+    EXPECT_EQ(24u, fixed->capacity_mib);
+    EXPECT_EQ(3, fixed->shard_bits);
+    EXPECT_FALSE(ValidateCapacityQuery(mixed, error));
+}
+
+TEST_F(MetaCacheSizingTest, StoredPolicyRetainsDefaultsAndLastValuesOnlyForRecovery) {
+    std::string error;
+    for (const auto *arg : {"capacity=&num_shard_bits=", "capacity=123bad&num_shard_bits=bad",
+                            "capacity=bad&num_shard_bits=1.5", "capacity=18446744073709551616",
+                            "num_shard_bits=2147483648", "num_shard_bits=-2147483649"}) {
+        const StandardUri uri(std::string("local://?") + arg);
+        EXPECT_FALSE(ParseSizingPolicy(uri, error));
+        const auto recovered = ParseStoredSizingPolicy(uri, error);
+        ASSERT_TRUE(recovered);
+        EXPECT_EQ(65536u, recovered->capacity_mib);
+        EXPECT_EQ(15, recovered->shard_bits);
+    }
+    const StandardUri duplicate("local://?capacity=auto&capacity=24&num_shard_bits=4&num_shard_bits=0&capacity_ratio=");
+    const auto fixed = ParseStoredSizingPolicy(duplicate, error);
+    ASSERT_TRUE(fixed);
+    EXPECT_FALSE(fixed->capacity_auto);
+    EXPECT_EQ(24u, fixed->capacity_mib);
+    EXPECT_EQ(0, fixed->shard_bits);
+    const StandardUri automatic("local://?capacity=1&capacity=auto&capacity_ratio=0.4&num_shard_bits=auto");
+    const auto policy = ParseStoredSizingPolicy(automatic, error);
+    ASSERT_TRUE(policy);
+    EXPECT_TRUE(policy->capacity_auto);
+    EXPECT_TRUE(policy->num_shard_bits_auto);
+    EXPECT_DOUBLE_EQ(0.4, policy->capacity_ratio);
+}
+
+TEST_F(MetaCacheSizingTest, StoredPolicyStillRejectsUnsafeNumbersAndBadAutomaticRatios) {
+    for (const auto *arg : {"capacity=0", "capacity=17592186044416", "capacity=18446744073709551615",
+                            "num_shard_bits=-1", "num_shard_bits=20", "num_shard_bits=2147483647",
+                            "capacity=auto&capacity_ratio=", "capacity=auto&capacity_ratio=0.4&capacity_ratio=1.1"}) {
+        std::string error;
+        EXPECT_FALSE(ParseStoredSizingPolicy(StandardUri(std::string("local://?") + arg), error)) << arg;
+        EXPECT_FALSE(error.empty());
+    }
+}
+
+TEST_F(MetaCacheSizingTest, LocalBackendUsesCalculatedShards) {
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetStorageUri("local://?capacity=24&num_shard_bits=auto");
+    MetaLocalBackend local;
+    ASSERT_EQ(EC_OK, local.Init("local", config));
+    EXPECT_EQ(3 * kMiB, local.GetMaxEntrySize());
+    ASSERT_EQ(EC_OK, local.Close());
+}
+
+TEST_F(MetaCacheSizingTest, RatioIsRoundedDownInMiB) {
+    const auto probe = []() -> std::optional<uint64_t> { return 1000 * kMiB; };
+    for (const auto &[rate, expected] : {std::pair{"0.35", 350}, {"0.399999", 399}, {"0.4", 400}, {"0.8", 800}}) {
+        const auto sized = ResolveMetaCacheSizing(
+            StandardUri(std::string("local://?capacity=auto&num_shard_bits=auto&capacity_ratio=") + rate), probe);
+        ASSERT_TRUE(sized);
+        EXPECT_EQ(expected, sized->capacity_mib);
+        EXPECT_TRUE(sized->capacity_auto);
+        EXPECT_TRUE(sized->num_shard_bits_auto);
+        EXPECT_DOUBLE_EQ(std::stod(rate), sized->capacity_ratio);
+    }
+    const auto manual = ResolveMetaCacheSizing(
+        StandardUri("local://?capacity=300&capacity_ratio=0.35&num_shard_bits=auto"), probe);
+    ASSERT_TRUE(manual);
+    EXPECT_FALSE(manual->capacity_auto);
+    EXPECT_TRUE(manual->num_shard_bits_auto);
+    EXPECT_EQ(300u, manual->capacity_mib);
+    for (const auto *rate : {"", "0", "0.0", "1.01", "-0.2", "nan", "inf", "1e-2", ".5", "0.1234567"}) {
+        double value = 0;
+        EXPECT_FALSE(ParseCapacityRatio(rate, value)) << rate;
+    }
+    EXPECT_EQ(UINT64_MAX, CapacityBytes(UINT64_MAX, 1.0));
+}
+
+TEST_F(MetaCacheSizingTest, AutoCapacityUsesSmallerLimitBeforeApplyingRatio) {
+    constexpr uint64_t kGiB = 1024 * kMiB;
+    const StandardUri uri("local://?capacity=auto&num_shard_bits=auto");
+    const auto probe = []() -> std::optional<uint64_t> { return 64 * kGiB; };
+    const auto host_limited = ResolveMetaCacheSizing(uri, probe, 20 * kGiB);
+    ASSERT_TRUE(host_limited);
+    EXPECT_EQ(15 * kGiB, host_limited->EffectiveCapacityBytes());
+    EXPECT_EQ(12, host_limited->shard_bits);
+    for (const uint64_t host_bytes : {uint64_t{0}, 128 * kGiB}) {
+        const auto container_limited = ResolveMetaCacheSizing(uri, probe, host_bytes);
+        ASSERT_TRUE(container_limited);
+        EXPECT_EQ(48 * kGiB, container_limited->EffectiveCapacityBytes());
+    }
+    const auto unlimited = []() -> std::optional<uint64_t> { return std::nullopt; };
+    const auto host_only = ResolveMetaCacheSizing(uri, unlimited, 20 * kGiB);
+    ASSERT_TRUE(host_only);
+    EXPECT_EQ(15 * kGiB, host_only->EffectiveCapacityBytes());
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return 0; }, 20 * kGiB));
+    EXPECT_FALSE(ResolveMetaCacheSizing(uri, probe, kMiB));
+}
+
+TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
+    const auto limit = []() -> std::optional<uint64_t> { return 1000 * kMiB; };
+    const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
+    for (const auto *query : {"capacity=800", "capacity_ratio=0.8"}) {
+        const StandardUri uri(std::string("local://?") + query);
+        const auto sized = ResolveMetaCacheSizing(uri, limit);
+        ASSERT_TRUE(sized);
+        EXPECT_EQ(800 * kMiB, sized->EffectiveCapacityBytes());
+        EXPECT_EQ(8, sized->shard_bits);
+        EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing));
+    }
+    for (const auto *query : {"capacity=801", "capacity_ratio=0.801", "capacity=auto&capacity_ratio=1"}) {
+        const StandardUri uri(std::string("local://?") + query);
+        EXPECT_FALSE(ResolveMetaCacheSizing(uri, limit));
+        EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing, 1000 * kMiB));
+    }
+}
+
+TEST_F(MetaCacheSizingTest, WatermarksAreIndependentOfAutomaticSizing) {
+    std::string error;
+    for (const auto *type : {"local://?capacity=10&", "redis://host?capacity=auto&"}) {
+        const std::string prefix(type);
+        const auto policy = ParseSizingPolicy(
+            StandardUri(prefix + "reclaim_ratio=0.45&stop_write_ratio=0.85&resume_write_ratio=0.7"), error);
+        ASSERT_TRUE(policy) << error;
+        EXPECT_DOUBLE_EQ(0.45, policy->reclaim_ratio);
+        EXPECT_DOUBLE_EQ(0.85, policy->stop_write_ratio);
+        EXPECT_DOUBLE_EQ(0.70, policy->resume_write_ratio);
+        for (const auto *option : {"reclaim_ratio=0",
+                                   "stop_write_ratio=0.8",
+                                   "resume_write_ratio=0.5",
+                                   "stop_write_ratio=1.1",
+                                   "reclaim_ratio=0.800001",
+                                   "stop_write_ratio="}) {
+            EXPECT_FALSE(ParseSizingPolicy(StandardUri(prefix + option), error)) << option;
+        }
+        EXPECT_FALSE(ValidateCapacityQuery(prefix + "reclaim_ratio=1&reclaim_ratio=0.6", error));
+        EXPECT_FALSE(ValidateCapacityQuery(prefix + "stop%5fwrite_ratio=1", error));
+    }
+}
+
+TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
+    class TestCache final : public CacheWrapper {
+    public:
+        TestCache() : CacheWrapper(NewLRUCache(10 * kMiB, 0)) {}
+        const char *Name() const override { return "TestCache"; }
+        size_t GetUsage() const override {
+            ++samples;
+            return used;
+        }
+        size_t GetOccupancyCount() const override {
+            ADD_FAILURE() << "the index watermark only needs bytes";
+            return 0;
+        }
+        size_t used = 0;
+        mutable size_t samples = 0;
+    };
+    MetaCacheSizing sizing{10, 0};
+    auto group = std::make_shared<GroupCacheBudget>(sizing);
+    auto first = std::make_shared<TestCache>();
+    auto second = std::make_shared<TestCache>();
+    MetaCacheBudget a(group);
+    MetaCacheBudget b(group);
+    a.Bind(first);
+    a.Bind(first);
+    b.Bind(second);
+    first->used = 4 * kMiB;
+    group->Refresh();
+    EXPECT_FALSE(group->ShouldReclaim());
+    EXPECT_EQ(1u, first->samples);
+    EXPECT_EQ(1u, second->samples);
+    EXPECT_TRUE(a.HasIndexUsage());
+    EXPECT_FALSE(b.HasIndexUsage());
+
+    second->used = 2 * kMiB;
+    group->Refresh();
+    EXPECT_EQ(2u, first->samples);
+    EXPECT_EQ(2u, second->samples);
+    EXPECT_TRUE(b.HasIndexUsage());
+    EXPECT_EQ(6 * kMiB, group->UsageBytes());
+    EXPECT_TRUE(group->ShouldReclaim());
+    EXPECT_FALSE(a.WriteStopped());
+    second->used = 5 * kMiB;
+    group->Refresh();
+    EXPECT_EQ(3u, first->samples);
+    EXPECT_EQ(3u, second->samples);
+    EXPECT_TRUE(a.WriteStopped());
+    EXPECT_TRUE(b.WriteStopped());
+    group->OnReclaimSubmitted();
+    EXPECT_FALSE(group->ShouldReclaim());
+    EXPECT_TRUE(group->WriteStopped());
+    group->Refresh();
+    EXPECT_TRUE(group->ShouldReclaim());
+
+    second->used = 4 * kMiB + 1;
+    group->Refresh();
+    EXPECT_TRUE(group->WriteStopped());
+    --second->used;
+    group->Refresh();
+    EXPECT_FALSE(group->WriteStopped());
+    EXPECT_TRUE(group->ShouldReclaim());
+
+    sizing.capacity_mib = 8;
+    group->Update(sizing);
+    EXPECT_TRUE(group->WriteStopped());
+    EXPECT_EQ(8 * kMiB, first->GetCapacity());
+    EXPECT_EQ(8 * kMiB, second->GetCapacity());
+    sizing.capacity_mib = 20;
+    group->Update(sizing);
+    EXPECT_FALSE(group->WriteStopped());
+    EXPECT_FALSE(group->ShouldReclaim());
+    EXPECT_EQ(20 * kMiB, first->GetCapacity());
+    EXPECT_EQ(20 * kMiB, second->GetCapacity());
+    auto late = std::make_shared<TestCache>();
+    group->Bind(late);
+    EXPECT_EQ(20 * kMiB, late->GetCapacity());
+    second.reset();
+    const auto samples = first->samples;
+    EXPECT_EQ(4 * kMiB, group->MeasureUsage());
+    EXPECT_EQ(samples + 1, first->samples);
+    first.reset();
+    late.reset();
+    group->Refresh();
+    EXPECT_EQ(0u, group->UsageBytes());
+    EXPECT_FALSE(group->HasLiveCaches());
+}
+
+TEST_F(MetaCacheSizingTest, LocalBackendUsesCurrentGroupPolicyAtInitialization) {
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetStorageUri("local://?capacity=auto&num_shard_bits=auto");
+    auto group = std::make_shared<GroupCacheBudget>(MetaCacheSizing{64, 5, true, true});
+    auto budget = std::make_shared<MetaCacheBudget>(group);
+    config->SetCacheBudget(budget);
+    EXPECT_FALSE(budget->LiveSizing());
+    // A cache constructed before a shrink but bound afterwards keeps its physical shards.
+    auto pending_cache = NewLRUCache(64 * kMiB, 5, true, true);
+    ASSERT_TRUE(pending_cache);
+    MetaCacheBudget pending(group);
+    group->Update(MetaCacheSizing{24, 3, true, true});
+    pending.Bind(pending_cache);
+    const auto pending_sizing = pending.LiveSizing();
+    ASSERT_TRUE(pending_sizing);
+    EXPECT_EQ(24u, pending_sizing->capacity_mib);
+    EXPECT_EQ(5, pending_sizing->shard_bits);
+
+    // Instances initialized after the shrink use both new settings.
+    MetaLocalBackend local;
+    ASSERT_EQ(EC_OK, local.Init("local", config));
+    const auto local_sizing = budget->LiveSizing();
+    ASSERT_TRUE(local_sizing);
+    EXPECT_EQ(24u, local_sizing->capacity_mib);
+    EXPECT_EQ(3, local_sizing->shard_bits);
+    EXPECT_EQ(3 * kMiB, local.GetMaxEntrySize());
+    ASSERT_EQ(EC_OK, local.Close());
+    EXPECT_FALSE(budget->LiveSizing());
+}
+} // namespace
+} // namespace kv_cache_manager

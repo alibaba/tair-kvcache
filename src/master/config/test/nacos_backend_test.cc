@@ -332,7 +332,7 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
         "reclaim_strategy":{"reclaim_policy":1,"trigger_strategy":{"used_percentage":0.8},"delay_before_delete_ms":1000},
         "cache_prefer_strategy":2,
         "meta_indexer_config":{"max_key_count":1000,"mutex_shard_num":16,"batch_key_size":16,
-                               "meta_storage_backend_config":{"storage_type":"local","storage_uri":""}}
+                               "meta_storage_backend_config":{"storage_type":"local","storage_uri":"local://?capacity=32"}}
     })"));
     group.set_cache_config(cache);
     group.set_max_instance_count(100);

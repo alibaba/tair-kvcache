@@ -45,7 +45,7 @@ class GroupLruTrafficTest(reclaiming_test.ReclaimingTest):
         indexer["mutex_shard_num"] = 1024
         indexer["meta_storage_backend_config"] = {
             "storage_type": "local",
-            "storage_uri": "local://?capacity=1024&num_shard_bits=6&sample_times=64",
+            "storage_uri": "local://?capacity_ratio=0.04&num_shard_bits=6&sample_times=64",
         }
         strategy = group["cache_config"]["reclaim_strategy"]
         strategy["instance_reclaim_budget_policy"] = "GROUP_LRU"

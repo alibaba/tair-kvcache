@@ -4617,6 +4617,9 @@ def main():
     CLEANUP_GRACE_MS = args.cleanup_grace_ms
     SNAPSHOT_MIN_INTERVAL_MS = args.snapshot_min_interval_ms
     META_STORAGE_URI = args.meta_storage_uri
+    if not META_STORAGE_URI and not (ONLY_BENCH or args.bench_test):
+        # Reserve room for both the event report group and the liveness group.
+        META_STORAGE_URI = "local://?capacity=128"
 
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()

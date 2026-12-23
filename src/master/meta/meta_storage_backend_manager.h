@@ -21,6 +21,7 @@
 namespace kv_cache_manager {
 
 class MetaStorageBackendConfig;
+class MetaCacheBudget;
 class RequestContext;
 struct SingleLocationRmwScratch;
 class MetadataEncodingPipeline;
@@ -349,6 +350,7 @@ private:
     std::atomic<bool> mutation_observer_enabled_{false};
 
     std::atomic<RecoverState> recover_state_{RecoverState::kRecover};
+    std::shared_ptr<MetaCacheBudget> cache_budget_;
     int32_t recover_pool_cap_ = INT32_MAX;
     std::unique_ptr<MetaAsyncRecoverer> recoverer_;
     mutable std::mutex lifecycle_mutex_;

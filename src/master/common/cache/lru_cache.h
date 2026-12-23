@@ -409,6 +409,9 @@ public: // other function definitions
 
 private:
     friend class LRUCache;
+    // Requires mutex_. Does not remove entries or invoke callbacks.
+    void SetCapacityUnsafe(size_t capacity);
+
     // Insert an item into the hash table and, if handle is null, insert into
     // the LRU list. Older items are evicted as necessary. Frees `item` on
     // non-OK status.
@@ -533,6 +536,7 @@ class LRUCache
     : public ShardedCache<LRUCacheShard> {
 public:
     explicit LRUCache(const LRUCacheOptions &opts);
+    void SetCapacityWithoutEviction(size_t capacity) override;
     const char *Name() const override { return "LRUCache"; }
     ObjectPtr Value(Handle *handle) override;
     size_t GetCharge(Handle *handle) const override;
