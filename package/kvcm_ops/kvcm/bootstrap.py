@@ -101,7 +101,7 @@ NON_NEGATIVE_PASSTHROUGH_QUERY_KEYS = {
     "client_min_pool_size",
 }
 
-META_STORAGE_URI_DEFAULTS = (
+REDIS_URI_DEFAULTS = (
     ("timeout_ms", "1000"),
     ("retry_count", "3"),
 )
@@ -110,8 +110,6 @@ CACHED_META_STORAGE_URI_DEFAULTS = (
     ("capacity", "65536"),
     ("num_shard_bits", "15"),
     ("sample_times", "1024"),
-    ("persistent_type", "async_redis"),
-    ("cache_type", "local"),
 )
 
 ASYNC_REDIS_URI_DEFAULTS = (
@@ -165,6 +163,7 @@ class BootstrapConfig:
         self.search_cache_shard_bits = DEFAULT_SEARCH_CACHE_SHARD_BITS
         self.redis_host = ""
         self.redis_port = 0
+        self.rocksdb_path = ""
 
     @property
     def enabled(self):
@@ -320,7 +319,8 @@ def _positive_query_int(query, name, allow_zero=False):
     return value
 
 
-def _parse_storage_uri(uri):
+def _parse_storage_uri(config):
+    uri = config.meta_storage_uri
     try:
         # KVCM StandardUri treats '#' in user-info as a literal character.
         # Escape it only in the validation copy so the original URI is passed
@@ -328,8 +328,20 @@ def _parse_storage_uri(uri):
         parsed = urlsplit(uri.replace("#", "%23"))
     except ValueError:
         raise BootstrapError("meta_storage_backend_config URI is not valid")
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if parsed.scheme == "rocksdb":
+        if config.meta_storage_type != "cached" or not uri.startswith("rocksdb:///") or "#" in uri:
+            raise BootstrapError("RocksDB requires cached,rocksdb:///absolute/path")
+        if _single_query_value(query, "persistent_type") not in (None, "rocksdb"):
+            raise BootstrapError("RocksDB URI requires persistent_type=rocksdb")
+        if _single_query_value(query, "cache_type") not in (None, "local"):
+            raise BootstrapError("RocksDB requires cache_type=local")
+        config.rocksdb_path = parsed.path
+        return query
     if parsed.scheme.lower() != "redis":
-        raise BootstrapError("meta_storage_backend_config URI scheme must be redis")
+        raise BootstrapError("meta_storage_backend_config URI scheme must be redis or rocksdb")
+    if _single_query_value(query, "persistent_type") == "rocksdb":
+        raise BootstrapError("persistent_type=rocksdb requires a rocksdb URI")
     if not parsed.hostname:
         raise BootstrapError("meta_storage_backend_config URI must include a host")
     try:
@@ -338,10 +350,10 @@ def _parse_storage_uri(uri):
         raise BootstrapError("meta_storage_backend_config URI contains an invalid port")
     if port is None or port <= 0 or port > 65535:
         raise BootstrapError("meta_storage_backend_config URI must include a port in range 1..65535")
-    query = parse_qs(parsed.query, keep_blank_values=True)
     if _single_query_value(query, "cluster_name") is None:
         raise BootstrapError("meta_storage_backend_config URI must include cluster_name")
-    return parsed.hostname, port, query
+    config.redis_host, config.redis_port = parsed.hostname, port
+    return query
 
 
 def _validate_local_storage_uri(uri):
@@ -378,12 +390,12 @@ def _validate_local_storage_uri(uri):
 
 
 def _parse_meta_storage_backend_config(raw_value):
+    usage = ("KVCM_INSTANCE_GROUP.meta_storage_backend_config must use local, local,local://?..., "
+             "redis,redis://..., cached,redis://... or cached,rocksdb:///path")
     try:
         parsed = meta_storage_backend_config_value(raw_value)
     except (argparse.ArgumentTypeError, RuntimeError, ValueError):
-        raise BootstrapError(
-            "KVCM_INSTANCE_GROUP.meta_storage_backend_config must use local, "
-            "local,local://?... or type,redis://?... with type redis or cached") from None
+        raise BootstrapError(usage) from None
     parsed_data = parsed.to_json_data()
     storage_type = parsed_data["storage_type"]
     storage_uri = parsed_data["storage_uri"]
@@ -391,9 +403,7 @@ def _parse_meta_storage_backend_config(raw_value):
         if storage_uri:
             _validate_local_storage_uri(storage_uri)
     elif storage_type not in ("redis", "cached") or not storage_uri:
-        raise BootstrapError(
-            "KVCM_INSTANCE_GROUP.meta_storage_backend_config must use local, "
-            "local,local://?... or type,redis://?... with type redis or cached")
+        raise BootstrapError(usage)
     return (storage_type, storage_uri, parsed_data["memory_primary"],
             parsed_data["force_deleting_async_enqueue"])
 
@@ -412,12 +422,15 @@ def _validate_passthrough_query(query, meta_storage_type):
         raise BootstrapError("storage URI query parameter num_shard_bits must be less than 20")
 
 
-def _apply_meta_storage_uri_defaults(uri, query, meta_storage_type):
+def _apply_meta_storage_uri_defaults(config, query):
     # Keep explicit URI values and the original user-info spelling intact.
-    defaults = list(META_STORAGE_URI_DEFAULTS)
-    if meta_storage_type == "cached":
+    uri = config.meta_storage_uri
+    defaults = [] if config.rocksdb_path else list(REDIS_URI_DEFAULTS)
+    if config.meta_storage_type == "cached":
         defaults.extend(CACHED_META_STORAGE_URI_DEFAULTS)
-        persistent_type = _single_query_value(query, "persistent_type") or "async_redis"
+        default_type = "rocksdb" if config.rocksdb_path else "async_redis"
+        persistent_type = _single_query_value(query, "persistent_type") or default_type
+        defaults.extend((("persistent_type", default_type), ("cache_type", "local")))
         if persistent_type == "async_redis":
             defaults.extend(ASYNC_REDIS_URI_DEFAULTS)
     additions = ["{}={}".format(name, value) for name, value in defaults if name not in query]
@@ -533,10 +546,9 @@ def parse_environment(environ=None):
     (config.meta_storage_type, config.meta_storage_uri, config.memory_primary,
      config.force_deleting_async_enqueue) = _parse_meta_storage_backend_config(raw_meta_storage)
     if config.meta_storage_type != "local":
-        config.redis_host, config.redis_port, query = _parse_storage_uri(config.meta_storage_uri)
+        query = _parse_storage_uri(config)
         _validate_passthrough_query(query, config.meta_storage_type)
-        config.meta_storage_uri = _apply_meta_storage_uri_defaults(
-            config.meta_storage_uri, query, config.meta_storage_type)
+        config.meta_storage_uri = _apply_meta_storage_uri_defaults(config, query)
     return config
 
 
@@ -1025,6 +1037,9 @@ def bootstrap_once(config, client, reconcile=False):
     if config.meta_storage_type == "local":
         LOGGER.info("bootstrap verified for group %s using local meta storage",
                     config.instance_group_name)
+    elif config.rocksdb_path:
+        LOGGER.info("bootstrap verified for group %s using rocksdb at %s",
+                    config.instance_group_name, config.rocksdb_path)
     else:
         LOGGER.info(
             "bootstrap verified for group %s using meta storage %s at %s:%s",

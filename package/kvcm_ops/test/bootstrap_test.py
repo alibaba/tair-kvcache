@@ -340,6 +340,49 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertNotIn("persistent_type", query)
         self.assertNotIn("async_queue_count", query)
 
+    def test_cached_rocksdb_uses_local_cache_without_redis_defaults(self):
+        environ = dict(BASE_ENV)
+        environ["KVCM_INSTANCE_GROUP"] = group_env(
+            meta_storage_backend_config="cached,rocksdb:///var/lib/kvcm/meta?capacity=4096")
+        config = parse_environment(environ)
+        client = FakeAdminClient()
+        with self.assertLogs("kvcm_ops.bootstrap", level="INFO") as logs:
+            bootstrap_once(config, client)
+
+        backend = client.groups[0]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        self.assertEqual("cached", backend["storage_type"])
+        uri = urlsplit(backend["storage_uri"])
+        self.assertEqual(("rocksdb", "/var/lib/kvcm/meta"), (uri.scheme, uri.path))
+        self.assertEqual({
+            "capacity": ["4096"], "num_shard_bits": ["15"], "sample_times": ["1024"],
+            "persistent_type": ["rocksdb"], "cache_type": ["local"],
+        }, parse_qs(uri.query))
+        self.assertIn("rocksdb at /var/lib/kvcm/meta", logs.output[-1])
+
+    def test_reconcile_preserves_explicit_rocksdb_options(self):
+        uri = "rocksdb:///data/meta?persistent_type=rocksdb&rocksdb_async=false&async_queue_count=2"
+        environ = dict(BASE_ENV)
+        environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config="cached,{},true".format(uri))
+        client = FakeAdminClient()
+        bootstrap_once(parse_environment(BASE_ENV), client)
+        bootstrap_once(parse_environment(environ), client, reconcile=True)
+
+        backend = client.groups[0]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        self.assertTrue(backend["memory_primary"])
+        self.assertTrue(backend["storage_uri"].startswith(uri + "&"))
+        self.assertEqual(["rocksdb"], parse_qs(urlsplit(backend["storage_uri"]).query)["persistent_type"])
+
+    def test_rejects_invalid_rocksdb_backend_or_path(self):
+        for value in ("redis,rocksdb:///data/meta", "cached,rocksdb://host/data", "cached,rocksdb://",
+                      "cached,rocksdb:relative", "cached,rocksdb:///data/meta?persistent_type=redis",
+                      "cached,rocksdb:///data/meta?cache_type=redis",
+                      "cached,{}&persistent_type=rocksdb".format(META_STORAGE_URI)):
+            with self.subTest(value=value):
+                environ = dict(BASE_ENV)
+                environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=value)
+                with self.assertRaises(BootstrapError):
+                    parse_environment(environ)
+
     def test_local_uri_preserves_explicit_parameters_without_redis_defaults(self):
         environ = dict(BASE_ENV)
         environ["KVCM_INSTANCE_GROUP"] = group_env(
