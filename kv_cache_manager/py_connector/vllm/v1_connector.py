@@ -254,11 +254,7 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 self._vllm_block_size,
                 self._tp_size,
                 self._manager_client,
-                TpCoordinatorClient(
-                    host_ip,
-                    extra_config.coordinator_base_port,
-                    extra_config.coordinator_query_port,
-                ),
+                TpCoordinatorClient(host_ip, extra_config.coordinator_base_port),
             )
             logger.warning(
                 "TairKvCacheConnector scheduler inited, extra_config: %r, "
@@ -276,11 +272,7 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 self._tp_size,
                 host_ip,
                 self._manager_client,
-                TpCoordinatorClient(
-                    host_ip,
-                    extra_config.coordinator_base_port,
-                    extra_config.coordinator_query_port,
-                ),
+                TpCoordinatorClient(host_ip, extra_config.coordinator_base_port),
                 register_response,
             )
 

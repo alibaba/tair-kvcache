@@ -12,7 +12,6 @@ module is modified; real modules are preferred whenever they are importable
 import importlib.util
 import json
 import sys
-import threading
 import types
 from typing import Any, Optional
 from unittest.mock import MagicMock
@@ -280,11 +279,6 @@ def make_connector(
     conn._finished_save_pins = set()
     conn._pending_saves = {}
     conn._finish_pending = {}
-    conn._peer_finished = threading.Condition()
-    conn._peer_retirements = set()
-    conn._peer_retirement_thread = None
-    conn._peer_retirement_closed = False
-    conn._peer_retirement_error = None
     conn._saves_submitted_epoch = None
     conn._saves_accounted_epoch = None
     conn._self_spec_names = {}

@@ -8,7 +8,6 @@ shell.
 """
 
 import json
-import threading
 import typing
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -95,11 +94,6 @@ class ConnectorWorker:
         # their own block tables, independently of completion bookkeeping.
         self._pending_saves: dict = {}
         self._finish_pending: Dict[str, bool] = {}
-        self._peer_finished = threading.Condition()
-        self._peer_retirements: set[str] = set()
-        self._peer_retirement_thread: Optional[threading.Thread] = None
-        self._peer_retirement_closed = False
-        self._peer_retirement_error: Optional[Exception] = None
         # Rank 0 alone reports to vLLM. Keep failures and retirement behind the
         # barrier for the exact generation whose device writes were submitted.
         self._active_load_epochs: Dict[str, int] = {}
@@ -125,7 +119,6 @@ class ConnectorWorker:
                 port,
                 tp_size,
                 self.on_save_finished,
-                extra_config.coordinator_query_port,
             )
 
         self._self_spec_names = {
@@ -700,69 +693,7 @@ class ConnectorWorker:
                 "finish_write_cache failed, session: %s, error: %s", write_session_id, e
             )
 
-    def _queue_peer_retirements(self, request_ids: set[str]) -> None:
-        with self._peer_finished:
-            if self._peer_retirement_error is not None:
-                raise RuntimeError(
-                    "TP retirement worker failed"
-                ) from self._peer_retirement_error
-            if not request_ids:
-                return
-            self._peer_retirements.update(request_ids)
-            if self._peer_retirement_thread is None:
-                self._peer_retirement_thread = threading.Thread(
-                    target=self._drain_peer_retirements, daemon=True
-                )
-                self._peer_retirement_thread.start()
-            self._peer_finished.notify()
-
-    def _drain_peer_retirements(self) -> None:
-        acknowledged: set[str] = set()
-        warned = False
-        try:
-            while True:
-                with self._peer_finished:
-                    self._peer_finished.wait_for(
-                        lambda: (
-                            self._peer_retirement_closed or bool(self._peer_retirements)
-                        )
-                    )
-                    if self._peer_retirement_closed:
-                        return
-                    request_ids = self._peer_retirements.copy()
-                if not acknowledged:
-                    reply = self._coordinator_client.finished_saves(
-                        self._tp_rank, request_ids, timeout_ms=100
-                    )
-                    if reply is not None:
-                        warned = False
-                        acknowledged = reply
-                    elif not warned:
-                        logger.warning(
-                            "TP rank %d timed out reading retirements", self._tp_rank
-                        )
-                        warned = True
-                if acknowledged and self._coordinator_client.acknowledge_finished_saves(
-                    self._tp_rank, acknowledged, timeout_ms=100
-                ):
-                    with self._peer_finished:
-                        self._peer_retirements.difference_update(acknowledged)
-                    acknowledged.clear()
-                    continue
-                with self._peer_finished:
-                    if not self._peer_retirement_closed:
-                        self._peer_finished.wait(timeout=0.02)
-        except Exception as exc:
-            logger.exception("TP rank %d could not process retirements", self._tp_rank)
-            with self._peer_finished:
-                self._peer_retirement_error = exc
-
     def shutdown(self) -> None:
-        with self._peer_finished:
-            self._peer_retirement_closed = True
-            self._peer_finished.notify_all()
-        if self._peer_retirement_thread is not None:
-            self._peer_retirement_thread.join()
         data_transfer = getattr(self, "_data_transfer", None)
         if data_transfer is not None:
             data_transfer.shutdown()
@@ -789,10 +720,11 @@ class ConnectorWorker:
         self._account_saves(meta)
         if submit_saves or meta.no_forward:
             self.wait_for_save(meta)
-        finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
+        # Every rank submits transfers above. Only rank 0 tracks requests
+        # and reports completion after collecting all rank events.
         if self._tp_rank != 0:
-            self._queue_peer_retirements(finish_ids)
             return None, None
+        finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
         self._finish_pending.update(
             (finish_req.req_id, finish_req.receive_owns_retirement)
             for finish_req in meta.to_finish_requests
@@ -847,7 +779,6 @@ class ConnectorWorker:
             - self._pending_saves.keys()
         )
         self._aborted_loads.difference_update(aborted)
-        self._coordinator_server.publish_finished_saving(retired)
         return retired - receive_owned - aborted, finished_loading | aborted
 
     def get_block_ids_with_load_errors(self) -> set[int]:

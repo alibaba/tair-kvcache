@@ -1101,19 +1101,17 @@ class TestSkippedGroupIndexing(unittest.TestCase):
 
 
 class TestCoordinatorPorts(unittest.TestCase):
-    def test_query_port_must_be_distinct_and_in_range(self):
+    def test_event_port_is_a_single_tcp_port(self):
         config = dict(
             manager_uri="http://localhost", instance_group="g", instance_id="i"
         )
-        for port, query in [(65535, None), (5000, 5000)]:
-            with self.subTest(port=port, query=query), self.assertRaises(ValueError):
+        for port in (0, 65536):
+            with self.subTest(port=port), self.assertRaises(ValueError):
                 TairKvCacheConnectorExtraConfig.model_validate(
-                    dict(
-                        config, coordinator_base_port=port, coordinator_query_port=query
-                    )
+                    dict(config, coordinator_base_port=port)
                 )
         TairKvCacheConnectorExtraConfig.model_validate(
-            dict(config, coordinator_base_port=65535, coordinator_query_port=65534)
+            dict(config, coordinator_base_port=65535)
         )
 
 
@@ -1197,7 +1195,6 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.assertTrue(followup.to_finish_requests[0].receive_owns_retirement)
         self.server.drain_finished_tasks.return_value = [], []
         self.assertEqual(self.worker.get_finished({"r"}, followup), (set(), set()))
-        self.server.publish_finished_saving.assert_called_with({"r"})
 
     def test_no_forward_submits_once_and_releases_pin_after_completion(self):
         scheduler = make_scheduler_connector()
@@ -1264,52 +1261,31 @@ class TestWorkerLoadLifetime(unittest.TestCase):
             ({"another"}, set()),
         )
 
-    def test_peer_acknowledges_last_retirement_without_another_engine_step(self):
+    def test_peer_reports_transfers_without_tracking_request_retirement(self):
         peer = make_connector(tp_size=2)
         peer._tp_rank = 1
-        with socket.socket() as events, socket.socket() as queries:
-            events.bind(("127.0.0.1", 0))
-            queries.bind(("127.0.0.1", 0))
-            port = events.getsockname()[1]
-            query_port = queries.getsockname()[1]
-        server = TpCoordinatorServer("127.0.0.1", port, 2, lambda *_: None, query_port)
-        self.addCleanup(server.close)
-        peer._coordinator_client = TpCoordinatorClient("127.0.0.1", port, query_port)
-        self.addCleanup(peer.shutdown)
-        first_query = threading.Event()
-        real_query = peer._coordinator_client.finished_saves
-        real_ack = peer._coordinator_client.acknowledge_finished_saves
-        attempts = []
-
-        def query(*args, **kwargs):
-            first_query.set()
-            return real_query(*args, **kwargs)
-
-        def ack(*args, **kwargs):
-            attempts.append(real_ack(*args, **kwargs))
-            return len(attempts) > 1 and attempts[-1]
-
-        with (
-            patch.object(peer._coordinator_client, "finished_saves", side_effect=query),
-            patch.object(
-                peer._coordinator_client, "acknowledge_finished_saves", side_effect=ack
-            ),
-        ):
-            self.meta.add_finish_request(FinishRequest("r"))
-            self.assertEqual(peer.get_finished(set(), self.meta), (None, None))
-            self.assertTrue(first_query.wait(2))
-            server.publish_finished_saving({"r", "next"})
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                with peer._peer_finished:
-                    if not peer._peer_retirements:
-                        break
-                time.sleep(0.01)
-            self.assertEqual(peer._peer_retirements, set())
-            self.assertEqual(attempts, [True, True])
-        self.assertEqual(
-            peer._coordinator_client.finished_saves(1, {"r", "next"}), {"next"}
+        peer._device_mod = MagicMock()
+        peer._data_transfer = MagicMock()
+        peer._plan_group_transfers = MagicMock(return_value=None)
+        meta = TairKvCacheConnectorMetadata(epoch=9, no_forward=True)
+        meta.add_load_request(LoadRequest("load", [0], make_locations(1), [[7]]))
+        meta.add_save_request(
+            SaveRequest("save", make_locations(1), [0], "s", [[8]], pin_id=3)
         )
+        meta.add_finish_request(FinishRequest("save"))
+        peer.start_load_kv(MagicMock(), meta)
+        with patch.object(threading, "Thread") as thread:
+            self.assertEqual(
+                peer.get_finished({"load"}, meta, submit_saves=False), (None, None)
+            )
+            thread.assert_not_called()
+        peer._data_transfer.create_load_done_callback.return_value.assert_called_once()
+        peer._data_transfer.create_save_done_callback.return_value.assert_called_once()
+        self.assertFalse(peer._active_load_epochs)
+        self.assertFalse(peer._pending_saves)
+        self.assertFalse(peer._finish_pending)
+        self.assertFalse(peer._save_pin_ids)
+        self.assertIsNone(peer.build_connector_worker_meta())
 
     def test_engine_envelope_reports_request_failure_and_pin_once(self):
         self.worker._pending_saves["other"] = 1
@@ -1407,18 +1383,14 @@ class TestWorkerLoadLifetime(unittest.TestCase):
 )
 class TestWholePageSaveLifetime(unittest.TestCase):
     def test_final_boundary_and_detached_checkpoint_stage_before_tp_settlement(self):
-        with socket.socket() as events, socket.socket() as queries:
+        with socket.socket() as events:
             events.bind(("127.0.0.1", 0))
-            queries.bind(("127.0.0.1", 0))
             port = events.getsockname()[1]
-            query_port = queries.getsockname()[1]
         workers = [make_connector(num_state_groups=1, tp_size=2) for _ in range(2)]
         rank0 = workers[0]
-        server = TpCoordinatorServer(
-            "127.0.0.1", port, 2, rank0.on_save_finished, query_port
-        )
+        server = TpCoordinatorServer("127.0.0.1", port, 2, rank0.on_save_finished)
         self.addCleanup(server.close)
-        client = TpCoordinatorClient("127.0.0.1", port, query_port)
+        client = TpCoordinatorClient("127.0.0.1", port)
         self.addCleanup(client.close)
         rank0._coordinator_server = server
         scheduler = make_scheduler_connector(num_state_groups=1, tp_size=2)

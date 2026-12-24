@@ -4,19 +4,15 @@ Field defaults double as the documentation of every knob; unknown keys are
 rejected (typos in extra_config fail at startup instead of silently
 defaulting)."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from pydantic import BaseModel, Field, model_validator
-
-from kv_cache_manager.py_connector.common.tp_coordinator import resolve_query_port
+from pydantic import BaseModel, Field
 
 
 class TairKvCacheConnectorExtraConfig(BaseModel):
     # --- Identity / registration ---
     manager_uri: str
     coordinator_base_port: int = Field(ge=1, le=65535)
-    # Peer retirement endpoint. Defaults to the port after the event port.
-    coordinator_query_port: Optional[int] = Field(default=None, ge=1, le=65535)
     instance_group: str
     instance_id: str
     # Manager block size override; 0 keeps the vLLM scheduler block size.
@@ -100,8 +96,3 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     force_hybrid_support: bool = False
 
     model_config = {"extra": "forbid"}
-
-    @model_validator(mode="after")
-    def validate_coordinator_ports(self) -> "TairKvCacheConnectorExtraConfig":
-        resolve_query_port(self.coordinator_base_port, self.coordinator_query_port)
-        return self

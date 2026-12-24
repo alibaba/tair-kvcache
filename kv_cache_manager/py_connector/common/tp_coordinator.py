@@ -13,17 +13,6 @@ from kv_cache_manager.py_connector.common.logger import logger
 
 
 _LOAD_HISTORY_SIZE = 8192
-_QUERY_SAVES = b"saves:"
-_ACK_SAVES = b"ack-saves:"
-_UNSUPPORTED = b"?"
-_RETRY = b"retry"
-
-
-def resolve_query_port(event_port: int, query_port: Optional[int]) -> int:
-    port = event_port + 1 if query_port is None else query_port
-    if not (1 <= event_port <= 65535 and 1 <= port <= 65535 and port != event_port):
-        raise ValueError("coordinator event and query ports must be distinct TCP ports")
-    return port
 
 
 @dataclass
@@ -158,11 +147,7 @@ class TpCoordinatorServer:
         base_port: int,
         tp_world_size: int,
         on_finished_callback: Callable[[str, SaveContext], None],
-        query_port: Optional[int] = None,
     ) -> None:
-        self._host_ip = host_ip
-        self._base_port = base_port
-        self._query_port = resolve_query_port(base_port, query_port)
         self._tp_world_size = tp_world_size
 
         self._finished_loading: List[LoadCompletion] = []
@@ -170,38 +155,20 @@ class TpCoordinatorServer:
         self._finished_loading_lock = threading.Lock()
         self._finished_saving: List[RunningId] = []
         self._finished_saving_lock = threading.Lock()
-        self._save_notifications: Dict[int, Set[str]] = {
-            rank: set() for rank in range(1, tp_world_size)
-        }
         self._on_finished_callback = on_finished_callback
         self._closed = threading.Event()
-        self._listeners: List[threading.Thread] = []
-        try:
-            self._start_listener(zmq.REP, self._query_port, self._serve_queries)
-            self._start_listener(zmq.PULL, self._base_port, self._receive_events)
-        except Exception:
-            self.close()
-            raise
-        logger.warning("TairKvCacheConnector coordinator started")
-
-    def _start_listener(
-        self,
-        socket_kind: zmq.SocketType,
-        port: int,
-        serve: Callable[[zmq.Socket], None],
-    ) -> None:
         ready: Queue[Optional[Exception]] = Queue(maxsize=1)
-        endpoint = f"tcp://{self._host_ip}:{port}"
+        endpoint = f"tcp://{host_ip}:{base_port}"
 
         def listen() -> None:
             bound = False
             try:
-                with zmq.Context() as context, context.socket(socket_kind) as socket:
+                with zmq.Context() as context, context.socket(zmq.PULL) as socket:
                     socket.linger = 0
                     socket.bind(endpoint)
                     ready.put(None)
                     bound = True
-                    serve(socket)
+                    self._receive_events(socket)
             except Exception as exc:
                 if not bound:
                     ready.put(exc)
@@ -209,59 +176,20 @@ class TpCoordinatorServer:
                     logger.exception("TP coordinator listener failed on %s", endpoint)
                     self._closed.set()
 
-        thread = threading.Thread(target=listen, daemon=True)
-        thread.start()
-        self._listeners.append(thread)
+        self._listener = threading.Thread(target=listen, daemon=True)
+        self._listener.start()
         error = ready.get()
         if error is not None:
+            self._listener.join()
             raise RuntimeError(
                 f"could not bind TP coordinator endpoint {endpoint}"
             ) from error
 
+        logger.warning("TairKvCacheConnector coordinator started")
+
     def close(self) -> None:
         self._closed.set()
-        for listener in self._listeners:
-            listener.join()
-
-    def publish_finished_saving(self, request_ids: Set[str]) -> None:
-        """Publish settled request retirements independently for each peer."""
-        if request_ids:
-            with self._finished_saving_lock:
-                for pending in self._save_notifications.values():
-                    pending.update(request_ids)
-
-    def _query_reply(self, command: bytes) -> bytes:
-        prefix, _, payload = command.partition(b":")
-        verb = prefix + b":"
-        if verb not in (_QUERY_SAVES, _ACK_SAVES):
-            return _UNSUPPORTED
-        try:
-            rank, request_ids = orjson.loads(payload)
-            pending = self._save_notifications[rank]
-            request_ids = set(request_ids)
-        except (ValueError, KeyError, TypeError):
-            return _UNSUPPORTED
-        with self._finished_saving_lock:
-            if verb == _ACK_SAVES:
-                pending.difference_update(request_ids)
-                return b"ok"
-            # A rank may have received only part of the metadata. Retain all
-            # notices until the rank explicitly acknowledges the ones it saw.
-            finished = pending & request_ids
-        return orjson.dumps(list(finished))
-
-    def _serve_queries(self, query: zmq.Socket) -> None:
-        while not self._closed.is_set():
-            if query.poll(100):
-                command = query.recv()
-                try:
-                    reply = self._query_reply(command)
-                except Exception:
-                    # REP owes a reply even when one handler fails. Keep both
-                    # listeners alive and let the peer retry without retiring IDs.
-                    logger.exception("TP coordinator could not handle query")
-                    reply = _RETRY
-                query.send(reply)
+        self._listener.join()
 
     def _receive_events(self, socket: zmq.Socket) -> None:
         running_load: Dict[LoadId, LoadContext] = {}
@@ -365,76 +293,18 @@ class TpCoordinatorServer:
 
 
 class TpCoordinatorClient:
-    def __init__(
-        self, host_ip: str, port: int, query_port: Optional[int] = None
-    ) -> None:
-        self._host_ip = host_ip
-        self._port = port
-        self._query_port = resolve_query_port(port, query_port)
+    def __init__(self, host_ip: str, port: int) -> None:
         self._lock = threading.Lock()
-        self._query_lock = threading.Lock()
-        self._query_socket: Optional[zmq.Socket] = None
-
         self._zmq_context = zmq.Context()
-        # all rank need report finishing (include rank0)
         socket = self._zmq_context.socket(zmq.PUSH)
         socket.sndtimeo = 1000
-        socket.connect("tcp://%s:%d" % (self._host_ip, self._port))
+        socket.connect(f"tcp://{host_ip}:{port}")
         self._socket = socket
 
     def send(self, param: bytes) -> None:
         with self._lock:
             self._socket.send(param)
 
-    def _ask(self, command: bytes, timeout_ms: int) -> Optional[bytes]:
-        with self._query_lock:
-            socket = self._query_socket
-            if socket is None:
-                socket = self._zmq_context.socket(zmq.REQ)
-                socket.linger = 0
-                socket.connect(f"tcp://{self._host_ip}:{self._query_port}")
-                self._query_socket = socket
-            socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
-            socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
-            try:
-                socket.send(command)
-                reply = socket.recv()
-                return None if reply == _RETRY else reply
-            except zmq.Again:
-                # A timed-out REQ socket still owes a reply.
-                socket.close()
-                self._query_socket = None
-                return None
-
-    def finished_saves(
-        self, rank: int, request_ids: Set[str], timeout_ms: int = 1000
-    ) -> Optional[Set[str]]:
-        """Read settled requests. None indicates the endpoint did not reply."""
-        reply = self._ask(
-            _QUERY_SAVES + orjson.dumps([rank, list(request_ids)]), timeout_ms
-        )
-        if reply is None:
-            return None
-        if reply == _UNSUPPORTED:
-            raise RuntimeError("TP coordinator does not support retirement queries")
-        return set(orjson.loads(reply))
-
-    def acknowledge_finished_saves(
-        self, rank: int, request_ids: Set[str], timeout_ms: int = 1000
-    ) -> bool:
-        reply = self._ask(
-            _ACK_SAVES + orjson.dumps([rank, list(request_ids)]), timeout_ms
-        )
-        if reply is None:
-            return False
-        if reply != b"ok":
-            raise RuntimeError(
-                "TP coordinator did not accept retirement acknowledgment"
-            )
-        return True
-
     def close(self) -> None:
-        if self._query_socket is not None:
-            self._query_socket.close()
         self._socket.close(linger=0)
         self._zmq_context.term()
