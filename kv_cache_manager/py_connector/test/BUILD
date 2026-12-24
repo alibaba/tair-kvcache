@@ -83,7 +83,9 @@ py_test(
     srcs = ["test_tp_coordinator.py"],
     tags = ["no-remote-exec"],
     deps = [
+        ":vllm_stubs",
         "//kv_cache_manager/py_connector/common",
+        "//kv_cache_manager/py_connector/vllm:vllm_connector",
         "@pip_cpu//pyzmq",
     ],
 )
@@ -93,4 +95,28 @@ py_test(
     srcs = ["test_location_query.py"],
     tags = ["no-remote-exec"],
     deps = [":vllm_stubs"],
+)
+
+py_test(
+    name = "test_load_failure_capabilities",
+    srcs = [
+        "test_load_failure_capabilities.py",
+        "test_scheduler_state.py",
+    ],
+    tags = ["no-remote-exec"],
+    deps = [
+        ":vllm_stubs",
+        "//kv_cache_manager/py_connector/common",
+        "//kv_cache_manager/py_connector/vllm:vllm_connector",
+    ],
+)
+
+py_test(
+    name = "test_staging_ownership",
+    srcs = ["test_staging_ownership.py"],
+    tags = ["no-remote-exec"],
+    deps = [
+        ":vllm_stubs",
+        "//kv_cache_manager/py_connector/vllm:vllm_connector",
+    ],
 )

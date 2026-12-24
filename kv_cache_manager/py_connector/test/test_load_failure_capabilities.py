@@ -502,3 +502,7 @@ class TestRankLoadFailures(unittest.TestCase):
         self.assertEqual(shell.get_block_ids_with_load_errors(), {31})
         self.assertEqual(shell.get_block_ids_with_load_errors(), set())
         worker.wait_for_save.assert_called_once_with(metadata)
+
+
+if __name__ == "__main__":
+    unittest.main()

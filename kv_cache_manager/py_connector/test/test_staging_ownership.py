@@ -330,3 +330,7 @@ class TestStagingOwnership(unittest.TestCase):
         gc.collect()
         self.assertIsNotNone(storage())
         self.assertIsNotNone(client())
+
+
+if __name__ == "__main__":
+    unittest.main()
