@@ -372,7 +372,7 @@ Server::OnNoLongerLeader()
      ```
    - **协作任务入队前计数，闭包销毁后减计数**。排空计数覆盖排队中、执行中以及超过收集截止时间仍未返回的采样和初筛任务。任务完成、取消或入队失败时，先在锁外销毁闭包（`task = nullptr`）并释放捕获的 `MetaIndexer` 引用，再减计数并通知 `WaitForIdle()`。计数更新与排空条件检查共用 `schedule_mutex_`。
 3. **代次捕获、快照使用与 Group 认领**
-   - **读取快照前**，驱动线程在 `schedule_mutex_` 内检查 `job_state_flag_ && !pause_flag_`，通过后在同一临界区捕获 `{reclaimer_gen, admission_gen}`，解锁后调用 `ListInstanceGroup()`。`Resume()` 也在该锁内清除暂停标志，避免驱动线程在暂停期间捕获新代次并读取旧配置。
+   - **读取快照前**，驱动线程在 `schedule_mutex_` 内检查 `job_state_flag_ && !pause_flag_`，通过后在同一临界区捕获 `{reclaimer_gen, admission_gen}`，解锁后调用 `ListInstanceGroup()`。`Resume()` 也在该锁内清除暂停标志，避免驱动线程在暂停期间捕获新代次并读取旧配置。恢复后的首次调度与启动时一样等待一个 `sleep_interval_ms`，避免唤醒所有驱动线程立即抢在本地回填前按恢复期预算发起回收。回填时间仍可能超过该间隔，此时沿用原恢复期预算。
    - **刷新调度表、清理轮转状态或认领 Group 前**，在 `schedule_mutex_` 内复核运行状态、暂停标志、`reclaim_generation_ == reclaimer_gen` 和 `Deletes().Accepting(admission_gen)`。复核失败即丢弃快照。复核与相应操作在同一临界区完成，认领时同时设置 `slot.in_flight = true` 并递增 `active_driver_rounds_`。
    - `TryReclaimOnGroup()` 完整退出时（含迁移检查），在同一锁内清除 `slot.in_flight`、递减 `active_driver_rounds_` 并通知 `WaitForIdle()`。Registry 查询和后端 I/O 均在锁外执行。
 4. **暂停期间持续收割已完成 Future**：
@@ -389,6 +389,10 @@ Server::OnNoLongerLeader()
    为 `DeleteAdmission::TryReserve` 增加 `expected_generation` 可选参数（默认兼容旧调用），在 `DeleteAdmission::mutex_` 锁内原子校验 `!paused_ && expected_generation == Generation()` 才签发 `DeleteReservation`。即使某个旧线程在检查门禁后与 `SubmitDelReq` 之间跨越了一次完整的降主再晋升，`TryReserve` 也会在锁内因 `admission_gen != Generation()` 原子拒收，杜绝旧任期候选消耗新任期删除额度。
 3. **本次 HA 安全保证的范围说明**：
    本设计的 `Pause + WaitForIdle` 与双层 `generation` 保证的是 **`Pause -> DoCleanup -> DoRecover -> Resume` 生命周期内的旧轮次、旧配置快照与在途 worker 引用严格隔离**。底层分布式锁租约实际失效（`LeadershipLostHandler` 先关闭业务 RPC 入口）到 `OnNoLongerLeader()` 执行 `PauseReclaimer()` 之间的既有时间窗、进程重晋升时 `OnBecomeLeader()` 在 `RunIfCurrentPromotionValid()` 前恢复 Reclaimer 的既有顺序、以及此前已提交进入 `SchedulePlanExecutor` 的异步物理删除任务自身生命周期，均保持现有系统行为不变，不在本次改造范围内。
+
+**已知问题（Known Issue）｜降主时已标记删除的副本可能保留**
+
+如果旧主已把 Location 标为 `CLS_DELETING`，但执行延迟删除前失权，原有 Executor 会取消该批任务并保留目标。Future 终态会释放本地 pending、credit 和重试内存，无法据此判定共享元数据及物理副本已经清理。新主正常回收会跳过这些 Location。本次不引入跨任期重试或接管机制，仍需单独评估此类残留的处理方式。
 
 ### 8.4 进程退出 `Stop()` 强排水
 

@@ -777,8 +777,14 @@ void CacheReclaimer::WaitForIdle() noexcept {
 void CacheReclaimer::Resume() noexcept {
     {
         std::lock_guard<std::mutex> lock(schedule_mutex_);
+        if (!pause_flag_) {
+            return;
+        }
+        // As on Start, wait one idle interval before the first snapshot.
+        // Waking every driver immediately can force a recovery-budget round
+        // while the newly promoted leader is still filling its Local cache.
+        next_refresh_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(sleep_interval_ms_.load());
         pause_flag_ = false;
-        next_refresh_ = {};
     }
     cv_job_state_.notify_all();
 }

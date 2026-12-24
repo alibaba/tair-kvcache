@@ -5409,7 +5409,10 @@ TEST_F(CacheReclaimerTest, TestPauseDrainsLateSamplingReferencesAndRejectsOldAdm
     EXPECT_TRUE(idle.get());
     task.get();
     admission.SetPaused(false);
+    const auto first_tick =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(cache_reclaimer_->sleep_interval_ms_.load());
     cache_reclaimer_->Resume();
+    EXPECT_GE(cache_reclaimer_->next_refresh_, first_tick);
     auto demand = NonPaceDemand("group", DataStorageType::DATA_STORAGE_TYPE_NFS, 1, 1);
     EXPECT_FALSE(admission.TryReserve(DeleteSource::Reclaimer, demand, nullptr, old));
     EXPECT_TRUE(admission.TryReserve(DeleteSource::Reclaimer, demand, nullptr, admission.Generation()));
