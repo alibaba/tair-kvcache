@@ -138,10 +138,15 @@ public:
                                                    std::vector<MigrationRequest> requests,
                                                    const CopyConcurrencyLimit &copy_limit);
 
-    using ReplicaTerminalFailureCallback =
-        std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
-    // Terminal failure or cancellation carries the original admission generation.
-    void SetReplicaTerminalFailureCallback(ReplicaTerminalFailureCallback callback);
+    using ReplicaMarkReleaseCallback = std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
+    // 通知 ReplicationTrigger 释放某个源 location 的去重键，参数为
+    // (instance_id, block_key, src_location_id, generation)。三种情形触发：受理后终态失败、
+    // 取消，以及副本完成时源已被收窄——收窄后源不再持有本次搬走的 spec，粘性保留会抑制
+    // 同一排空窗口内第二个 provider 的搬迁。源被完全取代时不通知：源仍指向排空 spec，
+    // 随后由 prune/reclaim 收敛，提前释放会让收敛落地前的每次读都重复入队。
+    // generation 为原始准入代次，旧代次的工作不得清掉新代次的标记。
+    // 回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
+    void SetReplicaMarkReleaseCallback(ReplicaMarkReleaseCallback callback);
 
     // ---- copy 任务完成回调（监控线程驱动，亦可供测试直接调用） ----
     void OnTaskSuccess(const std::string &instance_id, int64_t block_key);
@@ -213,6 +218,8 @@ public:
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
     // 副本复制的独立计数：只统计 is_replica_request 的活跃任务，不参与上面的 group 预算。
     size_t ActiveReplicaCount() const;
+    // Wait only for capacity notification; actual admission remains atomic in BatchSubmit.
+    void WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout);
     // 仅供诊断/测试；生产 group 并发预算统一使用 ActiveTaskCountForGroup。
     size_t ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const;
     // 取指定 instance 的活跃 copy task block_key 列表（用于 drain 前 BatchCancel）。
@@ -342,7 +349,8 @@ private:
     std::vector<ErrorCode> BatchSubmit(const std::string &trace_id,
                                        std::vector<MigrationRequest> requests,
                                        CopyConcurrencyLimit copy_limit = CopyConcurrencyLimit(),
-                                       bool lifecycle_lock_held = false);
+                                       bool lifecycle_lock_held = false,
+                                       bool replica_limit = false);
 
     // ---- 仅供测试/诊断（BUILD 通过 -fno-access-control 访问）----
     std::string GetActiveTaskDstLocation(const std::string &instance_id, int64_t block_key) const;
@@ -379,6 +387,9 @@ private:
         int64_t mark_deadline_ms = 0; // 提交时 mark 的 deadline（用于 match-clear）
         bool is_replica_request = false;                // 副本复制任务：独立并发额度 + 独立指标维度
         uint64_t replica_generation = 0;
+        // 副本复制实际搬迁的 spec（name_id + uri 即身份）。完成时据此收窄源 location：
+        // 源可能只被搬走一部分 spec，剩下的健康 spec 必须留在源上。非副本任务为空。
+        std::vector<LocationSpec> moved_specs;
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
     };
 
@@ -510,7 +521,9 @@ private:
     // + cancelled 终态 metric/event/log。仅由 OnTaskSuccess/OnTaskFailed 在认领到 kWasCancelling 时调用。
     void CompleteCancelledTask(const CopyTaskContext &ctx, bool record_completion = true);
 
-    void NotifyReplicaTerminalFailure(const CopyTaskContext &ctx);
+    // 通知 ReplicationTrigger 释放该源 location 的去重键（若已注册回调）。锁内拷贝、锁外调用，
+    // 避免回调反向拿锁造成死锁。携带原始准入代次。触发情形见 SetReplicaMarkReleaseCallback。
+    void NotifyReplicaMarkRelease(const CopyTaskContext &ctx);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -554,6 +567,7 @@ private:
 
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
+    std::condition_variable replica_capacity_cv_;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
 
     struct AsyncCopyGroupUsage {
@@ -624,9 +638,9 @@ private:
     Counter m_replication_tasks_completed_cancelled_;
     Counter m_replication_copy_bytes_total_;
 
-    // 副本受理后终态失败/取消回调（ReplicationTrigger 注册，用于释放去重键）。
-    std::mutex replica_terminal_cb_mutex_;
-    ReplicaTerminalFailureCallback replica_terminal_failure_cb_;
+    // 去重键释放回调（ReplicationTrigger 注册）。触发情形见 SetReplicaMarkReleaseCallback。
+    std::mutex replica_mark_cb_mutex_;
+    ReplicaMarkReleaseCallback replica_mark_release_cb_;
 
     void UpdateActiveTasksGauge(); // 调用方持有 task_mutex_
     void UpdateMarksActiveGauge(); // best-effort：基于 added-cleared 原子计数

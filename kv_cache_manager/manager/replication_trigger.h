@@ -38,19 +38,20 @@ class MigrationManager;
  * 本组件只做三件事：
  *   1. 每秒刷新「哪些 storage 正在排空」的不可变快照（copy-on-write，读侧零 I/O）；
  *   2. 读热路径打标：非阻塞地把落在排空 storage 上的 SERVING 副本挑出来入队；
- *   3. 单 worker 线程做窗口截断，再批量提交给 MigrationManager::SubmitReplicaBatch。
+ *   3. 有界准备线程做窗口截断，再批量提交给 MigrationManager::SubmitReplicaBatch；
+ *      默认 1 个，所有准备线程共享同一迁移准入和 location 并发预算。
  *
  * 绝不打 tiered-write 标：目标与源同 storage 时，打标会让写路径误判「目标副本已存在」
  * 而静默压掉真实写入。
  *
- * 线程模型：打标在读请求线程上执行，只做内存查表 + 满了就丢的入队；快照刷新与提交各自
- * 独占一个线程。切主时随 leader 生命周期 Start/Stop，内存态不跨 leader 恢复。
+ * 线程模型：打标在读请求线程上执行，只做内存查表 + 满了就丢的入队；快照刷新独占一个线程，
+ * 提交使用有界准备线程。切主时随 leader 生命周期 Start/Stop，内存态不跨 leader 恢复。
  */
 class ReplicationTrigger : public std::enable_shared_from_this<ReplicationTrigger> {
 public:
     ReplicationTrigger(std::shared_ptr<MigrationManager> migration_manager,
-                 std::shared_ptr<DataStorageManager> data_storage_manager,
-                 std::shared_ptr<MetricsRegistry> metrics_registry = nullptr);
+                       std::shared_ptr<DataStorageManager> data_storage_manager,
+                       std::shared_ptr<MetricsRegistry> metrics_registry = nullptr);
     ~ReplicationTrigger();
 
     ReplicationTrigger(const ReplicationTrigger &) = delete;
@@ -94,6 +95,8 @@ private:
     // 一条待复制的副本请求。deadline_ms 为已解析的绝对截止时间（epoch ms），
     // src_specs/src_create_time 在打标时从 CacheLocation 就地拷出：BatchSubmit 要求
     // 每项带非空源快照，且 OnTaskSuccess 用 create_time 防 location id 复用。
+    // src_specs 只含落在排空节点上的 spec，不是整个 location；复制成功后源 location
+    // 会在同一次元数据写里摘掉这些 spec，因此源与副本的 spec 并集始终完整。
     struct ReplicationTask {
         std::string instance_id;
         int64_t block_key = 0;
@@ -207,9 +210,9 @@ private:
     bool RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason);
     void ResetDrainingState();
 
-    // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。
+    // 向 MigrationManager 注册去重键释放回调：终态失败、取消，以及副本完成时源已被收窄。
     // 捕获 weak_ptr，避免 trigger↔manager 循环引用，也避免收尾线程回调已析构的 trigger。
-    void RegisterReplicaTerminalCallback();
+    void RegisterReplicaMarkReleaseCallback();
 
     std::shared_ptr<MigrationManager> migration_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
@@ -220,6 +223,7 @@ private:
     const bool enabled_;
     const int32_t max_concurrency_;
     const int32_t batch_size_;
+    const int32_t prepare_workers_;
     const int64_t min_remaining_ms_;
     const int64_t fallback_grace_ms_;
     const int64_t mark_dedup_capacity_;
@@ -237,7 +241,7 @@ private:
     std::atomic<uint64_t> generation_{0};
 
     std::shared_ptr<LoopThread> snapshot_loop_;
-    std::thread worker_thread_;
+    std::vector<std::thread> worker_threads_;
     std::atomic<bool> running_{false};
     // 快照非空的廉价镜像，供读热路径 WantSourceCandidates 判定；随 RefreshDrainingSnapshot
     // 与 Stop 更新，避免读侧为判断「是否有排空」去拿快照锁。
